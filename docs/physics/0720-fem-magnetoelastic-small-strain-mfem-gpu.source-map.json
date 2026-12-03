@@ -13,7 +13,7 @@
       "solver": "FEM",
       "device": "GPU",
       "status": "implemented",
-      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (without w_a), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
+      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (MFEM quadrature-point gradients and magnetic interpolation), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
     },
     {
       "solver": "FDM",
@@ -35,17 +35,28 @@
       "sources": [
         "source-fem-cpu-prescribed",
         "source-fem-gpu-prescribed",
+        "source-fem-elastic-only-topology",
         "source-fem-cpu-submesh",
+        "source-fem-rigid-constraint-kernel",
+        "source-fem-rigid-restriction",
+        "source-fem-cuda-rigid-restriction",
+        "source-fem-component-rigid-basis",
+        "source-fem-coarse-rigid-basis",
         "source-fem-cpu-bond",
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
+        "source-fem-tet-snapshot-moments",
+        "source-fem-relax-field-cadence",
         "source-fem-cpu-absorbers-fdt",
+        "source-fem-ade-layer-quadrature",
         "source-fem-cpu-quasistatic",
         "source-fem-cpu-genalpha",
         "source-fem-cpu-runtime",
         "source-fem-cpu-mkl-pardiso",
         "source-fem-cpu-parmetis-ncon3",
         "source-fem-cpu-mumps",
+        "source-fem-mpi-displacement",
+        "source-g8-mpi-field-comparison",
         "source-fem-cpu-mpi-hypre",
         "source-fem-gpu-runtime",
         "source-fem-gpu-cudss",
@@ -86,10 +97,46 @@
       "responsibility": "Mode 1 FEM GPU prescribed-strain CUDA kernel launcher."
     },
     {
+      "id": "source-fem-elastic-only-topology",
+      "path": "backends/fem/core/fem_mesh.cpp",
+      "symbol": "validate_supported_physics_topology",
+      "responsibility": "Identify purely elastic native plans so solid markers select mechanical materials and the magnetic load vanishes."
+    },
+    {
       "id": "source-fem-cpu-submesh",
       "path": "backends/fem/core/fem_mechanical_mesh.cpp",
       "symbol": "build_from_parent",
       "responsibility": "Vacuum-free mfem::SubMesh extraction (zero Pyramid5), FaceKey boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder."
+    },
+    {
+      "id": "source-fem-rigid-constraint-kernel",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "rigid_constraint_kernel",
+      "responsibility": "Identify independent essential and roller constraints on the normalized rigid coordinates of a component for both CPU and GPU solvers."
+    },
+    {
+      "id": "source-fem-rigid-restriction",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "compute_component_rbms_and_pins",
+      "responsibility": "CPU rigid curvature and mass-orthogonal nullspace using the absolute rotational form to bound cancellation."
+    },
+    {
+      "id": "source-fem-cuda-rigid-restriction",
+      "path": "backends/fem/gpu/cuda/mechanics/rigid_body_projector.cu",
+      "symbol": "classify_curvature",
+      "responsibility": "Same curvature sign criterion in the GPU constraint frame, followed by a free-row null-action check."
+    },
+    {
+      "id": "source-fem-component-rigid-basis",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "build_component_rigid_basis",
+      "responsibility": "Construct constrained rotations and translations on each connected body in its solver frame and apply the consistent mass in that frame."
+    },
+    {
+      "id": "source-fem-coarse-rigid-basis",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "pack_mechanical_coarse_basis",
+      "responsibility": "Restrict the component-local mechanical modes to actual coarse vertex degrees of freedom for hypre interpolation."
     },
     {
       "id": "source-fem-cpu-bond",
@@ -110,6 +157,24 @@
       "responsibility": "MITC6/ANS + EAS-1 anti-locking Prism6 stiffness (rank 12, torsion 1/36), Tet10/Hex8 B-bar (P2/P0), split 12-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint H_mel."
     },
     {
+      "id": "source-fem-relax-field-cadence",
+      "path": "crates/fullmag-runner/src/fem/relax/snapshots.rs",
+      "symbol": "field_sample_targets",
+      "responsibility": "Assigns each requested field on an accepted FEM relaxation state to its active output schedules."
+    },
+    {
+      "id": "source-fem-tet-snapshot-moments",
+      "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
+      "symbol": "FemElasticOperators::coupling_quadrature_order",
+      "responsibility": "The shared CPU/CUDA tetrahedral rule integrates the additional linear test function in the nodal stress and magnetoelastic density."
+    },
+    {
+      "id": "source-fem-ade-layer-quadrature",
+      "path": "backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp",
+      "symbol": "resolve_ade_cfs_pml",
+      "responsibility": "Per-material Cartesian stretches, quadrature support for each requested face and owner, and local inertia-memory quadrature for both FEM lanes."
+    },
+    {
       "id": "source-fem-cpu-absorbers-fdt",
       "path": "backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp",
       "symbol": "sample_thermal_force",
@@ -125,7 +190,7 @@
       "id": "source-fem-cpu-genalpha",
       "path": "backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp",
       "symbol": "advance_step",
-      "responsibility": "Explicit Central Difference (-D_L V^{n+1/2}) and mass-scaled Chung-Hulbert Generalized-alpha with stiffness filter phi_stiff and cubic Hermite Defect Correction."
+      "responsibility": "Explicit Central Difference with the assembled D, a diagonal-centered correction, anisotropic stiffness and viscous row bounds and mass-scaled Chung-Hulbert Generalized-alpha with stiffness filter phi_stiff and cubic Hermite Defect Correction."
     },
     {
       "id": "source-fem-cpu-runtime",
@@ -150,6 +215,18 @@
       "path": "backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp",
       "symbol": "factorize_hypre_par_matrix",
       "responsibility": "Distributed MPI MUMPS (dmumps_c) direct solver with ParMETIS ordering (ICNTL(28)=2, ICNTL(29)=2), BLR compression (ICNTL(35)=1, CNTL(7)=1e-9), and exact lossless Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0)."
+    },
+    {
+      "id": "source-fem-mpi-displacement",
+      "path": "backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp",
+      "symbol": "collect_mumps_probe_displacement",
+      "responsibility": "Exports the measured signed Cartesian displacement in parent vertex order and verifies unique ownership of each distributed true DOF in the G8 probe."
+    },
+    {
+      "id": "source-g8-mpi-field-comparison",
+      "path": "examples/validation/magnetoelastic_g8_four_lane_parity.py",
+      "symbol": "_run_mpi_parity",
+      "responsibility": "Compares the signed displacement on one, two and four MPI ranks and stores the contributing FEM and FDM measurements in the G8 archive."
     },
     {
       "id": "source-fem-cpu-mpi-hypre",
@@ -185,7 +262,7 @@
       "id": "source-fem-gpu-kernels",
       "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
       "symbol": "launch_device_csr_triple_f_mel_kernel",
-      "responsibility": "DeviceCsrTriple variational force/adjoint kernels (strictly without w_a in f_mel), GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
+      "responsibility": "Quadrature-point magnetoelastic energy, variational force and adjoint, and vertex-projected energy density, GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
     },
     {
       "id": "source-ir-fem-plan",

@@ -518,7 +518,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["table_autosave"] = stage.table_autosave.to_ir()
         if stage.autosave is not None:
             payload["autosave"] = stage.autosave.to_ir()
-        if study.mechanics != "none":
+        if study.mechanics is not None:
             payload["mechanics"] = study.mechanics
             payload["elastic_rtol"] = study.elastic_rtol
         if study.mechanical_solver != "auto":
@@ -695,7 +695,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     }
     if stage.autosave is not None:
         payload["autosave"] = stage.autosave.to_ir()
-    if study.mechanics != "none":
+    if study.mechanics is not None:
         payload["mechanics"] = study.mechanics
         if study.mechanics == "quasistatic":
             payload["elastic_rtol"] = study.elastic_rtol

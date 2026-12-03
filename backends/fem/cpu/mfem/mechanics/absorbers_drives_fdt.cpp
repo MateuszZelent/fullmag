@@ -609,33 +609,134 @@ bool AcousticDriveAssembler::add_drive_forces(
     return true;
 }
 
-AdeCfsPmlState::PmlProfilePoint AdeCfsPmlState::eval_profile(const Vec3 &x_phys) const noexcept {
-    PmlProfilePoint p{};
-    if (!config_.enabled || config_.thickness_m <= 0.0 || config_.face_mask == 0u || !mesh_space_) {
-        return p;
-    }
-    for (int f = 0; f < 6; ++f) {
-        if ((config_.face_mask & (1u << f)) == 0u) {
-            continue;
+namespace {
+
+// Largest eigenvalue of the Cartesian Christoffel matrix C_iajb/rho.
+double fastest_normal_speed(const ElasticRegionMaterial &mat, int axis)
+{
+    constexpr int voigt[3][3] = {{0,5,4}, {5,1,3}, {4,3,2}};
+    Mat3 a{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            a[i][j] = mat.c_lab[voigt[i][axis]][voigt[j][axis]] / mat.density_kg_m3;
+    const double mean = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+    for (int i = 0; i < 3; ++i) a[i][i] -= mean;
+    double sum = 0.0;
+    for (const auto &row : a) for (double value : row) sum += value * value;
+    const double scale = std::sqrt(sum / 6.0);
+    if (scale == 0.0) return std::sqrt(mean);
+    for (auto &row : a) for (double &value : row) value /= scale;
+    const double det = a[0][0] * (a[1][1]*a[2][2] - a[1][2]*a[2][1])
+                     - a[0][1] * (a[1][0]*a[2][2] - a[1][2]*a[2][0])
+                     + a[0][2] * (a[1][0]*a[2][1] - a[1][1]*a[2][0]);
+    const double phi = std::acos(std::clamp(det * 0.5, -1.0, 1.0)) / 3.0;
+    return std::sqrt(mean + 2.0 * scale * std::cos(phi));
+}
+
+} // namespace
+
+bool resolve_ade_cfs_pml(const MechanicalSubMeshSpace &space,
+    const std::vector<ElasticRegionMaterial> &materials,
+    const std::vector<fullmag_fem_mech_bc_desc_v1> &bcs, AdeCfsPmlConfig &config, std::string &error)
+{
+    config = {};
+    for (const auto &bc : bcs) {
+        if (bc.bc_kind != kFemMechBcAdeCfsPml) continue;
+        const uint32_t owner = bc.facet_marker >> 16;
+        const auto mask = bc.facet_marker & 0x7fu;
+        const auto facets = space.match_boundary_facets(mask, owner);
+        if (facets.empty() || !(bc.pml_width_m > 0) || !std::isfinite(bc.pml_width_m) ||
+            !(bc.pml_target_reflection > 0 && bc.pml_target_reflection < 1) ||
+            !(bc.pml_f0_hz >= 0) || !std::isfinite(bc.pml_f0_hz)) {
+            error = "fem_ade_cfs_pml_invalid_layer: empty surface or invalid width, reflection or frequency";
+            return false;
         }
-        const int axis = f / 2;
-        const bool is_max = (f % 2) == 1;
-        const double dist_from_face = is_max
-            ? (mesh_space_->mech_bbox_max[static_cast<size_t>(axis)] - x_phys[static_cast<size_t>(axis)])
-            : (x_phys[static_cast<size_t>(axis)] - mesh_space_->mech_bbox_min[static_cast<size_t>(axis)]);
-        if (dist_from_face < config_.thickness_m) {
-            const double xi = std::clamp(1.0 - dist_from_face / config_.thickness_m, 0.0, 1.0);
-            const double xi_p = std::pow(xi, config_.polynomial_order);
-            p.d[static_cast<size_t>(axis)] =
-                std::max(p.d[static_cast<size_t>(axis)], config_.d_max_per_s * xi_p);
-            p.kappa[static_cast<size_t>(axis)] =
-                std::max(p.kappa[static_cast<size_t>(axis)], 1.0 + (config_.kappa_max - 1.0) * xi_p);
-            p.alpha[static_cast<size_t>(axis)] =
-                std::max(p.alpha[static_cast<size_t>(axis)], config_.alpha_cfs_max_per_s * (1.0 - xi));
+        uint32_t faces = mask & 0x3fu;
+        if (mask & 0x40u) {
+            faces = 0;
+            for (int idx : facets) {
+                const auto &facet = space.boundary_facets[idx];
+                const auto &cardinal = owner ? facet.region_face_mask : facet.global_face_mask;
+                bool aligned = false;
+                for (int f = 0; f < 6; ++f) if (cardinal[f]) {
+                    faces |= 1u << f;
+                    aligned = true;
+                }
+                if (!aligned) {
+                    error = "fem_ade_cfs_pml_requires_cartesian_face: exterior includes a non-Cartesian facet";
+                    return false;
+                }
+            }
+        }
+        const Vec3 &lo = owner ? space.region_bbox_min.at(owner) : space.mech_bbox_min;
+        const Vec3 &hi = owner ? space.region_bbox_max.at(owner) : space.mech_bbox_max;
+        for (int f = 0; f < 6; ++f) {
+            if (!(faces & (1u << f))) continue;
+            const int axis = f / 2;
+            if (space.match_boundary_facets(1u << f, owner).empty()) {
+                error = "fem_ade_cfs_pml_invalid_layer: selected Cartesian face has no exposed facets";
+                return false;
+            }
+            const double plane = f % 2 ? hi[axis] : lo[axis];
+            config.surfaces.push_back({owner, f, {}});
+            for (const auto &mat : materials) {
+                if (owner && owner != mat.element_marker) continue;
+                const auto lower = space.region_bbox_min.find(mat.element_marker);
+                if (lower == space.region_bbox_min.end()) continue;
+                const auto &rlo = lower->second;
+                const auto &rhi = space.region_bbox_max.at(mat.element_marker);
+                const double nearest = f % 2 ? plane - rhi[axis] : rlo[axis] - plane;
+                if (nearest >= bc.pml_width_m) continue;
+                AdeCfsPmlLayer layer{};
+                layer.region_marker = mat.element_marker;
+                layer.face_mask = 1u << f;
+                layer.plane_m = plane;
+                layer.thickness_m = bc.pml_width_m;
+                layer.d_max_per_s = -2.0 * fastest_normal_speed(mat, axis) *
+                                    std::log(bc.pml_target_reflection) / layer.thickness_m;
+                layer.alpha_cfs_max_per_s = bc.pml_f0_hz > 0
+                    ? 2.0 * kPi * bc.pml_f0_hz : 0.05 * layer.d_max_per_s;
+                const auto same_profile = [&](const auto &b) {
+                    return b.region_marker == layer.region_marker && b.face_mask == layer.face_mask &&
+                        b.plane_m == plane && b.thickness_m == layer.thickness_m &&
+                        b.d_max_per_s == layer.d_max_per_s && b.alpha_cfs_max_per_s == layer.alpha_cfs_max_per_s;
+                };
+                const auto existing = std::find_if(config.layers.begin(), config.layers.end(), same_profile);
+                const auto index = static_cast<std::size_t>(existing - config.layers.begin());
+                if (existing == config.layers.end()) config.layers.push_back(layer);
+                config.surfaces.back().profile_indices.push_back(index);
+            }
+        }
+    }
+    config.enabled = !config.surfaces.empty();
+    return true;
+}
+
+bool AdeCfsPmlState::eval_profile(uint32_t marker, const Vec3 &x, PmlProfilePoint &p,
+                                  std::vector<uint8_t> &sampled, std::string &error) const
+{
+    for (std::size_t i = 0; i < config_.layers.size(); ++i) {
+        const auto &layer = config_.layers[i];
+        if (layer.region_marker && layer.region_marker != marker) continue;
+        for (int face = 0; face < 6; ++face) {
+            if (!(layer.face_mask & (1u << face))) continue;
+            const int axis = face / 2;
+            const double dist = face % 2 ? layer.plane_m - x[axis] : x[axis] - layer.plane_m;
+            if (dist >= layer.thickness_m) continue;
+            if (p.active) {
+                error = "fem_ade_cfs_pml_overlapping_stretches: the uniaxial CFS inertia supports one profile per material point";
+                return false;
+            }
+            const double xi = std::clamp(1.0 - dist / layer.thickness_m, 0.0, 1.0);
+            const double power = std::pow(xi, layer.polynomial_order);
+            p.d[axis] = layer.d_max_per_s * power;
+            p.kappa[axis] = 1.0 + (layer.kappa_max - 1.0) * power;
+            p.alpha[axis] = layer.alpha_cfs_max_per_s * (1.0 - xi);
             p.active = true;
+            sampled[i] = 1u;
         }
     }
-    return p;
+    return true;
 }
 
 bool AdeCfsPmlState::initialize(
@@ -651,15 +752,25 @@ bool AdeCfsPmlState::initialize(
     pml_elems_.clear();
     psi_q_.clear();
 
-    const int n_vdofs = ops.n_vdofs();
-    p_v_.SetSize(n_vdofs);
-    p_v_ = 0.0;
-    dof_d_.assign(static_cast<size_t>(ops.n_scalar_dofs()), {0.0, 0.0, 0.0});
-    dof_alpha_.assign(static_cast<size_t>(ops.n_scalar_dofs()), {0.0, 0.0, 0.0});
-
-    if (!config.enabled || config.thickness_m <= 0.0 || config.face_mask == 0u) {
-        return true;
+    p_v_.SetSize(0);
+    if (!config.enabled) return true;
+    if (config_.layers.empty() && config_.surfaces.empty()) {
+        if (!(config.thickness_m > 0) || !config.face_mask) {
+            error = "fem_ade_cfs_pml_invalid_layer: missing width or faces";
+            return false;
+        }
+        // A homogeneous native profile uses the global bounds for every selected face.
+        for (int face = 0; face < 6; ++face) {
+            if (!(config.face_mask & (1u << face))) continue;
+            AdeCfsPmlLayer layer = config;
+            layer.region_marker = 0u;
+            layer.face_mask = 1u << face;
+            layer.plane_m = face % 2 ? mesh_space.mech_bbox_max[face/2] : mesh_space.mech_bbox_min[face/2];
+            config_.surfaces.push_back({0u, face, {config_.layers.size()}});
+            config_.layers.push_back(layer);
+        }
     }
+    std::vector<uint8_t> sampled(config_.layers.size(), 0u);
 
     mfem::Mesh &sub = *mesh_space.submesh;
     const mfem::FiniteElementSpace &fespace = ops.u_fespace();
@@ -669,7 +780,7 @@ bool AdeCfsPmlState::initialize(
     for (int e = 0; e < sub.GetNE(); ++e) {
         const mfem::FiniteElement &fe = *fespace.GetFE(e);
         mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder() + tr.OrderW());
 
         bool elem_active = false;
         std::vector<PmlProfilePoint> q_profs(static_cast<size_t>(ir.GetNPoints()));
@@ -677,12 +788,19 @@ bool AdeCfsPmlState::initialize(
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
             tr.SetIntPoint(&ip);
             tr.Transform(ip, x_phys);
-            q_profs[static_cast<size_t>(q)] = eval_profile({x_phys(0), x_phys(1), x_phys(2)});
+            if (!eval_profile(sub.GetAttribute(e), {x_phys(0), x_phys(1), x_phys(2)},
+                              q_profs[static_cast<size_t>(q)], sampled, error)) return false;
             if (q_profs[static_cast<size_t>(q)].active) {
                 elem_active = true;
             }
         }
         if (elem_active) {
+            // MFEM stores the three memory-velocity components in one int-sized Vector.
+            if (ir.GetNPoints() > std::numeric_limits<int>::max() / 3 - total_q) {
+                error = "fem_ade_cfs_pml_index_overflow: quadrature state exceeds the MFEM vector size";
+                pml_elems_.clear();
+                return false;
+            }
             PmlElemRecord rec{};
             rec.elem_idx = e;
             rec.q_offset = total_q;
@@ -692,27 +810,23 @@ bool AdeCfsPmlState::initialize(
             pml_elems_.push_back(std::move(rec));
         }
     }
+    constexpr const char *face_names[] = {"x-", "x+", "y-", "y+", "z-", "z+"};
+    for (const auto &surface : config_.surfaces) {
+        const auto &indices = surface.profile_indices;
+        if (std::none_of(indices.begin(), indices.end(), [&](std::size_t i) { return sampled[i]; })) {
+            error = std::string("fem_ade_cfs_pml_unresolved_width: no quadrature point on ") +
+                    face_names[surface.face] + " (owner " + std::to_string(surface.owner_marker) + ")";
+            pml_elems_.clear();
+            return false;
+        }
+    }
     psi_q_.assign(static_cast<size_t>(total_q), {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
 
-    // Populate nodal PML profile for inertia memory ODE p_v.
-    mfem::GridFunction node_coords(const_cast<mfem::FiniteElementSpace *>(&fespace));
-    if (sub.GetNodes() == nullptr) {
-        mfem::VectorFunctionCoefficient id_coeff(3, [](const mfem::Vector &x, mfem::Vector &y) {
-            y = x;
-        });
-        node_coords.ProjectCoefficient(id_coeff);
-    } else {
-        sub.GetNodes(node_coords);
-    }
-    for (int s = 0; s < ops.n_scalar_dofs(); ++s) {
-        const Vec3 p{
-            node_coords(fespace.DofToVDof(s, 0)),
-            node_coords(fespace.DofToVDof(s, 1)),
-            node_coords(fespace.DofToVDof(s, 2)),
-        };
-        const PmlProfilePoint prof = eval_profile(p);
-        dof_d_[static_cast<size_t>(s)] = prof.d;
-        dof_alpha_[static_cast<size_t>(s)] = prof.alpha;
+    p_v_.SetSize(3 * total_q);
+    p_v_ = 0.0;
+    if (total_q == 0) {
+        error = "fem_ade_cfs_pml_unresolved_width: no quadrature point in the requested layer";
+        return false;
     }
     return true;
 }
@@ -747,7 +861,7 @@ bool AdeCfsPmlState::assemble_pml_mass_and_damping_corrections(
         get_element_interleaved_vdofs(fespace, rec.elem_idx, vdofs);
         const int nd = fe.GetDof();
         shape.SetSize(nd);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder() + tr.OrderW());
 
         // Accumulate scalar per-element mass/damping corrections so p_u = 2 uses positive HRZ lumping!
         mfem::DenseMatrix dme_s(nd, nd);
@@ -873,15 +987,13 @@ void AdeCfsPmlState::add_pml_rhs_correction(
         dshape_phys.SetSize(nd, 3);
 
         std::vector<double> u_loc(static_cast<size_t>(n_el_dofs), 0.0);
-        std::vector<double> pv_loc(static_cast<size_t>(n_el_dofs), 0.0);
         for (int i = 0; i < n_el_dofs; ++i) {
             const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
             const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
             u_loc[static_cast<size_t>(i)] = si * u_mech(gi);
-            pv_loc[static_cast<size_t>(i)] = si * p_v_(gi);
         }
 
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder() + tr.OrderW());
         for (int q = 0; q < rec.n_q; ++q) {
             const auto &prof = rec.q_profiles[static_cast<size_t>(q)];
             if (!prof.active) {
@@ -949,13 +1061,7 @@ void AdeCfsPmlState::add_pml_rhs_correction(
             const double da_sum =
                 prof.d[0] * prof.alpha[0] + prof.d[1] * prof.alpha[1] + prof.d[2] * prof.alpha[2];
             if (da_sum > 0.0) {
-                Vec3 pv_q{0.0, 0.0, 0.0};
-                for (int a = 0; a < nd; ++a) {
-                    const double sa = shape(a);
-                    for (int c = 0; c < 3; ++c) {
-                        pv_q[static_cast<size_t>(c)] += sa * pv_loc[static_cast<size_t>(3 * a + c)];
-                    }
-                }
+                const double *pv_q = p_v_.GetData() + 3 * (rec.q_offset + q);
                 const double w_mem = w * mat->density_kg_m3 * da_sum;
                 for (int a = 0; a < nd; ++a) {
                     const double wa = w_mem * shape(a);
@@ -987,6 +1093,7 @@ void AdeCfsPmlState::advance_memory(
     mfem::DenseMatrix dshape_ref;
     mfem::DenseMatrix dshape_phys;
 
+    mfem::Vector shape;
     // 1. Exact exponential integrator for psi_ij at PML quadrature points:
     //    d(psi_ij)/dt + gamma_j * psi_ij = -(d_j / kappa_j^2) * g_mid_ij,  gamma_j = alpha_j + d_j / kappa_j.
     for (const auto &rec : pml_elems_) {
@@ -997,6 +1104,7 @@ void AdeCfsPmlState::advance_memory(
         const int n_el_dofs = 3 * nd;
         dshape_ref.SetSize(nd, 3);
         dshape_phys.SetSize(nd, 3);
+        shape.SetSize(nd);
 
         std::vector<double> u_mid(static_cast<size_t>(n_el_dofs), 0.0);
         for (int i = 0; i < n_el_dofs; ++i) {
@@ -1005,7 +1113,7 @@ void AdeCfsPmlState::advance_memory(
             u_mid[static_cast<size_t>(i)] = 0.5 * si * (u_prev(gi) + u_curr(gi));
         }
 
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder() + tr.OrderW());
         for (int q = 0; q < rec.n_q; ++q) {
             const auto &prof = rec.q_profiles[static_cast<size_t>(q)];
             if (!prof.active) {
@@ -1036,11 +1144,20 @@ void AdeCfsPmlState::advance_memory(
                 const double aj = prof.alpha[static_cast<size_t>(j)];
                 const double gamma = aj + dj / kj;
                 const double exp_m = std::exp(-gamma * dt_s);
-                const double phi1 = (gamma * dt_s > 1e-8)
-                    ? ((1.0 - exp_m) / gamma)
-                    : (dt_s * (1.0 - 0.5 * gamma * dt_s));
+                const double phi1 = -std::expm1(-gamma * dt_s) / gamma;
                 const double coeff = -(dj / (kj * kj)) * phi1;
+                fe.CalcShape(ip, shape);
+                const double alpha_dt = aj * dt_s;
+                const double integration = aj > 0 ? -std::expm1(-alpha_dt) / aj : dt_s;
                 for (int i = 0; i < 3; ++i) {
+                    double velocity = 0.0;
+                    for (int a = 0; a < nd; ++a) {
+                        const int v = vdofs[3*a+i];
+                        const int id = v >= 0 ? v : -1-v;
+                        velocity += shape(a) * (v >= 0 ? 0.5 : -0.5) * (v_prev(id) + v_curr(id));
+                    }
+                    double &pv = p_v_(3 * (rec.q_offset + q) + i);
+                    pv = std::exp(-alpha_dt) * pv + integration * velocity;
                     double &pij = psi[static_cast<size_t>(3 * i + j)];
                     pij = exp_m * pij + coeff * g_mid[i][j];
                 }
@@ -1048,24 +1165,7 @@ void AdeCfsPmlState::advance_memory(
         }
     }
 
-    // 2. Exact exponential integrator for CFS inertia memory p_v:
-    //    d(p_v)/dt + alpha_max * p_v = v_mid.
-    for (int s = 0; s < ops_->n_scalar_dofs(); ++s) {
-        const auto &al = dof_alpha_[static_cast<size_t>(s)];
-        const double alpha_eff = std::max({al[0], al[1], al[2]});
-        if (alpha_eff <= 0.0) {
-            continue;
-        }
-        const double exp_m = std::exp(-alpha_eff * dt_s);
-        const double phi1 = (alpha_eff * dt_s > 1e-8)
-            ? ((1.0 - exp_m) / alpha_eff)
-            : (dt_s * (1.0 - 0.5 * alpha_eff * dt_s));
-        for (int c = 0; c < 3; ++c) {
-            const int dof = fespace.DofToVDof(s, c);
-            const double v_mid = 0.5 * (v_prev(dof) + v_curr(dof));
-            p_v_(dof) = exp_m * p_v_(dof) + phi1 * v_mid;
-        }
-    }
+
 }
 
 void AdeCfsPmlState::reset() {

@@ -136,7 +136,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp32_kernel(
                 const float c_half = 0.25f * gamma * dt_f;
                 const float noise = philox_thermal_impulse_f32(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const float acc = static_cast<float>(fx_in[f] / info.mass);
                 const float v_half = ((1.0f - c_half) * vx_in[p] + half_dt_f * acc + noise) / (1.0f + c_half);
                 vx_out[p] = v_half;
@@ -157,7 +157,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp32_kernel(
                 const float c_half = 0.25f * gamma * dt_f;
                 const float noise = philox_thermal_impulse_f32(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_y + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const float acc = static_cast<float>(fy_in[f] / info.mass);
                 const float v_half = ((1.0f - c_half) * vy_in[p] + half_dt_f * acc + noise) / (1.0f + c_half);
                 vy_out[p] = v_half;
@@ -178,7 +178,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp32_kernel(
                 const float c_half = 0.25f * gamma * dt_f;
                 const float noise = philox_thermal_impulse_f32(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_z + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const float acc = static_cast<float>(fz_in[f] / info.mass);
                 const float v_half = ((1.0f - c_half) * vz_in[p] + half_dt_f * acc + noise) / (1.0f + c_half);
                 vz_out[p] = v_half;
@@ -224,7 +224,7 @@ __global__ void verlet_half_kick2_fp32_kernel(
             const float c_half = 0.25f * gamma * dt_f;
             const float noise = philox_thermal_impulse_f32(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             const float acc = static_cast<float>(fx_in[f] / info.mass);
             vx_io[p] = ((1.0f - c_half) * vx_io[p] + half_dt_f * acc + noise) / (1.0f + c_half);
         }
@@ -238,7 +238,7 @@ __global__ void verlet_half_kick2_fp32_kernel(
             const float c_half = 0.25f * gamma * dt_f;
             const float noise = philox_thermal_impulse_f32(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_y + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             const float acc = static_cast<float>(fy_in[f] / info.mass);
             vy_io[p] = ((1.0f - c_half) * vy_io[p] + half_dt_f * acc + noise) / (1.0f + c_half);
         }
@@ -252,7 +252,7 @@ __global__ void verlet_half_kick2_fp32_kernel(
             const float c_half = 0.25f * gamma * dt_f;
             const float noise = philox_thermal_impulse_f32(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_z + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             const float acc = static_cast<float>(fz_in[f] / info.mass);
             vz_io[p] = ((1.0f - c_half) * vz_io[p] + half_dt_f * acc + noise) / (1.0f + c_half);
         }

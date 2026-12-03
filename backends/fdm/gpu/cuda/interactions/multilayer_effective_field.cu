@@ -1,3 +1,4 @@
+#include "prescribed_mel.cuh"
 /*
  * multilayer_effective_field.cu - Effective field assembly for staged FDM v2 layers.
  *
@@ -40,6 +41,8 @@ __global__ void multilayer_effective_field_kernel(
     const Scalar *__restrict__ h_ani_x,
     const Scalar *__restrict__ h_ani_y,
     const Scalar *__restrict__ h_ani_z,
+    DevicePrescribedMagneticEnergy prescribed, const Scalar *mx, const Scalar *my, const Scalar *mz,
+    double ms,
     const Scalar *__restrict__ h_mel_x,
     const Scalar *__restrict__ h_mel_y,
     const Scalar *__restrict__ h_mel_z,
@@ -94,6 +97,8 @@ __global__ void multilayer_effective_field_kernel(
                 (h_mtj_z != nullptr ? h_mtj_z[idx] : static_cast<Scalar>(0)) +
                 (h_oe_z != nullptr ? h_oe_z[idx] : static_cast<Scalar>(0));
 
+    if (prescribed.coefficients)
+        add_prescribed_mel_field(prescribed, idx, mx[idx], my[idx], mz[idx], ms, hx, hy, hz);
     if (has_external_field) {
         hx += h_ext_x;
         hy += h_ext_y;
@@ -176,6 +181,9 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
             static_cast<const Scalar *>(layer.h_ani.x),
             static_cast<const Scalar *>(layer.h_ani.y),
             static_cast<const Scalar *>(layer.h_ani.z),
+            layer.prescribed_mel, static_cast<const Scalar *>(layer.m.x),
+            static_cast<const Scalar *>(layer.m.y), static_cast<const Scalar *>(layer.m.z),
+            layer.material.saturation_magnetisation,
             h_mel_x,
             h_mel_y,
             h_mel_z,
@@ -205,7 +213,7 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
     if (!context_end_compute_stream_work(ctx, operation)) return false;
     fullmag_fdm_note_operator_device_execution(
         ctx, FULLMAG_FDM_OPERATOR_MULTILAYER_INTERACTIONS);
-    if (ctx.elasto_ws != nullptr) {
+    if (ctx.elasto_ws != nullptr || ctx.has_magnetoelastic) {
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_MAGNETOELASTIC);
     }
     if (ctx.has_external_field) {

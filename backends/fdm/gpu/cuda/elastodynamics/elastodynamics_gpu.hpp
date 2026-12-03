@@ -40,9 +40,17 @@ using cudssMatrix_t = void *;
 #include <cstdint>
 #include <vector>
 
+#include "../../../core/magnetic_overlap.hpp"
+#include "../../../core/pml_face_profile.hpp"
+
 namespace fullmag {
 namespace fdm {
 namespace elastodynamics {
+
+using mel::MagneticQuadrature;
+using mel::evaluate_magnetic_cell;
+using mel::magnetic_cell_rotation;
+using mel::magnetic_cell_stress;
 
 /* ── Physical constants ── */
 static constexpr double kMu0 = 1.25663706212e-6;
@@ -173,6 +181,7 @@ struct DeviceFaceInfo {
     double mass;
     double control_volume;
     double rayleigh_damping;
+    double thermal_mass_damping;
     double abl_damping;
     double impedance_normal;
     double dirichlet_value;
@@ -245,9 +254,7 @@ struct DeviceOverlapEntry {
 
 struct DeviceMultilayerPushMap {
     /* For each mech_cell c in [0, n_cells): entries[offsets[c]..offsets[c+1]) */
-    uint32_t *offsets = nullptr;
     DeviceOverlapEntry *entries = nullptr;
-    double *total_weight = nullptr; /* per mech_cell total magnetic overlap fraction */
     uint64_t entry_count = 0;
     bool active = false;
 };
@@ -262,19 +269,7 @@ struct DeviceMultilayerPullMap {
 };
 
 /* ── ADE-CFS-PML axis parameters & sparse device state ── */
-struct DevicePmlAxis {
-    uint8_t active_minus;
-    uint8_t active_plus;
-    uint16_t pad0;
-    uint32_t pad1;
-    double width_m;
-    double d_max;
-    double kappa_max;
-    double alpha_max;
-    double poly_order;
-    double axis_min_m;
-    double axis_max_m;
-};
+using DevicePmlAxis = PmlProfileView;
 
 struct DeviceAdeCfsPmlState {
     bool enabled = false;
@@ -367,16 +362,26 @@ struct DeviceAcousticDrives {
 
 /* ── Multi-component RBM nullspace metadata (up to 6 basis modes per free component) ── */
 struct RbmComponentBasis {
-    int32_t comp_id = 0;
-    uint32_t n_modes = 0; /* 0..6 orthonormal basis vectors */
-    /* Orthonormal basis vectors stored on device as [mode * n_dof + dof] */
+    int32_t comp_id;
+    uint32_t first_dof, n_dofs, first_mode, n_modes;
+    uint64_t basis_offset;
+};
+
+struct RbmTile {
+    uint32_t component, first_local_dof;
 };
 
 struct DeviceRbmNullspace {
-    uint32_t total_modes = 0;
-    double *d_basis = nullptr;      /* total_modes * n_dof (orthonormalized on active free DOFs) */
-    double *d_dots = nullptr;       /* total_modes scratch */
-    std::vector<int32_t> pinned_dofs; /* 3-2-1 pinned DOFs for direct SPD factorization */
+    uint32_t total_modes = 0, n_tiles = 0, n_components = 0;
+    RbmComponentBasis *d_components = nullptr;
+    RbmTile *d_tiles = nullptr;
+    uint32_t *d_dofs = nullptr;
+    double *d_basis = nullptr;  /* packed component-local columns */
+    double *d_dots = nullptr;   /* mode dot products followed by component load norms */
+    int *d_bad_component = nullptr, *d_negative_curvature = nullptr;
+    double *d_mode = nullptr, *d_action = nullptr;
+    double *d_gram = nullptr, *d_null_projector = nullptr, *d_stiff_inverse = nullptr;
+    std::vector<int32_t> pinned_dofs;
     bool has_any = false;
 };
 
@@ -566,6 +571,11 @@ struct ElastodynamicsDeviceWorkspace {
     uint32_t nx = 0, ny = 0, nz = 0;
     uint32_t fx_nx = 0, fy_ny = 0, fz_nz = 0;
     uint64_t n_cells = 0;
+    uint64_t magnetic_sample_count = 0;
+    uint32_t *d_magnetic_offsets = nullptr;
+    fullmag_fdm_magnetic_sample_v1 *d_magnetic_samples = nullptr;
+    MagneticQuadrature magnetic_quadrature() const { return {d_magnetic_offsets, d_magnetic_samples}; }
+
     uint64_t n_fx = 0, n_fy = 0, n_fz = 0;
     uint64_t n_edges[3]{};
     uint32_t edge_dims[3][3]{};
@@ -599,7 +609,7 @@ struct ElastodynamicsDeviceWorkspace {
     uint16_t *d_material_id_mask = nullptr;
     double *d_theta_cell = nullptr;
     double *d_static_cell_stress_voigt = nullptr; /* 6 * n_cells */
-    double *d_anis_cell_shear_buf = nullptr;      /* 3 * n_cells (gamma_yz, gamma_xz, gamma_xy) */
+    double *d_cell_vector_scratch = nullptr;      /* 3 * n_cells, transient shears or reconstructed snapshot */
 
     /* Staggered face & edge topology arrays */
     DeviceFaceInfo *d_faces_x = nullptr;
@@ -680,16 +690,19 @@ struct ElastodynamicsDeviceWorkspace {
     double *d_cell_drive_stress = nullptr; /* 6 * n_cells */
     double *d_cell_sigma_norm = nullptr;   /* 3 * n_cells */
     double *d_cell_sigma_voigt = nullptr;  /* 6 * n_cells (observables / full stress) */
-    double *d_cell_m_mech = nullptr;       /* 3 * n_cells (mapped magnetization on mech grid) */
-    double *d_cell_m_stage_a = nullptr;    /* 3 * n_cells (interpolant endpoint A) */
-    double *d_cell_m_stage_b = nullptr;    /* 3 * n_cells (interpolant endpoint B) */
-    double *d_cell_dm_stage_a = nullptr;   /* 3 * n_cells (scratch A) */
-    double *d_cell_dm_stage_b = nullptr;   /* 3 * n_cells (scratch B) */
-    double *d_hermite_m0 = nullptr;        /* 3 * n_cells (Hermite endpoint m0, never aliased!) */
-    double *d_hermite_h_dm0 = nullptr;     /* 3 * n_cells (Hermite h*dm0, never aliased!) */
-    double *d_hermite_m1 = nullptr;        /* 3 * n_cells (Hermite endpoint m1, never aliased!) */
-    double *d_hermite_h_dm1 = nullptr;     /* 3 * n_cells (Hermite h*dm1, never aliased!) */
-    double *d_cell_h_mel_mech = nullptr;   /* 3 * n_cells */
+    /* Interleaved XYZ per magnetic overlap sample. RK stages remain immutable throughout
+     * each mechanical subcycle; both the linear predictor and cubic corrector write only
+     * to the subcycle pair. */
+    double *d_cell_m_mech = nullptr;
+    double *d_cell_m_stage_a = nullptr;
+    double *d_cell_m_stage_b = nullptr;
+    double *d_subcycle_m_a = nullptr;
+    double *d_subcycle_m_b = nullptr;
+    double *d_hermite_m0 = nullptr;
+    double *d_hermite_h_dm0 = nullptr;
+    double *d_hermite_m1 = nullptr;
+    double *d_hermite_h_dm1 = nullptr;
+    double *d_cell_h_mel_mech = nullptr;
     double *d_cell_eden_el = nullptr;      /* n_cells */
     double *d_cell_eden_mel = nullptr;     /* n_cells */
     double *d_cell_eden_kin = nullptr;     /* n_cells */
@@ -772,6 +785,7 @@ struct ElastodynamicsDeviceWorkspace {
 
 /* ── Extended host-side binding payload (passed via append-only C API helper) ── */
 struct ElastodynamicsExtendedBinding {
+    const fullmag_fdm_elastodynamics_magnetic_ext_v2 *magnetic_quadrature = nullptr;
     double mech_origin_m[3]{};
     uint32_t mag_subgrid_offset[3]{};
     double dt_mech_s = 0.0;
@@ -940,6 +954,7 @@ bool elasto_solve_boundary_ghost_closure_ex(
     bool has_cell_drive,
     double *ghost_eps_out,
     cudaStream_t stream);
+bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream);
 bool elasto_eval_pure_viscous_forces_fp64(
     Context &ctx,
     const double *vx,
@@ -1080,12 +1095,15 @@ bool elasto_add_fdt_langevin_half_kick(
 
 /* 7. elastic_cudss_solver.cu */
 bool elasto_rbm_build(Context &ctx);
+bool elasto_rbm_update_curvature(Context &ctx, cudaStream_t stream);
+bool elasto_rbm_check_load(Context &ctx, const double *d_rhs, cudaStream_t stream);
+bool elasto_rbm_finish_preconditioner(Context &ctx, const double *d_rhs, double *d_x, cudaStream_t stream);
 void elasto_rbm_free(Context &ctx);
 bool elasto_rbm_project_dof_vector(
     Context &ctx,
     double *d_vec,
     cudaStream_t stream);
-bool elasto_cudss_init(Context &ctx);
+bool elasto_cudss_init(Context &ctx, bool &resource_limited);
 void elasto_cudss_free(Context &ctx);
 bool elasto_cudss_solve(
     Context &ctx,
@@ -1127,7 +1145,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const double *d_x_dof,
     double *d_y_dof,
     double linear_viscous_ratio,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool with_rotation = true);
 bool elasto_assemble_quasistatic_rhs(
     Context &ctx,
     const double *d_m_mech,
@@ -1290,78 +1309,7 @@ __host__ __device__ inline void eval_symmetric_mel_device(
     double sig_lab_out[6],
     double de_dm_lab_out[3])
 {
-    e_mel_out = 0.0;
-    for (int i = 0; i < 6; ++i) sig_lab_out[i] = 0.0;
-    de_dm_lab_out[0] = de_dm_lab_out[1] = de_dm_lab_out[2] = 0.0;
-    if (mat.mel_law_kind == kMelNone) return;
-
-    const double m_c[3] = {
-        mat.crystal_rot[0][0] * m_lab[0] + mat.crystal_rot[1][0] * m_lab[1] + mat.crystal_rot[2][0] * m_lab[2],
-        mat.crystal_rot[0][1] * m_lab[0] + mat.crystal_rot[1][1] * m_lab[1] + mat.crystal_rot[2][1] * m_lab[2],
-        mat.crystal_rot[0][2] * m_lab[0] + mat.crystal_rot[1][2] * m_lab[1] + mat.crystal_rot[2][2] * m_lab[2],
-    };
-    double e_c[6];
-    for (int j = 0; j < 6; ++j) {
-        double s = 0.0;
-        for (int i = 0; i < 6; ++i) s += mat.bond_m_sigma[i][j] * e_voigt_lab[i];
-        e_c[j] = s;
-    }
-    const double e11 = e_c[0], e22 = e_c[1], e33 = e_c[2];
-    const double eps23 = 0.5 * e_c[3], eps13 = 0.5 * e_c[4], eps12 = 0.5 * e_c[5];
-    const double m1 = m_c[0], m2 = m_c[1], m3 = m_c[2];
-    constexpr double kThird = 1.0 / 3.0;
-
-    double sig_c[6]{};
-    double dm_c[3]{};
-    if (mat.mel_law_kind == kMelCubic) {
-        const double b1 = mat.b1, b2 = mat.b2;
-        sig_c[0] = b1 * (m1 * m1 - kThird);
-        sig_c[1] = b1 * (m2 * m2 - kThird);
-        sig_c[2] = b1 * (m3 * m3 - kThird);
-        sig_c[3] = b2 * m2 * m3;
-        sig_c[4] = b2 * m1 * m3;
-        sig_c[5] = b2 * m1 * m2;
-        dm_c[0] = 2.0 * b1 * e11 * m1 + 2.0 * b2 * (eps12 * m2 + eps13 * m3);
-        dm_c[1] = 2.0 * b1 * e22 * m2 + 2.0 * b2 * (eps12 * m1 + eps23 * m3);
-        dm_c[2] = 2.0 * b1 * e33 * m3 + 2.0 * b2 * (eps13 * m1 + eps23 * m2);
-    } else if (mat.mel_law_kind == kMelIsotropic) {
-        const double b = mat.iso_b_pa;
-        sig_c[0] = b * (m1 * m1 - kThird);
-        sig_c[1] = b * (m2 * m2 - kThird);
-        sig_c[2] = b * (m3 * m3 - kThird);
-        sig_c[3] = b * m2 * m3;
-        sig_c[4] = b * m1 * m3;
-        sig_c[5] = b * m1 * m2;
-        dm_c[0] = 2.0 * b * (e11 * m1 + eps12 * m2 + eps13 * m3);
-        dm_c[1] = 2.0 * b * (e22 * m2 + eps12 * m1 + eps23 * m3);
-        dm_c[2] = 2.0 * b * (e33 * m3 + eps13 * m1 + eps23 * m2);
-    } else if (mat.mel_law_kind == kMelHexagonal) {
-        const double b1 = mat.b1, b2 = mat.b2, b3 = mat.b3, b4 = mat.b4;
-        sig_c[0] = b1 * (m1 * m1 - kThird) + b2 * (m3 * m3 - kThird);
-        sig_c[1] = b1 * (m2 * m2 - kThird) + b2 * (m3 * m3 - kThird);
-        sig_c[2] = b3 * (m3 * m3 - kThird);
-        sig_c[3] = b4 * m2 * m3;
-        sig_c[4] = b4 * m1 * m3;
-        sig_c[5] = b1 * m1 * m2;
-        dm_c[0] = 2.0 * b1 * (e11 * m1 + eps12 * m2) + 2.0 * b4 * eps13 * m3;
-        dm_c[1] = 2.0 * b1 * (e22 * m2 + eps12 * m1) + 2.0 * b4 * eps23 * m3;
-        dm_c[2] = 2.0 * b2 * (e11 + e22) * m3 + 2.0 * b3 * e33 * m3
-                  + 2.0 * b4 * (eps13 * m1 + eps23 * m2);
-    }
-
-    e_mel_out = sig_c[0] * e_c[0] + sig_c[1] * e_c[1] + sig_c[2] * e_c[2]
-              + sig_c[3] * e_c[3] + sig_c[4] * e_c[4] + sig_c[5] * e_c[5];
-
-    for (int i = 0; i < 6; ++i) {
-        double s = 0.0;
-        for (int j = 0; j < 6; ++j) s += mat.bond_m_sigma[i][j] * sig_c[j];
-        sig_lab_out[i] = s;
-    }
-    for (int i = 0; i < 3; ++i) {
-        de_dm_lab_out[i] = mat.crystal_rot[i][0] * dm_c[0]
-                         + mat.crystal_rot[i][1] * dm_c[1]
-                         + mat.crystal_rot[i][2] * dm_c[2];
-    }
+    mel::symmetric_mel(mat, m_lab, e_voigt_lab, e_mel_out, sig_lab_out, de_dm_lab_out);
 }
 
 __host__ __device__ inline void eval_symmetric_mel_stress_only_device(
@@ -1386,125 +1334,12 @@ __host__ __device__ inline void eval_rotational_mel_device(
     double sig_rot_out[3],
     double de_dm_out[3])
 {
-    e_rot_out = 0.0;
-    sig_rot_out[0] = sig_rot_out[1] = sig_rot_out[2] = 0.0;
-    de_dm_out[0] = de_dm_out[1] = de_dm_out[2] = 0.0;
-    if (!mat.include_rotation || (!mat.has_uniaxial && !mat.has_cubic)) return;
-
-    /* Antisymmetric rotation tensor W_pq = omega_pq:
-     *   W = [[0, omega_xy, omega_xz], [-omega_xy, 0, omega_yz], [-omega_xz, -omega_yz, 0]]
-     *   delta m = -W * m (rotation of crystal axes by +W rotates m in crystal frame by -W)
-     *   and O(omega^2) term +0.5 * W^2 * m preserves |m'|=1 to O(omega^2)! */
-    const double wyz = omega_vec[0];
-    const double wxz = omega_vec[1];
-    const double wxy = omega_vec[2];
-    const double mx = m_lab[0], my = m_lab[1], mz = m_lab[2];
-
-    /* Wm = W * m */
-    const double wmx =  wxy * my + wxz * mz;
-    const double wmy = -wxy * mx + wyz * mz;
-    const double wmz = -wxz * mx - wyz * my;
-    /* W2m = W * (W * m) */
-    const double w2mx =  wxy * wmy + wxz * wmz;
-    const double w2my = -wxy * wmx + wyz * wmz;
-    const double w2mz = -wxz * wmx - wyz * wmy;
-
-    const double mp[3] = {
-        mx - wmx + 0.5 * w2mx,
-        my - wmy + 0.5 * w2my,
-        mz - wmz + 0.5 * w2mz,
-    };
-
-    auto eval_aniso_at = [&](const double mv[3], double &e_val, double g[3]) {
-        e_val = 0.0;
-        g[0] = g[1] = g[2] = 0.0;
-        if (mat.has_uniaxial) {
-            const double md = mv[0] * mat.u_axis[0] + mv[1] * mat.u_axis[1] + mv[2] * mat.u_axis[2];
-            const double s2 = 1.0 - md * md;
-            e_val += mat.ku1 * s2 + mat.ku2 * s2 * s2;
-            const double d = -2.0 * (mat.ku1 + 2.0 * mat.ku2 * s2) * md;
-            g[0] += d * mat.u_axis[0];
-            g[1] += d * mat.u_axis[1];
-            g[2] += d * mat.u_axis[2];
-        }
-        if (mat.has_cubic) {
-            const double m1 = mv[0] * mat.c1[0] + mv[1] * mat.c1[1] + mv[2] * mat.c1[2];
-            const double m2 = mv[0] * mat.c2[0] + mv[1] * mat.c2[1] + mv[2] * mat.c2[2];
-            const double m3 = mv[0] * mat.c3[0] + mv[1] * mat.c3[1] + mv[2] * mat.c3[2];
-            const double a1 = m1 * m1, a2 = m2 * m2, a3 = m3 * m3;
-            const double p2 = a1 * a2 + a2 * a3 + a3 * a1;
-            const double p3 = a1 * a2 * a3;
-            e_val += mat.kc1 * p2 + mat.kc2 * p3 + mat.kc3 * p2 * p2;
-            const double c_p2 = 2.0 * (mat.kc1 + 2.0 * mat.kc3 * p2);
-            const double d1 = c_p2 * m1 * (a2 + a3) + 2.0 * mat.kc2 * m1 * a2 * a3;
-            const double d2 = c_p2 * m2 * (a1 + a3) + 2.0 * mat.kc2 * m2 * a1 * a3;
-            const double d3 = c_p2 * m3 * (a1 + a2) + 2.0 * mat.kc2 * m3 * a1 * a2;
-            g[0] += d1 * mat.c1[0] + d2 * mat.c2[0] + d3 * mat.c3[0];
-            g[1] += d1 * mat.c1[1] + d2 * mat.c2[1] + d3 * mat.c3[1];
-            g[2] += d1 * mat.c1[2] + d2 * mat.c2[2] + d3 * mat.c3[2];
-        }
-    };
-
-    double e0 = 0.0, g0[3]{};
-    double ep = 0.0, gp[3]{};
-    eval_aniso_at(m_lab, e0, g0);
-    eval_aniso_at(mp, ep, gp);
-    e_rot_out = ep - e0;
-
-    /* Exact derivative d(ep)/d(w_k) via chain rule d(mp)/d(w_k):
-     *   d(mp)/d(w) = -dW*m + 0.5*(dW*(W*m) + W*(dW*m))
-     * Note sigma_rot_pq = 0.5 * d(e_rot)/d(omega_pq) since W_pq enters both (p,q) and (q,p).
-     * Wait: in Virieux divergence, f_p += d_q(sigma_sym_pq + sigma_rot_pq),
-     * and omega_pq = 0.5*(d_q u_p - d_p u_q), so delta E = sum sigma_rot_pq * (2 * delta omega_pq)
-     * => sigma_rot_pq = 0.5 * d(e_rot)/d(omega_pq)! */
-    const double dmp_dwyz[3] = {
-        0.5 * (wxy * mz - wxz * my),
-        -mz + 0.5 * (wmy * 0.0 + (-wxy * 0.0 + wxz * 0.0) + wmz * 1.0 - wyz * my - wxz * mx),
-        my + 0.5 * (-wmy - wyz * mz)
-    };
-    /* Clean exact chain rule for each k in {wyz, wxz, wxy}: */
-    auto apply_dW = [](int k, const double v[3], double out[3]) {
-        if (k == 0) { /* dW/d(wyz): (1,2)=+1, (2,1)=-1 */
-            out[0] = 0.0; out[1] = v[2]; out[2] = -v[1];
-        } else if (k == 1) { /* dW/d(wxz): (0,2)=+1, (2,0)=-1 */
-            out[0] = v[2]; out[1] = 0.0; out[2] = -v[0];
-        } else { /* dW/d(wxy): (0,1)=+1, (1,0)=-1 */
-            out[0] = v[1]; out[1] = -v[0]; out[2] = 0.0;
-        }
-    };
-    const double wm[3] = {wmx, wmy, wmz};
-    for (int k = 0; k < 3; ++k) {
-        double dWm[3], dW_Wm[3], W_dWm[3];
-        apply_dW(k, m_lab, dWm);
-        apply_dW(k, wm, dW_Wm);
-        W_dWm[0] =  wxy * dWm[1] + wxz * dWm[2];
-        W_dWm[1] = -wxy * dWm[0] + wyz * dWm[2];
-        W_dWm[2] = -wxz * dWm[0] - wyz * dWm[1];
-        double dmp[3] = {
-            -dWm[0] + 0.5 * (dW_Wm[0] + W_dWm[0]),
-            -dWm[1] + 0.5 * (dW_Wm[1] + W_dWm[1]),
-            -dWm[2] + 0.5 * (dW_Wm[2] + W_dWm[2]),
-        };
-        const double de_dw = gp[0] * dmp[0] + gp[1] * dmp[1] + gp[2] * dmp[2];
-        sig_rot_out[k] = 0.5 * de_dw;
+    if (!mat.include_rotation) {
+        e_rot_out = 0.0;
+        for (int j = 0; j < 3; ++j) sig_rot_out[j] = de_dm_out[j] = 0.0;
+        return;
     }
-    (void)dmp_dwyz;
-
-    /* Exact derivative d(e_rot)/d(m_lab) = (I - W + 0.5*W^2)^T * gp - g0
-     * Since W^T = -W, (I - W + 0.5*W^2)^T = I + W + 0.5*W^2! */
-    const double wgp[3] = {
-         wxy * gp[1] + wxz * gp[2],
-        -wxy * gp[0] + wyz * gp[2],
-        -wxz * gp[0] - wyz * gp[1],
-    };
-    const double w2gp[3] = {
-         wxy * wgp[1] + wxz * wgp[2],
-        -wxy * wgp[0] + wyz * wgp[2],
-        -wxz * wgp[0] - wyz * wgp[1],
-    };
-    de_dm_out[0] = (gp[0] + wgp[0] + 0.5 * w2gp[0]) - g0[0];
-    de_dm_out[1] = (gp[1] + wgp[1] + 0.5 * w2gp[1]) - g0[1];
-    de_dm_out[2] = (gp[2] + wgp[2] + 0.5 * w2gp[2]) - g0[2];
+    mel::rotational_mel(mat, m_lab, omega_vec, e_rot_out, sig_rot_out, de_dm_out);
 }
 
 /* L-stable scalar BDF2 / BDF1 viscoelastic free-surface closure (03:483-484). */

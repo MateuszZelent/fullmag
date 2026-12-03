@@ -1323,7 +1323,7 @@ def _render_stages(
             relax_mech_solver = _override_string(
                 stage_override, "mechanical_solver", study.mechanical_solver
             ) or study.mechanical_solver
-            if relax_mechanics != "none":
+            if relax_mechanics is not None:
                 call_parts.append(f"mechanics={_py_repr(relax_mechanics)}")
                 if relax_elastic_rtol is not None and relax_elastic_rtol != 1e-10:
                     call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
@@ -1407,7 +1407,7 @@ def _render_stages(
             )
             run_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
             run_mech_dt = _override_number(stage_override, "mechanical_dt", study.mechanical_dt)
-            if run_mechanics != "none":
+            if run_mechanics is not None:
                 run_parts.append(f"mechanics={_py_repr(run_mechanics)}")
                 if run_mechanics == "quasistatic" and run_elastic_rtol is not None and run_elastic_rtol != 1e-10:
                     run_parts.append(f"elastic_rtol={_py_float_roundtrip(run_elastic_rtol)}")
@@ -3167,7 +3167,7 @@ def emit_stages(
                     ("field_refresh", CallStmt(callee="fm.FieldRefreshPolicy", kwargs=(("demag_interval_s", r_demag_iv),), meta=meta))
                 )
             mechanics = stage.get("mechanics")
-            if isinstance(mechanics, str) and mechanics and mechanics != "none":
+            if isinstance(mechanics, str) and mechanics:
                 r_kwargs.append(("mechanics", mechanics))
             r_el_rtol = _number_or_none(stage.get("elastic_rtol"))
             if r_el_rtol is not None and is_study:
@@ -3234,7 +3234,7 @@ def emit_stages(
                 run_kwargs.append(("stage_id", stage_id))
             run_kwargs.append(("until", until))
             mechanics = stage.get("mechanics")
-            if isinstance(mechanics, str) and mechanics and mechanics != "none":
+            if isinstance(mechanics, str) and mechanics:
                 run_kwargs.append(("mechanics", mechanics))
             mech_scheme = _text_value(stage.get("mechanical_scheme"))
             if mech_scheme and mech_scheme != "auto":
@@ -3548,7 +3548,7 @@ def _scene_relax_stage_kwargs(
         _relax_stage_timestep_kwargs(stage, solver if _scene_relax_uses_llg(stage) else {})
     )
     relax_mechanics = _text_value(stage.get("mechanics"))
-    if relax_mechanics and relax_mechanics != "none":
+    if relax_mechanics:
         kwargs["mechanics"] = relax_mechanics
     relax_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
     if relax_elastic_rtol is not None:
@@ -3646,7 +3646,7 @@ def _render_scene_stage_bootstrap(
         solver_lines = [solver_call] if solver_call is not None else []
         kwargs = {"until": until_seconds, **stage_id_arg}
         run_mechanics = _text_value(stage.get("mechanics"))
-        if run_mechanics and run_mechanics != "none":
+        if run_mechanics:
             kwargs["mechanics"] = run_mechanics
         run_mech_scheme = _text_value(stage.get("mechanical_scheme"))
         if run_mech_scheme and run_mech_scheme != "auto":

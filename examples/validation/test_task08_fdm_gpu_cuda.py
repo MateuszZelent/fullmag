@@ -666,6 +666,7 @@ def _build_multilayer_yig_ggg_relax_ir(
     ir["study"]["sampling"]["outputs"] = [
         {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
         {"kind": "field", "name": "eps", "every_seconds": 1.0e-12},
+        {"kind": "field", "name": "u", "every_seconds": 1.0e-12},
     ]
     return ir
 
@@ -857,6 +858,11 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     eps_ml_gpu = field_array(load_latest_field(out_ml_gpu, "eps"))
     ml_diff = rel_l2_diff(eps_ml_gpu, eps_ml_cpu)
     assert ml_diff < 1.0e-6, f"Multilayer YIG/GGG CPU<->GPU rel diff={ml_diff:.3e} >= 1e-6"
+    # Displacement includes both passive solids; the magnetic overlap table only covers YIG.
+    u_ml_cpu = field_array(load_latest_field(out_ml_cpu, "u")).reshape(-1, 3)
+    u_ml_gpu = field_array(load_latest_field(out_ml_gpu, "u")).reshape(-1, 3)
+    assert u_ml_gpu.shape == u_ml_cpu.shape == (eps_ml_cpu.size // 6, 3)
+    assert rel_l2_diff(u_ml_gpu, u_ml_cpu) < 1.0e-6
 
     # 3C: GeometricMG with Omega_air void (non-box disk) + high-AR (AR=10) high-nu (nu=0.42) stress test!
     ir_gmg_cpu = _build_void_gmg_relax_ir(device="cpu")
@@ -932,6 +938,14 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
         or "memory" in out_oom.lower()
         or "cudss" in out_oom.lower()
     ), f"Expected explicit VRAM/budget/cuDSS error message, got:\n{out_oom}"
+
+    ir_auto = _build_free_cube_relax_ir(device="gpu", m0=(1.0, 0.0, 0.0), mech_solver="auto")
+    _, out_auto = expect_run_ok("auto_budget_gmg", ir_auto, until=1.0e-11,
+                                extra_env={"FULLMAG_FDM_MECH_CUDSS_MAX_VRAM_BYTES": "1024"})
+    receipt = assert_strict_gpu_residency("auto_budget_gmg", out_auto, required_bit=BIT_MECH_ITERATIVE)
+    assert int(receipt["executed_device_operator_mask"]) & BIT_MECH_DIRECT == 0
+    eps_auto = field_array(load_latest_field(out_auto, "eps"))
+    assert abs(float(np.mean(eps_auto[:, 0])) - 2.0e-5) < 1.0e-11
 
     # 3F: FP32 (`precision="single"`) `verlet_3p5d_fp32.cu` parity vs FP64
     ir_fp64 = _build_coupled_dp45_ir(device="gpu", precision="double")
@@ -1370,7 +1384,128 @@ def test_group4_fix_round1_physics_solvers_and_fail_closed() -> None:
     )
 
 
+def native_bath_ir(device: str, enabled: bool = True, *, temperature: float = 300.,
+                   normal_only: bool = False, scheme: str = "verlet") -> dict[str, Any]:
+    fm.reset()
+    study = fm.study("kv_stochastic_admission")
+    study.engine("fdm")
+    study.device(device, precision="double")
+    study.mode("strict")
+    a = 1e-8
+    study.cell(a,a,a)
+    film = study.geometry(fm.Box(4*a,4*a,4*a), name="film", object_id="film")
+    film.Ms, film.Aex, film.alpha = 1.4e5, 3.7e-12, 0.05
+    film.m = fm.texture.uniform(1,0,0)
+    viscosity = np.diag([0.01, 0.01, 0.01, 0., 0., 0.]) if normal_only else np.eye(6)*0.01
+    film.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107e9, C44=76e9, rho=5170.,
+        thermal_bath=enabled, damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(viscosity)))
+    film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0., B2=0.,
+        include_rotation=False, anisotropy_reference="clamped")
+    study.exchange()
+    study.disable_demag()
+    study.thermal_noise(temperature=temperature, seed=42)
+    study.solver(integrator="heun", fix_dt=1e-13)
+    study.stages.add_run(1e-13, mechanics="elastodynamics", mechanical_scheme=scheme, mechanical_dt=1e-13)
+    return study.to_ir(stage_index=0, include_geometry_assets=False)
+
+
+def test_thermal_kelvin_voigt_gpu_capability() -> None:
+    rc, _, _, output = run_problem_direct(native_bath_ir("gpu"), until=1e-13)
+    assert rc != 0 and "fdm_native_kelvin_voigt_thermal_noise_unsupported" in output, output
+
+
+def test_v2_prescribed_field_and_energy_gpu() -> None:
+    from test_task07_fdm_cpu_reference import check_v2_prescribed_bilayer, check_v2_prescribed_field_and_energy
+
+    for precision in ("single", "double"):
+        check_v2_prescribed_field_and_energy("gpu", precision)
+        check_v2_prescribed_bilayer("gpu", precision, compare_scalar_only=True)
+
+
+def test_heun_subcycle_magnetic_backaction() -> None:
+    """One accepted Heun step of a longitudinal period-two magnetostrictive mode."""
+    from fullmag.init import SampledMagnetization
+
+    n = 16
+    h, rho, c11 = 1.0e-8, 5000.0, 1.0e11
+    b1, ms, gamma, bz = 2.0e8, 8.0e5, 2.211e5, 3.0
+    dt, substeps = 1.0e-12, 4
+    mu0 = 4.0e-7 * math.pi
+    c = math.sqrt(0.5)
+
+    fm.reset()
+    s = fm.study("t8_heun_subcycle_backaction")
+    s.engine("fdm")
+    s.device("gpu", precision="double")
+    s.mode("strict")
+    s.cell(h, h, h)
+    s.pbc(x=True, y=True, z=True)
+    cube = s.geometry(fm.Box(n * h, n * h, n * h), name="cube", object_id="cube")
+    cube.Ms = ms
+    cube.Aex = 1.3e-11
+    cube.alpha = 0.0
+    cube.m = SampledMagnetization([(c, c if i % 2 == 0 else -c, 0.0) for i in range(n**3)])
+    cube.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=0.0, C44=c11 / 2, rho=rho)
+    cube.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=b1, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+    )
+    s.disable_exchange()
+    s.disable_demag()
+    s.b_ext(0.0, 0.0, bz)
+    s.solver(integrator="heun", fix_dt=dt, gamma=gamma)
+    s.stages.add_run(dt, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=dt / substeps)
+    ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": dt}]
+
+    # The normalized Euler predictor rotates both planar spins through phi.
+    # Its normalized chord at fraction f has angle a measured from that spin's m0.
+    q = dt * gamma * bz / mu0
+    phi = math.atan(q)
+    # With eps_xx alternating +e,-e the face stress divergence gives
+    # rho*h^2*e'' = -4*C11*e + 2*B1*sin(2*a). Integrate this single mode
+    # with kick-drift-kick using times alone, independent of all solver buffers.
+    dt_m = dt / substeps
+    strain = velocity = acceleration = 0.0
+    for k in range(1, substeps + 1):
+        f = k / substeps
+        angle = math.atan2(f * math.sin(phi), 1.0 - f + f * math.cos(phi))
+        velocity += 0.5 * dt_m * acceleration
+        strain += dt_m * velocity
+        acceleration = (-4.0 * c11 * strain + 2.0 * b1 * math.sin(2.0 * angle)) / (rho * h**2)
+        velocity += 0.5 * dt_m * acceleration
+
+    # At the predictor eps_xx changes Hx by -2*B1*strain*px/(mu0*Ms).
+    # The opposite sublattice reverses both strain and px*py, so the accepted
+    # normalized Heun spin has the same out-of-plane component on every cell.
+    px, py = math.cos(math.pi / 4 + phi), math.sin(math.pi / 4 + phi)
+    x = c - 0.5 * q * (c + py)
+    y = c + 0.5 * q * (c + px)
+    z = -dt * gamma * b1 * strain * px * py / (mu0 * ms)
+    expected_mz = z / math.sqrt(x * x + y * y + z * z)
+
+    summary, out = expect_run_ok("heun_subcycle_backaction", ir, until=dt)
+    assert summary["final_step"] == 1, summary
+    assert_strict_gpu_residency("heun_subcycle_backaction", out, required_bit=BIT_ELASTO_VERLET)
+    snapshot = load_latest_field(out, "m")
+    assert snapshot["step"] == 1 and math.isclose(snapshot["time"], dt, rel_tol=1.0e-12)
+    mz = field_array(snapshot).reshape(n, n, n, 3)[..., 2]
+    np.testing.assert_allclose(mz, expected_mz, rtol=0.0, atol=1.0e-8)
+    print(f"[Heun subcycles] expected mz={expected_mz:.12e}, max error={np.max(abs(mz - expected_mz)):.3e}")
+
+
+def test_weak_rigid_curvature_gpu() -> None:
+    from test_task07_fdm_cpu_reference import check_weak_rigid_curvature
+
+    check_weak_rigid_curvature("gpu", run_problem_direct)
+
+
 def main() -> int:
+    from test_task07_fdm_cpu_reference import check_coupled_rotated_dmi_scalars
+    check_coupled_rotated_dmi_scalars("gpu", run_problem_direct)
+    test_heun_subcycle_magnetic_backaction()
+    test_weak_rigid_curvature_gpu()
+    test_thermal_kelvin_voigt_gpu_capability()
+    test_v2_prescribed_field_and_energy_gpu()
     test_group1_thin_bilayer_imex_z()
     test_group2_dp45_parity_receipt_checkpoint_p01_signflip()
     test_group3_quasistatic_solvers_vram_oom_and_fp32()

@@ -2,10 +2,42 @@ import type { SceneResource } from "@/kernel/api/apiTypes";
 
 type SceneObject = NonNullable<SceneResource["objects"]>[number];
 
-export type SceneObjectPresentationRole = "antenna" | "magnet" | "conductor" | "electrode" | "auxiliary";
+export type SceneObjectPresentationRole =
+  | "antenna"
+  | "magnet"
+  | "conductor"
+  | "electrode"
+  | "solid"
+  | "auxiliary";
 
 export function isTransportConductorRole(role: unknown): role is "conductor" | "electrode" {
   return role === "conductor" || role === "electrode";
+}
+
+export function isElasticSolidRole(role: unknown): role is "solid" {
+  return typeof role === "string" && role.trim().toLowerCase() === "solid";
+}
+
+export function isMagneticRole(role: unknown): boolean {
+  if (role == null || (typeof role === "string" && role.trim() === "")) {
+    return true;
+  }
+  if (typeof role !== "string") return false;
+  const normalized = role.trim().toLowerCase();
+  return (
+    normalized !== "solid" &&
+    normalized !== "conductor" &&
+    normalized !== "electrode" &&
+    normalized !== "auxiliary" &&
+    normalized !== "spacer_dielectric" &&
+    normalized !== "antenna"
+  );
+}
+
+export function resolveObjectMagneticModel(
+  role: string | null | undefined,
+): "magnetic" | "nonmagnetic" {
+  return isMagneticRole(role) ? "magnetic" : "nonmagnetic";
 }
 
 export function allowsObjectMagneticControls(object: SceneObject | null | undefined): boolean {

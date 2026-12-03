@@ -958,6 +958,11 @@ scientific domain partition is defined in physics note 0100 section 8.3.
 
 ### Multi-domain magnetoelasticity & coupled magnon-phonon (`G1`–`G8` Qualification)
 
+The coupled frequency-response rows below apply to the native study runner.
+The accepted FEM worker publishes magnetic matrix-free FMR bundles. An attempt
+to submit a mechanical spectrum to that worker returns
+`accepted_coupled_driven_artifacts_unsupported` during preflight.
+
 Qualified in FP64 (`double`) across all 4 execution lanes (`fdm_cpu_reference`,
 `fdm_cpu_native_hpc`, `fdm_gpu_cuda`, `fem_cpu_native`, `fem_native_gpu`) and
 4-rank MPI batch execution. Full measured metrics, analytical oracles, `.zarr`

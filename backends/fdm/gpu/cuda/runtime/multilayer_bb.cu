@@ -3,6 +3,7 @@
 #include "context.hpp"
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "kernels.hpp"
+#include "../interactions/prescribed_mel.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <algorithm>
@@ -348,11 +349,12 @@ bool context_multilayer_bb(Context &ctx, uint32_t op, double lambda,
 
 namespace {
 
-constexpr int SCALAR_CHANNELS = 15;
+constexpr int MEL_ENERGY = 15;
+constexpr int SCALAR_CHANNELS = MEL_ENERGY + 1;
 constexpr uint64_t SCALAR_MAX_BLOCKS = 1024;
 
 __device__ __forceinline__ bool scalar_channel_is_max(int k) {
-    return k >= 11;
+    return k >= 11 && k <= 14;
 }
 
 template <typename Scalar>
@@ -425,6 +427,9 @@ __global__ void multilayer_layer_scalars_kernel(
         }
         const V m = read_vec_f64<Scalar>(l.m, i);
         const V h_eff = read_vec_f64<Scalar>(l.tmp, i);
+        if (l.prescribed_mel.coefficients) {
+            v[MEL_ENERGY] += vol * prescribed_mel_density(l.prescribed_mel, i, m.x, m.y, m.z);
+        }
 
         if (enable_exchange) {
             v[0] += -0.5 * w * dot(m, read_vec_f64<Scalar>(l.h_ex, i));
@@ -859,7 +864,8 @@ bool context_prepare_multilayer_scalar_workspace(
 bool context_snapshot_multilayer_scalars_v1(
     Context &ctx,
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
-    uint32_t layer_count)
+    uint32_t layer_count,
+    double *out_e_mel)
 {
     if (out_layers == nullptr || layer_count == 0) {
         ctx.last_error = "multilayer scalar snapshot requires a non-empty output buffer";
@@ -1192,7 +1198,8 @@ bool context_snapshot_multilayer_scalars_v1(
         dst.e_ani = row[3];
         dst.e_rotated_dmi = row[5];
         dst.e_dmi = row[4] + row[5];
-        dst.e_total = dst.e_ex + dst.e_demag + dst.e_ext + dst.e_ani + dst.e_dmi;
+        dst.e_total = dst.e_ex + dst.e_demag + dst.e_ext + dst.e_ani + dst.e_dmi + row[MEL_ENERGY];
+        if (out_e_mel) out_e_mel[li] = row[MEL_ENERGY];
         dst.mx = row[6] * inv_n;
         dst.my = row[7] * inv_n;
         dst.mz = row[8] * inv_n;

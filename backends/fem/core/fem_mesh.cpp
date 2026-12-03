@@ -489,13 +489,44 @@ bool import_mesh_descriptor(
     return true;
 }
 
+bool is_elastic_only_plan(const fullmag_fem_plan_desc &p, bool rotated_dmi)
+{
+    // Rust attaches mechanics after creating the context. The base ABI carries
+    // the empty magnetic state/material and no magnetic operators or drives.
+    // Gamma and the precession policy retain their usual defaults.
+    const bool no_magnetic_material =
+        p.material.saturation_magnetisation == 0.0 && p.material.exchange_stiffness == 0.0 &&
+        p.material.damping == 0.0 && p.ms_field_len == 0u && p.ms_element_field_len == 0u &&
+        p.a_field_len == 0u && p.a_element_field_len == 0u && p.alpha_field_len == 0u;
+    const bool no_local_interactions =
+        p.has_uniaxial_anisotropy == 0 && p.has_cubic_anisotropy == 0 &&
+        p.ku_field_len == 0u && p.ku2_field_len == 0u && p.kc1_field_len == 0u &&
+        p.kc2_field_len == 0u && p.kc3_field_len == 0u &&
+        p.anisotropy_axis_x_field_len == 0u && p.anisotropy_axis_y_field_len == 0u &&
+        p.anisotropy_axis_z_field_len == 0u && !rotated_dmi && p.has_interfacial_dmi == 0 &&
+        p.has_bulk_dmi == 0 && p.dind_field_len == 0u && p.dbulk_field_len == 0u;
+    return p.initial_magnetization_len == 0u && no_magnetic_material && no_local_interactions &&
+        p.enable_exchange == 0 && p.enable_demag == 0 && p.has_magnetoelastic == 0 && p.mel_strain_len == 0u &&
+        p.has_external_field == 0 && p.regional_field_drive_count == 0u &&
+        p.has_oersted_cylinder == 0 && p.oersted_field_len == 0u && p.temperature == 0.0 &&
+        p.has_zhang_li_stt == 0 && p.has_slonczewski_stt == 0 && p.has_prescribed_sot == 0 &&
+        p.stt_active_node_mask_len == 0u && p.stt_active_element_mask_len == 0u &&
+        p.sot_active_node_mask_len == 0u &&
+        p.frozen_mask_len == 0u && p.frozen_reference_len == 0u;
+}
+
 bool validate_mixed_body_certificate_v2(
     const fullmag_fem_plan_desc &plan,
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
     std::string &error,
-    const std::unordered_set<uint32_t> *non_magnetic_solid_markers)
+    const std::unordered_set<uint32_t> *non_magnetic_solid_markers,
+    bool rotated_dmi)
 {
     error.clear();
+    if (certificate == nullptr && is_elastic_only_plan(plan, rotated_dmi)) {
+        // Positive cell markers select elastic materials, with no magnetic owners.
+        return validate_mesh_topology(plan.mesh, error);
+    }
     FemMeshRuntimeState mesh;
     if (!import_mesh_descriptor(plan.mesh, mesh, error)) {
         return false;
@@ -794,13 +825,14 @@ bool validate_supported_physics_topology(
         return true;
     }
 
-    // v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // Mechanical solids support Prism6 (MITC6/ANS + EAS-1) and Hex8 (B-bar)
     // and mixed mechanical/airbox topologies (Tet4/Prism6/Hex8 mechanical + Pyramid5/Tet4 air,
     // strictly forbidding Pyramid5 inside non-air regions) in double precision on CPU and CUDA GPU.
     const std::string mfem_device_early =
         plan.mfem_device_string != nullptr ? plan.mfem_device_string : "";
-    if (plan.has_magnetoelastic != 0 &&
-        (mfem_device_early == "cpu" || mfem_device_early == "cuda")) {
+    const bool mechanical_plan = plan.has_magnetoelastic != 0 ||
+        is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled);
+    if (mechanical_plan && (mfem_device_early == "cpu" || mfem_device_early == "cuda")) {
         const bool all_valid_cells = !ctx.mesh.cell_types.empty() &&
             std::all_of(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), [](uint32_t t) {
                 return t == FULLMAG_FEM_CELL_TET4 || t == FULLMAG_FEM_CELL_PRISM6 ||

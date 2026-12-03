@@ -317,7 +317,12 @@ def export_builder_draft(
                 material_metadata.get("inactive_dmi", {}).pop(magnet.name, None)
                 material_metadata.get("active_dmi_without_coefficient", {}).pop(magnet.name, None)
         restore_inactive_material_dmi(material_metadata, draft["geometries"])
-        draft["material_assets"] = reconcile_material_assets(material_metadata, draft["geometries"])
+        draft["material_assets"] = reconcile_material_assets(
+            material_metadata,
+            draft["geometries"],
+            elasticity_modules=draft.get("elasticity_modules"),
+            magnetoelastic_modules=draft.get("magnetoelastic_modules"),
+        )
     fem_domain_mesh = _export_fem_domain_mesh_reference(
         base_problem,
         source_root=source_root,

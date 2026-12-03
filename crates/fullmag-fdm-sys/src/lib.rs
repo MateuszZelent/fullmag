@@ -22,6 +22,7 @@ pub const FULLMAG_FDM_CAPABILITY_FROZEN_SPINS_V1: u64 = 1_u64 << 0;
 pub const FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1: u64 = 1_u64 << 1;
 pub const FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1: u64 = 1_u64 << 2;
 pub const FULLMAG_FDM_ELASTODYNAMICS_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY: u8 = 0x80;
 pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;
 pub const FULLMAG_FDM_PLAN_DESC_ABI_V2: u32 = 2;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1: u32 = 1;
@@ -2765,6 +2766,13 @@ extern "C" {
         layer_count: u32,
     ) -> i32;
 
+    pub fn fullmag_fdm_multilayer_snapshot_scalars_v2(
+        handle: *mut fullmag_fdm_backend,
+        out_layers: *mut fullmag_fdm_multilayer_layer_scalars_v1,
+        layer_count: u32,
+        out_e_mel: *mut f64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_single_layer_bb_v1(
         handle: *mut fullmag_fdm_backend, op: u32, lambda: f64,
         out_scalars: *mut f64, scalar_count: u64,
@@ -3137,6 +3145,7 @@ pub const FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL: u32 = 6;
 pub const FULLMAG_FDM_MECH_FIELD_OMEGA_ROT: u32 = 7;
 pub const FULLMAG_FDM_MECH_FIELD_SIGMA_ROT: u32 = 8;
 pub const FULLMAG_FDM_MECH_FIELD_H_MEL: u32 = 9;
+pub const FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE: u32 = 10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -3272,7 +3281,33 @@ pub struct fullmag_fdm_elastodynamics_ext_desc_v1 {
     pub drive_cell_entries: *const fullmag_fdm_drive_cell_entry_v1,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_magnetic_sample_v1 {
+    pub cell_weight: f64,
+    pub ms: f64,
+    pub ku1: f64,
+    pub u_axis: [f64; 3],
+    pub kc1: f64,
+    pub c1: [f64; 3],
+    pub c2: [f64; 3],
+    pub c3: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
+    pub base: fullmag_fdm_elastodynamics_ext_desc_v1,
+    pub sample_count: u64,
+    pub cell_offsets: *const u32,
+    pub samples: *const fullmag_fdm_magnetic_sample_v1,
+}
+
+
 extern "C" {
+    pub fn fullmag_fdm_context_set_prescribed_mel_v2(
+        handle: *mut fullmag_fdm_backend, layer: u32, coefficients: *const f64, count: u64,
+    ) -> i32;
     pub fn fullmag_fdm_context_bind_elastodynamics_ext_v1(
         handle: *mut fullmag_fdm_backend,
         desc: *const fullmag_fdm_elastodynamics_desc_v1,
@@ -3321,6 +3356,13 @@ extern "C" {
         m_mech_aos: *const f64,
         time_s: f64,
         out_rel_residual: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        m_mech_aos: *const f64,
+        time_s: f64,
+        out_rel_residual: *mut f64,
+        out_error: *mut *const c_char,
     ) -> i32;
     pub fn fullmag_fdm_cpu_hpc_advance_stage_v1(
         handle: *mut fullmag_fdm_cpu_hpc_backend,
@@ -3406,6 +3448,25 @@ extern "C" {
     pub fn fullmag_fdm_solve_harmonic_balance_3d_v1(
         desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
         out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        out_u_cell_re_im: *mut f64,
+        u_double_count: u64,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        out_u_cell_re_im: *mut f64,
+        u_double_count: u64,
+        out_strain: *mut f64,
+        out_stress: *mut f64,
+        tensor_double_count: u64,
         err_buf: *mut c_char,
         err_cap: u64,
     ) -> i32;
@@ -3556,6 +3617,37 @@ pub struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+    pub base: fullmag_fdm_harmonic_balance_3d_desc_v1,
+    pub out_susceptibility: *mut f64,
+    pub susceptibility_double_count: u64,
+}
+
+impl fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+    /// Advertise the v1 prefix alone when the optional susceptibility output is empty.
+    pub fn with_output(
+        mut base: fullmag_fdm_harmonic_balance_3d_desc_v1,
+        output: &mut [[f64; 22]],
+    ) -> Self {
+        base.struct_size = if output.is_empty() {
+            std::mem::size_of::<fullmag_fdm_harmonic_balance_3d_desc_v1>()
+        } else {
+            std::mem::size_of::<Self>()
+        } as u32;
+        Self {
+            base,
+            out_susceptibility: if output.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                output.as_mut_ptr().cast()
+            },
+            susceptibility_double_count: 22 * output.len() as u64,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct fullmag_fdm_harmonic_balance_3d_result_v1 {
     pub abi_version: u32,
     pub struct_size: u32,
@@ -3582,6 +3674,28 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use super::*;
+
+    #[test]
+    fn susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests() {
+        use std::mem::{offset_of, size_of};
+        type Base = fullmag_fdm_harmonic_balance_3d_desc_v1;
+        type Extended = fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1;
+        assert_eq!(offset_of!(Extended, base), 0);
+        assert_eq!(offset_of!(Extended, out_susceptibility), size_of::<Base>());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((size_of::<Base>(), size_of::<Extended>()), (296, 312));
+        // This C descriptor contains only raw pointers and numeric values.
+        let base: Base = unsafe { std::mem::zeroed() };
+        let legacy = Extended::with_output(base, &mut []);
+        assert_eq!(legacy.base.struct_size as usize, size_of::<Base>());
+        assert!(legacy.out_susceptibility.is_null());
+        assert_eq!(legacy.susceptibility_double_count, 0);
+        let mut points = [[0.0; 22]; 2];
+        let extended = Extended::with_output(base, &mut points);
+        assert_eq!(extended.base.struct_size as usize, size_of::<Extended>());
+        assert_eq!(extended.out_susceptibility, points.as_mut_ptr().cast::<f64>());
+        assert_eq!(extended.susceptibility_double_count, 44);
+    }
 
     #[test]
     fn stats_policy_v1_has_frozen_layout_and_ffi_symbol() {
@@ -4756,6 +4870,9 @@ mod tests {
             *mut fullmag_fdm_multilayer_layer_scalars_v1,
             u32,
         ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v1;
+        let _with_mel: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend, *mut fullmag_fdm_multilayer_layer_scalars_v1, u32, *mut f64,
+        ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v2;
     }
 
     #[test]

@@ -34,6 +34,7 @@
 #include "core/fem_elastic_material_bond.hpp"
 #include "core/fem_mechanical_mesh.hpp"
 #include "fullmag_fem.h"
+#include "fullmag_coupled_susceptibility.hpp"
 
 #include <array>
 #include <complex>
@@ -148,7 +149,7 @@ Mat3 evaluate_d2_e_mel_dm2(
     const Vec3 &theta0);
 
 /// Exact 3x3 symmetric Hessian d^2(e_ani) / dm^2 and -d(e_ani)/dm at m0 [J/m^3]
-/// for uniaxial (Ku1, Ku2) and cubic (Kc1) magnetocrystalline anisotropy.
+/// for uniaxial (Ku1, Ku2) and cubic (Kc1, Kc2, Kc3) magnetocrystalline anisotropy.
 void evaluate_magnetic_anisotropy_field_and_hessian(
     const ElasticRegionMaterial &mat,
     const Vec3 &m0,
@@ -174,6 +175,7 @@ struct CongruenceScales {
 ///   4-block state: z = [q (N_q), phi (N_phi), u (N_u), v (N_u)]
 ///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), u (N_u)], N_aug = N_q + N_phi + N_u.
 struct CoupledMagnonPolaronPencil {
+    fullmag::spectral::CartesianMagneticProbes uniform_rf;
     int n_q = 0;   // 2 * n_fm_reduced
     int n_phi = 0; // n_phi_reduced (0 when demag disabled)
     int n_u = 0;   // free mechanical DOFs (essential Dirichlet BCs eliminated)
@@ -219,7 +221,11 @@ struct CoupledMagnonPolaronPencil {
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
     std::vector<int> full_u_dof_to_free;       // [n_mech_vdofs] -> free u index or -1
-    std::vector<int> free_u_dof_to_full;       // [n_u] -> full mech vdof
+    std::vector<std::vector<double>> free_rigid_rotations; // analytic Gamma rotations of an unconstrained elastic body
+    Complex displacement_envelope_at(const std::vector<Complex> &reduced, size_t full_dof) const {
+        const int index = full_u_dof_to_free[full_dof];
+        return index >= 0 ? reduced[static_cast<size_t>(index)] : Complex{};
+    }
     std::vector<NodalTangentFrame> tangent_frames; // [n_parent_nodes]
     double fm_volume_m3 = 0.0;
     double ms_ref_a_m = 140.0e3;
@@ -310,6 +316,18 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     const std::vector<Complex> &f_q_drive,
     const std::vector<Complex> &f_u_drive);
 
+// Columns are contiguous in cuDSS column-major layout. Column zero carries
+// the authored magnetic/acoustic load; columns 1:3 carry unit magnetic fields.
+std::vector<Complex> scaled_driven_rhs_columns(
+    const CoupledMagnonPolaronPencil &pencil, const std::vector<Complex> &f_q,
+    const std::vector<Complex> &f_u, bool susceptibility);
+
+bool certify_driven_column(
+    const CoupledMagnonPolaronPencil &pencil, double omega, const Complex *solution,
+    size_t column, const std::vector<Complex> &f_q, const std::vector<Complex> &f_u,
+    double residual_tol, double *susceptibility_record, UnscaledDrivenResponsePoint &authored,
+    std::string &error);
+
 /// Dimensionally homogeneous branch-tracking inner product <Psi_a, Psi_b>_{M_track(omega_ref)} [J]
 /// (02 §6.3 L1400 & 04 §3.4.5 L728):
 ///   M_track(omega_ref) = diag(omega_ref * M_G_qq, 0, omega_ref^2 * M_uu).
@@ -326,6 +344,27 @@ BranchTrackingMetrics evaluate_m_track_overlap(
     const UnscaledModeCertification &mode_a,
     const UnscaledModeCertification &mode_b);
 
+/// Retain neighboring sector inner products on the reduced spaces; the sweep
+/// can then use one reference frequency for every pair without storing all modes.
+class MTrackSweep {
+public:
+    bool append(const CoupledMagnonPolaronPencil &, const std::vector<UnscaledModeCertification> &,
+                size_t valid_mode_count, std::string &error);
+    bool finish(double fixed_reference, std::vector<std::vector<uint32_t>> &branch_ids,
+                double &omega_ref_rad_s, std::string &error) const;
+private:
+    struct PhysicalMode { std::vector<Complex> q, u; };
+    struct Sample {
+        std::vector<std::array<double, 2>> previous_norms, current_norms;
+        std::vector<std::array<Complex, 2>> products;
+    };
+    std::vector<int> q_map_, u_map_;
+    std::vector<PhysicalMode> previous_;
+    std::vector<Sample> samples_;
+    uint64_t mode_count_ = 0;
+    double mean_omega_ = 0.0;
+};
+
 /// Track continuous branches across consecutive k-points using M_track(omega_ref).
 /// Returns permutation branch_ids[k_idx][mode_idx].
 std::vector<std::vector<int>> track_branches_m_track(
@@ -333,8 +372,19 @@ std::vector<std::vector<int>> track_branches_m_track(
     const std::vector<std::vector<UnscaledModeCertification>> &modes_per_k,
     double omega_ref_rad_s);
 
+/// Volume means on the mechanical submesh. Rows are engineering Voigt components;
+/// columns use the certified solver's reduced, periodic, unconstrained DOFs.
+struct HarmonicElementOperators {
+    bool need_stress = false;
+    ComplexCsrMatrix strain_u;
+    ComplexCsrMatrix magnetic_stress_q;
+    std::vector<size_t> material_index;
+};
+
 /// 3D coupled FEM assembly descriptor.
 struct MagnonPolaron3DAssemblyOptions {
+    bool assemble_uniform_rf = false;
+    HarmonicElementOperators *harmonic_elements = nullptr;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
     double alpha_uniform = 0.0;
@@ -361,6 +411,9 @@ struct MagnonPolaron3DAssemblyOptions {
     std::vector<double> nodal_ms;
     std::vector<double> nodal_aex;
     std::vector<double> nodal_alpha;
+    std::array<std::vector<double>, 2> nodal_ku; // Ku1, Ku2 [J/m³].
+    std::array<std::vector<double>, 3> nodal_easy_axis; // Unit vectors in lab coordinates.
+    std::array<std::vector<double>, 3> nodal_kc; // Optional parent-node Kc1, Kc2, Kc3 in J/m³.
     // Static equilibrium H_demag0 [A/m] (optional, SoA 3*N_nodes)
     std::vector<double> h_demag0_soa;
 };
@@ -384,9 +437,7 @@ bool assemble_coupled_magnon_polaron_3d(
 /// Assemble RF magnetic drive f_q^drive [J] and mechanical harmonic traction / body force drive
 /// f_u^drive [N] into reduced/free DOF ordering matching an assembled CoupledMagnonPolaronPencil.
 bool assemble_coupled_driven_rhs_3d(
-    const FemMeshRuntimeState &parent_mesh_state,
     const MechanicalSubMeshSpace &mech_space,
-    const std::vector<ElasticRegionMaterial> &materials,
     const CoupledMagnonPolaronPencil &pencil,
     const std::array<Complex, 3> &h_rf_a_m,
     const std::vector<fullmag_fem_acoustic_drive_desc_v1> &acoustic_drives,
@@ -425,7 +476,6 @@ struct Waveguide2p5DTemplate {
     ComplexCsrMatrix D_qq;
     ComplexCsrMatrix M_G_qq;
     std::vector<int> full_u_dof_to_free;
-    std::vector<int> free_u_dof_to_full;
     std::vector<NodalTangentFrame> tangent_frames;
 
     /// Materialize the congruently-scaled CoupledMagnonPolaronPencil at wavenumber k_z [rad/m].

@@ -372,10 +372,6 @@ def find_binary(name: str, env_key: str) -> str:
     raise RuntimeError(f"Could not locate executable {name}")
 
 
-FULLMAG_BIN = find_binary("fullmag-bin", "FULLMAG_BIN")
-FULLMAG_API_BIN = find_binary("fullmag-api", "FULLMAG_API_BIN")
-
-
 def _extract_json(text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
@@ -400,7 +396,7 @@ def run_ir_direct(
     if env_overrides:
         env.update(env_overrides)
     cmd = [
-        FULLMAG_BIN,
+        find_binary("fullmag-bin", "FULLMAG_BIN"),
         "run-problem-json-direct",
         str(ir_path),
         "--until",
@@ -753,7 +749,7 @@ class ManagedApiServer:
     def __enter__(self) -> "ManagedApiServer":
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LD_LIBRARY_PATH": "/opt/fullmag/package/lib:" + os.environ.get("LD_LIBRARY_PATH", ""),
+            "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH") or "/opt/fullmag/package/lib",
             "PYTHONPATH": str(REPO_ROOT / "packages" / "fullmag-py" / "src"),
             "HOME": os.environ.get("HOME", "/tmp"),
             "FULLMAG_API_BIND_IP": "127.0.0.1",
@@ -761,8 +757,11 @@ class ManagedApiServer:
             "FULLMAG_PROJECT_STORAGE_ROOT": str(self.storage_root),
             "FULLMAG_DISABLE_STATIC_CONTROL_ROOM": "1",
         }
+        for name in ("CUDA_VISIBLE_DEVICES", "TMPDIR"):
+            if name in os.environ:
+                env[name] = os.environ[name]
         self.proc = subprocess.Popen(
-            [FULLMAG_API_BIN],
+            [find_binary("fullmag-api", "FULLMAG_API_BIN")],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -866,6 +865,20 @@ def _decode_fmvp_v5(raw: bytes) -> dict[str, Any]:
 # Benchmark Group 1: Bulk LA/TA across ALL 4 Lanes (Eigen, FreqResp, TD, QS)
 # ---------------------------------------------------------------------------
 
+def _add_bulk_fem_eigen_stage(study, k_val: float) -> None:
+    study.save("spectrum")
+    study.save("mode", indices=[0, 1, 2])
+    study.stages.add_eigenmodes(
+        count=6,
+        k_sampling=fm.KPoint("KX", (k_val, 0.0, 0.0)),
+        target="lowest",
+        include_demag=False,
+        include_mechanics=True,
+        damping_policy="ignore",
+        bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+
+
 def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
     print("[1/6] Testing Bulk LA / TA across ALL 4 LANES (FDM CPU/GPU, FEM CPU/GPU) with 0 magnets...")
     k_val = 2.0e7  # 20 rad/um -> f_T = 11.986 GHz, f_L = 19.010 GHz
@@ -947,21 +960,31 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
         solid = study.solid(fm.Box(20e-9, 20e-9, 20e-9), name="SiO2_bulk", object_id="sio2")
         solid.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
         study.pbc(x=1, y=1, z=1)
-        study.stages.add_eigenmodes(
-            count=6,
-            k_sampling=fm.KPoint("KX", (k_val, 0.0, 0.0)),
-            target="lowest",
-            include_demag=False,
-            include_mechanics=True,
-            damping_policy="ignore",
-            bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
-        )
+        _add_bulk_fem_eigen_stage(study, k_val)
         ir = study.to_ir(stage_index=0, include_geometry_assets=False)
         assert ir["magnets"] == []
         geom_name = ir["geometry"]["entries"][0]["name"]
         ir = _attach_fem_domain_mesh(ir, fem_mesh_bulk, geom_name, marker=1)
         _, _, out_dir, _ = run_ir_direct(ir)
         modes = sorted(_read_spectrum_modes(out_dir), key=lambda m: float(m["frequency_hz"]))
+        from _coupled_mode_payload import field
+        generation = sorted(out_dir.rglob("eigen/spectrum.v2.json"))[-1].parents[1]
+        nodes = fem_mesh_bulk["nodes"]
+        # The physical multiplier on x-paired nodes differs from unity at this k.
+        # Compare the native periodic envelopes before applying that multiplier.
+        x_pairs = [pair for pair in fem_mesh_bulk["periodic_node_pairs"] if pair["pair_id"] == "x_faces"]
+        assert x_pairs and abs(np.exp(-1j * k_val * 20e-9) - 1) > 0.1
+        for saved in (m for m in modes if "mode_fields" in m):
+            u = np.array(field(generation, saved, "u", (len(nodes), 3, 2))).reshape(len(nodes), 3, 2)
+            xyz = np.array(field(generation, saved, "displacement", (len(nodes), 3, 2))).reshape(u.shape)
+            np.testing.assert_array_equal(xyz, u)
+            shared = saved["mode_fields"]["u"]["path"]
+            assert shared == saved["mode_fields"]["displacement"]["path"] == saved["compatibility_binary_payload_path"]
+            assert sorted(p.name for p in (generation / shared).parent.glob("*.bin")) == ["q.bin", "vector.bin"]
+            assert not any(field(generation, saved, "q", (len(nodes), 2, 2))) and np.any(u)
+            for pair in x_pairs:
+                np.testing.assert_array_equal(u[pair["node_a"]], u[pair["node_b"]])
+        assert sum("mode_fields" in m for m in modes) == 3
         assert len(modes) >= 3
         f_ta1 = float(modes[0]["frequency_hz"])
         f_ta2 = float(modes[1]["frequency_hz"])
@@ -1085,6 +1108,17 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
         assert all(a > 0.0 and math.isfinite(a) for a in amps)
         assert all(p >= 0.0 and math.isfinite(p) for p in p_abs)
         assert amps[1] > amps[0] and amps[1] > amps[2]
+        # Pure elasticity requests u_complex by default. This slab is periodic in x and y:
+        # all four nodes in each z-plane must carry the same complex Bloch envelope at Gamma.
+        z = np.asarray(fem_mesh_slab["nodes"])[:, 2]
+        for point in pts:
+            array = out_dir / point["u_complex"]["zarr_array_path"]
+            pairs = np.fromfile(array / "0.0.0", dtype="<f8").reshape(len(z), 3, 2)
+            envelope = pairs[:, :, 0] + 1j * pairs[:, :, 1]
+            for height in np.unique(z):
+                plane = envelope[z == height]
+                np.testing.assert_array_equal(plane, np.broadcast_to(plane[0], plane.shape))
+            np.testing.assert_allclose(np.linalg.norm(envelope, axis=1).max(), point["displacement_amplitude_m"], rtol=1e-12, atol=0.)
         fr_amps[f"fem_{device}"] = amps
         bulk_summary["frequency_response_lanes"][f"fem_{device}"] = {"amps_m": amps, "absorbed_power_w": p_abs}
     assert np.allclose(fr_amps["fem_cpu"], fr_amps["fem_gpu"], rtol=1e-9, atol=0.0)

@@ -15,6 +15,7 @@
 #include "context.hpp"
 #include "fullmag_fdm.h"
 #include "fullmag_time_expression.h"
+#include "../gpu/cuda/elastodynamics/elastodynamics_gpu.hpp"
 #include "../gpu/cuda/integrators/fsal_policy.hpp"
 
 #include <algorithm>
@@ -840,14 +841,86 @@ void test_zhang_li_inactive_mask_and_heun_frozen_invariance() {
     std::puts("PASS: (i) Zhang-Li inactive-mask early-out + Heun frozen invariance + ABM3 event restart");
 }
 
+void test_mechanical_subcycles_preserve_rk_endpoints() {
+    namespace elasto = fullmag::fdm::elastodynamics;
+    constexpr uint32_t cells = 8;
+    constexpr double dt_sub = 1.0e-14;
+    constexpr double b1 = 3.0e5;
+    std::vector<uint8_t> active(cells, 1);
+    std::vector<double> start(3 * cells, 0.0), end(3 * cells, 0.0);
+    for (uint32_t c = 0; c < cells; ++c) {
+        start[3 * c] = 1.0;
+        end[3 * c + 1] = 1.0;
+    }
+    auto plan = make_simple_plan(cells, FULLMAG_FDM_PRECISION_DOUBLE,
+                                 FULLMAG_FDM_INTEGRATOR_HEUN, start, active);
+    plan.grid = {2, 2, 2, 5e-9, 5e-9, 5e-9};
+    auto *handle = create_checked(plan, "mechanical subcycles create");
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    fullmag_fdm_elastic_material_v1 material{};
+    material.density_kg_m3 = 5000.0;
+    for (int i : {0, 6, 11, 15, 18, 20}) material.c_voigt_upper_pa[i] = 1.0e11;
+    material.b_mel_sym_pa[0] = b1;
+    fullmag_fdm_elastodynamics_desc_v1 mech{};
+    mech.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+    mech.struct_size = sizeof(mech);
+    mech.mode = FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC;
+    mech.layout = FULLMAG_FDM_MECH_LAYOUT_VIRIEUX_SPLIT_ANIS;
+    mech.mech_grid = plan.grid;
+    mech.material_count = 1;
+    mech.materials = &material;
+    mech.domain_mask = mech.material_id = active.data();
+    mech.cell_count = cells;
+    fullmag_fdm_elastodynamics_ext_desc_v1 ext{};
+    ext.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+    ext.struct_size = sizeof(ext);
+    ext.dt_mech_s = dt_sub;
+    ext.has_periodic_override = 1;
+    std::fill_n(ext.periodic_override, 3, 1);
+    check(fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &mech, &ext) == FULLMAG_FDM_OK,
+          "bind periodic magnetoelastic workspace");
+    auto &ws = *ctx.elasto_ws;
+    const size_t bytes = start.size() * sizeof(double);
+    std::vector<double> result(start.size());
+    // Heun keeps the start in m0; RK23 alternates both stage buffers.
+    for (int method = 0; method < 2; ++method) {
+        double *m0 = method == 0 ? ws.d_hermite_m0 : ws.d_cell_m_stage_b;
+        double *m1 = method == 0 ? ws.d_cell_m_stage_b : ws.d_cell_m_stage_a;
+        check(cudaMemcpy(m0, start.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(m1, end.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess,
+              "upload orthogonal stage endpoints");
+        ws.forces_valid = false;
+        const auto first_step = ws.subcycle_step_id;
+        check(elasto::elasto_advance_stage_subcycled(ctx, 0.0, 2 * dt_sub, m0, m1, nullptr),
+              "advance two mechanical subcycles");
+        check(ws.subcycle_step_id == first_step + 2, "expected two Verlet substeps");
+        check(cudaMemcpy(result.data(), ws.d_cell_sigma_norm, bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "read endpoint stress");
+        for (uint32_t c = 0; c < cells; ++c) {
+            // Periodic uniform magnetization has zero force and zero displacement.
+            // For m1 = e_y, cubic magnetostress gives sigma_yy - sigma_xx = B1.
+            check_close(result[3 * c + 1] - result[3 * c], b1, 1e-12 * b1,
+                        "final subcycle used an interpolant in place of its original endpoint");
+        }
+        check(elasto::elasto_reconstruct_and_copy_field_f64(ctx, elasto::kMechFieldU,
+                result.data(), result.size()), "snapshot cell displacement");
+        check(cudaMemcpy(result.data(), m0, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              result == start, "stage start changed during subcycling or snapshot");
+        check(cudaMemcpy(result.data(), m1, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              result == end, "stage end changed during subcycling or snapshot");
+    }
+    fullmag_fdm_backend_destroy(handle);
+}
+
 } // namespace
 
 int main() {
     if (!fullmag_fdm_is_available()) {
         std::puts("SKIP: CUDA device unavailable");
-        return 0;
+        return 77;
     }
     test_stats_none_mask_is_zero();
+    test_mechanical_subcycles_preserve_rk_endpoints();
     test_fsal_policy_and_adaptive_graph_reuse();
     test_pwl_monotonicity_and_host_precomputed_drives();
     test_h_oe_null_safe_and_zero_scale();

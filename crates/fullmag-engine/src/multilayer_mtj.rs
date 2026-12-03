@@ -96,6 +96,48 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
         anisotropy_energy_delta_j: vec![0.0; layers.len()],
     };
 
+    visit_mtj_interfaces(
+        layers,
+        interlayer_couplings,
+        exchange_bias_interfaces,
+        interfacial_anisotropies,
+        vcma_modulations,
+        Some(&mut out),
+        |_, _, _| {},
+    );
+    out
+}
+
+/// Visit interface energy in joules per native cell without forming the effective field.
+/// Each side receives half the two-body coupling energy, matching the layer totals.
+pub fn visit_multilayer_mtj_face_energies(
+    layers: &[MtjLayerView<'_>],
+    interlayer_couplings: &[ResolvedFdmInterlayerCouplingIR],
+    exchange_bias_interfaces: &[ResolvedFdmExchangeBiasIR],
+    interfacial_anisotropies: &[ResolvedFdmInterfacialAnisotropyIR],
+    vcma_modulations: Option<&[MtjVcmaModulation<'_>]>,
+    add_energy: impl FnMut(usize, usize, f64),
+) {
+    visit_mtj_interfaces(
+        layers,
+        interlayer_couplings,
+        exchange_bias_interfaces,
+        interfacial_anisotropies,
+        vcma_modulations,
+        None,
+        add_energy,
+    );
+}
+
+fn visit_mtj_interfaces(
+    layers: &[MtjLayerView<'_>],
+    interlayer_couplings: &[ResolvedFdmInterlayerCouplingIR],
+    exchange_bias_interfaces: &[ResolvedFdmExchangeBiasIR],
+    interfacial_anisotropies: &[ResolvedFdmInterfacialAnisotropyIR],
+    vcma_modulations: Option<&[MtjVcmaModulation<'_>]>,
+    mut out: Option<&mut MtjMultilayerAccumulation>,
+    mut add_energy: impl FnMut(usize, usize, f64),
+) {
     for iec in interlayer_couplings {
         let li = iec.lower_layer_index as usize;
         let ui = iec.upper_layer_index as usize;
@@ -132,7 +174,13 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
             let ml = lower_view.magnetization[cl];
             let mu = upper_view.magnetization[cu];
             let m_dot = dot3(ml, mu);
-            pair_energy += -area * (j1 * m_dot + j2 * m_dot * m_dot);
+            let face_energy = -area * (j1 * m_dot + j2 * m_dot * m_dot);
+            add_energy(li, cl, 0.5 * face_energy);
+            add_energy(ui, cu, 0.5 * face_energy);
+            let Some(out) = out.as_deref_mut() else {
+                continue;
+            };
+            pair_energy += face_energy;
 
             let d_coeff = area * (j1 + 2.0 * j2 * m_dot);
             let scale_l = d_coeff / (MU0 * ms_l * lower_view.cell_volume_m3);
@@ -146,8 +194,10 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
             out.fields[ui][cu][1] += scale_u * ml[1];
             out.fields[ui][cu][2] += scale_u * ml[2];
         }
-        out.exchange_energy_delta_j[li] += 0.5 * pair_energy;
-        out.exchange_energy_delta_j[ui] += 0.5 * pair_energy;
+        if let Some(out) = out.as_deref_mut() {
+            out.exchange_energy_delta_j[li] += 0.5 * pair_energy;
+            out.exchange_energy_delta_j[ui] += 0.5 * pair_energy;
+        }
     }
 
     for eb in exchange_bias_interfaces {
@@ -169,7 +219,12 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
             }
             let m = view.magnetization[cell];
             let mp = dot3(m, p);
-            eb_energy += area * (-eb.j_eb_j_per_m2 * mp - eb.k_rot_j_per_m2 * mp * mp);
+            let face_energy = area * (-eb.j_eb_j_per_m2 * mp - eb.k_rot_j_per_m2 * mp * mp);
+            add_energy(li, cell, face_energy);
+            let Some(out) = out.as_deref_mut() else {
+                continue;
+            };
+            eb_energy += face_energy;
 
             let scale = area * (eb.j_eb_j_per_m2 + 2.0 * eb.k_rot_j_per_m2 * mp)
                 / (MU0 * ms * view.cell_volume_m3);
@@ -177,7 +232,9 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
             out.fields[li][cell][1] += scale * p[1];
             out.fields[li][cell][2] += scale * p[2];
         }
-        out.exchange_energy_delta_j[li] += eb_energy;
+        if let Some(out) = out.as_deref_mut() {
+            out.exchange_energy_delta_j[li] += eb_energy;
+        }
     }
 
     for (ipma_idx, ipma) in interfacial_anisotropies.iter().enumerate() {
@@ -225,17 +282,22 @@ pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
             }
             let m = view.magnetization[cell];
             let mn = dot3(m, n);
-            ipma_energy += -area * k_s_eff * mn * mn;
+            let face_energy = -area * k_s_eff * mn * mn;
+            add_energy(li, cell, face_energy);
+            let Some(out) = out.as_deref_mut() else {
+                continue;
+            };
+            ipma_energy += face_energy;
 
             let scale = 2.0 * area * k_s_eff * mn / (MU0 * ms * view.cell_volume_m3);
             out.fields[li][cell][0] += scale * n[0];
             out.fields[li][cell][1] += scale * n[1];
             out.fields[li][cell][2] += scale * n[2];
         }
-        out.anisotropy_energy_delta_j[li] += ipma_energy;
+        if let Some(out) = out.as_deref_mut() {
+            out.anisotropy_energy_delta_j[li] += ipma_energy;
+        }
     }
-
-    out
 }
 
 #[cfg(test)]
@@ -281,7 +343,7 @@ mod tests {
             lower_layer_index: 0,
             upper_layer_index: 1,
             lower_cell_ids: vec![0, 1],
-            upper_cell_ids: vec![0, 1],
+            upper_cell_ids: vec![1, 0],
             face_areas_m2: vec![area, area],
             j1_j_per_m2: -0.65e-3,
             j2_j_per_m2: -0.12e-3,
@@ -320,7 +382,36 @@ mod tests {
                 cell_volume_m3: v1,
             },
         ];
+        let mut cell_energies = vec![vec![0.0; m0.len()], vec![0.0; m1.len()]];
         let base = accumulate_multilayer_mtj_fields_and_energies(&views, &iec, &eb, &ipma);
+        visit_multilayer_mtj_face_energies(
+            &views,
+            &iec,
+            &eb,
+            &ipma,
+            None,
+            |layer, cell, joules| {
+                cell_energies[layer][cell] += joules;
+            },
+        );
+        for (lower, upper) in [(0, 1), (1, 0)] {
+            let c = dot3(m0[lower], m1[upper]);
+            let half_iec = -0.5 * area * (iec[0].j1_j_per_m2 * c + iec[0].j2_j_per_m2 * c * c);
+            let my = m0[lower][1];
+            let lower_energy =
+                half_iec - area * (eb[0].j_eb_j_per_m2 * my + eb[0].k_rot_j_per_m2 * my * my);
+            let upper_energy = half_iec - area * ipma[0].k_s_j_per_m2 * m1[upper][2].powi(2);
+            for (actual, expected) in [
+                (cell_energies[0][lower], lower_energy),
+                (cell_energies[1][upper], upper_energy),
+            ] {
+                assert!((actual - expected).abs() <= 1e-14 * expected.abs());
+            }
+        }
+        for (i, joules) in cell_energies.iter().enumerate() {
+            let expected = base.exchange_energy_delta_j[i] + base.anisotropy_energy_delta_j[i];
+            assert!((joules.iter().sum::<f64>() - expected).abs() <= 1e-14 * expected.abs());
+        }
 
         let total_e = |layers_m: [&Vec<[f64; 3]>; 2]| -> f64 {
             let v = [
@@ -339,9 +430,11 @@ mod tests {
                     cell_volume_m3: v1,
                 },
             ];
-            let acc = accumulate_multilayer_mtj_fields_and_energies(&v, &iec, &eb, &ipma);
-            acc.exchange_energy_delta_j.iter().sum::<f64>()
-                + acc.anisotropy_energy_delta_j.iter().sum::<f64>()
+            let mut energy = 0.0;
+            visit_multilayer_mtj_face_energies(&v, &iec, &eb, &ipma, None, |_, _, joules| {
+                energy += joules
+            });
+            energy
         };
 
         let eps = 1.0e-4;

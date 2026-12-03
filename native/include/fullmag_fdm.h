@@ -2099,6 +2099,13 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
     uint32_t                                 layer_count);
 
+/** Also write each layer's magnetoelastic energy in J to out_e_mel[0..layer_count). */
+int fullmag_fdm_multilayer_snapshot_scalars_v2(
+    fullmag_fdm_backend                     *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t                                 layer_count,
+    double                                  *out_e_mel);
+
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE 0u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE  1u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL    2u
@@ -3038,6 +3045,9 @@ void fullmag_fdm_cpu_hpc_backend_destroy_v1(
 #define FULLMAG_FDM_MECH_FIELD_OMEGA_ROT 7u
 #define FULLMAG_FDM_MECH_FIELD_SIGMA_ROT 8u
 #define FULLMAG_FDM_MECH_FIELD_H_MEL 9u
+/* With magnetic extension v2, CPU HPC exposes the unweighted density per
+ * intersection in cell_offsets order. H_MEL uses the same sample order (xyz). */
+#define FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE 10u
 
 typedef struct fullmag_fdm_drive_face_entry_v1 {
     uint8_t axis;
@@ -3163,6 +3173,39 @@ typedef struct fullmag_fdm_elastodynamics_ext_desc_v1 {
     const fullmag_fdm_drive_cell_entry_v1 *drive_cell_entries;
 } fullmag_fdm_elastodynamics_ext_desc_v1;
 
+/* Each entry describes one magnetic native cell intersecting a mechanical cell.
+ * cell_weight = intersection volume / mechanical volume. AoS spin/field arrays
+ * on a CPU handle created with this extension have sample_count triples in CSR order.
+ * Layer field assembly uses the separate transpose weights intersection/native volume. */
+/* Magnetic extension v2 only: bit on a nonzero mat_is_ferromagnet entry
+ * certifies that all magnetic samples of this material are fixed during the run. */
+#define FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY 0x80u
+
+typedef struct fullmag_fdm_magnetic_sample_v1 {
+    double cell_weight;
+    double ms;
+    double ku1;
+    double u_axis[3];
+    double kc1;
+    double c1[3];
+    double c2[3];
+    double c3[3];
+} fullmag_fdm_magnetic_sample_v1;
+
+typedef struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
+    fullmag_fdm_elastodynamics_ext_desc_v1 base;
+    uint64_t sample_count;
+    const uint32_t *cell_offsets; /* n_mechanical_cells + 1 */
+    const fullmag_fdm_magnetic_sample_v1 *samples; /* sample_count */
+} fullmag_fdm_elastodynamics_magnetic_ext_v2;
+
+
+/* Fixed deformation on a native magnetic grid. Each 7-tuple gives the xx,yy,zz,
+ * yz,xz,xy monomial coefficients and the constant energy density in J/m3.
+ * Select UINT32_MAX for a single grid. Count is one (uniform) or the layer size. */
+int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
+    uint32_t layer, const double *coefficients, uint64_t count);
+
 int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc,
@@ -3209,6 +3252,14 @@ int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
     const double *m_mech_aos,
     double time_s,
     double *out_rel_residual);
+/* On a solver failure, out_error receives the workspace diagnostic when available.
+ * The caller may pass NULL. Copy the borrowed string before reusing or destroying the handle. */
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual,
+    const char **out_error);
 int fullmag_fdm_cpu_hpc_advance_stage_v1(
     fullmag_fdm_cpu_hpc_backend *handle,
     double t_start_s,
@@ -3411,20 +3462,29 @@ typedef struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
     const double *frequencies_hz;
 } fullmag_fdm_harmonic_balance_3d_desc_v1;
 
+/* Optional, size-tagged extension. Each frequency writes 22 doubles:
+ * 3x3 Cartesian chi [response, drive, real/imag], 3 SI block residuals and magnetic volume [m^3].
+ * The base prefix keeps the original descriptor and all v1 entrypoints ABI compatible. */
+typedef struct fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+    fullmag_fdm_harmonic_balance_3d_desc_v1 base;
+    double *out_susceptibility;
+    uint64_t susceptibility_double_count;
+} fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1;
+
 typedef struct fullmag_fdm_harmonic_balance_3d_result_v1 {
     uint32_t abi_version;
     uint32_t struct_size;
     uint32_t freq_count;
     uint32_t n_cells;
     double *out_m_complex_re_im;
-    double *out_q_complex_re_im;
+    double *out_q_complex_re_im; /* optional tangent components */
     double *out_mean_delta_u_re_im;
     double *out_disp_amplitude_m;
     double *out_absorbed_power_w;
     double *out_eps_q;
     double *out_eps_u;
     double *out_max_block_residual;
-    uint64_t out_cudss_npivots_total;
+    uint64_t out_cudss_npivots_total; /* UINT64_MAX when cuDSS cannot report a count, GPU only. */
     uint32_t out_used_gpu;
     uint32_t out_n_q_dof;
     uint32_t out_n_u_dof;
@@ -3442,6 +3502,27 @@ int fullmag_fdm_solve_harmonic_balance_3d_v1(
     fullmag_fdm_harmonic_balance_3d_result_v1 *out,
     char *err_buf,
     uint64_t err_cap);
+
+/* Optional Gamma-point cell-center displacement, [frequency,z,y,x,xyz,re/im] in m.
+ * A null output with zero capacity skips the spatial field. */
+int fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
+    char *err_buf,
+    uint64_t err_cap);
+
+/* Optional engineering-operator tensor outputs, collocated to mechanical cells.
+ * Both arrays are [frequency,z,y,x,xx/yy/zz/yz/xz/xy,real/imag], with tensor
+ * shear (no factor two) for strain and symmetric physical stress in Pa.
+ * tensor_double_count is the capacity in doubles of EACH non-null tensor. */
+int fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap);
 
 int fullmag_fdm_spectral_probe_v1(
     const char *case_name,

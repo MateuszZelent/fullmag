@@ -12,15 +12,19 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import math
 import re
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# The documented script entry point starts Python in scripts/, outside the checkout packages.
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src")]
 
 G_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("G1", "examples/validation/magnetoelastic_g1_variational_fd.py"),
@@ -304,6 +308,457 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     source,
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
+
+    def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
+        import fullmag as fm
+        from examples.validation.test_task14_fdm_floquet_magnon_polaron import _add_hbar_eigen_stage
+        from examples.validation.test_task15b_pure_phonon_elastic_only import _add_bulk_fem_eigen_stage
+
+        for backend in ("fdm", "fem"):
+            fm.reset()
+            study = fm.study("gate-selected-mode-fields")
+            study.engine(backend)
+            if backend == "fdm":
+                study.cell(1e-8, 1e-8, 1e-8)
+            solid = study.solid(fm.Box(2e-8, 2e-8, 2e-8), name="solid", object_id="solid")
+            solid.elasticity = fm.Elasticity(symmetry="isotropic", rho=5000.0, E=1e11, nu=0.25)
+            if backend == "fdm":
+                _add_hbar_eigen_stage(study)
+                expected = [fm.SaveMode(indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"]),
+                            fm.SaveMode(all_modes=True, sample_labels=["G"])]
+            else:
+                _add_bulk_fem_eigen_stage(study, 1e7)
+                expected = [fm.SaveMode(indices=[0, 1, 2])]
+            outputs = study.to_ir(stage_index=0, include_geometry_assets=False)["study"]["sampling"]["outputs"]
+            self.assertEqual([o for o in outputs if o["kind"] == "eigen_mode"], [mode.to_ir() for mode in expected])
+            self.assertTrue(any(o["kind"] == "eigen_spectrum" for o in outputs))
+
+    def test_g5_probe_archive_contains_the_measured_values(self) -> None:
+        from examples.validation.magnetoelastic_g5_yig_magnon_polaron_anticrossing import (
+            write_measurement_archive, zarr_tree_sha256,
+        )
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            sha = write_measurement_archive(out, {"lane": "test"}, {"gap_MHz": 79.6, "residual": 0.02})
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+            self.assertEqual(sha, zarr_tree_sha256(out))
+            arr = out / "state.zarr" / "measurements"
+            self.assertEqual(json.loads((arr / ".zattrs").read_text())["quantities"], ["gap_MHz", "residual"])
+            np.testing.assert_array_equal(np.fromfile(arr / "0", dtype="<f8"), [79.6, 0.02])
+            self.assertNotEqual(sha, write_measurement_archive(out, {"lane": "test"}, {"gap_MHz": 80.0}))
+            with self.assertRaises(ValueError):
+                write_measurement_archive(out, {}, {"gap_MHz": float("nan")})
+
+    def test_g7_matrix_ratio_indexes_both_measured_fields(self) -> None:
+        import struct
+        from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            metrics = {"ratio_mat_meas": 0.5, "ratio_mat_exact": 0.5, "err_mat": 0.0, "shear_summaries": {}}
+            resolved = {"backend": "fdm", "device": "cpu", "precision": "double", "mode": "strict"}
+            provenance = {"execution_resolution": {"resolved_execution": resolved, "fallback_occurred": False}}
+            def write_metadata(axis, engine):
+                out = work / f"g7_matel_{axis}.zarr"
+                (out / "metadata.json").write_text(json.dumps({
+                    "execution_provenance": {"execution_engine": engine, "precision": "double", **provenance},
+                }))
+                metrics["shear_summaries"][axis] = {"status": "completed", "final_step": 1, "output_dir": str(out)}
+
+            paths = {}
+            for axis, field in (("z", 2.0), ("x", 4.0)):
+                group = work / f"g7_matel_{axis}.zarr" / "state.zarr"
+                dataset = group / "stages" / f"g7_matel_{axis}" / "fields" / "H_eff"
+                dataset.mkdir(parents=True)
+                (group / ".zgroup").write_text('{"zarr_format":2}')
+                paths[axis] = dataset / "0.0.0"
+                paths[axis].write_bytes(struct.pack("<3d", field, 0.0, 0.0))
+
+            write_metadata("z", "cpu_reference")
+            write_metadata("x", "fdm_cpu_reference")
+            archives = {}
+            case = g7._matrix_element_case(work, metrics, archives)
+            expected = {key: g7.zarr_tree_sha256(work / f"{key}.zarr") for key in ("g7_matel_z", "g7_matel_x")}
+            self.assertEqual(archives, expected)
+            self.assertEqual(case["zarr_archive_sha256"], expected["g7_matel_z"])
+            self.assertEqual(case["resolved_execution_lane"], "fdm_cpu_reference")
+            runs = case["execution_receipt"]["runs"]
+            self.assertEqual((runs["numerator"]["archive_key"], runs["numerator"]["execution_engine"]), ("g7_matel_z", "cpu_reference"))
+            self.assertEqual((runs["denominator"]["archive_key"], runs["denominator"]["execution_engine"]), ("g7_matel_x", "fdm_cpu_reference"))
+            paths["x"].write_bytes(struct.pack("<3d", -4.0, 0.0, 0.0))
+            g7._matrix_element_case(work, metrics, archives)
+            self.assertNotEqual(archives["g7_matel_x"], expected["g7_matel_x"])
+            self.assertEqual(archives["g7_matel_z"], expected["g7_matel_z"])
+            write_metadata("x", "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "different CPU realizations"):
+                g7._matrix_element_case(work, metrics, {})
+            write_metadata("z", "fdm_cpu_native_hpc")
+            self.assertEqual(g7._matrix_element_case(work, metrics, {})["resolved_execution_lane"], "fdm_cpu_native_hpc")
+            provenance["execution_resolution"]["fallback_occurred"] = True
+            write_metadata("x", "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "without fallback"):
+                g7._matrix_element_case(work, metrics, {})
+            metrics["shear_summaries"]["z"]["output_dir"] = metrics["shear_summaries"]["x"]["output_dir"]
+            with self.assertRaisesRegex(ValueError, "missing completed native run"):
+                g7._matrix_element_case(work, metrics, {})
+
+    def test_g7_compares_independent_files_and_actual_realizations(self) -> None:
+        import hashlib
+        import shutil
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+        from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory) / "container" / "user-data" / "g7"
+            work.mkdir(parents=True)
+            index, cases = {}, []
+
+            def publish(case_id, alias, runs, primary):
+                evidence = g7._comparison_evidence(runs, primary, index)
+                index[alias] = evidence["zarr_archive_sha256"]
+                cases.append({"case_id": case_id, **evidence})
+
+            def direct(key, role, engine, device, mode, spectrum=False):
+                out = work / key
+                state = out / "state.zarr"
+                state.mkdir(parents=True)
+                (state / ".zgroup").write_text('{"zarr_format":2}')
+                (state / "sample").write_text(key)
+                (work / f"{out.stem}.problem.json").write_text(json.dumps({"validation_profile": {"execution_mode": mode}}))
+                resolved = dict(backend="fdm", device=device, precision="double", mode=mode)
+                model = "fdm_virieux_floquet_1d_" + ("gpu_cusolver_xgeev" if device == "gpu" else "cpu_mkl_zgeev")
+                provenance = dict(execution_engine=engine, precision="double", resolved_linear_solver=model if spectrum else None,
+                                  execution_resolution=dict(resolved_execution=resolved, fallback_occurred=False))
+                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                summary = dict(status="completed", final_step=1, output_dir=str(out))
+                run = g7._direct_evidence(out, summary, device, role, spectral=spectrum)
+                if spectrum:
+                    path = out / "eigen" / "spectrum.json"
+                    path.parent.mkdir()
+                    path.write_text(json.dumps(dict(backend_engine_id=engine, solver_model=model, used_gpu=device == "gpu",
+                                                    coupled_mechanics=True, mode_count=1, modes=[{"frequency_hz": 15e9}])))
+                    self.assertEqual(g7._read_spectrum_modes(out, run), [{"frequency_hz": 15e9}])
+                return run
+
+            for device, engine, mode in (("cpu", "fdm_cpu_native_hpc", "strict"), ("gpu", "fdm_cuda", "extended")):
+                runs = {axis: direct(f"g7_spec_{axis}_{device}", axis, engine, device, mode, True) for axis in ("k_z", "k_x")}
+                archives = {}
+                comparison = g7._comparison_evidence(runs, "k_z", archives)
+                self.assertEqual(set(archives), {r["archive_key"] for r in runs.values()})
+                self.assertEqual(comparison["zarr_archive_sha256"], runs["k_z"]["zarr_archive_sha256"])
+                self.assertEqual(comparison["execution_receipt"]["runs"]["k_x"]["used_gpu"], device == "gpu")
+                for bad in ({"k_z": runs["k_z"]}, {"k_z": runs["k_z"], "k_x": runs["k_z"]},
+                            {"k_z": runs["k_x"], "k_x": runs["k_z"]}):
+                    with self.assertRaises(ValueError):
+                        g7._comparison_evidence(bad, "k_z", {})
+                x = Path(runs["k_x"]["output_dir"]) / "eigen" / "spectrum.json"
+                self.assertEqual(runs["k_x"]["files_sha256"]["eigen/spectrum.json"], hashlib.sha256(x.read_bytes()).hexdigest())
+                original = x.read_bytes()
+                x.write_bytes(original + b" ")
+                self.assertEqual(g7.zarr_tree_sha256(x.parents[1]), runs["k_x"]["zarr_archive_sha256"])
+                with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                    g7._comparison_evidence(runs, "k_z", {})
+                x.unlink()
+                with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                    g7._comparison_evidence(runs, "k_z", {})
+                x.write_bytes(original.replace(b'"used_gpu": true', b'"used_gpu": false') if device == "gpu"
+                              else original.replace(b'"used_gpu": false', b'"used_gpu": true'))
+                with self.assertRaisesRegex(ValueError, "spectral realization"):
+                    g7._read_spectrum_modes(x.parents[1], runs["k_x"])
+                x.write_bytes(original)
+                publish(f"g7_melcher_3d_spectral_gap_ratio_fdm_{device}", f"g7_melcher_3d_{device}", runs, "k_z")
+
+            times = {f"dt_{fs}fs": direct(f"g7_pow_{fs}.zarr", f"dt_{fs}fs", "cpu_reference", "cpu", "strict") for fs in (200, 100, 50)}
+            rotations = {role: direct(f"g7_am_{role}.zarr", role, "fdm_cpu_native_hpc", "cpu", "strict") for role in ("rot_on", "rot_off")}
+            for role, cmd, case, payload in (
+                ("fdm_adjoint", "fdm-cpu-mechanics-probe", "melcher_theorem11_adjoint",
+                 {"power_identity_rel_err": 1e-14, "fd_h_mel_rel_err": 1e-12}),
+                ("fem_newmark", "fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives",
+                 {"ok": True, "coupled_rk4_newmark_energy_order_ratio": 4.1}),
+            ):
+                argv = [g7.CLI_BIN, cmd, "--case", case]
+                stdout = "native probe output\n" + json.dumps(payload) + "\n"
+                with patch.object(g7.subprocess, "run", return_value=CompletedProcess(argv, 0, stdout.encode(), b"")) as native:
+                    measured, record = g7.run_probe(work, cmd, case)
+                self.assertEqual(native.call_args.args[0], argv)
+                self.assertEqual(measured, payload)
+                self.assertEqual(record["command"], argv)
+                artifact = Path(record["output_dir"]) / "probe.stdout"
+                self.assertEqual(artifact.read_text(), stdout)
+                self.assertEqual(record["files_sha256"]["probe.stdout"], hashlib.sha256(artifact.read_bytes()).hexdigest())
+                times[role] = record
+            power = g7._comparison_evidence(times, "dt_50fs", {})
+            self.assertEqual(set(power["execution_receipt"]["runs"]), {"dt_200fs", "dt_100fs", "dt_50fs", "fdm_adjoint", "fem_newmark"})
+            self.assertEqual(g7._comparison_evidence(rotations, "rot_on", {})["resolved_execution_lane"], "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "incompatible observed realization"):
+                direct("g7_bad_td.zarr", "rot_off", "fdm_cpu_native_hpc", "cpu", "extended")
+            cancel = {r: direct(f"g7_cancel_{r}", r, "fdm_cpu_native_hpc", "cpu", "strict", True) for r in ("k_z", "k_x")}
+            publish("g7_melcher_exact_cancellation_b2_eq_ku1", "g7_melcher_cancel", cancel, "k_z")
+            publish("g7_thm51_semi_discrete_power_identity_o_dt2", "g7_power_o_dt2", times, "dt_50fs")
+            publish("g7_linearized_total_angular_momentum_conservation", "g7_angmom_rot_on", rotations, "rot_on")
+            shear = {axis: direct(f"g7_matel_{axis}.zarr", axis, "cpu_reference", "cpu", "strict") for axis in ("z", "x")}
+            cases.append(g7._matrix_element_case(work, {
+                "shear_summaries": shear, "ratio_mat_exact": 0.5, "ratio_mat_meas": 0.5, "err_mat": 0,
+            }, index))
+            record = {"gate_id": "G7", "cases": cases, "archives_sha256": index}
+            manifest = Path(directory) / "g7_record.json"
+            original_record = json.dumps(record).encode()
+            manifest.write_bytes(original_record)
+            copied = Path(directory) / "wsl" / "archived-results"
+            shutil.copytree(work, copied)
+
+            (Path(rotations["rot_off"]["output_dir"]) / "state.zarr/sample").unlink()
+            with self.assertRaisesRegex(ValueError, "archive"):
+                g7._comparison_evidence(rotations, "rot_on", {})
+            (Path(times["fem_newmark"]["output_dir"]) / "probe.stdout").unlink()
+            with self.assertRaisesRegex(ValueError, "probe.stdout"):
+                g7._comparison_evidence(times, "dt_50fs", {})
+
+            shutil.rmtree(work)
+            self.assertFalse(work.exists())
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                g7.verify_g7_evidence(record)
+            self.assertEqual(g7.main(["--verify-record", str(manifest), "--evidence-dir", str(copied)]), 0)
+            g7.verify_g7_evidence(record, evidence_dir=copied)
+            self.assertEqual(manifest.read_bytes(), original_record)
+            self.assertEqual(json.dumps(record).encode(), original_record)
+            forged = json.loads(original_record)
+            entry = forged["cases"][0]["execution_receipt"]["runs"]["k_x"]
+            entry["output_dir"] = str(work.parent / "other-run" / Path(entry["output_dir"]).name)
+            with self.assertRaisesRegex(ValueError, "run layout"):
+                g7.verify_g7_evidence(forged, evidence_dir=copied)
+            secondary = copied / Path(cancel["k_x"]["output_dir"]).name / "eigen" / "spectrum.json"
+            other_spectrum = copied / "g7_spec_k_x_gpu" / "eigen" / "spectrum.json"
+            shutil.copyfile(other_spectrum, secondary)
+            with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                g7.verify_g7_evidence(record, evidence_dir=copied)
+
+    def test_g8_requires_each_rank_count_and_finite_measurement(self) -> None:
+        from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
+
+        good = dict(case="mpi_column_halo_g2", mpi_ranks=2, rel_u_diff=0.0, rel_v_diff=1e-14,
+                    rel_e_el_diff=0.0, rel_e_kin_diff=0.0, rel_e_mel_diff=0.0)
+        self.assertEqual(_fdm_mpi_error(good, 2), 1e-14)
+        for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_kin_diff", "rel_e_mel_diff"):
+            for value in (None, float("nan"), float("inf"), -1.0, True):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    _fdm_mpi_error(dict(good, **{key: value}), 2)
+            with self.assertRaises(ValueError):
+                _fdm_mpi_error({k: v for k, v in good.items() if k != key}, 2)
+        with self.assertRaises(ValueError):
+            _fdm_mpi_error(good, 4)
+
+    def test_g8_archive_binds_each_measured_mpi_run_and_signed_field(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+        from examples.validation import magnetoelastic_g8_four_lane_parity as g8
+
+        fdm = "mpi_column_halo_g2"
+        mumps = "mpi_mumps_blr_and_inertia_and_hypre_amg"
+        part = "parmetis_ncon3_yig_ggg_airbox"
+        u = np.array([[0, 0, 0], [1, -3, 5], [-2, 4, 6], [3, 2, -1], [1, -4, 7]], dtype=float) * 1e-9
+        xyz = [[0, 0, 0], [6e-6, 3e-6, 4.05e-6], [3e-6, 6e-6, 2e-6], [6e-6, 6e-6, 0], [2e-6, 0, 0]]
+        def native(probe, case, *, mpi_np):
+            if case == fdm:
+                self.assertEqual(probe, "fdm-cpu-hpc-probe")
+                return dict(case=fdm, measured_against_serial=True, mpi_ranks=mpi_np, mpi_grid=[mpi_np, 1, 1], global_active_cells=16,
+                            sum_owned_cells=16, global_n_dof=52, sum_owned_dofs=52, rel_u_diff=1e-14,
+                            rel_v_diff=0., rel_e_el_diff=0., rel_e_kin_diff=0., rel_e_mel_diff=0.)
+            self.assertEqual(probe, "fem-cpu-hpc-probe")
+            if case == part:
+                return dict(case=part, ok=True, mpi_size=mpi_np, ncon=3, rank_fm_elems=[1]*mpi_np,
+                            rank_mech_elems=[2]*mpi_np, rank_total_elems=[4]*mpi_np,
+                            par_submesh_pyramid5_count=0, par_submesh_air_only_vertex_count=0, facekey_mismatch_count=0)
+            self.assertEqual(case, mumps)
+            measured = u.copy()
+            measured[-1, -1] *= 1 + mpi_np*1e-11
+            field = dict(layout="parent_vertex_id_ascending_xyz", unit="m", parent_vertex_ids=[2, 4, 9, 15, 16],
+                         xyz_m=np.ravel(xyz).tolist(), values_m=measured.ravel().tolist(),
+                         owned_dofs_per_rank=[len(a) for a in np.array_split(u.ravel(), mpi_np)])
+            return dict(case=mumps, ok=True, mpi_size=mpi_np, global_ndofs=u.size,
+                        mumps_blr_icntl28=2, mumps_blr_icntl29=2, mumps_blr_icntl35=1,
+                        mumps_blr_rel_residual=1e-14, mumps_blr_force_balance_rel=2e-14,
+                        mumps_blr_u_l2_norm=float(np.linalg.norm(measured)), mumps_blr_probe_u=measured[1:4].ravel().tolist(),
+                        mumps_blr_displacement=field)
+
+        with TemporaryDirectory() as directory:
+            with patch.object(g8, "run_probe", side_effect=native) as mocked:
+                result = g8._run_mpi_parity(Path(directory))
+            self.assertEqual(mocked.call_count, 7)
+            archive = Path(result["execution_receipt"]["archive"])
+            digest = result["zarr_archive_sha256"]
+            self.assertEqual(digest, g8.zarr_tree_sha256(archive))
+            root = archive / "state.zarr"
+            runs = json.loads((root / ".zattrs").read_text())["runs"]
+            self.assertEqual([(r["probe"], r["ranks"]) for r in runs],
+                             [(case, n) for case in (fdm, mumps) for n in (1, 2, 4)] + [(part, 4)])
+            for entry in runs:
+                self.assertRegex(entry["native_payload_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual({r["evidence_kind"] for r in runs}, {"halo_parity_telemetry", "signed_nodal_displacement", "partition_telemetry"})
+            arr = root / "fem_displacement_m"
+            self.assertEqual(json.loads((arr / ".zarray").read_text())["shape"], [3, len(u), 3])
+            chunk = arr / "0.0.0"
+            actual = np.fromfile(chunk, dtype="<f8").reshape(3, -1, 3)
+            ids = np.fromfile(root / "fem_parent_vertex_id" / "0", dtype="<i8").tolist()
+            coords = np.fromfile(root / "fem_parent_xyz_m" / "0.0", dtype="<f8").tolist()
+            for entry in runs:
+                case, ranks = entry["probe"], entry["ranks"]
+                restored = dict(entry["telemetry"])
+                if case == mumps:
+                    axis = (1, 2, 4).index(ranks)
+                    restored["mumps_blr_displacement"] = {
+                        **restored["mumps_blr_displacement"], "parent_vertex_ids": ids,
+                        "xyz_m": coords, "values_m": actual[axis].ravel().tolist(),
+                    }
+                cmd = "fdm-cpu-hpc-probe" if case == fdm else "fem-cpu-hpc-probe"
+                self.assertEqual(restored, native(cmd, case, mpi_np=ranks))
+                raw = json.dumps(restored, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), entry["native_payload_sha256"])
+            self.assertGreater(result["measured_value"]["fem_np4_rel_field_l2"], 0)
+            with patch.object(g8, "run_probe", side_effect=native):
+                self.assertEqual(digest, g8._run_mpi_parity(Path(directory))["zarr_archive_sha256"])
+                chunk.write_bytes((-actual).astype("<f8").tobytes())
+                self.assertNotEqual(digest, g8.zarr_tree_sha256(archive))
+                with self.assertRaisesRegex(ValueError, "archive"):
+                    g8._run_mpi_parity(Path(directory))
+                chunk.unlink()
+                with self.assertRaisesRegex(ValueError, "archive"):
+                    g8._run_mpi_parity(Path(directory))
+
+        def corrupted(case, key, expected):
+            def probe(cmd, name, *, mpi_np):
+                p = native(cmd, name, mpi_np=mpi_np)
+                if name != case or mpi_np != 4:
+                    return p
+                if key == "legacy":
+                    p.pop("mumps_blr_displacement")
+                elif key == "sign":
+                    p["mumps_blr_displacement"]["values_m"][-1] *= -1  # leaves both norm and nine samples intact
+                elif key == "permutation":
+                    v = p["mumps_blr_displacement"]["values_m"]
+                    v[-2], v[-1] = v[-1], v[-2]
+                elif key in ("parent_vertex_ids", "xyz_m", "owned_dofs_per_rank", "values_m"):
+                    p["mumps_blr_displacement"][key] = expected
+                else:
+                    p[key] = expected
+                return p
+            return probe
+
+        for case, key, value in (
+            (mumps, "sign", None), (mumps, "permutation", None), (mumps, "legacy", None),
+            (mumps, "parent_vertex_ids", [2, 9, 4, 15, 16]), (mumps, "parent_vertex_ids", [2, 4, 9, 15, 17]),
+            (mumps, "xyz_m", np.ravel(xyz[::-1]).tolist()), (mumps, "values_m", [float("nan")]*u.size),
+            (mumps, "owned_dofs_per_rank", [5, 5, 4, 2]), (mumps, "mumps_blr_u_l2_norm", 1.0),
+            (mumps, "mumps_blr_probe_u", [-4.]*9), (mumps, "mumps_blr_rel_residual", -1.0),
+            (mumps, "mpi_size", 2), (mumps, "case", fdm), (part, "mpi_size", 1),
+            (part, "rank_mech_elems", [2]*3), (fdm, "mpi_grid", [1, 1, 1]),
+            (fdm, "measured_against_serial", False), (fdm, "sum_owned_dofs", 0), (fdm, "rel_e_kin_diff", float("inf")),
+        ):
+            with self.subTest(case=case, key=key), TemporaryDirectory() as directory:
+                with patch.object(g8, "run_probe", side_effect=corrupted(case, key, value)):
+                    with self.assertRaises(ValueError):
+                        g8._run_mpi_parity(Path(directory))
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_spectral_equilibrium_uses_the_indexed_final_field_and_its_native_residual(self) -> None:
+        import hashlib
+        from examples.validation._mechanical_equilibrium_snapshot import final_displacement
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            field = out / "fields/u"
+            field.mkdir(parents=True)
+            index = out / "frames.json"
+            summary = dict(status="completed", output_dir=str(out), final_step=7, final_elastic_residual_norm=1.1e-15)
+            def save(step):
+                path = field / f"step_{step:06d}.json"
+                data = dict(observable="u", step=step, time=0.0, component_order="xyz", component_count=3,
+                            unit="m", scope="mech_submesh", location="node", values=[step*1e-12, 0.0, 0.0])
+                path.write_text(json.dumps(data))
+                return dict(step=step, time_s=0.0, quantity_ids=["u"], path=str(path.relative_to(out)))
+            first = save(0)
+            index.write_text(json.dumps(dict(frames=[first])))
+            with self.assertRaisesRegex(ValueError, "final step"):
+                final_displacement(out, summary, "node")
+            last = save(7)
+            index.write_text(json.dumps(dict(frames=[first, last])))
+            eq, raw = final_displacement(out, summary, "node")
+            self.assertEqual(eq["elastic_residual_norm"], summary["final_elastic_residual_norm"])
+            self.assertEqual(eq["u0_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(json.loads(raw)["values"][0], 7e-12)
+            index.write_text(json.dumps(dict(frames=[dict(last, quantity_ids=["m", "u"], path="fields")])))
+            self.assertEqual(final_displacement(out, summary, "node"), (eq, raw))
+            for bad in (dict(summary, final_step=6), dict(summary, final_elastic_residual_norm=float("nan")),
+                        dict(summary, final_elastic_residual_norm=1e-4), dict(summary, output_dir=str(field))):
+                with self.assertRaises(ValueError):
+                    final_displacement(out, bad, "node")
+            index.write_text(json.dumps(dict(frames=[last, last])))
+            with self.assertRaisesRegex(ValueError, "final step"):
+                final_displacement(out, summary, "node")
+            last["path"] = first["path"]
+            index.write_text(json.dumps(dict(frames=[last])))
+            with self.assertRaisesRegex(ValueError, "displacement metadata"):
+                final_displacement(out, summary, "node")
+
+    def test_t13_roller_box_static_handoff_against_assembled_tet4(self) -> None:
+        from examples.validation._mechanical_equilibrium_snapshot import check_fem_box_handoff
+
+        # Assemble the virtual work of six Tet4s. Only the normal component on each
+        # negative face is fixed. Internal nodes/edges use their parent mesh indices.
+        from itertools import product
+        nodes = (np.array(list(product((0., 1.), repeat=3))) - 0.5) * 20e-9
+        tets = ((0, 1, 3, 7), (0, 1, 7, 5), (0, 5, 7, 4),
+                (0, 2, 7, 3), (0, 2, 6, 7), (0, 4, 7, 6))
+        c11, c12, c44, b1 = 269e9, 107.7e9, 76.4e9, 0.348e6
+        stiffness = np.diag([c11-c12]*3 + [c44]*3)
+        stiffness[:3, :3] += c12
+        magnetic_stress = b1 * np.array([-1/3, -1/3, 2/3, 0, 0, 0])
+        K, force = np.zeros((24, 24)), np.zeros(24)
+        for tet in tets:
+            pos = nodes[list(tet)]
+            edges = pos[1:] - pos[0]
+            dN = np.linalg.inv(edges).T
+            dx, dy, dz = np.vstack((-dN.sum(axis=0), dN)).T
+            B = np.zeros((6, 12))  # epsilon_xx, yy, zz, gamma_yz, xz, xy
+            B[0, 0::3], B[1, 1::3], B[2, 2::3] = dx, dy, dz
+            B[3, 1::3], B[3, 2::3] = dz, dy
+            B[4, 0::3], B[4, 2::3] = dz, dx
+            B[5, 0::3], B[5, 1::3] = dy, dx
+            volume = abs(np.linalg.det(edges)) / 6
+            dofs = (3 * np.array(tet)[:, None] + np.arange(3)).ravel()
+            K[np.ix_(dofs, dofs)] += volume * B.T @ stiffness @ B
+            force[dofs] -= volume * B.T @ magnetic_stress
+        free = np.flatnonzero((nodes != nodes.min(axis=0)).ravel())
+        u = np.zeros(24)
+        u[free] = np.linalg.solve(K[np.ix_(free, free)], force[free])
+        u = u.reshape(-1, 3)
+        order = [4, 0, 7, 2, 1, 6, 5, 3]
+        mesh = dict(mesh_name="box", nodes=nodes.tolist())
+        layout = dict(backend="fem", mesh_name="box", fe_order=1, n_nodes=8,
+                      topology_fingerprint="sha256:" + "a" * 64)
+        m = dict(observable="m", unit="1", step=0, time=0.,
+                 values=[[0., 0., 1.] for _ in nodes],
+                 layout=dict(layout, field_semantics=dict(active_node_mask=[True]*8)))
+        field = dict(observable="u", location="node", scope="mech_submesh", unit="m",
+                     component_order="xyz", component_count=3, step=0, time=0.,
+                     layout=dict(layout, explicit_node_indices=order, mech_submesh_node_count=8),
+                     values=u[order].ravel().tolist())
+        slope = b1 / (3 * (c11 - c12))
+        check_fem_box_handoff(m, m, field, mesh, free_strain=slope)
+        for bad_m, bad_u, message in (
+            (dict(m, values=m["values"][:-1] + [[math.sin(1.83e-6), 0., math.cos(1.83e-6)]]),
+             field, "magnetization differs from spectral"),
+            (m, dict(field, layout=dict(field["layout"], explicit_node_indices=order[::-1])), "displacement"),
+            (m, dict(field, layout=dict(field["layout"], explicit_node_indices=[0]*8)), "indices"),
+            (dict(m, step=1), field, "step/time"), (dict(m, time=1e-12), field, "step/time"),
+            (m, dict(field, layout=dict(field["layout"], topology_fingerprint="other")), "topology"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check_fem_box_handoff(m, bad_m, bad_u, mesh, free_strain=slope)
+        with self.assertRaisesRegex(ValueError, "advance"):
+            check_fem_box_handoff(m, m, field, mesh, free_strain=None)
 
     def test_g8_supports_mpi_batch_import_hook(self) -> None:
         g8_source = (REPO_ROOT / G_SCRIPTS[7][1]).read_text(encoding="utf-8")

@@ -4762,15 +4762,21 @@
           "required": false
         },
         {
-          "annotation": "float",
-          "default": 0.0,
-          "default_repr": "0.0",
+          "annotation": "float | None",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "name": "elastic_residual_norm",
           "required": false
+        },
+        {
+          "annotation": "str | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "u0_sha256",
+          "required": false
         }
       ],
-      "summary": "Certified equilibrium displacement/strain handoff from quasistatic relaxation.",
+      "summary": "Equilibrium displacement for spectral linearization.",
       "surface": [
         "study",
         "flat",
@@ -5423,7 +5429,7 @@
           "validation": "valid geometry object"
         },
         {
-          "annotation": "Material",
+          "annotation": "Material | MagnetoelasticMaterial",
           "kind": "positional_or_keyword",
           "meaning": "magnetic coefficients",
           "name": "material",
@@ -8896,6 +8902,18 @@
           "validation": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)"
         },
         {
+          "annotation": "Sequence[NonMagneticSolid]",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+          "name": "solids",
+          "problem_ir": "physics_objects",
+          "required": false,
+          "unit": "mixed",
+          "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule"
+        },
+        {
           "annotation": "Sequence[AcousticDrive]",
           "default": [],
           "default_repr": "()",
@@ -9298,14 +9316,13 @@
           "validation": "`\"T\"` (tesla) or `\"A/m\"`"
         },
         {
-          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic']",
+          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic'] | None",
           "choices": [
             "none",
             "prescribed_strain",
             "quasistatic"
           ],
-          "default": "none",
-          "default_repr": "'none'",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "name": "mechanics",
           "required": false,
@@ -11065,15 +11082,14 @@
           "validation": "typed autosave policy"
         },
         {
-          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic', 'elastodynamics']",
+          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic', 'elastodynamics'] | None",
           "choices": [
             "none",
             "prescribed_strain",
             "quasistatic",
             "elastodynamics"
           ],
-          "default": "none",
-          "default_repr": "'none'",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "meaning": "optional mechanical/elastodynamic coupling mode",
           "name": "mechanics",
@@ -14569,14 +14585,13 @@
           "required": false
         },
         {
-          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic']",
+          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic'] | None",
           "choices": [
             "none",
             "prescribed_strain",
             "quasistatic"
           ],
-          "default": "none",
-          "default_repr": "'none'",
+          "default_repr": "None",
           "kind": "keyword_only",
           "name": "mechanics",
           "required": false,
@@ -14669,15 +14684,14 @@
           "unit": "s"
         },
         {
-          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic', 'elastodynamics']",
+          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic', 'elastodynamics'] | None",
           "choices": [
             "none",
             "prescribed_strain",
             "quasistatic",
             "elastodynamics"
           ],
-          "default": "none",
-          "default_repr": "'none'",
+          "default_repr": "None",
           "kind": "keyword_only",
           "name": "mechanics",
           "required": false,
@@ -21479,15 +21493,14 @@
           "unit": "1"
         },
         {
-          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic']",
+          "annotation": "Literal['none', 'prescribed_strain', 'quasistatic'] | None",
           "choices": [
             "none",
             "prescribed_strain",
             "quasistatic"
           ],
           "choices_ref": "SUPPORTED_RELAX_MECHANICS",
-          "default": "none",
-          "default_repr": "'none'",
+          "default_repr": "None",
           "kind": "keyword_only",
           "name": "mechanics",
           "required": false,
@@ -22682,7 +22695,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1731",
+      "description": "Enum choices from fullmag/model/problem.py:1732",
       "id": "BackendTarget",
       "values": [
         "auto",
@@ -22715,7 +22728,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1925",
+      "description": "Enum choices from fullmag/model/problem.py:1926",
       "id": "DeviceTarget",
       "values": [
         "auto",
@@ -22734,7 +22747,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1725",
+      "description": "Enum choices from fullmag/model/problem.py:1726",
       "id": "ExecutionMode",
       "values": [
         "strict",
@@ -22743,7 +22756,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1738",
+      "description": "Enum choices from fullmag/model/problem.py:1739",
       "id": "ExecutionPrecision",
       "values": [
         "single",
@@ -22751,7 +22764,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:243",
+      "description": "Promoted choices from fullmag/world.py:247",
       "id": "FIELD_COMPONENT",
       "values": [
         "x",
@@ -22761,7 +22774,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1743",
+      "description": "Enum choices from fullmag/model/problem.py:1744",
       "id": "FdmPrecisionPolicy",
       "values": [
         "full_double",
@@ -22779,7 +22792,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:240",
+      "description": "Promoted choices from fullmag/world.py:244",
       "id": "GEOMETRY_SCOPE",
       "values": [
         "surface",
@@ -22799,7 +22812,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:420",
+      "description": "Promoted choices from fullmag/model/study.py:424",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "values": [
         "hdf5",
@@ -22808,7 +22821,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:419",
+      "description": "Promoted choices from fullmag/model/study.py:423",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "values": [
         "continuous",
@@ -22905,7 +22918,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:311",
+      "description": "Promoted choices from fullmag/model/study.py:315",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "values": [
         "in_plane_x",
@@ -22915,7 +22928,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:126",
+      "description": "Promoted choices from fullmag/model/study.py:130",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "values": [
         "include_both",
@@ -22924,7 +22937,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:173",
+      "description": "Promoted choices from fullmag/model/study.py:177",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "values": [
         "auto",
@@ -22935,7 +22948,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:161",
+      "description": "Promoted choices from fullmag/model/study.py:165",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "values": [
         "auto",
@@ -22950,7 +22963,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:329",
+      "description": "Promoted choices from fullmag/model/study.py:333",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "values": [
         "major_loop",
@@ -22960,7 +22973,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:322",
+      "description": "Promoted choices from fullmag/model/study.py:326",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "values": [
         "as_authored",
@@ -22971,7 +22984,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:317",
+      "description": "Promoted choices from fullmag/model/study.py:321",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "values": [
         "easy_axis",
@@ -22980,7 +22993,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:335",
+      "description": "Promoted choices from fullmag/model/study.py:339",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "values": [
         "branch_only",
@@ -22989,7 +23002,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:340",
+      "description": "Promoted choices from fullmag/model/study.py:344",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "values": [
         "every_n",
@@ -23030,7 +23043,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:123",
+      "description": "Promoted choices from fullmag/model/study.py:127",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "values": [
         "floquet_airbox",
@@ -23090,7 +23103,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:157",
+      "description": "Promoted choices from fullmag/model/study.py:161",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "values": [
         "continue_with_warning",
@@ -23098,7 +23111,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:133",
+      "description": "Promoted choices from fullmag/model/study.py:137",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "values": [
         "all_points",
@@ -23113,7 +23126,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:144",
+      "description": "Promoted choices from fullmag/model/study.py:148",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "values": [
         "all_points",
@@ -23130,7 +23143,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:127",
+      "description": "Promoted choices from fullmag/model/study.py:131",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "values": [
         "continue_with_warning",
@@ -23140,7 +23153,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:148",
+      "description": "Promoted choices from fullmag/model/study.py:152",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "values": [
         "energy_delta_below",
@@ -23152,7 +23165,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:156",
+      "description": "Promoted choices from fullmag/model/study.py:160",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "values": [
         "all_of",
@@ -23160,7 +23173,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:122",
+      "description": "Promoted choices from fullmag/model/study.py:126",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "values": [
         "floquet",
@@ -23171,7 +23184,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:365",
+      "description": "Promoted choices from fullmag/model/study.py:369",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "values": [
         "step",
@@ -23223,7 +23236,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:231",
+      "description": "Promoted choices from fullmag/world.py:235",
       "id": "SURFACE_COLOR_SOURCE",
       "values": [
         "solid",
@@ -23236,7 +23249,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:242",
+      "description": "Promoted choices from fullmag/world.py:246",
       "id": "VECTOR_COLOR_MODE",
       "values": [
         "orientation",
@@ -23248,7 +23261,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:241",
+      "description": "Promoted choices from fullmag/world.py:245",
       "id": "VECTOR_DOMAIN",
       "values": [
         "auto",
@@ -23258,7 +23271,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:230",
+      "description": "Promoted choices from fullmag/world.py:234",
       "id": "VISUALIZATION_MODE",
       "values": [
         "surface",
@@ -23556,6 +23569,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "d21a5ee299d6408585340010ed25babace98ca7e6ba45fb7ec2ca43b2d89a5bb",
+  "schema_sha256": "6f6292c04e4cea8904d111f8122eafc6087cde9aacfbed1403f45ea60bccdd7c",
   "schema_version": "dsl_schema.v1"
 }

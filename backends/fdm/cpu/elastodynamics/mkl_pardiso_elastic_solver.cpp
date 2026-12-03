@@ -36,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -815,16 +816,11 @@ bool MklPardisoElasticSolver::solve_elastic(
         return false;
     }
 
-    const double raw_rhs_norm = std::sqrt(std::max(deterministic_tree_dot_f64(rhs.data(), rhs.data(), ws.n_dof), 0.0));
-    if (raw_rhs_norm <= 1.0e-300) {
-        std::vector<double> zero_u(ws.n_dof, 0.0);
-        cpu_hpc_scatter_dof_to_u(ws, zero_u);
-        ws.last_residual_norm = 0.0;
-        if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
-            err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
-            return false;
-        }
-        return true;
+    double raw_rhs_norm = 0.0;
+    for (double force : rhs) raw_rhs_norm = std::hypot(raw_rhs_norm, force);
+    if (!std::isfinite(raw_rhs_norm)) {
+        err_out = "MklPardisoElasticSolver: non-finite equilibrium load";
+        return false;
     }
 
     /* 2. Resolve exact active RBM nullspace of K_stat = K_FDM + K_rot(m) & check rotational stability */
@@ -834,83 +830,96 @@ bool MklPardisoElasticSolver::solve_elastic(
     std::vector<double> stiff_eigs;
 
     if (ws.include_rotation && m_mech != nullptr && !ws.rbm.basis.empty()) {
-        double c_max = 1.0;
-        for (size_t i = 1; i < ws.materials.size(); ++i) {
-            c_max = std::max(c_max, std::max(ws.materials[i].c_voigt[0][0],
-                                             std::max(ws.materials[i].c_voigt[1][1],
-                                                      ws.materials[i].c_voigt[2][2])));
-        }
-        const double h_min = std::max(std::min(ws.dx, std::min(ws.dy, ws.dz)), 1.0e-30);
-        const double k_scale = c_max * ws.vc / (h_min * h_min);
-        const double zero_eig_tol = 1.0e-9 * k_scale;
-        const double neg_eig_tol = -1.0e-7 * k_scale;
-
-        const size_t m_dim = ws.rbm.basis.size();
-        std::vector<std::vector<double>> g_mat(m_dim, std::vector<double>(m_dim, 0.0));
-        std::vector<double> kb(ws.n_dof, 0.0);
-        for (size_t b = 0; b < m_dim; ++b) {
-            if (!cpu_hpc_apply_stiffness_matvec(ws, ws.rbm.basis[b], kb, m_mech, 0.0)) {
-                err_out = ws.last_error.empty()
-                    ? "MklPardisoElasticSolver::solve_elastic: stiffness matvec failed during RBM stability check"
-                    : ws.last_error;
-                return false;
+        std::vector<double> elastic_action, action;
+        size_t first = 0;
+        for (const size_t end : ws.rbm.component_ends) {
+            const size_t m_dim = end - first;
+            std::vector<std::vector<double>> g_mat(m_dim, std::vector<double>(m_dim, 0.0));
+            double scale = 0.0;
+            for (size_t b = 0; b < m_dim; ++b) {
+                const auto &column = ws.rbm.basis[first + b];
+                if (!cpu_hpc_apply_stiffness_matvec(ws, column, elastic_action, nullptr, 0.0) ||
+                    !cpu_hpc_apply_stiffness_matvec(ws, column, action, m_mech, 0.0)) {
+                    err_out = ws.last_error.empty() ? "rigid curvature stiffness action failed" : ws.last_error;
+                    return false;
+                }
+                for (uint32_t d = 0; d < ws.n_dof; ++d) action[d] -= elastic_action[d];
+                const double base2 = deterministic_tree_dot_f64(elastic_action.data(), elastic_action.data(), ws.n_dof);
+                const double diff2 = deterministic_tree_dot_f64(action.data(), action.data(), ws.n_dof);
+                const double column_scale = std::sqrt(base2 + diff2);
+                if (!std::isfinite(column_scale)) { err_out = "non-finite rigid curvature action"; return false; }
+                scale = std::max(scale, column_scale);
+                for (size_t a = 0; a < m_dim; ++a) {
+                    g_mat[a][b] = deterministic_tree_dot_f64(ws.rbm.basis[first + a].data(), action.data(), ws.n_dof);
+                }
             }
-            for (size_t a = 0; a <= b; ++a) {
-                const double val = deterministic_tree_dot_f64(ws.rbm.basis[a].data(), kb.data(), ws.n_dof);
-                g_mat[a][b] = val;
-                g_mat[b][a] = val;
+            for (size_t a = 0; a < m_dim; ++a) for (size_t b = a; b < m_dim; ++b) {
+                const double v = scale > 0.0 ? 0.5 * (g_mat[a][b] / scale + g_mat[b][a] / scale) : 0.0;
+                g_mat[a][b] = g_mat[b][a] = v;
             }
-        }
-        std::vector<double> eigs;
-        std::vector<std::vector<double>> evecs;
-        symmetric_jacobi_eigen(g_mat, eigs, evecs);
-        for (size_t k = 0; k < m_dim; ++k) {
-            if (eigs[k] < neg_eig_tol) {
-                std::ostringstream oss;
-                oss << "quasistatic rotational instability: K_FDM + K_rot(m) has negative rigid-body eigenvalue "
-                    << eigs[k] << " (scale " << k_scale
-                    << "); constrain rotations with a Dirichlet BC or switch to elastodynamics";
-                err_out = oss.str();
-                return false;
+            const double tol = 128.0 * m_dim * std::numeric_limits<double>::epsilon();
+            std::vector<double> eigs;
+            std::vector<std::vector<double>> evecs;
+            symmetric_jacobi_eigen(g_mat, eigs, evecs);
+            for (size_t k = 0; k < m_dim; ++k) {
+                if (!std::isfinite(eigs[k]) || eigs[k] < -tol) {
+                    std::ostringstream oss;
+                    oss << "quasistatic rotational instability: K_FDM + K_rot(m) has negative rigid-body eigenvalue "
+                        << eigs[k] * scale << " (scale " << scale
+                        << "); constrain rotations with a Dirichlet BC or switch to elastodynamics";
+                    err_out = oss.str();
+                    return false;
+                }
+                std::vector<double> mode(ws.n_dof, 0.0);
+                for (size_t a = 0; a < m_dim; ++a) {
+                    const double w = evecs[a][k];
+                    if (w == 0.0) continue;
+                    for (uint32_t d = 0; d < ws.n_dof; ++d) mode[d] += w * ws.rbm.basis[first + a][d];
+                }
+                const double nrm = std::sqrt(std::max(deterministic_tree_dot_f64(mode.data(), mode.data(), ws.n_dof), 0.0));
+                if (nrm <= 1.0e-14) continue;
+                const double inv = 1.0 / nrm;
+                for (double &v : mode) v *= inv;
+                if (std::fabs(eigs[k]) <= tol) {
+                    active_rbm_rot.push_back(std::move(mode));
+                } else {
+                    stiff_rbm.push_back(std::move(mode));
+                    stiff_eigs.push_back(eigs[k] * scale);
+                }
             }
-            std::vector<double> mode(ws.n_dof, 0.0);
-            for (size_t a = 0; a < m_dim; ++a) {
-                const double w = evecs[a][k];
-                if (w == 0.0) continue;
-                for (uint32_t d = 0; d < ws.n_dof; ++d) mode[d] += w * ws.rbm.basis[a][d];
-            }
-            const double nrm = std::sqrt(std::max(deterministic_tree_dot_f64(mode.data(), mode.data(), ws.n_dof), 0.0));
-            if (nrm <= 1.0e-14) continue;
-            const double inv = 1.0 / nrm;
-            for (double &v : mode) v *= inv;
-            if (std::fabs(eigs[k]) <= zero_eig_tol) {
-                active_rbm_rot.push_back(std::move(mode));
-            } else {
-                stiff_rbm.push_back(std::move(mode));
-                stiff_eigs.push_back(eigs[k]);
-            }
+            first = end;
         }
         active_rbm_ptr = &active_rbm_rot;
     }
 
     /* 3. Strict Fredholm compatibility check BEFORE projecting out RBM modes! (`03` §3.3.C, `quasistatic.rs:626`) */
-    const double fredholm_tol = 1.0e-6 * raw_rhs_norm + 1.0e-22;
+    std::vector<int32_t> component(ws.n_dof);
+    std::map<int32_t, double> load_norm;
+    for (uint32_t d = 0; d < ws.n_dof; ++d) {
+        const auto &faces = ws.dof_axis[d] == 0 ? ws.faces_x : (ws.dof_axis[d] == 1 ? ws.faces_y : ws.faces_z);
+        component[d] = faces[ws.dof_face_idx[d]].comp_id;
+        auto &norm = load_norm[component[d]];
+        norm = std::hypot(norm, rhs[d]);
+    }
     for (size_t k = 0; k < active_rbm_ptr->size(); ++k) {
-        const double proj = deterministic_tree_dot_f64((*active_rbm_ptr)[k].data(), rhs.data(), ws.n_dof);
-        if (std::fabs(proj) > fredholm_tol) {
+        const auto &mode = (*active_rbm_ptr)[k];
+        const auto pivot = std::max_element(mode.begin(), mode.end(), [](double a, double b) {
+            return std::abs(a) < std::abs(b);
+        });
+        const double local_norm = load_norm[component[pivot - mode.begin()]];
+        const double fredholm_tol = 1.0e-6 * local_norm + 1.0e-22;
+        const double proj = deterministic_tree_dot_f64(mode.data(), rhs.data(), ws.n_dof);
+        if (!std::isfinite(local_norm) || !std::isfinite(proj) || std::fabs(proj) > fredholm_tol) {
             std::ostringstream oss;
             oss << "quasistatic Fredholm compatibility violation on RBM mode " << k
                 << ": |q^T f| = " << std::fabs(proj) << " > " << fredholm_tol
-                << " (||f|| = " << raw_rhs_norm
+                << " (component load norm = " << local_norm
                 << "); add mechanical constraints or switch to elastodynamics";
             err_out = oss.str();
             return false;
         }
     }
-    project_out_basis(*active_rbm_ptr, rhs);
-
-    const double rhs_norm = std::sqrt(std::max(deterministic_tree_dot_f64(rhs.data(), rhs.data(), ws.n_dof), 0.0));
-    if (rhs_norm <= 1.0e-300) {
+    if (raw_rhs_norm == 0.0) {
         std::vector<double> zero_u(ws.n_dof, 0.0);
         cpu_hpc_scatter_dof_to_u(ws, zero_u);
         ws.last_residual_norm = 0.0;
@@ -920,6 +929,7 @@ bool MklPardisoElasticSolver::solve_elastic(
         }
         return true;
     }
+    const double rhs_norm = raw_rhs_norm;
 
     /* Preconditioner: MKL PARDISO pinned K_base^{-1} + exact coarse-space inverse on K_rot-stiffened RBM modes */
     auto apply_precond = [&](const std::vector<double> &in_vec, std::vector<double> &out_vec) -> bool {
@@ -948,15 +958,13 @@ bool MklPardisoElasticSolver::solve_elastic(
         err_out = ws.last_error.empty() ? "MklPardisoElasticSolver: initial residual matvec failed" : ws.last_error;
         return false;
     }
-    project_out_basis(*active_rbm_ptr, kx);
-
     std::vector<double> r(ws.n_dof, 0.0);
     for (uint32_t d = 0; d < ws.n_dof; ++d) r[d] = rhs[d] - kx[d];
     double res_norm = std::sqrt(std::max(deterministic_tree_dot_f64(r.data(), r.data(), ws.n_dof), 0.0));
     double rel_res = res_norm / rhs_norm;
 
     /* 6. MKL-PARDISO-preconditioned projected PCG refinement for rotated DeltaC_anis / ghost coupling / K_rot(m) */
-    const double requested_rtol = std::max(ws.elastic_rtol, 1.0e-14);
+    const double requested_rtol = ws.elastic_rtol;
     const double target_rtol = std::min(requested_rtol, 1.0e-13);
     if (rel_res > target_rtol) {
         std::vector<double> z(ws.n_dof, 0.0), p(ws.n_dof, 0.0), ap(ws.n_dof, 0.0);
@@ -1004,6 +1012,12 @@ bool MklPardisoElasticSolver::solve_elastic(
             rz = rz_new;
         }
         project_out_basis(*active_rbm_ptr, x);
+        if (!cpu_hpc_apply_stiffness_matvec(ws, x, kx, m_mech, 0.0)) {
+            err_out = "MklPardisoElasticSolver: final equilibrium residual matvec failed";
+            return false;
+        }
+        for (uint32_t d = 0; d < ws.n_dof; ++d) r[d] = rhs[d] - kx[d];
+        rel_res = std::sqrt(deterministic_tree_dot_f64(r.data(), r.data(), ws.n_dof)) / rhs_norm;
     }
 
     if (!std::isfinite(rel_res) || rel_res > requested_rtol) {

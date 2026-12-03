@@ -333,6 +333,7 @@ import type {
   BinaryResourceResult,
   AuthoringTransactionRequest,
   AuthoringTransactionResponse,
+  MaterialClass,
   MagnetizationApplyTarget,
   CheckpointCreateRequest,
   CheckpointCreateResponse,
@@ -3394,12 +3395,17 @@ export class ControlRoomApi {
       properties: MaterialPropertiesResource,
       references: MaterialReferenceResource[] = [],
       options?: AuthoringWriteOptions,
-      asset?: { source?: SceneMaterialSource | null; assignToObjectId?: string },
+      asset?: {
+        source?: SceneMaterialSource | null;
+        assignToObjectId?: string;
+        materialClass?: MaterialClass;
+      },
     ) =>
       this.model.commitTransaction(
         {
           ...baseRevisionPayload(options),
           kind: "create_material",
+          ...(asset?.materialClass ? { material_class: asset.materialClass } : {}),
           ...(asset?.source ? { source: asset.source } : {}),
           ...(asset?.assignToObjectId ? { assign_to_object_id: asset.assignToObjectId } : {}),
           material_id: materialId,

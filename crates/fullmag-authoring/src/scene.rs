@@ -652,6 +652,8 @@ pub fn euler_xyz_deg_to_quat(euler_xyz_deg: [f64; 3]) -> [f64; 4] {
 pub struct SceneMaterialAsset {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "crate::MaterialClass::is_default")]
+    pub material_class: crate::MaterialClass,
     pub properties: ScriptBuilderMaterialState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::SceneMaterialSource>,

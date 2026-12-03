@@ -393,6 +393,24 @@ add_test(NAME fdm_gpu_m1_spin_memory_policy_contract
 add_executable(source_layout_contract tests/source_layout_contract.cpp)
 add_test(NAME fdm_source_layout_contract COMMAND source_layout_contract)
 
+add_executable(magnetic_overlap_quadrature tests/magnetic_overlap_quadrature.cpp)
+target_include_directories(magnetic_overlap_quadrature PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_test(NAME fdm_magnetic_overlap_quadrature COMMAND magnetic_overlap_quadrature)
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(magnetic_overlap_quadrature_cuda tests/magnetic_overlap_quadrature.cu)
+    target_include_directories(magnetic_overlap_quadrature_cuda PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_definitions(magnetic_overlap_quadrature_cuda PRIVATE FULLMAG_HAS_CUDA=1)
+    target_link_libraries(magnetic_overlap_quadrature_cuda PRIVATE CUDA::cudart)
+    add_test(NAME fdm_magnetic_overlap_quadrature_cuda COMMAND magnetic_overlap_quadrature_cuda)
+    set_tests_properties(fdm_magnetic_overlap_quadrature_cuda PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 add_executable(multilayer_abi_v2_contract tests/multilayer_abi_v2_contract.cpp)
 target_include_directories(multilayer_abi_v2_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
@@ -1064,6 +1082,7 @@ if(FULLMAG_ENABLE_CUDA)
         FULLMAG_HAS_CUDA=1)
     add_test(NAME fdm_p0_audit_regression_cuda_runtime
         COMMAND fdm_p0_audit_regression_cuda_runtime)
+    set_tests_properties(fdm_p0_audit_regression_cuda_runtime PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(local_pipeline_fusion_cuda_contract
         tests/local_pipeline_fusion_cuda_contract.cu)

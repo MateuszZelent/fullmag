@@ -139,18 +139,22 @@ from fullmag.model.dynamics import (
 from fullmag.model.mechanics import (
     AcousticDrive,
     CrystalOrientation,
+    ElasticMaterial,
     Elasticity,
     EquilibriumMechanicalState,
     HarmonicSurfaceTraction,
     IdtSurfaceTraction,
     KelvinVoigtDamping,
     MagnetoelasticCoupling,
+    MagnetoelasticMaterial,
     MassProportionalDamping,
     MechanicalBoundaryCondition,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
     PicosecondLaserStrain,
     RayleighDamping,
+    coupling_to_catalog_properties,
+    elasticity_to_catalog_properties,
 )
 from fullmag.model.outputs import SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
 from fullmag.model.planar_monitor import (
@@ -788,6 +792,8 @@ class SolidHandle:
         object.__setattr__(self, "_geometry_name", geometry_name)
         object.__setattr__(self, "_mesh_owner", mesh_owner)
         object.__setattr__(self, "_elasticity", None)
+        object.__setattr__(self, "_material", None)
+        object.__setattr__(self, "_material_version", None)
         object.__setattr__(self, "mesh", mesh_owner.mesh)
         object.__setattr__(self, "mechanical_bc", MechanicalBoundaryHandle(self))
 
@@ -841,6 +847,45 @@ class SolidHandle:
         if value is not None and not isinstance(value, Elasticity):
             raise TypeError("solid.elasticity must be an Elasticity instance or None")
         object.__setattr__(self, "_elasticity", value)
+
+    @property
+    def material(self) -> ElasticMaterial | PublishedMaterialVersion | None:
+        """Return the elastic material or published elastic_solid version assigned to this solid."""
+        self._assert_active_context()
+        if self._material_version is not None:
+            return self._material_version
+        return self._material
+
+    @material.setter
+    def material(self, value: ElasticMaterial | PublishedMaterialVersion | None) -> None:
+        self._assert_active_context()
+        if value is None:
+            object.__setattr__(self, "_material", None)
+            object.__setattr__(self, "_material_version", None)
+            return
+        if isinstance(value, ElasticMaterial):
+            object.__setattr__(self, "_material", value)
+            object.__setattr__(self, "_material_version", None)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            return
+        if isinstance(value, PublishedMaterialVersion):
+            if value.material_class != "elastic_solid":
+                raise ValueError(
+                    f"Cannot assign {value.material_class!r} material {value.display_name!r} to "
+                    f"SolidHandle '{self._name}'; only elastic_solid materials are allowed on NonMagneticSolid"
+                )
+            object.__setattr__(self, "_material", value.to_material())
+            object.__setattr__(self, "_material_version", value)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            return
+        if isinstance(value, (Material, MagnetoelasticMaterial)):
+            raise TypeError(
+                f"Cannot assign {type(value).__name__} to SolidHandle '{self._name}'; "
+                "only ElasticMaterial or an elastic_solid PublishedMaterialVersion is allowed on a solid"
+            )
+        raise TypeError(
+            "solid.material must be an ElasticMaterial, an elastic_solid PublishedMaterialVersion, or None"
+        )
 
     def __repr__(self) -> str:
         return f"SolidHandle({self._name!r}, object_id={self._object_id!r})"
@@ -1037,6 +1082,8 @@ class MagnetHandle:
         self._alpha_control = AlphaControl(self)
         self._absorbing_boundary: AbsorbingBoundaryLayer | AbsorbingBoundaryLayers | None = None
         self._material_version: PublishedMaterialVersion | None = None
+        self._material_object: Material | MagnetoelasticMaterial | None = None
+        self._material_class: str = "ferromagnet"
         self._dind_value: float | None = None
         self._dbulk_value: float | None = None
         self._active_material_dmi: set[str] = set()
@@ -1169,24 +1216,88 @@ class MagnetHandle:
         self._alpha_value = numeric
 
     @property
-    def material(self) -> PublishedMaterialVersion | None:
-        """Return the published version last copied to this magnet, if any."""
+    def material(self) -> PublishedMaterialVersion | Material | MagnetoelasticMaterial | None:
+        """Return the published version or Material/MagnetoelasticMaterial last assigned to this magnet."""
         self._assert_active_context()
-        return self._material_version
+        if self._material_version is not None:
+            return self._material_version
+        return self._material_object
 
     @material.setter
-    def material(self, value: PublishedMaterialVersion) -> None:
+    def material(self, value: Material | MagnetoelasticMaterial | PublishedMaterialVersion) -> None:
         self._assert_active_context()
-        if not isinstance(value, PublishedMaterialVersion):
-            raise TypeError("material must be a published version selected through fm.materials")
-        properties = value._source["properties"]
-        self.Ms = properties["Ms"]
-        self.Aex = properties["Aex"]
-        self.alpha = properties["alpha"]
-        # Copy DMI coefficients without changing the explicitly authored activation.
-        self._dind_value = properties["Dind"]
-        self._dbulk_value = properties["Dbulk"]
-        self._material_version = value
+        if isinstance(value, ElasticMaterial):
+            raise TypeError(
+                "Cannot assign an elastic_solid material to a magnetic body; "
+                "use a NonMagneticSolid / study.solid()."
+            )
+        if isinstance(value, PublishedMaterialVersion):
+            if value.material_class == "elastic_solid":
+                raise ValueError(
+                    "Cannot assign an elastic_solid material to a magnetic body; "
+                    "use a NonMagneticSolid / study.solid()."
+                )
+            properties = value._source["properties"]
+            self.Ms = properties["Ms"]
+            self.Aex = properties["Aex"]
+            self.alpha = properties["alpha"]
+            # Copy DMI coefficients without changing the explicitly authored activation.
+            self._dind_value = properties.get("Dind")
+            self._dbulk_value = properties.get("Dbulk")
+            self._material_version = value
+            self._material_object = None
+            self._material_class = value.material_class
+            if value.material_class == "magnetoelastic":
+                self._elasticity = value.to_elasticity()
+                self._magnetoelastic = value.to_coupling()
+            return
+        if isinstance(value, MagnetoelasticMaterial):
+            mag = value.to_magnetic_material()
+            self.Ms = mag.Ms
+            self.Aex = mag.A
+            self.alpha = mag.alpha
+            self.Ku1 = mag.Ku1
+            self.Ku2 = mag.Ku2
+            self.anisU = mag.anisU
+            self.Kc1 = mag.Kc1
+            self.Kc2 = mag.Kc2
+            self.Kc3 = mag.Kc3
+            self.anisC1 = mag.anisC1
+            self.anisC2 = mag.anisC2
+            if mag.Dind is not None:
+                self.Dind = mag.Dind
+            if mag.Dbulk is not None:
+                self.Dbulk = mag.Dbulk
+            self._elasticity = value.to_elasticity()
+            self._magnetoelastic = value.to_coupling()
+            self._material_version = None
+            self._material_object = value
+            self._material_class = "magnetoelastic"
+            return
+        if isinstance(value, Material):
+            self.Ms = value.Ms
+            self.Aex = value.A
+            self.alpha = value.alpha
+            self.Ku1 = value.Ku1
+            self.Ku2 = value.Ku2
+            self.anisU = value.anisU
+            self.Kc1 = value.Kc1
+            self.Kc2 = value.Kc2
+            self.Kc3 = value.Kc3
+            self.anisC1 = value.anisC1
+            self.anisC2 = value.anisC2
+            if value.Dind is not None:
+                self.Dind = value.Dind
+            if value.Dbulk is not None:
+                self.Dbulk = value.Dbulk
+            self._material_version = None
+            self._material_object = value
+            self._material_class = "ferromagnet"
+            return
+        raise TypeError(
+            "material must be a Material, MagnetoelasticMaterial, or PublishedMaterialVersion "
+            "selected through fm.materials"
+        )
 
     @property
     def Dind(self) -> float | None:
@@ -3594,7 +3705,7 @@ class RelaxStageSpec:
     adaptive_timestep: AdaptiveTimestep | None = None
     field_refresh: FieldRefreshPolicy | None = None
     stop: RelaxStop | None = None
-    mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = 1e-10
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
 
@@ -3602,7 +3713,7 @@ class RelaxStageSpec:
 @dataclass(frozen=True, slots=True)
 class RunStageSpec:
     until: float
-    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None
     mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -3983,7 +4094,7 @@ def relax_stage(
     adaptive_timestep: AdaptiveTimestep | None = None,
     field_refresh: FieldRefreshPolicy | None = None,
     stop: RelaxStop | None = None,
-    mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     elastic_rtol: float = 1e-10,
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
 ) -> RelaxStageSpec:
@@ -4062,7 +4173,7 @@ def relax_stage(
 def run_stage(
     until: float,
     *,
-    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none",
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
     mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -5168,9 +5279,9 @@ class StudyStagesBuilder:
         stop: Annotated[RelaxStop | None, ParamMeta(group="tolerance_controls")] = None,
         constraints: Sequence[FrozenSpins] = (),
         mechanics: Annotated[
-            Literal["none", "prescribed_strain", "quasistatic"],
+            Literal["none", "prescribed_strain", "quasistatic"] | None,
             ParamMeta(choices_ref="SUPPORTED_RELAX_MECHANICS"),
-        ] = "none",
+        ] = None,
         elastic_rtol: Annotated[float, ParamMeta(unit="1", min=0.0, exclusive_min=True)] = 1e-10,
         mechanical_solver: Annotated[
             Literal["auto", "direct", "iterative"],
@@ -5185,7 +5296,7 @@ class StudyStagesBuilder:
         resolved_algorithm = algorithm
         resolved_mechanics = mechanics
         if is_elastic_only:
-            if resolved_mechanics == "none":
+            if resolved_mechanics is None:
                 resolved_mechanics = "quasistatic"
             if (
                 resolved_algorithm == "llg_overdamped"
@@ -5243,7 +5354,7 @@ class StudyStagesBuilder:
         if until is None:
             raise TypeError("add_run() requires until")
         constraints = legacy_run_configuration.pop("constraints", ())
-        mechanics = legacy_run_configuration.pop("mechanics", "none")
+        mechanics = legacy_run_configuration.pop("mechanics", None)
         mechanical_scheme = legacy_run_configuration.pop("mechanical_scheme", "auto")
         mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
         elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
@@ -11422,7 +11533,7 @@ def _build_problem(
     relax_max_physical_time_s: float | None = None,
     relax_stop: RelaxStop | None = None,
     relax_dynamics: LLG | None = None,
-    relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+    relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
@@ -11689,7 +11800,11 @@ def _build_problem(
     if mesh_workflow is not None:
         runtime_metadata["mesh_workflow"] = mesh_workflow
     runtime_metadata.update(copy.deepcopy(s._extra_runtime_metadata))
-    published_assets = _collect_published_material_assets(s._magnets, runtime_metadata.get("material_assets"))
+    published_assets = _collect_published_material_assets(
+        s._magnets,
+        runtime_metadata.get("material_assets"),
+        solids=s._solids,
+    )
     if published_assets is not None:
         runtime_metadata["material_assets"] = published_assets
 
@@ -11824,7 +11939,7 @@ def _build_problem(
         study = mtj_stage_spec
     else:
         resolved_run_mechanics = (
-            ("elastodynamics" if elastic_only else "none")
+            ("elastodynamics" if elastic_only else None)
             if run_mechanics is None
             else run_mechanics
         )
@@ -11928,14 +12043,28 @@ def _build_problem(
 
 
 def _collect_published_material_assets(
-    magnets: Sequence[MagnetHandle], current: object,
+    magnets: Sequence[MagnetHandle],
+    current: object,
+    *,
+    solids: Sequence[SolidHandle] = (),
 ) -> dict[str, Any] | None:
-    selected = [(magnet, version) for magnet in magnets if (version := magnet.material) is not None]
-    if not selected:
+    selected_magnets = [
+        (magnet, version)
+        for magnet in magnets
+        if (version := magnet._material_version) is not None
+    ]
+    selected_solids = [
+        (solid_handle, version)
+        for solid_handle in solids
+        if (version := solid_handle._material_version) is not None
+    ]
+    if not selected_magnets and not selected_solids:
         return None
 
     from fullmag.runtime.material_assets import (
         MATERIAL_ASSETS_VERSION,
+        _MAGNETOELASTIC_PROPERTY_KEYS,
+        _MECHANICAL_PROPERTY_KEYS,
         add_published_material_asset,
         canonical_material_assets,
     )
@@ -11946,21 +12075,68 @@ def _collect_published_material_assets(
         "assignments": {},
         "object_ids": {},
     }
-    for magnet, version in selected:
+    for magnet, version in selected_magnets:
+        mat_class = version.material_class
+        props: dict[str, Any] = {
+            "Ms": magnet.Ms,
+            "Aex": magnet.Aex,
+            "alpha": magnet._alpha_value,
+            "Dind": magnet.Dind,
+            "Dbulk": magnet.Dbulk,
+        }
+        if mat_class == "magnetoelastic":
+            saved = version._source["properties"]
+            for key in (*_MECHANICAL_PROPERTY_KEYS, *_MAGNETOELASTIC_PROPERTY_KEYS):
+                if key in saved:
+                    props[key] = saved[key]
+            if magnet._elasticity is not None:
+                try:
+                    mech = elasticity_to_catalog_properties(magnet._elasticity)
+                except ValueError:
+                    mech = None
+                if mech is not None:
+                    for key in _MECHANICAL_PROPERTY_KEYS:
+                        props.pop(key, None)
+                    props.update(mech)
+            if magnet._magnetoelastic is not None:
+                mel = coupling_to_catalog_properties(magnet._magnetoelastic)
+                for key in _MAGNETOELASTIC_PROPERTY_KEYS:
+                    props.pop(key, None)
+                props.update(mel)
         add_published_material_asset(
             metadata,
             name=magnet._name,
             object_id=magnet._object_id or magnet._name,
             display_name=version.display_name,
             source=version._copy_source(),
-            properties={
-                "Ms": magnet.Ms,
-                "Aex": magnet.Aex,
-                "alpha": magnet._alpha_value,
-                "Dind": magnet.Dind,
-                "Dbulk": magnet.Dbulk,
-            },
+            properties=props,
             active_dmi=magnet._active_material_dmi,
+            material_class=mat_class,
+        )
+    for solid_handle, version in selected_solids:
+        props = dict(version._source["properties"])
+        if solid_handle._elasticity is not None:
+            try:
+                mech = elasticity_to_catalog_properties(solid_handle._elasticity)
+            except ValueError:
+                mech = None
+            if mech is not None:
+                props = {
+                    "Ms": None,
+                    "Aex": None,
+                    "Dind": None,
+                    "Dbulk": None,
+                    **mech,
+                }
+        add_published_material_asset(
+            metadata,
+            name=solid_handle._name,
+            object_id=solid_handle._object_id,
+            display_name=version.display_name,
+            source=version._copy_source(),
+            properties=props,
+            active_dmi=set(),
+            material_class="elastic_solid",
         )
     return metadata
 

@@ -89,10 +89,12 @@ bool initialize_mesh_plan_fields(
     std::string &error);
 
 /*
- * Admit the legacy tet4/tri3 lane and the narrowly qualified explicit CPU/GPU
- * mixed-P1 operator tuple. All other mixed-topology plans fail closed before
- * backend operator construction.
+ * The native create ABI installs mechanics separately. Recognize the pure
+ * elastic plan before interpreting the positive volume markers as magnetic.
  */
+bool is_elastic_only_plan(const fullmag_fem_plan_desc &plan, bool rotated_dmi);
+
+/* Admit tetrahedral, mechanical and qualified mixed magnetic operator topologies. */
 bool validate_supported_physics_topology(
     const Context &ctx,
     const fullmag_fem_plan_desc &plan,
@@ -100,15 +102,15 @@ bool validate_supported_physics_topology(
 
 /*
  * Validate the native mixed-body ownership/separation proof before any MFEM
- * operator is constructed. A null certificate is accepted only for legacy
- * single-body topology; mixed magnetic markers or prism/tet bodies require a
- * positive native proof.
+ * operator is constructed. Prism cells mixed with other magnetic markers or
+ * magnetic tets require a proof. Purely elastic solids have no magnetic owners.
  */
 bool validate_mixed_body_certificate_v2(
     const fullmag_fem_plan_desc &plan,
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
     std::string &error,
-    const std::unordered_set<uint32_t> *non_magnetic_solid_markers = nullptr);
+    const std::unordered_set<uint32_t> *non_magnetic_solid_markers = nullptr,
+    bool rotated_dmi = false);
 
 /*
  * Initialize magnetic element and node masks from imported FEM mesh markers.

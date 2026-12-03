@@ -16,7 +16,7 @@ fn catalog_crud_persists_and_requires_current_entry_revision() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("material-library.sqlite3");
     let initial = list_at(&db).unwrap();
-    assert_eq!(initial.entries.len(), 5);
+    assert_eq!(initial.entries.len(), 10);
     let response = create_at(&db, write_request("custom:sample")).unwrap();
     let saved = response.material;
     assert_eq!(saved.references.len(), 2);
@@ -66,7 +66,7 @@ fn catalog_crud_persists_and_requires_current_entry_revision() {
     .unwrap();
     let remaining = list_at(&db).unwrap();
     assert_eq!(deleted.revision, remaining.revision);
-    assert_eq!(remaining.entries.len(), 6);
+    assert_eq!(remaining.entries.len(), 11);
     assert_eq!(
         delete_at(
             &db,
@@ -131,7 +131,7 @@ fn catalog_maps_collisions_builtin_guards_and_validation() {
         StatusCode::CONFLICT
     );
     let mut invalid = write_request("custom:bad");
-    invalid.properties.alpha = -0.1;
+    invalid.properties.alpha = Some(-0.1);
     assert_eq!(
         create_at(&db, invalid).unwrap_err().status,
         StatusCode::BAD_REQUEST
@@ -341,6 +341,10 @@ fn catalog_openapi_is_typed_and_independent_of_current_session_scope() {
     }
     let schemas = &document["components"]["schemas"];
     for name in [
+        "MaterialClass",
+        "MaterialElasticSymmetry",
+        "MaterialMagnetoelasticKind",
+        "MaterialAnisotropyReference",
         "MaterialLibraryResource",
         "MaterialLibraryEntryResource",
         "MaterialLibraryMutationResource",
@@ -371,8 +375,71 @@ fn catalog_openapi_is_typed_and_independent_of_current_session_scope() {
         assert!(schemas[name]["properties"]["source"]
             .to_string()
             .contains("SceneMaterialSource"));
+        assert!(schemas[name]["properties"]["material_class"]
+            .to_string()
+            .contains("MaterialClass"));
     }
     assert!(schemas["AuthoringTransactionRequest"]
         .to_string()
         .contains("assign_to_object_id"));
+}
+
+#[test]
+fn catalog_handlers_support_elastic_solid_and_magnetoelastic_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.sqlite3");
+
+    let elastic_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:sapphire",
+        "name": "Sapphire Substrate",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 3980.0,
+            "elastic_symmetry": "isotropic",
+            "youngs_modulus_pa": 345.0e9,
+            "poissons_ratio": 0.29
+        }
+    }))
+    .unwrap();
+    let saved = create_at(&db, elastic_req).unwrap().material;
+    assert_eq!(
+        saved.material_class,
+        crate::material_library::MaterialClass::ElasticSolid
+    );
+    assert!(saved.properties.alpha.is_none());
+
+    let bad_born: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_born",
+        "name": "Unstable",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 3980.0,
+            "elastic_symmetry": "isotropic",
+            "youngs_modulus_pa": 345.0e9,
+            "poissons_ratio": 0.5
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        create_at(&db, bad_born).unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let cross_class: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:cross",
+        "name": "Bad Elastic",
+        "material_class": "elastic_solid",
+        "properties": {
+            "Ms": 140000.0,
+            "density_kg_m3": 3980.0,
+            "elastic_symmetry": "isotropic",
+            "youngs_modulus_pa": 345.0e9,
+            "poissons_ratio": 0.29
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        create_at(&db, cross_class).unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
 }

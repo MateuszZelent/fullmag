@@ -68,6 +68,8 @@ def _render_equilibrium_mechanics_expr(raw: Mapping[str, object]) -> str:
         parts.append(
             f"elastic_residual_norm={_py_float_roundtrip(float(raw['elastic_residual_norm']))}"
         )
+    if raw.get("u0_sha256") is not None:
+        parts.append(f"u0_sha256={_py_repr(str(raw['u0_sha256']))}")
     return f"fm.EquilibriumMechanicalState({', '.join(parts)})"
 
 

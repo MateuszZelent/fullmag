@@ -1859,7 +1859,6 @@ mod all_in_gpu_fem_transfer_audit_tests {
 
 /// Native reducers expose aggregate DMI energy. In a rotated-only plan the
 /// aggregate is also the exact rotated component; it must not be zeroed.
-#[cfg(any(test, feature = "cuda", feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) fn split_rotated_only_dmi_energy(rotated_dmi_only: bool, aggregate: f64) -> (f64, f64) {
     (aggregate, if rotated_dmi_only { aggregate } else { 0.0 })
 }
@@ -5322,6 +5321,11 @@ pub(crate) struct FieldSnapshot {
 }
 
 impl FieldSnapshot {
+    pub(crate) fn component_major_values(values: &[f64], components: usize) -> impl Iterator<Item = f64> + '_ {
+        let values = &values[..values.len() / components * components];
+        (0..components).flat_map(move |axis| values.iter().skip(axis).step_by(components).copied())
+    }
+
     pub(crate) fn flatten_vec3(values: Vec<[f64; 3]>) -> Vec<f64> {
         values.into_iter().flatten().collect()
     }

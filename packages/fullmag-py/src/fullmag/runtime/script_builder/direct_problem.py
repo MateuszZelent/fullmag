@@ -2503,7 +2503,7 @@ def _relax_stage_kwargs_direct(
             break
 
     relax_mech = _text(stage.get("mechanics"))
-    if relax_mech and relax_mech != "none":
+    if relax_mech:
         kwargs["mechanics"] = relax_mech
     relax_el_rtol = _finite_number(stage.get("elastic_rtol"))
     if relax_el_rtol is not None:
@@ -3058,7 +3058,7 @@ def _apply_stage(
                         study.tableadd(str(expr))
         run_kwargs: dict[str, object] = {"until": until_seconds, **stage_id_kw}
         run_mech = _text(stage.get("mechanics"))
-        if run_mech and run_mech != "none":
+        if run_mech:
             run_kwargs["mechanics"] = run_mech
         run_scheme = _text(stage.get("mechanical_scheme"))
         if run_scheme and run_scheme != "auto":

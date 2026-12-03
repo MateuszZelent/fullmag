@@ -703,6 +703,32 @@ fn validate_conservative_relaxation(problem: &ProblemIR, errors: &mut Vec<String
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MechanicalOutputMode {
+    None,
+    PrescribedFdm,
+    Bidirectional,
+}
+
+impl MechanicalOutputMode {
+    pub(crate) fn for_problem(problem: &ProblemIR, backend: BackendTarget) -> Self {
+        if crate::mechanics::problem_has_bidirectional_mechanics(problem) {
+            Self::Bidirectional
+        } else if backend == BackendTarget::Fdm
+            && !problem.magnetoelastic_modules.is_empty()
+            && matches!(problem.study.mechanics(), Some(fullmag_ir::MechanicsIR::PrescribedStrain))
+        {
+            Self::PrescribedFdm
+        } else {
+            Self::None
+        }
+    }
+
+    fn accepts_field(self, name: &str) -> bool {
+        self == Self::Bidirectional || (self == Self::PrescribedFdm && name == "eden_mel")
+    }
+}
+
 pub(crate) fn validate_executable_outputs(
     outputs: &[OutputIR],
     enable_exchange: bool,
@@ -715,7 +741,7 @@ pub(crate) fn validate_executable_outputs(
     enable_e_rotated_dmi: bool,
     allow_h_dmi_bulk: bool,
     enable_magnetoelastic: bool,
-    enable_bidirectional_mechanics: bool,
+    mechanical_outputs: MechanicalOutputMode,
     enable_thermal: bool,
     enable_antenna_field: bool,
     enable_regional_field_drive: bool,
@@ -734,7 +760,7 @@ pub(crate) fn validate_executable_outputs(
         enable_e_rotated_dmi,
         allow_h_dmi_bulk,
         enable_magnetoelastic,
-        enable_bidirectional_mechanics,
+        mechanical_outputs,
         enable_thermal,
         enable_antenna_field,
         enable_regional_field_drive,
@@ -759,7 +785,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
     enable_e_rotated_dmi: bool,
     allow_h_dmi_bulk: bool,
     enable_magnetoelastic: bool,
-    enable_bidirectional_mechanics: bool,
+    mechanical_outputs: MechanicalOutputMode,
     enable_thermal: bool,
     enable_antenna_field: bool,
     enable_regional_field_drive: bool,
@@ -920,10 +946,10 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                             .to_string(),
                     );
                 } else if mechanical_fields.contains(&name.as_str())
-                    && !enable_bidirectional_mechanics
+                    && !mechanical_outputs.accepts_field(name)
                 {
                     errors.push(format!(
-                        "field output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "field output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("field:{name}")) {
@@ -980,10 +1006,10 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 } else if name == "E_mel" && !enable_magnetoelastic {
                     errors.push("scalar output 'E_mel' requires Magnetoelastic(...)".to_string());
                 } else if mechanical_scalars.contains(&name.as_str())
-                    && !enable_bidirectional_mechanics
+                    && mechanical_outputs != MechanicalOutputMode::Bidirectional
                 {
                     errors.push(format!(
-                        "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("scalar:{name}")) {
@@ -994,7 +1020,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 }
             }
             OutputIR::Snapshot {
-                field, component, ..
+                field, component, layer, ..
             } => {
                 if !allowed_snapshot_fields.contains(&field.as_str())
                     && !mechanical_fields.contains(&field.as_str())
@@ -1037,11 +1063,16 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "snapshot field 'H_ant' requires at least one antenna current module"
                             .to_string(),
                     );
+                } else if mechanical_outputs == MechanicalOutputMode::PrescribedFdm
+                    && field == "eden_mel"
+                    && (component != "3D" || layer.is_some())
+                {
+                    errors.push("snapshot field 'eden_mel' requires the full scalar field (3D, all layers)".into());
                 } else if mechanical_fields.contains(&field.as_str())
-                    && !enable_bidirectional_mechanics
+                    && !mechanical_outputs.accepts_field(field)
                 {
                     errors.push(format!(
-                        "snapshot field '{field}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "snapshot field '{field}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 let key = if component == "3D" {

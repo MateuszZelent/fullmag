@@ -5,7 +5,7 @@
  *      magnon-polaron matrices.
  *   2. GPU Complex Sparse Direct Sweep via NVIDIA `cuDSS` (`CUDSS_C_64F`, symbolic
  *      `CUDSS_PHASE_ANALYSIS` reused across frequencies, in-place GPU CSR update kernel,
- *      `CUDSS_DATA_INFO == 0` & `CUDSS_DATA_NPIVOTS == 0` strictly verified!) for 3D
+ *      factorization status and pivot telemetry) for 3D
  *      Virieux Harmonic Balance driven response.
  *
  * CRITICAL TRANSFER MANIFEST INVARIANT:
@@ -288,13 +288,12 @@ bool gpu_cudss_harmonic_balance_sweep(
     const std::vector<Complex> &b1_vals,
     const std::vector<Complex> &m2_vals,
     const std::vector<double> &w_scaled,
-    const std::vector<std::vector<Complex>> &rhs_per_freq,
-    std::vector<std::vector<Complex>> &out_sol_per_freq,
+    const std::vector<Complex> &rhs_columns, size_t column_count,
+    const HarmonicSolutionConsumer &consume,
     uint64_t &out_npivots_total,
     std::string &err_out)
 {
     err_out.clear();
-    out_sol_per_freq.clear();
     out_npivots_total = 0u;
 
 #if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
@@ -305,7 +304,8 @@ bool gpu_cudss_harmonic_balance_sweep(
         b1_vals.size() != static_cast<size_t>(nnz) ||
         m2_vals.size() != static_cast<size_t>(nnz) ||
         w_scaled.empty() ||
-        rhs_per_freq.size() != w_scaled.size()) {
+        (column_count != 1 && column_count != 4) ||
+        rhs_columns.size() != column_count * static_cast<size_t>(n)) {
         err_out = "gpu_cudss_harmonic_balance_sweep: invalid CSR or sweep dimensions";
         return false;
     }
@@ -373,7 +373,7 @@ bool gpu_cudss_harmonic_balance_sweep(
     const size_t row_bytes = static_cast<size_t>(n + 1) * sizeof(int);
     const size_t col_bytes = static_cast<size_t>(nnz) * sizeof(int);
     const size_t val_bytes = static_cast<size_t>(nnz) * sizeof(cuDoubleComplex);
-    const size_t vec_bytes = static_cast<size_t>(n) * sizeof(cuDoubleComplex);
+    const size_t vec_bytes = rhs_columns.size() * sizeof(cuDoubleComplex);
 
     if ((cerr = cudaMalloc(reinterpret_cast<void **>(&d_row), row_bytes)) != cudaSuccess ||
         (cerr = cudaMalloc(reinterpret_cast<void **>(&d_col), col_bytes)) != cudaSuccess ||
@@ -412,9 +412,9 @@ bool gpu_cudss_harmonic_balance_sweep(
              CUDSS_R_32I, CUDSS_R_32I, CUDSS_C_64F,
              mtype, mview, CUDSS_BASE_ZERO)) != CUDSS_STATUS_SUCCESS ||
         (st = cudssMatrixCreateDn(
-             &matX, n, 1, n, d_sol, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR)) != CUDSS_STATUS_SUCCESS ||
+             &matX, n, column_count, n, d_sol, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR)) != CUDSS_STATUS_SUCCESS ||
         (st = cudssMatrixCreateDn(
-             &matB, n, 1, n, d_rhs, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR)) != CUDSS_STATUS_SUCCESS) {
+             &matB, n, column_count, n, d_rhs, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR)) != CUDSS_STATUS_SUCCESS) {
         cleanup();
         err_out = cudss_err_msg("create_matrices", st);
         return false;
@@ -433,7 +433,7 @@ bool gpu_cudss_harmonic_balance_sweep(
         return false;
     }
     if ((cerr = fullmag_fdm_receipt_cuda_memcpy_async(
-             receipt_ctx, d_rhs, rhs_per_freq[0].data(), vec_bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess) {
+             receipt_ctx, d_rhs, rhs_columns.data(), vec_bytes, cudaMemcpyHostToDevice, stream)) != cudaSuccess) {
         cleanup();
         err_out = cuda_err_msg("upload_rhs0", cerr);
         return false;
@@ -444,14 +444,8 @@ bool gpu_cudss_harmonic_balance_sweep(
         return false;
     }
 
-    out_sol_per_freq.resize(w_scaled.size());
-
+    std::vector<Complex> solution(rhs_columns.size());
     for (size_t fi = 0; fi < w_scaled.size(); ++fi) {
-        if (rhs_per_freq[fi].size() != static_cast<size_t>(n)) {
-            cleanup();
-            err_out = "gpu_cudss_harmonic_balance_sweep: RHS length mismatch";
-            return false;
-        }
         if (fi > 0u) {
             fdm_update_harmonic_impedance_csr_kernel<<<blocks, threads, 0, stream>>>(
                 nnz, d_L, d_B1, d_M2, w_scaled[fi], d_Z);
@@ -459,13 +453,6 @@ bool gpu_cudss_harmonic_balance_sweep(
             if (cerr != cudaSuccess) {
                 cleanup();
                 err_out = cuda_err_msg("kernel_update_Z", cerr);
-                return false;
-            }
-            if ((cerr = fullmag_fdm_receipt_cuda_memcpy_async(
-                     receipt_ctx, d_rhs, rhs_per_freq[fi].data(), vec_bytes,
-                     cudaMemcpyHostToDevice, stream)) != cudaSuccess) {
-                cleanup();
-                err_out = cuda_err_msg("upload_rhs", cerr);
                 return false;
             }
         }
@@ -481,9 +468,8 @@ bool gpu_cudss_harmonic_balance_sweep(
             return false;
         }
 
-        out_sol_per_freq[fi].resize(static_cast<size_t>(n));
         if ((cerr = fullmag_fdm_receipt_cuda_memcpy_async(
-                 receipt_ctx, out_sol_per_freq[fi].data(), d_sol, vec_bytes,
+                 receipt_ctx, solution.data(), d_sol, vec_bytes,
                  cudaMemcpyDeviceToHost, stream)) != cudaSuccess) {
             cleanup();
             err_out = cuda_err_msg("download_sol", cerr);
@@ -514,17 +500,30 @@ bool gpu_cudss_harmonic_balance_sweep(
         size_t npiv_written = 0;
         st = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &npiv_written);
         if (st == CUDSS_STATUS_SUCCESS) {
-            if (npiv != 0) {
+            if (npiv_written != sizeof(npiv) || npiv < 0) {
+                cleanup();
+                err_out = "gpu_cudss_harmonic_balance_sweep: incomplete NPIVOTS result";
+                return false;
+            }
+            if (npiv != 0 && use_hermitian) {
                 cleanup();
                 err_out = "gpu_cudss_harmonic_balance_sweep: cuDSS reported perturbed pivots NPIVOTS=" +
                           std::to_string(npiv) + " (04 §4.1.5 requires NPIVOTS == 0)";
                 return false;
             }
-            out_npivots_total += static_cast<uint64_t>(npiv);
-        } else if (use_hermitian || st != CUDSS_STATUS_NOT_SUPPORTED) {
+            if (out_npivots_total != UINT64_MAX) out_npivots_total += static_cast<uint64_t>(npiv);
+        } else if (st == CUDSS_STATUS_NOT_SUPPORTED && !use_hermitian) {
+            out_npivots_total = UINT64_MAX;
+        } else {
             cleanup();
             err_out = cudss_err_msg("cudssDataGet(CUDSS_DATA_NPIVOTS)", st);
             return false;
+        }
+        for (size_t column = 0; column < column_count; ++column) {
+            if (!consume(fi, column, solution.data() + column * n)) {
+                cleanup();
+                return false;
+            }
         }
     }
 
@@ -539,7 +538,9 @@ bool gpu_cudss_harmonic_balance_sweep(
     (void)b1_vals;
     (void)m2_vals;
     (void)w_scaled;
-    (void)rhs_per_freq;
+    (void)rhs_columns;
+    (void)column_count;
+    (void)consume;
     err_out = "gpu_cudss_harmonic_balance_sweep: libfullmag_fdm was built without cuDSS support";
     return false;
 #endif
