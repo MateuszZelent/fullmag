@@ -27,6 +27,35 @@ pub(crate) async fn discover_platform_gpu_inventory(
     state: &AppState,
 ) -> Result<GpuInventorySnapshot, ApiError> {
     let registry = state.gpu_reservations.clone();
+    #[cfg(test)]
+    let override_devices = state
+        .test_gpu_inventory_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    #[cfg(test)]
+    if let Some(mut devices) = override_devices {
+        return tokio::task::spawn_blocking(move || {
+            let active_reservations = registry.list_active().unwrap_or_default();
+            for dev in &mut devices {
+                dev.reservation = active_reservations
+                    .iter()
+                    .find(|rec| rec.gpu_uuid == dev.uuid)
+                    .cloned();
+            }
+            GpuInventorySnapshot {
+                status: "ok".to_string(),
+                reason: None,
+                sample_time_unix_ms: fullmag_runner::gpu_reservations::now_unix_ms(),
+                compiled_cuda_architectures: vec!["sm_75".to_string(), "sm_86".to_string()],
+                cuda_visible_devices_mask: None,
+                devices,
+                active_reservations,
+            }
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")));
+    }
     tokio::task::spawn_blocking(move || {
         discover_host_gpus(&registry, &GpuInventoryOptions::default())
     })

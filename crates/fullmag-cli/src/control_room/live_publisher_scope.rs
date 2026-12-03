@@ -47,6 +47,26 @@ impl LivePublisherScope {
         let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         binding.as_ref().map(|scope| scope.is_some()).map_err(|error| anyhow!(error.clone()))
     }
+    #[cfg(test)]
+    pub(crate) fn from_expected_scope_for_test(scope: Option<ExpectedSessionScope>) -> Self {
+        Self { binding: Mutex::new(Ok(scope)) }
+    }
+    pub(crate) fn current_scope_header_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
+        let Some(scope) = binding.as_ref().map_err(|error| anyhow!(error.clone()))? else {
+            return Ok(None);
+        };
+        scope.validate(session_id)?;
+        Ok(Some(scope.header()))
+    }
+    pub(crate) fn current_api_instance_id(&self) -> Option<String> {
+        let binding = self.binding.lock().ok()?;
+        let scope = binding.as_ref().ok()?.as_ref()?;
+        scope
+            .request_scope_epoch
+            .rsplit_once(':')
+            .map(|(instance, _)| instance.to_string())
+    }
     pub(crate) fn send(
         &self,
         session_id: &str,
@@ -57,17 +77,19 @@ impl LivePublisherScope {
         let mut binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         let previous = binding.as_ref().map_err(|error| anyhow!(error.clone()))?.clone();
         let expected_pinned_instance = super::pinned_api_auth_instance_for_url(url);
-        let expected_instance = expected_pinned_instance.clone().or_else(|| {
-            previous.as_ref().and_then(|scope| {
-                scope
-                    .request_scope_epoch
-                    .rsplit_once(':')
-                    .map(|(instance, _)| instance.to_string())
-            })
+        let fallback_scope_instance = previous.as_ref().and_then(|scope| {
+            scope
+                .request_scope_epoch
+                .rsplit_once(':')
+                .map(|(instance, _)| instance.to_string())
         });
         request = super::with_api_auth_for_url(request, url);
-        if let Some(ref inst) = expected_instance {
-            request = request.header("x-fullmag-api-instance", inst);
+        // with_api_auth_for_url already attaches x-fullmag-api-instance when pinned;
+        // only add the scope-derived fallback when no pinned auth target matched.
+        if expected_pinned_instance.is_none() {
+            if let Some(ref inst) = fallback_scope_instance {
+                request = request.header("x-fullmag-api-instance", inst);
+            }
         }
         if let Some(scope) = previous.as_ref() {
             scope.validate(session_id)?;
@@ -176,7 +198,7 @@ fn decode_canonical_component(value: &str) -> Option<String> {
     (encode_uri_component(&decoded) == value).then_some(decoded)
 }
 
-fn encode_uri_component(value: &str) -> String {
+pub(crate) fn encode_uri_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.as_bytes() {
         if is_uri_component_unescaped(*byte) {

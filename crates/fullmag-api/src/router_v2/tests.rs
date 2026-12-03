@@ -722,6 +722,8 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         current_live_realtime_before_send_hook: shared_realtime_hook,
         force_session_projector_for_test: false,
+        test_gpu_inventory_override: Arc::new(std::sync::Mutex::new(None)),
+        before_scene_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     })
 }
@@ -3539,6 +3541,8 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         current_live_realtime_before_send_hook: shared_realtime_hook,
         force_session_projector_for_test: false,
+        test_gpu_inventory_override: Arc::new(std::sync::Mutex::new(None)),
+        before_scene_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     });
 
@@ -59460,7 +59464,7 @@ study.run(1e-12)
         scene_a.scene.name = "Concurrent Model Alpha".to_string();
         if let Some(material) = scene_a.materials.first_mut() {
             material.properties.ms = Some(810e3);
-            material.properties.alpha = 0.05;
+            material.properties.alpha = Some(0.05);
         }
         let mut guard_a = ctx_a.current_live_state.write().await;
         let snap_a = guard_a.as_mut().unwrap();
@@ -59472,7 +59476,7 @@ study.run(1e-12)
         scene_b.scene.name = "Concurrent Model Beta".to_string();
         if let Some(material) = scene_b.materials.first_mut() {
             material.properties.ms = Some(420e3);
-            material.properties.alpha = 0.25;
+            material.properties.alpha = Some(0.25);
         }
         let mut guard_b = ctx_b.current_live_state.write().await;
         let snap_b = guard_b.as_mut().unwrap();
@@ -59909,7 +59913,7 @@ study.run(1e-12)
         scene.scene.name = "Edited User File Scene".to_string();
         if let Some(material) = scene.materials.first_mut() {
             material.properties.ms = Some(910e3);
-            material.properties.alpha = 0.07;
+            material.properties.alpha = Some(0.07);
         }
         let mut guard = ctx.current_live_state.write().await;
         let snap = guard.as_mut().unwrap();
@@ -60879,7 +60883,7 @@ async fn multi_session_unsynced_user_file_fms_export_renders_edited_scene_not_st
         scene.scene.name = "Unsynced Edited User File Scene".to_string();
         if let Some(material) = scene.materials.first_mut() {
             material.properties.ms = Some(910e3);
-            material.properties.alpha = 0.07;
+            material.properties.alpha = Some(0.07);
         }
         let mut guard = ctx.current_live_state.write().await;
         let snap = guard.as_mut().unwrap();
@@ -61884,7 +61888,7 @@ async fn multi_session_user_file_sync_then_edit_then_fms_export_packages_edited_
         scene.scene.name = "Synced R1 Scene".to_string();
         if let Some(material) = scene.materials.first_mut() {
             material.properties.ms = Some(820e3);
-            material.properties.alpha = 0.02;
+            material.properties.alpha = Some(0.02);
         }
         let mut guard = ctx.current_live_state.write().await;
         let snap = guard.as_mut().unwrap();
@@ -61934,7 +61938,7 @@ async fn multi_session_user_file_sync_then_edit_then_fms_export_packages_edited_
         scene.scene.name = "Edited R2 Scene After Sync".to_string();
         if let Some(material) = scene.materials.first_mut() {
             material.properties.ms = Some(950e3);
-            material.properties.alpha = 0.09;
+            material.properties.alpha = Some(0.09);
         }
     }
 
@@ -62004,6 +62008,1149 @@ async fn multi_session_user_file_sync_then_edit_then_fms_export_packages_edited_
     assert!(
         !main_py.contains("820000") && !main_py.contains("820e3"),
         "exported project/main.py MUST NOT retain stale R1 Ms=820e3: {main_py}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_full_router_internal_live_runner_routes_by_verified_scope_and_isolates_sessions() {
+    let state = test_app_state();
+    let app = crate::build_full_api_router(state.clone(), None, None, false);
+
+    // 1. Create two concurrent scratch sessions A and B through the FULL router.
+    let create_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Runner Session A",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a.status(), StatusCode::CREATED);
+    let id_a = body_json(create_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Runner Session B",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_b.status(), StatusCode::CREATED);
+    let id_b = body_json(create_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, id_b);
+
+    // Confirm root bound_session is empty (both live sessions live in `live_sessions`).
+    assert!(state.bound_session.current_live_state.read().await.is_none());
+
+    // Read each session's canonical `session_scope` from GET /v2/sessions.
+    let list_json = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let sessions_arr = list_json["sessions"].as_array().unwrap();
+    let scope_a = sessions_arr
+        .iter()
+        .find(|s| s["session_id"].as_str() == Some(id_a.as_str()))
+        .unwrap()["session_scope"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let scope_b = sessions_arr
+        .iter()
+        .find(|s| s["session_id"].as_str() == Some(id_b.as_str()))
+        .unwrap()["session_scope"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let make_live_state = |step: u64, time: f64| {
+        serde_json::json!({
+            "status": "running",
+            "updated_at_unix_ms": 1_700_000_000_000_u64 + step,
+            "latest_step": {
+                "step": step,
+                "time": time,
+                "dt": 1e-13,
+                "e_ex": 1.0,
+                "e_demag": 2.0,
+                "e_ext": 3.0,
+                "e_total": 6.0,
+                "max_dm_dt": 1e-4,
+                "max_h_eff": 100.0,
+                "wall_time_ns": 1_000_u64,
+                "grid": [4, 4, 1],
+                "finished": false
+            }
+        })
+    };
+    let make_scalar_row = |step: u64, time: f64, mx: f64| {
+        serde_json::json!({
+            "step": step,
+            "time": time,
+            "solver_dt": 1e-13,
+            "mx": mx,
+            "my": 0.0,
+            "mz": 0.0,
+            "e_ex": 1.0,
+            "e_demag": 2.0,
+            "e_ext": 3.0,
+            "e_total": 6.0,
+            "max_dm_dt": 1e-4,
+            "max_h_eff": 100.0,
+            "max_h_demag": 10.0
+        })
+    };
+
+    // 2. Publish runner sequence for session A (non-current or current) with A's verified scope.
+    let snap_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/snapshot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_a,
+                        "session_status": "running",
+                        "run": {
+                            "session_id": id_a,
+                            "run_id": "run-a",
+                            "status": "running",
+                            "total_steps": 11,
+                            "artifact_dir": "results"
+                        },
+                        "live_state": make_live_state(11, 1.1e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_a.status(),
+        StatusCode::OK,
+        "first attached runner snapshot for session A must succeed (never 409 bootstrap error)"
+    );
+
+    let runtime_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/runtime")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_a,
+                        "live_state": make_live_state(12, 1.2e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime_a.status(), StatusCode::OK);
+
+    let scalars_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/scalars")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_a,
+                        "latest_scalar_row": make_scalar_row(12, 1.2e-12, 0.91)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scalars_a.status(), StatusCode::OK);
+
+    let hb_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::from(serde_json::json!({ "session_id": id_a }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb_a.status(), StatusCode::OK);
+
+    // 3. Publish separate runner sequence for session B with B's verified scope.
+    let snap_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/snapshot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_b.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_b,
+                        "session_status": "running",
+                        "run": {
+                            "session_id": id_b,
+                            "run_id": "run-b",
+                            "status": "running",
+                            "total_steps": 21,
+                            "artifact_dir": "results"
+                        },
+                        "live_state": make_live_state(21, 2.1e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_b.status(), StatusCode::OK);
+
+    let runtime_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/runtime")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_b.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_b,
+                        "live_state": make_live_state(22, 2.2e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime_b.status(), StatusCode::OK);
+
+    let scalars_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/scalars")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_b.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_b,
+                        "latest_scalar_row": make_scalar_row(22, 2.2e-12, -0.44)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scalars_b.status(), StatusCode::OK);
+
+    let hb_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_b.clone())
+                .body(Body::from(serde_json::json!({ "session_id": id_b }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb_b.status(), StatusCode::OK);
+
+    // 4. Verify control/wait routes to each session by verified scope (204 idle, 200 when commanded).
+    let wait_idle_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/internal/live/current/control/wait?after_seq=0&timeout_ms=50")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wait_idle_a.status(), StatusCode::NO_CONTENT);
+
+    // Enqueue a control command strictly on session A and verify ONLY A's runner receives it.
+    let cmd_a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_a}/simulation/commands"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::from(
+                    serde_json::json!({ "kind": "compute_energies" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cmd_a_status = cmd_a_resp.status();
+    let cmd_a_body = body_json(cmd_a_resp).await;
+    assert!(
+        matches!(cmd_a_status, StatusCode::OK | StatusCode::ACCEPTED),
+        "expected 200/202 for session A command, got {cmd_a_status}: {cmd_a_body}"
+    );
+
+    let wait_b_no_leak = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/internal/live/current/control/wait?after_seq=0&timeout_ms=50")
+                .header("x-fullmag-session-scope", scope_b.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_b_no_leak.status(),
+        StatusCode::NO_CONTENT,
+        "session B control/wait must NEVER receive session A's command"
+    );
+
+    let wait_a_cmd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/internal/live/current/control/wait?after_seq=0&timeout_ms=50")
+                .header("x-fullmag-session-scope", scope_a.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wait_a_cmd.status(), StatusCode::OK);
+    assert_eq!(body_json(wait_a_cmd).await["kind"], "compute_energies");
+
+    // 5. Verify status & published frames are completely isolated between session A and session B.
+    let status_a = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{id_a}/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let status_b = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{id_b}/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status_a["session"]["session_id"], id_a);
+    assert_eq!(status_a["run"]["run_id"], "run-a");
+    assert_eq!(status_a["run"]["solver_steps"].as_u64(), Some(11));
+    assert!((status_a["run"]["solver_time"].as_f64().unwrap() - 1.2e-12).abs() < 1e-20);
+    assert_eq!(status_a["solver"]["state"], "running");
+    assert_eq!(status_b["session"]["session_id"], id_b);
+    assert_eq!(status_b["run"]["run_id"], "run-b");
+    assert_eq!(status_b["run"]["solver_steps"].as_u64(), Some(21));
+    assert!((status_b["run"]["solver_time"].as_f64().unwrap() - 2.2e-12).abs() < 1e-20);
+    assert_eq!(status_b["solver"]["state"], "running");
+
+    let ctx_a = state.get_live_session(&id_a).unwrap();
+    let ctx_b = state.get_live_session(&id_b).unwrap();
+    assert_eq!(
+        ctx_a.current_live_state.read().await.as_ref().unwrap().scalar_rows.last().map(|r| r.mx),
+        Some(0.91)
+    );
+    assert_eq!(
+        ctx_b.current_live_state.read().await.as_ref().unwrap().scalar_rows.last().map(|r| r.mx),
+        Some(-0.44)
+    );
+
+    // 6. Stale or wrong x-fullmag-session-scope MUST be rejected with 409 across snapshot, heartbeat, and control/wait.
+    let stale_scope_a = format!(
+        "session={}&epoch=wrong-epoch&request_scope_epoch=wrong%3A999",
+        crate::router_v2::middleware::session_scope::encode_uri_component(&id_a)
+    );
+    let stale_snap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/snapshot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", stale_scope_a.clone())
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": id_a,
+                        "live_state": make_live_state(99, 9.9e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_snap.status(), StatusCode::CONFLICT);
+
+    let stale_hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", stale_scope_a.clone())
+                .body(Body::from(serde_json::json!({ "session_id": id_a }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_hb.status(), StatusCode::CONFLICT);
+
+    let stale_wait = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/internal/live/current/control/wait?after_seq=0&timeout_ms=50")
+                .header("x-fullmag-session-scope", stale_scope_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_wait.status(), StatusCode::CONFLICT);
+
+    let unknown_scope = "session=ghost-session&epoch=ghost%401&request_scope_epoch=inst%3A1";
+    let unknown_snap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/snapshot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-fullmag-session-scope", unknown_scope)
+                .body(Body::from(
+                    serde_json::json!({
+                        "session_id": "ghost-session",
+                        "live_state": make_live_state(1, 1e-12)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_snap.status(), StatusCode::CONFLICT);
+    // Neither session A nor session B was perturbed by stale/unknown scope attempts.
+    assert_eq!(
+        ctx_a.current_live_state.read().await.as_ref().unwrap().live_state.as_ref().unwrap().latest_step.step,
+        12
+    );
+    assert_eq!(
+        ctx_b.current_live_state.read().await.as_ref().unwrap().live_state.as_ref().unwrap().latest_step.step,
+        22
+    );
+}
+
+#[tokio::test]
+async fn gpu_reservation_put_and_delete_preserve_old_lease_across_failed_commit_under_concurrent_contention() {
+    use fullmag_ir::GpuAllocationModeIR;
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::GpuReservationOwnerKind;
+
+    const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const GPU_B: &str = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+
+    let fake_device = |uuid: &str, idx: u32, name: &str| GpuInventoryDevice {
+        uuid: uuid.to_string(),
+        host_index: idx,
+        cuda_ordinal: Some(idx),
+        name: name.to_string(),
+        pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 2.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(42.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let state = test_app_state();
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+        fake_device(GPU_A, 0, "Synthetic RTX A"),
+        fake_device(GPU_B, 1, "Synthetic RTX B"),
+    ]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // Create two concurrent GPU sessions (Session 1 and Session 2).
+    let create_s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "GPU Lease Session 1",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_s1.status(), StatusCode::CREATED);
+    let s1 = body_json(create_s1).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "GPU Lease Session 2",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_s2.status(), StatusCode::CREATED);
+    let s2 = body_json(create_s2).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Session 1 reserves GPU_A cleanly via PUT /gpu-reservation.
+    let init_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s1}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_put.status(), StatusCode::OK);
+    let original_res_a = state
+        .gpu_reservations
+        .find_for_owner(GpuReservationOwnerKind::Session, &s1)
+        .unwrap()
+        .expect("Session 1 must hold GPU_A");
+    assert_eq!(original_res_a.gpu_uuid, GPU_A);
+
+    // ── Case 1: PUT GPU_A -> GPU_B fails during scene commit while Session 2 races for GPU_A ──
+    {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *state.before_scene_commit_hook.lock().await = Some(crate::types::BeforeSceneCommitHook {
+            target_session_id: s1.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fail_with_message: Some("simulated PUT scene commit failure".to_string()),
+        });
+
+        let app_for_s1 = app.clone();
+        let s1_for_task = s1.clone();
+        let s1_put_task = tokio::spawn(async move {
+            app_for_s1
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v2/sessions/{s1_for_task}/gpu-reservation"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "selector": "required",
+                                "device_uuids": [GPU_B]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until Session 1 is inside scene commit (holding BOTH GPU_A and GPU_B).
+        entered.notified().await;
+
+        // Session 2 concurrently tries to claim GPU_A -> MUST fail with 409 gpu_reservation_conflict!
+        let s2_grab_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2_grab_a.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(s2_grab_a).await["code"], "gpu_reservation_conflict");
+
+        // Release Session 1's commit -> commit fails!
+        resume.notify_one();
+        let s1_put_resp = s1_put_task.await.unwrap();
+        assert_eq!(s1_put_resp.status(), StatusCode::CONFLICT);
+        *state.before_scene_commit_hook.lock().await = None;
+
+        // Verify registry & BOTH scenes are strictly consistent:
+        // - Session 1 STILL owns exact original GPU_A reservation_id & timestamps.
+        // - GPU_B was cleanly rolled back (only 1 active reservation in ledger).
+        // - Session 1's scene still declares `session_reserved` on GPU_A.
+        // - Session 2 owns NO reservation and its scene does NOT declare `session_reserved`.
+        let active = state.gpu_reservations.list_active().unwrap();
+        assert_eq!(active.len(), 1, "only Session 1's original GPU_A lease may remain");
+        assert_eq!(active[0], original_res_a);
+        assert!(state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &s2)
+            .unwrap()
+            .is_none());
+
+        let s1_ctx = state.get_live_session(&s1).unwrap();
+        let s1_gpu = s1_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .scene_document
+            .as_ref()
+            .unwrap()
+            .study
+            .compute_resources
+            .as_ref()
+            .unwrap()
+            .gpu
+            .clone()
+            .unwrap();
+        assert_eq!(s1_gpu.allocation_mode, GpuAllocationModeIR::SessionReserved);
+        assert_eq!(s1_gpu.device_uuids, vec![GPU_A.to_string()]);
+
+        let s2_ctx = state.get_live_session(&s2).unwrap();
+        let s2_gpu_mode = s2_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .scene_document
+            .as_ref()
+            .unwrap()
+            .study
+            .compute_resources
+            .as_ref()
+            .and_then(|r| r.gpu.as_ref())
+            .map(|g| g.allocation_mode);
+        assert_ne!(s2_gpu_mode, Some(GpuAllocationModeIR::SessionReserved));
+    }
+
+    // ── Case 2: DELETE GPU_A fails during scene commit while Session 2 races for GPU_A ──
+    {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *state.before_scene_commit_hook.lock().await = Some(crate::types::BeforeSceneCommitHook {
+            target_session_id: s1.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fail_with_message: Some("simulated DELETE scene commit failure".to_string()),
+        });
+
+        let app_for_s1 = app.clone();
+        let s1_for_task = s1.clone();
+        let s1_del_task = tokio::spawn(async move {
+            app_for_s1
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v2/sessions/{s1_for_task}/gpu-reservation"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until Session 1 is inside scene commit (STILL holding GPU_A!).
+        entered.notified().await;
+
+        // Session 2 concurrently tries to claim GPU_A -> MUST fail with 409 gpu_reservation_conflict!
+        let s2_grab_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2_grab_a.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(s2_grab_a).await["code"], "gpu_reservation_conflict");
+
+        // Release Session 1's commit -> commit fails!
+        resume.notify_one();
+        let s1_del_resp = s1_del_task.await.unwrap();
+        assert_eq!(s1_del_resp.status(), StatusCode::CONFLICT);
+        *state.before_scene_commit_hook.lock().await = None;
+
+        // Verify registry & BOTH scenes are still strictly consistent:
+        let active = state.gpu_reservations.list_active().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0], original_res_a);
+        assert!(state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &s2)
+            .unwrap()
+            .is_none());
+
+        let s1_ctx = state.get_live_session(&s1).unwrap();
+        let s1_gpu = s1_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .scene_document
+            .as_ref()
+            .unwrap()
+            .study
+            .compute_resources
+            .as_ref()
+            .unwrap()
+            .gpu
+            .clone()
+            .unwrap();
+        assert_eq!(s1_gpu.allocation_mode, GpuAllocationModeIR::SessionReserved);
+        assert_eq!(s1_gpu.device_uuids, vec![GPU_A.to_string()]);
+    }
+
+    // ── Case 3: Happy-path PUT GPU_A -> GPU_B releases GPU_A only after commit so Session 2 can claim GPU_A ──
+    let swap_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s1}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_B]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(swap_ok.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &s1)
+            .unwrap()
+            .unwrap()
+            .gpu_uuid,
+        GPU_B
+    );
+    let s2_claim_a_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2_claim_a_ok.status(), StatusCode::OK);
+    assert_eq!(state.gpu_reservations.list_active().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn multi_session_imported_fms_edit_via_api_then_export_packages_updated_scene_and_main_py() {
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-imported-fms-edit-reexport-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let user_script = user_dir.join("seed_archive.py");
+    let seed_script = concat!(
+        "import fullmag as fm\n",
+        "\n",
+        "study = fm.study(\"seed_archive\")\n",
+        "study.engine(\"fem\")\n",
+        "\n",
+        "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+        "body.Ms = 710e3\n",
+        "body.Aex = 13e-12\n",
+        "body.alpha = 0.015\n",
+        "body.m = fm.texture.uniform(1, 0, 0)\n",
+        "\n",
+        "study.run(1e-12)\n",
+    );
+    fs::write(&user_script, seed_script).unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Seed a session with initial Ms=710e3, alpha=0.015, sync, export `.fms`, and delete it.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Seed Export Session",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let session_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let material_id = {
+        let ctx = state.get_live_session(&session_id).unwrap();
+        let mut scene = sample_scene_document();
+        scene.revision = 1;
+        scene.scene.id = session_id.clone();
+        scene.scene.name = "Seed Imported Archive".to_string();
+        let mat_id = scene.materials[0].id.clone();
+        scene.materials[0].properties.ms = Some(710e3);
+        scene.materials[0].properties.alpha = Some(0.015);
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+        mat_id
+    };
+
+    let seed_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_export.status(), StatusCode::OK);
+    let seed_fms_base64 = body_json(seed_export).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let del_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{session_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_seed.status(), StatusCode::NO_CONTENT);
+
+    // 2. Import the `.fms` archive into a fresh session (its `project/main.py` lives in `session-store` -> origin="generated").
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let imported_id = body_json(import_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Confirm imported script lives in managed `session-store` and is classified as `generated`.
+    {
+        let imported_ctx = state.get_live_session(&imported_id).unwrap();
+        let imported_path = imported_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .script_path
+            .clone();
+        assert_eq!(
+            crate::script::script_origin(&workspace_dir, &imported_path),
+            crate::script::SCRIPT_ORIGIN_GENERATED
+        );
+        assert!(
+            imported_ctx
+                .last_synced_canonical_script
+                .read()
+                .await
+                .is_some(),
+            "import must record synced script revision/hash linkage"
+        );
+    }
+
+    // 3. Mutate a material parameter through the v2 API (Ms = 975e3, alpha = 0.085) WITHOUT calling manual `model/syncs`!
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": {
+                            "Ms": 975000.0,
+                            "alpha": 0.085
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // 4. Re-export `.fms` WITHOUT calling manual `model/syncs` and verify BOTH ZIP files!
+    let reexport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reexport_resp.status(), StatusCode::OK);
+    let reexported_b64 = body_json(reexport_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reexported_bytes = base64::engine::general_purpose::STANDARD
+        .decode(reexported_b64)
+        .expect("valid base64 reexported archive");
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(reexported_bytes)).expect("valid .fms zip");
+    let mut scene_json_text = String::new();
+    archive
+        .by_name("project/scene_document.json")
+        .expect("project/scene_document.json must exist in reexported .fms")
+        .read_to_string(&mut scene_json_text)
+        .unwrap();
+    let scene_json: serde_json::Value = serde_json::from_str(&scene_json_text).unwrap();
+    assert_eq!(
+        scene_json["materials"][0]["properties"]["Ms"].as_f64(),
+        Some(975_000.0)
+    );
+    assert_eq!(
+        scene_json["materials"][0]["properties"]["alpha"].as_f64(),
+        Some(0.085)
+    );
+
+    let mut main_py = String::new();
+    archive
+        .by_name("project/main.py")
+        .expect("project/main.py must exist in reexported .fms")
+        .read_to_string(&mut main_py)
+        .unwrap();
+    assert!(
+        main_py.contains("975000")
+            || main_py.contains("975e3")
+            || main_py.contains("9.75e5")
+            || main_py.contains("9.75e+05"),
+        "re-exported project/main.py MUST reflect edited Ms=975e3: {main_py}"
+    );
+    assert!(
+        main_py.contains("0.085"),
+        "re-exported project/main.py MUST reflect edited alpha=0.085: {main_py}"
+    );
+    assert!(
+        !main_py.contains("710000") && !main_py.contains("710e3") && !main_py.contains("0.015"),
+        "re-exported project/main.py MUST NOT retain stale pre-edit values: {main_py}"
     );
 
     let _ = fs::remove_dir_all(&root);

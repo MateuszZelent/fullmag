@@ -1821,9 +1821,31 @@ fn accepted_export_capture_at_epoch(
     state: &AppState, snapshot: &SessionStateResponse, profile: &FmsExportProfile, session_epoch: u64,
 ) -> Result<Option<AcceptedExportCapture>, ApiError> {
     if snapshot.runtime_status.code == "imported_read_only" {
-        return Err(ApiError::conflict(
-            "imported_read_only: accepted session export is unavailable",
-        ));
+        let has_imported_accepted_evidence = snapshot
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("imported_accepted_evidence"))
+            .is_some();
+        let has_declared_accepted_run = declared_accepted_run_id(snapshot)?.is_some();
+        let has_colliding_accepted_intent = snapshot
+            .run
+            .as_ref()
+            .zip(state.submit_store_root.as_ref())
+            .is_some_and(|(run, accepted_root)| {
+                SessionStore::open_existing(accepted_root)
+                    .ok()
+                    .and_then(|store| store.read_run_intent(&run.run_id).ok().flatten())
+                    .is_some()
+            });
+        if has_imported_accepted_evidence
+            || has_declared_accepted_run
+            || has_colliding_accepted_intent
+        {
+            return Err(ApiError::conflict(
+                "imported_read_only: accepted session export is unavailable",
+            ));
+        }
+        return Ok(None);
     }
     let declared_run_id = declared_accepted_run_id(snapshot)?;
     let Some(run) = snapshot.run.as_ref() else {
@@ -3037,7 +3059,8 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
     };
     if let Some(scene_document) = scene_document {
         let synced_matches = if let Some(ref synced) = last_synced {
-            synced.path == resolved_script_path
+            crate::script::comparable_path(&synced.path)
+                == crate::script::comparable_path(&resolved_script_path)
                 && synced.scene_revision == scene_document.revision
                 && synced.scene_sha256
                     == crate::script::canonical_scene_document_sha256(&scene_document)?
@@ -4110,7 +4133,23 @@ pub(crate) async fn import_session_commit_with_context(
             ));
         }
     }
-    publish_imported_session(&state, &preflight, &persisted, &import_id)?;
+    let published_root = publish_imported_session(&state, &preflight, &persisted, &import_id)?;
+    let imported_script_path = published_root.join("project/main.py");
+    let imported_synced_script = if let Some(ref doc) = restored.scene_document {
+        match std::fs::read(&imported_script_path) {
+            Ok(script_bytes) if !script_bytes.is_empty() => {
+                Some(crate::types::SyncedCanonicalScript {
+                    path: imported_script_path,
+                    scene_revision: doc.revision,
+                    scene_sha256: crate::script::canonical_scene_document_sha256(doc)?,
+                    script_sha256: fullmag_session::hex_sha256(&script_bytes),
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     // Drop queues, replay, and other session-owned side channels before the
     // imported snapshot becomes visible. The imported presentation below then
@@ -4148,6 +4187,9 @@ pub(crate) async fn import_session_commit_with_context(
                 .current_live_session_epoch
                 .store(new_epoch, std::sync::atomic::Ordering::Release);
             *current = Some(restored.clone());
+        }
+        {
+            *new_state.last_synced_canonical_script.write().await = imported_synced_script;
         }
         {
             let mut selection = new_state.current_display_selection.write().await;
@@ -4200,6 +4242,9 @@ pub(crate) async fn import_session_commit_with_context(
                 .current_live_session_epoch
                 .store(new_epoch, std::sync::atomic::Ordering::Release);
             *current = Some(restored.clone());
+        }
+        {
+            *state.last_synced_canonical_script.write().await = imported_synced_script;
         }
         state.register_or_rekey_live_session(
             previous_session_id.as_deref(),

@@ -162,6 +162,7 @@ impl FrozenSpinsPreviewStore {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn current_live_session_id(state: &AppState) -> Result<String, ApiError> {
     let current = state.current_live_state.read().await;
     current

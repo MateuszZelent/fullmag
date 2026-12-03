@@ -1326,6 +1326,21 @@ export function KernelProvider({
 
   const connectorsSuspended = localActivitySuspended || !sessionRuntimeEnabled;
 
+  useEffect(() => {
+    if (connectorsSuspended) {
+      kernel.commands.attachWorkspaceAbortSignal(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    kernel.commands.attachWorkspaceAbortSignal(controller.signal);
+    return () => {
+      controller.abort();
+      if (kernel.commands.getWorkspaceAbortSignal() === controller.signal) {
+        kernel.commands.attachWorkspaceAbortSignal(undefined);
+      }
+    };
+  }, [connectorsSuspended, kernel]);
+
   return (
     <KernelActivityControlContext.Provider value={setLocalActivitySuspended}>
       <KernelContext.Provider value={kernel}>

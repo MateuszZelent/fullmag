@@ -110,7 +110,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'SessionGpuReservationResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
+        responses={'200': (('application/json', 'SessionGpuReservationResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'sessions_put_sessions_current_gpu_reservation': Operation(
         operation_id='sessions_put_sessions_current_gpu_reservation',

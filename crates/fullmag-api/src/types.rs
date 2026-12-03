@@ -377,6 +377,14 @@ pub(crate) struct AppState {
     /// mutating the process-wide `FULLMAG_RUNTIME_SERVICE_CONFIG` environment variable.
     #[cfg(test)]
     pub force_session_projector_for_test: bool,
+    /// Test-only synthetic host GPU inventory override for deterministic multi-GPU tests.
+    #[cfg(test)]
+    pub test_gpu_inventory_override:
+        Arc<std::sync::Mutex<Option<Vec<fullmag_runner::gpu_inventory::GpuInventoryDevice>>>>,
+    /// Test-only hook invoked during scene document commit to deterministically
+    /// exercise concurrent reservation contention and commit failure rollback.
+    #[cfg(test)]
+    pub before_scene_commit_hook: Arc<Mutex<Option<BeforeSceneCommitHook>>>,
     /// Active `LiveSessionContext` bound to this `AppState` handle (dereferenced by handlers).
     pub bound_session: Arc<LiveSessionContext>,
 }
@@ -762,6 +770,15 @@ pub(crate) struct CurrentLiveRealtimeEvent {
 pub(crate) struct CurrentLiveRealtimeBeforeSendHook {
     pub admitted: Arc<tokio::sync::Notify>,
     pub resume: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct BeforeSceneCommitHook {
+    pub target_session_id: String,
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+    pub fail_with_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2107,13 +2124,13 @@ const fn default_preview_wait_timeout_ms() -> u64 {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ControlWaitQuery {
-    #[serde(rename = "afterSeq", default)]
+    #[serde(rename = "afterSeq", alias = "after_seq", default)]
     pub after_seq: u64,
-    #[serde(rename = "timeoutMs", default = "default_preview_wait_timeout_ms")]
+    #[serde(rename = "timeoutMs", alias = "timeout_ms", default = "default_preview_wait_timeout_ms")]
     pub timeout_ms: u64,
-    #[serde(rename = "sessionId")]
+    #[serde(rename = "sessionId", alias = "session_id")]
     pub session_id: Option<String>,
-    #[serde(rename = "gridRefreshCommandId", default)]
+    #[serde(rename = "gridRefreshCommandId", alias = "grid_refresh_command_id", default)]
     pub grid_refresh_command_id: Option<String>,
 }
 

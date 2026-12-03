@@ -1648,7 +1648,9 @@ export class ControlRoomApi {
         ...sessionScopeHeaders(options ?? {}),
         ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
       };
-      const result = await this.transport.GET(PLATFORM_DSL_SCHEMA_PATH as never, {
+      const result = await this.transport.GET(
+        this.rewritePath(PLATFORM_DSL_SCHEMA_PATH) as never,
+        {
         cache: "no-store",
         headers,
         signal: options?.signal,

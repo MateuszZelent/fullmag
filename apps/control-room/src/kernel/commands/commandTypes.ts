@@ -58,6 +58,8 @@ export interface CommandContext {
   sessionScopeKey?: string | null;
   /** Recheck after await before applying a session-owned UI effect. */
   isCurrentSessionScope?: () => boolean;
+  /** Optional abort signal cancelled when the owning workspace unmounts or suspends. */
+  signal?: AbortSignal;
   selection?: SelectionController;
   sourceDetail?: string;
   /**

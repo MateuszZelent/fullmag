@@ -3182,24 +3182,36 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         return { message: "Control-room API is unavailable.", status: "failed" };
       }
 
+      const originRemoteSnapshot = remoteBackends.getSnapshot();
+      const originRemoteId = originRemoteSnapshot.activeRemoteId;
+      const originActivationGeneration = originRemoteSnapshot.activationGeneration;
+      const originRemoteSessionId =
+        originRemoteId !== null
+          ? (originRemoteSnapshot.connections.find(
+              (connection) => connection.id === originRemoteId,
+            )?.activeSessionId ?? null)
+          : null;
+
       const input = resolveImportStateInput(context.input);
       const fmsBase64 = input?.fmsBase64 ?? (await pickFmsFileBase64());
       if (!fmsBase64) {
         return { message: "No .fms file selected.", status: "cancelled" };
       }
 
+      if (
+        context.signal?.aborted ||
+        remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration
+      ) {
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
+
       assertCurrentSessionScope(context);
       const originSessionId =
         typeof context.api.getActiveSessionId === "function"
           ? context.api.getActiveSessionId()
-          : null;
-      const originRemoteSnapshot = remoteBackends.getSnapshot();
-      const originRemoteId = originRemoteSnapshot.activeRemoteId;
-      const originRemoteSessionId =
-        originRemoteId !== null
-          ? (originRemoteSnapshot.connections.find(
-              (connection) => connection.id === originRemoteId,
-            )?.activeSessionId ?? null)
           : null;
       const originSessionGeneration =
         typeof context.api.getActiveSessionGeneration === "function"
@@ -3221,6 +3233,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       const commitRemoteSnapshot = remoteBackends.getSnapshot();
       const remoteChangedDuringCommit =
         commitRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        commitRemoteSnapshot.activationGeneration !== originActivationGeneration ||
         (originRemoteId !== null &&
           originRemoteSessionId !== null &&
           (commitRemoteSnapshot.connections.find(
@@ -3230,6 +3243,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         originSessionGeneration !== null &&
         currentSessionGeneration !== originSessionGeneration;
       const switchedAwayDuringCommit =
+        Boolean(context.signal?.aborted) ||
         remoteChangedDuringCommit ||
         generationChangedDuringCommit ||
         (originSessionId !== null
@@ -3269,8 +3283,20 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           : null;
       let activeStatus: LiveStatusResource;
       try {
-        activeStatus = await context.api.sessions.current.status();
+        activeStatus = context.signal
+          ? await context.api.sessions.current.status({ signal: context.signal })
+          : await context.api.sessions.current.status();
       } catch {
+        if (
+          context.signal?.aborted ||
+          remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration
+        ) {
+          context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+          return {
+            message: "A different session became active before the import response could be applied.",
+            status: "cancelled",
+          };
+        }
         context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
@@ -3281,6 +3307,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       const postStatusRemoteSnapshot = remoteBackends.getSnapshot();
       const postStatusRemoteChanged =
         postStatusRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        postStatusRemoteSnapshot.activationGeneration !== originActivationGeneration ||
         (originRemoteId !== null &&
           expectedRemoteSessionId !== null &&
           (postStatusRemoteSnapshot.connections.find(
@@ -3305,6 +3332,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         expectedSessionGeneration !== null &&
         postStatusSessionGeneration !== expectedSessionGeneration;
       if (
+        context.signal?.aborted ||
         postStatusRemoteChanged ||
         postStatusSessionMismatch ||
         postStatusGenerationChanged

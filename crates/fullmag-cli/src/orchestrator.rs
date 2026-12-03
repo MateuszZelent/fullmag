@@ -9630,9 +9630,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         current_live_publisher.clone(),
     );
     let display_selection_handle = if let Some(command_id) = grid_refresh_command_id.as_ref() {
-        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh(session_id.clone(), command_id.clone())
+        CurrentLiveDisplaySelectionHandle::spawn_for_grid_refresh_with_scope(
+            session_id.clone(),
+            command_id.clone(),
+            current_live_publisher.publisher_scope(),
+        )
     } else {
-        CurrentLiveDisplaySelectionHandle::spawn_for_session(Some(session_id.clone()))
+        CurrentLiveDisplaySelectionHandle::spawn_for_session_with_scope(
+            Some(session_id.clone()),
+            current_live_publisher.publisher_scope(),
+        )
     };
     live_workspace.push_log(
         "system",
@@ -9796,14 +9803,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         std::env::current_exe()
             .ok()
             .map(|executable| {
-                fullmag_runtime_control::application_attach::prepare_for_authoring(
+                fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
                     &crate::control_room::repo_root(),
                     &crate::control_room::runtime_state_root(&crate::control_room::repo_root()),
-                    api_port(),
+                    crate::control_room::api_connection_target(),
                 )
                 .map(|binding| {
-                    crate::scratch_runtime::spawn(
-                        api_port(),
+                    crate::scratch_runtime::spawn_for_endpoint(
+                        crate::control_room::api_endpoint(),
                         executable,
                         Some(session_id.clone()),
                         binding.api_instance_id().to_owned(),

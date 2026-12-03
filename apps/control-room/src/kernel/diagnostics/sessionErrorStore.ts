@@ -63,15 +63,20 @@ export interface SessionErrorReportContext {
 
 export interface SessionErrorSnapshot {
   readonly sessionId: string | null;
+  readonly scopeKey: string | null;
   readonly entries: readonly SessionErrorEntry[];
   readonly pendingCount: number;
   readonly pendingClear: boolean;
   readonly clearGeneration: number;
   readonly revision: number | null;
   readonly syncStatus: SessionErrorSyncStatus;
+  readonly recoverableLegacyOutboxes: readonly RecoverableLegacyOutbox[];
 }
 
 export interface SessionErrorStorage {
+  readonly length?: number;
+  key?(index: number): string | null;
+  keys?(): readonly string[];
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
@@ -85,6 +90,7 @@ export interface ParsedBackendScopeKey {
 export type RecoverableLegacyOutboxFormat =
   | "legacy-session-only"
   | "legacy-backend-session"
+  | "legacy-unverified-owner"
   | "legacy-v1-entries";
 
 export interface RecoverableLegacyOutbox {
@@ -262,6 +268,106 @@ function legacyBackendOutboxStorageIdentities(
   ]);
   if (!normalizedBackend.endsWith("/")) {
     identities.add(`${normalizedBackend}/::${sessionId}`);
+  }
+  return Array.from(identities);
+}
+
+function listStorageKeys(storage: SessionErrorStorage): string[] {
+  try {
+    if (typeof storage.length === "number" && typeof storage.key === "function") {
+      const keys: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (typeof key === "string") {
+          keys.push(key);
+        }
+      }
+      return keys;
+    }
+    if (typeof storage.keys === "function") {
+      return Array.from(storage.keys()).filter(
+        (key): key is string => typeof key === "string",
+      );
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function isTruncatedIpv6BackendPrefix(prefix: string): boolean {
+  const openBracket = prefix.lastIndexOf("[");
+  const closeBracket = prefix.lastIndexOf("]");
+  return openBracket >= 0 && openBracket > closeBracket;
+}
+
+function parseTruncatedIpv6LegacyStorageId(
+  storageId: string,
+  sessionId: string,
+): string | null {
+  const suffix = `::${sessionId}`;
+  if (!storageId.endsWith(suffix)) return null;
+  const prefix = storageId.slice(0, storageId.length - suffix.length).trim();
+  if (!prefix || !isTruncatedIpv6BackendPrefix(prefix)) return null;
+  return prefix;
+}
+
+function backendCandidatesForTruncatedMatch(
+  backend: string | null,
+  localApiBaseUrl?: string | null,
+): string[] {
+  const seeds: string[] = [];
+  if (backend && backend !== "local") {
+    seeds.push(backend);
+  } else {
+    if (localApiBaseUrl) seeds.push(localApiBaseUrl);
+    seeds.push(resolveControlRoomApiBase());
+  }
+  const candidates = new Set<string>();
+  for (const seed of seeds) {
+    const trimmed = seed.trim();
+    if (!trimmed) continue;
+    candidates.add(trimmed);
+    const normalized = normalizeControlRoomApiBase(trimmed);
+    if (normalized) {
+      candidates.add(normalized);
+      try {
+        candidates.add(new URL(normalized).toString().replace(/\/+$/, ""));
+      } catch {
+        // Ignore non-URL backend tokens.
+      }
+    }
+  }
+  return Array.from(candidates);
+}
+
+function backendMatchesTruncatedIpv6Prefix(
+  backend: string | null,
+  prefix: string,
+  localApiBaseUrl?: string | null,
+): boolean {
+  const targetPrefix = `${prefix.toLowerCase()}::`;
+  for (const candidate of backendCandidatesForTruncatedMatch(backend, localApiBaseUrl)) {
+    if (candidate.toLowerCase().startsWith(targetPrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function truncatedIpv6LegacyOutboxStorageIdentities(
+  sessionId: string,
+  scopeKey: string,
+  localApiBaseUrl?: string | null,
+): string[] {
+  const { backend } = splitBackendScopeKey(scopeKey);
+  const identities = new Set<string>();
+  for (const candidate of backendCandidatesForTruncatedMatch(backend, localApiBaseUrl)) {
+    const separatorIndex = candidate.indexOf("::");
+    if (separatorIndex <= 0) continue;
+    const prefix = candidate.slice(0, separatorIndex).trim();
+    if (!isTruncatedIpv6BackendPrefix(prefix)) continue;
+    identities.add(`${prefix}::${sessionId}`);
   }
   return Array.from(identities);
 }
@@ -602,7 +708,8 @@ function visibleEntries(
 }
 
 class SessionErrorStore {
-  private readonly storage: SessionErrorStorage | null;
+  private readonly hasExplicitStorage: boolean;
+  private readonly explicitStorage: SessionErrorStorage | null;
   private readonly createEventId: (timestampMs: number, sequence: number) => string;
   private readonly localApiBaseUrl?: string | null;
   private sessionId: string | null = null;
@@ -612,19 +719,31 @@ class SessionErrorStore {
   private readonly scopeStates = new Map<string, ScopeState>();
   private sequence = 0;
   private snapshot: SessionErrorSnapshot = {
-    sessionId: null, entries: [], pendingCount: 0, pendingClear: false,
-    clearGeneration: 0, revision: null, syncStatus: "idle",
+    sessionId: null,
+    scopeKey: null,
+    entries: [],
+    pendingCount: 0,
+    pendingClear: false,
+    clearGeneration: 0,
+    revision: null,
+    syncStatus: "idle",
+    recoverableLegacyOutboxes: [],
   };
   private readonly listeners = new Set<Listener>();
   private readonly outboxListeners = new Set<Listener>();
 
   constructor(options: StoreOptions) {
-    this.storage = options.storage === undefined ? browserStorage() : options.storage;
+    this.hasExplicitStorage = options.storage !== undefined;
+    this.explicitStorage = options.storage ?? null;
     this.localApiBaseUrl = options.localApiBaseUrl;
     this.createEventId = options.createEventId ?? ((time, sequence) => {
       const id = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2, 14);
       return `event-${time}-${sequence}-${id}`;
     });
+  }
+
+  private get storage(): SessionErrorStorage | null {
+    return this.hasExplicitStorage ? this.explicitStorage : browserStorage();
   }
 
   subscribe = (listener: Listener): (() => void) => {
@@ -794,7 +913,8 @@ class SessionErrorStore {
   }
 
   getRecoverableLegacyOutbox(scopeKey?: string): RecoverableLegacyOutbox[] {
-    if (!this.storage) return [];
+    const storage = this.storage;
+    if (!storage) return [];
     const targetScope = scopeKey?.trim() || this.scopeKey;
     if (!targetScope) return [];
     const state = this.scopeStates.get(targetScope) ?? null;
@@ -807,12 +927,33 @@ class SessionErrorStore {
     const results: RecoverableLegacyOutbox[] = [];
     const seenKeys = new Set<string>();
 
+    const pushUnverifiedOwnerOutbox = (legacyStorageId: string): void => {
+      if (legacyStorageId === activeStorageId) return;
+      const key = storageKey(OUTBOX_PREFIX, legacyStorageId);
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      const outbox = readOutbox(storage, legacyStorageId);
+      if (outbox.occurrences.length === 0 && !outbox.clearRequested) return;
+      results.push({
+        backend: null,
+        clearGeneration: outbox.clearGeneration,
+        clearRequested: outbox.clearRequested,
+        occurrences: outbox.occurrences.map((item) => item.event),
+        pendingClearGeneration: outbox.pendingClearGeneration,
+        pendingCount: outbox.occurrences.length,
+        sessionId,
+        sourceFormat: "legacy-unverified-owner",
+        storageId: legacyStorageId,
+        storageKey: key,
+      });
+    };
+
     for (const legacyStorageId of legacyBackendOutboxStorageIdentities(sessionId, targetScope)) {
       if (legacyStorageId === activeStorageId) continue;
       const key = storageKey(OUTBOX_PREFIX, legacyStorageId);
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
-      const outbox = readOutbox(this.storage, legacyStorageId);
+      const outbox = readOutbox(storage, legacyStorageId);
       if (outbox.occurrences.length === 0 && !outbox.clearRequested) continue;
       results.push({
         backend: normalizedBackend,
@@ -828,12 +969,37 @@ class SessionErrorStore {
       });
     }
 
+    // Historical b7fdc641b truncated IPv6 backend URLs at the first "::" inside
+    // the IPv6 address (e.g. "http://[::1]:3197" -> "http://[::session-a"),
+    // discarding host/port ownership at write time. Surface these unverified-owner
+    // keys explicitly for matching IPv6 prefixes without ever auto-executing them.
+    for (const truncatedStorageId of truncatedIpv6LegacyOutboxStorageIdentities(
+      sessionId,
+      targetScope,
+      this.localApiBaseUrl,
+    )) {
+      pushUnverifiedOwnerOutbox(truncatedStorageId);
+    }
+
+    for (const storedKey of listStorageKeys(storage)) {
+      if (!storedKey.startsWith(OUTBOX_PREFIX)) continue;
+      if (seenKeys.has(storedKey)) continue;
+      const storedId = storedKey.slice(OUTBOX_PREFIX.length);
+      if (!storedId || storedId === activeStorageId) continue;
+      const truncatedPrefix = parseTruncatedIpv6LegacyStorageId(storedId, sessionId);
+      if (!truncatedPrefix) continue;
+      if (!backendMatchesTruncatedIpv6Prefix(backend, truncatedPrefix, this.localApiBaseUrl)) {
+        continue;
+      }
+      pushUnverifiedOwnerOutbox(storedId);
+    }
+
     if (isLegacyLocalScope(targetScope, this.localApiBaseUrl)) {
       if (sessionId !== activeStorageId) {
         const masterKey = storageKey(OUTBOX_PREFIX, sessionId);
         if (!seenKeys.has(masterKey)) {
           seenKeys.add(masterKey);
-          const outbox = readOutbox(this.storage, sessionId);
+          const outbox = readOutbox(storage, sessionId);
           if (outbox.occurrences.length > 0 || outbox.clearRequested) {
             results.push({
               backend: null,
@@ -981,31 +1147,54 @@ class SessionErrorStore {
     return true;
   }
 
-  dismissRecoverableLegacyOutbox(legacyStorageId: string): void {
+  dismissRecoverableLegacyOutbox(legacyStorageId: string, scopeKey?: string): void {
+    const storage = this.storage;
     const trimmed = legacyStorageId.trim();
-    if (!this.storage || !trimmed) return;
+    if (!storage || !trimmed) return;
+    if (scopeKey !== undefined) {
+      const candidate = this.getRecoverableLegacyOutbox(scopeKey).find(
+        (item) => item.storageId === trimmed || item.storageKey === trimmed,
+      );
+      if (!candidate) return;
+      if (candidate.sourceFormat === "legacy-v1-entries") {
+        const { remaining } = this.readMatchingLegacyV1Entries(candidate.sessionId);
+        if (remaining.length === 0) {
+          removeItem(storage, candidate.storageKey);
+        } else {
+          try {
+            storage.setItem(candidate.storageKey, JSON.stringify(remaining));
+          } catch {
+            /* Storage may be disabled. */
+          }
+        }
+      } else {
+        removeItem(storage, candidate.storageKey);
+      }
+      this.publish(true);
+      return;
+    }
     if (trimmed.startsWith("legacy-v1:")) {
       const targetSessionId = trimmed.slice("legacy-v1:".length);
       const key = storageKey(LEGACY_PREFIX, targetSessionId);
       const { remaining } = this.readMatchingLegacyV1Entries(targetSessionId);
       if (remaining.length === 0) {
-        removeItem(this.storage, key);
+        removeItem(storage, key);
       } else {
         try {
-          this.storage.setItem(key, JSON.stringify(remaining));
+          storage.setItem(key, JSON.stringify(remaining));
         } catch {
           /* Storage may be disabled. */
         }
       }
-      this.publish(false);
+      this.publish(true);
       return;
     }
     if (trimmed.startsWith(OUTBOX_PREFIX) || trimmed.startsWith(LEGACY_PREFIX)) {
-      removeItem(this.storage, trimmed);
+      removeItem(storage, trimmed);
     } else {
-      removeItem(this.storage, storageKey(OUTBOX_PREFIX, trimmed));
+      removeItem(storage, storageKey(OUTBOX_PREFIX, trimmed));
     }
-    this.publish(false);
+    this.publish(true);
   }
 
   markSyncing(scopeKey: string): void {
@@ -1118,28 +1307,43 @@ class SessionErrorStore {
   }
 
   resetForTests(): void {
+    const storage = this.storage;
+    if (storage) {
+      for (const storedKey of listStorageKeys(storage)) {
+        if (storedKey.startsWith(OUTBOX_PREFIX) || storedKey.startsWith(LEGACY_PREFIX)) {
+          removeItem(storage, storedKey);
+        }
+      }
+    }
     for (const state of this.scopeStates.values()) {
-      removeItem(this.storage, storageKey(OUTBOX_PREFIX, state.storageId));
+      removeItem(storage, storageKey(OUTBOX_PREFIX, state.storageId));
       for (const equivalentStorageId of verifiedEquivalentOutboxStorageIdentities(
         state.sessionId,
         state.scopeKey,
         state.storageId,
       )) {
-        removeItem(this.storage, storageKey(OUTBOX_PREFIX, equivalentStorageId));
+        removeItem(storage, storageKey(OUTBOX_PREFIX, equivalentStorageId));
       }
       for (const legacyBackendStorageId of legacyBackendOutboxStorageIdentities(
         state.sessionId,
         state.scopeKey,
       )) {
-        removeItem(this.storage, storageKey(OUTBOX_PREFIX, legacyBackendStorageId));
+        removeItem(storage, storageKey(OUTBOX_PREFIX, legacyBackendStorageId));
       }
-      removeItem(this.storage, storageKey(OUTBOX_PREFIX, state.sessionId));
-      removeItem(this.storage, storageKey(LEGACY_PREFIX, state.sessionId));
+      for (const truncatedStorageId of truncatedIpv6LegacyOutboxStorageIdentities(
+        state.sessionId,
+        state.scopeKey,
+        this.localApiBaseUrl,
+      )) {
+        removeItem(storage, storageKey(OUTBOX_PREFIX, truncatedStorageId));
+      }
+      removeItem(storage, storageKey(OUTBOX_PREFIX, state.sessionId));
+      removeItem(storage, storageKey(LEGACY_PREFIX, state.sessionId));
     }
-    removeItem(this.storage, storageKey(OUTBOX_PREFIX, this.sessionId));
-    removeItem(this.storage, storageKey(OUTBOX_PREFIX, null));
-    removeItem(this.storage, storageKey(LEGACY_PREFIX, this.sessionId));
-    removeItem(this.storage, storageKey(LEGACY_PREFIX, null));
+    removeItem(storage, storageKey(OUTBOX_PREFIX, this.sessionId));
+    removeItem(storage, storageKey(OUTBOX_PREFIX, null));
+    removeItem(storage, storageKey(LEGACY_PREFIX, this.sessionId));
+    removeItem(storage, storageKey(LEGACY_PREFIX, null));
     this.scopeStates.clear();
     this.sessionId = null;
     this.scopeKey = null;
@@ -1349,8 +1553,12 @@ class SessionErrorStore {
       this.sessionId,
       serverClearGeneration,
     );
+    const recoverableLegacyOutboxes = this.scopeKey
+      ? this.getRecoverableLegacyOutbox(this.scopeKey)
+      : [];
     this.snapshot = {
       sessionId: this.sessionId,
+      scopeKey: this.scopeKey,
       entries: Object.freeze(entries),
       pendingCount: outbox.occurrences.filter((item) => item.clearGeneration === null ||
         item.clearGeneration >= serverClearGeneration).length,
@@ -1358,6 +1566,7 @@ class SessionErrorStore {
       clearGeneration: outbox.pendingClearGeneration ?? outbox.clearGeneration ?? serverClearGeneration,
       revision,
       syncStatus,
+      recoverableLegacyOutboxes: Object.freeze(recoverableLegacyOutboxes),
     };
     for (const listener of this.listeners) listener();
     if (outboxChanged) for (const listener of this.outboxListeners) listener();

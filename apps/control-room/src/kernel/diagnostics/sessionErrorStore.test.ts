@@ -1291,12 +1291,264 @@ describe("sessionErrorStore", () => {
     expect(store.getActiveScopeKey()).toBeNull();
     expect(store.getSnapshot().sessionId).toBeNull();
   });
+
+  it("surfaces historical b7fdc641b truncated IPv6 outbox keys for explicit recovery or dismissal without auto-clearing", () => {
+    // Replicate the exact key format b7fdc641b wrote when outboxStorageIdentity
+    // called trimmedScope.indexOf("::") on an IPv6 backend scope key.
+    const historicalB7OutboxKey = (
+      apiBaseUrl: string,
+      sessionId: string,
+      requestScope: string,
+    ): string => {
+      const legacyScope = `${apiBaseUrl.trim() || "local"}::${requestScope.trim()}`;
+      const separatorIndex = legacyScope.indexOf("::");
+      const backendPrefix =
+        separatorIndex > 0 ? legacyScope.slice(0, separatorIndex).trim() : "";
+      const storageId = backendPrefix ? `${backendPrefix}::${sessionId}` : sessionId;
+      return `fullmag:session-errors:outbox:v1:${storageId}`;
+    };
+
+    const storage = createMemoryStorage();
+    const truncatedLoopbackKey = historicalB7OutboxKey(
+      "http://[::1]:3197",
+      "session-a",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
+    );
+    expect(truncatedLoopbackKey).toBe(
+      "fullmag:session-errors:outbox:v1:http://[::session-a",
+    );
+
+    const truncatedGuaKey = historicalB7OutboxKey(
+      "http://[2001:db8::1]:3197",
+      "session-a",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
+    );
+    expect(truncatedGuaKey).toBe(
+      "fullmag:session-errors:outbox:v1:http://[2001:db8::session-a",
+    );
+
+    const b7Payload = JSON.stringify({
+      version: 1,
+      clearGeneration: 0,
+      pendingClearGeneration: 1,
+      clearRequested: true,
+      occurrences: [
+        {
+          clearGeneration: 1,
+          afterClearRequest: true,
+          event: {
+            category: "api",
+            code: "HTTP_503",
+            count: 1,
+            detail: null,
+            eventId: "b7-ipv6-truncated-1",
+            firstSeenMs: 320,
+            lastSeenMs: 320,
+            message: "Preserved error written by b7fdc641b on IPv6 loopback",
+            path: "/v2/sessions/session-a/status",
+            requestId: "req-ipv6-1",
+            severity: "error",
+            source: "http",
+            title: "IPv6 historical error",
+          },
+        },
+      ],
+    });
+    storage.setItem(truncatedLoopbackKey, b7Payload);
+    storage.setItem(
+      truncatedGuaKey,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: null,
+        clearRequested: false,
+        occurrences: [
+          {
+            clearGeneration: 0,
+            afterClearRequest: false,
+            event: {
+              category: "frontend",
+              code: null,
+              count: 1,
+              detail: null,
+              eventId: "b7-ipv6-gua-1",
+              firstSeenMs: 330,
+              lastSeenMs: 330,
+              message: "Preserved error from 2001:db8::1",
+              path: null,
+              requestId: null,
+              severity: "error",
+              source: "window.error",
+              title: "GUA historical error",
+            },
+          },
+        ],
+      }),
+    );
+
+    const loopbackScope3197 = buildSessionErrorScopeKey(
+      "http://[::1]:3197",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
+    )!;
+    const guaScope = buildSessionErrorScopeKey(
+      "http://[2001:db8::1]:3197",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
+    )!;
+    const unrelatedRemoteScope = buildSessionErrorScopeKey(
+      "https://remote.example",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
+    )!;
+
+    const store = createSessionErrorStore({
+      localApiBaseUrl: "http://[::1]:3197",
+      storage,
+    });
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Unrelated non-IPv6 remote backend MUST NOT see or apply the truncated IPv6 key.
+    store.setSessionScope("session-a", unrelatedRemoteScope);
+    store.applyResource(unrelatedRemoteScope, emptyHistory("session-a"));
+    expect(store.getRecoverableLegacyOutbox(unrelatedRemoteScope)).toEqual([]);
+    expect(store.getSnapshot().recoverableLegacyOutboxes).toEqual([]);
+    expect(
+      store.applyRecoverableLegacyOutbox(unrelatedRemoteScope, "http://[::session-a", {
+        includeClear: true,
+      }),
+    ).toBe(false);
+
+    // Opening a new epoch on http://[::1]:3197 MUST NOT auto-clear or auto-upload.
+    store.setSessionScope("session-a", loopbackScope3197);
+    store.applyResource(loopbackScope3197, emptyHistory("session-a"));
+    expect(store.hasPendingClear(loopbackScope3197)).toBe(false);
+    expect(store.getAppendBatch(loopbackScope3197)).toBeNull();
+    expect(store.getSnapshot().pendingCount).toBe(0);
+    expect(storage.getItem(truncatedLoopbackKey)).not.toBeNull();
+
+    // getRecoverableLegacyOutbox() AND snapshot expose ONLY the matching truncated prefix
+    // (not 2001:db8's truncated key) with unverified owner metadata.
+    const recoverable = store.getRecoverableLegacyOutbox(loopbackScope3197);
+    expect(recoverable).toHaveLength(1);
+    expect(recoverable[0]).toMatchObject({
+      backend: null,
+      clearRequested: true,
+      pendingCount: 1,
+      sessionId: "session-a",
+      sourceFormat: "legacy-unverified-owner",
+      storageId: "http://[::session-a",
+      storageKey: truncatedLoopbackKey,
+    });
+    expect(recoverable[0]?.occurrences[0]?.eventId).toBe("b7-ipv6-truncated-1");
+    expect(store.getSnapshot().recoverableLegacyOutboxes).toEqual(recoverable);
+
+    // Explicit recovery without clear imports the event, preserves no pending clear,
+    // removes the legacy key, and notifies subscribers immediately.
+    const notificationsBeforeApply = notifications;
+    expect(
+      store.applyRecoverableLegacyOutbox(loopbackScope3197, "http://[::session-a", {
+        includeClear: false,
+      }),
+    ).toBe(true);
+    expect(notifications).toBeGreaterThan(notificationsBeforeApply);
+    expect(store.hasPendingClear(loopbackScope3197)).toBe(false);
+    expect(store.getAppendBatch(loopbackScope3197)).toEqual({
+      clearGeneration: 0,
+      events: [
+        expect.objectContaining({
+          eventId: "b7-ipv6-truncated-1",
+          message: "Preserved error written by b7fdc641b on IPv6 loopback",
+        }),
+      ],
+    });
+    expect(storage.getItem(truncatedLoopbackKey)).toBeNull();
+    expect(store.getRecoverableLegacyOutbox(loopbackScope3197)).toEqual([]);
+    expect(store.getSnapshot().recoverableLegacyOutboxes).toEqual([]);
+
+    // Re-seed and verify explicit recovery WITH includeClear: true replays the clear + event.
+    storage.setItem(truncatedLoopbackKey, b7Payload);
+    expect(store.getRecoverableLegacyOutbox(loopbackScope3197)).toHaveLength(1);
+    expect(
+      store.applyRecoverableLegacyOutbox(loopbackScope3197, "http://[::session-a", {
+        includeClear: true,
+      }),
+    ).toBe(true);
+    expect(store.hasPendingClear(loopbackScope3197)).toBe(true);
+    expect(storage.getItem(truncatedLoopbackKey)).toBeNull();
+
+    // Verify 2001:db8::1 sees its own truncated key and dismiss removes it without clearing.
+    store.setSessionScope("session-a", guaScope);
+    store.applyResource(guaScope, emptyHistory("session-a"));
+    const guaRecoverable = store.getRecoverableLegacyOutbox(guaScope);
+    expect(guaRecoverable).toHaveLength(1);
+    expect(guaRecoverable[0]?.storageId).toBe("http://[2001:db8::session-a");
+    expect(guaRecoverable[0]?.occurrences[0]?.eventId).toBe("b7-ipv6-gua-1");
+
+    const notificationsBeforeDismiss = notifications;
+    store.dismissRecoverableLegacyOutbox("http://[2001:db8::session-a", guaScope);
+    expect(notifications).toBeGreaterThan(notificationsBeforeDismiss);
+    expect(storage.getItem(truncatedGuaKey)).toBeNull();
+    expect(store.hasPendingClear(guaScope)).toBe(false);
+    expect(store.getAppendBatch(guaScope)).toBeNull();
+    expect(store.getRecoverableLegacyOutbox(guaScope)).toEqual([]);
+    expect(store.getSnapshot().recoverableLegacyOutboxes).toEqual([]);
+
+    unsubscribe();
+  });
+
+  it("discovers b7fdc641b truncated IPv6 keys even on minimal storage without key enumeration", () => {
+    const rawValues = new Map<string, string>();
+    const minimalStorage: SessionErrorStorage = {
+      getItem: (key) => rawValues.get(key) ?? null,
+      removeItem: (key) => {
+        rawValues.delete(key);
+      },
+      setItem: (key, value) => {
+        rawValues.set(key, value);
+      },
+    };
+    const truncatedKey = "fullmag:session-errors:outbox:v1:http://[::session-min";
+    minimalStorage.setItem(
+      truncatedKey,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
+        clearRequested: true,
+        occurrences: [],
+      }),
+    );
+
+    const scope = buildSessionErrorScopeKey(
+      "http://[::1]:3197",
+      "session=session-min&epoch=e2&request_scope_epoch=r2",
+    )!;
+    const store = createSessionErrorStore({ storage: minimalStorage });
+    store.setSessionScope("session-min", scope);
+    store.applyResource(scope, emptyHistory("session-min"));
+
+    expect(store.hasPendingClear(scope)).toBe(false);
+    expect(store.getRecoverableLegacyOutbox(scope)).toEqual([
+      expect.objectContaining({
+        backend: null,
+        clearRequested: true,
+        sourceFormat: "legacy-unverified-owner",
+        storageId: "http://[::session-min",
+        storageKey: truncatedKey,
+      }),
+    ]);
+  });
 });
 
 function createMemoryStorage(): SessionErrorStorage & { keys: () => string[] } {
   const values = new Map<string, string>();
   return {
+    get length() {
+      return values.size;
+    },
     getItem: (key) => values.get(key) ?? null,
+    key: (index) => Array.from(values.keys())[index] ?? null,
     keys: () => Array.from(values.keys()),
     removeItem: (key) => {
       values.delete(key);

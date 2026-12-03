@@ -1830,17 +1830,42 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         sys.modules[hc_spec.name] = healthcheck
         hc_spec.loader.exec_module(healthcheck)
 
-        # 1. Verify runtime_service._http_json sends Authorization on /v2/platform/runtime-service
-        #    and omits it on /healthz or when FULLMAG_API_AUTH_TOKEN is unset.
-        rs_captured: list[tuple[str, str | None]] = []
+        # 1. Verify runtime_service._http_json confirms trusted FULLMAG_API_INSTANCE_ID
+        #    via unauthenticated /healthz on the SAME keep-alive socket before sending
+        #    Authorization, omits Authorization when FULLMAG_API_AUTH_TOKEN is unset,
+        #    and fails closed without sending Authorization when FULLMAG_API_INSTANCE_ID
+        #    is missing.
+        rs_instance = "12345678-1234-4234-8234-123456789abc"
+        rs_captured: list[tuple[int, str, str | None, str | None]] = []
 
         class ProbeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:
-                rs_captured.append((self.path, self.headers.get("Authorization")))
+                rs_captured.append((
+                    id(self.connection),
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    body = b'{"status":"ok","service":"fullmag-api"}'
+                    conn_header = (
+                        "close"
+                        if (self.headers.get("Connection") or "").lower() == "close"
+                        else "keep-alive"
+                    )
+                else:
+                    body = b'{"status":"ok"}'
+                    conn_header = "close"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", rs_instance)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", conn_header)
                 self.end_headers()
-                self.wfile.write(b'{"status":"ok"}')
+                self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -1851,48 +1876,79 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         thread.start()
         try:
             with mock.patch.dict(
-                os.environ, {"FULLMAG_API_AUTH_TOKEN": "  supervisor-secret  "}, clear=False
+                os.environ,
+                {
+                    "FULLMAG_API_AUTH_TOKEN": "  supervisor-secret  ",
+                    "FULLMAG_API_INSTANCE_ID": rs_instance,
+                },
+                clear=False,
             ):
                 status, _, payload = runtime_service._http_json(port, "/v2/platform/runtime-service")
                 self.assertEqual(status, 200)
                 self.assertEqual(payload, {"status": "ok"})
                 runtime_service._http_json(port, "/healthz")
+            with mock.patch.dict(
+                os.environ, {"FULLMAG_API_AUTH_TOKEN": "  supervisor-secret  "}, clear=False
+            ):
+                os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                with self.assertRaises(runtime_service.RuntimeServiceError):
+                    runtime_service._http_json(port, "/v2/platform/runtime-service")
             with mock.patch.dict(os.environ, {"FULLMAG_API_AUTH_TOKEN": "   "}, clear=False):
+                os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
                 runtime_service._http_json(port, "/v2/platform/runtime-service")
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
 
+        self.assertEqual(len(rs_captured), 4, f"unexpected runtime_service requests: {rs_captured!r}")
         self.assertEqual(
-            rs_captured,
-            [
-                ("/v2/platform/runtime-service", "Bearer supervisor-secret"),
-                ("/healthz", None),
-                ("/v2/platform/runtime-service", None),
-            ],
+            rs_captured[0][0],
+            rs_captured[1][0],
+            "runtime_service._http_json must reuse the exact same keep-alive socket",
         )
+        self.assertEqual(rs_captured[0][1:], ("/healthz", None, None))
+        self.assertEqual(
+            rs_captured[1][1:],
+            ("/v2/platform/runtime-service", "Bearer supervisor-secret", rs_instance),
+        )
+        self.assertEqual(rs_captured[2][1:], ("/healthz", None, None))
+        self.assertEqual(rs_captured[3][1:], ("/v2/platform/runtime-service", None, None))
 
-        # 2. Verify healthcheck._check_backend_readiness attaches Authorization to
-        #    /v2/platform/runtime-service and omits it on /healthz over real loopback HTTP.
-        hc_captured: list[tuple[str, str | None]] = []
+        # 2. Verify healthcheck._check_backend_readiness confirms the receipt's
+        #    api_instance_id via unauthenticated /healthz on a single keep-alive
+        #    socket before attaching Authorization to /v2/platform/runtime-service.
+        hc_instance = "23456789-2345-4234-8234-23456789abcd"
+        hc_captured: list[tuple[int, str, str | None, str | None]] = []
 
         class HealthcheckHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:
-                hc_captured.append((self.path, self.headers.get("Authorization")))
+                hc_captured.append((
+                    id(self.connection),
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    body = b'{"status":"ok","service":"fullmag-api"}'
+                    conn_header = "keep-alive"
+                else:
+                    body = json.dumps({
+                        "schema_version": "application_service_status.v1",
+                        "configured": True,
+                        "state": "ready",
+                    }).encode("utf-8")
+                    conn_header = "close"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", hc_instance)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", conn_header)
                 self.end_headers()
-                if self.path == "/healthz":
-                    self.wfile.write(b'{"status":"ok","service":"fullmag-api"}')
-                else:
-                    self.wfile.write(
-                        json.dumps({
-                            "schema_version": "application_service_status.v1",
-                            "configured": True,
-                            "state": "ready",
-                        }).encode("utf-8")
-                    )
+                self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -1905,24 +1961,33 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="fullmag-hc-auth-") as tmpdir:
                 receipt = Path(tmpdir) / "process-tree.json"
                 receipt.write_text(
-                    json.dumps({"schema": "fullmag.docker-process-tree.v1", "state": "ready"}),
+                    json.dumps({
+                        "schema": "fullmag.docker-process-tree.v1",
+                        "state": "ready",
+                        "api_instance_id": hc_instance,
+                    }),
                     encoding="utf-8",
                 )
                 with mock.patch.dict(
                     os.environ, {"FULLMAG_API_AUTH_TOKEN": "  healthcheck-secret  "}, clear=False
                 ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
                     healthcheck._check_backend_readiness(receipt, api_port=hc_port)
         finally:
             hc_server.shutdown()
             hc_server.server_close()
             hc_thread.join(timeout=2)
 
+        self.assertEqual(len(hc_captured), 2)
         self.assertEqual(
-            hc_captured,
-            [
-                ("/healthz", None),
-                ("/v2/platform/runtime-service", "Bearer healthcheck-secret"),
-            ],
+            hc_captured[0][0],
+            hc_captured[1][0],
+            "healthcheck must reuse the exact same keep-alive socket",
+        )
+        self.assertEqual(hc_captured[0][1:], ("/healthz", None, None))
+        self.assertEqual(
+            hc_captured[1][1:],
+            ("/v2/platform/runtime-service", "Bearer healthcheck-secret", hc_instance),
         )
 
     def test_healthcheck_never_follows_redirects_or_leaks_bearer_token(self) -> None:
@@ -1964,19 +2029,29 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         trap_thread = threading.Thread(target=trap_server.serve_forever, daemon=True)
         trap_thread.start()
 
+        redirect_instance = "34567890-3456-4234-8234-34567890abcd"
         redirect_mode = {"endpoint": "/healthz"}
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:
                 if self.path == redirect_mode["endpoint"]:
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{trap_port}/steal")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     return
+                body = b'{"status":"ok","service":"fullmag-api"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", redirect_instance)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
                 self.end_headers()
-                self.wfile.write(b'{"status":"ok","service":"fullmag-api"}')
+                self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -1989,7 +2064,11 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="fullmag-hc-redirect-") as tmpdir:
                 receipt = Path(tmpdir) / "process-tree.json"
                 receipt.write_text(
-                    json.dumps({"schema": "fullmag.docker-process-tree.v1", "state": "ready"}),
+                    json.dumps({
+                        "schema": "fullmag.docker-process-tree.v1",
+                        "state": "ready",
+                        "api_instance_id": redirect_instance,
+                    }),
                     encoding="utf-8",
                 )
                 with mock.patch.dict(
@@ -1997,6 +2076,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                     {"FULLMAG_API_AUTH_TOKEN": "healthcheck-secret-must-not-leak"},
                     clear=False,
                 ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
                     for endpoint in ("/healthz", "/v2/platform/runtime-service"):
                         redirect_mode["endpoint"] = endpoint
                         with self.subTest(redirect_endpoint=endpoint):

@@ -2182,4 +2182,63 @@ mod tests {
         }
         assert!(checked > 100, "expected to verify >100 OpenAPI operations, checked {checked}");
     }
+
+    #[test]
+    fn openapi_exposes_script_authoring_explicit_session_paths_and_401_responses() {
+        let document = openapi_json();
+        let paths = document["paths"]
+            .as_object()
+            .expect("OpenAPI paths must be an object");
+
+        // Verify GET /v2/platform/dsl-schema exposes 401 ApiErrorResponse + WWW-Authenticate.
+        let dsl_get = paths
+            .get("/v2/platform/dsl-schema")
+            .and_then(|item| item.get("get"))
+            .expect("GET /v2/platform/dsl-schema must exist in OpenAPI");
+        assert_eq!(
+            dsl_get["responses"]["401"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+        assert!(dsl_get["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+
+        for action in ["analyze", "apply", "bind", "patch", "restore", "save"] {
+            let current_path = format!("/v2/sessions/current/model/script/{action}");
+            let explicit_path = format!("/v2/sessions/{{session_id}}/model/script/{action}");
+
+            for (path, expect_session_id_param) in
+                [(&current_path, false), (&explicit_path, true)]
+            {
+                let post_op = paths
+                    .get(path)
+                    .and_then(|item| item.get("post"))
+                    .unwrap_or_else(|| panic!("POST {path} must exist in OpenAPI"));
+                let resp_401 = &post_op["responses"]["401"];
+                assert_eq!(
+                    resp_401["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ApiErrorResponse",
+                    "POST {path} 401 response must reference ApiErrorResponse"
+                );
+                assert!(
+                    resp_401["headers"]["WWW-Authenticate"].is_object(),
+                    "POST {path} 401 response must declare WWW-Authenticate header"
+                );
+                let params = post_op["parameters"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("POST {path} must declare parameters"));
+                assert!(
+                    params
+                        .iter()
+                        .any(|p| p["$ref"] == "#/components/parameters/FullmagSessionScope"),
+                    "POST {path} must declare FullmagSessionScope header parameter"
+                );
+                let has_session_id_param = params
+                    .iter()
+                    .any(|p| p["name"] == "session_id" && p["in"] == "path" && p["required"] == true);
+                assert_eq!(
+                    has_session_id_param, expect_session_id_param,
+                    "POST {path} session_id path parameter mismatch"
+                );
+            }
+        }
+    }
 }

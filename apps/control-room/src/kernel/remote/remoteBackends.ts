@@ -28,6 +28,7 @@ export interface RemoteBackendConnection {
 export interface RemoteBackendsSnapshot {
   readonly connections: readonly RemoteBackendConnection[];
   readonly activeRemoteId: string | null;
+  readonly activationGeneration: number;
   readonly dialogOpen: boolean;
 }
 
@@ -46,6 +47,7 @@ const STORAGE_KEY = "fullmag.remoteBackends.v1";
 const SERVER_SNAPSHOT: RemoteBackendsSnapshot = {
   connections: [],
   activeRemoteId: null,
+  activationGeneration: 0,
   dialogOpen: false,
 };
 
@@ -222,6 +224,7 @@ export const remoteBackends = {
     snapshot = {
       connections: nextConnections,
       activeRemoteId: connection.id,
+      activationGeneration: snapshot.activationGeneration + 1,
       dialogOpen: false,
     };
     emit();
@@ -232,7 +235,11 @@ export const remoteBackends = {
     ensureHydrated();
     if (snapshot.activeRemoteId === id) return;
     if (id !== null && !snapshot.connections.some((conn) => conn.id === id)) return;
-    snapshot = { ...snapshot, activeRemoteId: id };
+    snapshot = {
+      ...snapshot,
+      activeRemoteId: id,
+      activationGeneration: snapshot.activationGeneration + 1,
+    };
     emit();
   },
 
@@ -261,10 +268,14 @@ export const remoteBackends = {
       snapshot.activeRemoteId === id
         ? nextConnections[Math.min(index, nextConnections.length - 1)]?.id ?? null
         : snapshot.activeRemoteId;
+    const activeChanged = nextActive !== snapshot.activeRemoteId;
     snapshot = {
       ...snapshot,
       connections: nextConnections,
       activeRemoteId: nextActive,
+      activationGeneration: activeChanged
+        ? snapshot.activationGeneration + 1
+        : snapshot.activationGeneration,
     };
     emit();
   },

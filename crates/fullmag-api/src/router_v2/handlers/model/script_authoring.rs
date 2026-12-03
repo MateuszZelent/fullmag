@@ -1498,6 +1498,32 @@ pub async fn save_authoring_script(
                     if let Some(applied) = snapshot.applied_script.as_mut() {
                         applied.disk_sha256_at_apply = Some(new_disk_sha256.clone());
                     }
+                    // Keep `last_synced_canonical_script` aligned when saving the applied
+                    // buffer matching the live SceneDocument so subsequent `.fms` export
+                    // stays accurate (and never misreports stale/unapplied disk bytes).
+                    if let (Some(doc), Some(applied)) =
+                        (snapshot.scene_document.as_ref(), snapshot.applied_script.as_ref())
+                    {
+                        let matches_applied = !applied.unpatched_scene_drift
+                            && applied.scene_revision == doc.revision
+                            && (applied.source_sha256 == new_disk_sha256
+                                || crate::script::normalized_lf_sha256_hex(
+                                    applied.source.as_bytes(),
+                                ) == written_normalized_sha256);
+                        if matches_applied {
+                            if let Ok(scene_sha256) =
+                                crate::script::canonical_scene_document_sha256(doc)
+                            {
+                                *state.last_synced_canonical_script.write().await =
+                                    Some(crate::types::SyncedCanonicalScript {
+                                        path: target_path.clone(),
+                                        scene_revision: doc.revision,
+                                        scene_sha256,
+                                        script_sha256: new_disk_sha256.clone(),
+                                    });
+                            }
+                        }
+                    }
                     // Record self-saved hash even before first `/apply` so the 1.5s stat-poll
                     // watcher does not emit a false `disk_changed` WS event for our own write.
                     disk::record_self_saved_script_sha256(

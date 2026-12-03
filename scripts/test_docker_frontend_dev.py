@@ -192,33 +192,59 @@ class BackendHealthcheckContractTests(TestCase):
 
     def test_confirmed_supervisor_still_requires_live_native_readiness(self):
         health = load_healthcheck_module()
+        expected_instance = "11111111-1111-4111-8111-111111111111"
         with tempfile.TemporaryDirectory(prefix="fullmag-backend-health-") as raw:
             receipt = Path(raw) / "process-tree.json"
             receipt.write_text(json.dumps({
-                "schema": "fullmag.docker-process-tree.v1", "state": "ready",
+                "schema": "fullmag.docker-process-tree.v1",
+                "state": "ready",
+                "api_instance_id": expected_instance,
             }), encoding="utf-8")
             for state in ("ready", "observation_unknown"):
                 payloads = [
-                    (200, b'{"status":"ok","service":"fullmag-api"}'),
-                    (200, json.dumps({
-                        "schema_version": "application_service_status.v1",
-                        "configured": True, "state": state,
-                    }).encode()),
+                    (
+                        200,
+                        [
+                            ("Content-Type", "application/json"),
+                            ("x-api-contract-version", "1.0.0"),
+                            ("x-fullmag-api-instance", expected_instance),
+                        ],
+                        False,
+                        b'{"status":"ok","service":"fullmag-api"}',
+                    ),
+                    (
+                        200,
+                        [
+                            ("Content-Type", "application/json"),
+                            ("x-api-contract-version", "1.0.0"),
+                            ("x-fullmag-api-instance", expected_instance),
+                        ],
+                        True,
+                        json.dumps({
+                            "schema_version": "application_service_status.v1",
+                            "configured": True, "state": state,
+                        }).encode(),
+                    ),
                 ]
                 call_index = 0
                 timeouts: list[float] = []
+                seen_requests: list[tuple[str, dict[str, str]]] = []
 
                 class FakeConnection:
                     def __init__(self, host, port, timeout=None):
                         timeouts.append(timeout)
+                        self.sock = object()
                         self._resp = None
 
                     def request(self, method, path, headers=None):
                         nonlocal call_index
-                        status_code, body = payloads[call_index]
+                        seen_requests.append((path, dict(headers or {})))
+                        status_code, resp_headers, will_close, body = payloads[call_index]
                         call_index += 1
                         resp = io.BytesIO(body)
                         resp.status = status_code
+                        resp.will_close = will_close
+                        resp.getheaders = lambda hdrs=resp_headers: list(hdrs)
                         self._resp = resp
 
                     def getresponse(self):
@@ -227,13 +253,161 @@ class BackendHealthcheckContractTests(TestCase):
                     def close(self):
                         pass
 
-                with patch.object(health.http.client, "HTTPConnection", side_effect=FakeConnection):
+                with patch.dict(os.environ, {"FULLMAG_API_AUTH_TOKEN": ""}, clear=False), \
+                        patch.object(health.http.client, "HTTPConnection", side_effect=FakeConnection):
                     if state == "ready":
                         health._check_backend_readiness(receipt)
                     else:
                         with self.assertRaisesRegex(RuntimeError, "native backend"):
                             health._check_backend_readiness(receipt)
-                self.assertGreater(timeouts[-1], 3)
+                self.assertEqual(len(timeouts), 1)
+                self.assertGreater(timeouts[0], 3)
+                self.assertEqual([p for p, _ in seen_requests], ["/healthz", "/v2/platform/runtime-service"])
+                self.assertEqual(seen_requests[0][1].get("Connection"), "keep-alive")
+                self.assertEqual(
+                    seen_requests[1][1].get("x-fullmag-api-instance"),
+                    expected_instance,
+                )
+
+    def test_authenticated_healthcheck_verifies_receipt_instance_on_single_keepalive_socket(self):
+        import http.server
+        import threading
+
+        health = load_healthcheck_module()
+        expected_instance = "22222222-2222-4222-8222-222222222222"
+        captured: list[tuple[int, str, str | None, str | None]] = []
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                captured.append((
+                    id(self.connection),
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    body = b'{"status":"ok","service":"fullmag-api"}'
+                    conn_header = "keep-alive"
+                else:
+                    body = json.dumps({
+                        "schema_version": "application_service_status.v1",
+                        "configured": True,
+                        "state": "ready",
+                    }).encode("utf-8")
+                    conn_header = "close"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", expected_instance)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", conn_header)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="fullmag-hc-keepalive-") as raw:
+                receipt = Path(raw) / "process-tree.json"
+                receipt.write_text(json.dumps({
+                    "schema": "fullmag.docker-process-tree.v1",
+                    "state": "ready",
+                    "api_instance_id": expected_instance,
+                }), encoding="utf-8")
+                with patch.dict(
+                    os.environ,
+                    {"FULLMAG_API_AUTH_TOKEN": "hc-keepalive-secret"},
+                    clear=False,
+                ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    health._check_backend_readiness(receipt, api_port=port)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(
+            captured[0][0],
+            captured[1][0],
+            "healthcheck must send /healthz and /v2/platform/runtime-service on the exact same TCP socket",
+        )
+        self.assertEqual(captured[0][1:], ("/healthz", None, None))
+        self.assertEqual(
+            captured[1][1:],
+            ("/v2/platform/runtime-service", "Bearer hc-keepalive-secret", expected_instance),
+        )
+
+    def test_authenticated_healthcheck_never_sends_bearer_on_missing_mismatch_or_close(self):
+        import http.server
+        import threading
+
+        health = load_healthcheck_module()
+        expected_instance = "33333333-3333-4333-8333-333333333333"
+        wrong_instance = "44444444-4444-4444-8444-444444444444"
+
+        scenarios = [
+            ("missing_receipt_instance", None, expected_instance, "keep-alive", b'{"status":"ok","service":"fullmag-api"}', 0),
+            ("wrong_healthz_instance", expected_instance, wrong_instance, "keep-alive", b'{"status":"ok","service":"fullmag-api"}', 1),
+            ("healthz_connection_close", expected_instance, expected_instance, "close", b'{"status":"ok","service":"fullmag-api"}', 1),
+            ("foreign_healthz_service", expected_instance, expected_instance, "keep-alive", b'{"status":"ok","service":"other"}', 1),
+        ]
+
+        for label, receipt_inst, healthz_inst, conn_header, healthz_body, expected_reqs in scenarios:
+            received: list[tuple[str, str | None]] = []
+
+            class GuardHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def do_GET(self):
+                    received.append((self.path, self.headers.get("Authorization")))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("x-api-contract-version", "1.0.0")
+                    self.send_header("x-fullmag-api-instance", healthz_inst)
+                    self.send_header("Content-Length", str(len(healthz_body)))
+                    self.send_header("Connection", conn_header)
+                    self.end_headers()
+                    self.wfile.write(healthz_body)
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuardHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"fullmag-hc-{label}-") as raw:
+                    receipt = Path(raw) / "process-tree.json"
+                    payload = {"schema": "fullmag.docker-process-tree.v1", "state": "ready"}
+                    if receipt_inst is not None:
+                        payload["api_instance_id"] = receipt_inst
+                    receipt.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.subTest(scenario=label), patch.dict(
+                        os.environ,
+                        {"FULLMAG_API_AUTH_TOKEN": "hc-secret-never-sent"},
+                        clear=False,
+                    ):
+                        os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                        with self.assertRaises(RuntimeError):
+                            health._check_backend_readiness(receipt, api_port=port)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+            self.assertEqual(len(received), expected_reqs, f"{label}: {received!r}")
+            for path, auth in received:
+                self.assertEqual(path, "/healthz", f"{label}: unexpected request {path}")
+                self.assertIsNone(auth, f"{label}: Bearer must never be transmitted")
 
 
 class FrontendControlVolumeContractTests(TestCase):

@@ -3176,6 +3176,10 @@ async fn run_api_server() {
         current_live_realtime_before_send_hook: shared_realtime_hook,
         #[cfg(test)]
         force_session_projector_for_test: false,
+        #[cfg(test)]
+        test_gpu_inventory_override: Arc::new(std::sync::Mutex::new(None)),
+        #[cfg(test)]
+        before_scene_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     });
 
@@ -4286,8 +4290,13 @@ async fn sync_current_live_heartbeat(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _transition = state.current_live_session_transition.lock().await;
     let current = state.current_live_state.read().await;
-    let snapshot = current.as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+    let snapshot = current.as_ref().ok_or_else(|| {
+        if router_v2::middleware::session_scope::current_expected_session_scope().is_some() {
+            ApiError::conflict_with_code("request_context_stale", "request_context_stale")
+        } else {
+            ApiError::not_found("no active local live workspace")
+        }
+    })?;
     if snapshot.session.session_id != req.session_id {
         return Err(ApiError::conflict("current_live_heartbeat_session_mismatch"));
     }
@@ -5476,11 +5485,26 @@ async fn dequeue_current_live_command(
     }
 }
 
+async fn ensure_current_live_control_scope(state: &AppState) -> Result<String, ApiError> {
+    let current = state.current_live_state.read().await;
+    let epoch = state.current_live_session_epoch.load(Ordering::Acquire);
+    let request_scope_epoch = format!("{}:{epoch}", state.request_scope_instance_id);
+    let snapshot = current.as_ref().ok_or_else(|| {
+        if router_v2::middleware::session_scope::current_expected_session_scope().is_some() {
+            ApiError::conflict_with_code("request_context_stale", "request_context_stale")
+        } else {
+            ApiError::not_found("no active local live workspace")
+        }
+    })?;
+    ensure_current_live_request_scope(snapshot, &request_scope_epoch)?;
+    Ok(snapshot.session.session_id.clone())
+}
+
 async fn read_current_live_display_selection(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<CurrentDisplaySelection>, ApiError> {
     let _transition = state.current_live_session_transition.lock().await;
-    let _ = current_live_session_id(&state).await?;
+    let _ = ensure_current_live_control_scope(&state).await?;
     Ok(Json(state.current_display_selection.read().await.clone()))
 }
 
@@ -5488,7 +5512,7 @@ async fn wait_current_live_control(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ControlWaitQuery>,
 ) -> Result<Response, ApiError> {
-    let _ = current_live_session_id(&state).await?;
+    let _ = ensure_current_live_control_scope(&state).await?;
     let after_seq = query.after_seq;
     let requested_session_id = query.session_id.clone();
     let grid_refresh_command_id = query.grid_refresh_command_id.clone();
@@ -5541,8 +5565,8 @@ async fn take_current_control_command_for_session(
 ) -> Result<Option<SessionCommand>, ApiError> {
     let _permit = state.development_admission.admit().await?;
     let _transition = state.current_live_session_transition.lock().await;
+    let current_session_id = ensure_current_live_control_scope(state).await?;
     if let Some(requested_session_id) = requested_session_id {
-        let current_session_id = current_live_session_id(state).await?;
         if current_session_id != requested_session_id {
             return Ok(None);
         }
@@ -6228,6 +6252,18 @@ async fn get_or_load_current_live_scene_document_with_context(
     let mut current_scene = load_scene_document_state_async(state, Path::new(&script_path)).await?;
     normalize_scene_document_magnetization_assets(&mut current_scene);
     let builder_adapter = scene_document_builder_projection(&current_scene).ok();
+    let hydrated_synced_script = std::fs::read(&script_path)
+        .ok()
+        .and_then(|bytes| {
+            crate::script::canonical_scene_document_sha256(&current_scene)
+                .ok()
+                .map(|scene_sha256| crate::types::SyncedCanonicalScript {
+                    path: PathBuf::from(&script_path),
+                    scene_revision: current_scene.revision,
+                    scene_sha256,
+                    script_sha256: fullmag_session::hex_sha256(&bytes),
+                })
+        });
 
     let can_publish = state.development_admission.refresh_runtime_failure_fence().await == Some(false);
     // Revalidate the pinned identity after the slow helper and serialize the
@@ -6255,6 +6291,12 @@ async fn get_or_load_current_live_scene_document_with_context(
         }
         snapshot.builder_adapter = builder_adapter;
         snapshot.scene_document = Some(current_scene);
+        if let Some(synced) = hydrated_synced_script {
+            let mut last_synced = state.last_synced_canonical_script.write().await;
+            if last_synced.is_none() {
+                *last_synced = Some(synced);
+            }
+        }
     }
     snapshot
         .scene_document
@@ -6546,6 +6588,22 @@ async fn commit_current_live_scene_document_with_context(
     reset_empty_starter_script: bool,
     held_transition: Option<&tokio::sync::MutexGuard<'_, ()>>,
 ) -> Result<(SceneDocument, Option<crate::schemas::authoring::MagnetizationApplyReceiptResource>), ApiError> {
+    #[cfg(test)]
+    {
+        let hook = state.before_scene_commit_hook.lock().await.clone();
+        if let Some(hook) = hook {
+            if context.map(|ctx| ctx.session_id.as_str()) == Some(hook.target_session_id.as_str()) {
+                hook.entered.notify_one();
+                hook.resume.notified().await;
+                if let Some(message) = hook.fail_with_message {
+                    return Err(ApiError::conflict_with_code(
+                        "simulated_scene_commit_failure",
+                        message,
+                    ));
+                }
+            }
+        }
+    }
     if let Some(context) = context {
         validate_current_live_request_context(state, context).await?;
     }
@@ -6619,6 +6677,18 @@ async fn commit_current_live_scene_document_with_context(
         let mut current_scene = load_scene_document_state_async(state, &scene_path).await?;
         normalize_scene_document_magnetization_assets(&mut current_scene);
         let builder_adapter = scene_document_builder_projection(&current_scene).ok();
+        let hydrated_synced_script = std::fs::read(&scene_path)
+            .ok()
+            .and_then(|bytes| {
+                crate::script::canonical_scene_document_sha256(&current_scene)
+                    .ok()
+                    .map(|scene_sha256| crate::types::SyncedCanonicalScript {
+                        path: scene_path.clone(),
+                        scene_revision: current_scene.revision,
+                        scene_sha256,
+                        script_sha256: fullmag_session::hex_sha256(&bytes),
+                    })
+            });
         if let Some(context) = context {
             validate_current_live_request_context(state, context).await?;
         }
@@ -6639,6 +6709,12 @@ async fn commit_current_live_scene_document_with_context(
             if snapshot.scene_document.is_none() {
                 snapshot.builder_adapter = builder_adapter;
                 snapshot.scene_document = Some(current_scene);
+                if let Some(synced) = hydrated_synced_script {
+                    let mut last_synced = state.last_synced_canonical_script.write().await;
+                    if last_synced.is_none() {
+                        *last_synced = Some(synced);
+                    }
+                }
             }
         }
     }

@@ -146,12 +146,119 @@ pub(crate) fn wrap_with_session_target(
         .with_state(dispatcher)
 }
 
+fn is_scoped_v1_internal_live_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/internal/live/current/snapshot"
+            | "/v1/internal/live/current/session"
+            | "/v1/internal/live/current/runtime"
+            | "/v1/internal/live/current/scalars"
+            | "/v1/internal/live/current/fields"
+            | "/v1/internal/live/current/heartbeat"
+            | "/v1/internal/live/current/control/wait"
+            | "/v1/internal/live/current/display-selection"
+    )
+}
+
+fn is_scoped_v2_current_internal_live_subpath(rest: &str) -> bool {
+    matches!(
+        rest,
+        "/internal/live/snapshot"
+            | "/internal/live/preparation-receipt"
+            | "/internal/live/materialize-preparation"
+    )
+}
+
+enum ScopedHeaderLookup {
+    /// Header was absent.
+    Absent,
+    /// Exactly one valid canonical `x-fullmag-session-scope` header was present.
+    Valid(crate::router_v2::middleware::session_scope::ExpectedSessionScope),
+    /// Duplicate, non-ASCII, or malformed header — forward to router so
+    /// `session_scope_middleware` produces the exact standard 400 response.
+    Invalid,
+}
+
+fn inspect_session_scope_header(headers: &axum::http::HeaderMap) -> ScopedHeaderLookup {
+    let mut values = headers
+        .get_all(crate::router_v2::middleware::session_scope::HEADER_NAME)
+        .iter();
+    let Some(first) = values.next() else {
+        return ScopedHeaderLookup::Absent;
+    };
+    if values.next().is_some() {
+        return ScopedHeaderLookup::Invalid;
+    }
+    let Ok(raw) = first.to_str() else {
+        return ScopedHeaderLookup::Invalid;
+    };
+    match crate::router_v2::middleware::session_scope::parse_expected_session_scope(raw) {
+        Ok(scope) => ScopedHeaderLookup::Valid(scope),
+        Err(_) => ScopedHeaderLookup::Invalid,
+    }
+}
+
+fn extract_query_session_id(uri: &Uri) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let Some((key, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "session_id" || key == "sessionId" {
+            let plus_decoded = raw_value.replace('+', " ");
+            let decoded = percent_decode_segment(&plus_decoded)?;
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn dispatch_session_target(
     State(dispatcher): State<Arc<SessionTargetDispatcher>>,
     mut req: Request<Body>,
 ) -> Response {
     const PREFIX: &str = "/v2/sessions/";
     let path = req.uri().path().to_string();
+
+    if is_scoped_v1_internal_live_path(&path) {
+        let router = match inspect_session_scope_header(req.headers()) {
+            ScopedHeaderLookup::Valid(scope) => {
+                match dispatcher.root_state.get_live_session(&scope.session_id) {
+                    Some(ctx) => dispatcher.router_for_context(Some(&scope.session_id), &ctx),
+                    None => dispatcher.root_router.clone(),
+                }
+            }
+            ScopedHeaderLookup::Invalid => dispatcher.root_router.clone(),
+            ScopedHeaderLookup::Absent => {
+                if path == "/v1/internal/live/current/control/wait" {
+                    if let Some(query_session_id) = extract_query_session_id(req.uri()) {
+                        match dispatcher.root_state.get_live_session(&query_session_id) {
+                            Some(ctx) => {
+                                dispatcher.router_for_context(Some(&query_session_id), &ctx)
+                            }
+                            None => dispatcher.root_router.clone(),
+                        }
+                    } else {
+                        match dispatcher.root_state.current_live_session_entry() {
+                            Some((cur_id, ctx)) => {
+                                dispatcher.router_for_context(Some(&cur_id), &ctx)
+                            }
+                            None => dispatcher.root_router.clone(),
+                        }
+                    }
+                } else {
+                    match dispatcher.root_state.current_live_session_entry() {
+                        Some((cur_id, ctx)) => dispatcher.router_for_context(Some(&cur_id), &ctx),
+                        None => dispatcher.root_router.clone(),
+                    }
+                }
+            }
+        };
+        return forward(router, req).await;
+    }
 
     if let Some(after_prefix) = path.strip_prefix(PREFIX) {
         let (raw_segment, rest) = match after_prefix.find('/') {
@@ -164,6 +271,28 @@ async fn dispatch_session_target(
         }
 
         if raw_segment == "current" {
+            if is_scoped_v2_current_internal_live_subpath(rest) {
+                let router = match inspect_session_scope_header(req.headers()) {
+                    ScopedHeaderLookup::Valid(scope) => {
+                        match dispatcher.root_state.get_live_session(&scope.session_id) {
+                            Some(ctx) => {
+                                dispatcher.router_for_context(Some(&scope.session_id), &ctx)
+                            }
+                            None => dispatcher.root_router.clone(),
+                        }
+                    }
+                    ScopedHeaderLookup::Invalid => dispatcher.root_router.clone(),
+                    ScopedHeaderLookup::Absent => {
+                        match dispatcher.root_state.current_live_session_entry() {
+                            Some((id, ctx)) => dispatcher.router_for_context(Some(&id), &ctx),
+                            None => dispatcher.root_router.clone(),
+                        }
+                    }
+                };
+                return REQUESTED_SESSION_TARGET
+                    .scope(RequestedSessionTarget::Current, forward(router, req))
+                    .await;
+            }
             let (current_id, ctx) = match dispatcher.root_state.current_live_session_entry() {
                 Some((id, ctx)) => (Some(id), ctx),
                 None => (None, dispatcher.root_state.bound_session.clone()),

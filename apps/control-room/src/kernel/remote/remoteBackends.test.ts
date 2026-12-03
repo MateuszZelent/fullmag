@@ -122,6 +122,48 @@ describe("remoteBackends store", () => {
     expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
   });
 
+  it("increments activationGeneration monotonically on tab switches and active removal without incrementing on session updates or dialog toggles", () => {
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(0);
+
+    const first = remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "https://hpc.example.org/backend_a",
+      useCredentials: true,
+      activeSessionId: "session-a",
+    });
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(1);
+
+    // No-op activate, session updates, and dialog toggles MUST NOT bump activationGeneration.
+    remoteBackends.activate(first.id);
+    remoteBackends.setActiveSessionId(first.id, "session-b");
+    remoteBackends.openDialog();
+    remoteBackends.closeDialog();
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(1);
+
+    // remote -> local -> same remote bumps activationGeneration twice (prevents ABA).
+    remoteBackends.activate(null);
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(2);
+    remoteBackends.activate(first.id);
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(3);
+
+    // Connecting a second remote activates it and bumps generation.
+    const second = remoteBackends.connect({
+      kind: "direct",
+      baseUrl: "https://hpc.example.org/backend_b",
+      useCredentials: false,
+    });
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(4);
+
+    // Removing an inactive remote does NOT bump generation.
+    remoteBackends.remove(first.id);
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(4);
+
+    // Removing the active remote switches back to local and bumps generation.
+    remoteBackends.remove(second.id);
+    expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
+    expect(remoteBackends.getSnapshot().activationGeneration).toBe(5);
+  });
+
   it("rejects invalid URLs in testRemoteBackendConnection without throwing", async () => {
     const result = await testRemoteBackendConnection({
       baseUrl: "not-a-url",

@@ -32,6 +32,7 @@ export function createCommandContext(
     isCurrentSessionScope: patch.isCurrentSessionScope ?? (sessionScopeKey
       ? () => kernel.commands?.getSessionScopeKey?.() === sessionScopeKey
       : undefined),
+    signal: patch.signal ?? kernel.commands?.getWorkspaceAbortSignal?.(),
     selection: kernel.selection,
     sourceDetail: patch.sourceDetail,
     visualization: kernel.visualization,
