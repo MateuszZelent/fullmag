@@ -54,6 +54,7 @@ pub(crate) fn collect_scalar_schedules(
                     | "E_demag"
                     | "E_ext"
                     | "E_drive"
+                    | "E_dmi"
                     | "E_rotated_dmi"
                     | "E_mel"
                     | "E_el"
@@ -257,6 +258,25 @@ pub(crate) fn advance_due_schedules(schedules: &mut [OutputSchedule], current_ti
 mod tests {
     use super::*;
     use fullmag_ir::SamplingPeriodPolicyIR;
+
+    #[test]
+    fn dmi_energy_and_rotated_component_can_be_scheduled_together() {
+        let period = 1.0e-15;
+        let outputs = ["E_total", "E_dmi", "E_rotated_dmi"].map(|name| OutputIR::Scalar {
+            name: name.into(),
+            every_seconds: period,
+        });
+        let schedules = collect_scalar_schedules(&outputs).expect("catalogued DMI energies");
+        assert_eq!(
+            schedules.iter().map(|schedule| schedule.name.as_str()).collect::<Vec<_>>(),
+            ["E_total", "E_dmi", "E_rotated_dmi"]
+        );
+        assert!(schedules.iter().all(|schedule| {
+            schedule.every_seconds == period
+                && schedule.next_time == 0.0
+                && schedule.last_sampled_time.is_none()
+        }));
+    }
 
     #[test]
     fn mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules() {
