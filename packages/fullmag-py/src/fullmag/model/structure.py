@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 import warnings
+
+if TYPE_CHECKING:
+    from fullmag.model.mechanics import ElasticMaterial, MagnetoelasticMaterial
 
 from fullmag._validation import as_vector3, require_non_empty, require_non_negative, require_positive, require_finite
 from fullmag.init import InitialMagnetization, SampledMagnetization
@@ -102,6 +106,19 @@ class Material:
             _warn_if_suspicious_si("Dind", self.Dind, lower=-1.0e-1, upper=1.0e-1, unit="J/m^2")
         if self.Dbulk is not None:
             _warn_if_suspicious_si("Dbulk", self.Dbulk, lower=-1.0e-1, upper=1.0e-1, unit="J/m^2")
+
+    @property
+    def material_class(self) -> Literal["ferromagnet"]:
+        return "ferromagnet"
+
+    def to_catalog_properties(self) -> dict[str, Any]:
+        return {
+            "Ms": float(self.Ms),
+            "Aex": float(self.A),
+            "alpha": float(self.alpha),
+            "Dind": float(self.Dind) if self.Dind is not None else None,
+            "Dbulk": float(self.Dbulk) if self.Dbulk is not None else None,
+        }
 
     def to_ir(self) -> dict[str, object]:
         return {
@@ -825,7 +842,7 @@ def _region_shape_to_ir(shape: object) -> dict[str, object]:
 class Ferromagnet:
     name: str
     geometry: Geometry
-    material: Material
+    material: Material | MagnetoelasticMaterial
     object_id: str | None = None
     region: Region | None = None
     m0: InitialMagnetization | None = None
@@ -834,12 +851,30 @@ class Ferromagnet:
     allocated_region_ids: tuple[str, ...] = ()
     material_parameter_fields: tuple[MaterialParameterAssignment, ...] = ()
     absorbing_boundary: AbsorbingBoundaryLayer | AbsorbingBoundaryLayers | None = None
+    _magnetoelastic_material: MagnetoelasticMaterial | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _magnetization_constraints: list[object] = field(
         default_factory=list, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
+        from fullmag.model.mechanics import ElasticMaterial, MagnetoelasticMaterial
+
         object.__setattr__(self, "name", require_non_empty(self.name, "name"))
+        if isinstance(self.material, ElasticMaterial):
+            raise TypeError(
+                "Cannot assign an elastic_solid ElasticMaterial to a Ferromagnet; "
+                "use NonMagneticSolid or pass a Material / MagnetoelasticMaterial"
+            )
+        if isinstance(self.material, MagnetoelasticMaterial):
+            object.__setattr__(self, "_magnetoelastic_material", self.material)
+            object.__setattr__(self, "material", self.material.to_magnetic_material())
+        elif not isinstance(self.material, Material):
+            raise TypeError(
+                "Ferromagnet.material must be a Material or MagnetoelasticMaterial; "
+                f"got {type(self.material).__name__}"
+            )
         if self.object_id is not None:
             object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
         if isinstance(self.absorbing_boundary, AbsorbingBoundaryLayers):
@@ -906,6 +941,34 @@ class Ferromagnet:
         )
         self._magnetization_constraints.append(constraint)
         return constraint
+
+
+@dataclass(frozen=True, slots=True)
+class NonMagneticSolid:
+    """Non-magnetic elastic solid domain (``Omega_NM``) for low-level Problem authoring."""
+
+    name: str
+    geometry: Geometry
+    material: ElasticMaterial | None = None
+    object_id: str | None = None
+    mesh: PerObjectMeshRecipe | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", require_non_empty(self.name, "name"))
+        if self.object_id is not None:
+            object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
+        if self.material is not None:
+            from fullmag.model.mechanics import ElasticMaterial
+
+            if not isinstance(self.material, ElasticMaterial):
+                raise TypeError(
+                    "NonMagneticSolid.material must be an ElasticMaterial or None; "
+                    f"got {type(self.material).__name__}"
+                )
+
+    @property
+    def id(self) -> str:
+        return self.object_id if self.object_id is not None else self.name
 
 
 @dataclass(frozen=True, slots=True)

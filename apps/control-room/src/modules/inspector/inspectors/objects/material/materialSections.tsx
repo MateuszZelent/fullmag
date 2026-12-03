@@ -4,8 +4,6 @@ import {
   Atom,
   BookOpen,
   Compass,
-  CopyPlus,
-  Cpu,
   History,
   Magnet,
   RefreshCw,
@@ -27,15 +25,11 @@ import { Button } from "@/shared/ui/Button";
 
 import {
   ANISOTROPY_UNITS,
-  CONDUCTIVITY_UNITS,
-  DENSITY_UNITS,
   DMI_UNITS,
-  ELASTIC_MODULUS_UNITS,
   ELECTRON_GAMMA_PER_G,
   EXCHANGE_UNITS,
   GYRO_UNITS,
   MAGNETIZATION_UNITS,
-  MAGNETOELASTIC_B_UNITS,
   MU0_SI,
   normalizeVector3,
   vectorNorm,
@@ -45,6 +39,7 @@ import type {
   InspectorRowSpec,
   InspectorSectionSpec,
 } from "../../../template";
+import { buildElasticAndMagnetoelasticSection } from "./materialElasticSection";
 import { MaterialLibraryPickerDialog } from "./MaterialLibraryPickerDialog";
 import { computePendingPhysicsActivations } from "./materialPhysicsAutoActivation";
 import {
@@ -57,7 +52,6 @@ import {
   type RevisionConflictState,
   suggestNewMaterialId,
   type UnifiedObjectMaterialDraft,
-  validateBornCubicStability,
 } from "./materialShared";
 
 export interface SessionMaterialOption {
@@ -791,126 +785,6 @@ export function buildMaterialSpecSections({
     },
 
     /* ── Section 5: Electrical, Mechanical & Magnetoelastic ── */
-    {
-      id: "material-transport-elastic",
-      title: "Electrical, mechanical & magnetoelastic",
-      icon: Cpu,
-      defaultOpen: !baseline.isMagneticBody,
-      summary: (d) =>
-        `\u03c3 = ${(d.sigma / 1e6).toFixed(2)} MS/m \u00b7 \u03c1 = ${d.density} kg/m\u00b3`,
-      rows: [
-        {
-          key: "sigma",
-          type: "quantity",
-          label: "Electrical conductivity",
-          symbol: <>&sigma;</>,
-          units: CONDUCTIVITY_UNITS,
-          defaultDisplayUnit: "MS/m",
-          min: 0,
-          validate: (v) => (v < 0 ? "Conductivity \u03c3 must be non-negative." : null),
-        },
-        {
-          key: "density",
-          type: "quantity",
-          label: "Mass density",
-          symbol: <>&rho;</>,
-          units: DENSITY_UNITS,
-          defaultDisplayUnit: "kg/m\u00b3",
-          min: 0,
-          validate: (v) => (v < 0 ? "Mass density \u03c1 must be non-negative." : null),
-        },
-        {
-          key: "magnetoelasticEnabled",
-          type: "switch",
-          label: "Enable magnetoelastic coupling",
-          structural: true,
-          showWhen: (d) => d.isMagneticBody,
-        },
-        {
-          key: "b1",
-          type: "quantity",
-          label: "Longitudinal coupling constant",
-          symbol: (
-            <>
-              B<sub>1</sub>
-            </>
-          ),
-          units: MAGNETOELASTIC_B_UNITS,
-          defaultDisplayUnit: "MJ/m\u00b3",
-          showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
-        },
-        {
-          key: "b2",
-          type: "quantity",
-          label: "Shear coupling constant",
-          symbol: (
-            <>
-              B<sub>2</sub>
-            </>
-          ),
-          units: MAGNETOELASTIC_B_UNITS,
-          defaultDisplayUnit: "MJ/m\u00b3",
-          showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
-        },
-        {
-          key: "c11",
-          type: "quantity",
-          label: "Cubic stiffness C11",
-          symbol: (
-            <>
-              C<sub>11</sub>
-            </>
-          ),
-          units: ELASTIC_MODULUS_UNITS,
-          defaultDisplayUnit: "GPa",
-          min: 0,
-          minExclusive: true,
-          showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
-          validate: (v, d) => validateBornCubicStability(v, d.c12, d.c44),
-        },
-        {
-          key: "c12",
-          type: "quantity",
-          label: "Cubic stiffness C12",
-          symbol: (
-            <>
-              C<sub>12</sub>
-            </>
-          ),
-          units: ELASTIC_MODULUS_UNITS,
-          defaultDisplayUnit: "GPa",
-          showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
-          validate: (v, d) => validateBornCubicStability(d.c11, v, d.c44),
-        },
-        {
-          key: "c44",
-          type: "quantity",
-          label: "Shear stiffness C44",
-          symbol: (
-            <>
-              C<sub>44</sub>
-            </>
-          ),
-          units: ELASTIC_MODULUS_UNITS,
-          defaultDisplayUnit: "GPa",
-          min: 0,
-          minExclusive: true,
-          showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
-          validate: (v, d) => validateBornCubicStability(d.c11, d.c12, v),
-        },
-      ],
-      footer: (ctx) =>
-        ctx.draft.sharedWithObjects.length > 1 && ctx.draft.materialId ? (
-          <Button
-            size="sm"
-            type="button"
-            variant="secondary"
-            onClick={() => void onDuplicateAndUnlink(ctx)}
-          >
-            <CopyPlus aria-hidden="true" size={12} />
-            <span>Duplicate &amp; Unlink Shared Material</span>
-          </Button>
-        ) : null,
-    },
+    buildElasticAndMagnetoelasticSection(baseline, onDuplicateAndUnlink),
   ];
 }

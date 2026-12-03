@@ -70,6 +70,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route("/v2/", get(get_v2_index))
         .route("/v2/platform/openapi.json", get(get_openapi_json))
         .route(
+            "/v2/platform/dsl-schema",
+            get(handlers::model::get_dsl_schema),
+        )
+        .route(
             "/v2/platform/capabilities",
             get(handlers::platform::get_capabilities),
         )
@@ -466,8 +470,51 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         )
         .route(
             "/v2/sessions/current/model/script",
-            get(handlers::model::get_authoring_script_source)
-                .put(handlers::model::sync_authoring_script),
+            get(handlers::model::get_authoring_script_source),
+        )
+        .route(
+            "/v2/sessions/current/model/script/analyze",
+            post(handlers::model::analyze_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/patch",
+            post(handlers::model::patch_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/apply",
+            post(handlers::model::apply_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/save",
+            post(handlers::model::save_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/restore",
+            post(handlers::model::restore_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_RESTORE_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/bind",
+            post(handlers::model::bind_authoring_script),
         )
         .route(
             "/v2/sessions/current/model/syncs",

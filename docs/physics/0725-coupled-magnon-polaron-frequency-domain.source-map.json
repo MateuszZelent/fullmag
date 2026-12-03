@@ -25,7 +25,7 @@
       "solver": "FDM",
       "device": "GPU",
       "status": "implemented",
-      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, CUDSS_DATA_NPIVOTS==0) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, explicit pivot measurement status and certified SI residuals) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
     }
   ],
   "equations": [
@@ -33,6 +33,11 @@
       "id": "eq-mp-coupled-pencil",
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
       "sources": [
+        "source-quasistatic-handoff",
+        "source-fem-uniform-spectral-equilibrium",
+        "source-fem-cubic-crystal-derivatives",
+        "source-fem-lowest-positive",
+        "source-fem-lowest-full",
         "source-native-pencil-base",
         "source-fem-mp-pencil-3d",
         "source-fem-mp-waveguide-2p5d",
@@ -61,9 +66,14 @@
       "sources": [
         "source-fem-mp-unscale-chi",
         "source-fem-mp-m-track",
+        "source-fem-actual-branch-mass",
+        "source-coupled-mode-publication",
         "source-fem-mp-runner-runtime",
         "source-fdm-floquet-1d-cpu",
         "source-fdm-spectral-runner",
+        "source-coupled-driven-output-contract",
+        "source-fdm-harmonic-stress",
+        "source-fem-harmonic-stress",
         "source-py-fd-stage"
       ]
     }
@@ -83,6 +93,60 @@
     {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
   ],
   "sources": [
+    {
+      "id": "source-cartesian-susceptibility",
+      "path": "native/include/fullmag_coupled_susceptibility.hpp",
+      "symbol": "record_column",
+      "responsibility": "Applies the conjugate weak unit-field load to a certified physical tangent response and normalizes by magnetic volume and vacuum permeability."
+    },
+    {
+      "id": "source-fem-uniform-spectral-equilibrium",
+      "path": "examples/validation/test_task13_fem_magnon_polaron_spectrum.py",
+      "symbol": "test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed",
+      "responsibility": "Checks the angular reference and the static affine displacement against the producer before solving for the driven and free modes."
+    },
+    {
+      "id": "source-quasistatic-handoff",
+      "path": "crates/fullmag-runner/src/mechanical_equilibrium.rs",
+      "symbol": "capture_quasistatic",
+      "responsibility": "Binds the measured residual and final displacement to the converged stage, domain and equilibrium magnetization used in the linearization."
+    },
+    {
+      "id": "source-fem-lowest-positive",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp",
+      "symbol": "solve_magnon_polaron_lowest",
+      "responsibility": "Counts positive modes of a coercive lossless energy using complete sparse inertia on the requested CPU or GPU lane."
+    },
+    {
+      "id": "source-fem-lowest-full",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp",
+      "symbol": "solve_complete_lowest",
+      "responsibility": "Eliminates algebraic potentials, deflates certified rigid modes and bounds the complete finite spectrum for bounded CPU LAPACK or GPU cuSOLVER solves."
+    },
+    {
+      "id": "source-fem-cubic-crystal-derivatives",
+      "path": "backends/fem/core/cubic_anisotropy_derivatives.hpp",
+      "symbol": "cubic_crystal_derivatives",
+      "responsibility": "Magnetic-frame gradient, Hessian and contracted third derivative of Kc1 sigma + Kc2 pi + Kc3 sigma squared for the FEM equilibrium and rotational linearization."
+    },
+    {
+      "id": "source-fem-harmonic-stress",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp",
+      "symbol": "write_harmonic_element_tensors",
+      "responsibility": "Volume-average shifted gradients, symmetric magnetic stress and complex Kelvin-Voigt or Rayleigh stress on indexed 3D parent elements."
+    },
+    {
+      "id": "source-fdm-harmonic-stress",
+      "path": "backends/fdm/cpu/elastodynamics/harmonic_tensor_fields.hpp",
+      "symbol": "write_harmonic_cell_tensors",
+      "responsibility": "Uses the native face, edge and traction-ghost solution for complex engineering derivatives, symmetric stress and tensor-shear output."
+    },
+    {
+      "id": "source-coupled-driven-output-contract",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "validate_coupled_driven_outputs",
+      "responsibility": "Checks requested observables and publishes dimensionless Cartesian susceptibility with the magnetic volume and residual of each unit-field solve."
+    },
     {
       "id": "source-py-fd-stage",
       "path": "packages/fullmag-py/src/fullmag/world.py",
@@ -120,6 +184,18 @@
       "responsibility": "Post-unscaling Psi = S * Psi_tilde evaluation of physical phonon participation ratio chi_ph in [0, 1] and original-descriptor block residuals max(eps_q, eps_phi, eps_u)."
     },
     {
+      "id": "source-fem-actual-branch-mass",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_branch_tracking.cpp",
+      "symbol": "MTrackSweep::append",
+      "responsibility": "Builds reduced magnetic and mechanical mass products of adjacent physical modes for published FEM branch IDs."
+    },
+    {
+      "id": "source-coupled-mode-publication",
+      "path": "crates/fullmag-runner/src/eigen/coupled_modes.rs",
+      "symbol": "write_fdm_mode",
+      "responsibility": "Publishes the selected unscaled q,u eigenvector on staggered FDM faces or FEM parent vertices, including its Cartesian representation."
+    },
+    {
       "id": "source-fem-mp-m-track",
       "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
       "symbol": "evaluate_m_track_overlap",
@@ -141,7 +217,7 @@
       "id": "source-fem-mp-runner-runtime",
       "path": "crates/fullmag-runner/src/fem/magnon_polaron.rs",
       "symbol": "execute_fem_coupled_magnon_polaron_frequency_response",
-      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and canonical spectral artifact emission."
+      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and requested parent-nodal u_complex Zarr displacement envelopes in SI units."
     },
     {
       "id": "source-fdm-floquet-1d-cpu",

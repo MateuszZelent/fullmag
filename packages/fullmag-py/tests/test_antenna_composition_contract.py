@@ -89,7 +89,7 @@ def test_port_mode_rejects_reused_terminal_reference() -> None:
 @pytest.mark.parametrize("weights", [(0.0, 0.0), (2.0, -2.0), (1.0, 0.0), (-3.0, 4.0)])
 def test_v3_observation_weights_round_trip_without_terminal_current_normalization(weights, monkeypatch) -> None:
     import fullmag.world as world
-    from fullmag.runtime.script_builder import _render_antenna_port_mode_payload_line
+    from fullmag.runtime.script_builder.domains.antennas_fields import _render_antenna_port_mode_payload_line
 
     mode = fullmag.AntennaPortMode(
         id="closed_loop", source_object_id="antenna", current_transport_id="current",

@@ -723,45 +723,41 @@ pub fn ade_cfs_pml_update_coeffs(d: f64, kappa: f64, alpha_cfs: f64, dt: f64) ->
     (b, c)
 }
 
-/// One active 1D PML axis profile along `axis in 0..3`.
 #[derive(Debug, Clone)]
+pub struct PmlFaceProfile {
+    owner: u16,
+    plus: bool,
+    boundary: f64,
+    width: f64,
+    d_max: f64,
+    alpha_max: f64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PmlAxisProfile {
-    pub active_minus: bool,
-    pub active_plus: bool,
-    pub width_m: f64,
-    pub d_max: f64,
-    pub kappa_max: f64,
-    pub alpha_max: f64,
-    pub poly_order: f64,
-    pub axis_min_m: f64,
-    pub axis_max_m: f64,
+    profiles: Vec<PmlFaceProfile>,
 }
 
 impl PmlAxisProfile {
-    /// Evaluate `(d, kappa, alpha_cfs)` at world coordinate `coord_m` along this axis.
-    #[inline]
-    pub fn eval(&self, coord_m: f64) -> (f64, f64, f64) {
-        let mut xi = 0.0_f64;
-        if self.active_minus {
-            let depth = self.width_m - (coord_m - self.axis_min_m);
-            if depth > 0.0 {
-                xi = xi.max((depth / self.width_m).clamp(0.0, 1.0));
+    pub fn active(&self, plus: bool) -> bool {
+        self.profiles.iter().any(|p| p.plus == plus)
+    }
+
+    pub fn eval(&self, coord: f64, owners: &[u16]) -> (f64, f64, f64) {
+        let mut damping = 0.0;
+        let mut alpha = 0.0_f64;
+        for p in &self.profiles {
+            if p.owner != 0 && !owners.contains(&p.owner) { continue; }
+            let inside = if p.plus { p.boundary - coord } else { coord - p.boundary };
+            let xi = (1.0 - inside / p.width).clamp(0.0, 1.0);
+            let d = p.d_max * xi.powi(3);
+            let a = p.alpha_max * (1.0 - xi);
+            if d > damping || (d > 0.0 && d == damping && a > alpha) {
+                damping = d;
+                alpha = a;
             }
         }
-        if self.active_plus {
-            let depth = self.width_m - (self.axis_max_m - coord_m);
-            if depth > 0.0 {
-                xi = xi.max((depth / self.width_m).clamp(0.0, 1.0));
-            }
-        }
-        if xi <= 0.0 {
-            return (0.0, 1.0, 0.0);
-        }
-        let xp = xi.powf(self.poly_order);
-        let d = self.d_max * xp;
-        let kappa = 1.0 + (self.kappa_max - 1.0) * xp;
-        let alpha = self.alpha_max * (1.0 - xi);
-        (d, kappa, alpha)
+        (damping, 1.0, alpha)
     }
 }
 
@@ -826,41 +822,25 @@ impl AdeCfsPmlEngine {
         plan: &FdmElastodynamicsPlanIR,
         grid: &StaggeredVirieuxGrid,
     ) -> Result<Self, EngineError> {
-        let mut axes = [
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[0],
-                axis_max_m: grid.origin[0] + grid.nx as f64 * grid.cell_m[0],
-            },
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[1],
-                axis_max_m: grid.origin[1] + grid.ny as f64 * grid.cell_m[1],
-            },
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[2],
-                axis_max_m: grid.origin[2] + grid.nz as f64 * grid.cell_m[2],
-            },
-        ];
+        let mut axes: [PmlAxisProfile; 3] = Default::default();
+        let scoped = plan.boundary_conditions.iter().any(|bc| match &bc.bc {
+            MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } =>
+                bc.object_id.is_some() || faces.iter().any(|f| f.contains(':')),
+            _ => false,
+        });
+        let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); grid.materials.len() + 1];
+        bounds[0] = (grid.origin, std::array::from_fn(|a| grid.origin[a]
+            + [grid.nx, grid.ny, grid.nz][a] as f64 * grid.cell_m[a]));
+        if scoped {
+            for (c, &id) in grid.material_id_mask.iter().enumerate().filter(|(_, id)| **id != 0) {
+                let pos = grid.cell_position(c);
+                let (lo, hi) = &mut bounds[usize::from(id)];
+                for a in 0..3 {
+                    lo[a] = lo[a].min(pos[a] - grid.cell_m[a] * 0.5);
+                    hi[a] = hi[a].max(pos[a] + grid.cell_m[a] * 0.5);
+                }
+            }
+        }
 
         let v_max = grid
             .materials
@@ -882,14 +862,20 @@ impl AdeCfsPmlEngine {
                 let p = 3.0;
                 let d_max = -(p + 1.0) * v_max * r0.ln() / (2.0 * width);
                 let alpha_max = 2.0 * PI * f0_hz.max(0.0);
-                let kappa_max = 1.0;
+
 
                 for face in faces {
-                    let (_, selector) = fullmag_ir::parse_mechanical_surface_spec(face).map_err(|err| {
+                    let (prefix, selector) = fullmag_ir::parse_mechanical_surface_spec(face).map_err(|err| {
                         EngineError::new(format!(
                             "invalid ADE-CFS-PML mechanical boundary face '{face}': {err}"
                         ))
                     })?;
+                    let owner = match prefix.or(bc.object_id.as_deref()) {
+                        Some(name) => grid.materials.iter().find(|m| m.object_id == name || m.geometry_name == name)
+                            .map(|m| m.material_id)
+                            .ok_or_else(|| EngineError::new(format!("Unknown PML object {name}")))?,
+                        None => 0,
+                    };
                     for fc in 0..6 {
                         if !selector.faces[fc] {
                             continue;
@@ -900,15 +886,14 @@ impl AdeCfsPmlEngine {
                         }
                         let is_plus = (fc % 2) == 1;
                         enabled = true;
-                        if is_plus {
-                            axes[axis].active_plus = true;
-                        } else {
-                            axes[axis].active_minus = true;
+                        let (lo, hi) = bounds[usize::from(owner)];
+                        let boundary = if is_plus { hi[axis] } else { lo[axis] };
+                        if !boundary.is_finite() {
+                            return Err(EngineError::new(format!("Empty axis-aligned PML surface {face}")));
                         }
-                        axes[axis].width_m = axes[axis].width_m.max(width);
-                        axes[axis].d_max = axes[axis].d_max.max(d_max);
-                        axes[axis].kappa_max = axes[axis].kappa_max.max(kappa_max);
-                        axes[axis].alpha_max = axes[axis].alpha_max.max(alpha_max);
+                        axes[axis].profiles.push(PmlFaceProfile {
+                            owner, plus: is_plus, boundary, width, d_max, alpha_max,
+                        });
                     }
                 }
             }
@@ -936,7 +921,7 @@ impl AdeCfsPmlEngine {
             }
             let pos = grid.cell_position(c);
             for axis in 0..3 {
-                let (d, kappa, alpha) = self.axes[axis].eval(pos[axis]);
+                let (d, kappa, alpha) = self.axes[axis].eval(pos[axis], &[grid.material_id_mask[c]]);
                 if d <= 0.0 && (kappa - 1.0).abs() <= 1.0e-15 {
                     continue;
                 }
@@ -996,8 +981,9 @@ impl AdeCfsPmlEngine {
                                 + (iz as f64 + if fam == EdgeFamily::Xy { 0.5 } else { 0.0 })
                                     * grid.cell_m[2],
                         ];
-                        let (dq, kq, aq) = self.axes[q].eval(pos[q]);
-                        let (dp, kp, ap) = self.axes[p].eval(pos[p]);
+                        let owners = edge.cells.map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                        let (dq, kq, aq) = self.axes[q].eval(pos[q], &owners[..usize::from(edge.n_mech)]);
+                        let (dp, kp, ap) = self.axes[p].eval(pos[p], &owners[..usize::from(edge.n_mech)]);
                         if dq <= 0.0 && dp <= 0.0 && (kq - 1.0).abs() < 1e-15 && (kp - 1.0).abs() < 1e-15 {
                             continue;
                         }
@@ -1072,9 +1058,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(0, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }
@@ -1152,9 +1139,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(1, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }
@@ -1229,9 +1217,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(2, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }
@@ -1342,20 +1331,6 @@ pub struct AcousticDriveEvaluator {
     pub has_face_forces: bool,
 }
 
-fn parse_surface_face_code(surface: &str) -> Option<(usize, i8)> {
-    let trimmed = surface.trim().to_ascii_lowercase();
-    let tok = trimmed.rsplit_once(':').map_or(trimmed.as_str(), |(_, f)| f);
-    match tok {
-        "x-" | "-x" | "xmin" | "left" => Some((0, -1)),
-        "x+" | "+x" | "xmax" | "right" => Some((0, 1)),
-        "y-" | "-y" | "ymin" | "front" => Some((1, -1)),
-        "y+" | "+y" | "ymax" | "back" => Some((1, 1)),
-        "z-" | "-z" | "zmin" | "bottom" => Some((2, -1)),
-        "z+" | "+z" | "zmax" | "top" => Some((2, 1)),
-        _ => None,
-    }
-}
-
 /// 4-point Gauss–Legendre nodes & weights on `[-0.5, +0.5]`.
 const GL4_NODES: [f64; 4] = [-0.430_568_155_797_026_3, -0.169_990_521_792_428_13, 0.169_990_521_792_428_13, 0.430_568_155_797_026_3];
 const GL4_WEIGHTS: [f64; 4] = [0.173_927_422_568_726_92, 0.326_072_577_431_273_1, 0.326_072_577_431_273_1, 0.173_927_422_568_726_92];
@@ -1461,7 +1436,7 @@ impl AcousticDriveEvaluator {
                     envelope,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported IDT surface '{surface}'"))
                     })?;
                     let area_f = grid.vc / grid.cell_m[norm_axis];
@@ -1584,7 +1559,7 @@ impl AcousticDriveEvaluator {
                     tau_cool_s,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported laser surface '{surface}'"))
                     })?;
                     let (bmin, bmax) = obj_bounds
@@ -1598,17 +1573,9 @@ impl AcousticDriveEvaluator {
                                 grid.origin[2] + grid.nz as f64 * grid.cell_m[2],
                             ],
                         ));
-                    let center = [
-                        0.5 * (bmin[0] + bmax[0]),
-                        0.5 * (bmin[1] + bmax[1]),
-                        0.5 * (bmin[2] + bmax[2]),
-                    ];
-                    let surface_coord = if sign > 0 {
-                        bmax[norm_axis]
-                    } else {
-                        bmin[norm_axis]
-                    };
-                    let zeta = absorption_depth_m.max(1.0e-30);
+                    let profile = fullmag_ir::FdmThomsenProfile::new(
+                        norm_axis, sign, bmin, bmax, *absorption_depth_m, *spot_radius_m,
+                    );
                     let mut cell_stresses = Vec::new();
                     for c in 0..grid.cell_count() {
                         if grid.material_id_mask[c] == 0 {
@@ -1619,22 +1586,7 @@ impl AcousticDriveEvaluator {
                                 continue;
                             }
                         }
-                        let pos = grid.cell_position(c);
-                        let depth = ((surface_coord - pos[norm_axis]) * sign as f64).max(0.0);
-                        let mut weight = (-depth / zeta).exp();
-                        if let Some(r0) = spot_radius_m {
-                            if *r0 > 0.0 {
-                                let mut r2 = 0.0;
-                                for a in 0..3 {
-                                    if a != norm_axis {
-                                        let da = pos[a] - center[a];
-                                        r2 += da * da;
-                                    }
-                                }
-                                weight *= (-r2 / (r0 * r0)).exp();
-                            }
-                        }
-                        if weight > 1.0e-12 {
+                        if let Some(weight) = profile.weight(grid.cell_position(c)) {
                             // Compressive thermoelastic eigenstress: sigma_laser = -sigma_peak * exp(-d/zeta) * I
                             cell_stresses.push((c, -sigma_peak_pa * weight));
                             has_cell_stresses = true;
@@ -1652,7 +1604,7 @@ impl AcousticDriveEvaluator {
                     traction_phasor_pa,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported harmonic surface '{surface}'"))
                     })?;
                     let area_f = grid.vc / grid.cell_m[norm_axis];
@@ -1936,7 +1888,7 @@ pub fn cholesky_6x6_psd(a: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
 }
 
 /// FDT Langevin thermal bath for mass-proportional and Kelvin–Voigt mechanical damping.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ThermalMechanicalBath {
     pub enabled: bool,
     pub temperature_k: f64,
@@ -1947,6 +1899,26 @@ pub struct ThermalMechanicalBath {
 }
 
 impl ThermalMechanicalBath {
+    /// Native Virieux shear viscosity acts on edges, whereas the tensor load is cell-centered.
+    /// A checkerboard edge shear is dissipative and orthogonal to every averaged cell stress.
+    /// Accept the matched cell-normal bath; defer a shear bath until the discrete edge
+    /// factor, including material interfaces and free-boundary condensation, is implemented.
+    pub(crate) fn check_staggered_stress_covariance(&self, grid: &StaggeredVirieuxGrid) -> Result<(), EngineError> {
+        if !self.has_kv_noise { return Ok(()); }
+        for (index, mat) in grid.materials.iter().enumerate() {
+            if !mat.thermal_bath_enabled || !mat.has_viscosity { continue; }
+            let shear = if let Some(ps) = &mat.plane_stress {
+                ps.eta_tilde_aa[2].iter().any(|&v| v != 0.0)
+            } else {
+                mat.eta_lab[3..].iter().flatten().any(|&v| v != 0.0)
+            };
+            if shear && grid.material_id_mask.contains(&((index + 1) as u16)) {
+                return Err(EngineError::new("UnsupportedCapability(\"fdm_reference_thermal_shear_covariance_unsupported\"): the edge shear viscosity needs a stochastic edge stress with matching discrete covariance"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(plan: &FdmElastodynamicsPlanIR, grid: &StaggeredVirieuxGrid) -> Self {
         let any_mat_thermal = grid.materials.iter().any(|m| m.thermal_bath_enabled);
         let enabled = plan.thermal_temperature_k > 0.0 && any_mat_thermal;
@@ -2007,6 +1979,34 @@ impl ThermalMechanicalBath {
                     s += l[i][j] * z[j];
                 }
                 cell_stress_out[c][i] += pre * s;
+            }
+        }
+    }
+
+    /// Scatter the cell-normal stress sample through the transpose of the same
+    /// engineering strain operator as the dissipative force. HHT needs the
+    /// resulting interval force independently of its deterministic acceleration history.
+    pub(crate) fn add_normal_stress_force(&self, grid: &StaggeredVirieuxGrid, step_id: u64, dt: f64,
+        mut forces: [&mut [f64]; 3]) {
+        if !self.has_kv_noise { return; }
+        let mut stress = Vec::new();
+        self.add_kelvin_voigt_thermal_stress(grid, step_id, dt, &mut stress);
+        for (c, sample) in stress.into_iter().enumerate() {
+            let Some(mat) = grid.cell_material(c) else { continue };
+            let mut normal = [sample[0], sample[1], sample[2]];
+            let dimensions = if let Some(ps) = &mat.plane_stress {
+                let transverse = [sample[2], sample[3], sample[4]];
+                for a in 0..2 {
+                    normal[a] -= (0..3).map(|j| ps.c_ab_c_bb_inv[a][j]*transverse[j]).sum::<f64>();
+                }
+                2
+            } else { 3 };
+            let (ix, iy, iz) = (c % grid.nx, (c / grid.nx) % grid.ny, c / (grid.nx*grid.ny));
+            for (a, component) in forces.iter_mut().enumerate().take(dimensions) {
+                let (lo, hi) = grid.cell_normal_faces(a, ix, iy, iz);
+                let force = grid.vc / grid.cell_m[a] * normal[a];
+                component[lo] += force;
+                component[hi] -= force;
             }
         }
     }

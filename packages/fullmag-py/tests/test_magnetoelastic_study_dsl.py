@@ -17,11 +17,11 @@ from fullmag.runtime.scene_document import (
 )
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
-    _stage_signature,
     export_builder_draft,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.domains.stages import _stage_signature
 
 
 def _norm_ir_for_roundtrip(ir: dict[str, object]) -> dict[str, object]:
@@ -1117,6 +1117,29 @@ def test_kelvin_voigt_and_combined_damping_enforce_full_6x6_psd() -> None:
     rank1_psd[6] = 1.0  # eta22 = 1 -> eigenvalues {2, 0, 0, 0, 0, 0}
     kv_rank1 = fm.KelvinVoigtDamping(viscosity_voigt_pa_s=rank1_psd)
     assert kv_rank1.viscosity_voigt_pa_s[1] == 1.0
+
+
+@pytest.mark.parametrize("scale", [1e-300, 1e-14, 1.0, 1e300])
+def test_viscosity_passivity_is_independent_of_tensor_scale(scale: float) -> None:
+    entries = [0.0] * 21
+    entries[0] = entries[6] = scale
+    entries[1] = scale
+    assert fm.KelvinVoigtDamping(viscosity_voigt_pa_s=entries).viscosity_voigt_pa_s == tuple(entries)
+    entries[1] = 2.0 * scale
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        fm.KelvinVoigtDamping(viscosity_voigt_pa_s=entries)
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        fm.CombinedMechanicalDamping(eta_m_per_s=0.0, viscosity_voigt_pa_s=entries)
+
+
+def test_isotropic_law_on_cubic_crystal_uses_one_voigt_coupling() -> None:
+    elastic = fm.Elasticity(symmetry="cubic", rho=8000.0, C11=200e9, C12=100e9, C44=80e9)
+    law = fm.MagnetoelasticCoupling(kind="isotropic", lambda_s=20e-6)
+    b = -4.08e6
+    diagonal = law.energy_density((1, 0, 0), (1e-3, 0, 0, 0, 0, 0), elasticity=elastic)
+    shear = law.energy_density((0.6, 0.8, 0), (0, 0, 0, 0, 0, 1e-3), elasticity=elastic)
+    assert diagonal == pytest.approx((2.0 / 3.0) * b * 1e-3, rel=1e-14)
+    assert shear == pytest.approx(0.48 * b * 1e-3, rel=1e-14)
 
 
 def test_magnetoelastic_energy_density_canonical_traceless_v2_and_fd_derivatives() -> None:

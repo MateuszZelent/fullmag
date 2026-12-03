@@ -2709,6 +2709,13 @@ def _parser() -> argparse.ArgumentParser:
     idle_restart.add_argument("--saved-authoring-checkpoint")
     idle_restart.add_argument("--saved-authoring-checkpoint-sha256")
     idle_restart.add_argument("--stop-only", action="store_true", help="Drain and stop the pinned backend without restarting it")
+    idle_restart.add_argument("--preview-fenced-idle", action="store_true",
+                              help="authenticate the fenced idle stop without signalling services")
+    idle_restart.add_argument(
+        "--fenced-idle-pins", nargs=6,
+        metavar=("DEV_SHA", "ITERATION", "ITERATION_SHA", "PROCESS_SHA", "FENCE_SHA", "NATIVE_CONFIG_SHA"),
+        help="stop-only: authenticate a live idle native owner after the API fenced admissions",
+    )
     idle_restart.add_argument(
         "--capture-terminal-observation", action="store_true",
         help="capture native evidence for a completed or failed run during a managed stop-only drain",
@@ -3240,7 +3247,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             maintain(args)
         elif args.action == "restart-idle-volume":
             from docker_volume_dev import restart_idle
-            restart_idle(args)
+            result = restart_idle(args)
+            if args.preview_fenced_idle:
+                print(json.dumps(result, indent=2))
         elif args.action == "increase-resources":
             from docker_volume_resources import increase
             increase(args)

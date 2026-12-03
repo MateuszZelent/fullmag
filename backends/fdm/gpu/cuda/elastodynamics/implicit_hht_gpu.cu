@@ -58,8 +58,8 @@ __global__ void hht_compute_fth_kernel(
     if (i < n_fx) {
         const auto &info = faces_x[i];
         if (thermal_active && info.active && !info.is_dirichlet && info.mass > 0.0) {
-            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, i, info.rayleigh_damping, info.mass, dt);
-            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, i, info.rayleigh_damping, info.mass, dt);
+            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, i, info.thermal_mass_damping, info.mass, dt);
+            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, i, info.thermal_mass_damping, info.mass, dt);
             fth_x[i] = info.mass * inv_dt * (dv1 + dv2);
         } else {
             fth_x[i] = 0.0;
@@ -68,8 +68,8 @@ __global__ void hht_compute_fth_kernel(
     if (i < n_fy) {
         const auto &info = faces_y[i];
         if (thermal_active && info.active && !info.is_dirichlet && info.mass > 0.0) {
-            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, n_fx + i, info.rayleigh_damping, info.mass, dt);
-            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, n_fx + i, info.rayleigh_damping, info.mass, dt);
+            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, n_fx + i, info.thermal_mass_damping, info.mass, dt);
+            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, n_fx + i, info.thermal_mass_damping, info.mass, dt);
             fth_y[i] = info.mass * inv_dt * (dv1 + dv2);
         } else {
             fth_y[i] = 0.0;
@@ -78,8 +78,8 @@ __global__ void hht_compute_fth_kernel(
     if (i < n_fz) {
         const auto &info = faces_z[i];
         if (!plane_stress_2d && thermal_active && info.active && !info.is_dirichlet && info.mass > 0.0) {
-            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, n_fx + n_fy + i, info.rayleigh_damping, info.mass, dt);
-            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, n_fx + n_fy + i, info.rayleigh_damping, info.mass, dt);
+            const double dv1 = hht_philox_impulse(true, temperature_k, seed, step_id, 1u, n_fx + n_fy + i, info.thermal_mass_damping, info.mass, dt);
+            const double dv2 = hht_philox_impulse(true, temperature_k, seed, step_id, 2u, n_fx + n_fy + i, info.thermal_mass_damping, info.mass, dt);
             fth_z[i] = info.mass * inv_dt * (dv1 + dv2);
         } else {
             fth_z[i] = 0.0;
@@ -648,7 +648,7 @@ bool elasto_hht_substep_fp64(
         /* Ensure ws->d_cell_m_mech holds d_m_end for K_rot(m) inside matvec */
         if (d_m_end != nullptr && d_m_end != ws->d_cell_m_mech && ws->include_rotation) {
             fullmag_fdm_receipt_cuda_memcpy_async(
-                ctx, ws->d_cell_m_mech, d_m_end, 3u * ws->n_cells * sizeof(double),
+                ctx, ws->d_cell_m_mech, d_m_end, 3u * ws->magnetic_sample_count * sizeof(double),
                 cudaMemcpyDeviceToDevice, stream);
         }
 

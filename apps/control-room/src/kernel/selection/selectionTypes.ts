@@ -309,11 +309,50 @@ export type CanonicalNewSelectionKind =
   | "mesh.part.visualization.debug"
   | "model.frozen-spins";
 
+export type ScriptCursorSelectionKind =
+  | "script.command"
+  | "script.incomplete"
+  | "script.constant"
+  | "script.cell"
+  | "script.document";
+
+export function isScriptCursorSelectionKind(
+  kind: string | null | undefined,
+): kind is ScriptCursorSelectionKind {
+  return (
+    kind === "script.command" ||
+    kind === "script.incomplete" ||
+    kind === "script.constant" ||
+    kind === "script.cell" ||
+    kind === "script.document"
+  );
+}
+
+export interface ScriptCursorSelectionRef {
+  type: "script-cursor";
+  kind: ScriptCursorSelectionKind;
+  nodeId: string;
+  line: number;
+  column: number;
+  byteStart: number;
+  byteEnd: number;
+  callee?: string | null;
+  commandId?: string | null;
+  domain?: string | null;
+  entityId?: string | null;
+  handleVar?: string | null;
+  attributeName?: string | null;
+  constName?: string | null;
+  cellIndex?: number | null;
+  cellTitle?: string | null;
+}
+
 export type SelectionKind =
   | ObjectSelectionKind
   | FdmDomainSelectionKind
   | ModelScopeSelectionKind
   | CanonicalNewSelectionKind
+  | ScriptCursorSelectionKind
   | (string & {});
 
 export interface ModelScopeSelectionRef {
@@ -325,6 +364,7 @@ export interface ModelScopeSelectionRef {
 
 export type SelectionRef =
   | ModelScopeSelectionRef
+  | ScriptCursorSelectionRef
   | LiveChartSelectionRef
   | LiveChartPointSelectionRef
   | AnalysisResultSelectionRef
@@ -1527,6 +1567,25 @@ export function selectionRefEquals(
         nullableStringEquals(left.view, right.view) &&
         left.visualizationTargetId === right.visualizationTargetId &&
         centroidEquals(left.wavevectorKf, right.wavevectorKf)
+      );
+    case "script-cursor":
+      return (
+        right.type === "script-cursor" &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.line === right.line &&
+        left.column === right.column &&
+        left.byteStart === right.byteStart &&
+        left.byteEnd === right.byteEnd &&
+        nullableStringEquals(left.callee, right.callee) &&
+        nullableStringEquals(left.commandId, right.commandId) &&
+        nullableStringEquals(left.domain, right.domain) &&
+        nullableStringEquals(left.entityId, right.entityId) &&
+        nullableStringEquals(left.handleVar, right.handleVar) &&
+        nullableStringEquals(left.attributeName, right.attributeName) &&
+        nullableStringEquals(left.constName, right.constName) &&
+        (left.cellIndex ?? null) === (right.cellIndex ?? null) &&
+        nullableStringEquals(left.cellTitle, right.cellTitle)
       );
   }
 }

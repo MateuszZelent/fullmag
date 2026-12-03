@@ -108,7 +108,8 @@ public:
     /// Stiffness filter phi_stiff(dt / dt_CFL) = 1 / (1 + (dt / dt_CFL)^2).
     double stiffness_filter(double dt_s) const noexcept;
 
-    /// Estimate spectral CFL limit dt_CFL = 2 / sqrt(lambda_max(M_L^{-1} K)) via power iteration.
+
+    /// Characteristic step for the implicit scheme's kinematic predictor.
     double estimate_spectral_cfl_dt() const;
 
     /// Save / restore full mechanical state for adaptive RK transaction rollback or Defect-Correction.
@@ -171,6 +172,7 @@ private:
     double gamma_ = 0.5;
     double beta_ = 0.25;
     double dt_cfl_s_ = 0.0;
+    bool has_damping_remainder_ = false;
 
     mfem::Vector u_;
     mfem::Vector v_;

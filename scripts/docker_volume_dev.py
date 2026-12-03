@@ -8361,6 +8361,8 @@ def _retained_operation(
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
 ):
     """Resume one exact retained start; a frontend-only recovery never restarts the backend."""
+    from docker_volume_fenced_idle_stop import options as fenced_idle_options
+    fenced_idle_pins = fenced_idle_options(args, stop_only=restart_idle_service and stop_after_drain)
     capture_terminal = getattr(args, "capture_terminal_observation", False)
     quiesce_api = getattr(args, "quiesce_api", False)
     from docker_volume_prelaunch_failure_stop import validate_options as prelaunch_failure_options
@@ -8668,6 +8670,11 @@ def _retained_operation(
         _saved_authoring_validate_request(saved_authoring, project=control.project, attempt=args.attempt,
             config_sha256=args.config_sha256, selected=selected, allow_generated=True)
         _saved_authoring_validate_services(saved_authoring, actual)
+    if fenced_idle_pins is not None:
+        from docker_volume_fenced_idle_stop import stop_fenced_group
+        if _retained_startup_enabled(actual["backend"]):
+            raise BuildControlError("Fenced idle stop requires a group without startup activation")
+        return stop_fenced_group(control, args, previous, actual, document)
     if restart_idle_service:
         diagnostic_terminal = None
         if not actual["backend"]["State"]["Running"]:

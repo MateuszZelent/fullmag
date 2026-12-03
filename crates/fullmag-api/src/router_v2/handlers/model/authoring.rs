@@ -3506,7 +3506,7 @@ pub async fn commit_authoring_transaction(
                 check_base_scene_revision(&current_scene, base_revision)?;
                 scene_document.revision = current_scene.revision;
             }
-            let committed = crate::commit_current_live_scene_document_for_context(
+            let committed = crate::commit_current_live_replaced_scene_document_for_context(
                 &state,
                 &request_context,
                 scene_document,
@@ -3737,6 +3737,7 @@ fn apply_authoring_transaction(
             base_revision,
             material_id,
             name,
+            material_class,
             properties,
             references,
             source,
@@ -3747,6 +3748,7 @@ fn apply_authoring_transaction(
                 base_revision,
                 material_id,
                 name,
+                material_class,
                 properties,
                 references,
                 source,
@@ -4510,11 +4512,80 @@ fn upsert_material_asset(scene: &mut SceneDocument, material: SceneMaterialAsset
     scene.materials.push(material);
 }
 
+fn validate_object_role_material_class(
+    role: &str,
+    material_class: fullmag_authoring::MaterialClass,
+) -> Result<(), ApiError> {
+    match material_class {
+        fullmag_authoring::MaterialClass::ElasticSolid => {
+            if role != "solid" {
+                return Err(ApiError::bad_request(
+                    "elastic_solid material assignment requires a solid object",
+                ));
+            }
+        }
+        fullmag_authoring::MaterialClass::Ferromagnet
+        | fullmag_authoring::MaterialClass::Magnetoelastic => {
+            if role != "magnet" {
+                return Err(ApiError::bad_request(
+                    "material assignment requires a magnetic object",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn synthesize_solid_elasticity_module(
+    scene: &SceneDocument,
+    object_id: &str,
+    properties: &fullmag_authoring::ScriptBuilderMaterialState,
+) -> Result<fullmag_ir::ObjectElasticityModuleIR, ApiError> {
+    let mut module = properties
+        .to_elasticity_module_ir(object_id)
+        .map_err(ApiError::bad_request)?;
+    if let Some(existing) = scene
+        .elasticity_modules
+        .iter()
+        .find(|entry| entry.object_id == object_id)
+    {
+        module.id = existing.id.clone();
+        module.crystal_rotation_so3 = existing.crystal_rotation_so3;
+        module.absorbing_boundary = existing.absorbing_boundary.clone();
+        module.thermal_bath_enabled = existing.thermal_bath_enabled;
+    }
+    Ok(module)
+}
+
+fn commit_solid_elasticity_module(
+    scene: &mut SceneDocument,
+    object_idx: usize,
+    module: fullmag_ir::ObjectElasticityModuleIR,
+) -> Result<(), ApiError> {
+    let object_id = scene.objects[object_idx].id.clone();
+    let mut candidate_el = scene.elasticity_modules.clone();
+    candidate_el.retain(|entry| entry.object_id != object_id);
+    candidate_el.push(module.clone());
+    validate_mechanics_candidate(scene, &candidate_el, &scene.magnetoelastic_modules)?;
+    let canonical_params = serde_json::to_value(&module).map_err(|error| {
+        ApiError::internal(format!("failed to serialize elasticity module: {error}"))
+    })?;
+    scene.elasticity_modules = candidate_el;
+    upsert_object_physics_stack_entry(
+        &mut scene.objects[object_idx],
+        ScriptBuilderMagneticInteractionKind::Elasticity,
+        true,
+        canonical_params,
+    );
+    Ok(())
+}
+
 fn apply_create_material_transaction(
     scene: &mut SceneDocument,
     base_revision: Option<u64>,
     material_id: String,
     name: String,
+    material_class: fullmag_authoring::MaterialClass,
     properties: MaterialPropertiesResource,
     references: Vec<MaterialReferenceResource>,
     source: Option<fullmag_authoring::SceneMaterialSource>,
@@ -4534,7 +4605,7 @@ fn apply_create_material_transaction(
     if name.is_empty() {
         return Err(ApiError::bad_request("material name must not be empty"));
     }
-    crate::material_library::validate_properties(&properties)
+    crate::material_library::validate_properties_for_class(material_class, &properties, false)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     if let Some(source) = &source {
         fullmag_authoring::validate_material_source(source).map_err(ApiError::bad_request)?;
@@ -4543,44 +4614,58 @@ fn apply_create_material_transaction(
         references,
         source.is_some() || assign_to_object_id.is_some(),
     )?;
+    let builder_properties = fullmag_authoring::ScriptBuilderMaterialState::from_source_properties(
+        &fullmag_authoring::SceneMaterialSourceProperties::from(&properties),
+    );
     let target_index = assign_to_object_id
         .as_deref()
         .map(|object_id| {
-            let index = scene.objects.iter().position(|object| object.id == object_id)
+            let index = scene
+                .objects
+                .iter()
+                .position(|object| object.id == object_id)
                 .ok_or_else(|| ApiError::not_found(format!("object not found: {object_id}")))?;
-            if scene.objects[index].role != "magnet" {
-                return Err(ApiError::bad_request(
-                    "material assignment requires a magnetic object",
-                ));
-            }
-            Ok(index)
+            validate_object_role_material_class(&scene.objects[index].role, material_class)?;
+            Ok::<usize, ApiError>(index)
         })
         .transpose()?;
+
+    let solid_elasticity_module = if material_class == fullmag_authoring::MaterialClass::ElasticSolid {
+        if let Some(index) = target_index {
+            let object_id = scene.objects[index].id.clone();
+            let module = synthesize_solid_elasticity_module(scene, &object_id, &builder_properties)?;
+            let mut candidate_el = scene.elasticity_modules.clone();
+            candidate_el.retain(|entry| entry.object_id != object_id);
+            candidate_el.push(module.clone());
+            validate_mechanics_candidate(scene, &candidate_el, &scene.magnetoelastic_modules)?;
+            Some(module)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Validate both sides before changing the scene so failed assignment
     // cannot leave an unassigned material asset behind.
     scene.materials.push(SceneMaterialAsset {
         id: material_id.to_string(),
         name: name.to_string(),
-        properties: fullmag_authoring::ScriptBuilderMaterialState {
-            ms: properties.ms,
-            aex: properties.aex,
-            alpha: properties.alpha,
-            dind: properties.dind,
-            dbulk: properties.dbulk,
-            ku1: None,
-            ku2: None,
-            kc1: None,
-            kc2: None,
-            kc3: None,
-        },
+        material_class,
+        properties: builder_properties,
         references,
         source,
     });
     if let Some(index) = target_index {
         assign_object_material(
-            &mut scene.objects[index], &scene.materials, material_id.to_owned(), true,
+            &mut scene.objects[index],
+            &scene.materials,
+            material_id.to_owned(),
+            true,
         );
+        if let Some(module) = solid_elasticity_module {
+            commit_solid_elasticity_module(scene, index, module)?;
+        }
     }
     Ok(())
 }
@@ -4649,16 +4734,74 @@ fn apply_patch_material_transaction(
     patch: MaterialPatchRequest,
 ) -> Result<(), ApiError> {
     check_base_scene_revision(scene, base_revision)?;
-    let material = scene
+    let mat_idx = scene
         .materials
-        .iter_mut()
-        .find(|entry| entry.id == material_id)
+        .iter()
+        .position(|entry| entry.id == material_id)
         .ok_or_else(|| ApiError::not_found(format!("material not found: {material_id}")))?;
-    let previous = material.source.as_ref().map(|_| material.properties.clone());
-    apply_material_patch_to_asset(material, patch)?;
-    for object in scene.objects.iter_mut().filter(|object| object.material_ref == material_id) {
+    let previous = scene.materials[mat_idx]
+        .source
+        .as_ref()
+        .map(|_| scene.materials[mat_idx].properties.clone());
+    let previous_class = scene.materials[mat_idx].material_class;
+    let mut candidate = scene.materials[mat_idx].clone();
+    apply_material_patch_to_asset(&mut candidate, patch)?;
+
+    let class_changed = candidate.material_class != previous_class;
+    if class_changed || candidate.material_class != fullmag_authoring::MaterialClass::Ferromagnet {
+        for object in scene
+            .objects
+            .iter()
+            .filter(|object| object.material_ref == material_id)
+        {
+            fullmag_authoring::validate_scene_object_role_material_class(
+                &object.role,
+                candidate.material_class,
+            )
+            .map_err(ApiError::bad_request)?;
+        }
+    }
+    fullmag_authoring::validate_material_properties_for_class(
+        candidate.material_class,
+        &candidate.properties.to_source_properties(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
+
+    let mut solid_updates = Vec::new();
+    if candidate.material_class == fullmag_authoring::MaterialClass::ElasticSolid {
+        let mut candidate_el = scene.elasticity_modules.clone();
+        for (idx, object) in scene.objects.iter().enumerate() {
+            if object.material_ref == material_id && object.role == "solid" {
+                let module =
+                    synthesize_solid_elasticity_module(scene, &object.id, &candidate.properties)?;
+                candidate_el.retain(|entry| entry.object_id != object.id);
+                candidate_el.push(module.clone());
+                solid_updates.push((idx, module));
+            }
+        }
+        if !solid_updates.is_empty() {
+            validate_mechanics_candidate(scene, &candidate_el, &scene.magnetoelastic_modules)?;
+        }
+    }
+
+    scene.materials[mat_idx] = candidate;
+    let updated_props = scene.materials[mat_idx].properties.clone();
+    for object in scene
+        .objects
+        .iter_mut()
+        .filter(|object| object.material_ref == material_id)
+    {
         let preserve_implicit = previous.is_some() && object.role == "magnet";
-        sync_object_dmi_parameters(object, previous.as_ref(), Some(&material.properties), preserve_implicit);
+        sync_object_dmi_parameters(
+            object,
+            previous.as_ref(),
+            Some(&updated_props),
+            preserve_implicit,
+        );
+    }
+    for (idx, module) in solid_updates {
+        commit_solid_elasticity_module(scene, idx, module)?;
     }
     Ok(())
 }
@@ -4688,6 +4831,15 @@ fn apply_delete_material_transaction(
     Ok(())
 }
 
+fn apply_nullable_f64_patch(target: &mut Option<f64>, patch: Option<NullableF64PatchValue>) {
+    if let Some(value) = patch {
+        *target = match value {
+            NullableF64PatchValue::Value(value) => Some(value),
+            NullableF64PatchValue::Null => None,
+        };
+    }
+}
+
 fn apply_material_patch_to_asset(
     material: &mut SceneMaterialAsset,
     req: MaterialPatchRequest,
@@ -4699,33 +4851,55 @@ fn apply_material_patch_to_asset(
         }
         material.name = name.to_string();
     }
+    if let Some(material_class) = req.material_class {
+        material.material_class = material_class;
+    }
     if let Some(properties) = req.properties {
-        if let Some(value) = properties.ms {
-            material.properties.ms = match value {
-                NullableF64PatchValue::Value(value) => Some(value),
-                NullableF64PatchValue::Null => None,
-            };
+        apply_nullable_f64_patch(&mut material.properties.ms, properties.ms);
+        apply_nullable_f64_patch(&mut material.properties.aex, properties.aex);
+        apply_nullable_f64_patch(&mut material.properties.alpha, properties.alpha);
+        apply_nullable_f64_patch(&mut material.properties.dind, properties.dind);
+        apply_nullable_f64_patch(&mut material.properties.dbulk, properties.dbulk);
+        apply_nullable_f64_patch(
+            &mut material.properties.density_kg_m3,
+            properties.density_kg_m3,
+        );
+        if let Some(value) = properties.elastic_symmetry {
+            material.properties.elastic_symmetry = value;
         }
-        if let Some(value) = properties.aex {
-            material.properties.aex = match value {
-                NullableF64PatchValue::Value(value) => Some(value),
-                NullableF64PatchValue::Null => None,
-            };
+        apply_nullable_f64_patch(
+            &mut material.properties.youngs_modulus_pa,
+            properties.youngs_modulus_pa,
+        );
+        apply_nullable_f64_patch(
+            &mut material.properties.poissons_ratio,
+            properties.poissons_ratio,
+        );
+        apply_nullable_f64_patch(&mut material.properties.c11_pa, properties.c11_pa);
+        apply_nullable_f64_patch(&mut material.properties.c12_pa, properties.c12_pa);
+        apply_nullable_f64_patch(&mut material.properties.c44_pa, properties.c44_pa);
+        apply_nullable_f64_patch(&mut material.properties.c13_pa, properties.c13_pa);
+        apply_nullable_f64_patch(&mut material.properties.c33_pa, properties.c33_pa);
+        apply_nullable_f64_patch(&mut material.properties.c14_pa, properties.c14_pa);
+        apply_nullable_f64_patch(
+            &mut material.properties.mechanical_damping_eta_m_per_s,
+            properties.mechanical_damping_eta_m_per_s,
+        );
+        if let Some(value) = properties.magnetoelastic_kind {
+            material.properties.magnetoelastic_kind = value;
         }
-        if let Some(value) = properties.alpha {
-            material.properties.alpha = value;
+        apply_nullable_f64_patch(&mut material.properties.b1_j_m3, properties.b1_j_m3);
+        apply_nullable_f64_patch(&mut material.properties.b2_j_m3, properties.b2_j_m3);
+        apply_nullable_f64_patch(&mut material.properties.b3_j_m3, properties.b3_j_m3);
+        apply_nullable_f64_patch(&mut material.properties.b4_j_m3, properties.b4_j_m3);
+        apply_nullable_f64_patch(&mut material.properties.lambda_s, properties.lambda_s);
+        apply_nullable_f64_patch(&mut material.properties.lambda_100, properties.lambda_100);
+        apply_nullable_f64_patch(&mut material.properties.lambda_111, properties.lambda_111);
+        if let Some(value) = properties.anisotropy_reference {
+            material.properties.anisotropy_reference = value;
         }
-        if let Some(value) = properties.dind {
-            material.properties.dind = match value {
-                NullableF64PatchValue::Value(value) => Some(value),
-                NullableF64PatchValue::Null => None,
-            };
-        }
-        if let Some(value) = properties.dbulk {
-            material.properties.dbulk = match value {
-                NullableF64PatchValue::Value(value) => Some(value),
-                NullableF64PatchValue::Null => None,
-            };
+        if let Some(value) = properties.include_lattice_rotation {
+            material.properties.include_lattice_rotation = value;
         }
     }
     if let Some(references) = req.references {
@@ -5416,7 +5590,38 @@ fn apply_object_patch(
     req: ObjectPatchRequest,
 ) -> Result<(), ApiError> {
     check_base_scene_revision(scene, req.base_revision)?;
-    let object = find_object_mut(&mut scene.objects, object_id)?;
+    let object_idx = resolve_scene_object_index(&scene.objects, object_id)?;
+    let solid_elasticity_module = if let Some(ref material_ref) = req.material_ref {
+        if let Some(material) = scene
+            .materials
+            .iter()
+            .find(|entry| entry.id == *material_ref)
+        {
+            fullmag_authoring::validate_scene_object_role_material_class(
+                &scene.objects[object_idx].role,
+                material.material_class,
+            )
+            .map_err(ApiError::bad_request)?;
+            if material.material_class == fullmag_authoring::MaterialClass::ElasticSolid {
+                let target_id = scene.objects[object_idx].id.clone();
+                let module =
+                    synthesize_solid_elasticity_module(scene, &target_id, &material.properties)?;
+                let mut candidate_el = scene.elasticity_modules.clone();
+                candidate_el.retain(|entry| entry.object_id != target_id);
+                candidate_el.push(module.clone());
+                validate_mechanics_candidate(scene, &candidate_el, &scene.magnetoelastic_modules)?;
+                Some(module)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let object = &mut scene.objects[object_idx];
     let mut mesh_dirty = false;
     if let Some(name) = req.name {
         let name = name.trim();
@@ -5487,6 +5692,9 @@ fn apply_object_patch(
     }
     if mesh_dirty {
         mark_object_mesh_dirty(object);
+    }
+    if let Some(module) = solid_elasticity_module {
+        commit_solid_elasticity_module(scene, object_idx, module)?;
     }
     Ok(())
 }
@@ -8048,13 +8256,8 @@ fn build_material_resource(
         region_coefficients_revision: Some(region_coefficients_revision),
         id: material.id.clone(),
         name: material.name.clone(),
-        properties: MaterialPropertiesResource {
-            ms: material.properties.ms,
-            aex: material.properties.aex,
-            alpha: material.properties.alpha,
-            dind: material.properties.dind,
-            dbulk: material.properties.dbulk,
-        },
+        material_class: material.material_class,
+        properties: MaterialPropertiesResource::from(&material.properties.to_source_properties()),
         references: material
             .references
             .iter()

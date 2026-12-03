@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cudss.h>
 #include <cusparse.h>
+#include <cusolverDn.h>
 
 #include <algorithm>
 #include <array>
@@ -515,7 +516,7 @@ bool compute_lossless_sylvester_inertia_cudss(
     int &out_nu_neg_herm,
     int &out_npivots,
     std::string &error,
-    double *out_eval_omega_rad_s)
+    double *out_eval_omega_rad_s, const ComplexCsrMatrix *static_test)
 {
     error.clear();
     out_nu_neg_herm = 0;
@@ -529,7 +530,7 @@ bool compute_lossless_sylvester_inertia_cudss(
                 "lossless Hermitian pencil (alpha == 0 and D_uu == 0)";
         return false;
     }
-    if (!std::isfinite(omega_rad_s) || omega_rad_s <= 0.0) {
+    if (!std::isfinite(omega_rad_s) || (!static_test && omega_rad_s <= 0.0)) {
         error = "compute_lossless_sylvester_inertia_cudss: requires finite omega_rad_s > 0";
         return false;
     }
@@ -542,9 +543,11 @@ bool compute_lossless_sylvester_inertia_cudss(
 
     const double jitters[4] = {0.0, 1.0e-7, -1.3e-7, 3.7e-7};
     for (double jit : jitters) {
+        if (static_test && jit != 0.0) break;
         const double w_eval = omega_rad_s * (1.0 + jit);
         const Complex sigma_tilde{0.0, w_eval / pencil.scales.omega_ref_rad_s};
-        const ComplexCsrMatrix z_full = pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto shifted = static_test ? ComplexCsrMatrix{} : pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto &z_full = static_test ? *static_test : shifted;
         if (z_full.hermitian_rel_error() > 1.0e-9) {
             error = "compute_lossless_sylvester_inertia_cudss: shifted impedance is not Hermitian";
             return false;
@@ -654,6 +657,26 @@ bool compute_lossless_sylvester_inertia_cudss(
 // 2. GPU Complex cuDSS Driven Frequency Response Sweep (CUDSS_C_64F)
 // ============================================================================
 
+namespace {
+bool read_cudss_pivot_count(cudssHandle_t handle, cudssData_t data, bool hermitian,
+                            int32_t &count, std::string &error) {
+    size_t written = 0;
+    count = -1;
+    const auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count, sizeof(count), &written);
+    if (status == CUDSS_STATUS_NOT_SUPPORTED && !hermitian) {
+        count = -1;
+        return true;
+    }
+    if (status != CUDSS_STATUS_SUCCESS || written != sizeof(count) || count < 0) {
+        error = "cuDSS failed to return a complete NPIVOTS diagnostic (status=" +
+                std::to_string(static_cast<int>(status)) + ")";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool solve_magnon_polaron_driven_gpu_cudss(
     const CoupledMagnonPolaronPencil &pencil,
     const std::vector<double> &frequencies_hz,
@@ -661,7 +684,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error)
+    std::string &error, double *out_susceptibility)
 {
     error.clear();
     out_result = MagnonPolaronDrivenResult{};
@@ -677,16 +700,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const UnionImpedanceCsr ucsr = build_union_impedance_csr(pencil, use_hermitian);
     const int nnz = static_cast<int>(ucsr.col_indices.size());
 
-    // Scale RHS once: r_tilde = E_scale^{-1} * S_{3,L}^T * [f_q; 0; f_u]
-    const double inv_e = 1.0 / pencil.scales.e_scale_j;
-    std::vector<Complex> h_rhs(static_cast<size_t>(n), {0.0, 0.0});
-    for (int i = 0; i < pencil.n_q && i < static_cast<int>(f_q_drive.size()); ++i) {
-        h_rhs[static_cast<size_t>(i)] = inv_e * f_q_drive[static_cast<size_t>(i)];
-    }
-    const int off_u = pencil.n_q + pencil.n_phi;
-    for (int i = 0; i < pencil.n_u && i < static_cast<int>(f_u_drive.size()); ++i) {
-        h_rhs[static_cast<size_t>(off_u + i)] = inv_e * pencil.scales.u_ref_m * f_u_drive[static_cast<size_t>(i)];
-    }
+    const int columns = out_susceptibility ? 4 : 1;
+    auto h_rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
 
     cudaStream_t stream = nullptr;
     cudssHandle_t handle = nullptr;
@@ -735,8 +750,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         !d_B1.upload(reinterpret_cast<const cuDoubleComplex *>(ucsr.B1_val.data()), static_cast<size_t>(nnz), stream) ||
         !d_M2.upload(reinterpret_cast<const cuDoubleComplex *>(ucsr.M2_val.data()), static_cast<size_t>(nnz), stream) ||
         !d_Z.alloc(static_cast<size_t>(nnz)) ||
-        !d_rhs.upload(reinterpret_cast<const cuDoubleComplex *>(h_rhs.data()), static_cast<size_t>(n), stream) ||
-        !d_sol.alloc(static_cast<size_t>(n))) {
+        !d_rhs.upload(reinterpret_cast<const cuDoubleComplex *>(h_rhs.data()), h_rhs.size(), stream) ||
+        !d_sol.alloc(h_rhs.size())) {
         cleanup();
         error = "solve_magnon_polaron_driven_gpu_cudss: GPU buffer upload failed";
         return false;
@@ -750,8 +765,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             d_row.ptr, nullptr, d_col.ptr, d_Z.ptr,
             CUDSS_R_32I, CUDSS_R_32I, CUDSS_C_64F,
             mtype, mview, CUDSS_BASE_ZERO) != CUDSS_STATUS_SUCCESS ||
-        cudssMatrixCreateDn(&matX, n, 1, n, d_sol.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
-        cudssMatrixCreateDn(&matB, n, 1, n, d_rhs.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS) {
+        cudssMatrixCreateDn(&matX, n, columns, n, d_sol.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
+        cudssMatrixCreateDn(&matB, n, columns, n, d_rhs.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS) {
         cleanup();
         error = "solve_magnon_polaron_driven_gpu_cudss: cuDSS matrix descriptor creation failed";
         return false;
@@ -779,7 +794,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     }
 
     out_result.points.reserve(frequencies_hz.size());
-    std::vector<Complex> h_sol(static_cast<size_t>(n));
+    std::vector<Complex> h_sol(h_rhs.size());
     int max_npivots = 0;
 
     for (size_t fi = 0; fi < frequencies_hz.size(); ++fi) {
@@ -812,7 +827,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             return false;
         }
 
-        if (!d_sol.download(reinterpret_cast<cuDoubleComplex *>(h_sol.data()), static_cast<size_t>(n), stream) ||
+        if (!d_sol.download(reinterpret_cast<cuDoubleComplex *>(h_sol.data()), h_sol.size(), stream) ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             cleanup();
             error = "solve_magnon_polaron_driven_gpu_cudss: stream sync / D2H download failed";
@@ -827,35 +842,27 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             error = "solve_magnon_polaron_driven_gpu_cudss: CUDSS_DATA_INFO=" + std::to_string(info);
             return false;
         }
-        if (use_hermitian) {
-            int32_t npiv = 0;
-            if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &written) != CUDSS_STATUS_SUCCESS) {
-                cleanup();
-                error = "solve_magnon_polaron_driven_gpu_cudss: failed to query CUDSS_DATA_NPIVOTS";
-                return false;
-            }
-            max_npivots = std::max(max_npivots, static_cast<int>(npiv));
-            if (npiv != 0) {
-                cleanup();
-                error = "solve_magnon_polaron_driven_gpu_cudss: cuDSS reported perturbed pivots NPIVOTS=" +
-                        std::to_string(npiv) + " at f=" + std::to_string(f_hz) +
-                        " (04 §4.1.5 requires NPIVOTS == 0)";
-                return false;
-            }
-        }
-
-        std::vector<Complex> q_t(h_sol.begin(), h_sol.begin() + pencil.n_q);
-        std::vector<Complex> phi_t(h_sol.begin() + pencil.n_q, h_sol.begin() + off_u);
-        std::vector<Complex> u_t(h_sol.begin() + off_u, h_sol.end());
-
-        UnscaledDrivenResponsePoint pt = unscale_and_certify_driven_point(
-            pencil, omega, q_t, phi_t, u_t, f_q_drive, f_u_drive);
-        if (residual_tol > 0.0 && pt.max_block_residual > residual_tol) {
+        int32_t pivots = -1;
+        if (!read_cudss_pivot_count(handle, data, use_hermitian, pivots, error)) {
             cleanup();
-            error = "solve_magnon_polaron_driven_gpu_cudss: unscaled block residual " +
-                    std::to_string(pt.max_block_residual) + " exceeded tolerance " +
-                    std::to_string(residual_tol);
             return false;
+        }
+        if (use_hermitian && pivots != 0) {
+            cleanup();
+            error = "Hermitian cuDSS factorization perturbed pivots at f=" + std::to_string(f_hz);
+            return false;
+        }
+        if (pivots < 0) max_npivots = -1;
+        else if (max_npivots >= 0) max_npivots = std::max(max_npivots, static_cast<int>(pivots));
+
+        UnscaledDrivenResponsePoint pt;
+        for (int column = 0; column < columns; ++column) {
+            if (!certify_driven_column(pencil, omega, h_sol.data() + size_t(column) * n, column,
+                                       f_q_drive, f_u_drive, residual_tol,
+                                       out_susceptibility ? out_susceptibility + 22 * fi : nullptr, pt, error)) {
+                cleanup();
+                return false;
+            }
         }
         out_result.max_block_residual = std::max(out_result.max_block_residual, pt.max_block_residual);
         out_result.points.push_back(std::move(pt));
@@ -1031,13 +1038,11 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
             const bool info_ok =
                 cudssDataGet(cudss, cudss_data, CUDSS_DATA_INFO, &info, sizeof(info), &written) == CUDSS_STATUS_SUCCESS &&
                 info == 0;
-            observed_npivots = 0;
-            bool npiv_ok = true;
-            if (use_hermitian) {
-                npiv_ok =
-                    (cudssDataGet(cudss, cudss_data, CUDSS_DATA_NPIVOTS, &observed_npivots, sizeof(observed_npivots), &written) == CUDSS_STATUS_SUCCESS);
+            if (info_ok && !read_cudss_pivot_count(cudss, cudss_data, use_hermitian, observed_npivots, error)) {
+                cleanup();
+                return false;
             }
-            if (info_ok && (!use_hermitian || (npiv_ok && observed_npivots == 0))) {
+            if (info_ok && (!use_hermitian || observed_npivots == 0)) {
                 factor_ok = true;
                 break;
             }
@@ -1398,6 +1403,97 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
 
 } // namespace
 
+namespace {
+
+struct LowestCudaHandles {
+    cusolverDnHandle_t solver = nullptr;
+    cusolverDnParams_t params = nullptr;
+    cublasHandle_t blas = nullptr;
+    ~LowestCudaHandles() {
+        if (blas) cublasDestroy(blas);
+        if (params) cusolverDnDestroyParams(params);
+        if (solver) cusolverDnDestroy(solver);
+    }
+};
+
+bool solve_complete_lowest_gpu(const CoupledMagnonPolaronPencil &p, const MagnonPolaronEigenOptions &opts,
+                               MagnonPolaronEigenResult &out, std::string &error) {
+    LowestCudaHandles h;
+    if (cusolverDnCreate(&h.solver) != CUSOLVER_STATUS_SUCCESS ||
+        cusolverDnCreateParams(&h.params) != CUSOLVER_STATUS_SUCCESS ||
+        cublasCreate(&h.blas) != CUBLAS_STATUS_SUCCESS) {
+        error = "Lowest GPU could not initialize cuSOLVER/cuBLAS";
+        return false;
+    }
+    using Matrix = std::vector<Complex>;
+    using DeviceMatrix = DevBuf<cuDoubleComplex>;
+    auto upload = [](const Matrix &v, DeviceMatrix &device) {
+        return device.upload(reinterpret_cast<const cuDoubleComplex *>(v.data()), v.size(), nullptr);
+    };
+    auto download = [](Matrix &v, const DeviceMatrix &device) {
+        return device.download(reinterpret_cast<cuDoubleComplex *>(v.data()), v.size(), nullptr) &&
+               cudaStreamSynchronize(nullptr) == cudaSuccess;
+    };
+    auto info_ok = [](const DevBuf<int> &info) {
+        int value = -1;
+        return info.download(&value, 1, nullptr) && cudaStreamSynchronize(nullptr) == cudaSuccess && value == 0;
+    };
+    LowestDenseOps ops;
+    ops.family = "cusolver_complete_finite_spectrum";
+    ops.solve = [&](int n, int cols, const Matrix &a, Matrix &rhs, std::string &err) {
+        DeviceMatrix lu, b, work;
+        DevBuf<int> piv, info;
+        int lwork = 0;
+        if (!upload(a, lu) || !upload(rhs, b) || !piv.alloc(n) || !info.alloc(1) ||
+            cusolverDnZgetrf_bufferSize(h.solver, n, n, lu.ptr, n, &lwork) != CUSOLVER_STATUS_SUCCESS ||
+            lwork < 0 || !work.alloc(static_cast<size_t>(lwork)) ||
+            cusolverDnZgetrf(h.solver, n, n, lu.ptr, n, work.ptr, piv.ptr, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) ||
+            cusolverDnZgetrs(h.solver, CUBLAS_OP_N, n, cols, lu.ptr, n, piv.ptr, b.ptr, n, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) || !download(rhs, b)) {
+            err = "Lowest GPU cuSOLVER LU or multiple-right-hand-side solve failed"; return false;
+        }
+        return true;
+    };
+    ops.gemm = [&](int n, const Matrix &a, const Matrix &b, Matrix &ab, std::string &err) {
+        DeviceMatrix left, right, product;
+        const auto one = make_cuDoubleComplex(1.0, 0.0), zero = make_cuDoubleComplex(0.0, 0.0);
+        if (!upload(a, left) || !upload(b, right) || !product.alloc(ab.size()) ||
+            cublasZgemm(h.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &one,
+                        left.ptr, n, right.ptr, n, &zero, product.ptr, n) != CUBLAS_STATUS_SUCCESS ||
+            !download(ab, product)) { err = "Lowest GPU cuBLAS eigenbasis certification failed"; return false; }
+        return true;
+    };
+    ops.eig = [&](int n, const Matrix &a, Matrix &lambda, Matrix &vectors, std::string &err) {
+        DeviceMatrix mat, values, vr;
+        DevBuf<int> info;
+        DevBuf<unsigned char> work;
+        size_t dev_bytes = 0, host_bytes = 0;
+        if (!upload(a, mat) || !values.alloc(n) || !vr.alloc(vectors.size()) || !info.alloc(1) ||
+            cusolverDnXgeev_bufferSize(h.solver, h.params, CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR,
+                n, CUDA_C_64F, mat.ptr, n, CUDA_C_64F, values.ptr, CUDA_C_64F, nullptr, 1,
+                CUDA_C_64F, vr.ptr, n, CUDA_C_64F, &dev_bytes, &host_bytes) != CUSOLVER_STATUS_SUCCESS) {
+            err = "Lowest GPU cuSOLVER Xgeev workspace query failed"; return false;
+        }
+        constexpr size_t workspace_limit = size_t{256} << 20;
+        if (dev_bytes > workspace_limit || host_bytes > workspace_limit || !work.alloc(dev_bytes)) {
+            err = "Lowest GPU Xgeev exceeds the 256 MiB workspace budget on host or device"; return false;
+        }
+        std::vector<unsigned char> host_work(host_bytes);
+        if (cusolverDnXgeev(h.solver, h.params, CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR,
+                n, CUDA_C_64F, mat.ptr, n, CUDA_C_64F, values.ptr, CUDA_C_64F, nullptr, 1,
+                CUDA_C_64F, vr.ptr, n, CUDA_C_64F, work.ptr, dev_bytes,
+                host_work.empty() ? nullptr : host_work.data(), host_bytes, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) || !download(lambda, values) || !download(vectors, vr)) {
+            err = "Lowest GPU complete cuSOLVER Xgeev diagonalization failed"; return false;
+        }
+        return true;
+    };
+    return solve_complete_lowest(p, opts, ops, out, error);
+}
+
+} // namespace
+
 bool solve_magnon_polaron_gpu_block_ritz(
     const CoupledMagnonPolaronPencil &pencil,
     const MagnonPolaronEigenOptions &opts,
@@ -1417,6 +1513,17 @@ bool solve_magnon_polaron_gpu_block_ritz(
 
     const double resid_tol = (opts.modal_residual_tol > 0.0) ? opts.modal_residual_tol : 1.0e-8;
     const int req_modes = std::max(1, opts.requested_mode_count);
+
+    if (opts.lowest_positive) {
+        auto inertia = [&](double w, const ComplexCsrMatrix *h, int &n, double &eval, std::string &err) {
+            int pivots;
+            return compute_lossless_sylvester_inertia_cudss(pencil, w, n, pivots, err, &eval, h);
+        };
+        auto window = [&](const auto &o, auto &result, auto &err) {
+            return solve_magnon_polaron_gpu_block_ritz(pencil, o, result, err);
+        };
+        return solve_magnon_polaron_lowest(pencil, opts, inertia, window, solve_complete_lowest_gpu, out_result, error);
+    }
 
     // Multi-window GPU lossless Sylvester inertia slicing (04 §5.2.3 + cuDSS CUDSS_DATA_INERTIA)
     if (opts.use_frequency_window && opts.use_sylvester_inertia) {

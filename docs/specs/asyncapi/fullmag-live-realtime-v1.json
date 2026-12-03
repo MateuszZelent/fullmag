@@ -145,6 +145,11 @@
           "stages_revision": { "type": "integer", "minimum": 0 },
           "simulation_preparation_revision": { "type": "integer", "minimum": 0 },
           "scene_revision": { "type": ["integer", "null"], "minimum": 0 },
+          "script_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional monotonic authoring script revision owned by the active session (S2_applied and disk-sync state, ADR 0091)."
+          },
           "visualization_state_revision": { "type": "integer", "minimum": 0 }
         }
       },
@@ -169,6 +174,10 @@
               "stages",
               "simulation",
               "scene_document",
+              "planar_monitors",
+              "planar_fields",
+              "events",
+              "script",
               "visualization_state",
               "visualization_client_acks"
             ]

@@ -10,6 +10,7 @@ import {
   pinWorkspaceItem,
   readScriptText,
   revealWorkspaceItem,
+  saveAndBindScript,
   saveNewScript,
   workspaceHistory,
   workspaceHostAvailable,
@@ -48,6 +49,38 @@ describe("saveNewScript", () => {
   it("says so when the desktop build predates the command", async () => {
     withHost(vi.fn(async () => { throw new Error("Command script_save_new not found"); }));
     await expect(saveNewScript(request)).rejects.toMatchObject({ code: "command_missing" });
+  });
+});
+
+describe("saveAndBindScript", () => {
+  const request = {
+    suggestedName: "permalloy.py",
+    text: "import fullmag as fm\n",
+    sessionScopeKey: "sess-1:scope-a",
+  } as const;
+
+  it("invokes script_save_and_bind without any filesystem destination path (R2) and returns opaque WorkspaceItem", async () => {
+    const invoke = withHost(vi.fn(async () => RAW_SCRIPT));
+    const item = await saveAndBindScript(request);
+    expect(item?.id).toBe(RAW_SCRIPT.id);
+    expect(invoke).toHaveBeenCalledWith("script_save_and_bind", {
+      request: {
+        suggested_name: "permalloy.py",
+        text: "import fullmag as fm\n",
+        session_scope_key: "sess-1:scope-a",
+      },
+    });
+  });
+
+  it("returns null on cancel and surfaces unavailable / command_missing cleanly", async () => {
+    withHost(vi.fn(async () => null));
+    expect(await saveAndBindScript(request)).toBeNull();
+
+    withHost(vi.fn(async () => { throw new Error("Command script_save_and_bind not found"); }));
+    await expect(saveAndBindScript(request)).rejects.toMatchObject({ code: "command_missing" });
+
+    vi.stubGlobal("window", {});
+    await expect(saveAndBindScript(request)).rejects.toMatchObject({ code: "unavailable" });
   });
 });
 

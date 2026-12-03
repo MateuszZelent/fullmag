@@ -16,11 +16,11 @@ from fullmag.runtime.scene_document import (
     build_scene_document_from_builder,
 )
 from fullmag.runtime.script_builder import (
-    _stage_signature,
     export_builder_draft,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.domains.stages import _stage_signature
 
 
 class AuxiliaryObjectIdentityTests(unittest.TestCase):

@@ -1492,6 +1492,7 @@ mod tests {
             std::process::id()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fdm-gpu-receipt-finalizer".into(),
             ir_version: "v0".into(),
             source_hash: None,

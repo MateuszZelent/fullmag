@@ -130,6 +130,7 @@ fn make_base_plan(
         mag_subgrid_offset: [0, 0, 0],
         material_id_mask: mask,
         has_air_voids: false,
+        stationary_magnetic_materials: Vec::new(),
         materials_voigt_lab: materials,
         interface_cell_thetas: Vec::new(),
         boundary_conditions: Vec::new(),
@@ -153,11 +154,81 @@ fn make_base_plan(
     }
 }
 
+fn probe_scoped_opposite_pml_profiles() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let mut plan = make_base_plan([8, 2, 2], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![make_material_plan(1, "A", false, 1.0, &c, MechanicalDampingIR::None, None, false, false),
+             make_material_plan(2, "B", false, 1.0, &c, MechanicalDampingIR::None, None, false, false)],
+        (0..32).map(|c| if (c / 8) % 2 == 0 { 1 } else { 2 }).collect());
+    for (surface, width, f0) in [("A:x-", 1.0, 2.0), ("A:x+", 2.0, 3.0)] {
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: surface.into(), object_id: None,
+            bc: MechanicalBoundaryConditionIR::AdeCfsPml {
+                faces: vec![surface.into()], width_m: width, target_reflection: 0.01, f0_hz: f0,
+            },
+        });
+    }
+    let engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3])?;
+    let axis = &engine.pml.axes[0];
+    let (left, _, alpha_l) = axis.eval(0.5, &[1]);
+    let (right, _, alpha_r) = axis.eval(7.5, &[1]);
+    let (other, _, _) = axis.eval(7.5, &[2]);
+    Ok(format!("{{\"left\":{left},\"right\":{right},\"other\":{other},\"alpha_left\":{alpha_l},\"alpha_right\":{alpha_r}}}"))
+}
+
+fn probe_staggered_energy_partition() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let mat = make_material_plan(1, "elastic", false, 2.0, &c, MechanicalDampingIR::None, None, false, false);
+    let plan = make_base_plan([2; 3], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled, vec![mat], vec![1; 8]);
+    let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true; 3])?;
+    let mut state = engine.initial_state();
+    for z in 0..2 {
+        for y in 0..2 {
+            for x in 0..2 {
+                let f = engine.grid.fx_idx(x, y, z);
+                state.vx[f] = if x == 0 { 1.0 } else { -1.0 };
+                state.ux[f] = if y == 0 { 0.01 } else { -0.01 };
+            }
+        }
+    }
+    let snapshot = engine.reconstruct_cell_observables(&mut state, None, None, 0.0)?;
+    Ok(format!("{{\"elastic_density\":{:?},\"kinetic_density\":{:?},\"elastic\":{},\"kinetic\":{}}}",
+        snapshot.eden_el, snapshot.eden_kin_el, snapshot.energies.e_el, snapshot.energies.e_kin_el))
+}
+
+fn probe_material_local_rayleigh_bath() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let material = |id, name: &str, density, rate, bath| make_material_plan(
+        id, name, false, density, &c,
+        MechanicalDampingIR::MassProportional { eta_m_per_s: rate }, None, false, bath,
+    );
+    let mut plan = make_base_plan(
+        [2, 2, 2], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![material(1, "hot", 1.0, 2.0, true), material(2, "cold", 3.0, 8.0, false)],
+        vec![1, 2, 1, 2, 1, 2, 1, 2],
+    );
+    plan.thermal_temperature_k = 300.0;
+    let grid = StaggeredVirieuxGrid::build(&plan, [false; 3])?;
+    let bath = super::absorbers_and_drives::ThermalMechanicalBath::build(&plan, &grid);
+    let rates: Vec<_> = grid.faces_x[..3].iter().map(|f| f.thermal_mass_damping).collect();
+    let damping: Vec<_> = grid.faces_x[..3].iter().map(|f| f.rayleigh_damping).collect();
+    let impulses: Vec<_> = grid.faces_x[..3].iter().map(|f|
+        bath.half_kick_velocity_impulse(f.thermal_mass_damping, f.mass, 0.01, 7, 1, 0)
+    ).collect();
+    Ok(format!("{{\"bath_per_s\":{rates:?},\"total_per_s\":{damping:?},\"impulse_m_s\":{impulses:?}}}"))
+}
+
 /// Dispatch a named kernel probe and return its JSON payload.
 pub fn run_probe(case: &str) -> Result<String, EngineError> {
     match case {
         "hydrostatic_and_shear_mode1_vs_mode2" => probe_hydrostatic_and_shear(),
         "interface_theta_and_coercivity" => probe_interface_theta_and_coercivity(),
+        "material_local_rayleigh_bath" => probe_material_local_rayleigh_bath(),
+        "staggered_energy_partition" => probe_staggered_energy_partition(),
+        "scoped_opposite_pml_profiles" => probe_scoped_opposite_pml_profiles(),
         "viscous_hevi_pc2" => probe_viscous_hevi_pc2(),
         "viscoelastic_bdf2_free_surface" => probe_viscoelastic_bdf2_free_surface(),
         "plane_stress_2d_anisotropic" => probe_plane_stress_2d_anisotropic(),
@@ -904,7 +975,7 @@ fn probe_plane_stress_2d_anisotropic() -> Result<String, EngineError> {
         [2, 2, 1],
         [10.0e-9, 10.0e-9, 2.0e-9],
         FdmMechanicalLayoutIR::PlaneStress2D,
-        FdmMechanicalModeIR::VerletSubcycled,
+        FdmMechanicalModeIR::Quasistatic,
         vec![mat_fm],
         vec![1; 4],
     );
@@ -1013,6 +1084,12 @@ fn probe_plane_stress_2d_anisotropic() -> Result<String, EngineError> {
     // 3. Condensed Kelvin–Voigt viscosity damping in PlaneStress2D (no drives, initial velocity -> energy decays!)
     let mut plan_visc = plan_fm.clone();
     plan_visc.acoustic_drives.clear();
+    plan_visc.mode = FdmMechanicalModeIR::VerletSubcycled;
+    let mut inplane_eta = [[0.0; 6]; 6];
+    for a in [0, 1, 5] { inplane_eta[a][a] = eta_ps[a][a]; }
+    plan_visc.materials_voigt_lab[0].damping = MechanicalDampingIR::KelvinVoigt {
+        viscosity_voigt_pa_s: mat6_to_upper21(&inplane_eta),
+    };
     let mut eng_visc = FdmCpuElastodynamicsEngine::new(&plan_visc, [false, false, false])?;
     let mut st_v = eng_visc.initial_state();
     for i in 0..eng_visc.grid.n_fx {
@@ -1851,12 +1928,12 @@ fn probe_ade_cfs_pml_reflection() -> Result<String, EngineError> {
     });
     let eng_per_pml = FdmCpuElastodynamicsEngine::new(&plan_per_pml, [true, false, false])?;
     let periodic_x_skipped = eng_per_pml.pml.enabled
-        && !eng_per_pml.pml.axes[0].active_minus
-        && !eng_per_pml.pml.axes[0].active_plus
-        && eng_per_pml.pml.axes[1].active_minus
-        && eng_per_pml.pml.axes[1].active_plus
-        && eng_per_pml.pml.axes[2].active_minus
-        && eng_per_pml.pml.axes[2].active_plus;
+        && !eng_per_pml.pml.axes[0].active(false)
+        && !eng_per_pml.pml.axes[0].active(true)
+        && eng_per_pml.pml.axes[1].active(false)
+        && eng_per_pml.pml.axes[1].active(true)
+        && eng_per_pml.pml.axes[2].active(false)
+        && eng_per_pml.pml.axes[2].active(true);
 
     let mut plan_bad_pml = make_base_plan(
         [4, 4, 4],
@@ -2773,6 +2850,33 @@ fn probe_multilayer_partial_fill_adjoint() -> Result<String, EngineError> {
                 * (hl[i][0] * dml[i][0] + hl[i][1] * dml[i][1] + hl[i][2] * dml[i][2]);
         }
     }
+    // Linear strain in the mechanical cell index, with m parallel to x or y in
+    // the two layers. Part of native cell (layer 0, index 0) extends into cell 6.
+    let mut density_table = mapping.table.clone();
+    density_table.cell_overlaps[0][0].overlap_vol = 0.25 * vc;
+    density_table.cell_overlaps[6].push(MultilayerCellOverlap {
+        layer: 0, native_idx: 0, overlap_vol: 0.25 * vc,
+    });
+    let mx = [[1.0, 0.0, 0.0]; 4];
+    let my = [[0.0, 1.0, 0.0]; 4];
+    let density_strain: Vec<_> = (0..nc).map(|c| [1e-4 * (c+1) as f64, 0., 0., 0., 0., 0.]).collect();
+    let density_rotation = vec![[0.0; 3]; nc];
+    let mut native = [vec![0.0; 4], vec![0.0; 4]];
+    let mut mechanical = vec![0.0; nc];
+    let integrated = grid.accumulate_multilayer_mel_outputs(&density_table, &[&mx, &my],
+        &density_strain, &density_rotation, None, false, None, Some(&mut mechanical), Some(&mut native));
+    let unit = 3.48e5 * 1e-4 / 3.0;
+    let expected = [
+        [8.0*unit, 4.0*unit, 6.0*unit, 8.0*unit],
+        [-3.0*0.35/0.6*unit, -4.0*0.35/0.6*unit, -5.0*0.75/0.6*unit, -6.0*0.75/0.6*unit],
+    ];
+    let native_density_relative_error = native.iter().flatten().zip(expected.iter().flatten())
+        .map(|(value, target)| (value-target).abs() / target.abs()).fold(0.0_f64, f64::max);
+    let native_joules: f64 = native.iter().zip(&density_table.layer_native_volumes)
+        .map(|(row, volume)| row.iter().sum::<f64>() * volume).sum();
+    let partition_relative_error = (integrated - native_joules).abs()
+        .max((integrated - vc * mechanical.iter().sum::<f64>()).abs()) / integrated.abs();
+
     let eps_m = 1.0e-4_f64;
     let shift = |base: &[[f64; 3]], d: &[[f64; 3]], h: f64| -> Vec<[f64; 3]> {
         base.iter()
@@ -2788,8 +2892,7 @@ fn probe_multilayer_partial_fill_adjoint() -> Result<String, EngineError> {
     let fd_h_mel_rel_err = (fd_dm - ana_dm).abs() / fd_dm.abs().max(1.0e-30);
 
     Ok(format!(
-        "{{\"fd_force_rel_err\":{:.16e},\"fd_h_mel_rel_err\":{:.16e}}}",
-        fd_force_rel_err, fd_h_mel_rel_err
+        "{{\"fd_force_rel_err\":{fd_force_rel_err:.16e},\"fd_h_mel_rel_err\":{fd_h_mel_rel_err:.16e},\"native_density_relative_error\":{native_density_relative_error:.16e},\"energy_partition_relative_error\":{partition_relative_error:.16e}}}"
     ))
 }
 
@@ -2964,4 +3067,148 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
         missing_artifact_failed_closed,
         extrapolation_error_failed_closed
     ))
+}
+
+#[cfg(test)]
+mod rigid_curvature_tests {
+    use super::*;
+    use super::super::quasistatic::{build_rbm_nullspace, build_rbm_nullspace_src};
+
+    #[test]
+    fn weak_physical_rotation_and_true_nullspace_are_distinct() {
+        let c = cubic_mat6(200e9, 100e9, 50e9);
+        let mat = make_material_plan(1, "cube", true, 7800., &c, MechanicalDampingIR::None,
+            None, true, false);
+        let mut plan = make_base_plan([4; 3], [1e-8; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic, vec![mat], vec![1; 64]);
+        plan.include_lattice_rotation = true;
+        let grid = StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap();
+        let classify = |ku1, m| {
+            let ani = CellMagneticAnisotropy { ms: 8e5, ku1, anis_u: [0., 0., 1.],
+                ..CellMagneticAnisotropy::default() };
+            build_rbm_nullspace(&grid, Some(&[m; 64]), Some(&[ani; 64]),
+                &mut ForceEvalScratch::default()).map(|(basis, pins)| (basis.len(), pins.len()))
+        };
+        assert_eq!(classify(0., [0., 0., 1.]).unwrap(), (6, 6));
+        for ku in [1.0, 1e-6] {
+            assert_eq!(classify(ku, [0., 0., 1.]).unwrap(), (4, 4));
+            let err = classify(ku, [1., 0., 0.]).unwrap_err();
+            assert!(err.to_string().contains("rotational instability"), "{err}");
+        }
+
+        let cubic = CellMagneticAnisotropy { ms: 8e5, kc1: 1.0,
+            cubic_rot: CellMagneticAnisotropy::identity_axes(), ..CellMagneticAnisotropy::default() };
+        let ranks = build_rbm_nullspace(&grid, Some(&[[0., 0., 1.]; 64]), Some(&[cubic; 64]),
+            &mut ForceEvalScratch::default()).unwrap();
+        assert_eq!((ranks.0.len(), ranks.1.len()), (4, 4));
+
+        // Two overlapping easy-axis phases stiffen distinct pairs of rotations.
+        let z = [0., 0., 1.];
+        let x = [1., 0., 0.];
+        let anis = |axis| CellMagneticAnisotropy { ms: 8e5, ku1: 1.0, anis_u: axis,
+            ..CellMagneticAnisotropy::default() };
+        let table = MultilayerOverlapTable {
+            cell_overlaps: (0..64).map(|c| vec![
+                MultilayerCellOverlap { layer: 0, native_idx: c, overlap_vol: 0.75 * grid.vc },
+                MultilayerCellOverlap { layer: 1, native_idx: c, overlap_vol: 0.25 * grid.vc },
+            ]).collect(),
+            layer_anis: vec![vec![anis(z); 64], vec![anis(x); 64]],
+            layer_native_volumes: vec![0.75 * grid.vc, 0.25 * grid.vc],
+        };
+        let (mz, mx) = ([z; 64], [x; 64]);
+        let layers = [mz.as_slice(), mx.as_slice()];
+        let src = MechanicalMagneticSource::Multilayer { table: &table, layer_ms: &layers };
+        let (basis, pins) = build_rbm_nullspace_src(&grid, src, &mut ForceEvalScratch::default()).unwrap();
+        assert_eq!((basis.len(), pins.len()), (3, 3));
+    }
+}
+
+#[cfg(test)]
+mod plane_stress_relaxation_tests {
+    use super::*;
+    use rustfft::num_complex::Complex64;
+
+    #[test]
+    fn exact_dynamic_schur_detects_a_missing_plane_stress_state() {
+        let w = Complex64::new(0.0, 1.0);
+        let full = 2.0 + w - 1.0 / (2.0 + w);
+        assert!((full - Complex64::new(1.6, 1.2)).norm() < 1e-14);
+        assert!(((-1.0 / (2.0 + w)) - Complex64::new(-0.4, 0.2)).norm() < 1e-14);
+        assert_eq!((2.0 + w) * -0.5 + 1.0, Complex64::new(0.0, -0.5));
+        assert!((full - Complex64::new(1.5, 1.25)).norm() > 0.1);
+
+        for scale in [1.0e-14, 1.0, 1.0e11] {
+            let mut c = [[0.0; 6]; 6];
+            let mut eta = [[0.0; 6]; 6];
+            for i in 0..6 { c[i][i] = 2.0 * scale; eta[i][i] = scale; }
+            c[0][2] = scale;
+            c[2][0] = scale;
+            let mat = make_material_plan(1, "film", false, 5000.0, &c,
+                MechanicalDampingIR::KelvinVoigt { viscosity_voigt_pa_s: mat6_to_upper21(&eta) },
+                None, false, false);
+            let mut plan = make_base_plan([2,2,1], [1e-9;3], FdmMechanicalLayoutIR::PlaneStress2D,
+                FdmMechanicalModeIR::VerletSubcycled, vec![mat], vec![1;4]);
+            for mode in [FdmMechanicalModeIR::VerletSubcycled, FdmMechanicalModeIR::ImexZHevi,
+                         FdmMechanicalModeIR::ImplicitHht] {
+                plan.mode = mode;
+                assert!(plan.validate_plane_stress_viscosity().unwrap_err().contains("in-plane strain rate"));
+            }
+            plan.mode = FdmMechanicalModeIR::Quasistatic;
+            assert!(plan.validate_plane_stress_viscosity().is_ok());
+            plan.mode = FdmMechanicalModeIR::VerletSubcycled;
+            plan.layout = FdmMechanicalLayoutIR::VirieuxSplitAnis;
+            assert!(plan.validate_plane_stress_viscosity().is_ok());
+        }
+    }
+
+    #[test]
+    fn memoryless_sources_are_tested_on_their_traction_directions() {
+        let c = cubic_mat6(2.0, 0.5, 1.0);
+        let b1_only = MagnetostrictionLawIR::Cubic { name: "c".into(), b1: 1.0, b2: 0.0 };
+        let row = make_material_plan(1, "film", true, 1.0, &c,
+            MechanicalDampingIR::Rayleigh { alpha_r_per_s: 0.0, beta_r_s: 1e-14 },
+            Some(b1_only), false, false);
+        let mut p = make_base_plan([2,2,1], [1e-9;3], FdmMechanicalLayoutIR::PlaneStress2D,
+            FdmMechanicalModeIR::VerletSubcycled, vec![row], vec![1;4]);
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("magnetostrictive"));
+        p.stationary_magnetic_materials.push(1);
+        p.loads.push(fullmag_ir::MechanicalLoadIR::PrescribedStress {stress:[0.,0.,1.,0.,0.,0.]});
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        p.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+            drive_id: "pump".into(), object_id:"film".into(), geometry_name:"film".into(),
+            drive: AcousticDriveIR::PicosecondLaserStrain { drive_id:"pump".into(), object_id:"film".into(),
+                surface:"x+".into(), sigma_peak_pa:1.0, absorption_depth_m:1e-8, spot_radius_m:None,
+                t0_s:0.0, tau_rise_s:1e-12, tau_cool_s:1e-9 },
+        });
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("laser"));
+
+        let AcousticDriveIR::PicosecondLaserStrain { absorption_depth_m, .. } = &mut p.acoustic_drives[0].drive else { unreachable!() };
+        *absorption_depth_m = 1e-20;
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        let AcousticDriveIR::PicosecondLaserStrain { absorption_depth_m, .. } = &mut p.acoustic_drives[0].drive else { unreachable!() };
+        *absorption_depth_m = 1e-8;
+
+        let mut opposite = p.acoustic_drives[0].clone();
+        let AcousticDriveIR::PicosecondLaserStrain { sigma_peak_pa, .. } = &mut opposite.drive else { unreachable!() };
+        *sigma_peak_pa = -1.0;
+        p.acoustic_drives.push(opposite);
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        p.acoustic_drives.pop();
+
+        // Only transverse yz is viscous. Both laser and axial B1-only sources lie
+        // in the kernel of eta_bb C_bb^-1 in this crystal orientation.
+        let mut eta = [[0.;6];6];
+        eta[3][3] = 1e-14;
+        p.materials_voigt_lab[0].damping = MechanicalDampingIR::Combined {
+            eta_m_per_s: 1.0, viscosity_voigt_pa_s: mat6_to_upper21(&eta) };
+        p.stationary_magnetic_materials.clear();
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        let h = 0.5_f64.sqrt();
+        p.materials_voigt_lab[0].crystal_rotation_so3 = [[1.,0.,0.],[0.,h,-h],[0.,h,h]];
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("magnetostrictive"));
+        p.acoustic_drives.clear();
+        p.materials_voigt_lab[0].damping = MechanicalDampingIR::MassProportional {eta_m_per_s:1.0};
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+    }
+
 }

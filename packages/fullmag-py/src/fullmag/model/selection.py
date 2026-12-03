@@ -69,6 +69,18 @@ class SelectionGeometry:
     def to_ir(self) -> dict[str, object]:
         return self._expression.to_ir()
 
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not SelectionGeometry:
+            return NotImplemented
+        return self.to_ir() == other.to_ir()
+
+    def __hash__(self) -> int:
+        return hash(
+            json.dumps(
+                self.to_ir(), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        )
+
     def contains(
         self,
         point_m: object,
@@ -364,6 +376,14 @@ class Selection:
             self.to_ir(), sort_keys=True, separators=(",", ":"), allow_nan=False
         )
         return sha256(payload.encode("utf-8")).hexdigest()
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not Selection:
+            return NotImplemented
+        return self.to_ir() == other.to_ir()
+
+    def __hash__(self) -> int:
+        return hash(self.sha256())
 
     @property
     def selection_id(self) -> str:

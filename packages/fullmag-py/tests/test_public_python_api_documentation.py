@@ -1,13 +1,29 @@
 from __future__ import annotations
 
+import ast
+import contextlib
 import inspect
+import importlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
+import sys
+import tempfile
+import types
 import unittest
 
-import fullmag as fm
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+try:
+    import fullmag as fm
+except ModuleNotFoundError as _exc:
+    if (_exc.name or "").startswith("fullmag"):
+        raise
+    fm = None  # type: ignore[assignment]
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -60,41 +76,45 @@ API_PARAMETER_OWNERS: dict[str, Path] = {
     "fm.fields.function": Path("python-api/materials/spatial-parameter-fields.md"),
 }
 
-API_CONSTRUCTORS = {
-    "Material": fm.Material,
-    "Box": fm.Box,
-    "Ferromagnet": fm.Ferromagnet,
-    "texture.uniform": fm.texture.uniform,
-    "texture.random": fm.texture.random,
-    "texture.random_seeded": fm.texture.random_seeded,
-    "texture.vortex": fm.texture.vortex,
-    "texture.antivortex": fm.texture.antivortex,
-    "texture.bloch_skyrmion": fm.texture.bloch_skyrmion,
-    "texture.neel_skyrmion": fm.texture.neel_skyrmion,
-    "texture.antiskyrmion": fm.texture.antiskyrmion,
-    "texture.skyrmionium": fm.texture.skyrmionium,
-    "texture.hopfion": fm.texture.hopfion,
-    "texture.vortex_wall": fm.texture.vortex_wall,
-    "texture.hopfion_compact_support": fm.texture.hopfion_compact_support,
-    "texture.bimeron": fm.texture.bimeron,
-    "texture.domain_wall": fm.texture.domain_wall,
-    "texture.two_domain": fm.texture.two_domain,
-    "texture.helical": fm.texture.helical,
-    "texture.conical": fm.texture.conical,
-    "TimeEvolution": fm.TimeEvolution,
-    "LLG": fm.LLG,
-    "SaveField": fm.SaveField,
-    "SaveScalar": fm.SaveScalar,
-    "Problem": fm.Problem,
-    "DiscretizationHints": fm.DiscretizationHints,
-    "FDM": fm.FDM,
-    "FEM": fm.FEM,
-    "MaterialParameterField.constant": fm.MaterialParameterField.constant,
-    "MaterialParameterField.linear": fm.MaterialParameterField.linear,
-    "MaterialParameterField.radial": fm.MaterialParameterField.radial,
-    "MaterialParameterField.sampled": fm.MaterialParameterField.sampled,
-    "fm.fields.function": fm.fields.function,
-}
+API_CONSTRUCTORS = (
+    {
+        "Material": fm.Material,
+        "Box": fm.Box,
+        "Ferromagnet": fm.Ferromagnet,
+        "texture.uniform": fm.texture.uniform,
+        "texture.random": fm.texture.random,
+        "texture.random_seeded": fm.texture.random_seeded,
+        "texture.vortex": fm.texture.vortex,
+        "texture.antivortex": fm.texture.antivortex,
+        "texture.bloch_skyrmion": fm.texture.bloch_skyrmion,
+        "texture.neel_skyrmion": fm.texture.neel_skyrmion,
+        "texture.antiskyrmion": fm.texture.antiskyrmion,
+        "texture.skyrmionium": fm.texture.skyrmionium,
+        "texture.hopfion": fm.texture.hopfion,
+        "texture.vortex_wall": fm.texture.vortex_wall,
+        "texture.hopfion_compact_support": fm.texture.hopfion_compact_support,
+        "texture.bimeron": fm.texture.bimeron,
+        "texture.domain_wall": fm.texture.domain_wall,
+        "texture.two_domain": fm.texture.two_domain,
+        "texture.helical": fm.texture.helical,
+        "texture.conical": fm.texture.conical,
+        "TimeEvolution": fm.TimeEvolution,
+        "LLG": fm.LLG,
+        "SaveField": fm.SaveField,
+        "SaveScalar": fm.SaveScalar,
+        "Problem": fm.Problem,
+        "DiscretizationHints": fm.DiscretizationHints,
+        "FDM": fm.FDM,
+        "FEM": fm.FEM,
+        "MaterialParameterField.constant": fm.MaterialParameterField.constant,
+        "MaterialParameterField.linear": fm.MaterialParameterField.linear,
+        "MaterialParameterField.radial": fm.MaterialParameterField.radial,
+        "MaterialParameterField.sampled": fm.MaterialParameterField.sampled,
+        "fm.fields.function": fm.fields.function,
+    }
+    if fm is not None
+    else {}
+)
 
 
 class PublicPythonApiDocumentationTests(unittest.TestCase):
@@ -118,6 +138,7 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
                     )
         self.assertEqual(malformed, [])
 
+    @unittest.skipIf(fm is None, "requires fullmag runtime dependencies (numpy) in Docker DEV")
     def test_each_constructor_signature_is_complete_on_its_owner_page(self) -> None:
         missing: list[str] = []
         duplicate_owners: list[str] = []
@@ -147,6 +168,7 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
             f"constructor parameters with multiple canonical API owners: {duplicate_owners}",
         )
 
+    @unittest.skipIf(fm is None, "requires fullmag runtime dependencies (numpy) in Docker DEV")
     def test_each_authored_python_api_reference_has_a_valid_source_map(self) -> None:
         validator_path = REPOSITORY_ROOT / (
             ".agents/skills/scientific-documentation-contract/scripts/"
@@ -201,6 +223,345 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
         self.assertIn("packages/fullmag-py/**", rules["documentation"])
         self.assertIn("test_public_python_api_documentation.py", builder)
         self.assertIn("public_docs/site/python-api", publisher)
+
+
+def _load_stdlib_module(fqname: str, rel_path: Path):
+    """Import a pure-stdlib fullmag module in both Docker DEV and stdlib-only host runs."""
+    if fm is not None:
+        return importlib.import_module(fqname)
+    for pkg_name, pkg_path in (
+        ("fullmag", _SRC_DIR / "fullmag"),
+        ("fullmag.runtime", _SRC_DIR / "fullmag" / "runtime"),
+    ):
+        if pkg_name not in sys.modules:
+            stub = types.ModuleType(pkg_name)
+            stub.__path__ = [str(pkg_path)]  # type: ignore[attr-defined]
+            sys.modules[pkg_name] = stub
+    if fqname in sys.modules:
+        return sys.modules[fqname]
+    spec = importlib.util.spec_from_file_location(fqname, _SRC_DIR / rel_path)
+    if spec is None or spec.loader is None:
+        raise ModuleNotFoundError(f"No module named {fqname!r}", name=fqname)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[fqname] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(fqname, None)
+        raise
+    return mod
+
+
+class DslSchemaV1ContractTests(unittest.TestCase):
+    """CI drift guard and completeness checks for single-source dsl_schema.v1 (Plan C Task 1)."""
+
+    def test_schema_meta_param_meta_and_inherit_doc_contract(self) -> None:
+        meta_mod = _load_stdlib_module("fullmag._schema_meta", Path("fullmag/_schema_meta.py"))
+        ParamMeta = meta_mod.ParamMeta
+        inherit_doc = meta_mod.inherit_doc
+
+        meta = ParamMeta(
+            unit="s",
+            min=0.0,
+            max=1.0,
+            exclusive_min=True,
+            control="scientific_number",
+            group="timestep_mode",
+            alias_of="fix_dt",
+            choices_ref="SUPPORTED_INTEGRATORS",
+            scene_field="solver.fixed_timestep",
+        )
+        self.assertEqual(meta.unit, "s")
+        self.assertTrue(meta.exclusive_min)
+        self.assertEqual(meta.alias_of, "fix_dt")
+        with self.assertRaises(Exception):
+            meta.unit = "m"  # frozen dataclass
+
+        def _src() -> None:
+            """Source summary line."""
+
+        @inherit_doc(_src)
+        def _dst() -> None:
+            pass
+
+        @inherit_doc(_src)
+        def _keep() -> None:
+            """Own summary."""
+
+        self.assertEqual(_dst.__doc__, "Source summary line.")
+        self.assertEqual(_keep.__doc__, "Own summary.")
+
+    def test_dsl_schema_snapshot_matches_builder_byte_for_byte(self) -> None:
+        dsl_mod = _load_stdlib_module(
+            "fullmag.runtime.dsl_schema", Path("fullmag/runtime/dsl_schema.py")
+        )
+        snapshot_path: Path = dsl_mod.DSL_SCHEMA_V1_PATH
+        self.assertTrue(
+            snapshot_path.is_file(),
+            f"dsl_schema.v1.json snapshot missing at {snapshot_path}",
+        )
+        built = dsl_mod.build_dsl_schema_v1(REPOSITORY_ROOT)
+        rendered = dsl_mod.serialize_dsl_schema_v1(built)
+        on_disk = snapshot_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            rendered,
+            on_disk,
+            "dsl_schema.v1.json is out of sync with build_dsl_schema_v1(); "
+            "regenerate via `python3 -B -m fullmag.runtime.helper export-dsl-schema --out "
+            "packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json`",
+        )
+        self.assertEqual(built["schema_version"], "dsl_schema.v1")
+        self.assertRegex(str(built["schema_sha256"]), r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            set(built.keys()),
+            {
+                "schema_version",
+                "schema_sha256",
+                "commands",
+                "attributes",
+                "enums",
+                "param_groups",
+                "quantities",
+            },
+        )
+
+    def test_dsl_schema_covers_core_classes_methods_units_enums_and_param_groups(self) -> None:
+        dsl_mod = _load_stdlib_module(
+            "fullmag.runtime.dsl_schema", Path("fullmag/runtime/dsl_schema.py")
+        )
+        schema = dsl_mod.build_dsl_schema_v1(REPOSITORY_ROOT)
+        commands: dict[str, dict[str, object]] = schema["commands"]
+        attributes: dict[str, dict[str, object]] = schema["attributes"]
+        enums: dict[str, dict[str, object]] = schema["enums"]
+        param_groups: dict[str, list[dict[str, object]]] = schema["param_groups"]
+
+        # 1. Verify EVERY public method of StudyBuilder, StudyStagesBuilder, MagnetHandle, GeometryMeshHandle
+        world_tree = ast.parse((_SRC_DIR / "fullmag/world.py").read_text(encoding="utf-8"))
+        owner_prefix_map = {
+            "StudyBuilder": "study.",
+            "StudyStagesBuilder": "study.stages.",
+            "MagnetHandle": "MagnetHandle.",
+            "GeometryMeshHandle": "GeometryMeshHandle.",
+        }
+        missing_methods: list[str] = []
+        empty_summaries: list[str] = []
+        for cls_node in world_tree.body:
+            if not isinstance(cls_node, ast.ClassDef) or cls_node.name not in owner_prefix_map:
+                continue
+            prefix = owner_prefix_map[cls_node.name]
+            seen_names: set[str] = set()
+            for item in cls_node.body:
+                if not isinstance(item, ast.FunctionDef) or item.name.startswith("_"):
+                    continue
+                # Skip @property / @*.setter (documented under `attributes`, not `commands`)
+                is_prop = any(
+                    (isinstance(d, ast.Name) and d.id == "property")
+                    or (isinstance(d, ast.Attribute) and d.attr in {"setter", "deleter"})
+                    for d in item.decorator_list
+                )
+                if is_prop:
+                    continue
+                if item.name in seen_names:
+                    continue
+                seen_names.add(item.name)
+                key = f"{prefix}{item.name}"
+                if key not in commands:
+                    missing_methods.append(key)
+                    continue
+                if not str(commands[key].get("summary", "")).strip():
+                    empty_summaries.append(key)
+
+        self.assertEqual(missing_methods, [], f"missing DSL commands: {missing_methods}")
+        self.assertEqual(empty_summaries, [], f"commands missing summary: {empty_summaries}")
+
+        # 2. Verify core fm.* constructors/functions are present with non-empty summaries
+        for core_cmd in (
+            "fm.Box",
+            "fm.Cylinder",
+            "fm.Sphere",
+            "fm.Material",
+            "fm.Ferromagnet",
+            "fm.Demag",
+            "fm.Exchange",
+            "fm.InterfacialDMI",
+            "fm.BulkDMI",
+            "fm.UniaxialAnisotropy",
+            "fm.CubicAnisotropy",
+            "fm.TimeEvolution",
+            "fm.Relaxation",
+            "fm.Eigenmodes",
+            "fm.FrequencyResponse",
+            "fm.Hysteresis",
+            "fm.LLG",
+            "fm.FDM",
+            "fm.FEM",
+            "fm.Problem",
+            "fm.SaveField",
+            "fm.SaveScalar",
+            "fm.FloquetBC",
+            "fm.PeriodicBC",
+            "fm.KPath",
+            "fm.KPoint",
+            "fm.Elasticity",
+            "fm.MagnetoelasticCoupling",
+            "fm.MechanicalBoundaryCondition",
+            "fm.SpinDriftDiffusion",
+            "fm.CurrentTransport",
+            "fm.OerstedCylinder",
+            "fm.RegionalFieldDrive",
+            "fm.MaskAntenna",
+            "fm.study",
+            "fm.solver",
+            "fm.b_ext",
+            "fm.relax",
+            "fm.run",
+        ):
+            self.assertIn(core_cmd, commands, f"missing core command {core_cmd}")
+            self.assertTrue(
+                str(commands[core_cmd].get("summary", "")).strip(),
+                f"empty summary on {core_cmd}",
+            )
+
+        # 3. Verify SI units from cross-joined source-maps + ParamMeta
+        def _param(cmd_key: str, pname: str) -> dict[str, object]:
+            for p in commands[cmd_key]["params"]:  # type: ignore[index]
+                if p["name"] == pname:
+                    return p
+            self.fail(f"param {pname!r} not found on {cmd_key!r}")
+
+        self.assertEqual(_param("study.solver", "fix_dt").get("unit"), "s")
+        self.assertEqual(_param("study.solver", "dt").get("alias_of"), "fix_dt")
+        self.assertEqual(_param("study.b_ext", "magnitude").get("unit"), "T")
+        self.assertEqual(_param("study.b_ext", "theta").get("unit"), "deg")
+        self.assertEqual(_param("study.b_ext", "phi").get("unit"), "deg")
+        self.assertEqual(_param("fm.b_ext", "theta").get("unit"), "deg")
+        self.assertEqual(_param("fm.b_ext", "phi").get("unit"), "deg")
+        self.assertEqual(_param("fm.ArrayAxisSpec", "step_rotation_euler_deg").get("unit"), "deg")
+        self.assertEqual(_param("fm.Box", "size_or_x").get("unit"), "m")
+
+        # Audit #10: scoped enum hints never attach eigenmode choices to unrelated commands
+        rkky_target = _param("study.couplings.rkky", "target")
+        self.assertNotIn("choices", rkky_target)
+        self.assertNotIn("choices_ref", rkky_target)
+        pm_operator = _param("fm.PlanarMonitor", "operator")
+        self.assertNotIn("choices", pm_operator)
+        self.assertNotIn("choices_ref", pm_operator)
+        apm_norm = _param("fm.AntennaPortMode", "normalization")
+        self.assertNotIn("choices", apm_norm)
+        self.assertNotIn("choices_ref", apm_norm)
+        self.assertEqual(
+            _param("study.stages.add_eigenmodes", "target").get("choices_ref"),
+            "SUPPORTED_EIGEN_TARGETS",
+        )
+
+        # Audit #10: internal world.py helpers & unexported symbols never appear as fm.* commands
+        for internal_cmd in (
+            "fm.scoped_world_state",
+            "fm.begin_script_capture",
+            "fm.finish_script_capture",
+            "fm.capture_workspace_problem",
+            "fm.capture_declared_stages",
+            "fm.capture_executed_stages",
+            "fm.capture_antenna_authoring_inventory",
+            "fm.set_script_capture_lightweight_assets",
+            "fm.AbsorbingBoundaryLayers",
+        ):
+            self.assertNotIn(
+                internal_cmd,
+                commands,
+                f"internal helper {internal_cmd!r} leaked into dsl_schema.v1 commands",
+            )
+        self.assertEqual(_param("GeometryMeshHandle.configure", "hmax").get("alias_of"), "maximum_element_size")
+        self.assertEqual(_param("GeometryMeshHandle.configure", "hmin").get("alias_of"), "minimum_element_size")
+        self.assertEqual(_param("study.stages.add_relax", "tolA").get("alias_of"), "tolT")
+        self.assertIn("MagnetHandle.Ms", attributes)
+        self.assertEqual(attributes["MagnetHandle.Ms"].get("unit"), "A/m")
+        self.assertEqual(attributes["MagnetHandle.Aex"].get("unit"), "J/m")
+        self.assertEqual(attributes["MagnetHandle.alpha"].get("unit"), "1")
+
+        # 4. Verify promoted SUPPORTED_* and MagnetHandle.visualization() enums have explicit choices
+        for enum_key in (
+            "SUPPORTED_INTEGRATORS",
+            "SUPPORTED_RELAXATION_ALGORITHMS",
+            "SUPPORTED_EIGEN_OPERATORS",
+            "SUPPORTED_EIGEN_TARGETS",
+            "SUPPORTED_EQUILIBRIUM_SOURCES",
+            "SUPPORTED_EIGEN_NORMALIZATIONS",
+            "SUPPORTED_EIGEN_DAMPING_POLICIES",
+            "SUPPORTED_RELAX_MECHANICS",
+            "SUPPORTED_RUN_MECHANICS",
+            "SUPPORTED_MECHANICAL_SOLVERS",
+            "SUPPORTED_MECHANICAL_SCHEMES",
+            "SUPPORTED_SPIN_WAVE_BCS",
+            "SUPPORTED_MAGNETOSTATIC_BCS",
+            "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
+            "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+            "SUPPORTED_AUTOSAVE_LAYOUTS",
+            "SUPPORTED_AUTOSAVE_FORMATS",
+            "SURFACE_COLOR_SOURCE",
+            "GEOMETRY_SCOPE",
+            "VECTOR_DOMAIN",
+            "VECTOR_COLOR_MODE",
+            "FIELD_COMPONENT",
+        ):
+            self.assertIn(enum_key, enums, f"missing enum {enum_key}")
+            self.assertGreater(len(enums[enum_key]["values"]), 0)  # type: ignore[arg-type]
+
+        # Visualization params carry explicit choices
+        for viz_param in (
+            "surface_color_source",
+            "geometry_scope",
+            "vector_domain",
+            "vector_color_mode",
+            "field_component",
+        ):
+            p = _param("MagnetHandle.visualization", viz_param)
+            self.assertTrue(
+                bool(p.get("choices")) or bool(p.get("choices_ref")),
+                f"MagnetHandle.visualization.{viz_param} missing explicit choices",
+            )
+
+        # 5. Verify required param_groups for Box, b_ext, solver, add_relax, Demag
+        for group_owner in (
+            "fm.Box",
+            "study.b_ext",
+            "study.solver",
+            "study.stages.add_relax",
+            "fm.Demag",
+        ):
+            self.assertIn(group_owner, param_groups, f"missing param_groups for {group_owner}")
+            self.assertGreater(len(param_groups[group_owner]), 0)
+
+    def test_export_dsl_schema_helper_subcommand(self) -> None:
+        dsl_mod = _load_stdlib_module(
+            "fullmag.runtime.dsl_schema", Path("fullmag/runtime/dsl_schema.py")
+        )
+        # Import helper via stdlib loader if numpy absent
+        if fm is not None:
+            helper = importlib.import_module("fullmag.runtime.helper")
+        else:
+            from test_script_builder_statement_ir import _import_runtime_helper
+
+            helper = _import_runtime_helper()
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = helper.main(["export-dsl-schema"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(stdout.getvalue())
+        self.assertEqual(parsed["schema_version"], "dsl_schema.v1")
+        self.assertEqual(parsed["schema_sha256"], dsl_mod.build_dsl_schema_v1(REPOSITORY_ROOT)["schema_sha256"])
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-dsl-schema-") as tmp:
+            out_path = Path(tmp) / "dsl_schema.v1.json"
+            stdout2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2):
+                rc2 = helper.main(["export-dsl-schema", "--out", str(out_path)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                out_path.read_text(encoding="utf-8"),
+                dsl_mod.DSL_SCHEMA_V1_PATH.read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":

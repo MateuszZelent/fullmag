@@ -551,14 +551,14 @@ pub struct ScriptBuilderInitialState {
     pub sample_index: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ScriptBuilderMaterialState {
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Ms")]
     pub ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Aex")]
     pub aex: Option<f64>,
-    #[serde(default)]
-    pub alpha: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Dind")]
     pub dind: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Dbulk")]
@@ -573,6 +573,316 @@ pub struct ScriptBuilderMaterialState {
     pub kc2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Kc3")]
     pub kc3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_kg_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_symmetry: Option<crate::MaterialElasticSymmetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youngs_modulus_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poissons_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c11_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c12_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c44_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c13_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c33_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c14_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_eta_m_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetoelastic_kind: Option<crate::MaterialMagnetoelasticKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b1_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b2_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b3_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b4_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_100: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_111: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy_reference: Option<crate::MaterialAnisotropyReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_lattice_rotation: Option<bool>,
+}
+
+impl ScriptBuilderMaterialState {
+    pub fn has_magnetic_fields(&self) -> bool {
+        self.ms.is_some()
+            || self.aex.is_some()
+            || self.alpha.is_some()
+            || self.dind.is_some()
+            || self.dbulk.is_some()
+            || self.ku1.is_some()
+            || self.ku2.is_some()
+            || self.kc1.is_some()
+            || self.kc2.is_some()
+            || self.kc3.is_some()
+    }
+
+    pub fn has_mechanical_fields(&self) -> bool {
+        self.density_kg_m3.is_some()
+            || self.elastic_symmetry.is_some()
+            || self.youngs_modulus_pa.is_some()
+            || self.poissons_ratio.is_some()
+            || self.c11_pa.is_some()
+            || self.c12_pa.is_some()
+            || self.c44_pa.is_some()
+            || self.c13_pa.is_some()
+            || self.c33_pa.is_some()
+            || self.c14_pa.is_some()
+            || self.mechanical_damping_eta_m_per_s.is_some()
+    }
+
+    pub fn has_magnetoelastic_fields(&self) -> bool {
+        self.magnetoelastic_kind.is_some()
+            || self.b1_j_m3.is_some()
+            || self.b2_j_m3.is_some()
+            || self.b3_j_m3.is_some()
+            || self.b4_j_m3.is_some()
+            || self.lambda_s.is_some()
+            || self.lambda_100.is_some()
+            || self.lambda_111.is_some()
+            || self.anisotropy_reference.is_some()
+            || self.include_lattice_rotation.is_some()
+    }
+
+    pub fn to_source_properties(&self) -> crate::SceneMaterialSourceProperties {
+        crate::SceneMaterialSourceProperties {
+            ms: self.ms,
+            aex: self.aex,
+            alpha: self.alpha,
+            dind: self.dind,
+            dbulk: self.dbulk,
+            density_kg_m3: self.density_kg_m3,
+            elastic_symmetry: self.elastic_symmetry,
+            youngs_modulus_pa: self.youngs_modulus_pa,
+            poissons_ratio: self.poissons_ratio,
+            c11_pa: self.c11_pa,
+            c12_pa: self.c12_pa,
+            c44_pa: self.c44_pa,
+            c13_pa: self.c13_pa,
+            c33_pa: self.c33_pa,
+            c14_pa: self.c14_pa,
+            mechanical_damping_eta_m_per_s: self.mechanical_damping_eta_m_per_s,
+            magnetoelastic_kind: self.magnetoelastic_kind,
+            b1_j_m3: self.b1_j_m3,
+            b2_j_m3: self.b2_j_m3,
+            b3_j_m3: self.b3_j_m3,
+            b4_j_m3: self.b4_j_m3,
+            lambda_s: self.lambda_s,
+            lambda_100: self.lambda_100,
+            lambda_111: self.lambda_111,
+            anisotropy_reference: self.anisotropy_reference,
+            include_lattice_rotation: self.include_lattice_rotation,
+        }
+    }
+
+    pub fn from_source_properties(props: &crate::SceneMaterialSourceProperties) -> Self {
+        Self {
+            ms: props.ms,
+            aex: props.aex,
+            alpha: props.alpha,
+            dind: props.dind,
+            dbulk: props.dbulk,
+            ku1: None,
+            ku2: None,
+            kc1: None,
+            kc2: None,
+            kc3: None,
+            density_kg_m3: props.density_kg_m3,
+            elastic_symmetry: props.elastic_symmetry,
+            youngs_modulus_pa: props.youngs_modulus_pa,
+            poissons_ratio: props.poissons_ratio,
+            c11_pa: props.c11_pa,
+            c12_pa: props.c12_pa,
+            c44_pa: props.c44_pa,
+            c13_pa: props.c13_pa,
+            c33_pa: props.c33_pa,
+            c14_pa: props.c14_pa,
+            mechanical_damping_eta_m_per_s: props.mechanical_damping_eta_m_per_s,
+            magnetoelastic_kind: props.magnetoelastic_kind,
+            b1_j_m3: props.b1_j_m3,
+            b2_j_m3: props.b2_j_m3,
+            b3_j_m3: props.b3_j_m3,
+            b4_j_m3: props.b4_j_m3,
+            lambda_s: props.lambda_s,
+            lambda_100: props.lambda_100,
+            lambda_111: props.lambda_111,
+            anisotropy_reference: props.anisotropy_reference,
+            include_lattice_rotation: props.include_lattice_rotation,
+        }
+    }
+
+    pub fn to_elasticity_module_ir(
+        &self,
+        object_id: &str,
+    ) -> Result<fullmag_ir::ObjectElasticityModuleIR, String> {
+        self.to_source_properties().to_elasticity_module_ir(object_id)
+    }
+
+    pub fn to_magnetoelastic_module_ir(
+        &self,
+        object_id: &str,
+    ) -> Result<fullmag_ir::ObjectMagnetoelasticModuleIR, String> {
+        self.to_source_properties()
+            .to_magnetoelastic_module_ir(object_id)
+    }
+
+    pub fn copy_mechanical_fields_from(&mut self, other: &Self) {
+        self.density_kg_m3 = other.density_kg_m3;
+        self.elastic_symmetry = other.elastic_symmetry;
+        self.youngs_modulus_pa = other.youngs_modulus_pa;
+        self.poissons_ratio = other.poissons_ratio;
+        self.c11_pa = other.c11_pa;
+        self.c12_pa = other.c12_pa;
+        self.c44_pa = other.c44_pa;
+        self.c13_pa = other.c13_pa;
+        self.c33_pa = other.c33_pa;
+        self.c14_pa = other.c14_pa;
+        self.mechanical_damping_eta_m_per_s = other.mechanical_damping_eta_m_per_s;
+    }
+
+    pub fn copy_magnetoelastic_fields_from(&mut self, other: &Self) {
+        self.magnetoelastic_kind = other.magnetoelastic_kind;
+        self.b1_j_m3 = other.b1_j_m3;
+        self.b2_j_m3 = other.b2_j_m3;
+        self.b3_j_m3 = other.b3_j_m3;
+        self.b4_j_m3 = other.b4_j_m3;
+        self.lambda_s = other.lambda_s;
+        self.lambda_100 = other.lambda_100;
+        self.lambda_111 = other.lambda_111;
+        self.anisotropy_reference = other.anisotropy_reference;
+        self.include_lattice_rotation = other.include_lattice_rotation;
+    }
+
+    pub fn apply_elasticity_module_ir(&mut self, module: &fullmag_ir::ObjectElasticityModuleIR) {
+        self.density_kg_m3 = Some(module.density_kg_m3);
+        self.youngs_modulus_pa = None;
+        self.poissons_ratio = None;
+        self.c11_pa = None;
+        self.c12_pa = None;
+        self.c44_pa = None;
+        self.c13_pa = None;
+        self.c33_pa = None;
+        self.c14_pa = None;
+        match &module.stiffness {
+            fullmag_ir::StiffnessTensorIR::Isotropic { lambda_pa, mu_pa } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Isotropic);
+                let denom = lambda_pa + mu_pa;
+                if denom.abs() > 0.0 {
+                    self.youngs_modulus_pa =
+                        Some(mu_pa * (3.0 * lambda_pa + 2.0 * mu_pa) / denom);
+                    self.poissons_ratio = Some(lambda_pa / (2.0 * denom));
+                }
+            }
+            fullmag_ir::StiffnessTensorIR::Cubic {
+                c11_pa,
+                c12_pa,
+                c44_pa,
+            } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Cubic);
+                self.c11_pa = Some(*c11_pa);
+                self.c12_pa = Some(*c12_pa);
+                self.c44_pa = Some(*c44_pa);
+            }
+            fullmag_ir::StiffnessTensorIR::Hexagonal {
+                c11_pa,
+                c12_pa,
+                c13_pa,
+                c33_pa,
+                c44_pa,
+            } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Hexagonal);
+                self.c11_pa = Some(*c11_pa);
+                self.c12_pa = Some(*c12_pa);
+                self.c13_pa = Some(*c13_pa);
+                self.c33_pa = Some(*c33_pa);
+                self.c44_pa = Some(*c44_pa);
+            }
+            fullmag_ir::StiffnessTensorIR::Trigonal3m {
+                c11_pa,
+                c12_pa,
+                c13_pa,
+                c14_pa,
+                c33_pa,
+                c44_pa,
+            } => {
+                self.elastic_symmetry = Some(crate::MaterialElasticSymmetry::Trigonal3m);
+                self.c11_pa = Some(*c11_pa);
+                self.c12_pa = Some(*c12_pa);
+                self.c13_pa = Some(*c13_pa);
+                self.c14_pa = Some(*c14_pa);
+                self.c33_pa = Some(*c33_pa);
+                self.c44_pa = Some(*c44_pa);
+            }
+            _ => {
+                self.elastic_symmetry = None;
+            }
+        }
+        self.mechanical_damping_eta_m_per_s = match &module.damping {
+            fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s }
+            | fullmag_ir::MechanicalDampingIR::Combined { eta_m_per_s, .. } => Some(*eta_m_per_s),
+            _ => None,
+        };
+    }
+
+    pub fn apply_magnetoelastic_module_ir(
+        &mut self,
+        module: &fullmag_ir::ObjectMagnetoelasticModuleIR,
+    ) {
+        self.b1_j_m3 = None;
+        self.b2_j_m3 = None;
+        self.b3_j_m3 = None;
+        self.b4_j_m3 = None;
+        self.lambda_s = None;
+        self.lambda_100 = None;
+        self.lambda_111 = None;
+        match &module.law {
+            fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
+                self.magnetoelastic_kind = Some(crate::MaterialMagnetoelasticKind::Isotropic);
+                self.lambda_s = Some(*lambda_s);
+            }
+            fullmag_ir::MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
+                self.magnetoelastic_kind = Some(crate::MaterialMagnetoelasticKind::Cubic);
+                self.b1_j_m3 = Some(*b1);
+                self.b2_j_m3 = Some(*b2);
+            }
+            fullmag_ir::MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            } => {
+                self.magnetoelastic_kind = Some(crate::MaterialMagnetoelasticKind::Hexagonal);
+                self.b1_j_m3 = Some(*b1_pa);
+                self.b2_j_m3 = Some(*b2_pa);
+                self.b3_j_m3 = Some(*b3_pa);
+                self.b4_j_m3 = Some(*b4_pa);
+            }
+        }
+        self.anisotropy_reference = Some(match module.anisotropy_reference {
+            fullmag_ir::AnisotropyReferenceIR::Clamped => {
+                crate::MaterialAnisotropyReference::Clamped
+            }
+            fullmag_ir::AnisotropyReferenceIR::StressFree => {
+                crate::MaterialAnisotropyReference::StressFree
+            }
+        });
+        self.include_lattice_rotation = Some(module.include_lattice_rotation);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -1064,6 +1374,10 @@ pub struct ScriptBuilderState {
     pub solved_antenna_drives: Vec<fullmag_ir::SolvedAntennaDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antenna_spectrum_requests: Vec<fullmag_ir::AntennaSpectrumRequestIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<fullmag_ir::ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitation_analysis: Option<ScriptBuilderExcitationAnalysisState>,
 }

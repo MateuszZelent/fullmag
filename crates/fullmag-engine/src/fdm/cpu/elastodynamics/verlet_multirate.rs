@@ -218,7 +218,9 @@ pub fn evaluate_total_forces_ex(
         &mut scratch.cell_drive_stress,
         &mut scratch.ghost_tractions,
     )?;
-    if thermal.enabled && thermal.has_kv_noise && dt_visc_pml > 0.0 && advance_history {
+    // One stationary stochastic stress realization per time interval. HHT needs the
+    // same force at both RHS endpoints, even when BDF2/PML history is read-only.
+    if thermal.enabled && thermal.has_kv_noise && dt_visc_pml > 0.0 {
         if scratch.cell_drive_stress.is_empty() {
             scratch.cell_drive_stress.resize(nc, [0.0; 6]);
             scratch.cell_drive_stress.fill([0.0; 6]);
@@ -495,7 +497,9 @@ pub fn step_verlet_substep_src(
     let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
 
     // Ensure cached F(t_start) is available (zero extra work on consecutive substeps!).
-    if !*forces_valid {
+    // The first half-kick uses this interval’s sample, rather than the previous
+    // endpoint sample carried by the deterministic force cache.
+    if !*forces_valid || thermal.has_kv_noise {
         evaluate_total_forces_ex(
             grid,
             ux,
@@ -538,7 +542,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -564,7 +568,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -591,7 +595,7 @@ pub fn step_verlet_substep_src(
             let gamma = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
             let c_half = 0.25 * gamma * dt;
             let noise = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
@@ -642,7 +646,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -660,7 +664,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -679,7 +683,7 @@ pub fn step_verlet_substep_src(
             let gamma = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
             let c_half = 0.25 * gamma * dt;
             let noise = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,

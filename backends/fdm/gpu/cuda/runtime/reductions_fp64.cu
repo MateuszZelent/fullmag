@@ -1,3 +1,4 @@
+#include "../interactions/prescribed_mel.cuh"
 /*
  * reductions_fp64.cu — GPU-side scalar reductions for FDM CUDA backends.
  *
@@ -1693,7 +1694,7 @@ __global__ void magnetoelastic_energy_blocks_kernel(
     const Scalar *mx, const Scalar *my, const Scalar *mz,
     const uint8_t *active_mask, const double *volume_fraction, double *block_out,
     uint64_t n, int has_active_mask, int has_volume_fraction, double cell_volume,
-    double b1, double b2,
+    DevicePrescribedMagneticEnergy prescribed, double b1, double b2,
     double e11, double e22, double e33, double e23, double e13, double e12)
 {
     __shared__ double shared[REDUCTION_BLOCK_SIZE];
@@ -1707,7 +1708,7 @@ __global__ void magnetoelastic_energy_blocks_kernel(
         const double m1 = to_f64(mx[idx]);
         const double m2 = to_f64(my[idx]);
         const double m3 = to_f64(mz[idx]);
-        const double density =
+        const double density = prescribed.coefficients ? prescribed_mel_density(prescribed, idx, m1, m2, m3) :
             b1 * (m1 * m1 * e11 + m2 * m2 * e22 + m3 * m3 * e33) +
             2.0 * b2 * (m1 * m2 * e12 + m1 * m3 * e13 + m2 * m3 * e23);
         energy += cell_volume * phi_i * density;
@@ -1748,7 +1749,7 @@ static double reduce_magnetoelastic_energy(Context &ctx) {
         ctx.has_active_mask ? 1 : 0,
         has_vf,
         ctx.dx * ctx.dy * ctx.dz,
-        ctx.mel_b1,
+        ctx.prescribed_mel, ctx.mel_b1,
         ctx.mel_b2,
         ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],
         0.5 * ctx.mel_strain[3], 0.5 * ctx.mel_strain[4], 0.5 * ctx.mel_strain[5]);
@@ -1761,6 +1762,117 @@ double reduce_magnetoelastic_energy_fp64(Context &ctx) {
 
 double reduce_magnetoelastic_energy_fp32(Context &ctx) {
     return reduce_magnetoelastic_energy<float>(ctx);
+}
+
+// Fixed deformation has magnetic H/E observables without a displacement workspace.
+// A scalar request copies one reduced double per native layer. Vector snapshots
+// use the same local law, native layout and active mask as the field operator.
+template <class Scalar>
+__global__ void prescribed_mel_snapshot_kernel(DevicePrescribedMagneticEnergy form,
+    const Scalar *mx, const Scalar *my, const Scalar *mz, const uint8_t *active,
+    const double *ms_field, double ms, uint64_t n, unsigned field_id, double *out)
+{
+    for (uint64_t i = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x; i < n;
+         i += uint64_t(gridDim.x)*blockDim.x) {
+        const bool present = !active || active[i];
+        const double x=mx[i], y=my[i], z=mz[i];
+        if (field_id == FULLMAG_FDM_MECH_FIELD_H_MEL) {
+            double hx=0, hy=0, hz=0;
+            if (present) add_prescribed_mel_field(form, i, x, y, z, ms_field ? ms_field[i] : ms, hx, hy, hz);
+            out[3*i]=hx; out[3*i+1]=hy; out[3*i+2]=hz;
+        } else {
+            out[i]=present ? prescribed_mel_density(form, i, x, y, z) : 0.0;
+        }
+    }
+}
+
+__global__ void prescribed_mel_sum_kernel(const double *partial, uint64_t n, double *sum) {
+    __shared__ double values[REDUCTION_BLOCK_SIZE];
+    double local=0.0;
+    for (uint64_t j=threadIdx.x; j<n; j+=blockDim.x) local+=partial[j];
+    values[threadIdx.x]=local;
+    __syncthreads();
+    for (unsigned s=blockDim.x/2; s; s/=2) {
+        if (threadIdx.x<s) values[threadIdx.x]+=values[threadIdx.x+s];
+        __syncthreads();
+    }
+    if (threadIdx.x==0) *sum=values[0];
+}
+
+template <class Scalar>
+static bool read_prescribed_mel_layer(Context &ctx, cudaStream_t stream, DevicePrescribedMagneticEnergy form,
+    const DeviceVectorField &m, uint64_t n, const uint8_t *mask, const double *vf, const double *ms_field,
+    double ms, double volume, unsigned field_id, double *out, double &energy) {
+    double *scratch = ctx.prescribed_mel_scratch;
+    const unsigned blocks = static_cast<unsigned>(launch_grid_for(n));
+    const Scalar *x=static_cast<const Scalar *>(m.x), *y=static_cast<const Scalar *>(m.y), *z=static_cast<const Scalar *>(m.z);
+    if (!scratch || !form.coefficients) return false;
+    double result=0.0;
+    size_t bytes;
+    double *source;
+    if (out) {
+        prescribed_mel_snapshot_kernel<<<blocks,REDUCTION_BLOCK_SIZE,0,stream>>>(
+            form,x,y,z,mask,ms_field,ms,n,field_id,scratch);
+        bytes=n*(field_id == FULLMAG_FDM_MECH_FIELD_H_MEL ? 3 : 1)*sizeof(double);
+        source=scratch;
+    } else {
+        magnetoelastic_energy_blocks_kernel<<<blocks,REDUCTION_BLOCK_SIZE,0,stream>>>(
+            x,y,z,mask,vf,scratch,n,mask!=nullptr,vf!=nullptr,volume,form,0.,0.,0.,0.,0.,0.,0.,0.);
+        source=scratch+blocks;
+        prescribed_mel_sum_kernel<<<1,REDUCTION_BLOCK_SIZE,0,stream>>>(scratch,blocks,source);
+        bytes=sizeof(double);
+    }
+    auto err=cudaGetLastError();
+    if (err==cudaSuccess) err=cudaMemcpyAsync(out ? out : &result, source, bytes, cudaMemcpyDeviceToHost, stream);
+    if (err==cudaSuccess) err=cudaStreamSynchronize(stream);
+    if (err!=cudaSuccess) { set_cuda_error(ctx,"read prescribed magnetoelastic observable",err); return false; }
+    if (!out) {
+        energy+=result;
+        fullmag_fdm_note_operator_device_execution(ctx,FULLMAG_FDM_OPERATOR_REDUCTION);
+        if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+        }
+    }
+    return true;
+}
+
+bool context_prescribed_mel_observables(Context &ctx, unsigned field_id, double *out, uint64_t len, double &energy) {
+    const size_t components=field_id==FULLMAG_FDM_MECH_FIELD_H_MEL ? 3 : 1;
+    if (out && field_id!=FULLMAG_FDM_MECH_FIELD_H_MEL && field_id!=FULLMAG_FDM_MECH_FIELD_EDEN_MEL) {
+        ctx.last_error="prescribed strain exposes magnetic H_mel and eden_mel without a displacement solve";
+        return false;
+    }
+    uint64_t cells=ctx.cell_count;
+    if (ctx.has_multilayer_plan_v2) {
+        cells=0;
+        for (const auto &layer:ctx.multilayer_layers) cells+=layer.cell_count;
+    }
+    if (out && len!=components*cells) { ctx.last_error="prescribed MEL native field length mismatch"; return false; }
+    const char *label="prescribed magnetoelastic observable";
+    if (!context_begin_compute_stream_work(ctx,label)) return false;
+    const auto stream=context_compute_stream(ctx);
+    const auto read_layer=ctx.precision==FULLMAG_FDM_PRECISION_DOUBLE ?
+        read_prescribed_mel_layer<double> : read_prescribed_mel_layer<float>;
+    energy=0.0;
+    bool ok=true;
+    if (ctx.has_multilayer_plan_v2) {
+        uint64_t offset=0;
+        for (const auto &layer:ctx.multilayer_layers) {
+            auto &g=layer.native_grid;
+            ok=read_layer(ctx,stream,layer.prescribed_mel,layer.m,layer.cell_count,
+                layer.has_active_mask ? layer.active_mask : nullptr,nullptr,nullptr,
+                layer.material.saturation_magnetisation,g.dx*g.dy*g.dz,field_id,
+                out ? out+offset : nullptr,energy);
+            if (!ok) break;
+            offset+=components*layer.cell_count;
+        }
+    } else {
+        ok=read_layer(ctx,stream,ctx.prescribed_mel,ctx.m,ctx.cell_count,ctx.has_active_mask ? ctx.active_mask : nullptr,
+            ctx.boundary_tier>0 ? ctx.volume_fraction : nullptr,ctx.ms_field,ctx.Ms,
+            ctx.dx*ctx.dy*ctx.dz,field_id,out,energy);
+    }
+    return context_end_compute_stream_work(ctx,label) && ok;
 }
 
 // --- Cubic anisotropy energy kernel ---
@@ -2570,7 +2682,7 @@ static void reduce_step_stats_impl(
             ctx.has_active_mask ? 1 : 0,
             has_vf,
             cell_volume,
-            ctx.mel_b1,
+            ctx.prescribed_mel, ctx.mel_b1,
             ctx.mel_b2,
             ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],
             0.5 * ctx.mel_strain[3], 0.5 * ctx.mel_strain[4], 0.5 * ctx.mel_strain[5]);

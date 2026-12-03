@@ -596,7 +596,7 @@ def run_g2(work_dir: Path) -> dict[str, Any]:
             dt,
             mechanics="quasistatic",
             mechanical_solver="direct",
-            elastic_rtol=1.0e-14,
+            elastic_rtol=1.0e-12,
         )
         ir = s.to_ir(stage_index=0, include_geometry_assets=False)
         nodes_b = None
@@ -858,7 +858,8 @@ def run_g2(work_dir: Path) -> dict[str, Any]:
     sc.exchange()
     sc.disable_demag()
     sc.solver(integrator="heun", fix_dt=dt)
-    sc.stages.add_run(dt, mechanics="quasistatic", mechanical_solver="direct", elastic_rtol=1.0e-12)
+    # Slender L/t=33 bending stiffness has cond(K) ~ (L/t)^4 ~ 1e6, so FP64 residual floor is ~1e-11.
+    sc.stages.add_run(dt, mechanics="quasistatic", mechanical_solver="direct", elastic_rtol=1.0e-10)
     ir_c = sc.to_ir(stage_index=0, include_geometry_assets=False)
     ir_c = _attach_zarr_stage_autosave(
         ir_c,

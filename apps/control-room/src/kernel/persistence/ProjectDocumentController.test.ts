@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { scriptEditorStore } from "@/modules/script-editor/public";
+
 import type { ProjectDocumentResource, ProjectFromScriptResource } from "../api/apiTypes";
 
 import {
@@ -68,6 +70,7 @@ function apiFor(
 }
 
 afterEach(() => {
+  scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -634,5 +637,75 @@ describe("owner-confirmed authoring archive activation", () => {
       await expect(controller.open(source, activate)).rejects.toThrow();
       expect(activate).not.toHaveBeenCalled();
     }
+  });
+
+  it("passes applied_source in authoring_update when S2_applied is synced to the persisted scene_revision, and omits it on revision mismatch or unpatched drift (Critical #5b)", async () => {
+    const customScript = "# user comments and custom loop\nfor i in range(2):\n    pass\n";
+    const updatedArchive = resource({
+      revision: 1,
+      dirty: true,
+      archive_base64: bytesToBase64(new Uint8Array([80, 75, 3, 4, 9])),
+    });
+    const api = apiFor(resource({ revision: 0 }), updatedArchive);
+    const controller = new ProjectDocumentController(api);
+    await controller.create("Scripted Project");
+
+    // 1. Hydrated & synced at scene_revision 41 -> passes applied_source verbatim (ignoring unapplied buffer edits)
+    scriptEditorStore.hydrateFromServer({
+      sessionId: "sess-save",
+      script_path: "/state/sessions/sess-save/sim.py",
+      source: customScript,
+      origin: "project",
+      script_revision: 3,
+      scene_revision: 41,
+      live_scene_revision: 41,
+      script_binding_id: "bind-save-1",
+      binding_revision: 1,
+      source_sha256: "a".repeat(64),
+      disk_write_policy: "direct",
+      unpatched_scene_drift: false,
+    });
+    scriptEditorStore.dispatchBufferEdit("# unsaved local draft\n");
+
+    await controller.synchronizeAuthoring(scene);
+    expect(api.persistence.projects.authoringUpdate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        applied_source: customScript,
+        scene_document: expect.objectContaining({ revision: 41 }),
+      }),
+    );
+
+    // 2. Scene revision mismatch (42 != appliedSceneRevision 41) -> omits applied_source
+    api.persistence.projects.authoringUpdate.mockResolvedValueOnce(
+      resource({
+        revision: 2,
+        dirty: true,
+        archive_base64: bytesToBase64(new Uint8Array([80, 75, 3, 4, 10])),
+      }),
+    );
+    await controller.synchronizeAuthoring({ ...scene, revision: 42 });
+    const mismatchCall = api.persistence.projects.authoringUpdate.mock.calls.at(-1)?.[0];
+    expect(mismatchCall).not.toHaveProperty("applied_source");
+
+    // 3. Unpatched scene drift -> omits applied_source even at matching scene_revision
+    scriptEditorStore.markUnpatchedSceneDrift([
+      {
+        op_index: 0,
+        scope: "base",
+        field_path: "material.Ms",
+        reason: "complex expr",
+        editability: { kind: "complex_expr" },
+      },
+    ]);
+    api.persistence.projects.authoringUpdate.mockResolvedValueOnce(
+      resource({
+        revision: 3,
+        dirty: true,
+        archive_base64: bytesToBase64(new Uint8Array([80, 75, 3, 4, 11])),
+      }),
+    );
+    await controller.synchronizeAuthoring(scene);
+    const driftCall = api.persistence.projects.authoringUpdate.mock.calls.at(-1)?.[0];
+    expect(driftCall).not.toHaveProperty("applied_source");
   });
 });

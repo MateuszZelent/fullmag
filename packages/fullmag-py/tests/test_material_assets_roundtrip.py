@@ -597,5 +597,365 @@ PUBLISHED = {
 }
 
 
+def test_magnetoelastic_and_elastic_solid_bilayer_roundtrip_offline(tmp_path):
+    source = tmp_path / "bilayer.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('yig_ggg_assets')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "ggg = study.solid(fm.Box(2e-6, 1e-6, 500e-9).translate((0, 0, -250e-9)), name='GGG', object_id='ggg-id')\n"
+        "yig = study.geometry(fm.Box(2e-6, 1e-6, 100e-9).translate((0, 0, 50e-9)), name='YIG', object_id='yig-id')\n"
+        "ggg.material = fm.materials.ggg.v1\n"
+        "yig.material = fm.materials.yig.v1\n"
+        "yig.m = fm.texture.uniform(1, 0, 0)\n"
+        "ggg.mechanical_bc.clamped(faces=('z-',))\n"
+        "study.stages.add_relax(stage_id='relax_eq', dt=1e-13, mechanics='quasistatic')\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+
+    mats_by_id = {mat["id"]: mat for mat in scene["materials"]}
+    objs_by_id = {obj["id"]: obj for obj in scene["objects"]}
+
+    yig_ref = objs_by_id["yig-id"]["material_ref"]
+    ggg_ref = objs_by_id["ggg-id"]["material_ref"]
+    assert yig_ref in mats_by_id
+    assert ggg_ref in mats_by_id
+
+    yig_mat = mats_by_id[yig_ref]
+    ggg_mat = mats_by_id[ggg_ref]
+    assert yig_mat["material_class"] == "magnetoelastic"
+    assert yig_mat["properties"]["c11_pa"] == 269.0e9
+    assert yig_mat["properties"]["b1_j_m3"] == 0.348e6
+    assert yig_mat["source"]["catalog_id"] == "builtin:yig"
+    assert yig_mat["source"]["material_class"] == "magnetoelastic"
+
+    assert ggg_mat["material_class"] == "elastic_solid"
+    assert "alpha" not in ggg_mat["properties"]
+    assert ggg_mat["properties"]["Ms"] is None
+    assert ggg_mat["properties"]["density_kg_m3"] == 7080.0
+    assert ggg_mat["properties"]["c11_pa"] == 285.7e9
+    assert ggg_mat["source"]["catalog_id"] == "builtin:ggg"
+    assert ggg_mat["source"]["material_class"] == "elastic_solid"
+
+    # Export canonical script and replay completely offline (catalog unavailable!)
+    for script in (render_scene_document_as_script(scene), render_loaded_problem_as_script(loaded)):
+        assert "fm.materials." not in script
+        offline = tmp_path / "offline_bilayer.py"
+        offline.write_text(script, encoding="utf-8")
+        replayed = fm.load_problem_from_script(
+            offline, lightweight_assets=True, material_catalog_unavailable=True
+        )
+        rebuilt = build_scene_document_from_builder(export_builder_draft(replayed))
+        assert rebuilt["materials"] == scene["materials"]
+        assert {o["id"]: o["material_ref"] for o in rebuilt["objects"]} == {
+            o["id"]: o["material_ref"] for o in scene["objects"]
+        }
+        assert rebuilt["elasticity_modules"] == scene["elasticity_modules"]
+        assert rebuilt["magnetoelastic_modules"] == scene["magnetoelastic_modules"]
+
+
+def test_isotropic_magnetoelastic_and_trigonal_elastic_solid_roundtrip_bit_stable(tmp_path):
+    source = tmp_path / "iso_tri.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('py_linbo3')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "sub = study.solid(fm.Box(2e-6, 1e-6, 500e-9).translate((0, 0, -250e-9)), name='LN', object_id='ln-id')\n"
+        "film = study.geometry(fm.Box(2e-6, 1e-6, 50e-9).translate((0, 0, 25e-9)), name='Py', object_id='py-id')\n"
+        "sub.material = fm.materials.yz_linbo3.v1\n"
+        "film.material = fm.materials.permalloy.v1\n"
+        "film.m = fm.texture.uniform(1, 0, 0)\n"
+        "sub.mechanical_bc.clamped(faces=('z-',))\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+
+    offline = tmp_path / "offline_iso_tri.py"
+    offline.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+    replayed = fm.load_problem_from_script(
+        offline, lightweight_assets=True, material_catalog_unavailable=True
+    )
+    rebuilt = build_scene_document_from_builder(export_builder_draft(replayed))
+    # Verify exact (E, nu) preserved without 1-ULP Lame conversion drift and trigonal C14 preserved
+    assert rebuilt["materials"] == scene["materials"]
+    mats_by_class = {m["material_class"]: m for m in rebuilt["materials"]}
+    assert mats_by_class["magnetoelastic"]["properties"]["youngs_modulus_pa"] == 200.0e9
+    assert mats_by_class["magnetoelastic"]["properties"]["poissons_ratio"] == 0.30
+    assert mats_by_class["elastic_solid"]["properties"]["elastic_symmetry"] == "trigonal_3m"
+    assert mats_by_class["elastic_solid"]["properties"]["c14_pa"] == 9.0e9
+
+
+def test_published_elastic_solid_version_without_magnetic_fields_roundtrips(tmp_path):
+    published_ggg = {
+        "source": {
+            "catalog_id": "custom:published:ggg:wafer_a",
+            "catalog_revision": 2,
+            "name": "Published GGG Wafer A",
+            "kind": "custom",
+            "material_class": "elastic_solid",
+            "properties": {
+                "Ms": None,
+                "Aex": None,
+                "Dind": None,
+                "Dbulk": None,
+                "density_kg_m3": 7085.0,
+                "elastic_symmetry": "cubic",
+                "c11_pa": 286.0e9,
+                "c12_pa": 115.0e9,
+                "c44_pa": 90.5e9,
+            },
+            "references": [],
+            "version": {"family": "ggg", "version": "wafer_a"},
+        },
+        "display_name": "GGG Wafer A",
+        "archived": False,
+    }
+    source = tmp_path / "pure_solid.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('pure_ggg')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "sub = study.solid(fm.Box(2e-6, 1e-6, 500e-9), name='GGG', object_id='ggg-id')\n"
+        "sub.material = fm.materials.ggg.wafer_a\n"
+        "sub.mechanical_bc.clamped(faces=('z-',))\n"
+        "study.stages.add_eigenmodes(stage_id='modes', count=4, include_demag=False, include_mechanics=True)\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(
+        source, lightweight_assets=True, material_catalog=[published_ggg]
+    )
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    assert len(scene["materials"]) == 1
+    assert scene["materials"][0]["material_class"] == "elastic_solid"
+    assert scene["materials"][0]["source"] == published_ggg["source"]
+    assert scene["objects"][0]["material_ref"] == scene["materials"][0]["id"]
+
+    offline = tmp_path / "offline_pure_solid.py"
+    offline.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+    replayed = fm.load_problem_from_script(
+        offline, lightweight_assets=True, material_catalog_unavailable=True
+    )
+    rebuilt = build_scene_document_from_builder(export_builder_draft(replayed))
+    assert rebuilt["materials"] == scene["materials"]
+    assert rebuilt["objects"][0]["material_ref"] == scene["objects"][0]["material_ref"]
+
+
+def test_material_assets_validation_enforces_class_rules_and_born_stability():
+    import pytest
+    from fullmag.runtime.material_assets import (
+        scene_material_asset_from_dict,
+        validate_material_properties_for_class,
+        validate_material_source,
+    )
+
+    # Legacy ferromagnet omits material_class on serialize (byte-identical)
+    legacy = scene_material_asset_from_dict({
+        "id": "mat:py",
+        "name": "Py",
+        "material_class": "ferromagnet",
+        "properties": copy.deepcopy(PROPERTIES),
+        "references": [],
+    })
+    assert "material_class" not in legacy
+    assert set(legacy["properties"]) == {"Ms", "Aex", "alpha", "Dind", "Dbulk"}
+
+    # Ferromagnet rejects mechanical fields
+    with pytest.raises(ValueError, match="forbidden for ferromagnet"):
+        validate_material_properties_for_class(
+            "ferromagnet",
+            {**PROPERTIES, "density_kg_m3": 8700.0},
+        )
+
+    # ElasticSolid rejects magnetic fields
+    with pytest.raises(ValueError, match="forbidden for elastic_solid"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "Ms": 1.0e5,
+                "density_kg_m3": 7080.0,
+                "elastic_symmetry": "cubic",
+                "c11_pa": 285.7e9,
+                "c12_pa": 114.9e9,
+                "c44_pa": 90.2e9,
+            },
+        )
+
+    # Born SPD failures for all 4 symmetries
+    with pytest.raises(ValueError, match="Born stability"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 2200.0,
+                "elastic_symmetry": "isotropic",
+                "youngs_modulus_pa": 73e9,
+                "poissons_ratio": 0.5,
+            },
+        )
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 7080.0,
+                "elastic_symmetry": "cubic",
+                "c11_pa": 100e9,
+                "c12_pa": 110e9,
+                "c44_pa": 50e9,
+            },
+        )
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 8900.0,
+                "elastic_symmetry": "hexagonal",
+                "c11_pa": 100e9,
+                "c12_pa": 50e9,
+                "c13_pa": 100e9,
+                "c33_pa": 100e9,
+                "c44_pa": 50e9,
+            },
+        )
+    with pytest.raises(ValueError, match="Born SPD"):
+        validate_material_properties_for_class(
+            "elastic_solid",
+            {
+                "density_kg_m3": 4647.0,
+                "elastic_symmetry": "trigonal3m",
+                "c11_pa": 203e9,
+                "c12_pa": 53e9,
+                "c13_pa": 75e9,
+                "c14_pa": 90e9,
+                "c33_pa": 245e9,
+                "c44_pa": 60e9,
+            },
+        )
+
+    # Cubic coupling XOR validation (both b1_j_m3 and lambda_100 forbidden)
+    with pytest.raises(ValueError, match="exactly one of b1_j_m3 or lambda_100"):
+        validate_material_properties_for_class(
+            "magnetoelastic",
+            {
+                **PROPERTIES,
+                "density_kg_m3": 5170.0,
+                "elastic_symmetry": "cubic",
+                "c11_pa": 269e9,
+                "c12_pa": 107.7e9,
+                "c44_pa": 76.4e9,
+                "magnetoelastic_kind": "cubic",
+                "b1_j_m3": 0.348e6,
+                "lambda_100": 1e-6,
+                "b2_j_m3": 0.696e6,
+            },
+        )
+
+    # Valid trigonal3m alias normalizes to canonical trigonal_3m
+    src = validate_material_source({
+        "catalog_id": "builtin:yz_linbo3",
+        "catalog_revision": 1,
+        "name": "YZ-LiNbO3",
+        "kind": "builtin",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4647.0,
+            "elastic_symmetry": "trigonal3m",
+            "c11_pa": 203e9,
+            "c12_pa": 53e9,
+            "c13_pa": 75e9,
+            "c14_pa": 9e9,
+            "c33_pa": 245e9,
+            "c44_pa": 60e9,
+        },
+        "references": [],
+    })
+    assert src["material_class"] == "elastic_solid"
+    assert src["properties"]["elastic_symmetry"] == "trigonal_3m"
+
+
+def test_shared_elastic_solid_material_forks_on_single_object_edit(tmp_path):
+    source = tmp_path / "shared_solid.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('shared_ggg')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "s0 = study.solid(fm.Box(1e-6, 1e-6, 200e-9).translate((0, 0, -100e-9)), name='S0', object_id='s0-id')\n"
+        "s1 = study.solid(fm.Box(1e-6, 1e-6, 200e-9).translate((0, 0, 100e-9)), name='S1', object_id='s1-id')\n"
+        "s0.material = fm.materials.ggg.v1\n"
+        "s1.material = fm.materials.ggg.v1\n"
+        "s0.mechanical_bc.clamped(faces=('z-',))\n"
+        "study.stages.add_eigenmodes(stage_id='modes', count=4, include_demag=False, include_mechanics=True)\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    # Share one material asset between both solids, then edit s1's C11 in elasticity_modules
+    shared_mat = copy.deepcopy(scene["materials"][0])
+    shared_mat["id"] = "mat:shared-ggg"
+    scene["materials"] = [shared_mat]
+    for obj in scene["objects"]:
+        obj["material_ref"] = "mat:shared-ggg"
+
+    builder = build_builder_from_scene_document(scene)
+    for mod in builder["elasticity_modules"]:
+        if mod["object_id"] == "s1-id":
+            mod["stiffness"]["c11_pa"] = 290.0e9
+
+    rebuilt = build_scene_document_from_builder(builder)
+    mats = {m["id"]: m for m in rebuilt["materials"]}
+    objs = {o["id"]: o for o in rebuilt["objects"]}
+    assert objs["s0-id"]["material_ref"] == "mat:shared-ggg"
+    assert objs["s1-id"]["material_ref"] != "mat:shared-ggg"
+    assert mats[objs["s0-id"]["material_ref"]]["properties"]["c11_pa"] == 285.7e9
+    assert mats[objs["s1-id"]["material_ref"]]["properties"]["c11_pa"] == 290.0e9
+    assert mats[objs["s1-id"]["material_ref"]]["material_class"] == "elastic_solid"
+
+
+def test_unassigned_magnetoelastic_and_solid_preserve_mechanics_and_combined_damping_on_reconcile(tmp_path):
+    source = tmp_path / "unassigned_mech.py"
+    source.write_text(
+        "import fullmag as fm\n"
+        "study = fm.study('mixed_assigned_unassigned')\n"
+        "study.engine('fem')\n"
+        "study.mode('strict')\n"
+        "assigned_fm = study.geometry(fm.Box(1e-6, 1e-6, 50e-9).translate((0, 0, 100e-9)), name='AssignedYIG', object_id='assigned-yig')\n"
+        "assigned_fm.material = fm.materials.yig.v1\n"
+        "assigned_fm.m = fm.texture.uniform(1, 0, 0)\n"
+        "unassigned_fm = study.geometry(fm.Box(1e-6, 1e-6, 50e-9).translate((0, 0, 200e-9)), name='CustomMel', object_id='custom-mel')\n"
+        "unassigned_fm.material = fm.MagnetoelasticMaterial(\n"
+        "    'CustomMel', Ms=4.85e5, Aex=8.0e-12, alpha=0.03,\n"
+        "    rho=8908.0, C11=254e9, C12=155e9, C44=122e9,\n"
+        "    B1=6.831e6, B2=8.784e6,\n"
+        "    damping=fm.CombinedMechanicalDamping(eta_m_per_s=2.5e4, viscosity_voigt_pa_s=[0.0] * 21),\n"
+        ")\n"
+        "unassigned_fm.m = fm.texture.uniform(1, 0, 0)\n"
+        "unassigned_solid = study.solid(fm.Box(1e-6, 1e-6, 200e-9).translate((0, 0, -100e-9)), name='CustomSolid', object_id='custom-solid')\n"
+        "unassigned_solid.elasticity = fm.Elasticity.cubic(rho=7080.0, C11=285.7e9, C12=114.9e9, C44=90.2e9)\n"
+        "unassigned_solid.mechanical_bc.clamped(faces=('z-',))\n",
+        encoding="utf-8",
+    )
+    loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    mats = {m["id"]: m for m in scene["materials"]}
+    objs = {o["id"]: o for o in scene["objects"]}
+
+    custom_mel_mat = mats[objs["custom-mel"]["material_ref"]]
+    assert custom_mel_mat["material_class"] == "magnetoelastic"
+    assert custom_mel_mat["properties"]["density_kg_m3"] == 8908.0
+    assert custom_mel_mat["properties"]["c11_pa"] == 254.0e9
+    assert custom_mel_mat["properties"]["b1_j_m3"] == 6.831e6
+    assert custom_mel_mat["properties"]["mechanical_damping_eta_m_per_s"] == 2.5e4
+
+    custom_solid_mat = mats[objs["custom-solid"]["material_ref"]]
+    assert custom_solid_mat["material_class"] == "elastic_solid"
+    assert custom_solid_mat["properties"]["density_kg_m3"] == 7080.0
+    assert custom_solid_mat["properties"]["c11_pa"] == 285.7e9
+
+
 if __name__ == "__main__":
     unittest.main()

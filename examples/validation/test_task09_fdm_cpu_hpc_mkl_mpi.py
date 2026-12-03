@@ -65,6 +65,11 @@ def _find_cli_binary() -> str:
 
 
 def _find_fdm_library() -> str:
+    override = os.environ.get("FULLMAG_FDM_LIBRARY")
+    if override is not None:
+        if not Path(override).is_absolute() or not Path(override).is_file():
+            raise RuntimeError(f"Invalid FULLMAG_FDM_LIBRARY: {override}")
+        return override
     for candidate in (
         "/opt/fullmag/package/lib/libfullmag_fdm.so",
         "/opt/fullmag/package/lib/libfullmag_fdm.so.0",
@@ -1016,6 +1021,13 @@ def test_group2_omp_determinism_and_verlet_imex_parity() -> None:
         sum_ref, out_ref = expect_run_ok(f"{label}_ref", ir, until=until_s)
         sum_t1, out_t1 = expect_run_ok(f"{label}_hpc_t1", ir, until=until_s, extra_env=env_t1)
         sum_t4, out_t4 = expect_run_ok(f"{label}_hpc_t4", ir, until=until_s, extra_env=env_t4)
+        for output in (out_t1, out_t4):
+            provenance = load_metadata(output)["execution_provenance"]
+            expected = "imex_z_column_thomas" if label == "imex_z" else "none"
+            assert provenance["resolved_linear_solver"] == expected, provenance
+            assert provenance["fdm_cpu_native_hpc"]["mkl_mtype"] == 0
+            assert provenance["fdm_cpu_native_hpc"]["mkl_csr_storage"] == "none"
+
 
         for key in ("final_e_el", "final_e_mel", "final_e_kin_el", "final_total_energy"):
             v1, v4 = float(sum_t1[key]), float(sum_t4[key])
@@ -1468,7 +1480,27 @@ def test_group4_fail_closed_and_selection_guards() -> None:
     print(f"  [PASS] Group 4: pure-micromag engine='{eng_pure}', unknown ML field & MPI PML fail-closed OK")
 
 
+def test_thermal_kelvin_voigt_hpc_capability() -> None:
+    from test_task08_fdm_gpu_cuda import native_bath_ir
+
+    expect_run_fail("stochastic material stress", native_bath_ir("cpu"), until=1e-13,
+        extra_env={"FULLMAG_FDM_EXECUTION":"fdm_cpu_native_hpc"},
+        expect_substring="fdm_native_kelvin_voigt_thermal_noise_unsupported")
+
+
+def test_weak_rigid_curvature_cpu() -> None:
+    from test_task07_fdm_cpu_reference import check_weak_rigid_curvature
+
+    check_weak_rigid_curvature("cpu", run_problem_direct, {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"})
+
+
 def main() -> None:
+    from test_task07_fdm_cpu_reference import check_coupled_rotated_dmi_scalars
+    for layers in (1, 2):
+        check_coupled_rotated_dmi_scalars("cpu", run_problem_direct,
+            {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}, layers=layers)
+    test_weak_rigid_curvature_cpu()
+    test_thermal_kelvin_voigt_hpc_capability()
     test_group0_c_abi_cpu_hpc_lifecycle()
     test_group1_mkl_pardiso_parity_maps_provenance_p01()
     test_group2_omp_determinism_and_verlet_imex_parity()

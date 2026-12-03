@@ -2,7 +2,7 @@
 //!
 //! Connects `FemEigenPlanIR` and `FemFrequencyResponsePlanIR` (with `include_mechanics == true`)
 //! to the native congruently-scaled FEM magnon-polaron C ABI
-//! (`fullmag_fem_solve_coupled_magnon_polaron_ext_v1`) on both FEM CPU
+//! (`fullmag_fem_solve_coupled_magnon_polaron_tracked_v1`) on both FEM CPU
 //! (`SLEPc EPS_GNHEP` / `oneMKL PARDISO mtype=13` / parallel `MUMPS` Sylvester inertia)
 //! and FEM GPU (complex `cuDSS` `CUDSS_C_64F` Block-Ritz / driven sweep), while enforcing
 //! strict fail-closed `EquilibriumMechanicalStateIR` certification.
@@ -130,23 +130,27 @@ fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
 
 /// Load and strictly validate equilibrium mechanical displacement `u0` from the certified
 /// `EquilibriumMechanicalStateIR` file path (`3 * expected_parent_nodes` finite floats).
-pub fn load_and_validate_equilibrium_u0(
-    eq: Option<&EquilibriumMechanicalStateIR>,
+fn load_and_validate_equilibrium_u0(
+    eq: &EquilibriumMechanicalStateIR,
     expected_parent_nodes: usize,
     context: &str,
-) -> Result<Vec<f64>, RunError> {
-    let path_str = validate_equilibrium_mechanics_metadata(eq, context)?;
+) -> Result<(Vec<f64>, serde_json::Value), RunError> {
+    let path_str = validate_equilibrium_mechanics_metadata(Some(eq), context)?;
     let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
         ),
     })?;
+    let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
-    let u0 = parse_u0_json_values(&json_val)?;
+    crate::mechanical_equilibrium::validate_carrier(&json_val, "node")?;
+    let u0 = crate::mechanical_equilibrium::parent_displacement(
+        &json_val, parse_u0_json_values(&json_val)?, expected_parent_nodes,
+    )?;
     let expected_len = expected_parent_nodes * 3;
     if u0.len() != expected_len {
         return Err(RunError {
@@ -167,7 +171,7 @@ pub fn load_and_validate_equilibrium_u0(
             ),
         });
     }
-    Ok(u0)
+    Ok((u0, provenance))
 }
 
 fn magnetization_aos_to_soa(m_aos: &[[f64; 3]]) -> Vec<f64> {
@@ -404,6 +408,84 @@ fn apply_independent_sector_damping_policies(
     (include_mag_damping || include_mech_damping, mech_effective)
 }
 
+pub(crate) fn spectral_object_marker(
+    mesh_parts: &[fullmag_ir::FemMeshPartIR], markers: &[u32], distinct_nonzero_markers: &[u32],
+    object_id: &str, geometry_name: &str, fallback: u32,
+) -> u32 {
+    for part in mesh_parts {
+        let matches = part.object_id.as_deref() == Some(object_id)
+            || part.id == object_id
+            || part.geometry_id.as_deref() == Some(geometry_name);
+        if !matches {
+            continue;
+        }
+        match &part.element_selector {
+            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                let s = *start as usize;
+                let e = s
+                    .saturating_add(*count as usize)
+                    .min(markers.len());
+                if let Some(&m) = markers.get(s..e).into_iter().flatten().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+            | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+        }
+    }
+    if distinct_nonzero_markers.len() == 1 {
+        return distinct_nonzero_markers[0];
+    }
+    if fallback != 0 {
+        fallback
+    } else {
+        distinct_nonzero_markers.first().copied().unwrap_or(1)
+    }
+}
+
+pub(crate) fn requested_element_tensors(outputs: &[fullmag_ir::OutputIR]) -> (bool, bool) {
+    use fullmag_ir::{OutputIR::FrequencyResponseOutput, ResponseObservableIR::{StrainComplex, StressComplex}};
+    (outputs.iter().any(|o| matches!(o, FrequencyResponseOutput { observable: StrainComplex })),
+     outputs.iter().any(|o| matches!(o, FrequencyResponseOutput { observable: StressComplex })))
+}
+
+/// The frequency pencil uses P1 Tet4/Prism6/Hex8 on the mechanical restriction.
+/// A Pyramid5 carrying an air marker simply keeps a zero slot in the parent field.
+pub(crate) fn validate_harmonic_element_topology(plan: &FemFrequencyResponsePlanIR, outputs: &[fullmag_ir::OutputIR])
+    -> Result<(), RunError>
+{
+    if requested_element_tensors(outputs) == (false, false) { return Ok(()); }
+    let mech = plan.mechanical_plan.as_ref().ok_or_else(|| RunError { message: "FEM strain_complex/stress_complex requires a mechanical region".into() })?;
+    if plan.fe_order != 1 {
+        return Err(RunError { message: format!("FEM harmonic element fields require first-order shape functions, requested order {}", plan.fe_order) });
+    }
+    if !plan.mesh.cells.types.contains(&fullmag_ir::FemCellTypeIR::Pyramid5) { return Ok(()); }
+    let markers = &plan.mesh.element_markers;
+    let distinct = markers.iter().copied().filter(|&m| m != 0).collect::<std::collections::BTreeSet<_>>()
+        .into_iter().collect::<Vec<_>>();
+    let mut mechanical = mech.materials_voigt_lab.iter().map(|m|
+        spectral_object_marker(&plan.mesh_parts, markers, &distinct, &m.object_id, &m.geometry_name, u32::from(m.material_id)))
+        .collect::<std::collections::BTreeSet<_>>();
+    if mechanical.is_empty() { mechanical.insert(distinct.first().copied().unwrap_or(1)); }
+    validate_harmonic_cell_roles(&plan.mesh.cells.types, markers, &mechanical)
+}
+
+fn validate_harmonic_cell_roles(types: &[fullmag_ir::FemCellTypeIR], markers: &[u32],
+                                mechanical: &std::collections::BTreeSet<u32>) -> Result<(), RunError> {
+    for (index, kind) in types.iter().enumerate() {
+        let marker = markers.get(index).copied().unwrap_or(1);
+        if *kind == fullmag_ir::FemCellTypeIR::Pyramid5 && mechanical.contains(&marker) {
+            return Err(RunError { message: format!("FEM strain_complex/stress_complex: Pyramid5 element {index} has mechanical material marker {marker}; Pyramid5 is supported only in air") });
+        }
+    }
+    Ok(())
+}
+
 fn validate_coupled_spectral_feature_support(
     context: &str,
     fe_order: u32,
@@ -483,147 +565,6 @@ fn validate_coupled_spectral_feature_support(
         }
     }
     Ok(())
-}
-
-/// Dimensionally homogeneous M_track(omega_ref) [J] branch tracking across multi-k E2E eigenmodes.
-/// Returns `branch_ids[ki][mi]` for each mode slot at sample `ki`.
-fn track_e2e_branches_m_track(
-    n_k: usize,
-    n_req: usize,
-    n_parent: usize,
-    ms_ref: f64,
-    rho_ref: f64,
-    gamma0: f64,
-    omega_re_rad_s: &[f64],
-    modes_q_u_re_im: &[f64],
-    stride_doubles: usize,
-) -> Vec<Vec<usize>> {
-    let mut branch_ids = vec![vec![0usize; n_req]; n_k];
-    if n_k == 0 || n_req == 0 {
-        return branch_ids;
-    }
-    for mi in 0..n_req {
-        branch_ids[0][mi] = mi;
-    }
-    if n_k == 1 || stride_doubles < 10 * n_parent {
-        return branch_ids;
-    }
-
-    let mu0 = 4.0e-7 * std::f64::consts::PI;
-    let ms_use = if ms_ref > 0.0 { ms_ref } else { 140.0e3 };
-    let rho_use = if rho_ref > 0.0 { rho_ref } else { 5170.0 };
-    let gamma_use = if gamma0 > 0.0 { gamma0 } else { 2.211e5 };
-
-    // Characteristic angular frequency omega_ref across the spectrum [rad/s]
-    let mut sum_w = 0.0;
-    let mut cnt_w = 0usize;
-    for &w in omega_re_rad_s {
-        if w > 0.0 && w.is_finite() {
-            sum_w += w;
-            cnt_w += 1;
-        }
-    }
-    let omega_ref = if cnt_w > 0 {
-        sum_w / (cnt_w as f64)
-    } else {
-        2.0 * std::f64::consts::PI * 5.0e9
-    };
-
-    // Dimensionally homogeneous sector weights [J/m^3] (02 §6.4):
-    //   w_mag = (mu0 * Ms / gamma0) * omega_ref   [J/m^3 per unit |q|^2]
-    //   w_ph  = rho * omega_ref^2                  [J/m^3 per unit |u|^2]
-    let w_mag = (mu0 * ms_use / gamma_use) * omega_ref;
-    let w_ph = rho_use * omega_ref * omega_ref;
-
-    let m_track_overlap = |flat_a: usize, flat_b: usize| -> f64 {
-        let base_a = flat_a * stride_doubles;
-        let base_b = flat_b * stride_doubles;
-        if base_a + 10 * n_parent > modes_q_u_re_im.len()
-            || base_b + 10 * n_parent > modes_q_u_re_im.len()
-        {
-            return 0.0;
-        }
-        let mut inner_re = 0.0_f64;
-        let mut inner_im = 0.0_f64;
-        let mut norm_a = 0.0_f64;
-        let mut norm_b = 0.0_f64;
-
-        // Magnetic q block: 2 * n_parent complex pairs
-        for j in 0..(2 * n_parent) {
-            let ar = modes_q_u_re_im[base_a + 2 * j];
-            let ai = modes_q_u_re_im[base_a + 2 * j + 1];
-            let br = modes_q_u_re_im[base_b + 2 * j];
-            let bi = modes_q_u_re_im[base_b + 2 * j + 1];
-            inner_re += w_mag * (ar * br + ai * bi);
-            inner_im += w_mag * (ar * bi - ai * br);
-            norm_a += w_mag * (ar * ar + ai * ai);
-            norm_b += w_mag * (br * br + bi * bi);
-        }
-        // Mechanical u block: 3 * n_parent complex pairs
-        let u_off_a = base_a + 4 * n_parent;
-        let u_off_b = base_b + 4 * n_parent;
-        for j in 0..(3 * n_parent) {
-            let ar = modes_q_u_re_im[u_off_a + 2 * j];
-            let ai = modes_q_u_re_im[u_off_a + 2 * j + 1];
-            let br = modes_q_u_re_im[u_off_b + 2 * j];
-            let bi = modes_q_u_re_im[u_off_b + 2 * j + 1];
-            inner_re += w_ph * (ar * br + ai * bi);
-            inner_im += w_ph * (ar * bi - ai * br);
-            norm_a += w_ph * (ar * ar + ai * ai);
-            norm_b += w_ph * (br * br + bi * bi);
-        }
-        let denom = (norm_a * norm_b).sqrt();
-        if denom > 1.0e-30 {
-            ((inner_re * inner_re + inner_im * inner_im).sqrt() / denom).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
-
-    for ki in 1..n_k {
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(n_req * n_req);
-        for prev_mi in 0..n_req {
-            let flat_prev = (ki - 1) * n_req + prev_mi;
-            if !(omega_re_rad_s[flat_prev] > 0.0) {
-                continue;
-            }
-            for cur_mi in 0..n_req {
-                let flat_cur = ki * n_req + cur_mi;
-                if !(omega_re_rad_s[flat_cur] > 0.0) {
-                    continue;
-                }
-                let ov = m_track_overlap(flat_prev, flat_cur);
-                pairs.push((ov, prev_mi, cur_mi));
-            }
-        }
-        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut used_prev = vec![false; n_req];
-        let mut used_cur = vec![false; n_req];
-        for (_ov, prev_mi, cur_mi) in pairs {
-            if !used_prev[prev_mi] && !used_cur[cur_mi] {
-                branch_ids[ki][cur_mi] = branch_ids[ki - 1][prev_mi];
-                used_prev[prev_mi] = true;
-                used_cur[cur_mi] = true;
-            }
-        }
-        // Assign any unmatched slots cleanly to remaining unused branch IDs
-        let mut next_unused = 0usize;
-        for cur_mi in 0..n_req {
-            if !used_cur[cur_mi] {
-                while next_unused < n_req && used_prev[next_unused] {
-                    next_unused += 1;
-                }
-                branch_ids[ki][cur_mi] = if next_unused < n_req {
-                    let b = branch_ids[ki - 1][next_unused];
-                    used_prev[next_unused] = true;
-                    b
-                } else {
-                    cur_mi
-                };
-            }
-        }
-    }
-    branch_ids
 }
 
 fn expand_k_sampling(k_sampling: Option<&KSamplingIR>) -> Vec<[f64; 3]> {
@@ -923,6 +864,9 @@ fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMes
 /// or FEM GPU (complex `cuDSS` `CUDSS_C_64F`).
 pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     plan: &FemFrequencyResponsePlanIR,
+    outputs: &[fullmag_ir::OutputIR],
+    write_u_complex: bool,
+    susceptibility: bool,
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
@@ -933,15 +877,19 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             message: "Coupled FEM frequency_response requires resolved mechanical_plan".to_string(),
         });
     };
+    validate_harmonic_element_topology(plan, outputs)?;
+    let (write_strain, write_stress) = requested_element_tensors(outputs);
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * n_parent]
+    let (u0_nodal, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.equilibrium_magnetization, || {
+            crate::mechanical_equilibrium::fem_domain(&plan.mesh, &plan.object_segments, &plan.mesh_parts, mech)
+        })?;
+        let (values, provenance) = load_and_validate_equilibrium_u0(eq, n_parent, "frequency_response")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * n_parent], None)
     } else {
-        load_and_validate_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            n_parent,
-            "frequency_response",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled frequency_response".into() });
     };
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
@@ -969,7 +917,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask);
+        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex, write_strain, write_stress, susceptibility);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -1037,10 +985,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             use_gpu,
             use_sylvester_inertia: false,
             periodic_axis_mask,
+            susceptibility,
             h_rf_re_a_m: h_rf_re,
             h_rf_im_a_m: h_rf_im,
         };
-        let resp = backend.solve_coupled_magnon_polaron_ext(&req)?;
+        let resp = backend.solve_coupled_magnon_polaron_with_element_fields(&req, write_strain, write_stress)?;
 
         let engine_id = if use_gpu {
             "fem_native_gpu"
@@ -1058,6 +1007,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let points_dir = response_dir.join("frequency_points");
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
+            if write_u_complex || write_strain || write_stress || !plan.is_elastic_only() {
+                crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
+            }
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
                 message: format!("Failed to create response directory: {err}"),
             })?;
@@ -1093,28 +1045,41 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
             let base = fi * resp.stride_doubles;
             let mut m_complex: Vec<[f64; 2]> = Vec::new();
-            let mut max_m_amp = 0.0_f64;
             if !plan.is_elastic_only() {
                 m_complex.reserve(2 * n_parent);
                 for k in 0..(2 * n_parent) {
                     let re = resp.modes_q_u_re_im[base + 2 * k];
                     let im = resp.modes_q_u_re_im[base + 2 * k + 1];
                     m_complex.push([re, im]);
-                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
                 }
             }
 
+            let (response_amplitude, response_phase, response_component_index) = if plan.is_elastic_only() {
+                let start = base + 4 * n_parent;
+                crate::frequency_response::coupled_response_peak(
+                    resp.modes_q_u_re_im[start..start + 6 * n_parent].chunks_exact(2).map(|p| [p[0], p[1]]),
+                )?
+            } else {
+                crate::frequency_response::coupled_response_peak(m_complex.iter().copied())?
+            };
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
 
-            let pt_json = serde_json::json!({
+            let mut pt_json = serde_json::json!({
                 "schema_version": "frequency_response_point.v1",
                 "frequency_index": fi,
                 "frequency_hz": freq_hz,
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
-                "response_amplitude": max_m_amp,
+                "m_complex_metadata": {"quantity_id": "q", "unit": "1", "location": "parent_mesh_node",
+                    "component_basis": "local_tangent_frame", "component_order": ["q1", "q2"],
+                    "complex_order": ["real", "imag"], "representation": "periodic_bloch_envelope"},
+                "response_amplitude": response_amplitude,
+                "response_phase": response_phase,
+                "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },
+                "response_component_index": response_component_index,
+                "response_component_basis": if plan.is_elastic_only() { "displacement_xyz" } else { "local_tangent_frame" },
                 "absorbed_power_w": p_abs,
                 "absorbed_power_density": p_abs_density,
                 "active_volume_m3": active_volume_m3,
@@ -1126,6 +1091,100 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "residual_l2_norm": max_res,
                 "coupled_mechanics": true,
             });
+            if !plan.is_elastic_only() {
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/delta_m_complex");
+                let shape = [n_parent, 3, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": "delta_m", "unit": "1", "location": "parent_mesh_node",
+                    "axes": ["parent_mesh_node", "component", "complex"], "component_basis": "global_xyz",
+                    "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope", "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "time_convention": "exp_plus_i_omega_t", "mesh_name": plan.mesh_name,
+                    "k_rad_per_m": k_vecs[0], "frequency_hz": freq_hz, "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let q = resp.modes_q_u_re_im.get(base..base + 4 * n_parent)
+                        .ok_or_else(|| RunError { message: format!("Incomplete FEM tangent response at frequency index {fi}") })?;
+                    let xyz = crate::eigen::coupled_modes::fem_cartesian_mode(&plan.equilibrium_magnetization, q)?;
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape, &xyz, Some(&attrs))?;
+                }
+                pt_json["delta_m_complex"] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": "1", "component_basis": "global_xyz",
+                    "representation": "periodic_bloch_envelope",
+                });
+            }
+            if let Some(record) = resp.susceptibility.get(fi) {
+                crate::frequency_response::publish_coupled_susceptibility(&mut pt_json, record)?;
+            }
+            if write_u_complex {
+                let group_path = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let array_path = format!("{group_path}/u_complex");
+                let shape = [n_parent, 3, 2];
+                let attrs = serde_json::json!({
+                    "schema_version": 1,
+                    "quantity_id": "u",
+                    "unit": "m",
+                    "axes": ["parent_mesh_node", "component", "complex"],
+                    "component_basis": "global_xyz",
+                    "component_order": ["x", "y", "z"],
+                    "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope",
+                    "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "time_convention": "exp_plus_i_omega_t",
+                    "mesh_name": plan.mesh_name,
+                    "frequency_hz": freq_hz,
+                    "k_rad_per_m": k_vecs[0],
+                    "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let start = base + 4 * n_parent;
+                    let values = resp.modes_q_u_re_im.get(start..start + 6 * n_parent)
+                        .ok_or_else(|| RunError { message: format!("Missing native FEM displacement at frequency index {fi}") })?;
+                    if values.iter().any(|value| !value.is_finite()) {
+                        return Err(RunError { message: format!("Non-finite FEM displacement at frequency index {fi}") });
+                    }
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group_path), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&array_path), &shape, values, Some(&attrs))?;
+                }
+                pt_json["u_complex"] = serde_json::json!({
+                    "zarr_array_path": array_path,
+                    "shape": shape,
+                    "unit": "m",
+                    "representation": "periodic_bloch_envelope",
+                });
+            }
+            for (name, quantity, unit, field) in [
+                ("strain_complex", "eps", "1", resp.strain_complex.as_ref()),
+                ("stress_complex", "sigma", "Pa", resp.stress_complex.as_ref()),
+            ] {
+                let Some(field) = field else { continue };
+                let n_elem = plan.mesh.cells.len();
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/{name}");
+                let shape = [n_elem, 6, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": quantity, "unit": unit, "location": "parent_mesh_element",
+                    "axes": ["parent_mesh_element", "tensor_component", "complex"], "component_basis": "global_xyz",
+                    "component_order": ["xx", "yy", "zz", "yz", "xz", "xy"], "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope", "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "projection": "physical_element_volume_mean_at_assembly_quadrature", "inactive_elements": "zero",
+                    "time_convention": "exp_plus_i_omega_t", "mesh_name": plan.mesh_name,
+                    "k_rad_per_m": k_vecs[0], "frequency_hz": freq_hz, "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let stride = 12 * n_elem;
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape,
+                        &field[fi * stride..(fi + 1) * stride], Some(&attrs))?;
+                }
+                pt_json[name] = serde_json::json!({"zarr_array_path": path, "shape": shape,
+                    "unit": unit, "location": "parent_mesh_element", "representation": "periodic_bloch_envelope"});
+            }
             if rank0_write {
                 std::fs::write(
                     output_dir.join(&rel_point_path),
@@ -1142,7 +1201,10 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
         let sweep_v1 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
             "damping_policy": if include_damping { "include" } else { "ignore" },
             "lane_classification": if use_gpu { "fem_gpu_cudss_coupled" } else { "fem_cpu_pardiso_coupled" },
@@ -1152,6 +1214,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
+                "response_amplitude": if plan.is_elastic_only() { "m" } else { "1" },
+                "response_phase": "rad",
                 "absorbed_power": "W",
                 "absorbed_power_density": "W/m^3"
             },
@@ -1162,11 +1226,14 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
         let sweep_v2 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "source_sweep_artifact": "response/magnetic_response_sweep.v1.json",
             "status": "completed",
             "complete": true,
             "interrupted": false,
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
             "coupled_mechanics": true,
             "frequency_point_artifact_paths": point_paths,
@@ -1174,7 +1241,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "coupled_magnon_polaron_driven_response",
+            "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), susceptibility),
             "backend_engine_id": engine_id,
             "status": "ready",
             "artifacts": {
@@ -1256,6 +1325,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
     plan: &FemEigenPlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(crate::fem_coupled_spectral_pending_error());
@@ -1266,14 +1336,16 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
     };
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * n_parent]
+    let (u0_nodal, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.equilibrium_magnetization, || {
+            crate::mechanical_equilibrium::fem_domain(&plan.mesh, &plan.object_segments, &plan.mesh_parts, mech)
+        })?;
+        let (values, provenance) = load_and_validate_equilibrium_u0(eq, n_parent, "eigenmodes")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * n_parent], None)
     } else {
-        load_and_validate_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            n_parent,
-            "eigenmodes",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled eigenmodes".into() });
     };
 
     validate_coupled_spectral_feature_support(
@@ -1301,7 +1373,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, use_gpu, periodic_axis_mask);
+        let _ = (mech, u0_nodal, use_gpu, outputs, periodic_axis_mask);
         return Err(RunError {
             message: "Coupled FEM eigenmodes requires native FEM build".to_string(),
         });
@@ -1323,7 +1395,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         } else {
             magnetization_aos_to_soa(&plan.equilibrium_magnetization)
         };
-        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        let samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+            .map_err(|message| RunError { message })?;
+        let k_vecs: Vec<_> = samples.iter().map(|sample| sample.k_vector).collect();
         let two_pi = 2.0 * std::f64::consts::PI;
         let (target_omega, omega_min, omega_max, use_sylvester) = match &plan.target {
             EigenTargetIR::Lowest => (0.0, 0.0, 0.0, false),
@@ -1358,6 +1432,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             use_gpu,
             use_sylvester_inertia: use_sylvester,
             periodic_axis_mask,
+            susceptibility: false,
             h_rf_re_a_m: [0.0; 3],
             h_rf_im_a_m: [0.0; 3],
         };
@@ -1369,23 +1444,6 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             "fem_eigen_cpu_baseline"
         };
 
-        let rho_ref = mech
-            .materials_voigt_lab
-            .first()
-            .map(|m| m.density_kg_m3)
-            .unwrap_or(mech.elastic_material.density);
-        let branch_ids = track_e2e_branches_m_track(
-            k_vecs.len(),
-            n_req as usize,
-            n_parent,
-            plan.material.saturation_magnetisation,
-            rho_ref,
-            plan.gyromagnetic_ratio,
-            &resp.omega_re_rad_s,
-            &resp.modes_q_u_re_im,
-            resp.stride_doubles,
-        );
-
         let mut all_modes = Vec::new();
         let mut samples_json = Vec::with_capacity(k_vecs.len());
         let mut dispersion_csv = String::from(
@@ -1394,6 +1452,31 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
 
+        let field_selection = if outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. })) {
+            use crate::eigen::output_selection::{select_coupled_mode_fields, SampleModeId};
+            let mut ids = Vec::new();
+            for (flat, &omega) in resp.omega_re_rad_s.iter().enumerate() {
+                if omega > 0.0 {
+                    let ki = flat / n_req as usize;
+                    let mi = flat % n_req as usize;
+                    ids.push((SampleModeId::new(ki, mi), resp.branch_ids[flat] as usize));
+                }
+            }
+            Some(select_coupled_mode_fields(&samples, outputs, &ids)
+                .map_err(|err| RunError { message: err.to_string() })?)
+        } else {
+            None
+        };
+        let mesh_identity = if field_selection.is_some() {
+            serde_json::json!({
+                "mesh_id": plan.mesh_name,
+                "mesh_generation_id": crate::types::fem_eigen_mesh_generation_id(plan),
+                "topology_fingerprint": plan.mesh.mixed_topology_fingerprint_v3().map_err(|message| RunError { message })?,
+                "indexing": "full_domain_node_order", "node_count": n_parent,
+            })
+        } else {
+            serde_json::Value::Null
+        };
         for (ki, kvec) in k_vecs.iter().enumerate() {
             let mut sample_modes = Vec::new();
             for mi in 0..(n_req as usize) {
@@ -1406,7 +1489,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 let freq_hz = w_re / two_pi;
                 let chi_ph = resp.hybridization_chi_ph[flat].clamp(0.0, 1.0);
                 let max_res = resp.max_block_residual[flat];
-                let b_id = branch_ids[ki][mi];
+                let b_id = resp.branch_ids[flat];
                 let (pol_x, pol_y, pol_z) = if resp.stride_doubles >= 10 * n_parent {
                     let u_base = flat * resp.stride_doubles + 4 * n_parent;
                     let mut ex = 0.0_f64;
@@ -1435,8 +1518,10 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     (0.0, 0.0, 0.0)
                 };
 
-                let mode_obj = serde_json::json!({
+                let mut mode_obj = serde_json::json!({
                     "sample_index": ki,
+                    "sample_label": samples[ki].label,
+                    "raw_mode_index": mi,
                     "mode_index": mi,
                     "branch_id": b_id,
                     "k_rad_per_m": kvec,
@@ -1459,11 +1544,25 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
                 ));
                 let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");
-                mode_metadata_paths.push(mode_rel_path.clone());
-                aux_artifacts.push(AuxiliaryArtifact {
-                    relative_path: mode_rel_path,
-                    bytes: serde_json::to_vec_pretty(&mode_obj).unwrap_or_default(),
-                });
+                let save_field = field_selection.as_ref().is_some_and(|selection| selection.contains_field_mode(ki, mi));
+                if save_field {
+                    let stride = resp.stride_doubles;
+                    let payload = &resp.modes_q_u_re_im[flat * stride..(flat + 1) * stride];
+                    crate::eigen::coupled_modes::write_fem_mode(
+                        &mut aux_artifacts, &mut mode_obj, ki, mi, n_parent,
+                        &plan.equilibrium_magnetization, payload, &mesh_identity, plan.is_elastic_only(),
+                    )?;
+                    mode_obj["mode_artifact_path"] = serde_json::json!(&mode_rel_path);
+                }
+                if field_selection.is_none() || save_field {
+                    mode_metadata_paths.push(mode_rel_path.clone());
+                    aux_artifacts.push(AuxiliaryArtifact {
+                        relative_path: mode_rel_path,
+                        bytes: serde_json::to_vec_pretty(&mode_obj).map_err(|err| RunError {
+                            message: format!("Failed to serialize coupled mode metadata: {err}"),
+                        })?,
+                    });
+                }
                 if ki == 0 {
                     all_modes.push(mode_obj.clone());
                 }
@@ -1471,6 +1570,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             }
             samples_json.push(serde_json::json!({
                 "sample_index": ki,
+                "sample_label": samples[ki].label,
                 "k_rad_per_m": kvec,
                 "modes": sample_modes,
             }));
@@ -1478,6 +1578,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
         let spectrum_v2 = serde_json::json!({
             "schema_version": "eigen_spectrum.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "coupled_mechanics": true,
             "congruently_scaled": true,
@@ -1487,13 +1588,18 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
         let solver_diag = serde_json::json!({
             "schema_version": "eigen_solver_diagnostics.v1",
+            "branch_tracking_metric": "assembled_magnetic_and_mechanical_mass",
+            "branch_tracking_omega_ref_rad_s": resp.tracking_omega_ref_rad_s,
             "status": "ready",
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "coupled_mechanics": true,
             "mode_count_found": resp.mode_count_found,
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "coupled_magnon_polaron_modal_eigen",
             "backend_engine_id": engine_id,
             "artifacts": {
@@ -1572,5 +1678,20 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 ..ExecutionProvenance::default()
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod harmonic_element_tests {
+    use super::*;
+
+    #[test]
+    fn only_air_transition_pyramids_are_allowed_in_harmonic_element_fields() {
+        use fullmag_ir::FemCellTypeIR::{Hex8, Prism6, Pyramid5, Tet4};
+        let cells = [Hex8, Pyramid5, Prism6, Tet4];
+        let materials = [14, 17].into_iter().collect();
+        validate_harmonic_cell_roles(&cells, &[14, 0, 17, 14], &materials).unwrap();
+        let err = validate_harmonic_cell_roles(&cells, &[14, 17, 17, 14], &materials).unwrap_err();
+        assert!(err.message.contains("Pyramid5 element 1") && err.message.contains("marker 17"));
     }
 }

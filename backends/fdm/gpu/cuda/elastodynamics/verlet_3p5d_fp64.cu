@@ -152,7 +152,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fx_in[f] + noise)
                                       / (1.0 + c_half);
                 vx_out[p] = v_half;
@@ -176,7 +176,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_y + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fy_in[f] + noise)
                                       / (1.0 + c_half);
                 vy_out[p] = v_half;
@@ -200,7 +200,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_z + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fz_in[f] + noise)
                                       / (1.0 + c_half);
                 vz_out[p] = v_half;
@@ -412,7 +412,7 @@ __global__ void compute_cell_stresses_fp64_kernel(
     const double *__restrict__ cell_e_voigt,
     const double *__restrict__ cell_edot_voigt,
     const double *__restrict__ cell_omega,
-    const double *__restrict__ m_mech,
+    const double *__restrict__ m_mech, MagneticQuadrature quadrature,
     const double *__restrict__ static_cell_stress,
     const double *__restrict__ cell_drive_stress,
     bool plane_stress_2d,
@@ -467,8 +467,7 @@ __global__ void compute_cell_stresses_fp64_kernel(
     double p_src[6]{};
     if (!viscous_only && !linear_homogeneous_only) {
         if (m_mech != nullptr) {
-            const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
-            eval_symmetric_mel_stress_only_device(mat, ml, p_src);
+            magnetic_cell_stress(mat, quadrature, c, m_mech, p_src);
         }
         if (cell_drive_stress != nullptr) {
             for (int k = 0; k < 6; ++k) p_src[k] += cell_drive_stress[6u * c + k];
@@ -482,14 +481,13 @@ __global__ void compute_cell_stresses_fp64_kernel(
     if (out_cell_mel_rot != nullptr) {
         double sr_out[3] = {0.0, 0.0, 0.0};
         if (!viscous_only && mat.include_rotation && m_mech != nullptr && cell_omega != nullptr) {
-            const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
             const double om[3] = {cell_omega[3u * c + 0u], cell_omega[3u * c + 1u], cell_omega[3u * c + 2u]};
-            double er = 0.0, sr[3]{}, dm[3]{};
-            eval_rotational_mel_device(mat, ml, om, er, sr, dm);
+            double sr[3]{};
+            magnetic_cell_rotation(mat, quadrature, c, m_mech, om, sr);
             if (linear_homogeneous_only) {
                 const double om0[3] = {0.0, 0.0, 0.0};
-                double er0 = 0.0, sr0[3]{}, dm0[3]{};
-                eval_rotational_mel_device(mat, ml, om0, er0, sr0, dm0);
+                double sr0[3]{};
+                magnetic_cell_rotation(mat, quadrature, c, m_mech, om0, sr0);
                 for (int k = 0; k < 3; ++k) sr_out[k] = sr[k] - sr0[k];
             } else {
                 for (int k = 0; k < 3; ++k) sr_out[k] = sr[k];
@@ -658,7 +656,7 @@ __global__ void solve_boundary_ghost_uncoupled_fp64_kernel(
     const double *__restrict__ vx,
     const double *__restrict__ vy,
     const double *__restrict__ vz,
-    const double *__restrict__ m_mech,
+    const double *__restrict__ m_mech, MagneticQuadrature quadrature,
     const double *__restrict__ static_cell_stress,
     const double *__restrict__ cell_drive_stress,
     const double *__restrict__ dyn_ghost_traction,
@@ -696,8 +694,7 @@ __global__ void solve_boundary_ghost_uncoupled_fp64_kernel(
         const auto &mat = materials[mid];
         double p_src[6]{};
         if (m_mech != nullptr) {
-            const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
-            eval_symmetric_mel_stress_only_device(mat, ml, p_src);
+            magnetic_cell_stress(mat, quadrature, c, m_mech, p_src);
         }
         if (cell_drive_stress != nullptr) {
             for (int j = 0; j < 6; ++j) p_src[j] += cell_drive_stress[6u * c + j];
@@ -1313,7 +1310,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vx_io[p] = ((1.0 - c_half) * vx_io[p] + (half_dt / info.mass) * fx_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1326,7 +1323,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_y + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vy_io[p] = ((1.0 - c_half) * vy_io[p] + (half_dt / info.mass) * fy_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1339,7 +1336,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_z + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vz_io[p] = ((1.0 - c_half) * vz_io[p] + (half_dt / info.mass) * fz_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1434,6 +1431,13 @@ __global__ void reduce_hermite_eta_u_kernel(
     if (threadIdx.x == 0u) atomicMaxDouble(out_max_eta, smax[0]);
 }
 
+__global__ void snapshot_ghost_rate_kernel(const double *history, uint32_t count,
+    double last_dt, double *rate)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) rate[i] = last_dt > 0.0 ? (history[2u*i] - history[2u*i+1u]) / last_dt : 0.0;
+}
+
 /* Helper: launch edge + cell kinematics for arbitrary (ux, uy, uz, ghost_eps) */
 void launch_kinematics_pass(
     ElastodynamicsDeviceWorkspace &ws,
@@ -1474,6 +1478,22 @@ void launch_kinematics_pass(
 }
 
 } // namespace
+
+bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream) {
+    auto &ws = *ctx.elasto_ws;
+    if (!ws.has_any_kv) return true;
+    if (ws.n_ghost) {
+        snapshot_ghost_rate_kernel<<<(ws.n_ghost + 255) / 256, 256, 0, stream>>>(
+            ws.d_bdy_eps_hist_buf, ws.n_ghost, ws.bdf2_valid_steps ? ws.bdf2_last_dt : 0.0,
+            ws.d_ghost_edot_buf);
+    }
+    double *rates[] = {ws.d_edge_eps_rate[0], ws.d_edge_eps_rate[1], ws.d_edge_eps_rate[2]};
+    launch_kinematics_pass(ws, make_padded_dims(ws), ws.v.x, ws.v.y, ws.v.z, ws.d_ghost_edot_buf,
+                           true, rates, nullptr, ws.d_cell_edot_voigt, nullptr, nullptr, stream);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) { set_cuda_error(ctx, "snapshot_strain_rates", err); return false; }
+    return true;
+}
 
 /* ============================================================================
  * Unified Boundary Ghost Closure (Exact Uncoupled + Coupled Variant A -> B PCG)
@@ -1533,7 +1553,7 @@ bool elasto_solve_boundary_ghost_closure_ex(
             ws->d_edges[0], ws->d_edges[1], ws->d_edges[2],
             ws->d_material_id_mask, ws->d_materials,
             vx, vy, vz,
-            d_m_mech, ws->d_static_cell_stress_voigt, cell_drv_ptr,
+            d_m_mech, ws->magnetic_quadrature(), ws->d_static_cell_stress_voigt, cell_drv_ptr,
             ws->d_bdy_dyn_traction, ws->plane_stress_2d,
             has_dyn_traction, include_static_loads,
             use_bdf_visc, viscous_only, linear_homogeneous_only,
@@ -1590,7 +1610,7 @@ bool elasto_solve_boundary_ghost_closure_ex(
         compute_cell_stresses_fp64_kernel<<<cb, threads, 0, stream>>>(
             ws->n_cells, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
             ws->d_cell_eps_voigt, cell_edot_ptr, has_rot_on_ghost ? ws->d_cell_omega : nullptr,
-            d_m_mech, ws->d_static_cell_stress_voigt, drv_eff,
+            d_m_mech, ws->magnetic_quadrature(), ws->d_static_cell_stress_voigt, drv_eff,
             ws->plane_stress_2d, use_any_visc, viscous_only,
             lin_hom, use_linear_visc ? linear_viscous_ratio : 0.0,
             inc_stat,
@@ -1843,7 +1863,7 @@ bool elasto_evaluate_forces_fp64(
         dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
         ws->d_edge_eps[0], ws->d_edge_eps[1], ws->d_edge_eps[2],
         ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
-        ws->plane_stress_2d, ws->d_cell_eps_voigt, ws->d_cell_omega, ws->d_anis_cell_shear_buf);
+        ws->plane_stress_2d, ws->d_cell_eps_voigt, ws->d_cell_omega, ws->d_cell_vector_scratch);
 
     /* 6. ADE-CFS-PML cell normal strain stretching BEFORE stresses! */
     if (ws->pml.enabled) {
@@ -1874,7 +1894,7 @@ bool elasto_evaluate_forces_fp64(
     compute_cell_stresses_fp64_kernel<<<cb, threads, 0, stream>>>(
         ws->n_cells, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
         ws->d_cell_eps_voigt, ws->has_any_kv ? ws->d_cell_edot_voigt : nullptr,
-        ws->d_cell_omega, d_m_mech, ws->d_static_cell_stress_voigt,
+        ws->d_cell_omega, d_m_mech, ws->magnetic_quadrature(), ws->d_static_cell_stress_voigt,
         ws->drives.has_cell_stresses ? ws->d_cell_drive_stress : nullptr,
         ws->plane_stress_2d, ws->has_any_kv, false, false, 0.0, true,
         ws->d_cell_sigma_norm, ws->d_cell_anis_shear, ws->d_cell_mel_rot);
@@ -1970,7 +1990,7 @@ bool elasto_eval_pure_viscous_forces_fp64(
     compute_cell_stresses_fp64_kernel<<<cb, threads, 0, stream>>>(
         ws->n_cells, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
         nullptr, ws->d_cell_edot_voigt, nullptr,
-        nullptr, nullptr, nullptr,
+        nullptr, ws->magnetic_quadrature(), nullptr, nullptr,
         ws->plane_stress_2d, true, /*viscous_only=*/true,
         /*linear_homogeneous_only=*/true, 0.0, false,
         ws->d_cell_sigma_norm, ws->d_cell_anis_shear, nullptr);
@@ -2087,11 +2107,11 @@ bool elasto_eval_cubic_hermite_m(
     cudaStream_t stream)
 {
     auto *ws = ctx.elasto_ws;
-    if (ws == nullptr) return true;
+    if (ws == nullptr || !ws->magnetic_sample_count) return true;
     const uint32_t threads = 256u;
-    const uint32_t blocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    const uint32_t blocks = static_cast<uint32_t>((ws->magnetic_sample_count + threads - 1u) / threads);
     eval_cubic_hermite_m_kernel<<<blocks, threads, 0, stream>>>(
-        d_m0, d_h_dm0, d_m1, d_h_dm1, theta, ws->n_cells, d_m_out);
+        d_m0, d_h_dm0, d_m1, d_h_dm1, theta, ws->magnetic_sample_count, d_m_out);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_cuda_error(ctx, "eval_cubic_hermite_m", err); return false; }
     return true;
@@ -2118,7 +2138,7 @@ bool elasto_advance_stage_subcycled(
     const uint32_t n_sub = compute_subcycle_count(*ws, dt_stage);
     const double dt_sub = dt_stage / static_cast<double>(n_sub);
     const uint32_t threads = 256u;
-    const uint32_t blocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    const uint32_t blocks = static_cast<uint32_t>((ws->magnetic_sample_count + threads - 1u) / threads);
 
     for (uint32_t s = 0; s < n_sub; ++s) {
         const double f0 = static_cast<double>(s) / static_cast<double>(n_sub);
@@ -2126,11 +2146,11 @@ bool elasto_advance_stage_subcycled(
         const double t0 = t_start + f0 * dt_stage;
         const double *ms = d_m_start;
         const double *me = d_m_end;
-        if (d_m_start != nullptr && d_m_end != nullptr) {
-            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f0, ws->n_cells, ws->d_cell_m_stage_a);
-            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f1, ws->n_cells, ws->d_cell_m_stage_b);
-            ms = ws->d_cell_m_stage_a;
-            me = ws->d_cell_m_stage_b;
+        if (ws->magnetic_sample_count && d_m_start != nullptr && d_m_end != nullptr) {
+            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f0, ws->magnetic_sample_count, ws->d_subcycle_m_a);
+            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f1, ws->magnetic_sample_count, ws->d_subcycle_m_b);
+            ms = ws->d_subcycle_m_a;
+            me = ws->d_subcycle_m_b;
         }
         bool ok = false;
         if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z) {
@@ -2183,20 +2203,20 @@ bool elasto_advance_hermite_corrector_on_stages(
         for (uint32_t s = 0; s < n_sub; ++s) {
             const double ta = th0 + (th1 - th0) * (static_cast<double>(s) / static_cast<double>(n_sub));
             const double tb = th0 + (th1 - th0) * (static_cast<double>(s + 1u) / static_cast<double>(n_sub));
-            if (!elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, ta, ws->d_cell_m_stage_a, stream) ||
-                !elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, tb, ws->d_cell_m_stage_b, stream)) {
+            if (!elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, ta, ws->d_subcycle_m_a, stream) ||
+                !elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, tb, ws->d_subcycle_m_b, stream)) {
                 return false;
             }
             const double t0 = t_start + ta * h_step;
             bool ok = false;
             if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z) {
-                ok = elasto_imex_z_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_imex_z_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT) {
-                ok = elasto_hht_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_hht_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
-                ok = elasto_verlet_substep_fp32(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_verlet_substep_fp32(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else {
-                ok = elasto_verlet_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_verlet_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             }
             if (!ok) return false;
         }
@@ -2376,7 +2396,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const double *d_x_dof,
     double *d_y_dof,
     double linear_viscous_ratio,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool with_rotation)
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || ws->n_dof == 0u) return true;
@@ -2385,7 +2406,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const uint32_t tb = (ws->n_dof + threads - 1u) / threads;
     const uint32_t cb = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     const bool use_visc = ws->has_any_kv && linear_viscous_ratio > 0.0;
-    const double *m_rot_ptr = ws->include_rotation ? ws->d_cell_m_mech : nullptr;
+    const bool use_rotation = with_rotation && ws->include_rotation;
+    const double *m_rot_ptr = use_rotation ? ws->d_cell_m_mech : nullptr;
 
     /* 1. Scatter x_dof into dedicated u_matvec_scratch (homogeneous Dirichlet = 0) */
     cudaMemsetAsync(ws->u_matvec_scratch.x, 0, ws->padded_fx_count * sizeof(double), stream);
@@ -2414,19 +2436,19 @@ bool elasto_apply_stiffness_matvec_ex(
     launch_kinematics_pass(
         *ws, dims, ws->u_matvec_scratch.x, ws->u_matvec_scratch.y, ws->u_matvec_scratch.z,
         ws->d_bdy_ghost_gamma_scratch, true,
-        e_eps_arr, ws->include_rotation ? e_omg_arr : nullptr,
-        ws->d_cell_eps_voigt, ws->include_rotation ? ws->d_cell_omega : nullptr,
+        e_eps_arr, use_rotation ? e_omg_arr : nullptr,
+        ws->d_cell_eps_voigt, use_rotation ? ws->d_cell_omega : nullptr,
         nullptr, stream);
 
     /* 4. Linear homogeneous cell & edge stresses */
     compute_cell_stresses_fp64_kernel<<<cb, threads, 0, stream>>>(
         ws->n_cells, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
-        ws->d_cell_eps_voigt, nullptr, ws->include_rotation ? ws->d_cell_omega : nullptr,
-        m_rot_ptr, nullptr, nullptr,
+        ws->d_cell_eps_voigt, nullptr, use_rotation ? ws->d_cell_omega : nullptr,
+        m_rot_ptr, ws->magnetic_quadrature(), nullptr, nullptr,
         ws->plane_stress_2d, use_visc, false,
         /*linear_homogeneous_only=*/true, use_visc ? linear_viscous_ratio : 0.0,
         false,
-        ws->d_cell_sigma_norm, ws->d_cell_anis_shear, ws->include_rotation ? ws->d_cell_mel_rot : nullptr);
+        ws->d_cell_sigma_norm, ws->d_cell_anis_shear, use_rotation ? ws->d_cell_mel_rot : nullptr);
 
     for (int fam = 0; fam < 3; ++fam) {
         if (ws->n_edges[fam] == 0u) continue;
@@ -2434,7 +2456,7 @@ bool elasto_apply_stiffness_matvec_ex(
         compute_edge_stresses_from_cells_fp64_kernel<<<eb, threads, 0, stream>>>(
             ws->d_edges[fam], ws->n_edges[fam],
             ws->d_edge_eps[fam], nullptr,
-            ws->d_cell_anis_shear, ws->include_rotation ? ws->d_cell_mel_rot : nullptr,
+            ws->d_cell_anis_shear, use_rotation ? ws->d_cell_mel_rot : nullptr,
             use_visc, false, use_visc ? linear_viscous_ratio : 0.0,
             ws->d_edge_sigma_sym[fam], ws->d_edge_sigma_rot[fam]);
     }
@@ -2508,7 +2530,7 @@ bool elasto_assemble_quasistatic_rhs(
         ws->d_dof_axis, ws->d_dof_face_idx, ws->d_fx, ws->d_fy, ws->d_fz, +1.0, ws->n_dof, d_rhs_dof);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_cuda_error(ctx, "elasto_assemble_quasistatic_rhs", err); return false; }
-    return true;
+    return elasto_rbm_update_curvature(ctx, stream) && elasto_rbm_check_load(ctx, d_rhs_dof, stream);
 }
 
 } // namespace elastodynamics

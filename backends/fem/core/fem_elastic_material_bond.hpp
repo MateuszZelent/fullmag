@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,27 @@ struct ElasticRegionMaterial {
     double ku2_j_m3 = 0.0;
     Vec3 easy_axis_lab{0.0, 0.0, 1.0};
     double kc1_j_m3 = 0.0;
+    double kc2_j_m3 = 0.0;
+    double kc3_j_m3 = 0.0;
+    // Magnetic cubic axes in lab coordinates (columns). Imported elastic-only descriptors
+    // without an independent magnetic frame use the material crystal frame.
+    std::optional<Mat3> magnetic_cubic_axes;
+    void set_magnetic_cubic_frame(double kc2, double kc3, const Vec3 &a, const Vec3 &b) noexcept {
+        kc2_j_m3 = kc2;
+        kc3_j_m3 = kc3;
+        Mat3 axes{};
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3, k = (i + 2) % 3;
+            axes[i] = {a[i], b[i], a[j] * b[k] - a[k] * b[j]};
+        }
+        magnetic_cubic_axes = axes;
+    }
+    const Mat3 &cubic_axes_lab() const noexcept {
+        return magnetic_cubic_axes ? *magnetic_cubic_axes : crystal_rotation;
+    }
+    bool has_cubic_anisotropy() const noexcept {
+        return kc1_j_m3 != 0.0 || kc2_j_m3 != 0.0 || kc3_j_m3 != 0.0;
+    }
 
     // Optional per-object sponge ABL damping profile(s) (added to eta_m in ABL layer).
     struct SpongeAblProfile {
@@ -129,6 +151,10 @@ bool import_elastic_region_material(
     double default_kc1_j_m3,
     ElasticRegionMaterial &out,
     std::string &error);
+
+/// Laboratory gradient and Hessian of the material anisotropy energy density [J/m^3].
+void evaluate_anisotropy_derivatives(const ElasticRegionMaterial &mat, const Vec3 &m_lab,
+                                     Vec3 &grad_lab, Mat3 &hess_lab) noexcept;
 
 /// Evaluate traceless v2 symmetric magnetoelastic stress sigma_mel_V^lab [Pa]
 /// for a unit (or FE-interpolated) magnetization vector m_lab.

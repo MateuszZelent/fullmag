@@ -18,11 +18,13 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -450,6 +452,31 @@ bool probe_submesh_airbox_and_nonconforming(std::string &out_json, std::string &
     std::string nc_err;
     const bool nc_accepted = bad_space.build_from_parent(nonconf, {1u, 2u}, {1u}, 1, nc_err);
 
+    // The opposing z faces have overlapping bounding boxes. Only offsets below 1/2
+    // have positive intersection area. Scaling the same pair to nm must preserve that result.
+    for (double side : {1.0, 1.0e-8}) {
+        for (double shift : {0.25, 0.5, 0.8}) {
+            FemMeshRuntimeState pair{};
+            pair.n_nodes = 8;
+            pair.n_elements = 2;
+            pair.nodes_xyz = {0,0,0, 1,0,0, 0,1,0, 0,0,-1,
+                              shift,shift,0, 1+shift,shift,0, shift,1+shift,0, shift,shift,1};
+            for (double &x : pair.nodes_xyz) x *= side;
+            pair.cell_types = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+            pair.cell_nodes = {0,2,1,3, 4,5,6,7};
+            pair.cell_offsets = {0,4,8};
+            pair.cell_markers = {1,2};
+            pair.cell_global_ordinals = {0,1};
+            MechanicalSubMeshSpace pair_space;
+            std::string pair_error;
+            const bool accepted = pair_space.build_from_parent(pair, {1u,2u}, {1u}, 1, pair_error);
+            if (accepted != (shift >= 0.5) || (!accepted && pair_error.find("non-conforming") == std::string::npos)) {
+                error = "opposing triangle contact changed with scale or accepted a false overlap: " + pair_error;
+                return false;
+            }
+        }
+    }
+
     std::ostringstream oss;
     oss << std::setprecision(16)
         << "{"
@@ -473,7 +500,74 @@ bool probe_submesh_airbox_and_nonconforming(std::string &out_json, std::string &
 // Production Probe 2: 3D Rotated-Crystal Patch Test, Multi-Component RBMs,
 //                     Easy-Axis 6->4 Stiffening, Collinear Equilibrium & Tet10 B-bar
 // ---------------------------------------------------------------------------
+bool probe_weak_rotational_curvature(std::string &error)
+{
+    const auto box = build_hex8_box_state(1, 1, 1, 0, 0, 0, 1e-8, 1e-8, 1e-8);
+    MechanicalSubMeshSpace space;
+    if (!space.build_from_parent(box, {1u}, {1u}, 1, error)) return false;
+    std::vector<double> magnetization(3 * box.n_nodes, 0.0);
+    std::fill(magnetization.begin() + 2 * box.n_nodes, magnetization.end(), 1.0);
+    ElasticRegionMaterial material{};
+    material.element_marker = 1u;
+    material.is_ferromagnet = material.include_lattice_rotation = true;
+    material.density_kg_m3 = 7800.0;
+    material.c_lab = make_isotropic_voigt(200e9, 0.29);
+    material.crystal_rotation = {{{1,0,0}, {0,1,0}, {0,0,1}}};
+    material.easy_axis_lab = {1,0,0};
+    for (double scale : {1.0, 1e-50}) {
+        material.kc1_j_m3 = scale * 5e6;
+        for (double gap : {-0.002, -2e-6, 0.0, 2e-6, 0.002}) {
+            material.ku1_j_m3 = scale * (5e6 - gap);
+            FemElasticOperators ops;
+            if (!ops.initialize(space, {material}, {}, false, false, error) || !ops.assemble_base_matrices(error) ||
+                !ops.assemble_rotational_stiffness(magnetization.data(), box.n_nodes, error)) return false;
+            const bool ok = space.compute_component_rbms_and_pins(ops.u_fespace(), ops.mass_matrix(), ops.k_rot_matrix(), {}, error);
+            if (gap < 0.0) {
+                if (ok || error.find("negative rotational curvature") == std::string::npos) {
+                    error = "CPU accepted a weak negative rotational Hessian: " + error;
+                    return false;
+                }
+                error.clear();
+            } else if (!ok || space.components.size() != 1 ||
+                       space.components.front().rbm_basis_m_orthonormal.size() != (gap == 0.0 ? 5u : 4u)) {
+                error = "CPU rotational gauges disagree with diag(2 Kc, 2 (Kc-Ku), 0): " + error;
+                return false;
+            }
+        }
+    }
+    // Equal volumes have opposite local anisotropy torques on a common rigid rotation.
+    // Their restricted form vanishes, but the internal and boundary test loads do not.
+    auto pair = build_hex8_box_state(2, 1, 1, 0, 0, 0, 2e-8, 1e-8, 1e-8);
+    pair.cell_markers[1] = 2;
+    MechanicalSubMeshSpace pair_space;
+    if (!pair_space.build_from_parent(pair, {1, 2}, {1, 2}, 1, error)) return false;
+    material.kc1_j_m3 = 0.0;
+    material.ku1_j_m3 = 1.0;
+    material.easy_axis_lab = {0, 0, 1};
+    auto other = material;
+    other.element_marker = 2u;
+    other.ku1_j_m3 = -material.ku1_j_m3;
+    FemElasticOperators pair_ops;
+    FemMechanicalSolverPolicy policy{};
+    policy.resolved_kind = FemMechanicalCpuSolverKind::SparseDirectCpuFallback;
+    QuasistaticMechanicsSolver solver;
+    if (!pair_ops.initialize(pair_space, {material,other}, {}, false, false, error) || !pair_ops.assemble_base_matrices(error) ||
+        !solver.initialize(pair_space, pair_ops, {}, policy, error)) return false;
+    std::vector<double> pair_m(3 * pair.n_nodes, 0.0);
+    std::fill(pair_m.begin() + 2 * pair.n_nodes, pair_m.end(), 1.0);
+    mfem::Vector displacement, load;
+    QuasistaticSolveDiagnostics diag{};
+    if (solver.solve_equilibrium(pair_m.data(), pair.n_nodes, nullptr, displacement, load, diag, error) ||
+        error.find("zero rigid curvature with nonzero stiffness action") == std::string::npos) {
+        error = "CPU mechanical gauge accepted opposing local rotational torques: " + error;
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
 bool probe_patch_test_rbms_and_tet10_bbar(std::string &out_json, std::string &error) {
+    if (!probe_weak_rotational_curvature(error)) return false;
     // 2a. 3D Patch test with arbitrary rotated crystal R in SO(3) (Euler Z-Y-X: 35, 25, 15 deg).
     const double a1 = 0.6108652381980153;
     const double a2 = 0.4363323129985824;
@@ -884,6 +978,9 @@ bool probe_prism6_mitc6_eas1_quadrature_and_cantilever(std::string &out_json, st
         m_adj.ku1_j_m3 = with_rotation ? 3.0e5 : 0.0;
         m_adj.ku2_j_m3 = with_rotation ? 0.5e5 : 0.0;
         m_adj.kc1_j_m3 = with_rotation ? 1.2e5 : 0.0;
+        m_adj.kc2_j_m3 = with_rotation ? 2.4e5 : 0.0;
+        m_adj.kc3_j_m3 = with_rotation ? -1.6e5 : 0.0;
+        m_adj.magnetic_cubic_axes = Mat3{{{0.6, -0.8, 0}, {0.8, 0.6, 0}, {0, 0, 1}}};
         m_adj.easy_axis_lab = {0.2, 0.3, std::sqrt(1.0 - 0.13)};
 
         FemElasticOperators op_adj;
@@ -1053,6 +1150,58 @@ bool probe_prism6_mitc6_eas1_quadrature_and_cantilever(std::string &out_json, st
     return true;
 }
 
+bool probe_pml_face_quadrature_coverage(const ElasticRegionMaterial &material, std::string &error)
+{
+    constexpr uint32_t x_minus = 1u, z_minus = 1u << 4, z_plus = 1u << 5, owner = 1u << 16;
+    auto box = build_hex8_box_state(1, 1, 1, 0, 0, 0, 100, 1, 1);
+    MechanicalSubMeshSpace space;
+    FemElasticOperators ops;
+    if (!space.build_from_parent(box, {1u}, {}, 1, error) ||
+        !ops.initialize(space, {material}, {}, false, false, error)) return false;
+    auto bc = [](uint32_t faces, double width) {
+        fullmag_fem_mech_bc_desc_v1 value{};
+        value.bc_kind = kFemMechBcAdeCfsPml;
+        value.facet_marker = faces;
+        value.pml_width_m = width;
+        value.pml_target_reflection = 0.1;
+        return value;
+    };
+    auto check = [&](const std::vector<fullmag_fem_mech_bc_desc_v1> &bcs, const char *missing) {
+        AdeCfsPmlConfig config;
+        AdeCfsPmlState pml;
+        if (!resolve_ade_cfs_pml(space, {material}, bcs, config, error)) return false;
+        const bool ok = pml.initialize(space, ops, config, error);
+        if (missing == nullptr) return ok;
+        if (ok || error.find("fem_ade_cfs_pml_unresolved_width") == std::string::npos ||
+            error.find(missing) == std::string::npos) {
+            error = std::string("PML probe expected an unresolved ") + missing + ", got: " + error;
+            return false;
+        }
+        error.clear();
+        return true;
+    };
+    const auto thin = bc(owner | z_minus, 0.01), wide = bc(owner | z_plus, 0.45);
+    if (!check({wide}, nullptr) || !check({thin, wide}, "z- (owner 1)") ||
+        !check({wide, thin}, "z- (owner 1)") || !check({thin}, "z- (owner 1)") ||
+        !check({bc(owner | z_minus | z_plus, 0.45)}, nullptr) ||
+        !check({bc(x_minus | z_plus, 0.45)}, "x- (owner 0)") ||
+        !check({wide, bc(z_plus, 0.45)}, nullptr)) return false;
+
+    // A global x- layer extends 0.01 m into material 2; only material 1 contains a sample.
+    auto pair = build_hex8_box_state(2, 1, 1, 0, 0, 0, 2, 1, 1);
+    pair.cell_markers[1] = 2u;
+    auto second = material;
+    second.element_marker = 2u;
+    MechanicalSubMeshSpace pair_space;
+    FemElasticOperators pair_ops;
+    AdeCfsPmlConfig pair_config;
+    AdeCfsPmlState pair_pml;
+    return pair_space.build_from_parent(pair, {1u, 2u}, {}, 1, error) &&
+        pair_ops.initialize(pair_space, {material, second}, {}, false, false, error) &&
+        resolve_ade_cfs_pml(pair_space, {material, second}, {bc(x_minus, 1.01)}, pair_config, error) &&
+        pair_pml.initialize(pair_space, pair_ops, pair_config, error);
+}
+
 // ---------------------------------------------------------------------------
 // Production Probe 4: Central Difference O(dt^2), Lossless Gen-alpha <= 1e-13,
 //                     Coupled RK4+Newmark O(dt^2), Consistent-Mass FDT, ADE-CFS-PML & Drives
@@ -1136,7 +1285,12 @@ bool probe_elastodynamics_fdt_pml_drives(std::string &out_json, std::string &err
         stp.initialize(sp, op, {}, pol, kFemMechSchemeCentralDifference, 1.0,
                        nullptr, nullptr, nullptr, err_cfl);
         ElastodynamicsStepDiagnostics sd{};
-        cd_cfl_rejected = !stp.advance_step(2.0 * stp.dt_cfl_s(), 2.0 * stp.dt_cfl_s(), nullptr, 0u, nullptr, sd, err_cfl);
+        const double limit = stp.dt_cfl_s();
+        cd_cfl_rejected = !stp.advance_step(2.0 * limit, 2.0 * limit, nullptr, 0u, nullptr, sd, err_cfl)
+            && err_cfl.find("central_difference_cfl_violation") != std::string::npos
+            && !stp.save_state().initialized_accel;
+        // Retry the same initial state with the reported admissible step.
+        cd_cfl_rejected = cd_cfl_rejected && stp.advance_step(limit, limit, nullptr, 0u, nullptr, sd, err_cfl);
     }
 
     // 4b. Lossless frozen-m0 Generalized-alpha (rho_inf = 1.0, D = 0): energy drift <= 1e-13!
@@ -1435,6 +1589,8 @@ bool probe_elastodynamics_fdt_pml_drives(std::string &out_json, std::string &err
         compute_effective_isotropic_params(
             m.c_lab, m.density_kg_m3,
             m.lambda_eff_pa, m.mu_eff_pa, m.nu_eff, m.c_l_m_s, m.c_t_m_s);
+
+        if (!probe_pml_face_quadrature_coverage(m, error)) return false;
 
         // 1D waveguide along x: nx = 120 elements (80 interior + 40 PML), dx = 1 nm, L = 120 nm.
         const int nx_int = 80;
@@ -2567,6 +2723,10 @@ bool configure_cpu_mechanics_from_abi(
                 error)) {
             return false;
         }
+        if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
+            mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
+                ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) {
             fm_markers.insert(mat.element_marker);
@@ -2658,6 +2818,7 @@ bool configure_cpu_mechanics_from_abi(
 
     // Attach spatially varying magnetic material fields (Ms, Ku1, Ku2, Kc1, easy_axis) from Context!
     SpatialMagneticFieldViews spatial_views{};
+    spatial_views.uniform_parent_ms = ctx.material_fields.material.saturation_magnetisation;
     if (!ctx.material_fields.Ms_field.empty()) {
         spatial_views.ms_node = ctx.material_fields.Ms_field.data();
         spatial_views.ms_node_len = static_cast<uint32_t>(ctx.material_fields.Ms_field.size());
@@ -2677,6 +2838,14 @@ bool configure_cpu_mechanics_from_abi(
     if (!ctx.material_fields.Kc1_field.empty()) {
         spatial_views.kc1_node = ctx.material_fields.Kc1_field.data();
         spatial_views.kc1_node_len = static_cast<uint32_t>(ctx.material_fields.Kc1_field.size());
+    }
+    if (!ctx.material_fields.Kc2_field.empty()) {
+        spatial_views.kc2_node = ctx.material_fields.Kc2_field.data();
+        spatial_views.kc2_node_len = static_cast<uint32_t>(ctx.material_fields.Kc2_field.size());
+    }
+    if (!ctx.material_fields.Kc3_field.empty()) {
+        spatial_views.kc3_node = ctx.material_fields.Kc3_field.data();
+        spatial_views.kc3_node_len = static_cast<uint32_t>(ctx.material_fields.Kc3_field.size());
     }
     if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
         ctx.anisotropy.uniaxial_axis_x_field.size() == ctx.anisotropy.uniaxial_axis_y_field.size() &&
@@ -2769,27 +2938,7 @@ bool configure_cpu_mechanics_from_abi(
 
     // Configure displacement-form ADE-CFS-PML if any PML BC is present.
     AdeCfsPmlConfig pml_cfg{};
-    double max_c_l = 0.0;
-    for (const auto &m : rt->materials) {
-        max_c_l = std::max(max_c_l, m.c_l_m_s);
-    }
-    for (const auto &bc : bc_vec) {
-        if (bc.bc_kind == kFemMechBcAdeCfsPml) {
-            pml_cfg.enabled = true;
-            pml_cfg.face_mask |= (bc.facet_marker & 0x7fu);
-            const double w = (bc.pml_width_m > 0.0) ? bc.pml_width_m : 10e-9;
-            pml_cfg.thickness_m = std::max(pml_cfg.thickness_m, w);
-            const double r0 = (bc.pml_target_reflection > 0.0 && bc.pml_target_reflection < 1.0)
-                ? bc.pml_target_reflection
-                : 1e-6;
-            const double d_max = 4.0 * std::max(max_c_l, 1000.0) * (-std::log(r0)) / (2.0 * w);
-            pml_cfg.d_max_per_s = std::max(pml_cfg.d_max_per_s, d_max);
-            pml_cfg.kappa_max = 1.0;
-            pml_cfg.alpha_cfs_max_per_s = std::max(
-                pml_cfg.alpha_cfs_max_per_s,
-                (bc.pml_f0_hz > 0.0) ? (2.0 * kPi * bc.pml_f0_hz) : (0.05 * d_max));
-        }
-    }
+    if (!resolve_ade_cfs_pml(rt->mesh_space, rt->materials, bc_vec, pml_cfg, error)) return false;
     if (!rt->pml_state.initialize(rt->mesh_space, rt->operators, pml_cfg, error)) {
         return false;
     }
@@ -4580,6 +4729,7 @@ bool probe_hpc_parmetis_ncon3_yig_ggg_airbox(std::string &out_json, std::string 
     oss << std::setprecision(16)
         << "{"
         << "\"ok\":true,"
+        << "\"case\":\"parmetis_ncon3_yig_ggg_airbox\","
         << "\"mpi_size\":" << pres.mpi_size << ","
         << "\"ncon\":" << pres.ncon << ","
         << "\"interface_adjwgt\":" << pres.interface_adjwgt << ","
@@ -4604,6 +4754,80 @@ bool probe_hpc_parmetis_ncon3_yig_ggg_airbox(std::string &out_json, std::string 
     return true;
 #endif
 }
+
+#ifdef MFEM_USE_MPI
+// The global true-DOF numbers change with the partition. Bind each P1 owner
+// to the same parent vertex and Cartesian component on every communicator.
+struct MumpsProbeDisplacement {
+    std::vector<uint32_t> parent_ids;
+    std::vector<int> owned_dofs;
+    std::vector<double> values;
+};
+
+static bool collect_mumps_probe_displacement(
+    const FemMeshRuntimeState &parent, mfem::ParFiniteElementSpace &fes,
+    const mfem::HypreParVector &solution, MumpsProbeDisplacement &out, std::string &error
+) {
+    std::set<uint32_t> active;
+    for (uint32_t e = 0; e < parent.n_elements; ++e) {
+        if (parent.cell_markers[e] == 1u || parent.cell_markers[e] == 2u) {
+            active.insert(parent.cell_nodes.begin() + parent.cell_offsets[e],
+                          parent.cell_nodes.begin() + parent.cell_offsets[e + 1]);
+        }
+    }
+    out.parent_ids.assign(active.begin(), active.end());
+    const int size = static_cast<int>(3 * active.size()); // fixed 6 x 4 x 3 probe
+    int local_ok = size == fes.GlobalTrueVSize() && solution.Size() == fes.GetTrueVSize();
+    std::map<std::array<double, 3>, size_t> by_point;
+    for (size_t i = 0; i < out.parent_ids.size(); ++i) {
+        const double *p = &parent.nodes_xyz[3u * out.parent_ids[i]];
+        if (!by_point.emplace(std::array<double, 3>{p[0], p[1], p[2]}, i).second) local_ok = 0;
+    }
+    std::vector<int> hits(size, 0), seen(solution.Size(), 0);
+    out.values.assign(size, 0.0);
+    mfem::Array<int> scalar;
+    const auto &mesh = *fes.GetParMesh();
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        const auto *p = mesh.GetVertex(v);
+        const auto slot = by_point.find({p[0], p[1], p[2]});
+        fes.GetVertexDofs(v, scalar);
+        if (slot == by_point.end() || scalar.Size() != 1 || scalar[0] < 0) {
+            local_ok = 0;
+            continue;
+        }
+        for (int d = 0; d < 3; ++d) {
+            const int tdof = fes.GetLocalTDofNumber(fes.DofToVDof(scalar[0], d));
+            if (tdof < 0) continue; // a different rank owns this component
+            if (tdof >= solution.Size() || !std::isfinite(solution(tdof))) {
+                local_ok = 0;
+                continue;
+            }
+            const size_t j = 3 * slot->second + d;
+            ++seen[tdof];
+            ++hits[j];
+            out.values[j] = solution(tdof);
+        }
+    }
+    const int owned = static_cast<int>(std::count(seen.begin(), seen.end(), 1));
+    if (owned != solution.Size()) local_ok = 0;
+    const MPI_Comm comm = fes.GetComm();
+    int all_ok;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!all_ok) {
+        error = "MUMPS probe could not map every owned P1 displacement DOF to a unique parent vertex";
+        return false;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, hits.data(), size, MPI_INT, MPI_SUM, comm);
+    if (std::count(hits.begin(), hits.end(), 1) != size) {
+        error = "MUMPS probe displacement has missing or multiply owned global DOFs";
+        return false;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, out.values.data(), size, MPI_DOUBLE, MPI_SUM, comm);
+    out.owned_dofs.resize(fes.GetNRanks());
+    MPI_Allgather(&owned, 1, MPI_INT, out.owned_dofs.data(), 1, MPI_INT, comm);
+    return true;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Task 12 HPC Probe 4: Distributed MpiMumpsElasticSolver (BLR + Exact Sylvester Inertia)
@@ -4749,6 +4973,8 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
     MumpsSolveDiagnostics diag_qs{};
     if (!mumps_qs.solve_hypre_par_vector(*K_clamped, b_clamped, u_qs_mumps, diag_qs, error)) return false;
 
+    MumpsProbeDisplacement displacement;
+    if (!collect_mumps_probe_displacement(parent_st, par_fespace, u_qs_mumps, displacement, error)) return false;
     const double u_qs_l2 = par_vec_norm(u_qs_mumps);
     mfem::HypreParVector ku_qs(*b_free);
     K_clamped->Mult(u_qs_mumps, ku_qs);
@@ -5061,9 +5287,10 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
     }
 
     std::ostringstream oss;
-    oss << std::setprecision(16)
+    oss << std::setprecision(std::numeric_limits<double>::max_digits10)
         << "{"
         << "\"ok\":true,"
+        << "\"case\":\"mpi_mumps_blr_and_inertia_and_hypre_amg\","
         << "\"mpi_size\":" << mpi_size << ","
         << "\"global_ndofs\":" << global_ndofs << ","
         << "\"mumps_blr_icntl28\":" << mumps_qs.applied_icntl28() << ","
@@ -5074,6 +5301,28 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
         << "\"mumps_blr_force_balance_rel\":" << diag_qs.force_balance_rel << ","
         << "\"mumps_blr_u_l2_norm\":" << u_qs_l2 << ","
         << "\"mumps_blr_elastic_energy_j\":" << e_el_qs << ","
+        << "\"mumps_blr_displacement\":{\"layout\":\"parent_vertex_id_ascending_xyz\",\"unit\":\"m\",";
+    auto write_array = [&](const char *name, const auto &v) {
+        oss << "\"" << name << "\":[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) oss << ",";
+            oss << v[i];
+        }
+        oss << "]";
+    };
+    write_array("parent_vertex_ids", displacement.parent_ids);
+    oss << ",";
+    std::vector<double> parent_xyz;
+    for (const uint32_t v : displacement.parent_ids) {
+        const auto first = parent_st.nodes_xyz.begin() + 3u * v;
+        parent_xyz.insert(parent_xyz.end(), first, first + 3);
+    }
+    write_array("xyz_m", parent_xyz);
+    oss << ",";
+    write_array("owned_dofs_per_rank", displacement.owned_dofs);
+    oss << ",";
+    write_array("values_m", displacement.values);
+    oss << "},"
         << "\"mumps_blr_probe_u\":[";
     for (int k = 0; k < 9; ++k) {
         if (k > 0) oss << ",";

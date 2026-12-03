@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { VISUALIZATION_STATE_PATH } from "@/kernel/api/apiPaths";
 import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStore";
 import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
-import { fieldMapViewCommands } from "./fieldMapViewCommands";
+import { fieldMapActive, fieldMapViewCommands } from "./fieldMapViewCommands";
 
 async function run(id: string, component: string, vectors = false) {
   const queuePatch = vi.fn();
@@ -77,6 +77,42 @@ describe("field-map tensor shortcuts", () => {
     for (const request of [meta, scalar, emptyMask]) {
       expect(request).toHaveBeenCalledWith("m", { kind: "default" }, expect.objectContaining(window), undefined);
     }
+  });
+
+  it("treats field-map as active when mounted as primary or split companion", () => {
+    expect(
+      fieldMapActive({
+        layout: {
+          get: () => ({
+            activeViewportMainModuleId: "field-map",
+            viewportCompanion: null,
+          }),
+        } as never,
+        source: "test",
+      }),
+    ).toBe(true);
+    expect(
+      fieldMapActive({
+        layout: {
+          get: () => ({
+            activeViewportMainModuleId: "viewport-3d",
+            viewportCompanion: { moduleId: "field-map", placement: "beside" },
+          }),
+        } as never,
+        source: "test",
+      }),
+    ).toBe(true);
+    expect(
+      fieldMapActive({
+        layout: {
+          get: () => ({
+            activeViewportMainModuleId: "viewport-3d",
+            viewportCompanion: { moduleId: "script-editor", placement: "beside" },
+          }),
+        } as never,
+        source: "test",
+      }),
+    ).toBe(false);
   });
 
   it("targets the active field_overlays layer for component shortcuts and CSV export (2D-06)", async () => {

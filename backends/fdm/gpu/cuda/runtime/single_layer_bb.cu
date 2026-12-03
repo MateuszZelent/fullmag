@@ -1,3 +1,4 @@
+#include "../interactions/prescribed_mel.cuh"
 /*
  * single_layer_bb.cu — Device-resident single-layer projected-gradient
  * Barzilai-Borwein (PG-BB) vector algebra and fused scalar reductions.
@@ -270,6 +271,7 @@ struct SingleLayerBbMetricsParams {
     int has_rotated_interfacial_dmi;
     int has_bulk_dmi;
     int has_magnetoelastic;
+    DevicePrescribedMagneticEnergy prescribed;
     int has_volume_fraction;
     int has_history;
     double Ms;
@@ -736,7 +738,8 @@ __global__ void evaluate_metrics_kernel(
 
         // [6] Magnetoelastic energy.
         if (p.has_magnetoelastic) {
-            const double density =
+            const double density = p.prescribed.coefficients ?
+                prescribed_mel_density(p.prescribed, idx, m.x, m.y, m.z) :
                 p.mel_b1 * (m.x * m.x * p.e11 + m.y * m.y * p.e22 + m.z * m.z * p.e33) +
                 2.0 * p.mel_b2 * (m.x * m.y * p.e12 + m.x * m.z * p.e13 + m.y * m.z * p.e23);
             v[6] += vol_i * density;
@@ -1006,6 +1009,7 @@ SingleLayerBbMetricsParams make_metrics_params(Context &ctx) {
     p.D_interfacial = ctx.D_interfacial;
     p.D_rotated_interfacial = ctx.D_rotated_interfacial;
     p.D_bulk = ctx.D_bulk;
+    p.prescribed = ctx.prescribed_mel;
     p.mel_b1 = ctx.mel_b1;
     p.mel_b2 = ctx.mel_b2;
     p.e11 = ctx.mel_strain[0];

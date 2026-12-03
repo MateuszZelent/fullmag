@@ -1,12 +1,18 @@
 import type {
-  JsonObject,
-  JsonValue,
-  MaterialPropertiesResource,
+  MaterialAnisotropyReference,
+  MaterialClass,
+  MaterialElasticSymmetry,
+  MaterialMagnetoelasticKind,
   MaterialReferenceResource,
   MaterialResource,
   SceneResource,
 } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { resolveMaterialClass } from "@/shared/domain/material/materialLibrary";
+import {
+  isElasticSolidRole,
+  isMagneticRole,
+} from "@/shared/domain/physics/objectMagneticModel";
 
 import {
   ELECTRON_GAMMA_PER_G,
@@ -19,184 +25,50 @@ import {
   MaterialAssignmentAfterCreateError,
   normalizeMaterialRef,
 } from "../../../panels/ObjectMaterialPanelModel";
+import type {
+  RevisionConflictState,
+  UnifiedObjectMaterialDraft,
+} from "./materialDraftTypes";
+import {
+  asRecord,
+  buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildConstitutiveMergePatch,
+  computeEffectiveC11Pa,
+  computeLongitudinalWaveSpeedMetersPerSec,
+  finiteNumberOrNull,
+  firstFiniteNumber,
+  normalizeAnisotropyReference,
+  normalizeElasticSymmetry,
+  normalizeMagnetoelasticKind,
+  resolveDraftMaterialClass,
+  resolveMaterialPropertiesFromDraft,
+  validateBornCubicStability,
+  validateDraftBornStability,
+  youngsAndPoissonFromLame,
+} from "./materialMechanicsHelpers";
+import {
+  type BuiltInReferenceMaterial,
+  REFERENCE_MATERIALS_CATALOG,
+} from "./materialReferenceCatalog";
 
-/* ── Curated 9-Material Built-In Reference Catalog (Volume III §3.2) ── */
+export {
+  buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildConstitutiveMergePatch,
+  type BuiltInReferenceMaterial,
+  computeEffectiveC11Pa,
+  computeLongitudinalWaveSpeedMetersPerSec,
+  REFERENCE_MATERIALS_CATALOG,
+  resolveDraftMaterialClass,
+  resolveMaterialPropertiesFromDraft,
+  type RevisionConflictState,
+  type UnifiedObjectMaterialDraft,
+  validateBornCubicStability,
+  validateDraftBornStability,
+};
 
-export interface BuiltInReferenceMaterial {
-  readonly id: string;
-  readonly name: string;
-  readonly category: "Ferromagnets & Ferrimagnets" | "Non-magnetic Conductors";
-  readonly ms: number;
-  readonly aex: number;
-  readonly alpha: number;
-  readonly landeG: number;
-  readonly ku1: number;
-  readonly ku2: number;
-  readonly kc1: number;
-  readonly kc2: number;
-  readonly dind: number;
-  readonly dbulk: number;
-  readonly sigma: number;
-  readonly density: number;
-}
-
-export const REFERENCE_MATERIALS_CATALOG: readonly BuiltInReferenceMaterial[] = [
-  {
-    id: "preset-permalloy",
-    name: "Permalloy (Ni80Fe20)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 8.0e5,
-    aex: 13e-12,
-    alpha: 0.008,
-    landeG: 2.1,
-    ku1: 0,
-    ku2: 0,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 6.25e6,
-    density: 8700,
-  },
-  {
-    id: "preset-cofeb",
-    name: "CoFeB (Co20Fe60B20)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 1.15e6,
-    aex: 19e-12,
-    alpha: 0.004,
-    landeG: 2.09,
-    ku1: 8.5e5,
-    ku2: 0,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 0.8e6,
-    density: 8200,
-  },
-  {
-    id: "preset-yig",
-    name: "YIG (Y3Fe5O12)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 1.4e5,
-    aex: 3.7e-12,
-    alpha: 0.0001,
-    landeG: 2.0,
-    ku1: 0,
-    ku2: 0,
-    kc1: -610,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 0,
-    density: 5170,
-  },
-  {
-    id: "preset-iron",
-    name: "Iron (bcc Fe)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 1.71e6,
-    aex: 21e-12,
-    alpha: 0.002,
-    landeG: 2.09,
-    ku1: 0,
-    ku2: 0,
-    kc1: 4.8e4,
-    kc2: 5.0e3,
-    dind: 0,
-    dbulk: 0,
-    sigma: 1.0e7,
-    density: 7874,
-  },
-  {
-    id: "preset-cobalt",
-    name: "Cobalt (hcp Co)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 1.42e6,
-    aex: 30e-12,
-    alpha: 0.01,
-    landeG: 2.18,
-    ku1: 4.5e5,
-    ku2: 1.5e5,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 1.6e7,
-    density: 8900,
-  },
-  {
-    id: "preset-nickel",
-    name: "Nickel (fcc Ni)",
-    category: "Ferromagnets & Ferrimagnets",
-    ms: 4.84e5,
-    aex: 8.6e-12,
-    alpha: 0.025,
-    landeG: 2.21,
-    ku1: 0,
-    ku2: 0,
-    kc1: -5.7e3,
-    kc2: -2.3e3,
-    dind: 0,
-    dbulk: 0,
-    sigma: 1.43e7,
-    density: 8908,
-  },
-  {
-    id: "preset-platinum",
-    name: "Platinum (Pt)",
-    category: "Non-magnetic Conductors",
-    ms: 0,
-    aex: 0,
-    alpha: 0,
-    landeG: 2.0,
-    ku1: 0,
-    ku2: 0,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 9.4e6,
-    density: 21450,
-  },
-  {
-    id: "preset-beta-tantalum",
-    name: "\u03b2-Tantalum (\u03b2-Ta)",
-    category: "Non-magnetic Conductors",
-    ms: 0,
-    aex: 0,
-    alpha: 0,
-    landeG: 2.0,
-    ku1: 0,
-    ku2: 0,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 0.53e6,
-    density: 16690,
-  },
-  {
-    id: "preset-copper",
-    name: "Copper (Cu)",
-    category: "Non-magnetic Conductors",
-    ms: 0,
-    aex: 0,
-    alpha: 0,
-    landeG: 2.0,
-    ku1: 0,
-    ku2: 0,
-    kc1: 0,
-    kc2: 0,
-    dind: 0,
-    dbulk: 0,
-    sigma: 5.96e7,
-    density: 8960,
-  },
-];
-
-/* ── Pure Physics & Validation Helpers (Exported for Unit Tests) ── */
+/* ── Pure Magnetic Physics & Validation Helpers (Exported for Unit Tests) ── */
 
 export function computeExchangeLengthMeters(ms: number, aex: number): number | null {
   if (!Number.isFinite(ms) || !Number.isFinite(aex) || ms <= 0 || aex <= 0) {
@@ -243,10 +115,6 @@ export function classifyUniaxialAnisotropyRegime(
   if (Math.abs(ku1) < 1e-12 && Math.abs(ku2) < 1e-12) {
     return { label: "Isotropic (Ku1 = Ku2 = 0)", coneAngleDeg: null };
   }
-  // Cosine convention (docs/physics/fem_anisotropy_uniaxial.md):
-  // E(θ) = -Ku1 cos²θ - Ku2 cos⁴θ = -Ku1 c² - Ku2 c⁴, c = m·u ∈ [0, 1].
-  // Stationary point: dE/d(c²) = -Ku1 - 2 Ku2 c² = 0 => c² = -Ku1 / (2 Ku2),
-  // local minimum requires d²E/d(c²)² = -2 Ku2 > 0 <=> Ku2 < 0.
   if (ku2 < 0) {
     const cosSq = -ku1 / (2 * ku2);
     if (cosSq > 0 && cosSq < 1) {
@@ -257,7 +125,6 @@ export function classifyUniaxialAnisotropyRegime(
       };
     }
   }
-  // Compare boundary energies E(c²=0) = 0 vs E(c²=1) = -(Ku1 + Ku2).
   const boundarySum = ku1 + ku2;
   if (boundarySum > 1e-12) {
     return { label: "Easy axis", coneAngleDeg: null };
@@ -316,254 +183,7 @@ export function orthogonalizeAxisGramSchmidt(
   return normalizeVector3(proj, [0, 1, 0]);
 }
 
-export function validateBornCubicStability(
-  c11: number,
-  c12: number,
-  c44: number,
-): string | null {
-  if (!Number.isFinite(c11) || c11 <= 0) {
-    return "Born stability requires C11 > 0.";
-  }
-  if (!Number.isFinite(c44) || c44 <= 0) {
-    return "Born stability requires shear modulus C44 > 0.";
-  }
-  if (!Number.isFinite(c12) || c11 - c12 <= 0) {
-    return "Born tetragonal shear stability requires C11 - C12 > 0.";
-  }
-  if (c11 + 2 * c12 <= 0) {
-    return "Born bulk modulus stability requires C11 + 2\u00b7C12 > 0.";
-  }
-  return null;
-}
-
-/* ── Unified Material Draft Model ── */
-
-export interface UnifiedObjectMaterialDraft {
-  objectId: string;
-  objectName: string;
-  exists: boolean;
-  isMagneticBody: boolean;
-  materialId: string | null;
-  newMaterialId: string;
-  materialName: string;
-  pendingNewMaterial: boolean;
-  sharedWithObjects: readonly string[];
-  // Intrinsic magnetic & LLG (with nullable presence flags)
-  msSet: boolean;
-  ms: number;
-  aexSet: boolean;
-  aex: number;
-  alpha: number;
-  gamma: number;
-  landeG: number;
-  // Uniaxial anisotropy (with P0 Ku2!)
-  uniaxialEnabled: boolean;
-  ku1: number;
-  ku2: number;
-  uniaxialAxis: readonly [number, number, number];
-  // Cubic anisotropy
-  cubicEnabled: boolean;
-  kc1: number;
-  kc2: number;
-  kc3: number;
-  cubicAxis1: readonly [number, number, number];
-  cubicAxis2: readonly [number, number, number];
-  // Chiral DMI (with explicit 0 vs unset null presence flags)
-  dindSet: boolean;
-  dind: number;
-  dbulkSet: boolean;
-  dbulk: number;
-  // Electrical, mechanical & magnetoelastic
-  sigma: number;
-  density: number;
-  magnetoelasticEnabled: boolean;
-  b1: number;
-  b2: number;
-  c11: number;
-  c12: number;
-  c44: number;
-  // Explicit opt-in physics module activation on Apply (default false, ADR 0086)
-  activateRequiredPhysics: boolean;
-}
-
-export interface RevisionConflictState {
-  readonly message: string;
-  readonly conflictedRevision: number | null;
-  readonly pendingAssignmentError: MaterialAssignmentAfterCreateError | null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function finiteNumberOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function firstFiniteNumber(
-  candidates: readonly unknown[],
-  predicate?: (n: number) => boolean,
-): number | null {
-  for (const candidate of candidates) {
-    const n = finiteNumberOrNull(candidate);
-    if (n !== null && (!predicate || predicate(n))) {
-      return n;
-    }
-  }
-  return null;
-}
-
-function resolveOptionalParam(
-  value: number,
-  prevValue: number,
-  isSet: boolean,
-  wasSet: boolean,
-): number | null {
-  if (!isSet && wasSet) return null;
-  if (isSet) return value;
-  if (value !== prevValue) return value;
-  return null;
-}
-
-export function resolveMaterialPropertiesFromDraft(
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    "msSet" | "ms" | "aexSet" | "aex" | "alpha" | "dindSet" | "dind" | "dbulkSet" | "dbulk"
-  >,
-  prev?: Pick<
-    UnifiedObjectMaterialDraft,
-    "msSet" | "ms" | "aexSet" | "aex" | "alpha" | "dindSet" | "dind" | "dbulkSet" | "dbulk"
-  >,
-): MaterialPropertiesResource {
-  const rawMs = resolveOptionalParam(
-    draft.ms,
-    prev?.ms ?? draft.ms,
-    draft.msSet,
-    prev?.msSet ?? draft.msSet,
-  );
-  const rawAex = resolveOptionalParam(
-    draft.aex,
-    prev?.aex ?? draft.aex,
-    draft.aexSet,
-    prev?.aexSet ?? draft.aexSet,
-  );
-  const rawDind = resolveOptionalParam(
-    draft.dind,
-    prev?.dind ?? draft.dind,
-    draft.dindSet,
-    prev?.dindSet ?? draft.dindSet,
-  );
-  const rawDbulk = resolveOptionalParam(
-    draft.dbulk,
-    prev?.dbulk ?? draft.dbulk,
-    draft.dbulkSet,
-    prev?.dbulkSet ?? draft.dbulkSet,
-  );
-  return {
-    Ms: rawMs !== null && rawMs > 0 ? rawMs : null,
-    Aex: rawAex !== null && rawAex >= 0 ? rawAex : null,
-    alpha: draft.alpha,
-    Dind: rawDind,
-    Dbulk: rawDbulk,
-  };
-}
-
-export function buildConstitutiveMergePatch(
-  constitutiveKey: string,
-  draft: Pick<
-    UnifiedObjectMaterialDraft,
-    | "objectId"
-    | "isMagneticBody"
-    | "gamma"
-    | "landeG"
-    | "sigma"
-    | "density"
-    | "magnetoelasticEnabled"
-    | "b1"
-    | "b2"
-    | "c11"
-    | "c12"
-    | "c44"
-  >,
-  currentTransports?: SceneResource["current_transports"],
-  syncTransportSigma = false,
-): JsonObject {
-  let updatedCurrentTransports: SceneResource["current_transports"] | undefined;
-  if (
-    syncTransportSigma &&
-    Array.isArray(currentTransports) &&
-    currentTransports.length > 0 &&
-    draft.objectId
-  ) {
-    let touched = false;
-    const mapped = currentTransports.map((entry) => {
-      const rec = asRecord(entry);
-      const mats = Array.isArray(rec?.materials) ? rec.materials : null;
-      if (!rec || !mats) return entry;
-      let entryTouched = false;
-      const nextMats = mats.map((assignment) => {
-        const assignRec = asRecord(assignment);
-        const regionRec = asRecord(assignRec?.region);
-        const matRec = asRecord(assignRec?.material);
-        if (
-          regionRec?.object_id === draft.objectId &&
-          !regionRec.region_id &&
-          matRec &&
-          typeof matRec.sigma_Spm === "number"
-        ) {
-          entryTouched = true;
-          touched = true;
-          return {
-            ...assignRec,
-            material: {
-              ...matRec,
-              sigma_Spm: draft.sigma,
-            },
-          };
-        }
-        return assignment;
-      });
-      return entryTouched ? ({ ...rec, materials: nextMats } as typeof entry) : entry;
-    });
-    if (touched) {
-      updatedCurrentTransports = mapped;
-    }
-  }
-
-  const mergePatch: JsonObject = {
-    study: {
-      ...(draft.isMagneticBody && Number.isFinite(draft.gamma) && draft.gamma > 0
-        ? { solver: { gamma: String(draft.gamma) } }
-        : {}),
-      visualization_hint: {
-        material_constitutive: {
-          [constitutiveKey]: {
-            gamma: draft.gamma,
-            lande_g: draft.landeG,
-            conductivity: draft.sigma,
-            density: draft.density,
-            magnetoelastic: {
-              enabled: draft.magnetoelasticEnabled,
-              b1: draft.b1,
-              b2: draft.b2,
-              c11: draft.c11,
-              c12: draft.c12,
-              c44: draft.c44,
-            },
-          },
-        },
-      },
-    },
-  };
-  if (updatedCurrentTransports) {
-    mergePatch.current_transports = JSON.parse(
-      JSON.stringify(updatedCurrentTransports),
-    ) as JsonValue;
-  }
-  return mergePatch;
-}
+/* ── Draft Hydration & Formatting Helpers ── */
 
 function readInteractionEntry(
   sceneObj: SceneObject | undefined,
@@ -680,11 +300,8 @@ export function buildBaselineMaterialDraft(
 ): UnifiedObjectMaterialDraft {
   const sceneObj = scene?.objects?.find((o) => o.id === objectId);
   const role = sceneObj?.role?.trim().toLowerCase() ?? "magnet";
-  const isMagneticBody =
-    role !== "conductor" &&
-    role !== "auxiliary" &&
-    role !== "spacer_dielectric" &&
-    role !== "antenna";
+  const isElasticSolidBody = isElasticSolidRole(role);
+  const isMagneticBody = isMagneticRole(role);
   const matId = normalizeMaterialRef(sceneObj?.material_ref ?? "");
   const sceneMat = matId ? scene?.materials?.find((m) => m.id === matId) : undefined;
   const sceneRevision = scene?.revision ?? 0;
@@ -715,17 +332,33 @@ export function buildBaselineMaterialDraft(
     Boolean(authoritativeUniaxial) &&
     ((authoritativeUniaxial?.scene_revision ?? 0) >= sceneRevision || !stackUniaxial) &&
     (authoritativeUniaxial?.present || !stackUniaxial);
-  const uniaxial = useAuthUniaxial && authoritativeUniaxial
-    ? authoritativeUniaxial.present
-      ? {
-          enabled: authoritativeUniaxial.enabled,
-          params: authoritativeUniaxial.params,
-        }
-      : null
-    : stackUniaxial;
+  const uniaxial =
+    useAuthUniaxial && authoritativeUniaxial
+      ? authoritativeUniaxial.present
+        ? {
+            enabled: authoritativeUniaxial.enabled,
+            params: authoritativeUniaxial.params,
+          }
+        : null
+      : stackUniaxial;
   const cubic = readInteractionEntry(sceneObj, "cubic_anisotropy");
+  const stackElasticity = readInteractionEntry(sceneObj, "elasticity");
   const stackMagneto = readInteractionEntry(sceneObj, "magnetoelastic");
 
+  // Hydration priority 1: canonical scene.elasticity_modules & scene.magnetoelastic_modules
+  const canonicalElModule =
+    (scene?.elasticity_modules ?? [])
+      .map(asRecord)
+      .find((m) => m?.object_id === objectId) ?? null;
+  const canonicalElStiffness = asRecord(canonicalElModule?.stiffness);
+  const canonicalElDamping = asRecord(canonicalElModule?.damping);
+  const canonicalMelModule =
+    (scene?.magnetoelastic_modules ?? [])
+      .map(asRecord)
+      .find((m) => m?.object_id === objectId) ?? null;
+  const canonicalMelLaw = asRecord(canonicalMelModule?.law);
+
+  // Hydration priority 3: legacy visualization_hint.material_constitutive
   const studyRec = asRecord(scene?.study);
   const constitutiveMap = asRecord(asRecord(studyRec?.visualization_hint)?.material_constitutive);
   const matConstitutive =
@@ -765,27 +398,141 @@ export function buildBaselineMaterialDraft(
         transportSigma,
       ],
       (n) => n >= 0,
-    ) ?? 6.25e6;
+    ) ?? (isElasticSolidBody ? 0 : 6.25e6);
 
   const density =
-    firstFiniteNumber([matConstitutive?.density, props.density], (n) => n >= 0) ?? 8700;
+    firstFiniteNumber(
+      [
+        canonicalElModule?.density_kg_m3,
+        props.density_kg_m3,
+        matConstitutive?.density,
+        props.density,
+      ],
+      (n) => n > 0,
+    ) ?? (isElasticSolidBody ? 7080 : 8700);
 
-  const magnetoelasticEnabled =
-    typeof matMagneto?.enabled === "boolean"
-      ? matMagneto.enabled
-      : typeof props.magnetoelastic_enabled === "boolean"
-        ? props.magnetoelastic_enabled
-        : Boolean(stackMagneto?.enabled);
+  const elasticSymmetry: MaterialElasticSymmetry =
+    normalizeElasticSymmetry(canonicalElStiffness?.symmetry) ??
+    normalizeElasticSymmetry(props.elastic_symmetry) ??
+    "cubic";
 
-  const b1 = firstFiniteNumber([matMagneto?.b1, props.b1, stackMagneto?.params.b1]) ?? -12.5e6;
-  const b2 = firstFiniteNumber([matMagneto?.b2, props.b2, stackMagneto?.params.b2]) ?? -4.3e6;
+  const lameRecovered = youngsAndPoissonFromLame(
+    finiteNumberOrNull(canonicalElStiffness?.lambda_pa),
+    finiteNumberOrNull(canonicalElStiffness?.mu_pa),
+  );
+  const youngsModulusPa =
+    firstFiniteNumber([lameRecovered?.E, props.youngs_modulus_pa], (n) => n > 0) ??
+    (isElasticSolidBody ? 73e9 : 200e9);
+  const poissonsRatio =
+    firstFiniteNumber([lameRecovered?.nu, props.poissons_ratio], (n) => n > -1 && n < 0.5) ??
+    (isElasticSolidBody ? 0.17 : 0.3);
+
   const c11 =
-    firstFiniteNumber([matMagneto?.c11, props.c11, stackMagneto?.params.c11], (n) => n > 0) ??
-    210e9;
-  const c12 = firstFiniteNumber([matMagneto?.c12, props.c12, stackMagneto?.params.c12]) ?? 130e9;
+    firstFiniteNumber(
+      [
+        canonicalElStiffness?.c11_pa,
+        props.c11_pa,
+        matMagneto?.c11,
+        props.c11,
+        stackMagneto?.params.c11,
+      ],
+      (n) => n > 0,
+    ) ?? (isElasticSolidBody ? 285.7e9 : 210e9);
+  const c12 =
+    firstFiniteNumber([
+      canonicalElStiffness?.c12_pa,
+      props.c12_pa,
+      matMagneto?.c12,
+      props.c12,
+      stackMagneto?.params.c12,
+    ]) ?? (isElasticSolidBody ? 114.9e9 : 130e9);
   const c44 =
-    firstFiniteNumber([matMagneto?.c44, props.c44, stackMagneto?.params.c44], (n) => n > 0) ??
-    80e9;
+    firstFiniteNumber(
+      [
+        canonicalElStiffness?.c44_pa,
+        props.c44_pa,
+        matMagneto?.c44,
+        props.c44,
+        stackMagneto?.params.c44,
+      ],
+      (n) => n > 0,
+    ) ?? (isElasticSolidBody ? 90.2e9 : 80e9);
+  const c13 = firstFiniteNumber([canonicalElStiffness?.c13_pa, props.c13_pa]) ?? 75e9;
+  const c33 =
+    firstFiniteNumber([canonicalElStiffness?.c33_pa, props.c33_pa], (n) => n > 0) ?? 245e9;
+  const c14 = firstFiniteNumber([canonicalElStiffness?.c14_pa, props.c14_pa]) ?? 9e9;
+
+  const mechanicalDampingEta =
+    firstFiniteNumber(
+      [
+        canonicalElDamping?.kind === "mass_proportional" ||
+        canonicalElDamping?.kind === "combined"
+          ? canonicalElDamping.eta_m_per_s
+          : null,
+        props.mechanical_damping_eta_m_per_s,
+      ],
+      (n) => n >= 0,
+    ) ?? 0;
+
+  const magnetoelasticEnabled = isMagneticBody
+    ? Boolean(canonicalMelModule) ||
+      (typeof matMagneto?.enabled === "boolean"
+        ? matMagneto.enabled
+        : typeof props.magnetoelastic_enabled === "boolean"
+          ? props.magnetoelastic_enabled
+          : Boolean(stackMagneto?.enabled))
+    : false;
+
+  const elasticityEnabled =
+    isElasticSolidBody ||
+    Boolean(canonicalElModule) ||
+    Boolean(stackElasticity?.enabled) ||
+    magnetoelasticEnabled;
+
+  const magnetoelasticKind: MaterialMagnetoelasticKind =
+    normalizeMagnetoelasticKind(canonicalMelLaw?.kind) ??
+    normalizeMagnetoelasticKind(props.magnetoelastic_kind) ??
+    "cubic";
+
+  const lambdaS = firstFiniteNumber([canonicalMelLaw?.lambda_s, props.lambda_s]) ?? 1.0e-6;
+  const b1 =
+    firstFiniteNumber([
+      canonicalMelLaw?.b1,
+      canonicalMelLaw?.b1_pa,
+      props.b1_j_m3,
+      matMagneto?.b1,
+      props.b1,
+      stackMagneto?.params.b1,
+    ]) ?? -12.5e6;
+  const b2 =
+    firstFiniteNumber([
+      canonicalMelLaw?.b2,
+      canonicalMelLaw?.b2_pa,
+      props.b2_j_m3,
+      matMagneto?.b2,
+      props.b2,
+      stackMagneto?.params.b2,
+    ]) ?? -4.3e6;
+  const b3 = firstFiniteNumber([canonicalMelLaw?.b3_pa, props.b3_j_m3]) ?? 0;
+  const b4 = firstFiniteNumber([canonicalMelLaw?.b4_pa, props.b4_j_m3]) ?? 0;
+
+  const anisotropyReference: MaterialAnisotropyReference =
+    normalizeAnisotropyReference(canonicalMelModule?.anisotropy_reference) ??
+    normalizeAnisotropyReference(props.anisotropy_reference) ??
+    "stress_free";
+
+  const includeLatticeRotation =
+    typeof canonicalMelModule?.include_lattice_rotation === "boolean"
+      ? canonicalMelModule.include_lattice_rotation
+      : typeof props.include_lattice_rotation === "boolean"
+        ? props.include_lattice_rotation
+        : true;
+
+  const materialClass: MaterialClass = isElasticSolidBody
+    ? "elastic_solid"
+    : resolveMaterialClass(
+        preferAuthoritativeMat && authoritativeMaterial ? authoritativeMaterial : sceneMat,
+      );
 
   const ku1 = firstFiniteNumber([uniaxial?.params.ku1, props.Ku1]) ?? 0;
   const ku2 = firstFiniteNumber([uniaxial?.params.ku2, props.Ku2]) ?? 0;
@@ -815,6 +562,8 @@ export function buildBaselineMaterialDraft(
     objectName: objectDisplayName,
     exists: Boolean(sceneObj),
     isMagneticBody,
+    isElasticSolidBody,
+    materialClass,
     materialId: matId,
     newMaterialId: defaultNewId,
     materialName: resolvedMatName,
@@ -824,7 +573,7 @@ export function buildBaselineMaterialDraft(
     ms: explicitMs !== null && explicitMs > 0 ? explicitMs : isMagneticBody ? 8.0e5 : 0,
     aexSet,
     aex: explicitAex !== null && explicitAex >= 0 ? explicitAex : isMagneticBody ? 13e-12 : 0,
-    alpha: finiteNumberOrNull(props.alpha) ?? 0.008,
+    alpha: finiteNumberOrNull(props.alpha) ?? (isElasticSolidBody ? 0 : 0.008),
     gamma,
     landeG,
     uniaxialEnabled: Boolean(
@@ -845,12 +594,26 @@ export function buildBaselineMaterialDraft(
     dbulk: explicitDbulk ?? 0,
     sigma,
     density,
-    magnetoelasticEnabled,
-    b1,
-    b2,
+    elasticityEnabled,
+    elasticSymmetry,
+    youngsModulusPa,
+    poissonsRatio,
     c11,
     c12,
     c44,
+    c13,
+    c33,
+    c14,
+    mechanicalDampingEta,
+    magnetoelasticEnabled,
+    magnetoelasticKind,
+    lambdaS,
+    b1,
+    b2,
+    b3,
+    b4,
+    anisotropyReference,
+    includeLatticeRotation,
     activateRequiredPhysics: false,
   };
 }
@@ -884,10 +647,11 @@ export function formatReferencesSummary(
 ): string {
   if (!references || references.length === 0) return "None";
   return references
-    .map((ref) =>
-      [ref.label, ref.citation, ref.url]
-        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-        .join(" \u2014 ") || "Reference",
+    .map(
+      (ref) =>
+        [ref.label, ref.citation, ref.url]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join(" \u2014 ") || "Reference",
     )
     .join("; ");
 }

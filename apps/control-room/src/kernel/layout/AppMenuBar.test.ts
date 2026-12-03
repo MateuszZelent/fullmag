@@ -157,6 +157,17 @@ describe("app menu command model", () => {
     });
   });
 
+  it("exposes Script View from the Tools menu", () => {
+    const toolsMenu = MAIN_MENUS.find((menu) => menu.id === "tools");
+    const scriptViewItem = toolsMenu?.children?.find(
+      (item) => item.id === "workspace.script-view",
+    );
+
+    expect(scriptViewItem).toMatchObject({
+      label: "Script View",
+    });
+  });
+
   it("exposes Full Screen Mode as a checkable View menu command", () => {
     const viewMenu = MAIN_MENUS.find((menu) => menu.id === "view");
     const fullscreenItem = viewMenu?.children?.find(

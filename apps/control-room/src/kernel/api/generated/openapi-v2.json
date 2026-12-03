@@ -5201,6 +5201,74 @@
         ],
         "type": "string"
       },
+      "AttributeSpec": {
+        "description": "Specification for one mutable attribute on a Fullmag handle (e.g. `MagnetHandle.Ms`).",
+        "properties": {
+          "annotation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": "string"
+          },
+          "exclusive_min": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "max": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "quantity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene_field": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Author": {
         "properties": {
           "affiliation": {
@@ -5586,6 +5654,9 @@
                   "create_material"
                 ],
                 "type": "string"
+              },
+              "material_class": {
+                "$ref": "#/components/schemas/MaterialClass"
               },
               "material_id": {
                 "type": "string"
@@ -6580,6 +6651,24 @@
         ],
         "type": "object"
       },
+      "ByteRange": {
+        "description": "Half-open UTF-8 byte range `[start, end)` within a Python script source.",
+        "properties": {
+          "end": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
       "CapabilityMap": {
         "properties": {
           "active_lane": {
@@ -6626,6 +6715,16 @@
           "scalar_history": {
             "type": "boolean"
           },
+          "script_authoring": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ScriptAuthoringCapabilityMap"
+              }
+            ]
+          },
           "structured_grid": {
             "type": "boolean"
           },
@@ -6653,6 +6752,46 @@
           "preview_3d",
           "algorithms_available",
           "active_lane"
+        ],
+        "type": "object"
+      },
+      "CellSection": {
+        "description": "A Jupyter / VS Code `# %%` percent-cell section discovered in the script.",
+        "properties": {
+          "body_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "command_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end_line": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "header_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start_line": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "title",
+          "header_span",
+          "body_span",
+          "start_line",
+          "end_line",
+          "command_count"
         ],
         "type": "object"
       },
@@ -7594,6 +7733,60 @@
           "accepted",
           "command_id"
         ],
+        "type": "object"
+      },
+      "CommandSpec": {
+        "description": "Specification for one Fullmag Python DSL command (method or constructor).",
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "doc_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "param_groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "params": {
+            "items": {
+              "$ref": "#/components/schemas/ParamSpec"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "surface": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "CommandStatusResource": {
@@ -8681,6 +8874,71 @@
           }
         ]
       },
+      "ConstDefinition": {
+        "description": "A top-level constant assignment with its definition span and cross-file usage count.",
+        "properties": {
+          "def_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "line": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "name_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "numeric_value_si": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "usage_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "usage_spans": {
+            "items": {
+              "$ref": "#/components/schemas/ByteRange"
+            },
+            "type": "array"
+          },
+          "value_editability": {
+            "$ref": "#/components/schemas/EditabilityClass"
+          },
+          "value_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "value_text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "def_span",
+          "name_span",
+          "value_span",
+          "line",
+          "value_text",
+          "value_editability",
+          "usage_spans",
+          "usage_count"
+        ],
+        "type": "object"
+      },
+      "ConstEditStrategy": {
+        "description": "Strategy when an edit targets an Option-A `SingleConstRef` binding (`MS_PY = 800e3`).",
+        "enum": [
+          "protect",
+          "edit_definition",
+          "override_locally"
+        ],
+        "type": "string"
+      },
       "ConstraintActivationSchema": {
         "oneOf": [
           {
@@ -9494,6 +9752,119 @@
         ],
         "type": "object"
       },
+      "CursorContext": {
+        "description": "Resolved inspector context at the current cursor byte offset.",
+        "properties": {
+          "active_param": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attribute_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "callee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cell_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cell_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "const_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cursor_byte": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "editability": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EditabilityClass"
+              }
+            ]
+          },
+          "entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle_var": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CursorContextKind"
+          },
+          "parsed_args": {
+            "items": {
+              "$ref": "#/components/schemas/ParsedCallArg"
+            },
+            "type": "array"
+          },
+          "position": {
+            "$ref": "#/components/schemas/LineCol"
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          }
+        },
+        "required": [
+          "kind",
+          "cursor_byte",
+          "position",
+          "span"
+        ],
+        "type": "object"
+      },
+      "CursorContextKind": {
+        "description": "Five Dynamic Command Inspector contexts resolved from cursor position in the script.",
+        "enum": [
+          "command",
+          "incomplete",
+          "constant",
+          "cell",
+          "document"
+        ],
+        "type": "string"
+      },
       "DefaultPlanarOperatorState": {
         "oneOf": [
           {
@@ -9552,6 +9923,206 @@
         ],
         "type": "object"
       },
+      "DeleteEntityPreviewRequest": {
+        "properties": {
+          "entity_id": {
+            "type": "string"
+          },
+          "handle_var": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entity_id"
+        ],
+        "type": "object"
+      },
+      "DeleteImpactPreview": {
+        "description": "Complete impact preview returned before removing an entity from a script.",
+        "properties": {
+          "can_cascade_delete_cleanly": {
+            "description": "True when every discovered cross-reference has an auto-removable delete plan so\n`confirmed_cascade: true` can execute cleanly without leaving dangling references.",
+            "type": "boolean"
+          },
+          "entity_id": {
+            "type": "string"
+          },
+          "handle_var": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "impacted_surfaces": {
+            "items": {
+              "$ref": "#/components/schemas/DeleteReferenceSurface"
+            },
+            "type": "array"
+          },
+          "owned_statement_spans": {
+            "items": {
+              "$ref": "#/components/schemas/ByteRange"
+            },
+            "type": "array"
+          },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/DeleteReferenceHit"
+            },
+            "type": "array"
+          },
+          "safe_to_delete_without_cascade": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entity_id",
+          "owned_statement_spans",
+          "references",
+          "impacted_surfaces",
+          "safe_to_delete_without_cascade",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "DeleteReferenceHit": {
+        "description": "One cross-reference hit discovered on a delete surface.",
+        "properties": {
+          "auto_removable": {
+            "description": "True when this cross-reference is a standalone top-level declarative DSL statement\nthat can be removed cleanly as part of an explicit `confirmed_cascade: true` delete\nplan without leaving dangling variable references or deleting unrelated entities.",
+            "type": "boolean"
+          },
+          "blocks_auto_delete": {
+            "type": "boolean"
+          },
+          "callee_or_context": {
+            "type": "string"
+          },
+          "end": {
+            "$ref": "#/components/schemas/LineCol"
+          },
+          "matched_token": {
+            "type": "string"
+          },
+          "removal_span": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ByteRange",
+                "description": "Full-line deletion span for an auto-removable cascade hit (outside `owned_statement_spans`)."
+              }
+            ]
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "start": {
+            "$ref": "#/components/schemas/LineCol"
+          },
+          "surface": {
+            "$ref": "#/components/schemas/DeleteReferenceSurface"
+          }
+        },
+        "required": [
+          "surface",
+          "span",
+          "start",
+          "end",
+          "callee_or_context",
+          "matched_token",
+          "snippet",
+          "blocks_auto_delete"
+        ],
+        "type": "object"
+      },
+      "DeleteReferenceSurface": {
+        "description": "The 10 cross-reference surfaces scanned by [`scan_delete_references`].",
+        "enum": [
+          "couplings",
+          "drives",
+          "monitors",
+          "frozen_spins",
+          "transport_and_spin",
+          "antennas_and_leads",
+          "per_magnet_mesh_or_fdm",
+          "boundaries_and_mechanics",
+          "regions_and_handle_refs",
+          "loops_and_helpers"
+        ],
+        "type": "string"
+      },
+      "DetectedStyle": {
+        "description": "Formatting and naming conventions detected from the script for lossless patching\nand aligned `StatementIR` fragment rendering (`StyleHints`).",
+        "properties": {
+          "fm_alias": {
+            "type": "string"
+          },
+          "has_bom": {
+            "type": "boolean"
+          },
+          "indent_width": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line_ending": {
+            "$ref": "#/components/schemas/LineEnding"
+          },
+          "quote_style": {
+            "$ref": "#/components/schemas/QuoteStyle"
+          },
+          "study_var": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trailing_comma": {
+            "type": "boolean"
+          },
+          "uses_tabs": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "line_ending",
+          "quote_style",
+          "indent_width",
+          "uses_tabs",
+          "trailing_comma",
+          "fm_alias",
+          "has_bom"
+        ],
+        "type": "object"
+      },
+      "DiagnosticSeverity": {
+        "description": "Diagnostic severity level for static CST diagnostics.",
+        "enum": [
+          "error",
+          "warning",
+          "info"
+        ],
+        "type": "string"
+      },
       "DiscoveredInstance": {
         "description": "A Fullmag instance answering on one loopback port.",
         "properties": {
@@ -9583,6 +10154,16 @@
           "sessions"
         ],
         "type": "object"
+      },
+      "DiskWritePolicy": {
+        "description": "Server-owned disk write policy governing `POST /v2/sessions/current/model/script/save`.",
+        "enum": [
+          "direct",
+          "explicit_save_only",
+          "export_copy_only",
+          "host_dialog_required"
+        ],
+        "type": "string"
       },
       "DisplayPatch": {
         "properties": {
@@ -10092,6 +10673,63 @@
           }
         ]
       },
+      "DslSchema": {
+        "description": "Single-source `dsl_schema.v1` catalog deserialized from Python introspection and\nenriched dynamically with the canonical `fullmag_quantities` catalog.",
+        "properties": {
+          "attributes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AttributeSpec"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "commands": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CommandSpec"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "enums": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/EnumSpec"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "param_groups": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/ParamGroupSpec"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quantities": {
+            "items": {
+              "$ref": "#/components/schemas/QuantitySchemaEntry"
+            },
+            "type": "array"
+          },
+          "schema_sha256": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "DynamicStructureFactorResource": {
         "properties": {
           "artifact_ref": {
@@ -10291,6 +10929,198 @@
         ],
         "type": "object"
       },
+      "EditabilityClass": {
+        "description": "Option-A editability classification protecting custom user Python code from\nsilent overwriting during surgical UI -> script synchronization.",
+        "oneOf": [
+          {
+            "description": "Plain scalar, boolean, string, None, or literal tuple/list directly editable in place.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "literal"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Numeric literal scaled by a unit multiplier (e.g. `20 * NM`, `NM * 20`, `10 * fm.units.nm`).",
+            "properties": {
+              "factor_symbol": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "unit_scaled_literal"
+                ],
+                "type": "string"
+              },
+              "scale_si": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "factor_symbol",
+              "scale_si",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Reference to a single editable top-level constant (e.g. `MS_PY = 800e3`).\nUI presents an explicit choice: edit the definition (affecting `usage_count` sites)\nvs override locally.",
+            "properties": {
+              "def_span": {
+                "$ref": "#/components/schemas/ByteRange"
+              },
+              "kind": {
+                "enum": [
+                  "single_const_ref"
+                ],
+                "type": "string"
+              },
+              "symbol": {
+                "type": "string"
+              },
+              "usage_count": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "symbol",
+              "def_span",
+              "usage_count",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Computed expression (e.g. `0.89 / MU0`, f-string interpolation, helper arithmetic).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "complex_expr"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Environment-variable read (e.g. `os.environ.get(...)`, `os.getenv(...)`, `os.environ[...]`).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "env_read"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Dictionary or sequence subscript lookup (e.g. `body_mesh[\"maximum_element_size\"]`).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "dict_lookup"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Value authored inside a `for`/`while` loop or comprehension.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "loop_generated"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Value supplied via `**kwargs` dictionary unpacking (e.g. `**core_relaxation[\"params\"]`).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "unpacked_kwargs"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Value bound inside a conditional branch (`if`/`elif`/`else`/`match` or ternary).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "branch_bound"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Value authored inside a user helper function (`def make_ring(...)`) or lambda.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "helper_indirected"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Runtime binding that could not be mapped onto a concrete CST value span.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "unmapped"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EigenModeResourceRef": {
         "properties": {
           "artifact_revision": {
@@ -10455,6 +11285,34 @@
           "total",
           "entries"
         ],
+        "type": "object"
+      },
+      "EnumSpec": {
+        "description": "Named enumeration specification (promoted from `SUPPORTED_*` / `Literal[...]`).",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "values": {
+            "items": {},
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "EquilibriumRefResource": {
@@ -21734,6 +22592,32 @@
         ],
         "type": "object"
       },
+      "LineCol": {
+        "description": "1-based line and 1-based UTF-8 byte column within a Python script source.",
+        "properties": {
+          "column": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "line",
+          "column"
+        ],
+        "type": "object"
+      },
+      "LineEnding": {
+        "description": "Line ending style detected from the script source.",
+        "enum": [
+          "lf",
+          "crlf"
+        ],
+        "type": "string"
+      },
       "LivePreparationMaterializationRequest": {
         "additionalProperties": false,
         "description": "Typed request for preparing the immutable scene revision in the current\nLive session. Execution intent and display projection are captured by the\nserver from that same session snapshot.",
@@ -22702,6 +23586,30 @@
         ],
         "type": "object"
       },
+      "MaterialAnisotropyReference": {
+        "enum": [
+          "clamped",
+          "stress_free"
+        ],
+        "type": "string"
+      },
+      "MaterialClass": {
+        "enum": [
+          "ferromagnet",
+          "magnetoelastic",
+          "elastic_solid"
+        ],
+        "type": "string"
+      },
+      "MaterialElasticSymmetry": {
+        "enum": [
+          "isotropic",
+          "cubic",
+          "hexagonal",
+          "trigonal_3m"
+        ],
+        "type": "string"
+      },
       "MaterialLibraryDeleteRequest": {
         "additionalProperties": false,
         "properties": {
@@ -22738,6 +23646,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SceneMaterialSourceKind"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -22867,6 +23778,9 @@
               "null"
             ]
           },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
+          },
           "name": {
             "type": "string"
           },
@@ -22908,6 +23822,14 @@
           "properties"
         ],
         "type": "object"
+      },
+      "MaterialMagnetoelasticKind": {
+        "enum": [
+          "isotropic",
+          "cubic",
+          "hexagonal"
+        ],
+        "type": "string"
       },
       "MaterialParameterFieldDataListResource": {
         "properties": {
@@ -23290,6 +24212,16 @@
       },
       "MaterialPatchRequest": {
         "properties": {
+          "material_class": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialClass"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -23361,10 +24293,219 @@
             ]
           },
           "alpha": {
-            "format": "double",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b2_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b3_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b4_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c11_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c12_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c13_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c14_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c33_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c44_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "density_kg_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
             "type": [
-              "number",
+              "boolean",
               "null"
+            ]
+          },
+          "lambda_100": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "lambda_111": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "lambda_s": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "poissons_ratio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "youngs_modulus_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
             ]
           }
         },
@@ -23402,12 +24543,167 @@
           },
           "alpha": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b2_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b3_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b4_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c11_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c12_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c13_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c14_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c33_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c44_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "density_kg_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "lambda_100": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_111": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "poissons_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "youngs_modulus_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
-        "required": [
-          "alpha"
-        ],
         "type": "object"
       },
       "MaterialReferenceResource": {
@@ -23437,6 +24733,9 @@
         "properties": {
           "id": {
             "type": "string"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -29657,6 +30956,278 @@
         ],
         "type": "object"
       },
+      "ParamGroupSpec": {
+        "description": "Specification for polymorphic parameter groups or mutually exclusive alias sets\n(e.g. `Box`, `b_ext`, `solver`, `add_relax`, `Demag`).",
+        "properties": {
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "params": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ParamSpec": {
+        "description": "Specification for one parameter of a Fullmag Python DSL command.",
+        "properties": {
+          "alias_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "annotation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "choices": {
+            "items": {},
+            "type": "array"
+          },
+          "choices_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default": {},
+          "default_repr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclusive_min": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "max": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "meaning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "problem_ir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quantity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "scene_field": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "validation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "ParsedCallArg": {
+        "description": "One parsed positional, keyword, or `**kwargs` argument inside a DSL call.",
+        "properties": {
+          "editability": {
+            "$ref": "#/components/schemas/EditabilityClass"
+          },
+          "evaluated_value": {},
+          "is_kwargs_splat": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "positional_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "value_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "value_text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "span",
+          "value_span",
+          "value_text",
+          "is_kwargs_splat",
+          "editability"
+        ],
+        "type": "object"
+      },
+      "ParsedCommand": {
+        "description": "A parsed DSL call or handle attribute assignment surfaced for Outline & gutter markers.",
+        "properties": {
+          "args": {
+            "items": {
+              "$ref": "#/components/schemas/ParsedCallArg"
+            },
+            "type": "array"
+          },
+          "attribute_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "callee": {
+            "type": "string"
+          },
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "editability": {
+            "$ref": "#/components/schemas/EditabilityClass"
+          },
+          "end": {
+            "$ref": "#/components/schemas/LineCol"
+          },
+          "entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "func_end_line": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "handle_var": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_kwargs_splat": {
+            "type": "boolean"
+          },
+          "is_incomplete": {
+            "type": "boolean"
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "start": {
+            "$ref": "#/components/schemas/LineCol"
+          }
+        },
+        "required": [
+          "callee",
+          "span",
+          "start",
+          "end",
+          "func_end_line",
+          "is_incomplete",
+          "has_kwargs_splat",
+          "editability"
+        ],
+        "type": "object"
+      },
+      "PatchMode": {
+        "description": "Execution mode for [`compute_surgical_patch`].",
+        "enum": [
+          "preview",
+          "rebase_check"
+        ],
+        "type": "string"
+      },
       "PeriodicValidationStatus": {
         "enum": [
           "valid",
@@ -33011,6 +34582,13 @@
         "additionalProperties": false,
         "description": "Runtime-free authoring update for a portable project archive.  The scene\nmap is parsed through the typed `fullmag_authoring::SceneDocument` contract\nby the handler; the surrounding archive remains source-preserving.",
         "properties": {
+          "applied_source": {
+            "description": "Optional applied working Python script (`S2_applied`) persisted to\n`project/source.py` (archiving previous versions under `project/source-history/{sha256}.py`\nwhile leaving archival `project/source/script.py` strictly immutable).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "archive_base64": {
             "description": "Base64-encoded `.fms` archive bytes.",
             "type": "string"
@@ -34895,6 +36473,28 @@
         ],
         "type": "object"
       },
+      "ProposedTargetPath": {
+        "properties": {
+          "entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "field_path": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "field_path",
+          "value"
+        ],
+        "type": "object"
+      },
       "PublishExecutionProfileRequest": {
         "additionalProperties": false,
         "properties": {
@@ -35204,6 +36804,72 @@
         ],
         "type": "string"
       },
+      "QuantitySchemaEntry": {
+        "description": "Canonical quantity entry projected dynamically from `fullmag_quantities::quantity_catalog()`.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "n_comp": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quick_access_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scalar_metric_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shape": {
+            "type": "string"
+          },
+          "supports_export": {
+            "type": "boolean"
+          },
+          "supports_history": {
+            "type": "boolean"
+          },
+          "ui_exposed": {
+            "type": "boolean"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "description",
+          "shape",
+          "unit",
+          "location",
+          "domain",
+          "n_comp",
+          "ui_exposed",
+          "supports_history",
+          "supports_export"
+        ],
+        "type": "object"
+      },
       "QuantityTensorDescriptor": {
         "properties": {
           "axes": {
@@ -35327,6 +36993,14 @@
           "auto_contrast"
         ],
         "type": "object"
+      },
+      "QuoteStyle": {
+        "description": "String quotation preference detected from non-docstring string literals.",
+        "enum": [
+          "double",
+          "single"
+        ],
+        "type": "string"
       },
       "RateMetricResource": {
         "properties": {
@@ -35776,6 +37450,31 @@
           "revision",
           "defaults",
           "effective"
+        ],
+        "type": "object"
+      },
+      "RebaseConflict": {
+        "description": "Collision or post-patch syntax failure reported by `PatchMode::RebaseCheck`.",
+        "properties": {
+          "edit_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "edited_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "op_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op_index",
+          "edit_span",
+          "edited_span",
+          "reason"
         ],
         "type": "object"
       },
@@ -36546,6 +38245,11 @@
               "null"
             ]
           },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "simulation_preparation_revision": {
             "format": "int64",
             "minimum": 0,
@@ -37296,6 +39000,10 @@
       },
       "RuntimeCommandIntent": {
         "properties": {
+          "allow_canonical_scene_fallback": {
+            "description": "Explicit opt-in to compute from canonical `SceneDocument` when `S2_applied`\nhas unpatched UI drift (`SCENE_AHEAD_UNPATCHED`). Defaults to `false`,\nfailing closed with `409 script_scene_unpatched_conflict`.",
+            "type": "boolean"
+          },
           "client_intent_id": {
             "type": [
               "string",
@@ -39921,6 +41629,9 @@
           "id": {
             "type": "string"
           },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
+          },
           "name": {
             "type": "string"
           },
@@ -39964,6 +41675,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SceneMaterialSourceKind"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -40037,12 +41751,167 @@
           },
           "alpha": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b2_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b3_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b4_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c11_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c12_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c13_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c14_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c33_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c44_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "density_kg_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "lambda_100": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_111": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "poissons_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "youngs_modulus_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
-        "required": [
-          "alpha"
-        ],
         "type": "object"
       },
       "SceneMaterialTransition": {
@@ -40604,6 +42473,218 @@
               "t0",
               "amplitude",
               "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ScenePatchOp": {
+        "description": "One structured authoring mutation to translate into lossless [`TextEdit`]s.",
+        "oneOf": [
+          {
+            "description": "Surgically update a bound scalar, string, boolean, unit-scaled literal,\nor polymorphic vector value in place.",
+            "properties": {
+              "const_strategy": {
+                "$ref": "#/components/schemas/ConstEditStrategy"
+              },
+              "entity_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "field_path": {
+                "type": "string"
+              },
+              "force_override": {
+                "type": "boolean"
+              },
+              "op": {
+                "enum": [
+                  "update_value"
+                ],
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "scope",
+              "field_path",
+              "value",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Set, update, alias-switch, or insert a keyword argument on a bound call.",
+            "properties": {
+              "const_strategy": {
+                "$ref": "#/components/schemas/ConstEditStrategy"
+              },
+              "entity_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "field_path": {
+                "type": "string"
+              },
+              "force_override": {
+                "type": "boolean"
+              },
+              "op": {
+                "enum": [
+                  "set_kwarg"
+                ],
+                "type": "string"
+              },
+              "param_name": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              },
+              "switch_alias": {
+                "description": "When true and a counterpart alias exists (`dt` vs `fix_dt`, `tolA` vs `tolT`,\n`hmax` vs `maximum_element_size`), replace the counterpart alias with `param_name`.",
+                "type": "boolean"
+              },
+              "value": {}
+            },
+            "required": [
+              "scope",
+              "field_path",
+              "param_name",
+              "value",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Remove an optional keyword argument from a bound call.",
+            "properties": {
+              "entity_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "field_path": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "remove_kwarg"
+                ],
+                "type": "string"
+              },
+              "param_name": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "field_path",
+              "param_name",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Wrap, update, or unwrap `.translate((dx, dy, dz))` on a bound geometry expression.",
+            "properties": {
+              "entity_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "field_path": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "set_translation"
+                ],
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              },
+              "translation_m": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "scope",
+              "field_path",
+              "translation_m",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Insert a new domain entity rendered by [`DomainFragmentProvider`] at a CST anchor.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "insert_entity"
+                ],
+                "type": "string"
+              },
+              "payload": {}
+            },
+            "required": [
+              "domain",
+              "payload",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Delete an entity's owned statements after running the 10-surface cross-reference scan.",
+            "properties": {
+              "confirmed_cascade": {
+                "type": "boolean"
+              },
+              "entity_id": {
+                "type": "string"
+              },
+              "handle_var": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "op": {
+                "enum": [
+                  "delete_entity"
+                ],
+                "type": "string"
+              },
+              "region_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entity_id",
+              "op"
             ],
             "type": "object"
           }
@@ -42316,6 +44397,285 @@
         ],
         "type": "object"
       },
+      "ScriptAnalysis": {
+        "description": "Complete non-executing CST analysis output returned by [`analyze_script`].",
+        "properties": {
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptEntityBinding"
+            },
+            "type": "array"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellSection"
+            },
+            "type": "array"
+          },
+          "commands": {
+            "items": {
+              "$ref": "#/components/schemas/ParsedCommand"
+            },
+            "type": "array"
+          },
+          "constants": {
+            "items": {
+              "$ref": "#/components/schemas/ConstDefinition"
+            },
+            "type": "array"
+          },
+          "cursor_context": {
+            "$ref": "#/components/schemas/CursorContext"
+          },
+          "diagnostics": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptDiagnostic"
+            },
+            "type": "array"
+          },
+          "has_syntax_errors": {
+            "type": "boolean"
+          },
+          "line_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "style": {
+            "$ref": "#/components/schemas/DetectedStyle"
+          },
+          "surface": {
+            "$ref": "#/components/schemas/ScriptSurface"
+          }
+        },
+        "required": [
+          "surface",
+          "style",
+          "cells",
+          "constants",
+          "commands",
+          "diagnostics",
+          "bindings",
+          "cursor_context",
+          "has_syntax_errors",
+          "line_count"
+        ],
+        "type": "object"
+      },
+      "ScriptAnalyzeRequest": {
+        "properties": {
+          "cursor_byte": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "ScriptAnalyzeResponse": {
+        "properties": {
+          "analysis": {
+            "$ref": "#/components/schemas/ScriptAnalysis"
+          },
+          "matches_applied": {
+            "type": "boolean"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "analysis",
+          "script_revision",
+          "source_sha256",
+          "matches_applied"
+        ],
+        "type": "object"
+      },
+      "ScriptApplyRequest": {
+        "properties": {
+          "base_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "consent": {
+            "$ref": "#/components/schemas/ScriptExecutionConsent"
+          },
+          "expected_script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "consent"
+        ],
+        "type": "object"
+      },
+      "ScriptApplyResponse": {
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptEntityBinding"
+            },
+            "type": "array"
+          },
+          "dependency_fingerprints": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "disk_drift": {
+            "type": "boolean"
+          },
+          "disk_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_sha256": {
+            "type": "string"
+          },
+          "unpatched_scene_drift": {
+            "type": "boolean"
+          },
+          "unsaved_to_disk": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "script_revision",
+          "script_binding_id",
+          "binding_revision",
+          "source_sha256",
+          "unsaved_to_disk",
+          "disk_drift",
+          "unpatched_scene_drift",
+          "bindings",
+          "dependency_fingerprints"
+        ],
+        "type": "object"
+      },
+      "ScriptAuthoringCapabilityMap": {
+        "properties": {
+          "dsl_schema_version": {
+            "type": "string"
+          },
+          "scene_history_capacity": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surgical_sync": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dsl_schema_version",
+          "surgical_sync",
+          "scene_history_capacity"
+        ],
+        "type": "object"
+      },
+      "ScriptBindRequest": {
+        "properties": {
+          "workspace_item_id": {
+            "description": "Opaque workspace script item identifier registered in `workspace.db` (R2).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_item_id"
+        ],
+        "type": "object"
+      },
+      "ScriptBindResponse": {
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_write_policy": {
+            "$ref": "#/components/schemas/DiskWritePolicy"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "script_binding_id",
+          "binding_revision",
+          "script_revision",
+          "disk_write_policy"
+        ],
+        "type": "object"
+      },
       "ScriptDetail": {
         "description": "Static facts of a Python script. Nothing is executed: the file is read\n(at most 16 MiB), hashed and scanned line by line.",
         "properties": {
@@ -42434,6 +44794,135 @@
         ],
         "type": "object"
       },
+      "ScriptDiagnostic": {
+        "description": "A non-executing syntax or static-analysis diagnostic extracted from the CST.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "end": {
+            "$ref": "#/components/schemas/LineCol"
+          },
+          "message": {
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/DiagnosticSeverity"
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "start": {
+            "$ref": "#/components/schemas/LineCol"
+          }
+        },
+        "required": [
+          "severity",
+          "code",
+          "message",
+          "span",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "ScriptDiskConflictError": {
+        "description": "Structured 409 conflict body emitted by `POST /v2/sessions/current/model/script/save`\nwhen an external editor modified the script on disk.",
+        "properties": {
+          "actual_disk_sha256": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "disk_source": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "error",
+          "message",
+          "actual_disk_sha256",
+          "disk_source"
+        ],
+        "type": "object"
+      },
+      "ScriptEntityBinding": {
+        "description": "Dual-provenance binding linking a `(scope, entity_id, field_path)` scene parameter\nto its concrete CST span and Option-A editability class.",
+        "properties": {
+          "editability": {
+            "$ref": "#/components/schemas/EditabilityClass"
+          },
+          "entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evaluated_value": {},
+          "field_path": {
+            "type": "string"
+          },
+          "runtime_trace_index": {
+            "description": "0-based execution order index when confirmed by a Python `runtime_trace`\nrecord (`Some(idx)` = runtime-confirmed; `None` = static CST only).",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "span": {
+            "$ref": "#/components/schemas/ByteRange"
+          },
+          "value_span": {
+            "$ref": "#/components/schemas/ByteRange"
+          }
+        },
+        "required": [
+          "scope",
+          "field_path",
+          "span",
+          "value_span",
+          "editability"
+        ],
+        "type": "object"
+      },
+      "ScriptExecutionConsent": {
+        "description": "Explicit R3 execution consent pinned to exact source bytes, server-owned\nactive file binding identity (`script_binding_id`), and `binding_revision`.",
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "executed_by_user": {
+            "type": "boolean"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "executed_by_user",
+          "script_sha256",
+          "script_binding_id",
+          "binding_revision"
+        ],
+        "type": "object"
+      },
       "ScriptFidelityResource": {
         "properties": {
           "notes": {
@@ -42457,6 +44946,248 @@
         ],
         "type": "object"
       },
+      "ScriptPatchRequest": {
+        "properties": {
+          "base_scene_revision": {
+            "description": "Base `SceneDocument` revision for ring-buffer diff (defaults to `applied.scene_revision`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "commit": {
+            "description": "When `true`, atomically persists a clean `preview` patch into server-owned\n`S2_applied` at `target_scene_revision` (R1: zero Python execution, without\nbumping `scene_revision`), or records `unpatched_scene_drift = true` if any\nscene difference is unpatchable. Defaults to `false` (strictly read-only).",
+            "type": "boolean"
+          },
+          "const_strategy": {
+            "$ref": "#/components/schemas/ConstEditStrategy",
+            "description": "Optional strategy for `SingleConstRef` ops derived from scene diffing."
+          },
+          "delete_entity_preview": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeleteEntityPreviewRequest",
+                "description": "Optional entity delete preview request (runs 10-surface `scan_delete_references`)."
+              }
+            ]
+          },
+          "edited_ranges": {
+            "description": "Byte spans modified in the user's buffer since `S2_applied` (for `rebase_check`).",
+            "items": {
+              "$ref": "#/components/schemas/ByteRange"
+            },
+            "type": "array"
+          },
+          "force_override": {
+            "description": "Optional explicit opt-in to override Option-A protected values.",
+            "type": "boolean"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/PatchMode",
+            "description": "`\"preview\"` (default) or `\"rebase_check\"`."
+          },
+          "ops": {
+            "description": "Explicit surgical patch operations (highest priority when non-empty).",
+            "items": {
+              "$ref": "#/components/schemas/ScenePatchOp"
+            },
+            "type": "array"
+          },
+          "proposed_target_paths": {
+            "description": "Optional proposed target field paths for lightweight `rebase_check` without full scene JSON.",
+            "items": {
+              "$ref": "#/components/schemas/ProposedTargetPath"
+            },
+            "type": "array"
+          },
+          "proposed_target_scene": {
+            "description": "Optional proposed target `SceneDocument` JSON for pre-commit `rebase_check` / preview."
+          },
+          "source": {
+            "description": "Script text to patch; defaults to server-owned `S2_applied` (or disk script).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_scene_revision": {
+            "description": "Target `SceneDocument` revision looked up in the session's 32-rev ring buffer.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ScriptPatchResponse": {
+        "properties": {
+          "base_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "committed": {
+            "description": "True when `commit: true` persisted the patched source into server-owned `S2_applied`.",
+            "type": "boolean"
+          },
+          "derived_ops": {
+            "items": {
+              "$ref": "#/components/schemas/ScenePatchOp"
+            },
+            "type": "array"
+          },
+          "patched_source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/SurgicalPatchResult"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_sha256": {
+            "type": "string"
+          },
+          "target_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unpatched_scene_drift": {
+            "description": "Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "result",
+          "derived_ops",
+          "source_sha256",
+          "script_revision"
+        ],
+        "type": "object"
+      },
+      "ScriptRestoreRequest": {
+        "description": "Atomic non-executing server-side paired Undo/Redo restore request (ADR 0091 / R1).",
+        "properties": {
+          "applied_source": {
+            "type": "string"
+          },
+          "applied_source_sha256": {
+            "type": "string"
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptEntityBinding"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "expected_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scene_document": {},
+          "target_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "expected_scene_revision",
+          "expected_script_revision",
+          "applied_source",
+          "applied_source_sha256"
+        ],
+        "type": "object"
+      },
+      "ScriptRestoreResponse": {
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptEntityBinding"
+            },
+            "type": "array"
+          },
+          "disk_drift": {
+            "type": "boolean"
+          },
+          "disk_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_sha256": {
+            "type": "string"
+          },
+          "unsaved_to_disk": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "script_revision",
+          "script_binding_id",
+          "binding_revision",
+          "source_sha256",
+          "unsaved_to_disk",
+          "disk_drift",
+          "bindings"
+        ],
+        "type": "object"
+      },
       "ScriptRoundTripState": {
         "enum": [
           "verified",
@@ -42465,8 +45196,101 @@
         ],
         "type": "string"
       },
+      "ScriptSaveRequest": {
+        "additionalProperties": false,
+        "description": "R2-safe save request: never accepts any filesystem path from the renderer.",
+        "properties": {
+          "expected_disk_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "force_overwrite": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ScriptSaveTarget"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "ScriptSaveResponse": {
+        "properties": {
+          "backup_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_drift": {
+            "type": "boolean"
+          },
+          "disk_sha256": {
+            "type": "string"
+          },
+          "preserved_line_ending": {
+            "type": "string"
+          },
+          "saved_path": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ScriptSaveTarget"
+          },
+          "unsaved_to_disk": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "saved_path",
+          "target",
+          "bytes_written",
+          "disk_sha256",
+          "script_revision",
+          "unsaved_to_disk",
+          "disk_drift",
+          "preserved_line_ending"
+        ],
+        "type": "object"
+      },
+      "ScriptSaveTarget": {
+        "enum": [
+          "session_script",
+          "managed_copy"
+        ],
+        "type": "string"
+      },
       "ScriptSourceResponse": {
         "properties": {
+          "binding_revision": {
+            "description": "Monotonic binding revision incremented whenever the bound file identity changes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bindings": {
+            "description": "Dual-provenance / CST entity bindings for the returned script source.",
+            "items": {
+              "$ref": "#/components/schemas/ScriptEntityBinding"
+            },
+            "type": "array"
+          },
           "bytes": {
             "minimum": 0,
             "type": "integer"
@@ -42474,6 +45298,28 @@
           "canonical": {
             "description": "True when `source` is the canonical Fullmag rendering (managed script\nor managed export copy). False when a `user_file` session has no\nexport copy yet and `source` is the user's original, unmodified file.",
             "type": "boolean"
+          },
+          "disk_drift": {
+            "description": "True when the backing disk file changed externally since last apply/load.",
+            "type": "boolean"
+          },
+          "disk_sha256": {
+            "description": "Lowercase hex SHA-256 of the backing disk script file, when present on disk.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_source": {
+            "description": "Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,\npopulated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload\noperate on actual disk bytes (ADR 0091 / R2).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_write_policy": {
+            "$ref": "#/components/schemas/DiskWritePolicy",
+            "description": "Server-resolved save policy for this session script (`direct`,\n`explicit_save_only`, `export_copy_only`, or `host_dialog_required`)."
           },
           "managed_copy_path": {
             "description": "Managed export copy path for `user_file` sessions (the response\ncarries the copy when it exists, otherwise the read-only original).",
@@ -42483,14 +45329,45 @@
             ]
           },
           "origin": {
-            "description": "Script origin of the session: `user_file`, `generated` or `none`.",
+            "description": "Script origin of the session: `user_file`, `generated`, `project` or `none`.",
+            "type": "string"
+          },
+          "scene_revision": {
+            "description": "SceneDocument revision associated with the current applied script / session.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "script_binding_id": {
+            "description": "Server-owned opaque active file binding identity (canonical `path_key` hash)\nused for R3 consent pinning without exposing renderer-controlled paths.",
             "type": "string"
           },
           "script_path": {
             "type": "string"
           },
+          "script_revision": {
+            "description": "Monotonic authoring script revision owned by the active session (ADR 0091).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "source": {
             "type": "string"
+          },
+          "source_sha256": {
+            "description": "Lowercase hex SHA-256 of the returned `source` UTF-8 bytes.",
+            "type": "string"
+          },
+          "unpatched_scene_drift": {
+            "description": "True when a UI mutation hit an Option-A-protected construct and could not\nbe surgically patched into `S2_applied` (`SCENE_AHEAD_UNPATCHED`).",
+            "type": "boolean"
+          },
+          "unsaved_to_disk": {
+            "description": "True when the returned `source` differs from the backing disk file.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -42499,6 +45376,15 @@
           "bytes"
         ],
         "type": "object"
+      },
+      "ScriptSurface": {
+        "description": "Top-level Fullmag Python authoring surface detected in the script.",
+        "enum": [
+          "study_builder",
+          "flat_module",
+          "def_build"
+        ],
+        "type": "string"
       },
       "ScriptSyncRequest": {
         "properties": {
@@ -49838,6 +52724,58 @@
         ],
         "type": "string"
       },
+      "SurgicalPatchResult": {
+        "description": "Output of [`compute_surgical_patch`].",
+        "properties": {
+          "applied_ops": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "delete_preview": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeleteImpactPreview"
+              }
+            ]
+          },
+          "edits": {
+            "items": {
+              "$ref": "#/components/schemas/TextEdit"
+            },
+            "type": "array"
+          },
+          "patched_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rebase_conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/RebaseConflict"
+            },
+            "type": "array"
+          },
+          "rebase_safe": {
+            "type": "boolean"
+          },
+          "unpatchable": {
+            "items": {
+              "$ref": "#/components/schemas/UnpatchableItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "edits",
+          "rebase_safe",
+          "applied_ops"
+        ],
+        "type": "object"
+      },
       "TableColumnMeta": {
         "properties": {
           "column_id": {
@@ -50145,6 +53083,28 @@
           "never"
         ],
         "type": "string"
+      },
+      "TextEdit": {
+        "description": "One byte-exact replacement in the script source (`[byte_start, byte_end)`).",
+        "properties": {
+          "byte_end": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "byte_start": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replacement": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "byte_start",
+          "byte_end",
+          "replacement"
+        ],
+        "type": "object"
       },
       "ThermalNoiseResource": {
         "additionalProperties": false,
@@ -51585,6 +54545,58 @@
           "universe",
           "study_universe_mesh",
           "mesh_dirty"
+        ],
+        "type": "object"
+      },
+      "UnpatchableItem": {
+        "description": "Details of an operation blocked by Option-A protection, `**kwargs`, or missing binding.",
+        "properties": {
+          "editability": {
+            "$ref": "#/components/schemas/EditabilityClass"
+          },
+          "entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "field_path": {
+            "type": "string"
+          },
+          "line": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "span": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ByteRange"
+              }
+            ]
+          }
+        },
+        "required": [
+          "op_index",
+          "scope",
+          "field_path",
+          "reason",
+          "editability"
         ],
         "type": "object"
       },
@@ -58992,6 +62004,29 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/dsl-schema": {
+      "get": {
+        "operationId": "platform_get_platform_dsl_schema",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DslSchema"
+                }
+              }
+            },
+            "description": "Single-source dsl_schema.v1 catalog enriched with canonical QuantitySpec entries"
+          },
+          "304": {
+            "description": "DSL schema catalog not modified for the supplied ETag"
           }
         },
         "tags": [
@@ -82666,6 +85701,286 @@
           },
           "404": {
             "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/analyze": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_analyze",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptAnalyzeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptAnalyzeResponse"
+                }
+              }
+            },
+            "description": "Non-executing Rust CST analysis of Python buffer"
+          },
+          "400": {
+            "description": "Invalid or oversized script buffer"
+          },
+          "404": {
+            "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/apply": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_apply",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptApplyResponse"
+                }
+              }
+            },
+            "description": "Script applied to active session SceneDocument (S3) and S2_applied"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope or invalid/mismatched R3 consent"
+          },
+          "403": {
+            "description": "Missing or invalid desktop/Tauri session authoring pin"
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "description": "Stale revision, changed script binding identity, or active run lock"
+          },
+          "422": {
+            "description": "User Python script failed to execute or lower"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/bind": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_bind",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptBindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptBindResponse"
+                }
+              }
+            },
+            "description": "Active session bound to workspace script item without executing Python (R2)"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope or invalid workspace_item_id"
+          },
+          "403": {
+            "description": "Desktop authoring pin missing or invalid"
+          },
+          "404": {
+            "description": "No active workspace or unknown/forgotten workspace script item"
+          },
+          "409": {
+            "description": "Session context changed while binding script"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/patch": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_patch",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptPatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptPatchResponse"
+                }
+              }
+            },
+            "description": "Format-preserving surgical TextEdit patch or rebase_check result"
+          },
+          "400": {
+            "description": "Invalid patch payload, missing session scope for commit, or oversized source"
+          },
+          "404": {
+            "description": "No active workspace or requested scene revision evicted from 32-rev ring buffer"
+          },
+          "409": {
+            "description": "Stale scene revision, stale applied source, or active run lock when commit=true"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/restore": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_restore",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptRestoreResponse"
+                }
+              }
+            },
+            "description": "Atomically restored SceneDocument (S3) and S2_applied without executing Python"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope, sha256 mismatch, or invalid scene payload"
+          },
+          "404": {
+            "description": "No active workspace or target_scene_revision evicted from ring buffer"
+          },
+          "409": {
+            "description": "Optimistic revision mismatch or active run lock (`accepted_execution_input_locked`)"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/script/save": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_save",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptSaveResponse"
+                }
+              }
+            },
+            "description": "Script saved atomically without BOM preserving CRLF/LF"
+          },
+          "400": {
+            "description": "Invalid or oversized script payload"
+          },
+          "403": {
+            "description": "Script path is read-only in container, escapes output root, or requires desktop host dialog"
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptDiskConflictError"
+                }
+              }
+            },
+            "description": "External disk conflict (`script_disk_conflict`)"
           }
         },
         "tags": [

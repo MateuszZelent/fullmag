@@ -5,7 +5,7 @@ from itertools import permutations
 import unittest
 
 import fullmag as fm
-from fullmag.runtime.script_builder import (
+from fullmag.runtime.script_builder.domains.geometry_materials import (
     _render_geometry_expr,
     _render_geometry_expr_from_override,
 )

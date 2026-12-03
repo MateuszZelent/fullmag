@@ -253,6 +253,13 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::model::authoring::patch_authoring_object_interaction,
         crate::router_v2::handlers::model::authoring::get_authoring_script_source,
         crate::router_v2::handlers::model::authoring::sync_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::get_dsl_schema,
+        crate::router_v2::handlers::model::script_authoring::analyze_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::patch_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::apply_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::save_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::restore_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::bind_authoring_script,
         crate::router_v2::handlers::model::planar_monitors::list_planar_monitors,
         crate::router_v2::handlers::model::planar_monitors::create_planar_monitor,
         crate::router_v2::handlers::model::planar_monitors::get_planar_monitor,
@@ -447,6 +454,10 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::material_library::MaterialLibraryUpdateRequest,
         crate::router_v2::handlers::material_library::MaterialLibraryDeleteRequest,
         crate::router_v2::handlers::material_library::MaterialLibraryDeleteResource,
+        fullmag_authoring::MaterialClass,
+        fullmag_authoring::MaterialElasticSymmetry,
+        fullmag_authoring::MaterialMagnetoelasticKind,
+        fullmag_authoring::MaterialAnisotropyReference,
         fullmag_authoring::SceneMaterialSource,
         fullmag_authoring::SceneMaterialVersionSource,
         fullmag_authoring::SceneMaterialSourceKind,
@@ -538,6 +549,7 @@ use utoipa::OpenApi;
         crate::schemas::status::CapabilityMap,
         crate::schemas::status::TransportAuthoringCapability,
         crate::schemas::status::TransportAuthoringCapabilityMap,
+        crate::schemas::status::ScriptAuthoringCapabilityMap,
         crate::schemas::status::EnergySummary,
         crate::schemas::status::MetricsSummary,
         crate::schemas::domain::DomainMeta,
@@ -1194,7 +1206,59 @@ use utoipa::OpenApi;
         crate::types::ScriptSyncRequest,
         crate::types::ScriptSyncResponse,
         crate::types::ScriptSourceResponse,
+        crate::types::DiskWritePolicy,
         crate::types::SessionScriptSummary,
+        crate::router_v2::handlers::model::script_authoring::ScriptAnalyzeRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptAnalyzeResponse,
+        crate::router_v2::handlers::model::script_authoring::ProposedTargetPath,
+        crate::router_v2::handlers::model::script_authoring::DeleteEntityPreviewRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptPatchRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptPatchResponse,
+        crate::router_v2::handlers::model::script_authoring::ScriptExecutionConsent,
+        crate::router_v2::handlers::model::script_authoring::ScriptApplyRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptApplyResponse,
+        crate::router_v2::handlers::model::script_authoring::ScriptSaveTarget,
+        crate::router_v2::handlers::model::script_authoring::ScriptSaveRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptSaveResponse,
+        crate::router_v2::handlers::model::script_authoring::ScriptDiskConflictError,
+        crate::router_v2::handlers::model::script_authoring::ScriptRestoreRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptRestoreResponse,
+        crate::router_v2::handlers::model::script_authoring::ScriptBindRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptBindResponse,
+        fullmag_script_cst::ByteRange,
+        fullmag_script_cst::LineCol,
+        fullmag_script_cst::EditabilityClass,
+        fullmag_script_cst::CursorContextKind,
+        fullmag_script_cst::ParsedCallArg,
+        fullmag_script_cst::CursorContext,
+        fullmag_script_cst::CellSection,
+        fullmag_script_cst::ConstDefinition,
+        fullmag_script_cst::DiagnosticSeverity,
+        fullmag_script_cst::ScriptDiagnostic,
+        fullmag_script_cst::ParsedCommand,
+        fullmag_script_cst::ScriptEntityBinding,
+        fullmag_script_cst::LineEnding,
+        fullmag_script_cst::QuoteStyle,
+        fullmag_script_cst::DetectedStyle,
+        fullmag_script_cst::ScriptSurface,
+        fullmag_script_cst::ScriptAnalysis,
+        fullmag_script_cst::TextEdit,
+        fullmag_script_cst::PatchMode,
+        fullmag_script_cst::ConstEditStrategy,
+        fullmag_script_cst::ScenePatchOp,
+        fullmag_script_cst::UnpatchableItem,
+        fullmag_script_cst::RebaseConflict,
+        fullmag_script_cst::SurgicalPatchResult,
+        fullmag_script_cst::DeleteReferenceSurface,
+        fullmag_script_cst::DeleteReferenceHit,
+        fullmag_script_cst::DeleteImpactPreview,
+        fullmag_script_cst::DslSchema,
+        fullmag_script_cst::CommandSpec,
+        fullmag_script_cst::ParamSpec,
+        fullmag_script_cst::AttributeSpec,
+        fullmag_script_cst::ParamGroupSpec,
+        fullmag_script_cst::EnumSpec,
+        fullmag_script_cst::QuantitySchemaEntry,
         crate::types::EngineLogEntry,
         crate::types::CpuTelemetryResponse,
         crate::types::GpuTelemetryDevice,
@@ -1751,6 +1815,78 @@ mod tests {
             );
         }
         assert!(schemas["RuntimeCommandIntent"]["properties"].get("initial_state").is_some());
+        assert!(
+            schemas["RuntimeCommandIntent"]["properties"]
+                .get("allow_canonical_scene_fallback")
+                .is_some(),
+            "RuntimeCommandIntent.allow_canonical_scene_fallback must be exported"
+        );
+        assert!(
+            !schemas["RuntimeCommandIntent"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|required| required == "allow_canonical_scene_fallback"),
+            "Legacy clients must be able to omit allow_canonical_scene_fallback"
+        );
+        assert!(
+            schemas["ScriptPatchRequest"]["properties"]
+                .get("commit")
+                .is_some(),
+            "ScriptPatchRequest.commit must be exported"
+        );
+        assert!(
+            !schemas["ScriptPatchRequest"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|required| required == "commit"),
+            "Legacy clients must be able to omit ScriptPatchRequest.commit"
+        );
+        assert!(
+            schemas["ScriptPatchResponse"]["properties"]
+                .get("committed")
+                .is_some(),
+            "ScriptPatchResponse.committed must be exported"
+        );
+        assert!(
+            schemas["ScriptPatchResponse"]["properties"]
+                .get("unpatched_scene_drift")
+                .is_some(),
+            "ScriptPatchResponse.unpatched_scene_drift must be exported"
+        );
+        assert!(
+            schemas["ScriptSourceResponse"]["properties"]
+                .get("disk_source")
+                .is_some(),
+            "ScriptSourceResponse.disk_source must be exported"
+        );
+        assert!(
+            document["paths"]
+                .get("/v2/sessions/current/model/script/bind")
+                .and_then(|p| p.get("post"))
+                .is_some(),
+            "POST /v2/sessions/current/model/script/bind must be exported"
+        );
+        assert!(
+            schemas["ScriptBindRequest"]["properties"]
+                .get("workspace_item_id")
+                .is_some(),
+            "ScriptBindRequest.workspace_item_id must be exported"
+        );
+        for field in [
+            "script_binding_id",
+            "binding_revision",
+            "script_revision",
+            "disk_write_policy",
+        ] {
+            assert!(
+                schemas["ScriptBindResponse"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "ScriptBindResponse.{field} must be exported"
+            );
+        }
         assert!(schemas["RuntimeAuthoredInitialStateSource"].to_string().contains("publication_id"));
         assert!(schemas["CommandResponse"]["properties"].get("execution_binding").is_some());
 

@@ -152,20 +152,42 @@ def _scale_mesh_nodes(mesh: MeshData, scale_xyz: NDArray[np.float64]) -> MeshDat
 
 
 
-def _resolve_gmsh_thread_count(requested_threads: int | None = None) -> int:
-    for env_var in ("FULLMAG_GMSH_THREADS", "FULLMAG_CPU_THREADS"):
-        env_value = os.environ.get(env_var)
-        if env_value:
+def _is_mpi_multi_rank_env() -> bool:
+    if os.environ.get("FULLMAG_MPI_BATCH") == "1":
+        return True
+    for env_var in ("OMPI_COMM_WORLD_SIZE", "PMIX_SIZE", "PMI_SIZE"):
+        raw = os.environ.get(env_var)
+        if raw:
             try:
-                parsed = int(env_value)
-                if parsed >= 1:
-                    return parsed
+                if int(raw) > 1:
+                    return True
             except ValueError:
                 pass
-    if os.environ.get("FULLMAG_MPI_BATCH") == "1" or int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1") or "1") > 1:
+    return False
+
+
+def _resolve_gmsh_thread_count(requested_threads: int | None = None) -> int:
+    explicit_gmsh = os.environ.get("FULLMAG_GMSH_THREADS")
+    if explicit_gmsh:
+        try:
+            parsed = int(explicit_gmsh)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    if _is_mpi_multi_rank_env():
         # Force single-threaded deterministic Gmsh meshing across MPI ranks so every
-        # rank authors bit-for-bit identical node/element counts before distributed solves.
+        # rank authors bit-for-bit identical node/element counts before distributed solves,
+        # even when container defaults set FULLMAG_CPU_THREADS > 1.
         return 1
+    cpu_threads = os.environ.get("FULLMAG_CPU_THREADS")
+    if cpu_threads:
+        try:
+            parsed = int(cpu_threads)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
     if requested_threads is not None and requested_threads >= 1:
         return requested_threads
     cpu_total = os.cpu_count() or 1

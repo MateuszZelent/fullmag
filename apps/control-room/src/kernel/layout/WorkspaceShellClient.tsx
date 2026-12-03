@@ -41,6 +41,7 @@ import {
 } from "./SimulationStartupOverlay";
 import { SlotHost } from "./SlotHost";
 import { useSessionTabAddress } from "./useSessionTabAddress";
+import { ScriptAuthoringSessionBridge } from "@/modules/script-editor/public";
 import { WorkspaceContentScopeProvider } from "./WorkspaceContentScope";
 import { WorkspaceDockLayout } from "./WorkspaceDockLayout";
 import {
@@ -307,6 +308,7 @@ function UnifiedWorkspaceShell({
           <>
             <LiveSimulationStartupOverlayHost />
             <DeleteObjectImpactDialogHost />
+            <ScriptAuthoringSessionBridge />
           </>
         ) : null}
       </div>

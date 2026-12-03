@@ -96,6 +96,22 @@ const INSPECTOR_REQUEST_LIMITS = new Map([
     "POST /v2/sessions/current/visualization/client-acks",
     32,
   ],
+  [
+    "GET /v2/platform/dsl-schema",
+    16,
+  ],
+  [
+    "GET /v2/sessions/current/model/script",
+    16,
+  ],
+  [
+    "POST /v2/sessions/current/model/script/analyze",
+    32,
+  ],
+  [
+    "POST /v2/sessions/current/model/script/patch",
+    32,
+  ],
 ]);
 const INSPECTOR_MODAL_BRANCH_OWNER = {
   generation_id: `sha256:${"e".repeat(64)}`,
@@ -1546,7 +1562,7 @@ async function qualifyRegionMaterialMetadataStability(page, inspector, fixture) 
         fixture.regionMutationBodies[0]?.object_id === "film" &&
         fixture.regionMutationBodies[0]?.region_id === regionId &&
         requests.filter((entry) => entry === "POST /v2/sessions/current/model/syncs").length === 1 &&
-        requests.length <= 12,
+        requests.length <= 14,
       "Region metadata request budget failed: " + JSON.stringify(requests),
     );
     const metadataPatch = fixture.regionMutationBodies[0]?.patch ?? {};
@@ -1644,7 +1660,8 @@ async function qualifyRegionMaterialMetadataStability(page, inspector, fixture) 
       name: "Regional Ku1 (base / inner) unit", exact: true,
     }).innerText();
     const localDraftWrites = fixture.requests.slice(interactionRequestStart)
-      .filter((request) => !request.startsWith("GET ") && !request.startsWith("OPTIONS "));
+      .filter((request) => !request.startsWith("GET ") && !request.startsWith("OPTIONS ") &&
+        request !== "POST /v2/sessions/current/model/script/analyze");
     assert(
       Number(localKu1Value) === 31 && localKu1Unit.trim() === "kJ/m³" &&
         localDraftWrites.length === 0 &&
@@ -1658,7 +1675,8 @@ async function qualifyRegionMaterialMetadataStability(page, inspector, fixture) 
     assert((await ku1Mode.innerText()).trim() === "Inherited from Object",
       "Ku1 local draft did not revert to inherited mode.");
     const localDraftWritesAfterRevert = fixture.requests.slice(interactionRequestStart)
-      .filter((request) => !request.startsWith("GET ") && !request.startsWith("OPTIONS "));
+      .filter((request) => !request.startsWith("GET ") && !request.startsWith("OPTIONS ") &&
+        request !== "POST /v2/sessions/current/model/script/analyze");
     assert(
       localDraftWritesAfterRevert.length === 0 &&
         JSON.stringify(owner?.physics_stack ?? []) === JSON.stringify(ownerPhysicsStack),
@@ -2547,7 +2565,9 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
 
 function sessionModelWriteRequests(entries) {
   return entries.filter((entry) =>
-    /^(?:POST|PATCH|PUT|DELETE) \/v2\/sessions\/current\/model(?:\/|$)/.test(entry),
+    /^(?:POST|PATCH|PUT|DELETE) \/v2\/sessions\/current\/model(?:\/|$)/.test(entry) &&
+      entry !== "POST /v2/sessions/current/model/script/analyze" &&
+      entry !== "POST /v2/sessions/current/model/script/patch",
   );
 }
 
@@ -2819,7 +2839,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
       fixture.manifest.validated_for_scene_revision === fixture.revision,
     "Magnetic texture Apply must retain the mesh build and advance its scene validation.",
   );
-  assert(mutationRequests.length <= 12,
+  assert(mutationRequests.length <= 14,
     `Magnetic texture request budget exceeded: ${JSON.stringify(mutationRequests)}.`);
   assert(!mutationRequests.some((entry) => entry.includes("/data/fields/m/samples/vector")),
     "Viewport requested magnetization vectors while the applied initial state was pending.");
@@ -2961,12 +2981,13 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
     "Rotated interfacial DMI",
   );
   await page.waitForTimeout(200);
-  // A delayed viewport client ACK records display observation; it does not
-  // mutate authored physics. Keep every other mutation in this guard assertion.
+  // A delayed viewport client ACK or non-executing CST script analyze check does
+  // not mutate authored physics. Keep every other mutation in this guard assertion.
   const guardRequests = fixture.requests
     .slice(requestStart)
     .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request) &&
-      request !== "POST /v2/sessions/current/visualization/client-acks");
+      request !== "POST /v2/sessions/current/visualization/client-acks" &&
+      request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     guardRequests.length === 0,
     `Rotated DMI guard emitted a mutation: ${JSON.stringify(guardRequests)}.`,
@@ -3006,7 +3027,8 @@ async function qualifyPhysicsScopeExclusivity(page, inspector, fixture) {
   const inverseRequests = fixture.requests
     .slice(inverseRequestStart)
     .filter((request) => /^(PATCH|POST|PUT|DELETE) /.test(request) &&
-      request !== "POST /v2/sessions/current/visualization/client-acks");
+      request !== "POST /v2/sessions/current/visualization/client-acks" &&
+      request !== "POST /v2/sessions/current/model/script/analyze");
   assert(
     inverseRequests.length === 0,
     `Object DMI inverse guard emitted a mutation: ${JSON.stringify(inverseRequests)}.`,
@@ -5245,6 +5267,17 @@ async function installInspectorFixtureApi(page, fixture) {
         uptime_seconds: 1,
       });
     }
+    if (path === "/v2/platform/dsl-schema" && request.method() === "GET") {
+      return fulfillJson(route, {
+        attributes: {},
+        commands: {},
+        enums: {},
+        param_groups: {},
+        quantities: [],
+        schema_sha256: "fixture-dsl-schema-sha256",
+        schema_version: "dsl_schema.v1",
+      });
+    }
     if (path === "/v2/platform/compute/nodes" && request.method() === "GET") {
       return fulfillJson(route, {
         nodes: [],
@@ -5511,6 +5544,73 @@ async function installInspectorFixtureApi(page, fixture) {
         scene_revision: fixture.revision,
       });
     }
+    if (path === "/v2/sessions/current/model/script/analyze" && request.method() === "POST") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"inspector-fixture\")\n";
+      const lineCount = source.split("\n").length;
+      return fulfillJson(route, {
+        analysis: {
+          bindings: [],
+          cells: [],
+          commands: [],
+          constants: [],
+          cursor_context: {
+            cursor_byte: typeof body?.cursor_byte === "number" ? body.cursor_byte : 0,
+            kind: "document",
+            position: { col: 0, line: 1 },
+            span: { end: 0, start: 0 },
+          },
+          diagnostics: [],
+          has_syntax_errors: false,
+          line_count: lineCount,
+          style: {
+            fm_alias: "fm",
+            has_bom: false,
+            indent_width: 4,
+            line_ending: "lf",
+            quote_style: "double",
+            study_var: "study",
+            trailing_comma: false,
+            uses_tabs: false,
+          },
+          surface: "study_builder",
+        },
+        matches_applied: true,
+        scene_revision: fixture.revision,
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+      });
+    }
+    if (path === "/v2/sessions/current/model/script/patch" && request.method() === "POST") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"inspector-fixture\")\n";
+      const commit = Boolean(body?.commit);
+      if (commit) {
+        fixture.scriptRevision = (fixture.scriptRevision ?? 1) + 1;
+      }
+      return fulfillJson(route, {
+        base_scene_revision: body?.base_scene_revision ?? fixture.revision,
+        committed: commit,
+        derived_ops: [],
+        patched_source_sha256: "fixture-script-source-sha256",
+        result: {
+          applied_ops: 0,
+          edits: [],
+          patched_source: source,
+          rebase_conflicts: [],
+          rebase_safe: true,
+          unpatchable: [],
+        },
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+        target_scene_revision: body?.target_scene_revision ?? fixture.revision,
+        unpatched_scene_drift: false,
+      });
+    }
     if (request.method() !== "GET") {
       fixture.unknownMutationPaths.push(`${request.method()} ${path}${url.search}`);
       return fulfillJson(
@@ -5579,6 +5679,29 @@ async function installInspectorFixtureApi(page, fixture) {
         status: 200,
       });
       return fulfillJson(route, fixture.scene);
+    }
+    if (path === "/v2/sessions/current/model/script" && request.method() === "GET") {
+      const source = "import fullmag as fm\nstudy = fm.study(\"inspector-fixture\")\n";
+      return fulfillJson(route, {
+        binding_revision: 1,
+        bindings: [],
+        bytes: Buffer.byteLength(source),
+        canonical: true,
+        disk_drift: false,
+        disk_sha256: null,
+        disk_source: null,
+        disk_write_policy: "host_dialog_required",
+        managed_copy_path: null,
+        origin: "generated",
+        scene_revision: fixture.revision,
+        script_binding_id: "inspector-fixture-binding",
+        script_path: "/tmp/inspector-fixture.py",
+        script_revision: fixture.scriptRevision ?? 1,
+        source,
+        source_sha256: "fixture-script-source-sha256",
+        unpatched_scene_drift: false,
+        unsaved_to_disk: true,
+      });
     }
     if (path === "/v2/sessions/current/model/readiness") return fulfillJson(route, {
       blockers: [],

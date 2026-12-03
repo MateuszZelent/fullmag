@@ -411,3 +411,15 @@ przechodzi niejawnie na CPU.
 - Domyślnie tylko loopback; połączenie z innym hostem jest jawne i wymaga
   tokenu tam, gdzie API go wymaga.
 - Token nie trafia do URL ani do logów klienta.
+
+---
+
+## 12. Współistnienie z edytorem skryptów Control Room i chirurgiczną synchronizacją (ADR 0091)
+
+- Status (2026-12-01): **kontrakt docelowy (planowany w Planach B–D)**; rozszerzenia sesyjne (`S2_applied`, bufor 32 rewizji, proweniencja `ContextVar`, zdarzenie WS `script`) pozostają **NOT IMPLEMENTED / NOT VERIFIED** do ukończenia Planu C.
+- Decyzja nadrzędna: [ADR 0091](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md).
+
+1. **Wspólna sesja, `S2_applied` i bufor 32 rewizji `SceneDocument`:** Sesja aktywna w `fullmag-api` utrzymuje obok `SceneDocument` (`scene.v2`) serwerowy snapshot `S2_applied` (`AppliedScriptSnapshot`), monotoniczny `script_revision` oraz 32-rewizyjny bufor pierścieniowy ostatnich wersji `SceneDocument`. Każda typowana transakcja z klienta `fm.connect()` (`replace_scene`, `patch_material`, `assign_study_execution`, `merge_patch`) podbija `scene_revision` i trafia do tego samego bufora pierścieniowego — wbudowany edytor Control Room widzi zmianę jako `SCENE_AHEAD` (automatyczny chirurgiczny patch `S3 → S2` przy zgodności z Opcją A) albo `DIVERGED` (przy niezaaplikowanym lokalnym buforze `BUFFER_AHEAD`).
+2. **Sparowane Undo i optymistyczna kontrola rewizji:** Cofnięcie w Control Room (`AuthoringHistoryController`, limit 50 par `{ scene_before/after, script_before/after }`) wykonuje kanoniczne `replace_scene` oraz przywraca `S2_applied` bajt-po-bajcie. Klient `fullmag.client` zachowuje bez zmian zasadę z §4.3: kolejna mutacja na nieaktualnej `scene_revision` zwraca `409 revision_conflict` (`StaleRevisionError`), bez niejawnego ponawiania.
+3. **Izolacja `dsl_call`, `ProvenanceRecorder` i `scoped_world_state`:** Wspólny hook `fullmag.live._hooks.dsl_call` obsługuje opcjonalny, przypięty do `ContextVar` `ProvenanceRecorder` (`sys._getframe` + `scope`) aktywny wyłącznie podczas jawnego `export-scene-document --with-provenance`. Materializator `script_builder/direct_problem.py` działa wewnątrz `world.scoped_world_state(...)`, który izoluje tokeny `ContextVar` i wyłącza hooki trybu `live` w `try/finally`, nie zakłócając aktywnego połączenia `fm.connect()`.
+4. **Zdarzenia WebSocket i bezpieczeństwo:** `EventStream` (`fullmag.live.v1`) otrzymuje nowy wariant inwalidacji zasobu `script` (`RealtimeResourceName::Script`, z `script_revision`, nigdy z treścią skryptu). Bezpośrednie wykonanie `S2_applied` podczas `Compute` (Opcja 1A) dotyczy wyłącznie jawnie zatwierdzonego skryptu sesji Control Room (zgoda R3); klient `live` nadal nie wykonuje zdalnego kodu na serwerze (§11 bez zmian). `fm.export_script()` nadal używa kanonicznego `POST /v2/sessions/current/model/syncs` (nieudokumentowany alias `PUT /v2/sessions/current/model/script` zostaje usunięty).

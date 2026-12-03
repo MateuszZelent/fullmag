@@ -54,6 +54,7 @@
 @import "../src/design/styles/results-dataset-browser.css" layer(fm-modules);
 @import "../src/design/styles/saved-results-playback.css" layer(fm-modules);
 @import "../src/design/styles/live-charts.css" layer(fm-modules);
+@import "../src/design/styles/script-editor.css" layer(fm-modules);
 @import "../src/design/styles/footer.css" layer(fm-modules);
 @import "../src/design/styles/footer-command-audit.css" layer(fm-modules);
 @import "../src/design/styles/footer-transport-log.css" layer(fm-modules);

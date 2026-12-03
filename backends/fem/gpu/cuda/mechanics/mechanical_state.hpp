@@ -31,7 +31,9 @@
 #endif
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -69,9 +71,14 @@ struct DeviceMelMaterial {
     double ku1 = 0.0;
     double ku2 = 0.0;
     double kc1 = 0.0;
+    double kc2 = 0.0;
+    double kc3 = 0.0;
     double easy_axis[3]{0.0, 0.0, 1.0};
     double R_cryst_to_lab[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    double R_cubic_to_lab[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     double C21[21]{}; // symmetric upper-triangle lab stiffness (for reconstruction)
+    double eta21[21]{}; // lab Kelvin-Voigt + stiffness-proportional Rayleigh viscosity, Pa s
+    bool viscous_stress = false;
     double rho = 0.0;
 };
 
@@ -91,48 +98,46 @@ struct DeviceAcousticDriveSpec {
     int tab_count = 0;
 };
 
-/// DeviceCsrTriple: G_x, G_y, G_z (n_rows x n_mech_scalar_dofs) and their exact transposes
-/// GT_x, GT_y, GT_z (n_mech_scalar_dofs x n_rows).
-/// Row r corresponds to a (homogeneous FM region, FM vertex) pair so multi-material FM1/FM2
-/// interfaces preserve the exact discrete variational adjoint!
-/// CRITICAL: f_mel uses GT * Sigma^mag STRICTLY WITHOUT any nodal volume factor w_a!
-struct MechDeviceCsrTriple {
+/// Optional spatial anisotropy at an MFEM quadrature point.
+struct DeviceMelAnisotropy {
+    double ku1, ku2, kc1, kc2, kc3;
+    double axis[3];
+};
+
+/// Non-owning device view. A row is a quadrature point of one mechanical element.
+/// Connectivity is stored once per element. Both variational derivatives use its
+/// physical gradients, quadrature weight and linear magnetic interpolation weights.
+struct MelQuadratureView {
     int n_rows = 0;
-    int n_mech_scalar_dofs = 0;
-    int nnz = 0;
-
-    // Forward CSR G_beta[r, j] = integral_{Omega_r} psi_a * d_beta phi_j dV [m^2]
-    int *d_G_offsets = nullptr;
-    int *d_G_cols = nullptr;
-    double *d_Gx_val = nullptr;
-    double *d_Gy_val = nullptr;
-    double *d_Gz_val = nullptr;
-
-    // Exact transpose CSR (G_beta^T)[j, r]
-    int *d_GT_offsets = nullptr;
-    int *d_GT_cols = nullptr;
-    double *d_GTx_val = nullptr;
-    double *d_GTy_val = nullptr;
-    double *d_GTz_val = nullptr;
-
-    // Row metadata (length n_rows)
-    int *d_row_parent_node = nullptr;
-    int *d_row_mat_idx = nullptr;
-    double *d_row_w = nullptr;     // w_a^{(r)} [m^3] (used ONLY for grad_u = (1/w)*G*u and E_mel = sum w*e)
-    double *d_row_inv_w = nullptr; // 1.0 / w_a^{(r)} [m^-3]
-
-    // Parent nodal magnetic factor: 1.0 / (mu0 * Ms_a * w_a_parent) (length n_parent_nodes)
     int n_parent_nodes = 0;
+    int n_mech_scalar_dofs = 0;
+    int *d_elem_q_offsets = nullptr;
+    // B-bar elements append stiffness-rule rows after their coupling-rule rows.
+    int *d_elem_coupling_end = nullptr;
+    int *d_elem_mean_offset = nullptr; // in scalar DOFs, -1 for standard elements
+    double *d_mean_grad = nullptr;
+    int *d_elem_vert_offsets = nullptr;
+    int *d_elem_dof_offsets = nullptr;
+    int *d_mech_vertices = nullptr;
+    int *d_parent_vertices = nullptr;
+    int *d_scalar_dofs = nullptr;
+    int *d_elem_mat = nullptr;
+    uint8_t *d_coupled = nullptr;
+    int *d_q_elem = nullptr;
+    int *d_q_shape_offsets = nullptr;
+    int *d_q_grad_offsets = nullptr;
+    double *d_m_shape = nullptr;
+    double *d_u_shape = nullptr;
+    double *d_grad_xyz = nullptr;
+    double *d_q_weight = nullptr;
+    double *d_vertex_inv_volume = nullptr;
     double *d_parent_inv_mu0_ms_w = nullptr;
-
-    // Materials table on GPU
-    int n_materials = 0;
     DeviceMelMaterial *d_materials = nullptr;
+    DeviceMelAnisotropy *d_q_anisotropy = nullptr;
+};
 
-    // Pre-allocated scratch buffers (length 9*n_rows and n_rows)
-    double *d_row_sigma9 = nullptr;
+struct MechDeviceCsrTriple : MelQuadratureView {
     double *d_row_energy = nullptr;
-
     void release() noexcept;
     ~MechDeviceCsrTriple() { release(); }
     MechDeviceCsrTriple() = default;
@@ -166,14 +171,13 @@ struct DeviceAdeCfsPmlData {
     double *d_q_kappa = nullptr;     // [n_total_qpts * 3]
     double *d_q_alpha = nullptr;     // [n_total_qpts * 3]
 
-    // Per-DOF inertia memory parameters: [n_vdofs]
-    double *d_dof_d_alpha_m = nullptr; // d_a * alpha_a * m_L_a
-    double *d_dof_d = nullptr;
-    double *d_dof_alpha = nullptr;
+    double *d_q_shape = nullptr;     // [n_total_qpts * max_elem_dofs]
+    double *d_q_inertia = nullptr;   // rho * d * alpha at each quadrature point
+    size_t inertia_bytes() const noexcept { return size_t(n_total_qpts) * 3u * sizeof(double); }
 
     // Mutable GPU state & transactional snapshot buffers
     double *d_psi_q = nullptr;       // [n_total_qpts * 9]
-    double *d_p_v = nullptr;         // [n_vdofs]
+    double *d_p_v = nullptr;         // [3 * n_total_qpts]
     double *d_snap_psi_q = nullptr;
     double *d_snap_p_v = nullptr;
     // Dedicated Generalized-alpha 3-pass PML save buffers (independent of RK snapshot!)
@@ -203,6 +207,9 @@ struct DevicePhiloxFdtData {
     int *d_elem_q_offset = nullptr;
     int *d_elem_nq = nullptr;
     double *d_elem_mass_coeff = nullptr; // sqrt(eta_m * rho) per element
+    // Packed 6-column test strains of active B-bar / MITC6 elements only.
+    uint64_t *d_projected_offsets = nullptr; // [n_elems + 1], consecutive equal entries select standard B
+    double *d_projected_strains = nullptr;   // [point][local vector DOF][Voigt component]
     double *d_elem_L_kv = nullptr;       // [n_elems * 36] row-major 6x6 PSD sqrt of eta_lab
     uint8_t *d_elem_has_kv = nullptr;
     double *d_q_shape = nullptr;         // [n_total_qpts * max_elem_dofs]
@@ -216,24 +223,8 @@ struct DevicePhiloxFdtData {
     DevicePhiloxFdtData &operator=(const DevicePhiloxFdtData &) = delete;
 };
 
-/// GPU-resident submesh vertex reconstruction tables (maps DOFs/elements -> n_mech_vertices!).
-struct DeviceFieldReconData {
-    int n_mech_vertices = 0;
-    int n_elems = 0;
-    int max_elem_verts = 0;
-    int max_elem_dofs = 0;
-    int *d_elem_nverts = nullptr;
-    int *d_elem_verts = nullptr;       // [n_elems * max_elem_verts]
-    int *d_elem_ndofs = nullptr;
-    int *d_elem_vdofs = nullptr;       // [n_elems * max_elem_dofs * 3]
-    double *d_elem_dshape_c = nullptr; // [n_elems * max_elem_dofs * 3] dN/dx at element centroid
-    double *d_elem_vol = nullptr;      // [n_elems]
-    int *d_elem_mat_idx = nullptr;     // [n_elems]
-    double *d_vert_vol_inv = nullptr;  // [n_mech_vertices]
-    int *d_vert_parent = nullptr;      // [n_mech_vertices] -> parent node index (for m lookup)
-    uint8_t *d_vert_is_fm = nullptr;   // [n_mech_vertices]
-
-    // Pre-allocated output buffers on GPU for all 9 mechanical fields
+/// Non-owning output pointers in mechanical vertex order.
+struct MechanicalProjectionView {
     double *d_out_eps6 = nullptr;
     double *d_out_sigma6 = nullptr;
     double *d_out_eden_el = nullptr;
@@ -242,6 +233,10 @@ struct DeviceFieldReconData {
     double *d_out_omega3 = nullptr;
     double *d_out_sigma_rot3 = nullptr;
 
+};
+
+struct DeviceFieldReconData : MechanicalProjectionView {
+    int n_mech_vertices = 0;
     void release() noexcept;
     ~DeviceFieldReconData() { release(); }
     DeviceFieldReconData() = default;
@@ -249,29 +244,33 @@ struct DeviceFieldReconData {
     DeviceFieldReconData &operator=(const DeviceFieldReconData &) = delete;
 };
 
-/// GPU-resident Melcher O(omega^2) rotational stiffness K_rot(m) and exact-quadrature
-/// rotational RHS/adjoint table (supports both p_u = 1 and p_u = 2 + oblique roller Q-frame!).
+struct KrotScatterOffset {
+    std::size_t full;
+    std::size_t lower;
+};
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr std::size_t krot_lower_pair(std::size_t row, std::size_t col) {
+    const auto hi = row < col ? col : row;
+    const auto lo = row < col ? row : col;
+    return hi * (hi + 1) / 2 + lo;
+}
+
+/// Rotational stiffness scatters into lab and roller-frame CSR matrices.
 struct DeviceKrotTable {
     bool enabled = false;
     int n_fm_elems = 0;
-    int n_total_qpts = 0;
-    int max_elem_verts = 0;
-    int max_elem_dofs = 0;
-    int *d_elem_nverts = nullptr;
-    int *d_elem_ndofs = nullptr;
-    int *d_elem_mat_idx = nullptr;
-    int *d_elem_parent_verts = nullptr; // [n_fm_elems * max_elem_verts]
-    int *d_elem_sdofs = nullptr;        // [n_fm_elems * max_elem_dofs] (for roller Q9 lookup)
-    int *d_elem_vdofs = nullptr;        // [n_fm_elems * max_elem_dofs * 3]
-    int *d_elem_q_offset = nullptr;
-    int *d_elem_nq = nullptr;
-    double *d_q_mshape = nullptr;       // [n_total_qpts * max_elem_verts] linear vertex shape funcs for m
-    double *d_q_dshape = nullptr;       // [n_total_qpts * max_elem_dofs * 3] physical dN/dx for u
-    double *d_q_w_detJ = nullptr;       // [n_total_qpts]
-    // Exact CSR scatter indices for (e, local_i, local_j) -> CSR index (-1 if absent)
-    int *d_elem_lab_full_csr_idx = nullptr;     // [n_fm_elems * (3*max_elem_dofs)^2] -> lab base_csr
-    int *d_elem_solver_lower_csr_idx = nullptr; // [n_fm_elems * (3*max_elem_dofs)^2] -> solver lower CSR
-    int *d_elem_solver_full_csr_idx = nullptr;  // [n_fm_elems * (3*max_elem_dofs)^2] -> solver full CSR
+    int *d_rot_elems = nullptr;
+    KrotScatterOffset *d_scatter_offsets = nullptr;
+    int *d_elem_lab_full_csr_idx = nullptr;
+    int *d_elem_solver_lower_csr_idx = nullptr;
+    // Populated only when the two full CSR patterns differ.
+    int *d_distinct_solver_full_csr_idx = nullptr;
+    const int *solver_full_indices() const {
+        return d_distinct_solver_full_csr_idx ? d_distinct_solver_full_csr_idx : d_elem_lab_full_csr_idx;
+    }
     int lab_full_nnz = 0;
     int solver_lower_nnz = 0;
     int solver_full_nnz = 0;
@@ -298,6 +297,7 @@ struct FemGpuMechanicsRuntime {
     double dt_refactor_max_ratio = 1.25;
     uint32_t max_frozen_pcg_iters = 12u;
     double cfl_max_dt_s = 0.0;
+    bool cd_has_damping_remainder = false;
 
     int n_parent_nodes = 0;
     int n_mech_vertices = 0;
@@ -384,6 +384,8 @@ struct FemGpuMechanicsRuntime {
 
     // Pre-assembled GPU acoustic drives & static loads
     int n_drives = 0;
+    double drive_time_min = -std::numeric_limits<double>::infinity();
+    double drive_time_max = std::numeric_limits<double>::infinity();
     double *d_drive_spatial_basis = nullptr; // [n_drives * n_vdofs]
     DeviceAcousticDriveSpec *d_drive_specs = nullptr;
     double *d_drive_tab_times = nullptr;
@@ -623,8 +625,7 @@ void launch_device_csr_triple_f_mel_kernel(
     const double *d_my,
     const double *d_mz,
     double *d_f_mel_out,
-    cudaStream_t stream,
-    bool skip_rotation = false);
+    cudaStream_t stream);
 
 void launch_device_csr_triple_h_mel_kernel(
     const MechDeviceCsrTriple &triple,
@@ -636,12 +637,11 @@ void launch_device_csr_triple_h_mel_kernel(
     double *d_h_mel_y,
     double *d_h_mel_z,
     double *d_e_mel_scalar_out,
-    cudaStream_t stream,
-    bool skip_rotation = false);
+    cudaStream_t stream);
 
 void launch_assemble_krot_csr_kernel(
     const DeviceKrotTable &table,
-    const DeviceMelMaterial *d_materials,
+    const MelQuadratureView &quadrature,
     const double *d_mx,
     const double *d_my,
     const double *d_mz,
@@ -652,29 +652,6 @@ void launch_assemble_krot_csr_kernel(
     const int *d_elem_full_idx,
     int full_nnz,
     double *d_full_krot,
-    cudaStream_t stream);
-
-void launch_krot_quadrature_f_mel_kernel(
-    const DeviceKrotTable &table,
-    const DeviceMelMaterial *d_materials,
-    const double *d_mx,
-    const double *d_my,
-    const double *d_mz,
-    double *d_f_mel_io,
-    cudaStream_t stream);
-
-void launch_krot_quadrature_h_mel_kernel(
-    const DeviceKrotTable &table,
-    const DeviceMelMaterial *d_materials,
-    const double *d_parent_inv_mu0_ms_w,
-    const double *d_mx,
-    const double *d_my,
-    const double *d_mz,
-    const double *d_u_mech,
-    double *d_h_mel_x,
-    double *d_h_mel_y,
-    double *d_h_mel_z,
-    double *d_e_mel_scalar_out,
     cudaStream_t stream);
 
 void launch_apply_roller_transform_kernel(
@@ -772,7 +749,13 @@ void launch_central_diff_correct_kernel(
     const double *d_v_half,
     double *d_a_next,
     double *d_v_next,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const double *d_full_damping_velocity = nullptr);
+
+void launch_central_diff_remainder_kernel(
+    int n, const uint8_t *mask, double dt, const double *mass, const double *diagonal,
+    const double *provisional, const double *damping_force, const double *v_half,
+    double *acceleration, double *velocity, cudaStream_t stream);
 
 void launch_gen_alpha_predict_kernel(
     int n_vdofs,
@@ -846,7 +829,7 @@ void launch_axpy_combine3_kernel(
 
 void launch_reconstruct_mechanical_fields_kernel(
     const DeviceFieldReconData &recon,
-    const DeviceMelMaterial *d_materials,
+    const MelQuadratureView &quadrature,
     const double *d_mx,
     const double *d_my,
     const double *d_mz,

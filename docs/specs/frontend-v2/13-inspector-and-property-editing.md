@@ -25,7 +25,7 @@ Slots, in fixed order:
 5. **Notices** — tone, title, text and a quick fix or a jump to the field. Validation errors are also attached to the field.
 6. **Sections** — one collapsible section component for every panel, with a value summary when collapsed and a dirty/error marker.
 7. **Property row** — label, physics symbol with a definition card (name, definition, SI unit, typical range), control with in-field unit menu, per-field revert, message. Numeric values can be scrubbed by dragging the symbol. Context menu: copy value, copy as Python, revert field.
-8. **Commit bar** — floating; modes `staged`, `liveViewport`, `immediate` and none as defined in the presentation contract below. Revert/Apply appear only when there is something to commit; Ctrl+Enter applies; costly operations (grid rebuild, re-voxelize, stop run) ask for confirmation.
+8. **Commit bar** — floating; modes `staged`, `liveViewport`, `immediate`, `scriptBuffer` (ADR 0091), and none as defined in the presentation contract below. Revert/Apply appear only when there is something to commit; Ctrl+Enter applies; costly operations (grid rebuild, re-voxelize, stop run) ask for confirmation.
 
 Charts, tables and previews enter as a `custom` row inside a regular section.
 Raw JSON belongs in an explicitly labelled advanced section or a preview dialog.
@@ -263,6 +263,27 @@ semantic selection. Loading a field or snapshot in 3D requires an explicit,
 cancellable command. With Quick Chart open, the mounted 3D viewport must retain
 its camera, topology, field buffers, WebGL context, and idle-frame budget.
 
+### 7.5 Dynamic Script Command Inspector (ADR 0091)
+
+- Governing ADR: [`docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`](../../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Implementation status (2026-12-01): **target contract (planned in Plan D Tasks 3–4)**.
+
+When the user works in the `Script` center tab (`script-editor`), cursor context drives the same single 8-slot `InspectorTemplate` through `script-cursor` selection kinds (`ScriptCursorSelectionRef`) without introducing separate Inspector chrome:
+
+| Selection kind | Purpose & controls |
+|---|---|
+| `script.command` | Recognized DSL call or attribute assignment. Uses domain hue, `dsl_schema.v1`-generated `PropertyRow` controls, SI units, STIX symbols, Option-A editability notices, and `+ / × Optional parameters`. |
+| `script.incomplete` | Error-tolerant `@lezer/python` recovery on half-typed calls; preserves already typed arguments and exposes a *Complete call template* action. |
+| `script.constant` | Top-level constant/symbol definition (`MS_PY = 800e3`) with all usage locations and explicit Option-A choice (*Edit definition (N usages)* vs *Override locally*). |
+| `script.cell` | `# %%` cell header title editor, list of commands inside the cell, and fold toggle. |
+| `script.document` | Script overview, sync/disk policy status, and style-matched Quick-Insert cards (`study`, `fm`, or `def build()`). |
+
+**Focus non-fighting & Option-A rules:**
+- Cursor movement in `Script` updates `SelectionController` only while the editor has focus (clicks immediate; arrow keys ~30 ms debounce).
+- Selecting an object in `3D Viewport` or `Model Explorer` highlights and scrolls the bound line range in `Script` **without** stealing focus or dispatching a reverse `script.command` selection loop.
+- Expressions classified as `complex_expr`, `env_read`, `dict_lookup`, `loop_generated`, `unpacked_kwargs`, `branch_bound`, or `helper_indirected` are never silently overwritten; the Inspector displays the evaluated SI value, a line-jump button, and an explicit opt-in override action only.
+- Paired undo (`AuthoringHistoryController`, bounded to 50 entries) records `{ scene_before, scene_after, script_before, script_after, source }` so undo restores both `replace_scene` and byte-exact `script_before`.
+
 ## 8. Tests
 
 Required tests:
@@ -317,11 +338,30 @@ Footer behavior is owned by the active panel's `InspectorEditSession`:
   show Apply. Reset restores the panel's display baseline.
 - `immediate`: use the panel's named operation buttons; do not show global Apply
   or Revert that have no draft to operate on.
+- `scriptBuffer` (ADR 0091, two-level script sync):
+  - *Level 1 (Command Inspector -> Script Buffer):* excluded from
+    `InspectorDirtySelectionGuard` so moving the cursor across script lines
+    never opens an "unsaved changes" dialog. Each Inspector edit dispatches an
+    atomic CodeMirror transaction (`userEvent: "inspector.patch"`, ~300 ms
+    slider coalescing) unified into the editor's `Ctrl+Z` / `Ctrl+Y` stack.
+    When `IN_SYNC`, editing a simple `literal` or `unit_scaled_literal` may
+    execute the hybrid fast path (simultaneous `<2 ms` CST buffer patch, typed
+    `SceneDocument` transaction, and `S2_applied` update for immediate 3D
+    preview without Python `exec()`).
+  - *Level 2 (Script Buffer -> SceneDocument):* registered as a single
+    `scriptBuffer` entry in `PendingFormRegistry`. `Compute` while
+    `BUFFER_AHEAD` shows a 2-button confirmation (*Apply Script & Compute*
+    default vs *Compute last applied scene (ignore buffer)*), and
+    session-destructive transitions (`New Problem`, `Open Project`,
+    `Open Saved Results`, `ScriptProjectActivation`) require explicit
+    confirmation instead of a silent `reset()`. `Ctrl+Enter` runs `Apply to
+    Scene` identically from both the editor and the Inspector.
 - no edit session: no global mutation buttons. The footer explains that this
   view has no staged edits. Read-only panels need no dummy session.
 
 The footer identifies staged changes as **Draft**, viewport preferences as
-**Live**, and immediate actions as **Immediate**. A geometric draft may have a
+**Live**, immediate actions as **Immediate**, and unapplied script buffer edits
+as **Buffer**. A geometric draft may have a
 viewport preview without changing the applied model; Apply still commits it.
 Where a staged panel also exposes immediate display controls, group and label
 those controls as Live and explain that the draft's Apply and Revert do not

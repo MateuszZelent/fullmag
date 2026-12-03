@@ -1,3 +1,4 @@
+#include "prescribed_mel.cuh"
 /*
  * demag_fp64.cu — GPU double-precision demag field and effective-field helpers.
  *
@@ -432,7 +433,7 @@ __global__ void combine_effective_field_fp64_kernel(
     const double * __restrict__ thermal_noise_z,
     int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
-    int has_magnetoelastic,
+    int has_magnetoelastic, DevicePrescribedMagneticEnergy prescribed,
     double mel_b1,
     double mel_b2,
     double mel_e11, double mel_e22, double mel_e33,
@@ -639,6 +640,8 @@ __global__ void combine_effective_field_fp64_kernel(
         hx += h_mel_coupled_x[idx];
         hy += h_mel_coupled_y[idx];
         hz += h_mel_coupled_z[idx];
+    } else if (prescribed.coefficients) {
+        add_prescribed_mel_field(prescribed, idx, mx, my, mz, ms, hx, hy, hz);
     } else if (has_magnetoelastic && ms > 0.0) {
         double mu0 = 4.0 * kFullmagPi * 1e-7;
         double inv_mu0_ms = -1.0 / (mu0 * ms);
@@ -1158,7 +1161,7 @@ static void launch_effective_field_fp64_impl(
         static_cast<const double*>(ctx.thermal_noise.z),
         has_thermal_cache ? 1 : 0,
         // Magnetoelastic
-        (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0,
+        (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0, ctx.prescribed_mel,
         ctx.mel_b1,
         ctx.mel_b2,
         ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],  // e11, e22, e33

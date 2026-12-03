@@ -319,6 +319,45 @@ fn planned_fem_alpha_by_point(
 }
 
 #[test]
+fn fem_nodal_anisotropy_survives_packing_and_reference_shift() {
+    let mut problem = fem_minimal_test_ir();
+    let m = &mut problem.materials[0];
+    let ku1 = vec![3.0, -2.0, 7.0, 1.0];
+    let ku2 = vec![-5.0, 1.0, 0.0, 8.0];
+    let kc1 = vec![-3.0, 1.0, 6.0, 8.0];
+    let kc2 = vec![2.0, 4.0, -6.0, 9.0];
+    let kc3 = vec![5.0, 1.0, -3.0, 2.0];
+    m.ku_field = Some(ku1.clone());
+    m.ku2_field = Some(ku2.clone());
+    m.kc1_field = Some(kc1.clone());
+    m.kc2_field = Some(kc2.clone());
+    m.kc3_field = Some(kc3.clone());
+    let BackendPlanIR::Fem(fem) = plan(&problem).expect("FEM nodal anisotropy").backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert_eq!(fem.material.ku_field.as_ref(), Some(&ku1));
+    assert_eq!(fem.material.ku2_field.as_ref(), Some(&ku2));
+    assert_eq!(fem.material.kc1_field.as_ref(), Some(&kc1));
+    assert_eq!(fem.material.kc2_field.as_ref(), Some(&kc2));
+    assert_eq!(fem.material.kc3_field.as_ref(), Some(&kc3));
+
+    let shift = -2.5;
+    let shifts = std::collections::BTreeMap::from([(problem.magnets[0].name.clone(), shift)]);
+    let mut shifted = fem.material.clone();
+    shifted.cubic_anisotropy_kc1 = Some(shift);
+    crate::fem::pack_fem_nodal_anisotropy(&problem, &fem.mesh, &fem.object_segments, &mut shifted, Some(&shifts))
+        .expect("stress-free reference on a nodal field");
+    let expected: Vec<_> = kc1.iter().map(|value| value + shift).collect();
+    assert_eq!(shifted.kc1_field, Some(expected));
+    assert_eq!(shifted.kc2_field, Some(kc2));
+    assert_eq!(shifted.kc3_field, Some(kc3));
+
+    problem.materials[0].kc2_field = Some(vec![1.0, 2.0]);
+    let error = plan(&problem).expect_err("an incomplete nodal coefficient must be rejected");
+    assert!(error.reasons.iter().any(|e| e.contains("kc2_field")), "{:?}", error.reasons);
+}
+
+#[test]
 fn fem_multibody_cubic_frame_contract_rejects_divergence_and_promotes_single_active_frame() {
     let mut ir = fem_minimal_test_ir();
     ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];

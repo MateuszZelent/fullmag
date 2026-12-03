@@ -54,6 +54,8 @@ pub(crate) fn collect_scalar_schedules(
                     | "E_demag"
                     | "E_ext"
                     | "E_drive"
+                    | "E_ani"
+                    | "E_dmi"
                     | "E_rotated_dmi"
                     | "E_mel"
                     | "E_el"
@@ -259,6 +261,25 @@ mod tests {
     use fullmag_ir::SamplingPeriodPolicyIR;
 
     #[test]
+    fn dmi_energy_and_rotated_component_can_be_scheduled_together() {
+        let period = 1.0e-15;
+        let outputs = ["E_total", "E_dmi", "E_rotated_dmi"].map(|name| OutputIR::Scalar {
+            name: name.into(),
+            every_seconds: period,
+        });
+        let schedules = collect_scalar_schedules(&outputs).expect("catalogued DMI energies");
+        assert_eq!(
+            schedules.iter().map(|schedule| schedule.name.as_str()).collect::<Vec<_>>(),
+            ["E_total", "E_dmi", "E_rotated_dmi"]
+        );
+        assert!(schedules.iter().all(|schedule| {
+            schedule.every_seconds == period
+                && schedule.next_time == 0.0
+                && schedule.last_sampled_time.is_none()
+        }));
+    }
+
+    #[test]
     fn mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules() {
         let origin = 5e-12;
         let period = 10e-12;
@@ -298,5 +319,28 @@ mod tests {
             .expect_err("unresolved automatic output must fail closed");
 
         assert!(error.contains("unresolved automatic sampling"));
+    }
+
+    #[test]
+    fn scalar_schedules_accept_dmi_and_anisotropy_energies() {
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "E_ani".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_rotated_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+        ];
+
+        let schedules = collect_scalar_schedules(&outputs)
+            .expect("E_ani, E_dmi, and E_rotated_dmi must be accepted scalar schedules");
+        let names: Vec<&str> = schedules.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["E_ani", "E_dmi", "E_rotated_dmi"]);
     }
 }

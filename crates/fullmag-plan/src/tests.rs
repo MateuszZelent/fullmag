@@ -4635,6 +4635,97 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
 }
 
 #[test]
+fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_couple() {
+    use fullmag_ir::{AnisotropyReferenceIR, MechanicalDampingIR, MechanicsIR,
+        ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, StiffnessTensorIR};
+
+    for backend in [BackendTarget::Fdm, BackendTarget::Fem] {
+        for modules in [false, true] {
+            let mut problem = fem_shared_domain_ir_for_magnetoelastic();
+            problem.backend_policy.requested_backend = backend;
+            // The common strip is 6 nm thick. Use an exactly commensurate FDM grid.
+            if backend == BackendTarget::Fdm {
+                let hints = problem.backend_policy.discretization_hints.as_mut().unwrap();
+                hints.fdm.as_mut().unwrap().cell[2] = 2e-9;
+            }
+            if modules {
+                problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+                problem.elastic_bodies.clear();
+                problem.elastic_materials.clear();
+                problem.elasticity_modules.push(ObjectElasticityModuleIR {
+                    id: "film:elastic".into(), object_id: "strip".into(), density_kg_m3: 8700.0,
+                    stiffness: StiffnessTensorIR::Cubic { c11_pa: 2e11, c12_pa: 1.2e11, c44_pa: 8e10 },
+                    damping: MechanicalDampingIR::None, crystal_rotation_so3: None,
+                    absorbing_boundary: None, thermal_bath_enabled: false,
+                });
+                problem.magnetoelastic_modules.push(ObjectMagnetoelasticModuleIR {
+                    id: "film:mel".into(), object_id: "strip".into(), law: problem.magnetostriction_laws.remove(0),
+                    include_lattice_rotation: false, include_shape_rotation: false, include_barnett_gyromagnetic: false,
+                    anisotropy_reference: AnisotropyReferenceIR::Clamped,
+                });
+            }
+            for (stage, requested) in [(0, MechanicsIR::Disabled), (1, MechanicsIR::PrescribedStrain)] {
+                let fullmag_ir::StudyIR::TimeEvolution { dynamics, mechanics, sampling, .. } = &mut problem.study else { unreachable!() };
+                let fullmag_ir::DynamicsIR::Llg { mechanics: legacy, .. } = dynamics;
+                *legacy = None;
+                *mechanics = Some(requested);
+                sampling.outputs.clear();
+                match plan(&problem).expect("stage should plan").backend_plan {
+                    BackendPlanIR::Fdm(p) => {
+                        assert_eq!(p.elastodynamics.is_some(), stage==1 && modules);
+                        assert_eq!(p.mel_uniform_strain.is_some() && p.mel_b1.is_some(), stage==1 && !modules);
+                    }
+                    BackendPlanIR::Fem(p) => {
+                        assert_eq!(p.mechanics.is_some(), stage==1);
+                        assert_eq!(p.magnetoelastic.is_some(), stage==1);
+                    }
+                    _ => panic!("expected a single-domain FDM or FEM plan"),
+                }
+                // Mode 1 has a sample-density producer on the v2 FDM lanes.
+                problem.study.sampling_mut().outputs = vec![
+                    OutputIR::Field { name: "eden_mel".into(), every_seconds: 1e-12 },
+                    OutputIR::Snapshot { field: "eden_mel".into(), component: "3D".into(), every_seconds: 1e-12, layer: None },
+                ];
+                let expected = stage == 1 && modules && backend == BackendTarget::Fdm;
+                let result = plan(&problem);
+                assert_eq!(result.is_ok(), expected, "eden_mel: {backend:?}, stage={stage}, v2={modules}: {:?}", result.err());
+                if expected {
+                    let mut coupled = problem.clone();
+                    let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut coupled.study else { unreachable!() };
+                    *mechanics = Some(MechanicsIR::Elastodynamics { mechanical_dt: Some(1e-14) });
+                    for (component, layer) in [("x", None), ("3D", Some("strip".into()))] {
+                        let output = OutputIR::Snapshot {
+                            field: "eden_mel".into(), component: component.into(), every_seconds: 1e-12, layer,
+                        };
+                        problem.study.sampling_mut().outputs = vec![output.clone()];
+                        coupled.study.sampling_mut().outputs = vec![output];
+                        assert!(plan(&problem).unwrap_err().reasons.iter().any(|r| r.contains("full scalar field")));
+                        plan(&coupled).expect("preserve bidirectional snapshot admission");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_none_is_valid_without_elasticity_and_skips_multilayer_mechanics() {
+    let mut problem = stacked_two_body_multilayer_problem();
+    let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut problem.study else { unreachable!() };
+    *mechanics = Some(serde_json::from_str(r#"{"kind":"none"}"#).unwrap());
+    let BackendPlanIR::FdmMultilayer(first) = plan(&problem).unwrap().backend_plan else { panic!("expected multilayer") };
+    assert!(first.elastodynamics.is_none());
+    let row: fullmag_ir::ObjectElasticityModuleIR = serde_json::from_value(serde_json::json!({
+        "id":"free:elastic", "object_id":"free", "density_kg_m3":8000., "thermal_bath_enabled":true,
+        "stiffness":{"symmetry":"cubic", "c11_pa":200e9,"c12_pa":100e9,"c44_pa":80e9}
+    })).unwrap();
+    problem.elasticity_modules.push(row);
+    assert!(!crate::mechanics::problem_has_elastic_thermal_bath(&problem));
+    let BackendPlanIR::FdmMultilayer(second) = plan(&problem).unwrap().backend_plan else { panic!("expected multilayer") };
+    assert!(second.elastodynamics.is_none());
+}
+
+#[test]
 fn fem_prescribed_strain_magnetoelastic_lowers_to_native_plan() {
     let ir = fem_shared_domain_ir_for_magnetoelastic();
 

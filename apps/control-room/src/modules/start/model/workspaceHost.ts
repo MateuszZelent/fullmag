@@ -129,6 +129,29 @@ export async function saveNewScript(request: {
   );
 }
 
+/**
+ * R2-compliant Save & Bind bridge: saves the active script text through the
+ * native host Save dialog and binds the resulting opaque `WorkspaceItem` back
+ * to the session. The renderer never supplies a destination filesystem path.
+ * Resolves to null when the person cancels the dialog.
+ */
+export async function saveAndBindScript(request: {
+  readonly suggestedName: string;
+  readonly text: string;
+  readonly sessionScopeKey?: string | null;
+}): Promise<WorkspaceItem | null> {
+  const wire: Record<string, unknown> = {
+    suggested_name: request.suggestedName,
+    text: request.text,
+  };
+  if (request.sessionScopeKey) {
+    wire.session_scope_key = request.sessionScopeKey;
+  }
+  return parseWorkspaceDialogResponse(
+    await call("script_save_and_bind", { request: wire }),
+  );
+}
+
 export async function revealWorkspaceItem(id: number): Promise<void> {
   await call("workspace_reveal", { id });
 }

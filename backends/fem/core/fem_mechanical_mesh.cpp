@@ -22,6 +22,48 @@
 #include <unordered_set>
 
 namespace fullmag::fem {
+std::vector<RigidModeCoefficients> rigid_constraint_kernel(
+    int modes, const std::vector<RigidModeCoefficients> &rows)
+{
+    // At most six normalized rigid coordinates. Work directly on C so the
+    // angular resolution of a roller is not lost by squaring a singular value.
+    std::array<RigidModeCoefficients,6> orthogonal{};
+    int rank = 0;
+    auto length = [modes](const RigidModeCoefficients &x) {
+        double n = 0.0;
+        for (int j=0; j<modes; ++j) n = std::hypot(n, x[j]);
+        return n;
+    };
+    auto append_pivot = [&](const std::vector<RigidModeCoefficients> &candidates, double tol) {
+        RigidModeCoefficients pivot{};
+        double best = 0.0;
+        for (auto v : candidates) {
+            for (int pass=0; pass<2; ++pass) for (int k=0; k<rank; ++k) {
+                const auto &q = orthogonal[k];
+                const double d = std::inner_product(v.begin(), v.begin()+modes, q.begin(), 0.0);
+                for (int j=0; j<modes; ++j) v[j] -= d*q[j];
+            }
+            const double n = length(v);
+            if (n > best) { best = n; pivot = v; }
+        }
+        if (!(best > tol)) return false;
+        for (int j=0; j<modes; ++j) orthogonal[rank][j] = pivot[j]/best;
+        ++rank;
+        return true;
+    };
+    double scale = 0.0;
+    for (const auto &row : rows) scale = std::max(scale, length(row));
+    const double eps = 128.0*std::numeric_limits<double>::epsilon();
+    while (rank < modes && append_pivot(rows, eps*scale)) {}
+    const int constrained = rank;
+
+    // Project the coordinate axes onto the complement, selecting the largest residual each time.
+    std::vector<RigidModeCoefficients> axes(modes);
+    for (int j=0; j<modes; ++j) axes[j][j] = 1.0;
+    while (rank < modes && append_pivot(axes, eps)) {}
+    return {orthogonal.begin()+constrained, orthogonal.begin()+rank};
+}
+
 namespace {
 
 inline double dot3(const Vec3 &a, const Vec3 &b) noexcept {
@@ -51,6 +93,89 @@ constexpr Vec3 kCardinalNormals[6] = {
     {0.0, 1.0, 0.0},
     {0.0, 0.0, -1.0},
     {0.0, 0.0, 1.0},
+};
+
+struct FacetBounds {
+    Vec3 bmin, bmax;
+
+    bool overlaps(const FacetBounds &other, double tol) const {
+        for (int d = 0; d < 3; ++d) {
+            if (bmax[d] + tol < other.bmin[d] || other.bmax[d] + tol < bmin[d]) return false;
+        }
+        return true;
+    }
+};
+
+struct FacetGeometry : FacetBounds {
+    std::vector<Vec3> pts;
+};
+
+// Each query retains the original facet IDs for the oriented polygon test.
+class FacetBoundsTree {
+    struct Node {
+        FacetBounds box;
+        size_t begin, end;
+        size_t left = 0, right = 0;
+    };
+
+    const std::vector<FacetGeometry> &facets_;
+    std::vector<size_t> order_;
+    std::vector<Node> nodes_;
+
+    size_t build(size_t begin, size_t end) {
+        FacetBounds box = facets_[order_[begin]];
+        for (size_t i = begin + 1; i < end; ++i) {
+            const auto &face = facets_[order_[i]];
+            for (int d = 0; d < 3; ++d) {
+                box.bmin[d] = std::min(box.bmin[d], face.bmin[d]);
+                box.bmax[d] = std::max(box.bmax[d], face.bmax[d]);
+            }
+        }
+        const size_t id = nodes_.size();
+        nodes_.push_back({box, begin, end});
+        if (end - begin <= 8) return id;
+        int axis = 0;
+        for (int d = 1; d < 3; ++d) {
+            if (box.bmax[d] - box.bmin[d] > box.bmax[axis] - box.bmin[axis]) axis = d;
+        }
+        const size_t mid = begin + (end - begin) / 2;
+        std::nth_element(order_.begin() + begin, order_.begin() + mid, order_.begin() + end,
+            [&](size_t i, size_t j) {
+                const auto &a = facets_[i], &b = facets_[j];
+                return 0.5 * a.bmin[axis] + 0.5 * a.bmax[axis] < 0.5 * b.bmin[axis] + 0.5 * b.bmax[axis];
+            });
+        const size_t left = build(begin, mid);
+        const size_t right = build(mid, end);
+        nodes_[id].left = left;
+        nodes_[id].right = right;
+        return id;
+    }
+
+    void collect(size_t node_id, size_t i, double tol, std::vector<size_t> &matches) const {
+        const Node &node = nodes_[node_id];
+        if (!node.box.overlaps(facets_[i], tol)) return;
+        if (node.left != 0) {
+            collect(node.left, i, tol, matches);
+            collect(node.right, i, tol, matches);
+            return;
+        }
+        for (size_t k = node.begin; k < node.end; ++k) {
+            const size_t j = order_[k];
+            if (j > i && facets_[j].overlaps(facets_[i], tol)) matches.push_back(j);
+        }
+    }
+
+public:
+    explicit FacetBoundsTree(const std::vector<FacetGeometry> &facets)
+        : facets_(facets), order_(facets.size()) {
+        std::iota(order_.begin(), order_.end(), size_t{0});
+        if (!order_.empty()) build(0, order_.size());
+    }
+
+    void candidates(size_t i, double tol, std::vector<size_t> &matches) const {
+        matches.clear();
+        collect(0, i, tol, matches);
+    }
 };
 
 // 2D Sutherland-Hodgman convex polygon clipping for Audit #2 §2 non-conforming overlap check.
@@ -88,14 +213,17 @@ std::vector<Pt2> clip_polygon_convex_2d(
     if (output.size() < 3u || clip.size() < 3u) {
         return {};
     }
-    constexpr double kEps = 1e-12;
     for (size_t e = 0; e < clip.size(); ++e) {
         const Pt2 &a = clip[e];
         const Pt2 &b = clip[(e + 1u) % clip.size()];
         const double ex = b.x - a.x;
         const double ey = b.y - a.y;
         const auto side = [&](const Pt2 &p) -> double {
-            return ex * (p.y - a.y) - ey * (p.x - a.x);
+            const double lhs = ex * (p.y - a.y);
+            const double rhs = ey * (p.x - a.x);
+            const double roundoff = 16.0 * std::numeric_limits<double>::epsilon() *
+                                    (std::abs(lhs) + std::abs(rhs));
+            return std::abs(lhs - rhs) <= roundoff ? 0.0 : lhs - rhs;
         };
         std::vector<Pt2> input = std::move(output);
         output.clear();
@@ -106,24 +234,13 @@ std::vector<Pt2> clip_polygon_convex_2d(
         double s_val = side(s);
         for (const Pt2 &p : input) {
             const double p_val = side(p);
-            const bool p_in = (p_val >= -kEps);
-            const bool s_in = (s_val >= -kEps);
-            if (p_in) {
-                if (!s_in) {
-                    const double denom = s_val - p_val;
-                    if (std::abs(denom) > 1e-30) {
-                        const double t = s_val / denom;
-                        output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
-                    }
-                }
-                output.push_back(p);
-            } else if (s_in) {
-                const double denom = s_val - p_val;
-                if (std::abs(denom) > 1e-30) {
-                    const double t = s_val / denom;
-                    output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
-                }
+            const bool p_in = p_val >= 0.0;
+            const bool s_in = s_val >= 0.0;
+            if (p_in != s_in) {
+                const double t = s_val / (s_val - p_val);
+                output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
             }
+            if (p_in) output.push_back(p);
             s = p;
             s_val = p_val;
         }
@@ -143,7 +260,9 @@ void symmetric_eigen_small(
     for (int i = 0; i < n; ++i) {
         evecs_col_major[static_cast<size_t>(i * n + i)] = 1.0;
     }
-    for (int sweep = 0; sweep < 80; ++sweep) {
+    double scale = 0.0;
+    for (double entry : a_row_major) scale = std::max(scale, std::abs(entry));
+    for (int sweep = 0; n > 1 && sweep < 80; ++sweep) {
         double max_off = 0.0;
         int p = 0;
         int q = 1;
@@ -157,9 +276,7 @@ void symmetric_eigen_small(
                 }
             }
         }
-        if (max_off <= 1e-15 * std::max(1.0,
-                std::abs(a_row_major[static_cast<size_t>(p * n + p)]) +
-                std::abs(a_row_major[static_cast<size_t>(q * n + q)]))) {
+        if (max_off <= 5e-16 * scale) {
             break;
         }
         const double app = a_row_major[static_cast<size_t>(p * n + p)];
@@ -277,6 +394,7 @@ bool MechanicalSubMeshSpace::build_from_parent(
     std::vector<uint8_t> parent_vertex_in_mech(parent_state.n_nodes, 0u);
     std::vector<uint8_t> parent_vertex_in_fm(parent_state.n_nodes, 0u);
     size_t expected_mech_elements = 0u;
+    magnetic_only_parent_elements.clear();
 
     for (uint32_t e = 0; e < parent_state.n_elements; ++e) {
         const uint32_t marker = (e < parent_state.cell_markers.size())
@@ -287,6 +405,12 @@ bool MechanicalSubMeshSpace::build_from_parent(
             ? (marker != 0u)
             : (fm_region_markers.find(marker) != fm_region_markers.end()));
         const int attr = is_mech ? static_cast<int>(marker) : parent_air_attribute;
+        if (!is_mech) {
+            const bool parent_magnetic = e < parent_state.magnetic_element_mask.size()
+                ? parent_state.magnetic_element_mask[e] != 0u
+                : marker != 0u && !parent_state.non_magnetic_solid_markers.count(marker);
+            if (parent_magnetic) magnetic_only_parent_elements.push_back(e);
+        }
 
         const uint32_t start = parent_state.cell_offsets[e];
         const uint32_t end = parent_state.cell_offsets[e + 1u];
@@ -681,6 +805,33 @@ bool MechanicalSubMeshSpace::build_from_parent(
         }
     }
 
+    // A vertex-shared H1 component can contain several solids joined only at
+    // a point or along an edge. Record such joints before building its rigid basis.
+    std::vector<int> face_parent(submesh->GetNE());
+    std::iota(face_parent.begin(), face_parent.end(), 0);
+    auto face_root = [&](int e) {
+        while (face_parent[e] != e) {
+            face_parent[e] = face_parent[face_parent[e]];
+            e = face_parent[e];
+        }
+        return e;
+    };
+    for (int face = 0; face < submesh->GetNumFaces(); ++face) {
+        int left = -1, right = -1;
+        submesh->GetFaceElements(face, &left, &right);
+        if (left >= 0 && right >= 0) face_parent[face_root(right)] = face_root(left);
+    }
+    quasistatic_contact_parent_vertex = -1;
+    for (size_t v = 0; v < vert_to_elems.size(); ++v) {
+        const auto &adjacent = vert_to_elems[v];
+        if (adjacent.empty()) continue;
+        const int body = face_root(adjacent.front());
+        if (std::any_of(adjacent.begin(), adjacent.end(), [&](int e) { return face_root(e) != body; })) {
+            quasistatic_contact_parent_vertex = static_cast<int>(mech_vertex_to_parent[v]);
+            break;
+        }
+    }
+
     components.clear();
     elem_to_component.assign(n_mech_elements, std::numeric_limits<uint32_t>::max());
     uint32_t next_comp_id = 0u;
@@ -718,6 +869,14 @@ bool MechanicalSubMeshSpace::build_from_parent(
 #endif
 }
 
+bool MechanicalSubMeshSpace::validate_quasistatic_topology(std::string &error) const {
+    if (quasistatic_contact_parent_vertex < 0) return true;
+    error = "quasistatic_lower_dimensional_contact: solids connected only by a vertex or edge at parent vertex "
+        + std::to_string(quasistatic_contact_parent_vertex)
+        + " require an explicit joint model or a conforming face bond";
+    return false;
+}
+
 bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string &error) const {
     error.clear();
 #if !FULLMAG_HAS_MFEM_STACK
@@ -730,15 +889,10 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
     const double plane_tol = (std::isfinite(diag) && diag > 0.0) ? std::max(diag * 1e-7, 1e-16) : 1e-12;
 
     // Precompute AABB and vertex coordinates for every boundary facet of submesh.
-    struct FacetGeom {
-        Vec3 bmin{};
-        Vec3 bmax{};
-        std::vector<Vec3> pts;
-    };
     const size_t nf = boundary_facets.size();
-    std::vector<FacetGeom> geoms(nf);
+    std::vector<FacetGeometry> geoms(nf);
     for (size_t i = 0; i < nf; ++i) {
-        FacetGeom &g = geoms[i];
+        auto &g = geoms[i];
         g.bmin = {
             std::numeric_limits<double>::infinity(),
             std::numeric_limits<double>::infinity(),
@@ -761,6 +915,8 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
         }
     }
 
+    FacetBoundsTree tree(geoms);
+    std::vector<size_t> candidates;
     for (size_t i = 0; i < nf; ++i) {
         const auto &fa = boundary_facets[i];
         const auto &ga = geoms[i];
@@ -778,7 +934,9 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
         u_axis = {u_axis[0] / un, u_axis[1] / un, u_axis[2] / un};
         const Vec3 v_axis = cross3(na, u_axis);
 
-        for (size_t j = i + 1u; j < nf; ++j) {
+        tree.candidates(i, plane_tol, candidates);
+        std::vector<Pt2> poly_a;
+        for (size_t j : candidates) {
             const auto &fb = boundary_facets[j];
             const auto &gb = geoms[j];
             if (fb.area_m2 <= 0.0) {
@@ -786,17 +944,6 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
             }
             // Must have nearly opposite outward normals (two exterior solid faces pressing against each other).
             if (dot3(na, fb.outward_normal) > -0.99) {
-                continue;
-            }
-            // Fast AABB rejection with tolerance.
-            bool box_overlap = true;
-            for (int a = 0; a < 3; ++a) {
-                if (ga.bmax[a] + plane_tol < gb.bmin[a] || gb.bmax[a] + plane_tol < ga.bmin[a]) {
-                    box_overlap = false;
-                    break;
-                }
-            }
-            if (!box_overlap) {
                 continue;
             }
             // Verify coplanarity of all vertices of facet B with facet A's plane.
@@ -812,11 +959,12 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
             }
 
             // Project both polygons into 2D (u_axis, v_axis) and compute exact intersection area.
-            std::vector<Pt2> poly_a;
-            poly_a.reserve(ga.pts.size());
-            for (const Vec3 &pa : ga.pts) {
-                const Vec3 d = sub3(pa, fa.centroid);
-                poly_a.push_back({dot3(d, u_axis), dot3(d, v_axis)});
+            if (poly_a.empty()) {
+                poly_a.reserve(ga.pts.size());
+                for (const Vec3 &pa : ga.pts) {
+                    const Vec3 d = sub3(pa, fa.centroid);
+                    poly_a.push_back({dot3(d, u_axis), dot3(d, v_axis)});
+                }
             }
             std::vector<Pt2> poly_b;
             poly_b.reserve(gb.pts.size());
@@ -976,6 +1124,8 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
         return false;
     }
 
+    if (!validate_quasistatic_topology(error)) return false;
+
     const int n_scalar = u_fespace.GetNDofs();
     const int n_vdofs = u_fespace.GetVSize();
 
@@ -1007,7 +1157,6 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
 
     // Helper for M-inner product <a, b>_M = a^T M b.
     mfem::Vector mv_tmp(n_vdofs);
-    mfem::Vector kv_tmp(n_vdofs);
     const auto m_dot = [&](const std::vector<double> &a, const std::vector<double> &b) -> double {
         mfem::Vector vb(const_cast<double *>(b.data()), n_vdofs);
         mass_matrix.Mult(vb, mv_tmp);
@@ -1107,91 +1256,34 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
             }
         }
 
-        // Build 6x6 positive semi-definite constraint + K_rot Gram matrix G_ab in the Q6 basis:
-        // Any linear combination c in R^6 is a true zero-energy RBM of component s iff:
-        //   (1) sum_dof_ess ( (Q6 c)_dof )^2 == 0  (essential Dirichlet / cardinal Roller BCs),
-        //   (2) sum_general_roller ( n . (Q6 c)(node) )^2 == 0,
-        //   (3) c^T (Q6^T K_rot Q6) c == 0  (if K_rot is present and PSD, e.g. easy-axis 6 -> 4!).
         const int nq = static_cast<int>(q6.size());
-        std::vector<double> g_bc(static_cast<size_t>(nq * nq), 0.0);
-        double bc_scale = 0.0;
+        std::vector<RigidModeCoefficients> constraint_rows;
         for (int dof : comp.vector_dof_indices) {
-            if (ess_mask[static_cast<size_t>(dof)] == 0u) {
-                continue;
-            }
-            for (int a = 0; a < nq; ++a) {
-                const double qa = q6[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                if (qa == 0.0) {
-                    continue;
-                }
-                for (int b = a; b < nq; ++b) {
-                    const double val = qa * q6[static_cast<size_t>(b)][static_cast<size_t>(dof)];
-                    g_bc[static_cast<size_t>(a * nq + b)] += val;
-                    if (a != b) {
-                        g_bc[static_cast<size_t>(b * nq + a)] += val;
-                    }
-                    bc_scale = std::max(bc_scale, std::abs(val));
-                }
-            }
+            if (!ess_mask[dof]) continue;
+            RigidModeCoefficients row{};
+            for (int a=0; a<nq; ++a) row[a] = q6[a][dof];
+            constraint_rows.push_back(row);
         }
         for (const auto &rc : constraints.general_roller_constraints) {
-            if (comp_scalar_set.find(rc.node_id) == comp_scalar_set.end()) {
-                continue;
+            if (comp_scalar_set.find(rc.node_id) == comp_scalar_set.end()) continue;
+            RigidModeCoefficients row{};
+            for (int c=0; c<3; ++c) {
+                const int dof = u_fespace.DofToVDof(rc.node_id, c);
+                for (int a=0; a<nq; ++a) row[a] += rc.unit_normal[c]*q6[a][dof];
             }
-            const int d0 = u_fespace.DofToVDof(rc.node_id, 0);
-            const int d1 = u_fespace.DofToVDof(rc.node_id, 1);
-            const int d2 = u_fespace.DofToVDof(rc.node_id, 2);
-            for (int a = 0; a < nq; ++a) {
-                const double na =
-                    rc.unit_normal[0] * q6[static_cast<size_t>(a)][static_cast<size_t>(d0)] +
-                    rc.unit_normal[1] * q6[static_cast<size_t>(a)][static_cast<size_t>(d1)] +
-                    rc.unit_normal[2] * q6[static_cast<size_t>(a)][static_cast<size_t>(d2)];
-                for (int b = a; b < nq; ++b) {
-                    const double nb =
-                        rc.unit_normal[0] * q6[static_cast<size_t>(b)][static_cast<size_t>(d0)] +
-                        rc.unit_normal[1] * q6[static_cast<size_t>(b)][static_cast<size_t>(d1)] +
-                        rc.unit_normal[2] * q6[static_cast<size_t>(b)][static_cast<size_t>(d2)];
-                    const double val = na * nb;
-                    g_bc[static_cast<size_t>(a * nq + b)] += val;
-                    if (a != b) {
-                        g_bc[static_cast<size_t>(b * nq + a)] += val;
-                    }
-                    bc_scale = std::max(bc_scale, std::abs(val));
-                }
-            }
+            constraint_rows.push_back(row);
         }
-
-        // First restrict to exact BC-compatible RBM subspace (kernel of g_bc).
         std::vector<std::vector<double>> q_bc;
-        if (bc_scale <= 0.0) {
-            q_bc = q6;
+        if (constraint_rows.empty()) {
+            q_bc = std::move(q6);
         } else {
-            std::vector<double> evals;
-            std::vector<double> evecs;
-            symmetric_eigen_small(nq, g_bc, evals, evecs);
-            double max_ev = 0.0;
-            for (double ev : evals) {
-                max_ev = std::max(max_ev, std::abs(ev));
-            }
-            const double tol = 1e-11 * std::max(max_ev, 1e-30);
-            for (int k = 0; k < nq; ++k) {
-                if (std::abs(evals[static_cast<size_t>(k)]) <= tol) {
-                    std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                    for (int a = 0; a < nq; ++a) {
-                        const double ca = evecs[static_cast<size_t>(k * nq + a)];
-                        for (int dof : comp.vector_dof_indices) {
-                            mode[static_cast<size_t>(dof)] +=
-                                ca * q6[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                        }
-                    }
-                    // Explicitly zero essential DOFs to kill rounding noise.
-                    for (int dof : comp.vector_dof_indices) {
-                        if (ess_mask[static_cast<size_t>(dof)] != 0u) {
-                            mode[static_cast<size_t>(dof)] = 0.0;
-                        }
-                    }
-                    q_bc.push_back(std::move(mode));
+            for (const auto &coeff : rigid_constraint_kernel(nq, constraint_rows)) {
+                std::vector<double> mode(n_vdofs, 0.0);
+                for (int dof : comp.vector_dof_indices) {
+                    if (ess_mask[dof]) continue;
+                    for (int a=0; a<nq; ++a) mode[dof] += coeff[a]*q6[a][dof];
                 }
+                q_bc.push_back(std::move(mode));
             }
         }
 
@@ -1200,52 +1292,55 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
         comp.rbm_basis_m_orthonormal.clear();
         const int nbc = static_cast<int>(q_bc.size());
         if (k_rot_matrix != nullptr && nbc > 0) {
-            std::vector<double> g_rot(static_cast<size_t>(nbc * nbc), 0.0);
-            double max_rot = 0.0;
-            for (int a = 0; a < nbc; ++a) {
-                mfem::Vector va(q_bc[static_cast<size_t>(a)].data(), n_vdofs);
-                k_rot_matrix->Mult(va, kv_tmp);
-                for (int b = a; b < nbc; ++b) {
-                    double s = 0.0;
-                    for (int dof : comp.vector_dof_indices) {
-                        s += q_bc[static_cast<size_t>(b)][static_cast<size_t>(dof)] * kv_tmp(dof);
+            const int *offsets = k_rot_matrix->HostReadI();
+            const int *columns = k_rot_matrix->HostReadJ();
+            const double *values = k_rot_matrix->HostReadData();
+            std::array<long double, 36> gram{};
+            long double absolute_form = 0.0L;
+            for (int row : comp.vector_dof_indices) {
+                std::array<long double, 6> action{};
+                double max_row = 0.0;
+                for (const auto &mode : q_bc) max_row = std::max(max_row, std::abs(mode[row]));
+                long double row_bound = 0.0L;
+                for (int p = offsets[row]; p < offsets[row + 1]; ++p) {
+                    const long double value = values[p];
+                    const int col = columns[p];
+                    double max_col = 0.0;
+                    for (int a = 0; a < nbc; ++a) {
+                        action[a] += value * q_bc[a][col];
+                        max_col = std::max(max_col, std::abs(q_bc[a][col]));
                     }
-                    g_rot[static_cast<size_t>(a * nbc + b)] = s;
-                    g_rot[static_cast<size_t>(b * nbc + a)] = s;
-                    max_rot = std::max(max_rot, std::abs(s));
+                    row_bound += std::abs(value) * max_col;
+                }
+                absolute_form += max_row * row_bound;
+                for (int a = 0; a < nbc; ++a) for (int b = a; b < nbc; ++b) {
+                    gram[a * nbc + b] += 0.5L * (q_bc[a][row] * action[b] + q_bc[b][row] * action[a]);
                 }
             }
-            if (max_rot > 1e-24) {
-                std::vector<double> evals;
-                std::vector<double> evecs;
-                symmetric_eigen_small(nbc, g_rot, evals, evecs);
-                double max_ev = 0.0;
-                for (double ev : evals) {
-                    max_ev = std::max(max_ev, std::abs(ev));
-                }
-                const double tol = 1e-9 * max_ev;
-                for (int k = 0; k < nbc; ++k) {
-                    const double ev = evals[static_cast<size_t>(k)];
-                    if (ev < -tol) {
-                        error =
-                            "quasistatic static Hessian K + K_rot_2 is indefinite (negative rotational curvature) "
+            std::vector<double> g_rot(nbc * nbc);
+            for (int a = 0; a < nbc; ++a) for (int b = a; b < nbc; ++b) {
+                g_rot[a * nbc + b] = g_rot[b * nbc + a] = static_cast<double>(gram[a * nbc + b]);
+            }
+            const double tol = static_cast<double>(128 * std::numeric_limits<double>::epsilon() * absolute_form);
+            if (!std::isfinite(tol) || !std::all_of(g_rot.begin(), g_rot.end(), [](double x) { return std::isfinite(x); })) {
+                error = "quasistatic static Hessian has a non-finite rotational restriction";
+                return false;
+            }
+            std::vector<double> evals, evecs;
+            symmetric_eigen_small(nbc, g_rot, evals, evecs);
+            for (int k = 0; k < nbc; ++k) {
+                if (evals[k] < -tol) {
+                    error = "quasistatic static Hessian K + K_rot_2 is indefinite (negative rotational curvature) "
                             "on a free mechanical component; clamp the body or use elastodynamics";
-                        return false;
-                    }
-                    if (std::abs(ev) <= tol) {
-                        std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                        for (int a = 0; a < nbc; ++a) {
-                            const double ca = evecs[static_cast<size_t>(k * nbc + a)];
-                            for (int dof : comp.vector_dof_indices) {
-                                mode[static_cast<size_t>(dof)] +=
-                                    ca * q_bc[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                            }
-                        }
-                        comp.rbm_basis_m_orthonormal.push_back(std::move(mode));
-                    }
+                    return false;
                 }
-            } else {
-                comp.rbm_basis_m_orthonormal = std::move(q_bc);
+                if (evals[k] > tol) continue;
+                std::vector<double> mode(n_vdofs, 0.0);
+                for (int a = 0; a < nbc; ++a) {
+                    const double coefficient = evecs[k * nbc + a];
+                    for (int dof : comp.vector_dof_indices) mode[dof] += coefficient * q_bc[a][dof];
+                }
+                comp.rbm_basis_m_orthonormal.push_back(std::move(mode));
             }
         } else {
             comp.rbm_basis_m_orthonormal = std::move(q_bc);

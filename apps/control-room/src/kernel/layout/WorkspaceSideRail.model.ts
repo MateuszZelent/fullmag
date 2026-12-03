@@ -58,6 +58,7 @@ const LIVE_ZONE2_EXPLORER_TAB_IDS = new Set([
   "resources",
   "live-charts",
   "helper",
+  "script-outline",
 ]);
 
 const GLOBAL_ZONE3_EXPLORER_TAB_IDS = new Set([

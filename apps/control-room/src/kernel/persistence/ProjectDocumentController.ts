@@ -1,3 +1,5 @@
+import { resolveSyncedAppliedScriptSource } from "@/modules/script-editor/public";
+
 import type {
   ProjectArchiveRequest,
   ProjectAuthoringUpdateRequest,
@@ -141,8 +143,18 @@ export interface ProjectAuthoringSessionBinding {
   verifyCurrent(): Promise<void>;
 }
 
+export type ProjectAppliedSourceProvider = (
+  sceneDocument: Record<string, unknown>,
+) => string | null;
+
+export interface SynchronizeProjectAuthoringOptions {
+  /** Optional explicit `S2_applied` script text synced to `sceneDocument`. */
+  readonly appliedSource?: string | null;
+}
+
 export class ProjectDocumentController {
   private authoringSessionBinding: ProjectAuthoringSessionBinding | null = null;
+  private appliedSourceProvider: ProjectAppliedSourceProvider | null = null;
   private snapshot: ProjectDocumentSnapshot = EMPTY_PROJECT_DOCUMENT_SNAPSHOT;
   private readonly listeners = new Set<() => void>();
   private activeOperation: ProjectDocumentOperation | null = null;
@@ -169,6 +181,14 @@ export class ProjectDocumentController {
     if (this.scriptImportNotice === null) return;
     this.scriptImportNotice = null;
     this.notify();
+  }
+
+  /**
+   * Registers an optional provider returning synced `S2_applied` Python text for
+   * the `scene_document` being persisted into `.fms` `project/source.py`.
+   */
+  setAppliedSourceProvider(provider: ProjectAppliedSourceProvider | null): void {
+    this.appliedSourceProvider = provider;
   }
 
   canSave(): boolean {
@@ -382,6 +402,7 @@ export class ProjectDocumentController {
   async synchronizeAuthoring(
     sceneDocument: Record<string, unknown>,
     verifyCurrent?: () => Promise<void>,
+    options?: SynchronizeProjectAuthoringOptions,
   ): Promise<ProjectDocumentResource> {
     this.assertOperationAvailable();
     const currentSnapshot = this.documentView();
@@ -410,12 +431,22 @@ export class ProjectDocumentController {
     try {
       const detachedSceneDocument =
         cloneBoundedProjectJsonObject(sceneDocument);
+      const resolvedAppliedSource =
+        options?.appliedSource !== undefined
+          ? options.appliedSource
+          : this.appliedSourceProvider
+            ? this.appliedSourceProvider(detachedSceneDocument)
+            : resolveSyncedAppliedScriptSource(detachedSceneDocument);
       const request: ProjectAuthoringUpdateRequest = {
         archive_base64: currentResource.archive_base64,
         display_name: currentSnapshot.fileName,
         expected_project_id: currentResource.project_id,
         expected_revision: currentResource.revision,
         scene_document: detachedSceneDocument,
+        ...(typeof resolvedAppliedSource === "string" &&
+        resolvedAppliedSource.length > 0
+          ? { applied_source: resolvedAppliedSource }
+          : {}),
       };
       if (verifyCurrent) await verifyCurrent();
       const response = validateProjectDocumentResource(

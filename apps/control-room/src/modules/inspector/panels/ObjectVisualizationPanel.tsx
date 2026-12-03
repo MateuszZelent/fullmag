@@ -1,5 +1,6 @@
 "use client";
 
+import { resolveMaterialClass } from "@/shared/domain/material/materialLibrary";
 import { isTransportConductorRole } from "@/shared/domain/physics/objectMagneticModel";
 import { hasSessionAcDcAntennaModule } from "@/kernel/resources/sessionPhysicsModules";
 import { isScalarSpatialQuantityId, resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
@@ -124,6 +125,9 @@ import { InspectorGroup } from "../primitives/InspectorGroup";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import {
   buildVisualizationPanelSections,
+  isElasticOnlySceneDocument,
+  resolveDefaultObjectVisualizationQuantityId,
+  resolveObjectVisualizationMaterialScope,
   visualizationQuantityItems,
   visualizationQuantitySelectionState,
   surfaceColorSourceFieldMetaComponent,
@@ -502,6 +506,45 @@ function useObjectVisualizationPanelState(
     resolvedTarget.kind === "object" || resolvedTarget.kind === "region" ||
       resolvedTarget.kind === "part" && Boolean(contextObjectId)
   ));
+  const contextMaterialClass = useMemo(() => {
+    const matRef = contextObject?.material_ref?.trim() ?? "";
+    if (!matRef) return null;
+    const mat = scene.data?.materials?.find((entry) => entry.id === matRef);
+    return mat ? resolveMaterialClass(mat) : null;
+  }, [contextObject?.material_ref, scene.data?.materials]);
+  const elasticOnlyScene = useMemo(
+    () => isElasticOnlySceneDocument(scene.data),
+    [scene.data],
+  );
+  const materialScope = useMemo(
+    () =>
+      hasObjectContext
+        ? resolveObjectVisualizationMaterialScope({ object: contextObject, scene: scene.data })
+        : elasticOnlyScene
+          ? "elastic_solid"
+          : null,
+    [contextObject, elasticOnlyScene, hasObjectContext, scene.data],
+  );
+  const hasElasticityModule = useMemo(
+    () =>
+      Boolean(
+        contextObject &&
+          (scene.data?.elasticity_modules ?? []).some(
+            (mod) => (mod as { object_id?: unknown })?.object_id === contextObject.id,
+          ),
+      ),
+    [contextObject, scene.data?.elasticity_modules],
+  );
+  const hasMagnetoelasticModule = useMemo(
+    () =>
+      Boolean(
+        contextObject &&
+          (scene.data?.magnetoelastic_modules ?? []).some(
+            (mod) => (mod as { object_id?: unknown })?.object_id === contextObject.id,
+          ),
+      ),
+    [contextObject, scene.data?.magnetoelastic_modules],
+  );
   const ownQuantityCatalog = useQuantityCatalogResource({
     stageId: artifactInspection ? artifactInspectionOwner?.runtimeStageId ?? "" : undefined,
     runId: artifactInspectionOwner?.runId,
@@ -510,7 +553,12 @@ function useObjectVisualizationPanelState(
   const rawQuantityCatalog = quantityCatalogOverride ?? ownQuantityCatalog;
   const quantityCatalog = useMemo(() => {
     const data = hasObjectContext
-      ? resolveObjectVisualizationQuantityCatalog(rawQuantityCatalog.data, contextObject)
+      ? resolveObjectVisualizationQuantityCatalog(rawQuantityCatalog.data, contextObject, {
+          materialClass: contextMaterialClass,
+          hasElasticityModule,
+          hasMagnetoelasticModule,
+          elasticOnlyScene,
+        })
       : rawQuantityCatalog.data;
     return {
       ...rawQuantityCatalog,
@@ -518,11 +566,25 @@ function useObjectVisualizationPanelState(
         ? { ...data, quantities: data.quantities.filter((entry) => artifactInspectionQuantity(data, entry.id) && (resolvedTarget?.kind !== "airbox" || entry.id === "H_ant")) }
         : data,
     };
-  }, [artifactInspection, resolvedTarget?.kind, contextObject, hasObjectContext, rawQuantityCatalog]);
+  }, [
+    artifactInspection,
+    contextMaterialClass,
+    contextObject,
+    elasticOnlyScene,
+    hasElasticityModule,
+    hasMagnetoelasticModule,
+    hasObjectContext,
+    rawQuantityCatalog,
+    resolvedTarget?.kind,
+  ]);
   const objectContext = hasObjectContext ? {
     object: contextObject,
     // Resource keys already isolate session/run/stage; keep the last-good selection during refresh.
     quantityCatalog: quantityCatalog.data,
+    materialClass: contextMaterialClass,
+    hasElasticityModule,
+    hasMagnetoelasticModule,
+    elasticOnlyScene,
   } : undefined;
   const inheritedSettings =
     resolvedTarget?.kind === "region" && selection.objectId
@@ -1329,6 +1391,8 @@ function useObjectVisualizationPanelState(
     setPatchChildRegions,
     primitiveDisplayToggleVisible,
     presentationRole: contextObject?.role,
+    materialScope,
+    elasticSolidQuantityScope: materialScope === "elastic_solid",
     conductorQuantityScope: hasObjectContext && isTransportConductorRole(contextObject?.role),
     vectorBudgetRange,
     vectorBudgetRanges,
@@ -1715,10 +1779,25 @@ function ObjectVisualizationPanelView({
     }
     return false;
   })();
-  const effectiveQuantityId =
-    authoredMagnetizationAvailable && !settings.activeQuantityId
-      ? "m"
-      : settings.activeQuantityId;
+  const effectiveQuantityId = (() => {
+    if (settings.activeQuantityId) return settings.activeQuantityId;
+    if (panel.elasticSolidQuantityScope) {
+      const availableCatalogIds = quantityCatalog.data?.quantities.map((q) => q.id) ?? [];
+      if (availableCatalogIds.length > 0) {
+        return resolveDefaultObjectVisualizationQuantityId(
+          { role: panel.presentationRole, materialScope: panel.materialScope },
+          availableCatalogIds,
+        );
+      }
+      return "";
+    }
+    if (authoredMagnetizationAvailable) {
+      return resolveDefaultObjectVisualizationQuantityId(
+        { role: panel.presentationRole, materialScope: panel.materialScope },
+      );
+    }
+    return settings.activeQuantityId;
+  })();
   const quantitySectionSettings =
     effectiveQuantityId !== settings.activeQuantityId
       ? { ...settings, activeQuantityId: effectiveQuantityId }
@@ -1741,6 +1820,7 @@ function ObjectVisualizationPanelView({
       authoredMagnetizationAvailable,
       panel.conductorQuantityScope,
       acDcModuleActive,
+      panel.elasticSolidQuantityScope,
     ),
     loading: fieldCatalogLoading,
     error: fieldCatalogError,
@@ -1870,6 +1950,7 @@ function ObjectVisualizationPanelView({
                   <VisualizationQuantitySection
                     acDcActive={acDcModuleActive}
                     conductor={panel.conductorQuantityScope}
+                    elasticSolid={panel.elasticSolidQuantityScope}
                     fieldCatalog={fieldCatalog.data}
                     fieldCatalogLoading={fieldCatalogLoading}
                     fieldCatalogError={fieldCatalogError}
