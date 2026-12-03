@@ -4026,13 +4026,15 @@ fn execute_native_fem(
     let time_events = crate::time_events::build_native_fem_stage_event_schedule(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
-        0.0,
+        &plan.time_stage,
         until_seconds,
         outputs,
-        crate::schedules::OUTPUT_TIME_TOLERANCE,
         native_relaxation_step.is_none(),
     );
     let mut field_schedules = collect_field_schedules(outputs)?;
+    for schedule in &mut field_schedules {
+        schedule.next_time = plan.time_stage.start_time_s;
+    }
     let stage_autosave_initial_table_requested = native_fem_should_initialize_stage_autosave_table(
         artifact_writer
             .as_ref()
