@@ -14724,7 +14724,7 @@
             ]
           },
           "component": {
-            "description": "Component to return.\n\nAccepted values: `full` (default), `magnitude`, `x`, `y`, `z`, `c0`, `c1`, \u2026, `cN-1`.\n\n- `full` \u2192 full interleaved vector (nComp unchanged)\n- `magnitude` \u2192 per-point L2 norm (nComp=1)\n- `x`/`y`/`z`/`cN` \u2192 single component by index (nComp=1)",
+            "description": "Component to return.\n\nAccepted values: `full` (default), `magnitude`, `x`, `y`, `z`, `c0`, `c1`, …, `cN-1`.\n\n- `full` → full interleaved vector (nComp unchanged)\n- `magnitude` → per-point L2 norm (nComp=1)\n- `x`/`y`/`z`/`cN` → single component by index (nComp=1)",
             "type": [
               "string",
               "null"
@@ -32255,7 +32255,7 @@
       },
       "PlanarMultisliceState": {
         "additionalProperties": false,
-        "description": "Multislice presentation (F6 B2, note 0970 \u00a7 Multislice panels): panels of\nthe Default source at fixed position fractions along the current plane\nnormal, sharing quantity, component, colour range and palette. Each panel\nis its own sample (`position_fraction` query override).",
+        "description": "Multislice presentation (F6 B2, note 0970 § Multislice panels): panels of\nthe Default source at fixed position fractions along the current plane\nnormal, sharing quantity, component, colour range and palette. Each panel\nis its own sample (`position_fraction` query override).",
         "properties": {
           "enabled": {
             "type": "boolean"
@@ -40233,7 +40233,7 @@
         "type": "object"
       },
       "SceneArrayDirection": {
-        "description": "Canonical Etap C Array3D axis direction (`+`, `-`, `\u00b1` aliases accepted on read).",
+        "description": "Canonical Etap C Array3D axis direction (`+`, `-`, `±` aliases accepted on read).",
         "enum": [
           "positive",
           "negative",
@@ -44478,7 +44478,7 @@
         "type": "object"
       },
       "ScriptRestoreRequest": {
-        "description": "Atomic non-executing server-side paired Undo/Redo restore request (ADR 0090 / R1).",
+        "description": "Atomic non-executing server-side paired Undo/Redo restore request (ADR 0091 / R1).",
         "properties": {
           "applied_source": {
             "type": "string"
@@ -44700,7 +44700,7 @@
             ]
           },
           "disk_source": {
-            "description": "Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,\npopulated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload\noperate on actual disk bytes (ADR 0090 / R2).",
+            "description": "Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,\npopulated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload\noperate on actual disk bytes (ADR 0091 / R2).",
             "type": [
               "string",
               "null"
@@ -44738,7 +44738,7 @@
             "type": "string"
           },
           "script_revision": {
-            "description": "Monotonic authoring script revision owned by the active session (ADR 0090).",
+            "description": "Monotonic authoring script revision owned by the active session (ADR 0091).",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -63983,10 +63983,10 @@
                 }
               }
             },
-            "description": "Moment-weighted \u0393 time trace and spectrum"
+            "description": "Moment-weighted Γ time trace and spectrum"
           },
           "404": {
-            "description": "No \u0393 spin-wave response artifact"
+            "description": "No Γ spin-wave response artifact"
           }
         },
         "tags": [
@@ -71777,7 +71777,7 @@
             }
           },
           {
-            "description": "Arrow decimation factor \u2265 1 (subsample every N-th grid point per axis).",
+            "description": "Arrow decimation factor ≥ 1 (subsample every N-th grid point per axis).",
             "in": "query",
             "name": "arrow_every",
             "required": false,
@@ -72081,7 +72081,7 @@
             }
           },
           {
-            "description": "Arrow decimation factor \u2265 1 (subsample every N-th grid point per axis).",
+            "description": "Arrow decimation factor ≥ 1 (subsample every N-th grid point per axis).",
             "in": "query",
             "name": "arrow_every",
             "required": false,
@@ -72478,7 +72478,7 @@
             }
           },
           {
-            "description": "Arrow decimation factor \u2265 1 (subsample every N-th grid point per axis).",
+            "description": "Arrow decimation factor ≥ 1 (subsample every N-th grid point per axis).",
             "in": "query",
             "name": "arrow_every",
             "required": false,
@@ -72578,7 +72578,7 @@
             }
           },
           {
-            "description": "Component to return.\n\nAccepted values: `full` (default), `magnitude`, `x`, `y`, `z`, `c0`, `c1`, \u2026, `cN-1`.\n\n- `full` \u2192 full interleaved vector (nComp unchanged)\n- `magnitude` \u2192 per-point L2 norm (nComp=1)\n- `x`/`y`/`z`/`cN` \u2192 single component by index (nComp=1)",
+            "description": "Component to return.\n\nAccepted values: `full` (default), `magnitude`, `x`, `y`, `z`, `c0`, `c1`, …, `cN-1`.\n\n- `full` → full interleaved vector (nComp unchanged)\n- `magnitude` → per-point L2 norm (nComp=1)\n- `x`/`y`/`z`/`cN` → single component by index (nComp=1)",
             "in": "query",
             "name": "component",
             "required": false,
@@ -72887,7 +72887,7 @@
             "description": "Recognized field quantity has no materialized source and no active pending materialization is reported (not requested or currently unavailable); no payload is returned."
           },
           "304": {
-            "description": "Not modified \u2014 ETag matched"
+            "description": "Not modified — ETag matched"
           },
           "400": {
             "content": {

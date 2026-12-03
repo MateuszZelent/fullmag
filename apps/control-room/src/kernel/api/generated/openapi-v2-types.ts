@@ -16989,7 +16989,7 @@ export interface components {
             /** @description Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`. */
             unpatched_scene_drift?: boolean | null;
         };
-        /** @description Atomic non-executing server-side paired Undo/Redo restore request (ADR 0090 / R1). */
+        /** @description Atomic non-executing server-side paired Undo/Redo restore request (ADR 0091 / R1). */
         ScriptRestoreRequest: {
             applied_source: string;
             applied_source_sha256: string;
@@ -17061,7 +17061,7 @@ export interface components {
             /**
              * @description Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,
              *     populated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload
-             *     operate on actual disk bytes (ADR 0090 / R2).
+             *     operate on actual disk bytes (ADR 0091 / R2).
              */
             disk_source?: string | null;
             /**
@@ -17089,7 +17089,7 @@ export interface components {
             script_path: string;
             /**
              * Format: int64
-             * @description Monotonic authoring script revision owned by the active session (ADR 0090).
+             * @description Monotonic authoring script revision owned by the active session (ADR 0091).
              */
             script_revision?: number;
             source: string;
