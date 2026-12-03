@@ -9483,10 +9483,9 @@ impl PersistentNativeFemSession {
         let time_events = crate::time_events::build_native_fem_stage_event_schedule(
             &runtime_plan.field_drives,
             &runtime_plan.solved_antenna_drive_bases,
-            0.0,
+            &runtime_plan.time_stage,
             until_seconds,
             &[],
-            crate::schedules::OUTPUT_TIME_TOLERANCE,
             native_relaxation_step.is_none(),
         );
         let mut field_schedules = Vec::new();

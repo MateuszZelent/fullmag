@@ -857,6 +857,30 @@ int main() {
                   batch_telemetry.terminal_control_host_sync_count * 10 <
                       legacy_telemetry.terminal_control_host_sync_count,
               "performance gate proves equivalent target time with at least tenfold fewer host syncs");
+        fullmag_fdm_execution_receipt_v2 legacy_receipt{};
+        legacy_receipt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V2;
+        legacy_receipt.struct_size = sizeof(legacy_receipt);
+        fullmag_fdm_execution_receipt_v2 batch_receipt = legacy_receipt;
+        check(fullmag_fdm_backend_execution_receipt_v2(
+                  legacy, &legacy_receipt) == FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_execution_receipt_v2(
+                      batched, &batch_receipt) == FULLMAG_FDM_OK,
+              "performance gate publishes execution receipts for both adaptive lanes");
+        check(legacy_receipt.hot_loop_full_vector_h2d_count == 0 &&
+                  legacy_receipt.hot_loop_full_vector_h2d_bytes == 0 &&
+                  legacy_receipt.hot_loop_full_vector_d2h_count == 0 &&
+                  legacy_receipt.hot_loop_full_vector_d2h_bytes == 0 &&
+                  legacy_receipt.hot_loop_control_scalar_d2h_bytes == 0 &&
+                  legacy_receipt.hot_loop_control_scalar_host_sync_count == 0 &&
+                  legacy_receipt.hot_loop_host_compute_count == 0 &&
+                  batch_receipt.hot_loop_full_vector_h2d_count == 0 &&
+                  batch_receipt.hot_loop_full_vector_h2d_bytes == 0 &&
+                  batch_receipt.hot_loop_full_vector_d2h_count == 0 &&
+                  batch_receipt.hot_loop_full_vector_d2h_bytes == 0 &&
+                  batch_receipt.hot_loop_control_scalar_d2h_bytes == 0 &&
+                  batch_receipt.hot_loop_control_scalar_host_sync_count == 0 &&
+                  batch_receipt.hot_loop_host_compute_count == 0,
+              "both single-step and batched adaptive lanes perform zero hot-loop H2D/D2H transfers");
         fullmag_fdm_backend_destroy(legacy);
         fullmag_fdm_backend_destroy(batched);
     };
@@ -940,10 +964,14 @@ int main() {
         check(fullmag_fdm_backend_execution_receipt_v2(backend, &receipt) ==
                   FULLMAG_FDM_OK,
               "device retry fixture publishes an execution receipt");
-        check(receipt.hot_loop_control_scalar_d2h_bytes == 0 &&
+        check(receipt.hot_loop_full_vector_h2d_count == 0 &&
+                  receipt.hot_loop_full_vector_h2d_bytes == 0 &&
+                  receipt.hot_loop_full_vector_d2h_count == 0 &&
+                  receipt.hot_loop_full_vector_d2h_bytes == 0 &&
+                  receipt.hot_loop_control_scalar_d2h_bytes == 0 &&
                   receipt.hot_loop_control_scalar_host_sync_count == 0 &&
                   receipt.hot_loop_host_compute_count == 0,
-              "production retries perform zero hot-loop host control work");
+              "production retries perform zero hot-loop host control work or full-vector transfers");
         fullmag_fdm_backend_destroy(backend);
     };
     for (const auto precision : {FULLMAG_FDM_PRECISION_DOUBLE,

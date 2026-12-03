@@ -3119,6 +3119,21 @@ pub async fn patch_authoring_study_runtime(
             }
         };
     }
+    if let Some(value) = req.gpu_selection {
+        match value {
+            crate::schemas::authoring::NullableGpuSelectionPatchValue::Value(spec) => {
+                let gpu_ir = spec.to_gpu_resources_ir().map_err(ApiError::bad_request)?;
+                let mut resources = scene.study.compute_resources.clone().unwrap_or_default();
+                resources.gpu = Some(gpu_ir);
+                scene.study.compute_resources = Some(resources);
+            }
+            crate::schemas::authoring::NullableGpuSelectionPatchValue::Null => {
+                if let Some(resources) = scene.study.compute_resources.as_mut() {
+                    resources.gpu = None;
+                }
+            }
+        }
+    }
 
     let committed =
         crate::commit_current_live_scene_document_for_context(&state, &request_context, scene)
@@ -4181,6 +4196,12 @@ fn build_study_runtime_resource(scene: &SceneDocument) -> StudyRuntimeResource {
         requested_mode: scene.study.requested_mode.clone(),
         requested_cpu_threads: scene.study.requested_cpu_threads,
         parallel_execution: (&scene.study.parallel_execution).into(),
+        gpu_selection: scene
+            .study
+            .compute_resources
+            .as_ref()
+            .and_then(|res| res.gpu.as_ref())
+            .map(crate::schemas::gpu::GpuSelectionRequestSchema::from_gpu_resources_ir),
     }
 }
 

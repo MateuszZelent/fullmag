@@ -451,7 +451,10 @@ class _Interpreter(_InterpreterOpsMixin):
         snap["m_reassigned"] = self.state.m_dirty_since_stage
         snap["m_initial"] = copy.deepcopy(self.state.m_initial)
         snap["table_autosave_period"] = self.state.table_autosave_period
+        snap["table_add"] = list(self.state.table_add)
+        snap["table_add_vars"] = list(self.state.table_add_vars)
         snap["auto_saves"] = list(self.state.auto_saves)
+        snap["auto_snapshots"] = list(self.state.auto_snapshots)
         snap["therm_seed"] = self.state.therm_seed
         snap["alpha_explicit"] = self.state.alpha_explicit
         snap["assigned_vars"] = set(self.state.assigned_vars)

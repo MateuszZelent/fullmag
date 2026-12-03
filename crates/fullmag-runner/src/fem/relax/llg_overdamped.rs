@@ -199,6 +199,17 @@ pub(crate) fn execute_llg_overdamped(
     let mut last_cached_preview_revision = last_preview_revision;
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
     let mut preview_handoff = FemPreviewHandoff::default();
+    // A Run without interior physical events retains its original timestep policy.
+    let has_physical_events = time_event_schedule_s
+        .iter()
+        .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
+    let at_physical_end = |time| {
+        has_physical_events && crate::time_events::same_physical_time(time, until_seconds)
+    };
+    let adaptive_bounds = plan
+        .adaptive_timestep
+        .as_ref()
+        .and_then(|policy| policy.dt_max.map(|max| (policy.dt_min, max)));
     let drive_discontinuities =
         crate::time_events::resolved_stage_drive_discontinuities_with_origin(
             &plan.field_drives,
@@ -206,7 +217,7 @@ pub(crate) fn execute_llg_overdamped(
             plan.time_stage.start_time_s,
             plan.time_stage.waveform_origin_time_s(),
             until_seconds,
-            crate::schedules::OUTPUT_TIME_TOLERANCE,
+            0.0,
         );
 
     if let Some(action) = publish_initial_scalar_without_field_snapshot(
@@ -251,7 +262,7 @@ pub(crate) fn execute_llg_overdamped(
         .as_ref()
         .is_some_and(|consumer| consumer.initial_snapshot);
 
-    while !cancelled && !paused && current_time < until_seconds {
+    while !cancelled && !paused && current_time < until_seconds && !at_physical_end(current_time) {
         if pending_initial_snapshot {
             pending_initial_snapshot = false;
             if let Some(live) = live.as_mut() {
@@ -423,12 +434,17 @@ pub(crate) fn execute_llg_overdamped(
             backend.invalidate_fsal()?;
         }
         let proposed_dt = dt.min(until_seconds - current_time);
-        let dt_step = crate::time_events::cap_timestep_to_next_event(
-            current_time,
-            proposed_dt,
-            time_event_schedule_s,
-            crate::schedules::OUTPUT_TIME_TOLERANCE,
-        );
+        let dt_step = if has_physical_events {
+            crate::time_events::native_fem_physical_event_dt(
+                current_time,
+                proposed_dt,
+                time_event_schedule_s,
+                adaptive_bounds,
+            )
+            .map_err(|message| RunError { message })?
+        } else {
+            proposed_dt
+        };
         let interrupt_requested = live
             .as_ref()
             .and_then(|consumer| consumer.interrupt_requested);
@@ -444,6 +460,18 @@ pub(crate) fn execute_llg_overdamped(
                     .to_string(),
             });
         };
+        if has_physical_events
+            && (!stats.time.is_finite()
+                || stats.time <= current_time
+                || stats.time > current_time + dt_step)
+        {
+            return Err(RunError {
+                message: format!(
+                    "native FEM reported time {:e} s outside the requested physical step ({current_time:e}, {:e}] s",
+                    stats.time, current_time + dt_step
+                ),
+            });
+        }
         stats.preview_schedule_fence_wall_time_ns = preview_schedule_fence_wall_time_ns;
         stats.wall_time_ns = stats
             .wall_time_ns
@@ -724,7 +752,7 @@ pub(crate) fn execute_llg_overdamped(
             "[fullmag-runner] native-fem loop exited: time={:.4e} until={} (time_limit_reached={})",
             current_time,
             until_label,
-            current_time >= until_seconds,
+            current_time >= until_seconds || at_physical_end(current_time),
         );
     }
 

@@ -4888,6 +4888,53 @@ fn managed_runtime_device_override_has_a_separate_validated_identity() {
 }
 
 #[test]
+fn managed_runtime_device_override_qualifies_auto_single_precision_gpu_while_keeping_auto_intent() {
+    let mut problem = ProblemIR::bootstrap_example();
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    problem.backend_policy.execution_precision = ExecutionPrecision::Single;
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "auto"}),
+    );
+
+    let errors = problem
+        .validate()
+        .expect_err("device='auto' with execution_precision='single' without GPU override must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("is not qualified")),
+        "{errors:?}",
+    );
+
+    let mut cpu_override = problem.clone();
+    cpu_override.problem_meta.runtime_metadata.insert(
+        "runtime_device_override".into(),
+        serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+    );
+    let cpu_errors = cpu_override
+        .validate()
+        .expect_err("device='auto' with execution_precision='single' and CPU override must fail");
+    assert!(
+        cpu_errors
+            .iter()
+            .any(|error| error.contains("is not qualified")),
+        "{cpu_errors:?}",
+    );
+
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_device_override".into(),
+        serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+    );
+    problem
+        .validate()
+        .expect("managed GPU override should qualify device='auto' with execution_precision='single'");
+    assert_eq!(
+        problem.problem_meta.runtime_metadata["runtime_selection"]["device"],
+        "auto",
+        "requested device='auto' intent must remain unchanged in provenance",
+    );
+}
+
+#[test]
 fn coupled_imex_ark2_round_trips_as_canonical_llg_integrator() {
     let mut ir = ProblemIR::bootstrap_example();
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
@@ -5171,6 +5218,7 @@ fn execution_plan_ir_serializes() {
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     };
 

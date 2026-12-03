@@ -95,6 +95,9 @@ fn main() -> Result<()> {
         return launch_ui(UiCli {
             script: None,
             backend: None,
+            device: None,
+            gpu: None,
+            gpu_policy: None,
             mode: None,
             precision: None,
             dev: false,
@@ -412,6 +415,93 @@ fn main() -> Result<()> {
                 println!("- visible CUDA devices: {}", gpu.visible_cuda_device_count);
                 if !gpu.reason_gpu.is_empty() {
                     println!("- GPU reason: {}", gpu.reason_gpu);
+                }
+            }
+        }
+        Command::Runtime(RuntimeCommand::Gpus { json }) => {
+            let registry = fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default();
+            let snapshot = fullmag_runner::gpu_inventory::discover_host_gpus(
+                &registry,
+                &fullmag_runner::gpu_inventory::GpuInventoryOptions::default(),
+            );
+            let req = fullmag_runner::gpu_selector::GpuSelectionRequest::default();
+            let recommendation = fullmag_runner::gpu_selector::select_gpu(&snapshot, &req);
+            if json {
+                let payload = serde_json::json!({
+                    "status": snapshot.status,
+                    "reason": snapshot.reason,
+                    "sample_time_unix_ms": snapshot.sample_time_unix_ms,
+                    "compiled_cuda_architectures": snapshot.compiled_cuda_architectures,
+                    "cuda_visible_devices_mask": snapshot.cuda_visible_devices_mask,
+                    "devices": snapshot.devices,
+                    "active_reservations": snapshot.active_reservations,
+                    "recommendation": match &recommendation {
+                        Ok(dec) => serde_json::json!({
+                            "eligible": true,
+                            "recommended_gpu_uuid": dec.selected.uuid,
+                            "recommended_gpu_name": dec.selected.name,
+                            "selection_reason": dec.selection_reason,
+                            "candidates": dec.candidates,
+                        }),
+                        Err(err) => serde_json::json!({
+                            "eligible": false,
+                            "error_code": err.code,
+                            "error_message": err.message,
+                            "candidates": err.candidates,
+                        }),
+                    }
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Fullmag Host GPUs (status={})", snapshot.status);
+                if !snapshot.compiled_cuda_architectures.is_empty() {
+                    println!(
+                        "Compiled CUDA targets: {}",
+                        snapshot.compiled_cuda_architectures.join(", ")
+                    );
+                }
+                if snapshot.devices.is_empty() {
+                    println!(
+                        "No GPUs detected{}",
+                        snapshot
+                            .reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    );
+                } else {
+                    for dev in &snapshot.devices {
+                        let free_gib = dev.memory_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let total_gib = dev.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let arch_tag = if dev.arch_compatible {
+                            format!("sm_{}{} compatible", dev.compute_capability_major, dev.compute_capability_minor)
+                        } else {
+                            format!("sm_{}{} INCOMPATIBLE", dev.compute_capability_major, dev.compute_capability_minor)
+                        };
+                        let res_tag = dev
+                            .reservation
+                            .as_ref()
+                            .map(|r| format!(" [reserved by {}: {}]", r.owner_kind.as_str(), r.owner_label))
+                            .unwrap_or_default();
+                        println!(
+                            "  [{}] {} | {} | {:.1}/{:.1} GiB free | load {:.0}% | {}{}",
+                            dev.host_index,
+                            dev.name,
+                            dev.uuid,
+                            free_gib,
+                            total_gib,
+                            dev.utilization_gpu_percent,
+                            arch_tag,
+                            res_tag
+                        );
+                    }
+                }
+                match recommendation {
+                    Ok(dec) => println!(
+                        "Recommended: {} ({}) — {}",
+                        dec.selected.name, dec.selected.uuid, dec.selection_reason
+                    ),
+                    Err(err) => println!("Recommended: none ({})", err.message),
                 }
             }
         }

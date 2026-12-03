@@ -27,10 +27,12 @@ import type {
   CpuTelemetryResource,
   EngineLogResource,
   GpuTelemetryResource,
+  PlatformGpuInventoryResource,
   SolverProfileResource,
 } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
+import { usePlatformGpuInventoryResource } from "@/kernel/resources/runtimeExplorerResources";
 import {
   useCpuTelemetryResource,
   useEngineLogResource,
@@ -90,6 +92,7 @@ export function FooterDiagnostics() {
   const engineLog = useEngineLogResource();
   const cpu = useCpuTelemetryResource();
   const gpu = useGpuTelemetryResource();
+  const platformGpus = usePlatformGpuInventoryResource();
   const solverProfile = useSolverProfileResource();
   const runPerformance = useRunPerformanceResource();
   const sessionStatus = useSessionStatusSelector((state) => state.data);
@@ -148,6 +151,7 @@ export function FooterDiagnostics() {
       cpuData={cpu.data}
       engineLogData={engineLog.data}
       gpuData={gpu.data}
+      platformGpusData={platformGpus.data}
       onToggleProfiler={handleToggleProfiler}
       profilerDisabledReason={profilerDisabledReason}
       profilerToggleBusy={profilerToggleBusy}
@@ -164,6 +168,7 @@ export interface FooterDiagnosticsViewProps {
   gpuData: GpuTelemetryResource | null | undefined;
   initialTallDock?: boolean;
   onToggleProfiler?: () => Promise<string | null> | void;
+  platformGpusData?: PlatformGpuInventoryResource | null;
   profilerDisabledReason: string | null;
   profilerToggleBusy?: boolean;
   runPerformance: RunPerformanceResourceState;
@@ -177,6 +182,7 @@ export function FooterDiagnosticsView({
   gpuData,
   initialTallDock = false,
   onToggleProfiler,
+  platformGpusData = null,
   profilerDisabledReason,
   profilerToggleBusy = false,
   runPerformance,
@@ -275,7 +281,10 @@ export function FooterDiagnosticsView({
   );
 
   const cpuCard = useMemo(() => buildCpuHardwareCardModel(cpuData), [cpuData]);
-  const gpuCard = useMemo(() => buildGpuHardwareCardModel(gpuData), [gpuData]);
+  const gpuCard = useMemo(
+    () => buildGpuHardwareCardModel(gpuData, platformGpusData),
+    [gpuData, platformGpusData],
+  );
   const profileModel = useMemo(
     () => buildSolverProfilePanelModel(solverProfileData),
     [solverProfileData],
@@ -571,10 +580,24 @@ export function FooterDiagnosticsView({
                         <div
                           className="fm-footer-diagnostics__device-name"
                           tabIndex={0}
-                          title={device.name}
+                          title={device.archCompatibilityReason ?? device.name}
                         >
                           <Server size={12} aria-hidden="true" />
                           <span>{device.name}</span>
+                          {device.archLabel ? (
+                            <span
+                              className="fm-footer-badge"
+                              data-tone={device.archCompatible === false ? "danger" : "neutral"}
+                            >
+                              {device.archLabel}
+                              {device.archCompatible === false ? " incompatible" : ""}
+                            </span>
+                          ) : null}
+                          {device.reservationLabel ? (
+                            <span className="fm-footer-badge" data-tone="warning">
+                              {device.reservationLabel}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="fm-footer-diagnostics__meters">
                           <HardwareMeterRow

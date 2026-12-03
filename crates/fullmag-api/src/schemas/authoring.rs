@@ -43,6 +43,13 @@ pub enum NullableParallelExecutionPatchValue {
     Null,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NullableGpuSelectionPatchValue {
+    Value(crate::schemas::gpu::GpuSelectionRequestSchema),
+    Null,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ParallelExecutionModeResource {
@@ -104,6 +111,8 @@ pub struct StudyRuntimeResource {
     pub requested_mode: String,
     pub requested_cpu_threads: Option<u32>,
     pub parallel_execution: ParallelExecutionResource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -117,6 +126,9 @@ pub struct StudyRuntimePatchRequest {
     #[serde(default, deserialize_with = "deserialize_nullable_parallel_execution_patch_field")]
     #[schema(value_type = Option<ParallelExecutionResource>)]
     pub parallel_execution: Option<NullableParallelExecutionPatchValue>,
+    #[serde(default, deserialize_with = "deserialize_nullable_gpu_selection_patch_field")]
+    #[schema(value_type = Option<crate::schemas::gpu::GpuSelectionRequestSchema>)]
+    pub gpu_selection: Option<NullableGpuSelectionPatchValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1969,6 +1981,15 @@ where
     D: Deserializer<'de>,
 {
     NullableParallelExecutionPatchValue::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_nullable_gpu_selection_patch_field<'de, D>(
+    deserializer: D,
+) -> Result<Option<NullableGpuSelectionPatchValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    NullableGpuSelectionPatchValue::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_nullable_u32_patch_field<'de, D>(

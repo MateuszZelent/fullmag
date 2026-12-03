@@ -93,6 +93,74 @@ pub fn host_gpu_ordinal_matches_placement(
     Ok(placement.gpu_uuid.as_ref() == Some(&uuid))
 }
 
+/// Enforce canonical `ComputeResourcesIR.gpu` selector/UUID/VRAM constraints
+/// and cross-process GPU reservations against a candidate physical host
+/// placement (ADR 0090).
+pub fn host_gpu_resources_matches_placement(
+    problem: &fullmag_ir::ProblemIR,
+    policy_uuids: &BTreeMap<String, u64>,
+    active_reservations: &[fullmag_runner::gpu_reservations::GpuReservationRecord],
+    placement: &HostTaskPlacement,
+) -> Result<bool> {
+    let Some(placement_uuid) = placement.gpu_uuid.as_deref() else {
+        return Ok(true);
+    };
+    let normalized_placement =
+        fullmag_runner::gpu_reservations::normalize_gpu_uuid(placement_uuid)
+            .unwrap_or_else(|| placement_uuid.to_string());
+    let current_owner_id = problem
+        .problem_meta
+        .runtime_metadata
+        .get("gpu_reservation_owner_id")
+        .and_then(|v| v.as_str());
+
+    // Respect active cross-process reservations held by another owner.
+    if let Some(reservation) = active_reservations.iter().find(|r| {
+        fullmag_runner::gpu_reservations::normalize_gpu_uuid(&r.gpu_uuid)
+            .as_deref()
+            == Some(normalized_placement.as_str())
+    }) {
+        if current_owner_id != Some(reservation.owner_id.as_str()) {
+            return Ok(false);
+        }
+    }
+
+    let Some(resources) = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+        .map_err(|reason| anyhow::anyhow!(reason))?
+    else {
+        return Ok(true);
+    };
+    let Some(gpu) = resources.gpu else {
+        return Ok(true);
+    };
+
+    if matches!(
+        gpu.selector,
+        fullmag_ir::GpuSelectorIR::AllowList | fullmag_ir::GpuSelectorIR::Required
+    ) && !gpu.device_uuids.is_empty()
+    {
+        let requested_uuids: Vec<String> = gpu
+            .device_uuids
+            .iter()
+            .filter_map(|u| fullmag_runner::gpu_reservations::normalize_gpu_uuid(u))
+            .collect();
+        if !requested_uuids.iter().any(|u| u == &normalized_placement) {
+            return Ok(false);
+        }
+    }
+
+    if let Some(min_vram) = gpu.vram_per_device_bytes {
+        let Some(&available_vram) = policy_uuids.get(placement_uuid) else {
+            return Ok(false);
+        };
+        if available_vram < min_vram {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
 /// Pin the claim's local offer, attempt and budget to one physical host request.
 /// A GPU UUID must be supplied explicitly, even if the local offer label embeds
 /// a UUID. Its identity and capacity are checked by the host ledger at admission.

@@ -263,14 +263,15 @@ respective branches. Source presence or provenance does not promote either
 realization to `production_executable` or `validated`; each needs its own
 managed receipt, parity and physics gates.
 
-### Execution-device cardinality
+### Execution-device cardinality and multi-GPU device selection (ADR 0090)
 
-The public execution vocabulary accepts a device target and `gpu_count`, but
-current FDM and FEM realizations are single-device only. `gpu_count=0` or `1`
-is legal subject to the selected device/lane; `gpu_count>1` is rejected by the
-Python DSL and ProblemIR validator in `strict`, `extended`, and `hybrid`
-modes. This is an explicit unavailable-path diagnostic, not CPU fallback and
-not a claim of multi-GPU capability.
+The public execution vocabulary accepts a device target (`auto | cpu | gpu`), `gpu_count`, and typed single-device GPU placement intent under `compute_resources.gpu` (`selector: any_compatible | allow_list | required`, canonical `device_uuids`, `selection_policy: auto | most_free_vram | least_utilized | highest_compute_capability`, `allocation_mode: on_compute | session_reserved`, and optional `vram_per_device_bytes`). Current FDM and FEM realizations execute on **one** physical GPU per task (`gpu_count=0` or `1`, `devices_per_task=1`); multi-GPU single-task execution (`gpu_count>1` or `devices_per_task>1`) remains rejected fail-closed by the Python DSL, ProblemIR validator, and planner in `strict`, `extended`, and `hybrid` modes.
+
+On hosts with multiple physical GPUs (including heterogeneous compute capabilities such as `sm_86` and `sm_75`):
+- Physical GPUs are identified canonically by `GPU-<uuid>` rather than fragile CUDA ordinals.
+- `selection_policy` governs deterministic ranking among eligible, architecture-compatible, policy-allowed, unreserved GPUs; incompatible compiled architectures are explicitly reported (`incompatible_architecture`) and never selected silently by `auto`.
+- `allocation_mode=on_compute` (default) defers GPU locking until Compute starts; `allocation_mode=session_reserved` acquires a durable cross-process session GPU lease (`GpuReservationRegistry`) that other sessions and scripts skip during `auto` selection and that the owning session promotes seamlessly at Compute time.
+- Explicit GPU requests (`device=gpu`, `selector=required`, `selector=allow_list`) are hard constraints and never fall back silently to CPU or to an unselected GPU. `auto` preserves requested intent, resolved physical GPU identity, and selection reason in provenance (`GpuSelectionProvenanceIR`).
 
 ### FEM automatic device crossover
 

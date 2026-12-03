@@ -145,6 +145,8 @@ struct ArtifactPipelineDiagnosticsState {
     current_queue_depth: AtomicU64,
     max_queue_depth: AtomicU64,
     writer_jobs_completed: AtomicU64,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    writer_activity_seq: AtomicU64,
     artifact_writer_job_wall_time_ns: AtomicU64,
     scalar_row_writer_wall_time_ns: AtomicU64,
     field_snapshot_writer_wall_time_ns: AtomicU64,
@@ -152,6 +154,10 @@ struct ArtifactPipelineDiagnosticsState {
 }
 
 impl ArtifactPipelineDiagnosticsState {
+    fn note_writer_activity(&self) {
+        self.writer_activity_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> ArtifactPipelineDiagnosticsSnapshot {
         ArtifactPipelineDiagnosticsSnapshot {
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
@@ -574,15 +580,36 @@ impl ArtifactPipelineSender {
 
     #[cfg(feature = "cuda")]
     fn drain_prior_native_field_snapshots(&self) -> Result<(), RunError> {
-        self.drain_prior_native_field_snapshots_with_timeout(Duration::from_secs(10))
+        // Bound inactivity rather than total Zarr drain duration so bursts of
+        // queued native snapshots flushing over slow host mounts do not fail
+        // while the writer thread is actively making progress.
+        self.drain_prior_native_field_snapshots_with_timeout(Duration::from_secs(60))
     }
 
     #[cfg(feature = "cuda")]
     fn drain_prior_native_field_snapshots_with_timeout(
         &self,
-        timeout: Duration,
+        stall_timeout: Duration,
     ) -> Result<(), RunError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let mut last_activity = self
+            .diagnostics
+            .writer_activity_seq
+            .load(Ordering::Relaxed);
+        let mut last_progress = std::time::Instant::now();
+        let refresh_progress =
+            |last_activity: &mut u64, last_progress: &mut std::time::Instant| {
+                let current = self
+                    .diagnostics
+                    .writer_activity_seq
+                    .load(Ordering::Relaxed);
+                if current != *last_activity {
+                    *last_activity = current;
+                    *last_progress = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
         let (acknowledgement, completed) = mpsc::channel();
         let mut job = ArtifactJob::NativeFieldSnapshotBarrier { acknowledgement };
         let queue_depth_after = self.queue_depth.fetch_add(1, Ordering::Relaxed) + 1;
@@ -596,14 +623,15 @@ impl ArtifactPipelineSender {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(returned)) => {
                     job = returned;
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    refresh_progress(&mut last_activity, &mut last_progress);
+                    let remaining = stall_timeout.saturating_sub(last_progress.elapsed());
                     if remaining.is_zero() {
                         self.rollback_queue_depth();
                         return Err(RunError {
                             message: "timed out enqueueing native field snapshot barrier".into(),
                         });
                     }
-                    thread::park_timeout(remaining.min(Duration::from_millis(1)));
+                    thread::park_timeout(remaining.min(Duration::from_millis(5)));
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     self.rollback_queue_depth();
@@ -615,16 +643,38 @@ impl ArtifactPipelineSender {
             }
         }
 
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match completed.recv_timeout(remaining) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(RunError { message }),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(RunError {
-                message: "timed out waiting for native field snapshots to drain".into(),
-            }),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RunError {
-                message: "artifact writer stopped before native field snapshots drained".into(),
-            }),
+        last_activity = self
+            .diagnostics
+            .writer_activity_seq
+            .load(Ordering::Relaxed);
+        last_progress = std::time::Instant::now();
+        loop {
+            let remaining = stall_timeout.saturating_sub(last_progress.elapsed());
+            if remaining.is_zero() {
+                if refresh_progress(&mut last_activity, &mut last_progress) {
+                    continue;
+                }
+                return Err(RunError {
+                    message: "timed out waiting for native field snapshots to drain".into(),
+                });
+            }
+            match completed.recv_timeout(remaining) {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(message)) => return Err(RunError { message }),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !refresh_progress(&mut last_activity, &mut last_progress) {
+                        return Err(RunError {
+                            message: "timed out waiting for native field snapshots to drain".into(),
+                        });
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RunError {
+                        message: "artifact writer stopped before native field snapshots drained"
+                            .into(),
+                    });
+                }
+            }
         }
     }
 
@@ -2481,6 +2531,7 @@ fn writer_loop(
             queue_depth.load(Ordering::Relaxed) as u64,
             Ordering::Relaxed,
         );
+        diagnostics.note_writer_activity();
         match job {
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
                 if let Some(runtime) = stage_autosave.as_mut() {
@@ -3151,6 +3202,7 @@ fn record_writer_job_time(
     summary.artifact_writer_job_wall_time_ns = summary
         .artifact_writer_job_wall_time_ns
         .saturating_add(wall_time_ns);
+    diagnostics.note_writer_activity();
     diagnostics
         .writer_jobs_completed
         .fetch_add(1, Ordering::Relaxed);
@@ -3252,6 +3304,52 @@ mod tests {
         drop(sender);
         pipeline.finish().expect("finish artifact pipeline");
         fs::remove_dir_all(output_dir).expect("remove barrier test output");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn native_field_snapshot_barrier_extends_deadline_while_writer_makes_progress() {
+        let (tx, receiver) = mpsc::sync_channel(1);
+        let sender = isolated_pipeline_sender(tx, 0);
+        let progress_diagnostics = Arc::clone(&sender.diagnostics);
+        let active_writer = thread::spawn(move || {
+            let job = receiver.recv().expect("receive snapshot barrier job");
+            for _ in 0..2 {
+                thread::sleep(Duration::from_millis(25));
+                progress_diagnostics.note_writer_activity();
+            }
+            let ArtifactJob::NativeFieldSnapshotBarrier { acknowledgement } = job else {
+                panic!("expected NativeFieldSnapshotBarrier");
+            };
+            let _ = acknowledgement.send(Ok(()));
+        });
+        sender
+            .drain_prior_native_field_snapshots_with_timeout(Duration::from_millis(35))
+            .expect("barrier must succeed while writer activity continues advancing");
+        active_writer.join().expect("active writer exits cleanly");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn native_field_snapshot_barrier_times_out_when_writer_is_stalled() {
+        let (tx, receiver) = mpsc::sync_channel(1);
+        let sender = isolated_pipeline_sender(tx, 0);
+        let stalled = thread::spawn(move || {
+            let job = receiver.recv().expect("receive snapshot barrier job");
+            thread::sleep(Duration::from_millis(75));
+            drop(job);
+        });
+        let error = sender
+            .drain_prior_native_field_snapshots_with_timeout(Duration::from_millis(25))
+            .expect_err("stalled barrier without writer activity must time out");
+        assert!(
+            error
+                .message
+                .contains("waiting for native field snapshots to drain"),
+            "{}",
+            error.message,
+        );
+        stalled.join().expect("stalled receiver exits");
     }
 
     #[test]

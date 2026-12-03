@@ -4378,7 +4378,7 @@ impl FemGpuMinimizerExecutionReceipt {
             || receipt.required_operator_mask & time_evolution_bits != 0
             || receipt.requested != "strict_device"
             || receipt.precision != "double"
-            || receipt.device_ordinal != 0
+            || receipt.device_ordinal < 0
         {
             return Err("fem_gpu_minimizer_receipt_identity_mismatch");
         }
@@ -5091,6 +5091,9 @@ pub struct ExecutionProvenance {
     /// Native CPU HPC (`fdm_cpu_native_hpc`) SIMD/OpenMP/MKL/OpenMPI provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdm_cpu_native_hpc: Option<FdmCpuNativeHpcProvenance>,
+    /// Multi-GPU selection, reservation, and device resolution provenance (ADR 0090).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<fullmag_ir::GpuSelectionProvenanceIR>,
 }
 
 /// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.

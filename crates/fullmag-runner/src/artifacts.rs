@@ -8289,6 +8289,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         }
     }
@@ -8681,6 +8682,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         }
     }
@@ -9435,6 +9437,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         }
     }
@@ -9587,6 +9590,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         }
     }
@@ -13095,6 +13099,7 @@ mod tests {
             resolved_realization: None,
             resolved_linear_solver: None,
             fdm_cpu_native_hpc: None,
+            gpu_selection: None,
             fem_mech_submesh_node_indices: None,
         };
         let unique_suffix = SystemTime::now()
@@ -14017,6 +14022,7 @@ mod tests {
             resolved_realization: None,
             resolved_linear_solver: None,
             fdm_cpu_native_hpc: None,
+            gpu_selection: None,
             fem_mech_submesh_node_indices: None,
         };
         let unique_suffix = SystemTime::now()

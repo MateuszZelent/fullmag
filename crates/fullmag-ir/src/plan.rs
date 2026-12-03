@@ -2741,6 +2741,34 @@ pub struct PhysicsGraphModuleProvenanceIR {
     pub source_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GpuSelectionProvenanceIR {
+    #[serde(default)]
+    pub requested_selector: crate::GpuSelectorIR,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_device_uuids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_device_index: Option<i32>,
+    #[serde(default)]
+    pub selection_policy: crate::GpuSelectionPolicyIR,
+    #[serde(default)]
+    pub allocation_mode: crate::GpuAllocationModeIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_ordinal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_compute_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ProvenancePlanIR {
     pub notes: Vec<String>,
@@ -2751,6 +2779,8 @@ pub struct ProvenancePlanIR {
     pub fem_eigen_execution_resolution: Option<FemEigenExecutionResolutionIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_graph: Option<PhysicsGraphRuntimeProvenanceIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<GpuSelectionProvenanceIR>,
 }
 
 #[cfg(test)]

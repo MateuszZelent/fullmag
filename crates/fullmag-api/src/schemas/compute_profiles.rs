@@ -163,6 +163,12 @@ pub struct GpuResourcesSchema {
     pub devices_per_task: Option<u32>,
     #[schema(nullable = true, minimum = 1)]
     pub vram_per_device_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, required = false)]
+    pub selection_policy: Option<crate::schemas::gpu::GpuSelectionPolicySchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, required = false)]
+    pub allocation_mode: Option<crate::schemas::gpu::GpuAllocationModeSchema>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

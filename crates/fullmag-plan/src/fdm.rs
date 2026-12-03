@@ -2883,6 +2883,7 @@ fn plan_fdm_elastic_only(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -4399,6 +4400,7 @@ pub(crate) fn plan_fdm(
             }),
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -6415,6 +6417,7 @@ pub(crate) fn plan_fdm_multilayer(
             }),
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -6626,6 +6629,7 @@ pub(crate) fn plan_fdm_eigen(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -6706,6 +6710,7 @@ pub(crate) fn plan_fdm_frequency_response(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }

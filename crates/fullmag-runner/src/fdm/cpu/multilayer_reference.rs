@@ -437,6 +437,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         resolved_realization: None,
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     };
     if direct_multilayer_bb {
         crate::relaxation::apply_energy_minimizer_provenance(

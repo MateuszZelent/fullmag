@@ -5588,6 +5588,7 @@ pub(crate) fn validate_runtime_selection(
     require_qualified_execution: bool,
     errors: &mut Vec<String>,
 ) {
+    let mut managed_override_device: Option<&str> = None;
     if let Some(value) = problem
         .problem_meta
         .runtime_metadata
@@ -5597,25 +5598,24 @@ pub(crate) fn validate_runtime_selection(
             errors.push("runtime_metadata.runtime_device_override must be an object".to_string());
             return;
         };
-        if !override_value
-            .get("device")
-            .and_then(|value| value.as_str())
-            .is_some_and(|device| matches!(device, "cpu" | "gpu"))
-        {
+        let override_device = override_value.get("device").and_then(|value| value.as_str());
+        if !override_device.is_some_and(|device| matches!(device, "cpu" | "gpu")) {
             errors.push(
                 "runtime_metadata.runtime_device_override.device must be 'cpu' or 'gpu'"
                     .to_string(),
             );
         }
-        if override_value
-            .get("source")
-            .and_then(|value| value.as_str())
-            != Some("managed_launcher")
-        {
+        let override_source = override_value.get("source").and_then(|value| value.as_str());
+        if override_source != Some("managed_launcher") {
             errors.push(
                 "runtime_metadata.runtime_device_override.source must be 'managed_launcher'"
                     .to_string(),
             );
+        }
+        if override_source == Some("managed_launcher")
+            && override_device.is_some_and(|device| matches!(device, "cpu" | "gpu"))
+        {
+            managed_override_device = override_device;
         }
         if let Some(fallback_reason) = override_value.get("fallback_reason") {
             if !fallback_reason
@@ -5758,7 +5758,11 @@ pub(crate) fn validate_runtime_selection(
         crate::ExecutionPrecision::Single => "single",
         crate::ExecutionPrecision::Double => "double",
     };
-    if require_qualified_execution && device == Some("auto") && typed == "single" {
+    if require_qualified_execution
+        && device == Some("auto")
+        && typed == "single"
+        && managed_override_device != Some("gpu")
+    {
         errors.push("runtime_metadata.runtime_selection device='auto' with execution_precision='single' is not qualified; select device='gpu' explicitly".to_string());
     }
     if precision.is_some_and(|value| value != typed) {

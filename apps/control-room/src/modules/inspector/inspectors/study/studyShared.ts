@@ -1,4 +1,5 @@
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import type { GpuSelectionDraft } from "@/shared/compute/gpuSelectionModel";
 
 import { isExplicitFdmStudy } from "../../panels/StudyGlobalAuthoringModel";
 import type { StudyStageDraft } from "../../panels/StudyStageAuthoringModel";
@@ -37,6 +38,7 @@ export interface StudyExecutionDraft {
   executionProfile: string;
   discretization: "auto" | "fdm" | "fem" | "hybrid";
   requestedDevice: "auto" | "gpu" | "cpu";
+  gpuSelection: GpuSelectionDraft;
   precision: "double" | "single";
   qualificationMode: "strict" | "extended" | "hybrid";
   cpuThreadsText: string;

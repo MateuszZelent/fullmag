@@ -154,6 +154,17 @@ jobs:
       - name: Check FEM demag solver policy resolution
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib dispatch::tests::fem_demag_solver_policy_preserves_gpu_fem_bem -- --exact
 
+      - name: Verify Gamma FFT sampling during adaptive FEM runs
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_selects_observed_adaptive_fem_states_in_half_open_run -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_follows_native_fem_steps_at_distinct_nearby_events -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_rejects_missing_observation_between_adaptive_steps -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_unfinished_run_status_and_observations -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_solver_trace_when_no_table_is_requested -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib time_events::tests::native_fem_events_use_run_start_for_outputs_and_waveform_origin_for_drives -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::p1_lumped_volume_excludes_air_elements -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end -- --exact
+
       - name: Check FEM CPU runner contracts
         # Type-check the CPU native lane independently of fem-gpu, including
         # its tests. This does not link or qualify the MFEM runtime.
