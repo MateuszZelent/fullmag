@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MODEL_READINESS_PATH, MODEL_SCENE_PATH, MODEL_SCRIPT_PATH } from "../api/apiPaths";
 import type { KernelApi } from "../types";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { createAndActivateScriptProject, openAndActivateAuthoringProject } from "./ScriptProjectActivation";
@@ -80,6 +81,9 @@ describe("script project activation", () => {
     expect(f.commit).toHaveBeenCalledWith(expect.objectContaining({ kind: "replace_scene", base_revision: 0, scene: expect.objectContaining({ antenna_field_solve_stages: f.scene.antenna_field_solve_stages,
       study: expect.objectContaining({ output_storage: expect.objectContaining({ temp_dir: "D:/tmp" }) }) }) }), { sessionScopeKey: "session=owned&epoch=epoch&request_scope_epoch=incarnation" });
     expect(JSON.stringify(f.scene)).toBe(original); expect(result).toBe(f.response); expect(result.archive_base64).toBe("original"); expect(result.script_import.fidelity.round_trip).toBe("failed");
+    expect(f.kernel.resources.invalidate).toHaveBeenCalledWith(MODEL_SCENE_PATH, "1");
+    expect(f.kernel.resources.invalidate).toHaveBeenCalledWith(MODEL_READINESS_PATH, "1");
+    expect(f.kernel.resources.invalidate).toHaveBeenCalledWith(MODEL_SCRIPT_PATH, "1");
   });
   it("does not retry unknown create", async () => {
     const f = fixture(); f.create.mockRejectedValueOnce(new Error("unknown create")); await expect(createAndActivateScriptProject(f.kernel, request)).rejects.toThrow("unknown create");

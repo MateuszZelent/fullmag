@@ -61,6 +61,7 @@ import {
   MODEL_REGION_DIAGNOSTICS_PATH,
   MODEL_REGIONS_PATH,
   MODEL_SCENE_PATH,
+  MODEL_SCRIPT_PATH,
   MODEL_STUDY_PATH,
   PLATFORM_GPUS_PATH,
   SESSION_CURRENT_PATH,
@@ -545,6 +546,7 @@ export class RealtimeInvalidationBridge {
           change.resource === "fields" && change.resource_id === "samples";
         const planarFieldChange = change.resource === "planar_fields";
         const scalarChange = change.resource === "scalars";
+        const scriptChange = change.resource === "script";
 
         if (
           recommendedFetch === SIMULATION_SOLVER_ENERGIES_CURRENT_PATH &&
@@ -579,6 +581,23 @@ export class RealtimeInvalidationBridge {
             dependentResourceRevision(recommendedFetch, change.revision),
           );
         }
+        if (scriptChange) {
+          const targetPath = recommendedFetch ?? MODEL_SCRIPT_PATH;
+          const isDiskChanged = change.resource_id === "disk_changed";
+          const scriptRevision = isDiskChanged
+            ? `disk_changed:${change.revision}`
+            : change.revision;
+          this.queueExactResourceInvalidation(targetPath, scriptRevision);
+          if (isDiskChanged) {
+            this.options.bus?.emit("script:disk-changed", {
+              revision: change.revision,
+              sessionId: event.session_id ?? this.currentSessionId,
+            });
+          }
+          handled = true;
+          continue;
+        }
+
         if (planarFieldChange) {
           const revision = fieldSamplesInvalidationRevision(change);
           this.queueMatchingInvalidation((resourceKey) => {

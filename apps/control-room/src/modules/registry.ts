@@ -15,6 +15,7 @@ import { inspectorManifest } from "./inspector/manifest";
 import { liveChartsManifest } from "./live-charts/manifest";
 import { overlayManifest } from "./overlay/manifest";
 import { ribbonManifest } from "./ribbon/manifest";
+import { scriptEditorManifest } from "./script-editor/public";
 import { startScreenManifest } from "./start/manifest";
 import { statusBarManifest } from "./status-bar/manifest";
 import { viewport3dManifest } from "./viewport-3d/manifest";
@@ -42,6 +43,7 @@ const REGISTERED_MODULES: ModuleManifest[] = [
   fieldMapManifest,
   liveChartsManifest,
   analysisPlotsManifest,
+  scriptEditorManifest,
   inspectorManifest,
   footerManifest,
   overlayManifest,

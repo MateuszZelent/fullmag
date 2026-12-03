@@ -2,7 +2,10 @@ import type { SceneResource } from "../api/apiTypes";
 import { MODEL_SCENE_PATH } from "../api/apiPaths";
 import type { CommandContext } from "../commands/commandTypes";
 import { assertCurrentSessionScope } from "../commands/commandSessionScope";
-import type { AuthoringHistoryWorkspaceState } from "./AuthoringHistoryController";
+import type {
+  AuthoringHistoryScriptSnapshot,
+  AuthoringHistoryWorkspaceState,
+} from "./AuthoringHistoryController";
 
 type AuthoringHistoryMutationContext = Pick<
   CommandContext,
@@ -36,6 +39,7 @@ export function captureAuthoringMutationFence(
 export interface AuthoringMutationPreparation {
   before: SceneResource | null;
   beforeWorkspaceState?: AuthoringHistoryWorkspaceState | null;
+  beforeScript?: AuthoringHistoryScriptSnapshot | null;
   baseRevision: number | null;
   historyGeneration?: number;
 }
@@ -144,9 +148,12 @@ export async function prepareAuthoringMutation(
     context.isCurrentSessionScope?.() === true &&
     expectedSceneRevision !== undefined && sceneRevision(cachedScene) === expectedSceneRevision;
   const before = reuseScopedScene ? cachedScene : await captureAuthoringHistoryScene(context);
+  const beforeScript =
+    context.authoringHistory?.captureCurrentScriptSnapshot?.() ?? null;
   return {
     before,
     beforeWorkspaceState: captureAuthoringHistoryWorkspaceState(context),
+    beforeScript,
     baseRevision: sceneRevision(before),
     historyGeneration,
   };
@@ -201,6 +208,25 @@ export async function recordAuthoringMutationHistory(
     const afterWorkspaceState = workspaceStateAfter === undefined
       ? preparation.beforeWorkspaceState ?? null
       : workspaceStateAfter;
+    const beforeScript =
+      preparation.beforeScript &&
+      !preparation.beforeScript.unpatchedSceneDrift &&
+      preparation.beforeScript.sceneRevision === beforeRevision &&
+      preparation.beforeScript.appliedSource.length > 0 &&
+      preparation.beforeScript.appliedSourceSha256.length > 0
+        ? preparation.beforeScript
+        : null;
+    const afterScriptCandidate =
+      history.captureCurrentScriptSnapshot?.() ?? null;
+    const afterScript =
+      afterScriptCandidate &&
+      !afterScriptCandidate.unpatchedSceneDrift &&
+      afterScriptCandidate.sceneRevision === afterRevision &&
+      afterScriptCandidate.appliedSource.length > 0 &&
+      afterScriptCandidate.appliedSourceSha256.length > 0
+        ? afterScriptCandidate
+        : null;
+    const hasPairedScriptMetadata = Boolean(beforeScript || afterScript);
     history.record({
       after,
       ...(afterWorkspaceState ? { afterWorkspaceState } : {}),
@@ -208,6 +234,26 @@ export async function recordAuthoringMutationHistory(
       ...(beforeWorkspaceState ? { beforeWorkspaceState } : {}),
       committedRevision: afterRevision,
       label,
+      ...(hasPairedScriptMetadata
+        ? {
+            sceneRevisionBefore: beforeRevision,
+            sceneRevisionAfter: afterRevision,
+          }
+        : {}),
+      ...(beforeScript
+        ? {
+            scriptBefore: beforeScript.appliedSource,
+            scriptBeforeSha256: beforeScript.appliedSourceSha256,
+            scriptRevisionBefore: beforeScript.scriptRevision,
+          }
+        : {}),
+      ...(afterScript
+        ? {
+            scriptAfter: afterScript.appliedSource,
+            scriptAfterSha256: afterScript.appliedSourceSha256,
+            scriptRevisionAfter: afterScript.scriptRevision,
+          }
+        : {}),
     });
     return { recorded: true };
   } catch (error) {

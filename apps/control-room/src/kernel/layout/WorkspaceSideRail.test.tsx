@@ -165,6 +165,7 @@ describe("WorkspaceSideRail (left)", () => {
         "resources",
         "live-charts",
         "helper",
+        "script-outline",
         "jobs",
         "diagnostics",
         "errors",

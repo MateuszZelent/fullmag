@@ -291,6 +291,35 @@ pub(crate) fn conditional_json_response<T: Serialize>(
     response
 }
 
+/// Conditional HTTP JSON response backed by already-serialized UTF-8 JSON bytes
+/// (avoids re-serializing static/cached catalogs like `/v2/platform/dsl-schema`).
+pub(crate) fn conditional_preencoded_json_response(
+    headers: &HeaderMap,
+    etag: &str,
+    body: &'static [u8],
+) -> Response {
+    let mut response = if if_none_match_matches(headers, etag) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+    } else {
+        let mut response = Response::new(Body::from(Bytes::from_static(body)));
+        *response.status_mut() = StatusCode::OK;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response
+    };
+
+    if let Ok(etag_value) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(ETAG, etag_value);
+    }
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

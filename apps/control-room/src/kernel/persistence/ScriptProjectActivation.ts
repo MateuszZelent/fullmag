@@ -1,5 +1,5 @@
 import type { JsonObject, OutputStorageSettings, ProjectFromScriptRequest, ProjectFromScriptResource } from "../api/apiTypes";
-import { MODEL_READINESS_PATH, MODEL_SCENE_PATH, SESSIONS_PATH, SESSION_CURRENT_PATH } from "../api/apiPaths";
+import { MODEL_READINESS_PATH, MODEL_SCENE_PATH, MODEL_SCRIPT_PATH, SESSIONS_PATH, SESSION_CURRENT_PATH } from "../api/apiPaths";
 import { ControlRoomApiError } from "../api/ControlRoomApi";
 import { newSimulationStorage, simulationTimestamp, suggestedProjectFolder, validateStorageParent, validateStorageSeparation } from "../layout/newProblemStorage";
 import { confirmedSessionResourceIdentity, sessionRequestScopeKey, sessionResourceIdentityFromStatus } from "../resources/sessionResourceIdentity";
@@ -119,6 +119,7 @@ async function activateProjectScene(
   if (committed.transaction_kind !== "replace_scene" || committed.scene_revision !== current.revision + 1) throw new Error("Unexpected scene revision. Import will not be retried.");
   kernel.resources.invalidate(MODEL_SCENE_PATH, String(committed.scene_revision));
   kernel.resources.invalidate(MODEL_READINESS_PATH, String(committed.scene_revision));
+  kernel.resources.invalidate(MODEL_SCRIPT_PATH, String(committed.scene_revision));
   return binding;
 }
 

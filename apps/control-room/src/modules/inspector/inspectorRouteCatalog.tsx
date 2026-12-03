@@ -13,6 +13,7 @@ import {
   type InspectorRoute,
   type InspectorRouteId,
 } from "./routes/routeTypes";
+import { SCRIPT_COMMAND_ROUTES } from "./routes/scriptCommandRoutes";
 import {
   CANONICAL_FREQUENCY_DOMAIN_SELECTION_KINDS,
   STUDY_RESULTS_START_ROUTES,
@@ -36,14 +37,15 @@ export const FALLBACK_INSPECTOR_ROUTE: InspectorRoute = defineInspectorRoute({
 });
 
 /**
- * Canonical 162-route Inspector catalog composed once from the 4 disjoint
- * parallel domain registries (`2 + 31 + 35 + 93 + 1 = 162`).
+ * Canonical 171-route Inspector catalog composed once from the 5 disjoint
+ * parallel domain registries (`2 + 32 + 35 + 96 + 5 + 1 = 171`).
  */
 export const INSPECTOR_ROUTES: readonly InspectorRoute[] = Object.freeze([
   ...MAGNETIC_TEXTURE_ROUTES,
   ...MODEL_PHYSICS_ROUTES,
   ...MESH_ANTENNA_ROUTES,
   ...STUDY_RESULTS_START_ROUTES,
+  ...SCRIPT_COMMAND_ROUTES,
   FALLBACK_INSPECTOR_ROUTE,
 ]);
 

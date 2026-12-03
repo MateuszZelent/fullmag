@@ -17,11 +17,11 @@ from fullmag.runtime.scene_document import (
 )
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
-    _stage_signature,
     export_builder_draft,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.domains.stages import _stage_signature
 
 
 def _norm_ir_for_roundtrip(ir: dict[str, object]) -> dict[str, object]:

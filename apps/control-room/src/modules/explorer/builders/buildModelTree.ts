@@ -237,7 +237,14 @@ export function buildExplorerTree(
     );
   }
   if (tabId === "jobs") return buildRuntimeJobTree(runtime?.jobs);
-  if (tabId === "live-charts" || tabId === "helper" || tabId === "errors") return [];
+  if (
+    tabId === "live-charts" ||
+    tabId === "helper" ||
+    tabId === "errors" ||
+    tabId === "script-outline"
+  ) {
+    return [];
+  }
 
   return buildRuntimeDiagnosticTree(runtime?.diagnostics);
 }

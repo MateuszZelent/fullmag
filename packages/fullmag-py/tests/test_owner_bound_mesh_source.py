@@ -12,7 +12,7 @@ import fullmag as fm
 from fullmag import _core, world
 from fullmag.model.problem import BackendTarget, build_geometry_assets_for_request
 from fullmag.meshing.persistence import save_mesh_artifact
-from fullmag.runtime.script_builder import _render_object_id_mesh_workflow
+from fullmag.runtime.script_builder.domains.mesh_workflow import _render_object_id_mesh_workflow
 from test_mesh_persistence import _tetra_mesh, _mixed_linear_mesh
 
 

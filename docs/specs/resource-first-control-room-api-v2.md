@@ -515,6 +515,12 @@ contract has stricter ownership rules than the HTTP routes:
 - Realtime coalescing may merge many changes into one envelope, but coalescing
   must not widen scope. A coalesced camera/display update must still remain a
   camera/display update.
+- Authoring script updates (ADR 0091) use resource family
+  `script` (`RealtimeResourceName::Script`) with monotonic `script_revision`
+  and optional `resource_id` / `recommended_fetch` hints (including lightweight
+  1–2 s `disk_changed` stat-poll notifications for the single active
+  `script_path`). The websocket never carries Python script source text, CST
+  bindings, diff patches, or `SceneDocument` payloads.
 
 ## 3.1 Single-owner read-model rules
 
@@ -523,8 +529,10 @@ or short dashboard summaries, but must not copy full read-model payloads from an
 
 | Resource | Owns |
 |---|---|
-| `sessions/current/status` | session/run/solver/display/domain summaries, current-session UI capabilities, resource revisions |
+| `platform/dsl-schema` | generated single-source `dsl_schema.v1` catalog (`ETag`, `schema_sha256`, commands, attributes, enums, `param_groups`, and canonical `QuantitySpec` entries; no active session required; ADR 0091) |
+| `sessions/current/status` | session/run/solver/display/domain summaries, current-session UI capabilities (including `capabilities.script_authoring`), resource revisions (including optional `script_revision`) |
 | `model/scene` | canonical authoring `SceneDocument` snapshot |
+| `model/script` | server-owned `S2_applied` script snapshot, `script_revision`, `scene_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, and dual-provenance `bindings` (ADR 0091) |
 | `model/transactions` | explicit semantic authoring mutations and committed scene revision |
 | `model/objects/*` | object create/patch/delete mutation routes; current object state is read back through `model/scene` |
 | `model/geometry/*` | geometry capability, validation, realization, and diagnostic projections derived from the current scene |
@@ -2430,3 +2438,39 @@ Odczyt zwraca czas ostatniego czyszczenia według backendu, więc druga karta
 może ponowić zapis zdarzeń zarejestrowanych po tym czasie.
 Zapiski z przeglądarki sprzed migracji są przesyłane jako zdarzenia importu.
 Przeglądarka zachowuje lokalnie oczekujące zdarzenia do potwierdzenia zapisu.
+
+---
+
+## 8. Bidirectional Python script authoring and surgical sync (ADR 0091)
+
+- Governing ADR: [`docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Implementation status (2026-12-02): **implemented across Plans A–D** in `packages/fullmag-py`, `crates/fullmag-script-cst`, `crates/fullmag-api`, generated OpenAPI v2 client/Python models, `apps/desktop/src-tauri`, and `apps/control-room`. Native desktop `src-tauri` build/tests and live browser/WebGL QA are tracked separately from unit/contract verification.
+
+### 8.1 Canonical script authoring routes
+
+| Route | Method | Semantics & Security Rules |
+|---|---|---|
+| `/v2/platform/dsl-schema` | `GET` | Serves the single-source `dsl_schema.v1` JSON catalog (`ETag`, `schema_sha256`, commands, attributes, enums, `param_groups`, and canonical `QuantitySpec` entries). Does not require an active session and is exempt from workspace session freeze (permitted in development admission alongside `/v2/platform/openapi.json`). |
+| `/v2/sessions/current/model/script` | `GET` | Returns the extended `ScriptSourceResponse`: server-owned `S2_applied` source, `script_revision`, `scene_revision`, server-owned active file identity (`script_binding_id`, corresponding to canonical `path_key` without exposing renderer-controlled paths) and `binding_revision`, `source_sha256`, `disk_sha256`, `disk_source` (bounded `<= 8 MiB` UTF-8 text of the backing disk file populated only when `disk_drift == true` so Compare Diff `vs-disk` and Reload operate on actual disk bytes), `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, `unpatched_scene_drift`, and dual-provenance `bindings`. For scratch sessions (`origin: "none"`), lazily renders a clean starter script via modular `script_builder/` (`origin: "generated"`) instead of returning `400`. |
+| `/v2/sessions/current/model/script/analyze` | `POST` | Runs non-executing Rust CST analysis (`crates/fullmag-script-cst`, `tree-sitter-python`, `<5 ms`) returning `# %%` cells, constants with usage counts, cursor context (`command`, `incomplete`, `constant`, `cell`, `document`), Option-A `EditabilityClass`, and syntax diagnostics. Strictly non-executing (R1) and allowed while `RUN_LOCKED`. |
+| `/v2/sessions/current/model/script/patch` | `POST` | Computes format-preserving surgical `TextEdit` patches (`mode: "preview" | "rebase_check"`). Accepts `target_scene_revision` (diffed against the session's 32-revision `SceneDocument` ring buffer) or `proposed_target_scene` / `proposed_target_paths`, plus optional `commit?: boolean` (default `false`). When `commit: true` on a clean `IN_SYNC` server-computed `preview` diff (requiring `x-fullmag-session-scope`, rejecting active runs with `409 accepted_execution_input_locked`), atomically persists the patched `S2_applied` snapshot at `target_scene_revision` (R1 non-executing, without bumping `scene_revision`), or records `unpatched_scene_drift = true`, returning `committed` and `unpatched_scene_drift`. In-place scalar/unit/kwarg/transform/alias edits run purely in Rust CST (`<5 ms`, R1 non-executing); structural insertions across 100% of Fullmag domains pull typed fragments from `script_builder/render.py` (`render-domain-fragment`); entity deletions return a 10-surface `DeleteImpactPreview`. Read-only `preview`/`rebase_check` (`commit: false`) remains allowed while `RUN_LOCKED`. |
+| `/v2/sessions/current/model/script/apply` | `POST` | Applies user-edited script buffer bytes to the active session. Requires 3-part `x-fullmag-session-scope`, explicit R3 `consent: { executed_by_user: true, script_sha256, script_binding_id, binding_revision }` bound to `sha256(source)` AND server-owned active file identity & binding revision (`path_key` + `binding_revision`, aligning with `08-script-open.md` so two different files with identical bytes or re-binding another file in the same session always require fresh explicit consent), and Tauri session pin (`prepare_for_authoring`) when running in desktop mode. Executes fast `export-scene-document --source-snapshot --with-provenance` preserving original `source_path.parent` for relative imports/STLs, commits `SceneDocument` (S3) and `S2_applied` + `bindings` + `runtime_dependencies` atomically through the shared scene-mutation transaction, advances `script_revision`, and emits thin WS `script` invalidation. Returns `400` on missing/mismatched consent, `409` on stale `base_scene_revision` or `binding_revision`, and `409 accepted_execution_input_locked` on active runs (ADR 0053 F8). |
+| `/v2/sessions/current/model/script/save` | `POST` | Saves the script without accepting any renderer-supplied filesystem path (R2). Accepts `target: "session_script" | "managed_copy"` and `expected_disk_sha256`. Enforces `disk_write_policy` (`direct`, `explicit_save_only`, `export_copy_only`, `host_dialog_required`), returns `409 script_disk_conflict { actual_disk_sha256, disk_source }` on external modification, creates backups under `script-backups/`, writes UTF-8 without BOM preserving CRLF/LF atomically, and returns `403 script_path_read_only_in_container` in Docker DEV when the session script lies outside `FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR` (or attempts `../` traversal outside `/opt/fullmag/script-output`). |
+| `/v2/sessions/current/model/script/restore` | `POST` | Atomic server-side paired Undo/Redo restore (`R1` non-executing). Accepts `{ expected_scene_revision, expected_script_revision, target_scene_revision | scene_document, applied_source, applied_source_sha256, bindings? }` with 3-part `x-fullmag-session-scope` and desktop authoring pin. Verifies `sha256(applied_source) == applied_source_sha256` (`400` on mismatch), optimistic concurrency against current `scene_revision` and `script_revision` (`409` on revision mismatch), active run lock (`409 accepted_execution_input_locked`), and membership in the active session's verified 32-entry server-owned paired restore history (`409 script_restore_history_expired` if expired, mismatched, or rebound). Atomically restores BOTH `SceneDocument` (`S3`) and the verified historical `S2_applied` snapshot on the server WITHOUT re-executing Python, bumps `scene_revision` and `script_revision`, and emits thin WS invalidation for both `SceneDocument` and `Script`. |
+| `/v2/sessions/current/model/script/bind` | `POST` | R2-safe path-free active-session script binding (`R1` non-executing). Accepts `{ workspace_item_id }` with 3-part `x-fullmag-session-scope` and desktop authoring pin (`x-fullmag-authoring-pin` / `Authorization`). Resolves the opaque workspace item server-side from `workspace.db`, rejects non-script / non-`.py` / symlink / missing paths and active runs (`409 accepted_execution_input_locked`), atomically updates active session `script_path`, `script_binding_id`, `binding_revision`, `script_revision`, `disk_sha256`, and `disk_write_policy` without executing Python, and emits thin WS `script` invalidation. |
+
+### 8.2 Removal of undocumented `PUT /v2/sessions/current/model/script`
+
+- `PUT /v2/sessions/current/model/script` is removed (`405 Method Not Allowed`).
+- `POST /v2/sessions/current/model/syncs` remains the canonical script-export copy route.
+
+### 8.3 Authoritative `Compute` on `S2_applied` and `.fms` immutability
+
+- When `S2_applied` exists and is `IN_SYNC` with `S3` (including after clean surgical UI patches into `S2_applied`), `Compute` (`prepare_live_accepted`) executes exact `S2_applied` bytes through `live_accepted_execution.rs` and `accepted_source_capture.py` with full asset-closure pinning and `sha256` provenance.
+- When a UI mutation hits an Option-A-protected construct (`unpatched_scene_drift == true`, state `SCENE_AHEAD_UNPATCHED`), `Compute` fails closed with `409 script_scene_unpatched_conflict` unless the caller explicitly sets `allow_canonical_scene_fallback: true` (recorded explicitly in run provenance).
+- On `.fms` project save, `project/source/script.py` remains strictly immutable archival provenance; script authoring updates working `project/source.py` and archives previous versions to `project/source-history/{sha256}.py`.
+
+### 8.4 Frontend transport & No-Divergence Fence
+
+- `ControlRoomApi` consumes only generated OpenAPI v2 types produced by `just docker-dev-codegen` (never hand-edited generated files) and registers a central `beforeModelMutation` guard covering all mutating `/v2/sessions/current/model/...` and `/meshing/...` calls (excluding `/model/script/*`) so `BUFFER_AHEAD` cannot silently diverge from `SceneDocument`.
+- Thin status exposes `status.capabilities.script_authoring` and `resources.script_revision`; WebSocket invalidation uses `RealtimeResourceName::Script` (`"script"`) with zero script body payloads.

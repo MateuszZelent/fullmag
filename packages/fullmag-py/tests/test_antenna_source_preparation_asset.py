@@ -13,7 +13,10 @@ import numpy as np
 import fullmag as fm
 from fullmag.runtime.antenna_source_preparation import decode_source_preparation, MAX_ASSET_BYTES
 from fullmag.runtime.antenna_coincident_materialization import _material_binding, _exact_identity_preimage
-from fullmag.runtime.script_builder import _render_antenna_field_solve_definition_expr, _source_preparation_capture_records
+from fullmag.runtime.script_builder.domains.antennas_fields import (
+    _render_antenna_field_solve_definition_expr,
+    _source_preparation_capture_records,
+)
 from fullmag.runtime.transport_identity import tagged_json_digest
 from test_antenna_surface_policy import authored_problem, surface_stage
 from test_antenna_coincident_cut import full_loop_mesh

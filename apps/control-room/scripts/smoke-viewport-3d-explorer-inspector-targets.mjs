@@ -664,6 +664,17 @@ async function installAirboxIndependentFixtureResources(page, fixture) {
   await page.route("**/v2/platform/health", (route) =>
     fulfillJson(route, { active_session: true, status: "ok" }),
   );
+  await page.route("**/v2/platform/dsl-schema", (route) =>
+    fulfillJson(route, {
+      attributes: {},
+      commands: {},
+      enums: {},
+      param_groups: {},
+      quantities: [],
+      schema_sha256: "fixture-dsl-schema-sha256",
+      schema_version: "dsl_schema.v1",
+    }),
+  );
   await page.route("**/v2/sessions/current/data/quantities", (route) =>
     fulfillJson(route, quantityCatalogFixture()),
   );
@@ -741,6 +752,95 @@ async function installFixtureApi(page, fixture) {
     if (path === "/v2/sessions/current/status") return fulfillJson(route, fixture.status);
     if (path === "/v2/sessions/current/visualization/state") return fulfillJson(route, fixture.visualization);
     if (path === "/v2/sessions/current/model/scene") return fulfillJson(route, fixture.scene);
+    if (path === "/v2/sessions/current/model/script/analyze" && request.method() === "POST") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"viewport-targets-fixture\")\n";
+      return fulfillJson(route, {
+        analysis: {
+          bindings: [],
+          cells: [],
+          commands: [],
+          constants: [],
+          cursor_context: {
+            cursor_byte: typeof body?.cursor_byte === "number" ? body.cursor_byte : 0,
+            kind: "document",
+            position: { col: 0, line: 1 },
+            span: { end: 0, start: 0 },
+          },
+          diagnostics: [],
+          has_syntax_errors: false,
+          line_count: source.split("\n").length,
+          style: {
+            fm_alias: "fm",
+            has_bom: false,
+            indent_width: 4,
+            line_ending: "lf",
+            quote_style: "double",
+            study_var: "study",
+            trailing_comma: false,
+            uses_tabs: false,
+          },
+          surface: "study_builder",
+        },
+        matches_applied: true,
+        scene_revision: fixture.scene.revision ?? 1,
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+      });
+    }
+    if (path === "/v2/sessions/current/model/script/patch" && request.method() === "POST") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"viewport-targets-fixture\")\n";
+      const commit = Boolean(body?.commit);
+      if (commit) {
+        fixture.scriptRevision = (fixture.scriptRevision ?? 1) + 1;
+      }
+      return fulfillJson(route, {
+        base_scene_revision: body?.base_scene_revision ?? (fixture.scene.revision ?? 1),
+        committed: commit,
+        derived_ops: [],
+        patched_source_sha256: "fixture-script-source-sha256",
+        result: {
+          applied_ops: 0,
+          edits: [],
+          patched_source: source,
+          rebase_conflicts: [],
+          rebase_safe: true,
+          unpatchable: [],
+        },
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+        target_scene_revision: body?.target_scene_revision ?? (fixture.scene.revision ?? 1),
+        unpatched_scene_drift: false,
+      });
+    }
+    if (path === "/v2/sessions/current/model/script") {
+      const source = "import fullmag as fm\nstudy = fm.study(\"viewport-targets-fixture\")\n";
+      return fulfillJson(route, {
+        binding_revision: 1,
+        bindings: [],
+        bytes: Buffer.byteLength(source),
+        canonical: true,
+        disk_drift: false,
+        disk_sha256: null,
+        disk_source: null,
+        disk_write_policy: "host_dialog_required",
+        managed_copy_path: null,
+        origin: "generated",
+        scene_revision: fixture.scene.revision ?? 1,
+        script_binding_id: "viewport-targets-fixture-binding",
+        script_path: "/tmp/viewport-targets-fixture.py",
+        script_revision: fixture.scriptRevision ?? 1,
+        source,
+        source_sha256: "fixture-script-source-sha256",
+        unpatched_scene_drift: false,
+        unsaved_to_disk: true,
+      });
+    }
     if (path === "/v2/sessions/current/model/regions") return fulfillJson(route, fixture.regions);
     if (path === "/v2/sessions/current/model/universe") return fulfillJson(route, fixture.universe);
     if (path === "/v2/sessions/current/data/domain/meta") return fulfillJson(route, fixture.domain);

@@ -14,11 +14,13 @@ from fullmag.runtime.scene_document import (
     builder_overrides_from_scene_document,
 )
 from fullmag.runtime.script_builder import (
-    _requested_sampling_period_from_ir,
     export_builder_draft,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
     rewrite_loaded_problem_script,
+)
+from fullmag.runtime.script_builder.domains.outputs_monitors import (
+    _requested_sampling_period_from_ir,
 )
 
 
@@ -1807,7 +1809,7 @@ class SceneRoundTripFidelityTests(unittest.TestCase):
                     self.assertNotIn(key, stage_lines[0])
 
     def test_bb_explicit_stage_timestep_is_still_rejected(self) -> None:
-        from fullmag.runtime.script_builder import _render_scene_stage_bootstrap
+        from fullmag.runtime.script_builder.domains.stages import _render_scene_stage_bootstrap
         with TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             stage_lines = _render_scene_stage_bootstrap(

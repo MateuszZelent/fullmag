@@ -2,9 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { CommandContext } from "../commands/commandTypes";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
+import { EventBus } from "../events/EventBus";
+import type { KernelEventMap } from "../events/eventTypes";
+import { ModuleRegistry } from "../module/ModuleRegistry";
 import { EMPTY_SELECTION, type Selection } from "../selection/selectionTypes";
 import type { AuthoringHistoryWorkspaceTransition } from "../authoring/AuthoringHistoryController";
 
+import { LayoutController } from "./LayoutController";
 import { SHELL_COMMANDS } from "./shellCommands";
 
 describe("SHELL_COMMANDS", () => {
@@ -310,5 +314,165 @@ describe("SHELL_COMMANDS", () => {
       status: "failed",
     });
     expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("wires all five workspace.split-* commands to LayoutController and enforces registered partner availability", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const singleModuleRegistry = new ModuleRegistry();
+    singleModuleRegistry.register({
+      id: "viewport-3d",
+      title: "3D Viewport",
+      version: "0.1.0",
+      slots: ["viewport-main"],
+      component: async () => ({ default: () => null }),
+    });
+
+    const splitBeside = SHELL_COMMANDS.find(
+      (candidate) => candidate.id === "workspace.split-beside",
+    );
+    const splitBelow = SHELL_COMMANDS.find(
+      (candidate) => candidate.id === "workspace.split-below",
+    );
+    const splitSwap = SHELL_COMMANDS.find(
+      (candidate) => candidate.id === "workspace.split-swap",
+    );
+    const splitFlip = SHELL_COMMANDS.find(
+      (candidate) => candidate.id === "workspace.split-flip",
+    );
+    const splitClose = SHELL_COMMANDS.find(
+      (candidate) => candidate.id === "workspace.split-close",
+    );
+
+    expect(splitBeside).toBeDefined();
+    expect(splitBelow).toBeDefined();
+    expect(splitSwap).toBeDefined();
+    expect(splitFlip).toBeDefined();
+    expect(splitClose).toBeDefined();
+
+    // Without a second registered center surface (or without modules), split commands fail closed.
+    const singleSurfaceCtx: CommandContext = {
+      layout,
+      modules: singleModuleRegistry,
+      source: "menu",
+    };
+    expect(splitBeside?.isEnabled?.({ layout, source: "menu" })).toBe(false);
+    expect(splitBeside?.isEnabled?.(singleSurfaceCtx)).toBe(false);
+    expect(splitBelow?.isEnabled?.(singleSurfaceCtx)).toBe(false);
+    expect(splitBeside?.disabledReason?.(singleSurfaceCtx)).toBe(
+      "No secondary center surface is available for split view.",
+    );
+    expect(splitBeside?.run(singleSurfaceCtx)).toEqual({
+      message: "No secondary center surface is available for split view.",
+      status: "failed",
+    });
+    expect(layout.get().viewportCompanion ?? null).toBeNull();
+
+    // Register additional center surfaces in a real ModuleRegistry (typed on CommandContext).
+    const modules = new ModuleRegistry();
+    for (const id of ["viewport-3d", "field-map", "script-editor"]) {
+      modules.register({
+        id,
+        title: id,
+        version: "0.1.0",
+        slots: ["viewport-main"],
+        component: async () => ({ default: () => null }),
+      });
+    }
+    const ctxWithModules: CommandContext = { layout, modules, source: "menu" };
+
+    // Before opening split, swap/flip/close are disabled with explicit reasons.
+    expect(splitBeside?.isEnabled?.(ctxWithModules)).toBe(true);
+    expect(splitBelow?.isEnabled?.(ctxWithModules)).toBe(true);
+    expect(splitSwap?.isEnabled?.(ctxWithModules)).toBe(false);
+    expect(splitFlip?.isEnabled?.(ctxWithModules)).toBe(false);
+    expect(splitClose?.isEnabled?.(ctxWithModules)).toBe(false);
+    expect(splitSwap?.disabledReason?.(ctxWithModules)).toBe(
+      "Open split view to swap panes.",
+    );
+
+    // Explicit unregistered or self-paired companion is rejected.
+    expect(
+      splitBeside?.run({
+        ...ctxWithModules,
+        input: { companionModuleId: "nonexistent-tab" },
+      }),
+    ).toEqual({
+      message: "Requested split surface is unavailable.",
+      status: "failed",
+    });
+    expect(
+      splitBeside?.run({
+        ...ctxWithModules,
+        input: { companionModuleId: "viewport-3d" },
+      }),
+    ).toEqual({
+      message: "Requested split surface is unavailable.",
+      status: "failed",
+    });
+
+    // Registered viewport-main modules resolve script-editor when present.
+    expect(splitBeside?.run(ctxWithModules)).toEqual({ status: "completed" });
+    expect(layout.get().viewportCompanion).toEqual({
+      moduleId: "script-editor",
+      placement: "beside",
+    });
+    expect(layout.get().focusedSlot).toBe("viewport-main");
+    expect(splitBeside?.isActive?.(ctxWithModules)).toBe(true);
+    expect(splitBelow?.isActive?.(ctxWithModules)).toBe(false);
+
+    // Split Down updates placement and active state.
+    expect(splitBelow?.run(ctxWithModules)).toEqual({ status: "completed" });
+    expect(layout.get().viewportCompanion).toEqual({
+      moduleId: "script-editor",
+      placement: "below",
+    });
+    expect(splitBelow?.isActive?.(ctxWithModules)).toBe(true);
+
+    // Swap flips reversed without unmounting primary.
+    expect(splitSwap?.isEnabled?.(ctxWithModules)).toBe(true);
+    expect(splitSwap?.run(ctxWithModules)).toEqual({ status: "completed" });
+    expect(layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(layout.get().viewportCompanion).toEqual({
+      moduleId: "script-editor",
+      placement: "below",
+      reversed: true,
+    });
+    expect(splitSwap?.isActive?.(ctxWithModules)).toBe(true);
+
+    // Flip toggles below -> beside preserving reversed.
+    expect(splitFlip?.run(ctxWithModules)).toEqual({ status: "completed" });
+    expect(layout.get().viewportCompanion).toEqual({
+      moduleId: "script-editor",
+      placement: "beside",
+      reversed: true,
+    });
+
+    // Close closes the split cleanly and fails if called again when already closed.
+    expect(splitClose?.run(ctxWithModules)).toEqual({ status: "completed" });
+    expect(layout.get().viewportCompanion).toBeNull();
+    expect(splitClose?.isEnabled?.(ctxWithModules)).toBe(false);
+    expect(splitClose?.run(ctxWithModules)).toEqual({
+      message: "Split view is not open.",
+      status: "failed",
+    });
+  });
+
+  it("promotes workspace.script-view out of disabled placeholders and activates script-editor", () => {
+    const scriptView = SHELL_COMMANDS.find(
+      (cmd) => cmd.id === "workspace.script-view",
+    );
+    expect(scriptView).toBeDefined();
+    expect(scriptView?.group).not.toBe("workspace-placeholder");
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const ctx: CommandContext = { layout, source: "menu" };
+
+    expect(scriptView?.isActive?.(ctx)).toBe(false);
+    expect(scriptView?.run(ctx)).toEqual({ status: "completed" });
+    expect(layout.get().activeViewportMainModuleId).toBe("script-editor");
+    expect(layout.get().focusedSlot).toBe("viewport-main");
+    expect(scriptView?.isActive?.(ctx)).toBe(true);
   });
 });

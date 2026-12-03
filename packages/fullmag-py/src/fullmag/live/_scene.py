@@ -27,17 +27,19 @@ class SceneNotReady(Exception):
 def build_world_scene(source_path: Path) -> dict[str, Any]:
     """Lower the current flat-script world to a SceneDocument without running anything."""
     from fullmag import world
+    from fullmag.live._hooks import suppress_live_sync
     from fullmag.runtime.loader import LoadedProblem, LoadedStage
     from fullmag.runtime.scene_document import build_scene_document_from_builder
     from fullmag.runtime.script_builder import export_builder_draft
 
-    state = world._state
-    if not (state._magnets or state._auxiliary_geometries):
-        raise SceneNotReady("no geometry defined yet")
-    try:
-        problem = world._build_problem()
-    except ValueError as error:
-        raise SceneNotReady(str(error)) from error
+    with suppress_live_sync():
+        state = world._state
+        if not (state._magnets or state._auxiliary_geometries):
+            raise SceneNotReady("no geometry defined yet")
+        try:
+            problem = world._build_problem()
+        except ValueError as error:
+            raise SceneNotReady(str(error)) from error
     stages = tuple(
         LoadedStage(
             problem=stage.problem,

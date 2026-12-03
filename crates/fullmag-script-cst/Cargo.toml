@@ -1,0 +1,19 @@
+[package]
+name = "fullmag-script-cst"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Non-executing tree-sitter-python CST analyzer, provenance joiner, Option-A classifier, and surgical TextEdit engine for Fullmag Python scripts."
+
+[features]
+default = []
+# Derive `utoipa::ToSchema` on wire/API types (enabled by fullmag-api).
+utoipa = ["dep:utoipa"]
+
+[dependencies]
+fullmag-quantities = { path = "../fullmag-quantities" }
+serde.workspace = true
+serde_json.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+utoipa = { version = "5", optional = true }

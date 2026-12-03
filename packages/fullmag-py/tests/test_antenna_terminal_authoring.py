@@ -8,7 +8,7 @@ import fullmag as fm
 from fullmag.model._antenna_terminal import antenna_terminal_marker
 from fullmag.meshing._gmsh_waveguides import antenna_terminal_marker as meshing_marker
 from fullmag.runtime.scene_document import _decode_external_lead_preparation
-from fullmag.runtime.script_builder import _render_external_lead_preparation_payload
+from fullmag.runtime.script_builder.domains.transport_spin import _render_external_lead_preparation_payload
 
 
 def _extension(**overrides):

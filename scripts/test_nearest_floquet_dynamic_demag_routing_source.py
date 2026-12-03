@@ -21,6 +21,18 @@ def read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
+def read_python_package(relative_dir: str) -> str:
+    package_dir = ROOT / relative_dir
+    sources = sorted(
+        path
+        for path in package_dir.rglob("*.py")
+        if "__pycache__" not in path.parts
+    )
+    if not sources:
+        raise AssertionError(f"missing Python package sources under {relative_dir}")
+    return "\n".join(path.read_text(encoding="utf-8") for path in sources)
+
+
 def require(text: str, needle: str, label: str) -> None:
     if needle not in text:
         raise AssertionError(f"missing {label}: {needle}")
@@ -129,7 +141,9 @@ def test_resolution_and_executor_share_the_bounded_native_route() -> None:
 
 def test_public_target_is_transferred_without_per_sample_retargeting() -> None:
     world = read("packages/fullmag-py/src/fullmag/world.py")
-    script_builder = read("packages/fullmag-py/src/fullmag/runtime/script_builder.py")
+    script_builder = read_python_package(
+        "packages/fullmag-py/src/fullmag/runtime/script_builder"
+    )
     native_window = read("crates/fullmag-runner/src/fem/eigen_native_window.rs")
     for source, needles, label in (
         (

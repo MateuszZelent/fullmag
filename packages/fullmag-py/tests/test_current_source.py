@@ -11,7 +11,7 @@ from fullmag.runtime.scene_document import (
     build_builder_from_scene_document,
     build_scene_document_from_builder,
 )
-from fullmag.runtime.script_builder import _render_current_transport_payload
+from fullmag.runtime.script_builder.domains.transport_spin import _render_current_transport_payload
 
 
 def source_input() -> dict:

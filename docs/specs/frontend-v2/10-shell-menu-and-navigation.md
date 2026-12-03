@@ -39,7 +39,8 @@ area.
 ### 1a. Activity rails (2026-11-20)
 
 - The left rail switches the model-builder panels (Explorer tabs: Model,
-  Results, Live charts, Library and further tabs from `11-explorer-view.md`).
+  Results, Live charts, Library, **Outline** (`script-outline`, 8th tab per ADR 0091),
+  and further tabs from `11-explorer-view.md`).
   The right rail switches the Inspector cards (Selection Inspector, 3D View
   settings, Export for PNG images and 3D models, History, Python script and
   further cards).
@@ -51,6 +52,19 @@ area.
   resized by panel changes.
 - The viewport toolbar floats at the top centre of the viewport and hides its
   less important groups when the viewport is narrow (container queries).
+
+### 1b. Center viewport tabs, `Script` tab, and generalized Split-Screen (ADR 0091)
+
+- Implementation status (2026-12-01): **target contract** (Split-Screen planned in Plan A Tasks 2–5; `Script` tab and `Outline` planned in Plan D Tasks 1–3).
+- **Center tab order (`viewport-main` slot):** `3D Viewport` (`viewport-3d`) | `2D View` (`field-map`) | `Live Charts` (`live-charts`) | `Analysis` (`analysis-plots`) | **`Script`** (`script-editor`).
+  - `workspace.script-view` is promoted from placeholder command status and exposed in menus/command search; `Sync Script` ribbon buttons in `Study` and `Automation` use declarative `commandId` bindings.
+  - The CodeMirror 6 `EditorState` lives in session-scoped `scriptEditorStore` (`useSyncExternalStore`) so switching between `Script` and `3D Viewport` preserves buffer text, cursor, `# %%` folds, and `Ctrl+Z` history while honoring `ADR 0070` (inactive `viewport-3d` unmounts cleanly with `canvasCount === 0`).
+- **Remount-free generalized Split-Screen (`ViewportTabHost` + `LayoutController`):**
+  - `ViewportTabHost` always renders one stable `<ResizablePanelGroup>` tree inside `.fm-viewport-tabs__surface` in native visual order (slot 0 = left/top, slot 1 = right/bottom; zero CSS `row-reverse`/`column-reverse` so `react-resizable-panels` v4 pointer drag and keyboard arrow directions stay native) while mounting visible center `<MountedModule>` instances inside a single stable keyed React list (keyed by `moduleId`) rendered via `createPortal` into slot 0 / slot 1 DOM containers. Toggling split ON/OFF, switching orientation (`beside` / columns ↔ `below` / stacked), swapping sides (`reversed`), closing primary (`Analysis | 3D -> 3D`), or closing companion NEVER changes a surviving module's React parent, never remounts `viewport-3d` (`mountCount === 1`), and never loses its WebGL context.
+  - Any distinct pair of center tabs can be displayed simultaneously (`viewportCompanion: { moduleId, placement: "beside" | "below", reversed?: boolean }`), and center viewport modules gate active data fetching on `isCenterModuleVisible(layout, moduleId)` so companion surfaces (e.g. `2D View` in `3D | 2D`) actively fetch and render.
+  - Split controls in `.fm-viewport-tabs__bar` expose `Single`, `Split Right (beside)`, `Split Down (below)`, `Swap`, and companion tab selection, plus `Alt+Click` and a tab context menu. Default companion pairing selects `lastSpatialViewportMainModuleId` (`3D`/`2D`) when `Script` is active, and `Script` (or the first distinct center tab) when `3D`/`2D` is active.
+  - In split mode, each pane renders a 28 px header tracking `focusedCenterPane: "primary" | "companion"` (updated on both pointer interaction and keyboard `onFocusCapture`), a pane tab selector, and close (`×`). Selecting a center tab targets `focusedCenterPane`; picking the already-mounted partner swaps via `reversed` without remounting.
+- **Left rail 8th Explorer tab `Outline` (`script-outline`):** Displays `# %%` cells, constants and helper functions with usage counts, domain-grouped DSL commands, and clickable CST diagnostics. The `Model` tree stays unchanged and adds a `Go to Script` action.
 
 The shell does not know which scientific workflow is active. It hosts slots and renders command/menu/ribbon contributions.
 
@@ -89,7 +103,7 @@ The main menu renders command registry entries. It must not contain custom callb
 |---|---|
 | `File` | new/open/save session, import, export Python, export artifacts |
 | `Edit` | undo/redo transaction, duplicate, delete, rename, copy values |
-| `View` | 3D, 2D, split view, reset layout, overlays, diagnostics |
+| `View` | 3D, 2D, Script (`workspace.script-view`), Split View (`workspace.split-beside`, `workspace.split-below`, `workspace.split-swap`, `workspace.split-flip`, `workspace.split-close`), reset layout, overlays, diagnostics |
 | `Definitions` | add material, add parameter, add named field |
 | `Geometry` | add primitive, edit primitive parameters, transform, validate geometry, focus primitive display |
 | `Mesh` | build selected object, build all, build shared-domain mesh, show quality, show shared-domain report |
@@ -144,6 +158,7 @@ Persist:
 - panel open/closed state;
 - panel sizes;
 - active module per slot;
+- viewport split companion (`moduleId`, `placement: "beside" | "below"`, `reversed`), validated on restore to drop self-paired (`moduleId === activeViewportMainModuleId`), unknown, or malformed entries;
 - viewport split ratio;
 - selected ribbon tab;
 - user debug overlay preferences.
