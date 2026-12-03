@@ -413,7 +413,7 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
         scene_revision: fixture.scene.revision,
         script_binding_id: "adaptive-study-fixture-binding",
         script_path: "/tmp/adaptive-study-fixture.py",
-        script_revision: 1,
+        script_revision: fixture.scriptRevision ?? 1,
         source,
         source_sha256: "fixture-script-source-sha256",
         unpatched_scene_drift: false,
@@ -446,6 +446,70 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
         committed_scene: clone(fixture.scene),
         scene_revision: fixture.scene.revision,
         transaction_kind: body.kind,
+      });
+    }
+    if (method === "POST" && path === "/v2/sessions/current/model/script/analyze") {
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"adaptive-study-fixture\")\n";
+      return fulfillJson(route, {
+        analysis: {
+          bindings: [],
+          cells: [],
+          commands: [],
+          constants: [],
+          cursor_context: {
+            cursor_byte: typeof body?.cursor_byte === "number" ? body.cursor_byte : 0,
+            kind: "document",
+            position: { col: 0, line: 1 },
+            span: { end: 0, start: 0 },
+          },
+          diagnostics: [],
+          has_syntax_errors: false,
+          line_count: source.split("\n").length,
+          style: {
+            fm_alias: "fm",
+            has_bom: false,
+            indent_width: 4,
+            line_ending: "lf",
+            quote_style: "double",
+            study_var: "study",
+            trailing_comma: false,
+            uses_tabs: false,
+          },
+          surface: "study_builder",
+        },
+        matches_applied: true,
+        scene_revision: fixture.scene.revision,
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+      });
+    }
+    if (method === "POST" && path === "/v2/sessions/current/model/script/patch") {
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"adaptive-study-fixture\")\n";
+      const commit = Boolean(body?.commit);
+      if (commit) {
+        fixture.scriptRevision = (fixture.scriptRevision ?? 1) + 1;
+      }
+      return fulfillJson(route, {
+        base_scene_revision: body?.base_scene_revision ?? fixture.scene.revision,
+        committed: commit,
+        derived_ops: [],
+        patched_source_sha256: "fixture-script-source-sha256",
+        result: {
+          applied_ops: 0,
+          edits: [],
+          patched_source: source,
+          rebase_conflicts: [],
+          rebase_safe: true,
+          unpatchable: [],
+        },
+        script_revision: fixture.scriptRevision ?? 1,
+        source_sha256: "fixture-script-source-sha256",
+        target_scene_revision: body?.target_scene_revision ?? fixture.scene.revision,
+        unpatched_scene_drift: false,
       });
     }
     if (method !== "GET") {
