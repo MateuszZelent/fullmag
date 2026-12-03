@@ -3405,32 +3405,9 @@ pub(crate) fn runtime_outputs_with_table_autosave(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Vec<OutputIR> {
     let mut outputs = plan.output_plan.outputs.clone();
-    let table = problem
-        .study
-        .sampling()
-        .table_autosave
-        .as_ref()
-        .or_else(|| {
-            problem
-                .study
-                .sampling()
-                .stage_autosave
-                .as_ref()
-                .and_then(|policy| policy.table.as_ref())
-        });
-    let Some(sample_period_s) = table.and_then(|table| {
-        table
-            .explicit_sample_period_s()
-            .or(table.resolved_sample_period_s)
-    }) else {
+    let Some(sample_period_s) = physical_table_sample_period_s(problem) else {
         return outputs;
     };
-    if !matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
-        || !sample_period_s.is_finite()
-        || sample_period_s <= 0.0
-    {
-        return outputs;
-    }
 
     // TableAutosave owns the complete scalar schema, but the solver still
     // needs one executable scalar schedule to observe accepted states. `mx`
@@ -3441,6 +3418,20 @@ pub(crate) fn runtime_outputs_with_table_autosave(
         every_seconds: sample_period_s,
     });
     outputs
+}
+
+fn physical_table_sample_period_s(problem: &ProblemIR) -> Option<f64> {
+    if !matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. }) {
+        return None;
+    }
+    let sampling = problem.study.sampling();
+    let table = sampling
+        .table_autosave
+        .as_ref()
+        .or_else(|| sampling.stage_autosave.as_ref()?.table.as_ref())?;
+    table.explicit_sample_period_s()
+        .or(table.resolved_sample_period_s)
+        .filter(|period| period.is_finite() && *period > 0.0)
 }
 
 fn validate_sampling_resolution_provenance(
@@ -4501,7 +4492,7 @@ fn run_planned_problem_with_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -5219,7 +5210,7 @@ fn run_planned_problem_with_callback_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -6085,7 +6076,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -12477,6 +12468,290 @@ mod tests {
             }),
         );
         problem
+    }
+
+    const GAMMA_TABLE_PERIOD_S: f64 = 1.0 / (2.0 * 1.3 * 3e9);
+    const GAMMA_RUN_START_S: f64 = 2.5e-9;
+
+    fn fem_gamma_table_case(
+        offsets: &[f64],
+        automatic: bool,
+    ) -> (ProblemIR, ExecutionPlanIR, types::ExecutedRun) {
+        let period = GAMMA_TABLE_PERIOD_S;
+        let mut problem = fem_session_runtime_problem();
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        metadata.insert("active_stage_id".into(), json!("run-1"));
+        metadata.insert("stage_start_time_s".into(), json!(GAMMA_RUN_START_S));
+        metadata.insert(
+            "stage_waveform_origin_time_s".into(),
+            json!(GAMMA_RUN_START_S - period),
+        );
+        metadata.insert(
+            "spin_wave_response".into(),
+            json!({
+                "schema_version": "spin_wave_response.request.v1",
+                "analysis": "gamma",
+                "response_component": "my",
+                "detrend": "linear"
+            }),
+        );
+        problem.field_drives = serde_json::from_value(json!([{
+            "id": "test-sinc", "name": "Test sinc", "kind": "regional",
+            "amplitude_B_T": MU0, "direction": [0.0, 1.0, 0.0],
+            "target": {"kind": "global"}, "spatial_profile": {"kind": "uniform"},
+            "waveform": {"kind": "sinc_pulse", "cutoff_hz": 3e9, "t0": period},
+            "time_origin": "stage_local", "activation": {"kind": "all_time_evolution"}
+        }]))
+        .unwrap();
+        let mut table = json!({"quantities": ["t", "my", "mz"]});
+        if automatic {
+            table["sample_period_policy"] =
+                json!({"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3});
+        } else {
+            table["sample_period_s"] = json!(period);
+        }
+        problem.study.sampling_mut().table_autosave = Some(serde_json::from_value(table).unwrap());
+        fullmag_plan::resolve_auto_sampling_for_stage(&mut problem).unwrap();
+        let plan = fullmag_plan::plan(&problem).expect("FEM Run with an active global sinc");
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            panic!("expected FEM")
+        };
+        let initial_magnetization = vec![[0.0, 0.6, 0.8]; fem.mesh.nodes.len()];
+        let steps = offsets
+            .iter()
+            .enumerate()
+            .map(|(index, &offset)| {
+                let signal = (std::f64::consts::FRAC_PI_2 * offset).sin();
+                StepStats {
+                    step: index as u64 + 1,
+                    time: GAMMA_RUN_START_S + offset * period,
+                    my: 0.6 + 0.01 * signal,
+                    mz: 0.8 - 0.02 * signal,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let executed = types::ExecutedRun {
+            result: RunResult {
+                status: RunStatus::Completed,
+                steps,
+                final_magnetization: vec![],
+                completion: None,
+            },
+            initial_magnetization,
+            field_snapshots: vec![],
+            field_snapshot_count: 0,
+            auxiliary_artifacts: vec![],
+            provenance: Default::default(),
+        };
+        (problem, plan, executed)
+    }
+
+    #[test]
+    fn gamma_table_clock_selects_observed_adaptive_fem_states_in_half_open_run() {
+        let period = GAMMA_TABLE_PERIOD_S;
+        for (automatic, terminal_offset) in [(true, 3.9), (false, 4.0), (false, 3.0 + 2e-12)] {
+            let offsets = [0.001, 0.54, 1.0, 1.7, 2.0 + 1e-10, 2.8, 3.0, terminal_offset];
+            let (problem, plan, mut executed) = fem_gamma_table_case(&offsets, automatic);
+            let steps = &executed.result.steps;
+            let times: Vec<_> = steps.iter().map(|row| row.time).collect();
+            let moments: Vec<_> = steps.iter().map(|row| row.my).collect();
+            let error = spin_wave_response::build_gamma_response(&times, &moments, &moments, 1e-6)
+                .expect_err("raw adaptive steps cannot be used directly for the FFT");
+            assert_eq!(error, "FFT input requires a uniformly sampled time axis");
+            executed.result.steps.insert(
+                0,
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::LegacyUnclassified,
+                    time: GAMMA_RUN_START_S,
+                    my: -0.5,
+                    ..Default::default()
+                },
+            );
+
+            spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                terminal_offset * period,
+            )
+            .expect("adaptive steps include every response clock observation");
+            let gamma: spin_wave_response::SpinWaveResponseArtifact =
+                serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+            assert_eq!(executed.result.steps.len(), offsets.len() + 1);
+            assert_eq!(gamma.time_s.len(), 4);
+            for (index, offset) in [0.0, 1.0, offsets[4], 3.0].into_iter().enumerate() {
+                let expected_time = GAMMA_RUN_START_S + offset * period;
+                assert!((gamma.time_s[index] - expected_time).abs() < 1e-23);
+                let signal = (std::f64::consts::FRAC_PI_2 * offset).sin();
+                let my = gamma.response_trace[index] + gamma.reference_m0;
+                let mz = gamma.secondary_response_trace[index] + gamma.reference_m0_secondary;
+                assert!((my - (0.6 + 0.01 * signal)).abs() < 1e-12);
+                assert!((mz - (0.8 - 0.02 * signal)).abs() < 1e-12);
+            }
+            assert!((gamma.source_trace[0] - 1.0).abs() < 1e-12);
+            assert!((gamma.nyquist_hz - 3.9e9).abs() < 1e-4);
+            assert!((gamma.frequency_hz[1] - 1.95e9).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_follows_native_fem_steps_at_distinct_nearby_events() {
+        let start = GAMMA_RUN_START_S;
+        let period = GAMMA_TABLE_PERIOD_S;
+        let duration = 3.9 * period;
+        let first_tick = start + period;
+        let edge = first_tick + 5e-19;
+        let (mut problem, _, mut executed) = fem_gamma_table_case(&[], false);
+        problem.study.sampling_mut().outputs.clear();
+        let mut pulse = problem.field_drives[0].clone();
+        pulse.id = "nearby-pulse".into();
+        pulse.name = "Nearby pulse".into();
+        pulse.time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+        pulse.waveform = fullmag_ir::TimeDependenceIR::Pulse {
+            t_on: edge,
+            t_off: start + 2.5 * period,
+        };
+        problem.field_drives.push(pulse);
+        let plan = fullmag_plan::plan(&problem).unwrap();
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            panic!("expected FEM")
+        };
+        let outputs = runtime_outputs_with_table_autosave(&problem, &plan);
+        let events = time_events::build_native_fem_stage_event_schedule(
+            &fem.field_drives,
+            &fem.solved_antenna_drive_bases,
+            &fem.time_stage,
+            duration,
+            &outputs,
+            true,
+        )
+        .unwrap()
+        .times_s;
+        assert!(events.contains(&first_tick) && events.contains(&edge));
+
+        let dt_min = 1e-16;
+        let bounds = Some((dt_min, 2.0 * period));
+        let dt = time_events::native_fem_physical_event_dt(start, edge - start, &events, bounds)
+            .expect("step crossing the observation is clipped to the table clock");
+        assert_eq!(start + dt, first_tick);
+        let short = time_events::native_fem_physical_event_dt(start, period - 5e-19, &events, bounds)
+            .expect("two legal steps can reach the table clock");
+        assert!(short >= dt_min && first_tick - (start + short) >= dt_min);
+        let error = time_events::native_fem_physical_event_dt(first_tick, period, &events, bounds)
+            .expect_err("the source edge is closer than one legal adaptive step");
+        assert!(error.contains("cannot reach physical event"));
+
+        let mut current = start;
+        let end = start + duration;
+        while current < end {
+            let dt = time_events::native_fem_physical_event_dt(
+                current,
+                (edge - start).min(end - current),
+                &events,
+                Some((1e-20, 2.0 * period)),
+            )
+            .expect("this smaller floor resolves both the pulse edge and the table observation");
+            current += dt;
+            executed.result.steps.push(StepStats {
+                time: current,
+                my: 0.6,
+                mz: 0.8,
+                ..Default::default()
+            });
+        }
+        assert!(executed.result.steps.iter().any(|row| row.time == edge));
+        spin_wave_response::append_requested_spin_wave_artifacts(
+            &problem, &plan, &mut executed, duration,
+        )
+        .unwrap();
+        let gamma: spin_wave_response::SpinWaveResponseArtifact =
+            serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+        assert_eq!(
+            gamma.time_s,
+            [start, first_tick, start + 2.0 * period, start + 3.0 * period]
+        );
+    }
+
+    #[test]
+    fn gamma_table_clock_rejects_missing_observation_between_adaptive_steps() {
+        for (offsets, missing) in [
+            (&[0.1, 1.0, 1.99, 2.01, 3.0, 3.9][..], 2),
+            (&[0.1, 1.0, 2.0 + 2e-9, 3.0, 3.9][..], 2),
+            (&[0.1, 1.0, 2.0, 2.6][..], 3),
+        ] {
+            let (problem, plan, mut executed) = fem_gamma_table_case(offsets, true);
+            let missing_time = GAMMA_RUN_START_S + f64::from(missing) * GAMMA_TABLE_PERIOD_S;
+            executed.result.steps.extend([
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::SolverProgress,
+                    solver_progress: Some(fullmag_quantities::SolverProgress::FemEigen {
+                        metrics: Default::default(),
+                    }),
+                    time: missing_time,
+                    ..Default::default()
+                },
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::LegacyUnclassified,
+                    time: missing_time,
+                    ..Default::default()
+                },
+            ]);
+            executed
+                .result
+                .steps
+                .sort_by(|a, b| a.time.total_cmp(&b.time));
+            let error = spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                3.9 * GAMMA_TABLE_PERIOD_S,
+            )
+            .expect_err("every scheduled observation is required, including the last one");
+            assert!(
+                error.message.contains(&format!("missing table observation {missing}")),
+                "{}",
+                error.message
+            );
+            assert!(executed.auxiliary_artifacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_preserves_unfinished_run_status_and_observations() {
+        let (problem, plan, mut executed) = fem_gamma_table_case(&[0.1], true);
+        let sample_time = executed.result.steps[0].time;
+        for status in [RunStatus::Paused, RunStatus::Cancelled, RunStatus::Failed] {
+            executed.result.status = status;
+            spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                3.9 * GAMMA_TABLE_PERIOD_S,
+            )
+            .expect("unfinished Run retains its original result");
+            assert_eq!(executed.result.status, status);
+            assert_eq!(executed.result.steps.len(), 1);
+            assert_eq!(executed.result.steps[0].time, sample_time);
+            assert!(executed.auxiliary_artifacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_preserves_solver_trace_when_no_table_is_requested() {
+        let (mut problem, plan, mut executed) = fem_gamma_table_case(&[1.0, 2.0, 3.0, 4.0], false);
+        problem.study.sampling_mut().table_autosave = None;
+        spin_wave_response::append_requested_spin_wave_artifacts(
+            &problem,
+            &plan,
+            &mut executed,
+            4.0 * GAMMA_TABLE_PERIOD_S,
+        )
+        .expect("legacy clock uses each accepted solver step, including its endpoint");
+        let gamma: spin_wave_response::SpinWaveResponseArtifact =
+            serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+        let times: Vec<_> = executed.result.steps.iter().map(|row| row.time).collect();
+        assert_eq!(gamma.time_s, times);
     }
 
     fn fem_cpu_runtime_registry(prefix: &str) -> (std::path::PathBuf, RuntimeRegistry) {
