@@ -319,3 +319,72 @@ describe("ExplorerTreeView branch interaction", () => {
     }
   });
 });
+
+describe("ExplorerTreeView selected-row reveal", () => {
+  it(
+    "preserves manual scroll across refreshes and reveals changed or newly materialized selections",
+    async () => {
+      const dom = installSimulationPreparationTestDom();
+      const container = dom.document.createElement("div");
+      const root = createRoot(container as unknown as Element);
+      const makeNodes = (revision: number, count = 100): ExplorerNode[] =>
+        Array.from({ length: count }, (_, index) => ({
+          id: `node-${index}`,
+          kind: "object.root",
+          label: `Node ${index} revision ${revision}`,
+          objectId: `object-${index}`,
+          parentId: null,
+        }));
+      const renderTree = (
+        activeNodeId: string,
+        revision: number,
+        count = 100,
+      ) => (
+        <ExplorerTreeView
+          activeNodeId={activeNodeId}
+          expandedIds={new Set()}
+          keyboardRowId={null}
+          kernel={{} as KernelApi}
+          moduleId="explorer"
+          nodes={makeNodes(revision, count)}
+          sceneResourceData={null}
+          sharedCommandResources={{}}
+          tabId="model"
+        />
+      );
+
+      try {
+        await act(async () => root.render(renderTree("node-50", 1)));
+        const tree = findElement(
+          container,
+          (element) => element.getAttribute("role") === "tree",
+          "Explorer tree",
+        );
+        expect(tree.scrollTop).toBeGreaterThan(0);
+
+        tree.scrollTop = 0;
+        await act(async () => root.render(renderTree("node-50", 2)));
+
+        expect(tree.scrollTop).toBe(0);
+
+        await act(async () => root.render(renderTree("node-80", 3)));
+        expect(tree.scrollTop).toBeGreaterThan(0);
+
+        tree.scrollTop = 0;
+        await act(async () => root.render(renderTree("node-110", 4)));
+        expect(tree.scrollTop).toBe(0);
+
+        await act(async () => root.render(renderTree("node-110", 5, 120)));
+        expect(tree.scrollTop).toBeGreaterThan(0);
+
+        tree.scrollTop = 0;
+        await act(async () => root.render(renderTree("node-110", 6)));
+        await act(async () => root.render(renderTree("node-110", 7, 120)));
+        expect(tree.scrollTop).toBe(0);
+      } finally {
+        await act(async () => root.unmount());
+        dom.restore();
+      }
+    },
+  );
+});

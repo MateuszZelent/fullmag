@@ -32,6 +32,7 @@ import {
   buildEffectiveFemDefaultsPatch,
   buildMeshRootBaseline,
   hasAuthoredSceneFdmSizing,
+  inactiveFdmSizingDraftPatch,
   isMeshRootFdmDraftModified,
   persistMeshRootFdmPolicy,
   resolveEffectiveFdmGridShape,
@@ -642,6 +643,7 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
             {
               key: "fftSmoothSnap",
               label: "Snap N_x, N_y to 7-smooth FFT sizes",
+              showWhen: (d) => d.sizingMode === "cell_count",
               type: "switch",
             },
           ],
@@ -882,7 +884,20 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
 
   return (
     <>
-      <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />
+      <SpecInspectorHost
+        baseline={baseline}
+        selection={selection}
+        spec={spec}
+        onAfterFieldChange={(key, value, { patchDraft }) => {
+          if (key !== "sizingMode") return;
+          patchDraft(
+            inactiveFdmSizingDraftPatch(
+              value as MeshRootDraft["sizingMode"],
+              baseline,
+            ),
+          );
+        }}
+      />
       <MeshRebuildConfirmDialog
         actionLabel={pendingRebuild?.actionLabel}
         busy={buildingNow}

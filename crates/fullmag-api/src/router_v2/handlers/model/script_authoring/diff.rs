@@ -242,6 +242,7 @@ pub(crate) fn diff_scenes_to_patch_ops(
                     "id": target_obj.id,
                     "name": target_obj.name,
                     "role": target_obj.role,
+                    "region_name": target_obj.region_name,
                     "geometry": {
                         "geometry_kind": target_obj.geometry.geometry_kind,
                         "geometry_params": target_obj.geometry.geometry_params,
@@ -717,12 +718,12 @@ fn collect_unemitted_added_object_fields(
             ),
         ));
     }
-    if obj.region_name.is_some() {
+    if obj.region_name.as_deref().is_some_and(str::is_empty) {
         out.push(unmapped_scene_diff(
             Some(obj.id.clone()),
             "region_name",
             format!(
-                "Added object `{}` carries `region_name` not emitted by surgical object insert",
+                "Added object `{}` carries an empty `region_name` that cannot be emitted",
                 obj.id
             ),
         ));

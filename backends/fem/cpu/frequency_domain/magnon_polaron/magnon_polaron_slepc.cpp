@@ -32,6 +32,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -227,6 +228,191 @@ void build_distributed_real_split_triplets(
         }
     }
 }
+
+/// Fixed 0-based full CSR union sparsity pattern (with explicit diagonal in every row)
+/// for Z_tilde(sigma_tilde) = L + sigma_tilde * B1 + sigma_tilde^2 * M2 so Phase 11
+/// symbolic analysis on oneMKL PARDISO mtype=13 executes strictly once per sweep.
+struct CpuUnionImpedanceCsr {
+    int n = 0;
+    std::vector<int64_t> ia;
+    std::vector<int64_t> ja;
+    std::vector<Complex> L_val;
+    std::vector<Complex> B1_val;
+    std::vector<Complex> M2_val;
+};
+
+CpuUnionImpedanceCsr build_cpu_union_impedance_csr(const CoupledMagnonPolaronPencil &pencil) {
+    CpuUnionImpedanceCsr out;
+    const int n = pencil.n_aug();
+    const int off_phi = pencil.n_q;
+    const int off_u = pencil.n_q + pencil.n_phi;
+    out.n = n;
+
+    struct Triplet {
+        int r;
+        int c;
+        Complex l;
+        Complex b1;
+        Complex m2;
+    };
+    std::vector<Triplet> entries;
+    entries.reserve(static_cast<size_t>(
+        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() + pencil.A_qphi_s.nnz() +
+        pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() + pencil.A_qu_s.nnz() +
+        pencil.A_uq_s.nnz() + pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() +
+        pencil.M_uu_s.nnz() + n));
+
+    for (int i = 0; i < n; ++i) {
+        entries.push_back({i, i, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}});
+    }
+
+    auto push_mat = [&](const ComplexCsrMatrix &m, int r_off, int c_off, int slot, double sign) {
+        if (m.empty()) return;
+        for (int r = 0; r < m.n_rows; ++r) {
+            const int gr = r_off + r;
+            for (int k = m.row_offsets[static_cast<size_t>(r)];
+                 k < m.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                const int gc = c_off + m.col_indices[static_cast<size_t>(k)];
+                const Complex v = sign * m.values[static_cast<size_t>(k)];
+                if (slot == 0) {
+                    entries.push_back({gr, gc, v, {0.0, 0.0}, {0.0, 0.0}});
+                } else if (slot == 1) {
+                    entries.push_back({gr, gc, {0.0, 0.0}, v, {0.0, 0.0}});
+                } else {
+                    entries.push_back({gr, gc, {0.0, 0.0}, {0.0, 0.0}, v});
+                }
+            }
+        }
+    };
+
+    // Row 1 (q): (A_qq_s - sigma_tilde * B_qq_s) q + A_qphi_s phi + A_qu_s u
+    push_mat(pencil.A_qq_s, 0, 0, 0, +1.0);
+    push_mat(pencil.B_qq_s, 0, 0, 1, -1.0);
+    push_mat(pencil.A_qphi_s, 0, off_phi, 0, +1.0);
+    push_mat(pencil.A_qu_s, 0, off_u, 0, +1.0);
+    // Row 2 (phi): A_phiq_s q + P_phi_s phi
+    push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
+    push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
+    // Row 3 (u): A_uq_s q + (K_uu_s + sigma_tilde * D_uu_s + sigma_tilde^2 * M_uu_s) u
+    push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
+    push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
+    push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
+    push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);
+
+    std::sort(entries.begin(), entries.end(), [](const Triplet &a, const Triplet &b) {
+        return (a.r != b.r) ? (a.r < b.r) : (a.c < b.c);
+    });
+
+    out.ia.assign(static_cast<size_t>(n + 1), 0);
+    size_t i = 0;
+    while (i < entries.size()) {
+        const int r = entries[i].r;
+        const int c = entries[i].c;
+        Complex sl = entries[i].l;
+        Complex sb1 = entries[i].b1;
+        Complex sm2 = entries[i].m2;
+        ++i;
+        while (i < entries.size() && entries[i].r == r && entries[i].c == c) {
+            sl += entries[i].l;
+            sb1 += entries[i].b1;
+            sm2 += entries[i].m2;
+            ++i;
+        }
+        const bool keep = (r == c) || (std::abs(sl) > 0.0) || (std::abs(sb1) > 0.0) || (std::abs(sm2) > 0.0);
+        if (keep) {
+            out.ja.push_back(static_cast<int64_t>(c));
+            out.L_val.push_back(sl);
+            out.B1_val.push_back(sb1);
+            out.M2_val.push_back(sm2);
+            ++out.ia[static_cast<size_t>(r + 1)];
+        }
+    }
+    for (int r = 0; r < n; ++r) {
+        out.ia[static_cast<size_t>(r + 1)] += out.ia[static_cast<size_t>(r)];
+    }
+    return out;
+}
+
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+/// Expand complex Z = R + i*I into the 2N x 2N sorted real-split CSR matrix [R, -I; I, R].
+mfem::SparseMatrix build_real_split_mfem_matrix(
+    const CpuUnionImpedanceCsr &ucsr,
+    const std::vector<Complex> &z_vals)
+{
+    const int n = ucsr.n;
+    const int n2 = 2 * n;
+    auto row_offsets = std::make_unique<int[]>(static_cast<size_t>(n2 + 1));
+    std::vector<int> cols;
+    std::vector<double> vals;
+    cols.reserve(4u * z_vals.size());
+    vals.reserve(4u * z_vals.size());
+    row_offsets[0] = 0;
+
+    for (int r = 0; r < n; ++r) {
+        const int64_t beg = ucsr.ia[static_cast<size_t>(r)];
+        const int64_t end = ucsr.ia[static_cast<size_t>(r + 1)];
+        for (int64_t k = beg; k < end; ++k) {
+            const int c = static_cast<int>(ucsr.ja[static_cast<size_t>(k)]);
+            const double re = z_vals[static_cast<size_t>(k)].real();
+            if (re != 0.0 || c == r) {
+                cols.push_back(c);
+                vals.push_back(re);
+            }
+        }
+        for (int64_t k = beg; k < end; ++k) {
+            const int c = static_cast<int>(ucsr.ja[static_cast<size_t>(k)]);
+            const double im = z_vals[static_cast<size_t>(k)].imag();
+            if (im != 0.0) {
+                cols.push_back(n + c);
+                vals.push_back(-im);
+            }
+        }
+        row_offsets[static_cast<size_t>(r + 1)] = static_cast<int>(cols.size());
+    }
+
+    for (int r = 0; r < n; ++r) {
+        const int64_t beg = ucsr.ia[static_cast<size_t>(r)];
+        const int64_t end = ucsr.ia[static_cast<size_t>(r + 1)];
+        for (int64_t k = beg; k < end; ++k) {
+            const int c = static_cast<int>(ucsr.ja[static_cast<size_t>(k)]);
+            const double im = z_vals[static_cast<size_t>(k)].imag();
+            if (im != 0.0) {
+                cols.push_back(c);
+                vals.push_back(im);
+            }
+        }
+        for (int64_t k = beg; k < end; ++k) {
+            const int c = static_cast<int>(ucsr.ja[static_cast<size_t>(k)]);
+            const double re = z_vals[static_cast<size_t>(k)].real();
+            if (re != 0.0 || c == r) {
+                cols.push_back(n + c);
+                vals.push_back(re);
+            }
+        }
+        row_offsets[static_cast<size_t>(n + r + 1)] = static_cast<int>(cols.size());
+    }
+
+    const size_t alloc_nnz = std::max<size_t>(1u, cols.size());
+    auto col_indices = std::make_unique<int[]>(alloc_nnz);
+    auto values = std::make_unique<double[]>(alloc_nnz);
+    if (!cols.empty()) {
+        std::copy(cols.begin(), cols.end(), col_indices.get());
+        std::copy(vals.begin(), vals.end(), values.get());
+    } else {
+        col_indices[0] = 0;
+        values[0] = 0.0;
+    }
+    return mfem::SparseMatrix(
+        row_offsets.release(),
+        col_indices.release(),
+        values.release(),
+        n2,
+        n2,
+        true,
+        true,
+        true);
+}
+#endif
 
 // Exact MGS subspace-projection duplicate check for degenerate eigenspaces across windows.
 
@@ -2449,7 +2635,7 @@ bool solve_magnon_polaron_driven_cpu(
 {
     error.clear();
     out_result = {};
-    out_result.solver_family = "cpu_mkl_pardiso_mtype13";
+    out_result.cudss_npivots = -2;
 
     if (frequencies_hz.empty()) {
         error = "solve_magnon_polaron_driven_cpu: frequencies_hz is empty";
@@ -2460,15 +2646,95 @@ bool solve_magnon_polaron_driven_cpu(
         return false;
     }
 
+    int mpi_size = 1;
+#if defined(MFEM_USE_MPI)
+    ensure_mpi_initialized();
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+#endif
+
+#if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
+    const bool use_mkl_pardiso = (mpi_size == 1);
+#else
+    const bool use_mkl_pardiso = false;
+#endif
+
     const int n_aug = pencil.n_aug();
     const int columns = out_susceptibility ? 4 : 1;
     auto rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
-    std::vector<Complex> solution(n_aug);
-    std::vector<int64_t> prev_ia, prev_ja;
-    CpuMklPardisoSolver solver;
+    const CpuUnionImpedanceCsr ucsr = build_cpu_union_impedance_csr(pencil);
+    const size_t nnz = ucsr.ja.size();
+    std::vector<Complex> solution(static_cast<size_t>(n_aug));
 
     out_result.points.reserve(frequencies_hz.size());
     out_result.max_block_residual = 0.0;
+
+    if (use_mkl_pardiso) {
+        out_result.solver_family = "cpu_mkl_pardiso_mtype13";
+        std::vector<double> vals(2u * nnz, 0.0);
+        CpuMklPardisoSolver solver;
+
+        for (size_t fi = 0; fi < frequencies_hz.size(); ++fi) {
+            const double f_hz = frequencies_hz[fi];
+            if (!std::isfinite(f_hz) || !(f_hz > 0.0)) {
+                error = "solve_magnon_polaron_driven_cpu: non-positive or non-finite frequency";
+                return false;
+            }
+            const double omega = kTwoPi * f_hz;
+            const double w_s = omega / pencil.scales.omega_ref_rad_s;
+            const Complex sigma_tilde(0.0, w_s);
+            const Complex sigma2(-w_s * w_s, 0.0);
+
+            for (size_t k = 0; k < nnz; ++k) {
+                const Complex z = ucsr.L_val[k] + sigma_tilde * ucsr.B1_val[k] + sigma2 * ucsr.M2_val[k];
+                vals[2u * k] = z.real();
+                vals[2u * k + 1u] = z.imag();
+            }
+
+            if (fi == 0u) {
+                if (!solver.factorize_csr(n_aug, 13, 0, ucsr.ia, ucsr.ja, vals, error)) {
+                    error = "solve_magnon_polaron_driven_cpu: PARDISO factorize failed: " + error;
+                    return false;
+                }
+            } else {
+                if (!solver.refactorize_numeric(vals, error)) {
+                    error = "solve_magnon_polaron_driven_cpu: PARDISO refactorize failed: " + error;
+                    return false;
+                }
+            }
+
+            UnscaledDrivenResponsePoint pt_res;
+            for (int column = 0; column < columns; ++column) {
+                if (!solver.solve_csr(reinterpret_cast<const double *>(rhs.data() + size_t(column) * n_aug),
+                                      reinterpret_cast<double *>(solution.data()), error)) {
+                    return false;
+                }
+                if (!certify_driven_column(pencil, omega, solution.data(), column, f_q_drive, f_u_drive,
+                                           residual_tol, out_susceptibility ? out_susceptibility + 22 * fi : nullptr,
+                                           pt_res, error)) {
+                    return false;
+                }
+            }
+            out_result.max_block_residual = std::max(out_result.max_block_residual, pt_res.max_block_residual);
+            out_result.points.push_back(std::move(pt_res));
+        }
+
+        out_result.ok = true;
+        return true;
+    }
+
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+    out_result.solver_family = "cpu_mumps_real_split";
+    const int n2 = 2 * n_aug;
+    std::vector<Complex> z_vals(nnz);
+    mfem::Vector b_real(n2);
+    mfem::Vector x_real(n2);
+
+    MumpsElasticConfig mumps_cfg{};
+    mumps_cfg.symmetry = MumpsSymmetryKind::Unsymmetric;
+    mumps_cfg.use_blr = false;
+    mumps_cfg.exact_sylvester_inertia = false;
+    mumps_cfg.max_refinement_steps = 2;
+    mumps_cfg.rel_tol = std::min(residual_tol, 1.0e-10);
 
     for (size_t fi = 0; fi < frequencies_hz.size(); ++fi) {
         const double f_hz = frequencies_hz[fi];
@@ -2477,34 +2743,50 @@ bool solve_magnon_polaron_driven_cpu(
             return false;
         }
         const double omega = kTwoPi * f_hz;
-        const Complex sigma_tilde(0.0, omega / pencil.scales.omega_ref_rad_s);
-        const ComplexCsrMatrix z_tilde = pencil.build_scaled_impedance_3block(sigma_tilde);
+        const double w_s = omega / pencil.scales.omega_ref_rad_s;
+        const Complex sigma_tilde(0.0, w_s);
+        const Complex sigma2(-w_s * w_s, 0.0);
 
-        std::vector<int64_t> ia, ja;
-        std::vector<double> vals;
-        complex_csr_to_mkl_mtype13(z_tilde, ia, ja, vals);
+        for (size_t k = 0; k < nnz; ++k) {
+            z_vals[k] = ucsr.L_val[k] + sigma_tilde * ucsr.B1_val[k] + sigma2 * ucsr.M2_val[k];
+        }
 
-        if (solver.is_factorized() && ia == prev_ia && ja == prev_ja) {
-            if (!solver.refactorize_numeric(vals, error)) {
-                error = "solve_magnon_polaron_driven_cpu: PARDISO refactorize failed: " + error;
-                return false;
-            }
-        } else {
-            if (!solver.factorize_csr(n_aug, 13, 0, ia, ja, vals, error)) {
-                error = "solve_magnon_polaron_driven_cpu: PARDISO factorize failed: " + error;
-                return false;
-            }
-            prev_ia = std::move(ia);
-            prev_ja = std::move(ja);
+        mfem::SparseMatrix a_real_split = build_real_split_mfem_matrix(ucsr, z_vals);
+        MpiMumpsElasticSolver mumps;
+        std::string mumps_err;
+        if (!mumps.factorize_sparse_matrix(MPI_COMM_WORLD, a_real_split, mumps_cfg, mumps_err)) {
+            error = "solve_magnon_polaron_driven_cpu: MUMPS real-split factorize failed: " + mumps_err;
+            return false;
         }
 
         UnscaledDrivenResponsePoint pt_res;
         for (int column = 0; column < columns; ++column) {
-            if (!solver.solve_csr(reinterpret_cast<const double *>(rhs.data() + size_t(column) * n_aug),
-                                  reinterpret_cast<double *>(solution.data()), error)) return false;
+            const Complex *col_rhs = rhs.data() + static_cast<size_t>(column) * static_cast<size_t>(n_aug);
+            double rhs_nrm2 = 0.0;
+            for (int r = 0; r < n_aug; ++r) {
+                const double re = col_rhs[r].real();
+                const double im = col_rhs[r].imag();
+                b_real[r] = re;
+                b_real[n_aug + r] = im;
+                rhs_nrm2 += re * re + im * im;
+            }
+            if (rhs_nrm2 == 0.0) {
+                std::fill(solution.begin(), solution.end(), Complex{0.0, 0.0});
+            } else {
+                MumpsSolveDiagnostics diag{};
+                if (!mumps.solve_replicated_vector(a_real_split, b_real, x_real, diag, mumps_err)) {
+                    error = "solve_magnon_polaron_driven_cpu: MUMPS real-split solve failed: " + mumps_err;
+                    return false;
+                }
+                for (int r = 0; r < n_aug; ++r) {
+                    solution[static_cast<size_t>(r)] = Complex(x_real[r], x_real[n_aug + r]);
+                }
+            }
             if (!certify_driven_column(pencil, omega, solution.data(), column, f_q_drive, f_u_drive,
                                        residual_tol, out_susceptibility ? out_susceptibility + 22 * fi : nullptr,
-                                       pt_res, error)) return false;
+                                       pt_res, error)) {
+                return false;
+            }
         }
         out_result.max_block_residual = std::max(out_result.max_block_residual, pt_res.max_block_residual);
         out_result.points.push_back(std::move(pt_res));
@@ -2512,6 +2794,15 @@ bool solve_magnon_polaron_driven_cpu(
 
     out_result.ok = true;
     return true;
+#else
+    (void)rhs;
+    (void)nnz;
+    (void)columns;
+    (void)solution;
+    error = "solve_magnon_polaron_driven_cpu: neither Intel oneMKL PARDISO (np=1) nor MPI MUMPS "
+            "is compiled into libfullmag_fem (mpi_size=" + std::to_string(mpi_size) + ")";
+    return false;
+#endif
 }
 
 bool solve_magnon_polaron_dense_reference(
@@ -2674,7 +2965,8 @@ bool execute_coupled_magnon_polaron_api(
     uint32_t *out_mode_count_found,
     double *out_strain, double *out_stress, uint64_t tensor_capacity,
     std::string &error, int32_t *out_max_cudss_pivots,
-    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility)
+    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -2703,6 +2995,22 @@ bool execute_coupled_magnon_polaron_api(
         mech_desc.struct_size != sizeof(fullmag_fem_mechanics_desc_v1)) {
         error = "fullmag_fem_solve_coupled_magnon_polaron: mechanics descriptor ABI version/size mismatch";
         return false;
+    }
+
+    if (v21 != nullptr) {
+        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: v21 mechanics extension ABI version/size mismatch";
+            return false;
+        }
+        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: v21 region_physics pointer is null with non-zero count";
+            return false;
+        }
+        if (v21->use_taylor_hood_p2_p1 != 0u) {
+            error = "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 is unsupported in coupled FEM frequency-domain spectral solver";
+            return false;
+        }
     }
 
     const bool tensor_fields = out_strain || out_stress;
@@ -2756,6 +3064,15 @@ bool execute_coupled_magnon_polaron_api(
             ctx_mag_markers.insert(ctx.mesh.cell_markers[e]);
         }
     }
+    std::set<uint32_t> v21_fm_markers;
+    if (v21 != nullptr && v21->region_physics != nullptr) {
+        for (uint64_t ri = 0; ri < v21->region_physics_count; ++ri) {
+            const auto &rp = v21->region_physics[ri];
+            if (rp.include_barnett_gyromagnetic != 0u || rp.include_shape_rotation != 0u) {
+                v21_fm_markers.insert(rp.cell_marker);
+            }
+        }
+    }
 
     std::vector<uint32_t> mech_markers;
     std::set<uint32_t> fm_markers;
@@ -2766,7 +3083,8 @@ bool execute_coupled_magnon_polaron_api(
         const bool has_b = (rd.b_mel_constants_pa[0] != 0.0 || rd.b_mel_constants_pa[1] != 0.0 ||
                             rd.b_mel_constants_pa[2] != 0.0 || rd.b_mel_constants_pa[3] != 0.0);
         const bool is_fm = (ctx_mag_markers.find(rd.cell_marker) != ctx_mag_markers.end()) ||
-                           has_b || (rd.include_lattice_rotation != 0u);
+                           has_b || (rd.include_lattice_rotation != 0u) ||
+                           (v21_fm_markers.find(rd.cell_marker) != v21_fm_markers.end());
         ElasticRegionMaterial mat{};
         if (!import_elastic_region_material(
                 rd, is_fm, default_ms, default_ku1, default_ku2, default_ea, default_kc1, mat, error)) {
@@ -2781,6 +3099,46 @@ bool execute_coupled_magnon_polaron_api(
             fm_markers.insert(mat.element_marker);
         }
         materials.push_back(std::move(mat));
+    }
+
+    if (v21 != nullptr && v21->region_physics_count > 0u) {
+        const double plan_gamma0 = (ctx.material_fields.material.gyromagnetic_ratio > 0.0)
+            ? ctx.material_fields.material.gyromagnetic_ratio
+            : 2.211e5;
+        const double plan_alpha = ctx.material_fields.material.damping;
+        for (uint64_t ri = 0; ri < v21->region_physics_count; ++ri) {
+            const auto &rp = v21->region_physics[ri];
+            auto it = std::find_if(materials.begin(), materials.end(), [&](const ElasticRegionMaterial &m) {
+                return m.element_marker == rp.cell_marker;
+            });
+            if (it == materials.end()) {
+                error = "fullmag_fem_solve_coupled_magnon_polaron: v21 region_physics references unknown cell_marker " +
+                        std::to_string(rp.cell_marker);
+                return false;
+            }
+            ElasticRegionMaterial &mat = *it;
+            mat.include_barnett_gyromagnetic = (rp.include_barnett_gyromagnetic != 0u);
+            mat.include_shape_rotation = (rp.include_shape_rotation != 0u);
+            mat.gamma0_m_a_s = plan_gamma0;
+            mat.alpha_llg = plan_alpha;
+
+            const double nx = rp.shape_normal_lab[0];
+            const double ny = rp.shape_normal_lab[1];
+            const double nz = rp.shape_normal_lab[2];
+            const bool finite_n = std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz);
+            const double n_norm = finite_n ? std::sqrt(nx * nx + ny * ny + nz * nz) : 0.0;
+            if (mat.include_shape_rotation) {
+                if (!finite_n || !(n_norm > 1.0e-12)) {
+                    error = "fullmag_fem_solve_coupled_magnon_polaron: v21 shape_normal_lab must be finite with norm > 1e-12 when include_shape_rotation is enabled";
+                    return false;
+                }
+                mat.shape_normal_lab = {nx / n_norm, ny / n_norm, nz / n_norm};
+            } else if (finite_n && n_norm > 1.0e-12) {
+                mat.shape_normal_lab = {nx / n_norm, ny / n_norm, nz / n_norm};
+            } else {
+                mat.shape_normal_lab = {0.0, 0.0, 1.0};
+            }
+        }
     }
 
     // 2. Build MechanicalSubMeshSpace and resolve mechanical boundary conditions (P1 only, checked above)

@@ -2186,7 +2186,7 @@ impl FemStaticPbcDecision {
 /// | exchange + demag + anisotropy        | NativeDemagPoisson       |
 /// | exchange + demag + DMI               | NativeDemagPoisson       |
 /// | thermal / STT / Oersted / MEL        | Unsupported              |
-fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
+pub(crate) fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
     if plan.mesh.periodic_node_pairs.is_empty() {
         return FemStaticPbcDecision::native(FemStaticPbcLane::None);
     }
@@ -2674,6 +2674,7 @@ fn execute_pure_elastic_native_fem(
         (None, None)
     };
     let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    let initial_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
     let mut provenance = ExecutionProvenance {
         execution_engine: if use_gpu {
             "fem_native_gpu".to_string()
@@ -2686,6 +2687,7 @@ fn execute_pure_elastic_native_fem(
         hypre_version,
         resolved_linear_solver: initial_resolved_solver,
         fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
+        fem_mechanics_v21_telemetry: initial_v21_telemetry,
         ..ExecutionProvenance::default()
     };
     let mut artifacts = match artifact_writer {
@@ -2830,8 +2832,17 @@ fn execute_pure_elastic_native_fem(
     }
 
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    let final_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let mut provenance_changed = false;
     if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
         provenance.resolved_linear_solver = resolved_solver;
+        provenance_changed = true;
+    }
+    if final_v21_telemetry != provenance.fem_mechanics_v21_telemetry {
+        provenance.fem_mechanics_v21_telemetry = final_v21_telemetry;
+        provenance_changed = true;
+    }
+    if provenance_changed {
         artifacts.replace_provenance_synchronously(provenance.clone())?;
     }
     let completion = crate::relaxation::resolve_stage_completion(
@@ -3033,7 +3044,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     };
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let runtime_outputs = outputs;
-    let executed = match engine {
+    let mut executed = match engine {
         FemEngine::CpuNative => {
             let cpu_plan = fem_plan_for_cpu_native(&normalized_plan);
             execute_native_fem(
@@ -3061,8 +3072,6 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             )
         }
     }?;
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    let mut executed = executed;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if let Some(mut bundle) = transport_bundle {
         if let Some(context) = physics_execution_context {
@@ -3098,6 +3107,35 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             executed.field_snapshots.extend(bundle.field_snapshots);
         }
         executed.auxiliary_artifacts.extend(bundle.artifacts);
+    }
+    if executed.result.status == crate::types::RunStatus::Completed
+        && !normalized_plan.mesh.periodic_node_pairs.is_empty()
+        && normalized_plan.relaxation.is_some()
+        && matches!(
+            pbc_decision.lane,
+            FemStaticPbcLane::NativeExchangeOnly
+                | FemStaticPbcLane::NativeAnisotropy
+                | FemStaticPbcLane::NativeDemagPoisson
+        )
+    {
+        let attestation =
+            crate::fem_static_pbc_attestation::FemStaticPbcLaneAttestationV1::from_completed_native_dispatch(
+                plan,
+                &pbc_decision,
+                &executed.provenance.execution_engine,
+                &executed.provenance.precision,
+            )?
+            .auxiliary_artifact()?;
+        if executed
+            .auxiliary_artifacts
+            .iter()
+            .any(|artifact| artifact.relative_path == attestation.relative_path)
+        {
+            return Err(RunError {
+                message: "duplicate_fem_static_pbc_lane_attestation".into(),
+            });
+        }
+        executed.auxiliary_artifacts.push(attestation);
     }
     Ok(executed)
 }
@@ -4258,6 +4296,7 @@ fn execute_native_fem(
     if backend.has_cpu_mechanics() {
         provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
         provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
+        provenance.fem_mechanics_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)

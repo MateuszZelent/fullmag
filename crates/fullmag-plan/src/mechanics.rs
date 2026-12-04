@@ -9,7 +9,7 @@
 //! - Monolayer `PlaneStress2D` automatic layout & `SpectralZThomasPcg` void/free-wall guards (03 §2.1),
 //! - Multi-component connected-component Fredholm rotational-torque contract (04 §4.1.2, 06 §1.6),
 //! - Consistent `Tet4`/`Tet10`/`Prism6`/`Hex8` locking & incompressibility policy (06 §3.3),
-//! - Deferred v2.1 flags (`include_barnett_gyromagnetic`, `include_shape_rotation`),
+//! - v2.1 Barnett gyromagnetic, Nanson shape-rotation, and incompressible Taylor-Hood / FDM mixed u-p contracts,
 //! - Certified `EquilibriumMechanicalStateIR` gate & forced-GPU fail-closed guard.
 
 use fullmag_ir::{
@@ -34,6 +34,8 @@ pub(crate) type Mat3 = [[f64; 3]; 3];
 pub(crate) type Mat6 = [[f64; 6]; 6];
 
 const IDENTITY_3X3: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+const MU0_SI: f64 = 4.0 * std::f64::consts::PI * 1.0e-7;
+const DEFAULT_GAMMA0_M_A_S: f64 = 2.2127615e5;
 
 // ---------------------------------------------------------------------------
 // Predicates & Policy Extraction
@@ -150,17 +152,16 @@ pub(crate) fn is_cuda_gpu_available(problem: &ProblemIR) -> bool {
 pub(crate) fn validate_deferred_v2_1_flags_and_gpu(problem: &ProblemIR) -> Result<(), PlanError> {
     let mut errors = Vec::new();
     for (idx, module) in problem.magnetoelastic_modules.iter().enumerate() {
-        if module.include_barnett_gyromagnetic {
-            errors.push(format!(
-                "barnett_gyromagnetic_deferred_to_v2_1: magnetoelastic_modules[{idx}] ('{}') requested include_barnett_gyromagnetic=true, which is deferred to v2.1",
-                module.object_id
-            ));
-        }
         if module.include_shape_rotation {
-            errors.push(format!(
-                "shape_rotation_deferred_to_v2_1: magnetoelastic_modules[{idx}] ('{}') requested include_shape_rotation=true, which is deferred to v2.1",
-                module.object_id
-            ));
+            let n = module.shape_normal;
+            let norm_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            if !n.iter().all(|v| v.is_finite()) || !norm_sq.is_finite() || norm_sq.sqrt() <= 1.0e-12
+            {
+                errors.push(format!(
+                    "invalid_shape_normal: magnetoelastic_modules[{idx}] ('{}') requires finite non-zero shape_normal with ||n0||_2 > 1e-12 when include_shape_rotation=true (got {:?})",
+                    module.object_id, n
+                ));
+            }
         }
     }
     if problem_has_any_mechanics(problem)
@@ -1495,6 +1496,16 @@ fn build_resolved_materials(
         .iter()
         .map(|m| (m.name.as_str(), m))
         .collect();
+    let study_gamma0 = problem
+        .study
+        .optional_dynamics()
+        .map(|d| match d {
+            fullmag_ir::DynamicsIR::Llg {
+                gyromagnetic_ratio, ..
+            } => *gyromagnetic_ratio,
+        })
+        .filter(|g| g.is_finite() && *g > 0.0)
+        .unwrap_or(DEFAULT_GAMMA0_M_A_S);
 
     for (index, module) in problem.elasticity_modules.iter().enumerate() {
         let Some(geometry_name) = resolve_object_geometry_name(problem, &module.object_id) else {
@@ -1523,14 +1534,13 @@ fn build_resolved_materials(
         let v_max_km_upper = (km_norm / rho).max(0.0).sqrt();
 
         let (damping_lab, eta_lab) = rotate_damping_to_lab(&module.damping, &r, &c_lab);
-        let nu_max = spherical_max_christoffel(&eta_lab) / rho;
-        let nu_max_xy = horizontal_max_christoffel(&eta_lab) / rho;
+        let mut nu_max = spherical_max_christoffel(&eta_lab) / rho;
+        let mut nu_max_xy = horizontal_max_christoffel(&eta_lab) / rho;
 
         let c_z = christoffel_matrix(&c_lab, [0.0, 0.0, 1.0]);
         let alpha_z = (generalized_max_eig_3x3_diag(&c_z) / 1.80).max(1.0);
 
-        let eta_z = christoffel_matrix(&eta_lab, [0.0, 0.0, 1.0]);
-        let alpha_kv_z = (2.0 * generalized_max_eig_3x3_diag(&eta_z)).max(2.0);
+        let mut eta_z = christoffel_matrix(&eta_lab, [0.0, 0.0, 1.0]);
 
         let nu_eff = effective_voigt_poisson_ratio(&c_lab);
         let is_fm = is_ferromagnet_object(problem, &module.object_id, &geometry_name);
@@ -1540,75 +1550,144 @@ fn build_resolved_materials(
             .copied()
             .or_else(|| mel_by_object.get(geometry_name.as_str()).copied());
         let mut propagated_cubic_axes: Option<[[f64; 3]; 2]> = None;
-        let (magnetostriction_law, include_lattice_rotation, anisotropy_reference, delta_kc1_ms_j_m3) =
-            if let Some(m) = mel {
-                if m.anisotropy_reference == AnisotropyReferenceIR::StressFree {
-                    let stiffness_is_cubic_or_iso = matches!(
-                        module.stiffness,
-                        StiffnessTensorIR::Cubic { .. } | StiffnessTensorIR::Isotropic { .. }
-                    );
-                    let law_is_cubic_or_iso = matches!(
-                        m.law,
-                        MagnetostrictionLawIR::Cubic { .. }
-                            | MagnetostrictionLawIR::Isotropic { .. }
-                    );
-                    if !stiffness_is_cubic_or_iso || !law_is_cubic_or_iso {
-                        errors.push(format!(
-                            "stress_free_anisotropy_reference_requires_cubic_or_isotropic_elasticity: object '{}' requests anisotropy_reference='stress_free' with non-cubic elasticity or magnetoelastic law; use anisotropy_reference='clamped' or cubic/isotropic elasticity",
-                            module.object_id
-                        ));
-                    }
+        let (
+            magnetostriction_law,
+            include_lattice_rotation,
+            include_shape_rotation,
+            shape_normal,
+            include_barnett_gyromagnetic,
+            anisotropy_reference,
+            delta_kc1_ms_j_m3,
+        ) = if let Some(m) = mel {
+            let n_raw = m.shape_normal;
+            let n_norm_sq = n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2];
+            let resolved_shape_normal = if n_raw.iter().all(|v| v.is_finite())
+                && n_norm_sq.is_finite()
+                && n_norm_sq.sqrt() > 1.0e-12
+            {
+                let inv = 1.0 / n_norm_sq.sqrt();
+                [n_raw[0] * inv, n_raw[1] * inv, n_raw[2] * inv]
+            } else if m.include_shape_rotation {
+                errors.push(format!(
+                    "invalid_shape_normal: object '{}' requires finite non-zero shape_normal with ||n0||_2 > 1e-12 when include_shape_rotation=true (got {:?})",
+                    module.object_id, n_raw
+                ));
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            if m.anisotropy_reference == AnisotropyReferenceIR::StressFree {
+                let stiffness_is_cubic_or_iso = matches!(
+                    module.stiffness,
+                    StiffnessTensorIR::Cubic { .. } | StiffnessTensorIR::Isotropic { .. }
+                );
+                let law_is_cubic_or_iso = matches!(
+                    m.law,
+                    MagnetostrictionLawIR::Cubic { .. } | MagnetostrictionLawIR::Isotropic { .. }
+                );
+                if !stiffness_is_cubic_or_iso || !law_is_cubic_or_iso {
+                    errors.push(format!(
+                        "stress_free_anisotropy_reference_requires_cubic_or_isotropic_elasticity: object '{}' requests anisotropy_reference='stress_free' with non-cubic elasticity or magnetoelastic law; use anisotropy_reference='clamped' or cubic/isotropic elasticity",
+                        module.object_id
+                    ));
                 }
-                let dkc1 = compute_delta_kc1_ms(&c_cryst, &m.law, m.anisotropy_reference);
-                if m.anisotropy_reference == AnisotropyReferenceIR::StressFree
-                    && dkc1.abs() > 0.0
-                    && is_fm
+            }
+            let dkc1 = compute_delta_kc1_ms(&c_cryst, &m.law, m.anisotropy_reference);
+            if m.anisotropy_reference == AnisotropyReferenceIR::StressFree
+                && dkc1.abs() > 0.0
+                && is_fm
+            {
+                let el_triad = crystal_axes_from_rotation(&r);
+                if let Some(magnet) =
+                    find_magnet_for_object(problem, &module.object_id, &geometry_name)
                 {
-                    let el_triad = crystal_axes_from_rotation(&r);
-                    if let Some(magnet) =
-                        find_magnet_for_object(problem, &module.object_id, &geometry_name)
-                    {
-                        if let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied()
-                        {
-                            let has_existing_cubic = mag_mat
-                                .cubic_anisotropy_kc1
-                                .is_some_and(|v| v != 0.0)
-                                || mag_mat.cubic_anisotropy_kc2.is_some_and(|v| v != 0.0)
-                                || mag_mat.cubic_anisotropy_kc3.is_some_and(|v| v != 0.0)
-                                || [&mag_mat.kc1_field, &mag_mat.kc2_field, &mag_mat.kc3_field]
-                                    .into_iter().flatten().any(|field| field.iter().any(|&v| v != 0.0))
-                                || mag_mat.cubic_anisotropy_axis1.is_some()
-                                || mag_mat.cubic_anisotropy_axis2.is_some();
-                            if has_existing_cubic {
-                                let magnetic_axes = cubic_axis_triad([
-                                    mag_mat.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
-                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
-                                ]);
-                                if !triads_equivalent_under_cubic_symmetry(el_triad, magnetic_axes) {
-                                    errors.push(format!(
-                                        "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: object '{}' uses anisotropy_reference='stress_free' with rotated elastic crystal_rotation_so3 that does not align with magnetic cubic_anisotropy_axis1/2; align cubic_anisotropy_axis1/2 to the crystal orientation or use anisotropy_reference='clamped'",
-                                        module.object_id
-                                    ));
-                                } else if mag_mat.cubic_anisotropy_axis1.is_none()
-                                    && mag_mat.cubic_anisotropy_axis2.is_none()
-                                {
-                                    propagated_cubic_axes = Some([el_triad[0], el_triad[1]]);
-                                }
-                            } else {
+                    if let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied() {
+                        let has_existing_cubic = mag_mat
+                            .cubic_anisotropy_kc1
+                            .is_some_and(|v| v != 0.0)
+                            || mag_mat.cubic_anisotropy_kc2.is_some_and(|v| v != 0.0)
+                            || mag_mat.cubic_anisotropy_kc3.is_some_and(|v| v != 0.0)
+                            || [&mag_mat.kc1_field, &mag_mat.kc2_field, &mag_mat.kc3_field]
+                                .into_iter()
+                                .flatten()
+                                .any(|field| field.iter().any(|&v| v != 0.0))
+                            || mag_mat.cubic_anisotropy_axis1.is_some()
+                            || mag_mat.cubic_anisotropy_axis2.is_some();
+                        if has_existing_cubic {
+                            let magnetic_axes = cubic_axis_triad([
+                                mag_mat.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
+                                mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
+                            ]);
+                            if !triads_equivalent_under_cubic_symmetry(el_triad, magnetic_axes) {
+                                errors.push(format!(
+                                    "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: object '{}' uses anisotropy_reference='stress_free' with rotated elastic crystal_rotation_so3 that does not align with magnetic cubic_anisotropy_axis1/2; align cubic_anisotropy_axis1/2 to the crystal orientation or use anisotropy_reference='clamped'",
+                                    module.object_id
+                                ));
+                            } else if mag_mat.cubic_anisotropy_axis1.is_none()
+                                && mag_mat.cubic_anisotropy_axis2.is_none()
+                            {
                                 propagated_cubic_axes = Some([el_triad[0], el_triad[1]]);
                             }
+                        } else {
+                            propagated_cubic_axes = Some([el_triad[0], el_triad[1]]);
                         }
                     }
                 }
-                (
-                    Some(m.law.clone()),
-                    m.include_lattice_rotation,
-                    m.anisotropy_reference,
-                    dkc1,
-                )
-            } else {
-                (None, false, AnisotropyReferenceIR::StressFree, 0.0)
-            };
+            }
+            (
+                Some(m.law.clone()),
+                m.include_lattice_rotation,
+                m.include_shape_rotation,
+                resolved_shape_normal,
+                m.include_barnett_gyromagnetic,
+                m.anisotropy_reference,
+                dkc1,
+            )
+        } else {
+            (
+                None,
+                false,
+                false,
+                [0.0, 0.0, 1.0],
+                false,
+                AnisotropyReferenceIR::StressFree,
+                0.0,
+            )
+        };
+
+        if include_barnett_gyromagnetic && is_fm {
+            if let Some(magnet) =
+                find_magnet_for_object(problem, &module.object_id, &geometry_name)
+            {
+                if let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied() {
+                    let mut ms_max = mag_mat.saturation_magnetisation.max(0.0);
+                    if let Some(field) = &mag_mat.ms_field {
+                        for &v in field {
+                            if v.is_finite() && v > ms_max {
+                                ms_max = v;
+                            }
+                        }
+                    }
+                    let mut alpha_max = mag_mat.damping.max(0.0);
+                    if let Some(field) = &mag_mat.alpha_field {
+                        for &v in field {
+                            if v.is_finite() && v > alpha_max {
+                                alpha_max = v;
+                            }
+                        }
+                    }
+                    if ms_max > 0.0 && alpha_max > 0.0 {
+                        let eta_barnett = (alpha_max * MU0_SI * ms_max) / (4.0 * study_gamma0);
+                        let nu_barnett = eta_barnett / rho;
+                        nu_max += nu_barnett;
+                        nu_max_xy += nu_barnett;
+                        eta_z[0][0] += eta_barnett;
+                        eta_z[1][1] += eta_barnett;
+                    }
+                }
+            }
+        }
+        let alpha_kv_z = (2.0 * generalized_max_eig_3x3_diag(&eta_z)).max(2.0);
 
         rows.push(MaterialBuildRow {
             resolved: ResolvedElasticMaterialPlanIR {
@@ -1635,6 +1714,9 @@ fn build_resolved_materials(
                 anisotropy_reference,
                 delta_kc1_ms_j_m3,
                 thermal_bath_enabled: module.thermal_bath_enabled,
+                include_shape_rotation,
+                shape_normal,
+                include_barnett_gyromagnetic,
             },
             c_lab,
             c_cryst,
@@ -1919,16 +2001,83 @@ impl MacrospinAnisotropy {
         hess
     }
 
-    /// Relax macrospin `m` on `S^2` to local equilibrium under `e_ani(m) - Ms m . B_ext`.
-    fn relax_macrospin(&self, m0: [f64; 3], b_ext: [f64; 3]) -> [f64; 3] {
+    /// Exact thin-film Nanson shape-rotation torque density on the lattice:
+    /// `tau_shape = -d e_shape / d theta = +mu0 * Ms^2 * (m . n0) * (m x n0)` [J/m^3].
+    fn shape_torque_density(ms: f64, m: [f64; 3], n0: [f64; 3]) -> [f64; 3] {
+        let mu0_ms2 = MU0_SI * ms * ms;
+        let mn = dot3(m, n0);
+        let mxn = cross3(m, n0);
+        [
+            mu0_ms2 * mn * mxn[0],
+            mu0_ms2 * mn * mxn[1],
+            mu0_ms2 * mn * mxn[2],
+        ]
+    }
+
+    /// Exact analytical 3x3 rotational Hessian of the Nanson shape-rotation energy
+    /// `e_shape^def(m, s)` under rigid-body rotation `s = -[n0]_x theta`:
+    /// `H_rot^shape = [n0]_x^T K_ss^shape(m) [n0]_x = mu0 * Ms^2 * ((m x n0)(m x n0)^T - (m . n0)^2 (I_3 - n0 n0^T))` [J/m^3].
+    fn shape_rotational_hessian(ms: f64, m: [f64; 3], n0: [f64; 3]) -> Mat3 {
+        let mu0_ms2 = MU0_SI * ms * ms;
+        let mn = dot3(m, n0);
+        let mn2 = mn * mn;
+        let mxn = cross3(m, n0);
+        let mut hess = [[0.0_f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let p_perp_ij = (if i == j { 1.0 } else { 0.0 }) - n0[i] * n0[j];
+                hess[i][j] = mu0_ms2 * (mxn[i] * mxn[j] - mn2 * p_perp_ij);
+            }
+        }
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let avg = 0.5 * (hess[i][j] + hess[j][i]);
+                hess[i][j] = avg;
+                hess[j][i] = avg;
+            }
+        }
+        hess
+    }
+
+    /// Relax macrospin `m` on `S^2` to local equilibrium under
+    /// `e_ani(m) + e_shape(m) - Ms m . B_ext`.
+    fn relax_macrospin(
+        &self,
+        m0: [f64; 3],
+        b_ext: [f64; 3],
+        shape_normal: Option<[f64; 3]>,
+    ) -> [f64; 3] {
         let mut m = normalize3(m0);
-        let energy = |dir: [f64; 3]| self.energy_density(dir) - self.ms * dot3(dir, b_ext);
-        let scale = (self.ku1.abs() + self.ku2.abs() + self.kc1.abs() + self.kc2.abs() + self.kc3.abs())
+        let mu0_ms2 = MU0_SI * self.ms * self.ms;
+        let energy = |dir: [f64; 3]| {
+            let e_shape = shape_normal.map_or(0.0, |n0| {
+                let mn = dot3(dir, n0);
+                0.5 * mu0_ms2 * mn * mn
+            });
+            self.energy_density(dir) + e_shape - self.ms * dot3(dir, b_ext)
+        };
+        let shape_scale = if shape_normal.is_some() {
+            0.5 * mu0_ms2
+        } else {
+            0.0
+        };
+        let scale = (self.ku1.abs()
+            + self.ku2.abs()
+            + self.kc1.abs()
+            + self.kc2.abs()
+            + self.kc3.abs()
+            + shape_scale)
             .max(self.ms * norm3(b_ext))
             .max(1.0);
         let mut step = 0.25 / scale;
         for _ in 0..600 {
             let mut grad = self.grad_m(m);
+            if let Some(n0) = shape_normal {
+                let mn = dot3(m, n0);
+                for i in 0..3 {
+                    grad[i] += mu0_ms2 * mn * n0[i];
+                }
+            }
             for i in 0..3 {
                 grad[i] -= self.ms * b_ext[i];
             }
@@ -3649,7 +3798,9 @@ fn evaluate_multicomponent_fredholm(
             let mut comp_has_fm_rot = false;
             for (&m_idx, &vol_raw) in &comp.material_volumes {
                 let mat = &materials[m_idx];
-                if !mat.is_ferromagnet || !mat.include_lattice_rotation {
+                if !mat.is_ferromagnet
+                    || (!mat.include_lattice_rotation && !mat.include_shape_rotation)
+                {
                     continue;
                 }
                 any_rot_coupling = true;
@@ -3668,12 +3819,22 @@ fn evaluate_multicomponent_fredholm(
                     mat.delta_kc1_ms_j_m3,
                     propagated_cubic_axes.get(m_idx).copied().flatten(),
                 );
-                let ani_zeeman_density = (macrospin.ku1.abs()
-                    + macrospin.ku2.abs()
-                    + macrospin.kc1.abs()
-                    + macrospin.kc2.abs()
-                    + macrospin.kc3.abs())
-                .max(macrospin.ms * norm3(b_ext));
+                let crystal_density = if mat.include_lattice_rotation {
+                    macrospin.ku1.abs()
+                        + macrospin.ku2.abs()
+                        + macrospin.kc1.abs()
+                        + macrospin.kc2.abs()
+                        + macrospin.kc3.abs()
+                } else {
+                    0.0
+                };
+                let shape_density = if mat.include_shape_rotation {
+                    0.5 * MU0_SI * macrospin.ms * macrospin.ms
+                } else {
+                    0.0
+                };
+                let ani_zeeman_density =
+                    (crystal_density + shape_density).max(macrospin.ms * norm3(b_ext));
                 if ani_zeeman_density > 0.0 {
                     has_nonzero_ani_or_zeeman = true;
                     energy_scale += vol * ani_zeeman_density;
@@ -3688,19 +3849,49 @@ fn evaluate_multicomponent_fredholm(
                         [0.0, 0.0, 1.0]
                     }
                 };
-                let m_eq = macrospin.relax_macrospin(m0, b_ext);
+                let shape_normal = mat.include_shape_rotation.then_some(mat.shape_normal);
+                let m_eq = macrospin.relax_macrospin(m0, b_ext, shape_normal);
                 let tm0 = cross3(m0, b_ext);
-                let ta0 = macrospin.lattice_torque_density(m0);
                 let tmeq = cross3(m_eq, b_ext);
-                let taeq = macrospin.lattice_torque_density(m_eq);
+                let mut ta0 = [0.0_f64; 3];
+                let mut taeq = [0.0_f64; 3];
+                let mut hm0 = [[0.0_f64; 3]; 3];
+                let mut hmeq = [[0.0_f64; 3]; 3];
+                if mat.include_lattice_rotation {
+                    let c0 = macrospin.lattice_torque_density(m0);
+                    let ceq = macrospin.lattice_torque_density(m_eq);
+                    let hc0 = macrospin.rotational_hessian(m0);
+                    let hceq = macrospin.rotational_hessian(m_eq);
+                    for a in 0..3 {
+                        ta0[a] += c0[a];
+                        taeq[a] += ceq[a];
+                        for b in 0..3 {
+                            hm0[a][b] += hc0[a][b];
+                            hmeq[a][b] += hceq[a][b];
+                        }
+                    }
+                }
+                if let Some(n0) = shape_normal {
+                    let s0 = MacrospinAnisotropy::shape_torque_density(macrospin.ms, m0, n0);
+                    let seq = MacrospinAnisotropy::shape_torque_density(macrospin.ms, m_eq, n0);
+                    let hs0 = MacrospinAnisotropy::shape_rotational_hessian(macrospin.ms, m0, n0);
+                    let hseq =
+                        MacrospinAnisotropy::shape_rotational_hessian(macrospin.ms, m_eq, n0);
+                    for a in 0..3 {
+                        ta0[a] += s0[a];
+                        taeq[a] += seq[a];
+                        for b in 0..3 {
+                            hm0[a][b] += hs0[a][b];
+                            hmeq[a][b] += hseq[a][b];
+                        }
+                    }
+                }
                 for a in 0..3 {
                     g_mag_0[base + 3 + a] += (vol * macrospin.ms * tm0[a]) / l_ref;
                     g_ani_0[base + 3 + a] += (vol * ta0[a]) / l_ref;
                     g_mag_eq[base + 3 + a] += (vol * macrospin.ms * tmeq[a]) / l_ref;
                     g_ani_eq[base + 3 + a] += (vol * taeq[a]) / l_ref;
                 }
-                let hm0 = macrospin.rotational_hessian(m0);
-                let hmeq = macrospin.rotational_hessian(m_eq);
                 let inv_l2 = 1.0 / (l_ref * l_ref);
                 for r in 0..3 {
                     for c in 0..3 {
@@ -3772,7 +3963,7 @@ fn evaluate_multicomponent_fredholm(
                 .flat_map(|&c| components[c].member_indices.iter().map(|&m| materials[m].object_id.as_str()))
                 .collect();
             errors.push(format!(
-                "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics: free mechanical cluster {cluster_id} ({}) with include_lattice_rotation=true in quasistatics fails Fredholm rotational solvability/stability (||R^T tau_mag||={:.3e}, ||R^T tau_ani||={:.3e}, lambda_min(R^T H_rot R)={:.3e}); add a clamped/Dirichlet mechanical BC or switch to elastodynamics",
+                "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics: free mechanical cluster {cluster_id} ({}) with include_lattice_rotation=true or include_shape_rotation=true in quasistatics fails Fredholm rotational solvability/stability (||R^T tau_mag||={:.3e}, ||R^T tau_ani||={:.3e}, lambda_min(R^T H_rot R)={:.3e}); add a clamped/Dirichlet mechanical BC or switch to elastodynamics",
                 names.join(","),
                 tm_norm * l_ref,
                 ta_norm * l_ref,
@@ -4466,6 +4657,21 @@ pub(crate) fn lower_fdm_mechanics(
         )?;
     }
 
+    if layout == FdmMechanicalLayoutIR::PlaneStress2D {
+        for mat in &materials_resolved {
+            if mat.include_shape_rotation && mat.shape_normal[2].abs() > 1.0e-12 {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "shape_rotation_requires_3d_virieux_thickness_ge_2: object '{}' requests include_shape_rotation=true with non-in-plane shape_normal={:?} (|n0.z|={:.3e} > 1e-12) on PlaneStress2D monolayer layout (N_z=1); refine z-discretization to N_z >= 2 for 3D Virieux elasticity",
+                        mat.object_id,
+                        mat.shape_normal,
+                        mat.shape_normal[2].abs()
+                    )],
+                });
+            }
+        }
+    }
+
     // Global wave speeds, IMEX-z speed, parabolic Kelvin-Voigt viscous limits, and CFL timesteps (03 §3.1, §3.3).
     let cfl_safety = if layout == FdmMechanicalLayoutIR::Lebedev4Grid {
         0.80
@@ -4595,12 +4801,26 @@ pub(crate) fn lower_fdm_mechanics(
         mode == FdmMechanicalModeIR::Quasistatic,
     )?;
 
-    // Linear solver selection, SpectralZThomasPcg guard, & manual scheme/solver compatibility (P2.2).
+    // Linear solver selection, SpectralZThomasPcg guard, near-incompressible mixed u-p,
+    // and manual scheme/solver compatibility (P2.2, v2.1 §3.3).
+    let max_nu_eff = materials_resolved
+        .iter()
+        .map(|m| m.nu_eff)
+        .fold(0.0_f64, f64::max);
+    let use_mixed_up_incompressible =
+        layout != FdmMechanicalLayoutIR::PlaneStress2D && max_nu_eff >= 0.499;
     let lateral_periodic = mech_periodic[0] && mech_periodic[1];
     let spectral_eligible = lateral_periodic && !has_air_voids && mech_cells[2] > 1;
     let (requested_linear_solver, resolved_linear_solver) = match policy.mechanical_solver.as_deref()
     {
         Some("spectral_z_thomas_pcg" | "spectral") => {
+            if use_mixed_up_incompressible {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "fdm_spectral_pcg_unsupported_for_incompressible_nu_ge_0_499: mechanical_solver='spectral_z_thomas_pcg' is unsupported for near-incompressible FDM elasticity (max nu_eff={max_nu_eff:.5} >= 0.499); use 'auto' or 'direct_cudss_mkl' for staggered mixed u-p saddle-point solve"
+                    )],
+                });
+            }
             if !spectral_eligible {
                 return Err(PlanError {
                     reasons: vec![
@@ -4618,10 +4838,19 @@ pub(crate) fn lower_fdm_mechanics(
             FdmMechanicalSolverKindIR::DirectCudssMkl,
             FdmMechanicalSolverKindIR::DirectCudssMkl,
         ),
-        Some("iterative" | "geometric_mg") => (
-            FdmMechanicalSolverKindIR::GeometricMg,
-            FdmMechanicalSolverKindIR::GeometricMg,
-        ),
+        Some("iterative" | "geometric_mg") => {
+            if use_mixed_up_incompressible {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "fdm_gmg_unsupported_for_incompressible_nu_ge_0_499: mechanical_solver='geometric_mg' is unsupported for near-incompressible FDM elasticity (max nu_eff={max_nu_eff:.5} >= 0.499); use 'auto' or 'direct_cudss_mkl' for staggered mixed u-p saddle-point solve"
+                    )],
+                });
+            }
+            (
+                FdmMechanicalSolverKindIR::GeometricMg,
+                FdmMechanicalSolverKindIR::GeometricMg,
+            )
+        }
         Some("explicit_only") => (
             FdmMechanicalSolverKindIR::ExplicitOnly,
             FdmMechanicalSolverKindIR::ExplicitOnly,
@@ -4634,7 +4863,9 @@ pub(crate) fn lower_fdm_mechanics(
                 FdmMechanicalModeIR::ImexZHevi
                 | FdmMechanicalModeIR::Quasistatic
                 | FdmMechanicalModeIR::ImplicitHht => {
-                    if spectral_eligible {
+                    if use_mixed_up_incompressible {
+                        FdmMechanicalSolverKindIR::DirectCudssMkl
+                    } else if spectral_eligible {
                         FdmMechanicalSolverKindIR::SpectralZThomasPcg
                     } else if total_cells <= 200_000 {
                         FdmMechanicalSolverKindIR::DirectCudssMkl
@@ -4808,6 +5039,7 @@ pub(crate) fn lower_fdm_mechanics(
             picard_tolerance,
             mechanical_dt,
             absorbing_layers,
+            use_mixed_up_incompressible,
         }),
         legacy_mel_b1: None,
         legacy_mel_b2: None,
@@ -5222,6 +5454,7 @@ pub(crate) fn lower_fem_v2_mechanics(
     }
 
     let mut errors = Vec::new();
+    let mut use_taylor_hood_p2_p1 = false;
     for (idx, mat) in materials.iter().enumerate() {
         if mat_cell_counts[idx] == 0 {
             errors.push(format!(
@@ -5230,20 +5463,36 @@ pub(crate) fn lower_fem_v2_mechanics(
             ));
             continue;
         }
-        let nu = mat.nu_eff;
-        if mat_has_tet[idx] && nu >= 0.499 {
-            errors.push(format!(
-                "incompressible_taylor_hood_deferred_to_v2_1: object '{}' has effective Poisson ratio nu_eff={nu:.5} >= 0.499 on tetrahedral elements; mixed u-p Taylor-Hood elements are deferred to v2.1",
-                mat.object_id
-            ));
-        } else if mat_has_tet4[idx] && nu >= 0.48 {
-            errors.push(format!(
-                "tet4_volumetric_locking_blocked_for_nu_ge_0_48: object '{}' has nu_eff={nu:.5} >= 0.48 on linear tet4 elements; upgrade to order=2 (Tet10 with B-bar/SRI) or Prism6/Hex8",
-                mat.object_id
-            ));
-        } else if mat_has_tet10[idx] && nu > 0.45 && nu < 0.499 {
-            use_b_bar_sri = true;
+        if mat_has_tet[idx] && mat.nu_eff >= 0.499 {
+            use_taylor_hood_p2_p1 = true;
         }
+    }
+    let displacement_order: u32 = if use_taylor_hood_p2_p1 {
+        use_b_bar_sri = false;
+        use_mitc6_ans_eas = false;
+        2
+    } else {
+        for (idx, mat) in materials.iter().enumerate() {
+            if mat_cell_counts[idx] == 0 {
+                continue;
+            }
+            let nu = mat.nu_eff;
+            if mat_has_tet4[idx] && nu >= 0.48 {
+                errors.push(format!(
+                    "tet4_volumetric_locking_blocked_for_nu_ge_0_48: object '{}' has nu_eff={nu:.5} >= 0.48 on linear tet4 elements; upgrade to order=2 (Tet10 with B-bar/SRI) or Prism6/Hex8",
+                    mat.object_id
+                ));
+            } else if mat_has_tet10[idx] && nu > 0.45 && nu < 0.499 {
+                use_b_bar_sri = true;
+            }
+        }
+        fe_order.clamp(1, 2)
+    };
+    if use_taylor_hood_p2_p1 && force_spectral_quasistatic {
+        errors.push(
+            "fem_coupled_spectral_taylor_hood_unsupported: near-incompressible Taylor-Hood P2/P1 mixed u-p mechanics is unsupported in coupled FEM frequency-domain Eigenmodes/FrequencyResponse (magnon-polaron pencil is P1-only)"
+                .to_string(),
+        );
     }
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
@@ -5577,6 +5826,15 @@ pub(crate) fn lower_fem_v2_mechanics(
             }
         };
 
+    if use_taylor_hood_p2_p1 && time_scheme == FemMechanicalTimeSchemeIR::CentralDifference {
+        return Err(PlanError {
+            reasons: vec![
+                "taylor_hood_incompatible_with_explicit_central_difference: mixed Taylor-Hood P2/P1 mechanics is incompatible with explicit central_difference time stepping; use mechanical_scheme='generalized_alpha' or 'quasistatic'"
+                    .to_string(),
+            ],
+        });
+    }
+
     // Multi-component Fredholm equilibrium & rotational-torque contract (06 §1.6).
     let fredholm = evaluate_multicomponent_fredholm(
         problem,
@@ -5596,10 +5854,20 @@ pub(crate) fn lower_fem_v2_mechanics(
             FemMechanicalSolverKindIR::DirectCudssMkl,
             FemMechanicalSolverKindIR::DirectCudssMkl,
         ),
-        Some("iterative" | "pcg_boomeramg_rbm") => (
-            FemMechanicalSolverKindIR::PcgBoomeramgRbm,
-            FemMechanicalSolverKindIR::PcgBoomeramgRbm,
-        ),
+        Some("iterative" | "pcg_boomeramg_rbm") => {
+            if use_taylor_hood_p2_p1 {
+                return Err(PlanError {
+                    reasons: vec![
+                        "taylor_hood_requires_symmetric_indefinite_direct_solver: mixed Taylor-Hood P2/P1 saddle-point mechanics cannot use SPD iterative solver pcg_boomeramg_rbm; use mechanical_solver='auto', 'direct_cudss_mkl', or 'mpi_superlu_dist_mumps'"
+                            .to_string(),
+                    ],
+                });
+            }
+            (
+                FemMechanicalSolverKindIR::PcgBoomeramgRbm,
+                FemMechanicalSolverKindIR::PcgBoomeramgRbm,
+            )
+        }
         Some("mpi_direct" | "mpi_superlu_dist_mumps") => (
             FemMechanicalSolverKindIR::MpiSuperluDistMumps,
             FemMechanicalSolverKindIR::MpiSuperluDistMumps,
@@ -5616,7 +5884,7 @@ pub(crate) fn lower_fem_v2_mechanics(
                 }
                 FemMechanicalTimeSchemeIR::Quasistatic
                 | FemMechanicalTimeSchemeIR::GeneralizedAlpha => {
-                    if total_dofs <= 150_000 {
+                    if use_taylor_hood_p2_p1 || total_dofs <= 150_000 {
                         FemMechanicalSolverKindIR::DirectCudssMkl
                     } else {
                         FemMechanicalSolverKindIR::PcgBoomeramgRbm
@@ -5759,6 +6027,8 @@ pub(crate) fn lower_fem_v2_mechanics(
             thermal_temperature_k: thermal_temperature_k.unwrap_or(0.0),
             thermal_rng_seed: thermal_rng_seed.unwrap_or(0),
             absorbing_boundaries,
+            displacement_order,
+            use_taylor_hood_p2_p1,
         }),
         delta_kc1_by_object,
         cubic_axes_by_object,

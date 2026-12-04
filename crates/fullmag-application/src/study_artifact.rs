@@ -9,6 +9,15 @@ use crate::antenna_inspection_bundle::{
     ANTENNA_INSPECTION_BUNDLE_CODEC_VERSION, ANTENNA_INSPECTION_BUNDLE_MAX_BYTES,
 };
 use crate::execution::{ExecutionError, ResolvedStudyArtifact};
+use crate::fem_equilibrium_handoff::{
+    decode_fem_relax_stage_handoff, FemRelaxStageHandoff,
+    FEM_RELAX_STAGE_HANDOFF_CODEC_ID, FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION,
+    FEM_RELAX_STAGE_HANDOFF_MAX_BYTES,
+};
+use crate::modal_eigen_bundle::{
+    decode_modal_eigen_bundle, ModalEigenBundle, MODAL_EIGEN_BUNDLE_CODEC_ID,
+    MODAL_EIGEN_BUNDLE_CODEC_VERSION, MODAL_EIGEN_BUNDLE_MAX_BYTES,
+};
 use crate::study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
     FrequencyResponseBundle, FREQUENCY_RESPONSE_BUNDLE_MAX_BYTES,
@@ -231,6 +240,8 @@ pub enum DecodedStudyArtifact {
     AntennaInspection(AntennaInspectionArtifact),
     FemDrivenResponseIndex(FrequencyResponseBundle),
     FemDrivenResponsePoint(FrequencyResponseBundle),
+    FemRelaxStageHandoff(FemRelaxStageHandoff),
+    ModalEigenBundle(ModalEigenBundle),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -346,6 +357,14 @@ pub fn decode_study_artifact(
         ("artifact", FREQUENCY_RESPONSE_POINT_CODEC_ID, FREQUENCY_RESPONSE_CODEC_VERSION) => {
             decode_frequency_response_point_bundle(bytes, FREQUENCY_RESPONSE_BUNDLE_MAX_BYTES)
                 .map(DecodedStudyArtifact::FemDrivenResponsePoint)
+        }
+        ("artifact", FEM_RELAX_STAGE_HANDOFF_CODEC_ID, FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION) => {
+            decode_fem_relax_stage_handoff(bytes, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES)
+                .map(DecodedStudyArtifact::FemRelaxStageHandoff)
+        }
+        ("artifact", MODAL_EIGEN_BUNDLE_CODEC_ID, MODAL_EIGEN_BUNDLE_CODEC_VERSION) => {
+            decode_modal_eigen_bundle(bytes, MODAL_EIGEN_BUNDLE_MAX_BYTES)
+                .map(DecodedStudyArtifact::ModalEigenBundle)
         }
         ("artifact", ANTENNA_INSPECTION_BUNDLE_CODEC_ID, ANTENNA_INSPECTION_BUNDLE_CODEC_VERSION) => {
             decode_antenna_inspection_bundle(bytes, ANTENNA_INSPECTION_BUNDLE_MAX_BYTES)

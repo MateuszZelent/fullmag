@@ -343,6 +343,7 @@ fn catalog_openapi_is_typed_and_independent_of_current_session_scope() {
     for name in [
         "MaterialClass",
         "MaterialElasticSymmetry",
+        "MaterialMechanicalDamping",
         "MaterialMagnetoelasticKind",
         "MaterialAnisotropyReference",
         "MaterialLibraryResource",
@@ -361,8 +362,64 @@ fn catalog_openapi_is_typed_and_independent_of_current_session_scope() {
         "SceneMaterialSourceKind",
         "SceneMaterialSourceProperties",
         "SceneMaterialReference",
+        "MaterialPropertiesResource",
+        "MaterialPropertiesPatchRequest",
     ] {
         assert!(schemas[name].is_object(), "missing schema {name}");
+    }
+    let symmetry_enum = schemas["MaterialElasticSymmetry"]["enum"]
+        .as_array()
+        .expect("MaterialElasticSymmetry enum array");
+    for expected in [
+        "isotropic",
+        "cubic",
+        "hexagonal",
+        "trigonal_3m",
+        "tetragonal_4mmm",
+        "orthorhombic",
+        "anisotropic",
+    ] {
+        assert!(
+            symmetry_enum.contains(&json!(expected)),
+            "MaterialElasticSymmetry missing {expected}: {symmetry_enum:?}"
+        );
+    }
+    assert_eq!(symmetry_enum.len(), 7);
+    let damping_schema = schemas["MaterialMechanicalDamping"].to_string();
+    for kind in [
+        "none",
+        "mass_proportional",
+        "kelvin_voigt",
+        "rayleigh",
+        "combined",
+    ] {
+        assert!(
+            damping_schema.contains(kind),
+            "MaterialMechanicalDamping schema missing variant {kind}: {damping_schema}"
+        );
+    }
+    for schema_name in [
+        "MaterialPropertiesResource",
+        "SceneMaterialSourceProperties",
+        "MaterialPropertiesPatchRequest",
+    ] {
+        let props = schemas[schema_name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{schema_name} missing properties object"));
+        for field in [
+            "c22_pa",
+            "c23_pa",
+            "c55_pa",
+            "c66_pa",
+            "voigt_21_pa",
+            "crystal_rotation_so3",
+            "mechanical_damping",
+        ] {
+            assert!(
+                props.contains_key(field),
+                "{schema_name} missing field {field}"
+            );
+        }
     }
     assert!(schemas["MaterialLibraryDeleteRequest"]["required"]
         .as_array()
@@ -440,6 +497,102 @@ fn catalog_handlers_support_elastic_solid_and_magnetoelastic_validation() {
     .unwrap();
     assert_eq!(
         create_at(&db, cross_class).unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn catalog_handlers_validate_seven_symmetries_so3_and_v2_damping() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library_full_elastic.sqlite3");
+    let rot = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+
+    // Valid anisotropic + SO(3) + Rayleigh damping creates cleanly.
+    let voigt_21 = [
+        203.0e9, 53.0e9, 75.0e9, 9.0e9, 0.0, 0.0,
+        203.0e9, 75.0e9, -9.0e9, 0.0, 0.0,
+        245.0e9, 0.0, 0.0, 0.0,
+        60.0e9, 0.0, 0.0,
+        60.0e9, 9.0e9,
+        75.0e9,
+    ];
+    let ok_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:linbo3_aniso",
+        "name": "Anisotropic LiNbO3",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4647.0,
+            "elastic_symmetry": "anisotropic",
+            "voigt_21_pa": voigt_21,
+            "crystal_rotation_so3": rot,
+            "mechanical_damping": {
+                "kind": "rayleigh",
+                "alpha_r_per_s": 50.0,
+                "beta_r_s": 1.0e-12
+            }
+        }
+    }))
+    .unwrap();
+    let saved = create_at(&db, ok_req).unwrap().material;
+    assert_eq!(
+        saved.properties.elastic_symmetry,
+        Some(crate::material_library::MaterialElasticSymmetry::Anisotropic)
+    );
+    assert_eq!(saved.properties.crystal_rotation_so3, Some(rot));
+
+    // Reflection matrix (det = -1) rejected with 400.
+    let bad_rot: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_rot",
+        "name": "Reflection",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4250.0,
+            "elastic_symmetry": "tetragonal_4mmm",
+            "c11_pa": 268.0e9,
+            "c12_pa": 175.0e9,
+            "c13_pa": 147.0e9,
+            "c33_pa": 484.0e9,
+            "c44_pa": 124.0e9,
+            "c66_pa": 190.0e9,
+            "crystal_rotation_so3": [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        create_at(&db, bad_rot).unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Non-PSD Kelvin-Voigt rejected with 400.
+    let mut bad_visc = [0.0_f64; 21];
+    bad_visc[0] = 1.0e-3;
+    bad_visc[6] = 1.0e-3;
+    bad_visc[1] = 2.0e-3;
+    let bad_psd: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_psd",
+        "name": "Non-PSD",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 3200.0,
+            "elastic_symmetry": "orthorhombic",
+            "c11_pa": 220.0e9,
+            "c12_pa": 60.0e9,
+            "c13_pa": 50.0e9,
+            "c22_pa": 200.0e9,
+            "c23_pa": 55.0e9,
+            "c33_pa": 240.0e9,
+            "c44_pa": 70.0e9,
+            "c55_pa": 65.0e9,
+            "c66_pa": 80.0e9,
+            "mechanical_damping": {
+                "kind": "kelvin_voigt",
+                "viscosity_voigt_pa_s": bad_visc
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        create_at(&db, bad_psd).unwrap_err().status,
         StatusCode::BAD_REQUEST
     );
 }

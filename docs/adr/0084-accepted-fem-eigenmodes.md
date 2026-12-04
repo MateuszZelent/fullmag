@@ -1,13 +1,32 @@
 # ADR 0084 — wykonanie FEM Eigenmodes w runie zaakceptowanym (durable Workspace)
 
-- **Status:** propozycja; brak implementacji i kwalifikacji runtime.
+- **Status:** ograniczony kontrakt FEM CPU dla pasywnej ścieżki Floqueta. Rozszerzenia pozostają propozycją.
 - **Data:** 2026-11-18.
 - **Uwaga o numeracji:** pierwszy wolny numer na `origin/master` (`5d0512a553`); numer `0083` jest zajęty przez [ADR 0083](0083-material-library-and-self-contained-model-copies.md).
 - **Powiązania:** [ADR 0034](0034-adaptive-dispersion-process-pool.md), [ADR 0035](0035-typed-study-artifact-manifest-and-worker-boundary.md), [ADR 0036](0036-study-step-runtime-horizon.md), [ADR 0045](0045-accepted-fem-cpu-state-producer.md), [ADR 0055](0055-petsc-slepc-process-serialization.md), [ADR 0058](0058-frequency-domain-content-generation.md), [ADR 0060](0060-accepted-fem-gpu-docker-workspace.md), [ADR 0082](0082-accepted-fem-driven-response.md).
 - **Specyfikacja:** [accepted FEM eigenmodes v1](../specs/accepted-fem-eigenmodes-v1.md).
 - **Kontrakt artefaktów:** [eigenmode artifacts v1](../specs/eigenmode-artifacts-v1.md) oraz [frequency-domain artifacts v2](../specs/frequency-domain-artifacts-v2.md).
 
-## Kontekst
+## Pierwszy zakres w Control Room
+
+Pasywna ścieżka dyspersji `Relax → Eigenmodes` wymaga jawnego FEM CPU FP64 w trybie
+`strict`, bazy H1/P1, operatora `full_2x2`, dynamicznej demagnetyzacji `floquet_airbox`,
+okna częstotliwości i ścieżki $k$ zawierającej co najmniej jeden punkt niezerowy.
+Przygotowanie obu etapów wiąże tę samą siatkę. Natywna relaksacja okresowa musi
+poświadczyć użytą realizację PBC oraz zbieżność przed publikacją `relax_handoff`.
+Orkiestrator wydaje to wejście z CAS wyłącznie powiązanemu etapowi w tym samym
+runie. Solver sprawdza jego zgodność z operatorem i używa certyfikowanej równowagi.
+
+Pierwszy producent publikuje jeden ograniczony rozmiarem port `modal_artifacts`
+(`fullmag.study.modal_eigen_bundle@v1`). Port zawiera niezmienną generację z ADR 0058
+z manifestem, ścieżką, widmem, dyspersją i diagnostyką. Control Room odczytuje tę
+generację przez dotychczasowe zasoby częstotliwościowe po publikacji CAS i ukończeniu
+próby właściciela. Do wznowienia służy osobny, zatwierdzony stan magnetyzacji po relaksacji.
+
+Porty per próbka, import certyfikowanej równowagi, skan pola, wykonanie modalne
+FEM GPU i lokalne ścieżki niezależnego punktu $k$ pozostają poza tym zakresem.
+
+## Kontekst historyczny
 
 Native solver modalny `FemEigen` (K0 CPU/GPU Poisson-airbox Schur oraz Floquet $k \neq 0$ CPU) działa w lokalnym orkiestratorze CLI w trybie headless (`crates/fullmag-cli/src/orchestrator.rs:2951-3074`), ale **nie jest wykonywalny w runie zaakceptowanym (API / Control Room / Docker DEV Workspace)**. Audyt etapu 2 (`docs/audits/2026-11-18-eigensolve-performance-and-gpu-readiness-audit.md:466`) potwierdził, że przygotowanie zaakceptowanego modelu FEM odrzuca `FemEigen`, przez co etap modalny w ogóle nie uruchamia się w Docker DEV.
 
@@ -103,4 +122,4 @@ wykonanie natywne oraz ponowny solve zaakceptowanego przypadku.
 
 ## Wycofanie i zgodność
 
-Do czasu wdrożenia wszystkich warstw zachowuje się obecne odrzucanie `FemEigen` w runie zaakceptowanym (fail-closed). Nowe kodeki (`fullmag.fem.relax_stage_handoff@v1`, `fullmag.fem.equilibrium_certificate@v1`, `fullmag.fem.eigen_index@v1`, `fullmag.fem.eigen_sample@v1`) mają odrębne identyfikatory rejestrowane zarówno w `crates/fullmag-application/src/study_artifact.rs`, jak i w `crates/fullmag-application/src/execution.rs:1297-1318`; dotychczasowe kodeki stanu, skalarów, inspekcji anten i driven response pozostają bez zmian. Wycofanie zamyka wyłącznie admission i dispatch `FemEigen`, zachowując istniejące runy, snapshoty, CAS i receipty.
+Dopuszczony zakres opisano w pierwszej sekcji. Pozostałe realizacje `FemEigen` w runie zaakceptowanym nadal podlegają bramce fail-closed. Nowe kodeki (`fullmag.fem.relax_stage_handoff@v1`, `fullmag.fem.equilibrium_certificate@v1`, `fullmag.fem.eigen_index@v1`, `fullmag.fem.eigen_sample@v1`) mają odrębne identyfikatory rejestrowane zarówno w `crates/fullmag-application/src/study_artifact.rs`, jak i w `crates/fullmag-application/src/execution.rs:1297-1318`; dotychczasowe kodeki stanu, skalarów, inspekcji anten i driven response pozostają bez zmian. Wycofanie zamyka wyłącznie admission i dispatch `FemEigen`, zachowując istniejące runy, snapshoty, CAS i receipty.

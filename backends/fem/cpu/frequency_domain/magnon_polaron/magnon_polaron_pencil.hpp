@@ -188,18 +188,20 @@ struct CoupledMagnonPolaronPencil {
     double gamma0_m_a_s = 2.211e5;
 
     // Unscaled physical blocks (energy normalization: q rows in [J], u rows in [N], phi row unscaled [A*m]).
-    ComplexCsrMatrix A_qq;    // [J] Hermitian (exchange + Zeeman + H_parallel + ani + K_qq^{mel,0})
-    ComplexCsrMatrix G_qq;    // [J*s] anti-Hermitian gyrotropic block (G_qq^H = -G_qq)
-    ComplexCsrMatrix D_qq;    // [J*s] Hermitian PSD Gilbert damping block
-    ComplexCsrMatrix M_G_qq;  // [J*s] Hermitian positive definite (mu0*Ms/gamma0) * M_T for M_track
-    ComplexCsrMatrix A_qphi;  // [J/A] = -mu0 * A_phiq^H
-    ComplexCsrMatrix A_phiq;  // [A*m] (unscaled Poisson source block)
-    ComplexCsrMatrix P_phi;   // [m] Hermitian SPD Poisson stiffness
-    ComplexCsrMatrix A_qu;    // [N = J/m] cross-coupling (conjugation strictly on N_i*)
-    ComplexCsrMatrix A_uq;    // [N = J/m] = A_qu^H
-    ComplexCsrMatrix K_uu;    // [N/m] Hermitian (K_el + K_rot)
-    ComplexCsrMatrix D_uu;    // [N*s/m] Hermitian PSD mechanical damping
-    ComplexCsrMatrix M_uu;    // [kg] Hermitian SPD mechanical mass
+    ComplexCsrMatrix A_qq;          // [J] Hermitian (exchange + Zeeman + H_parallel + ani + K_qq^{mel,0})
+    ComplexCsrMatrix G_qq;          // [J*s] anti-Hermitian gyrotropic block (G_qq^H = -G_qq)
+    ComplexCsrMatrix D_qq;          // [J*s] Hermitian PSD Gilbert damping block
+    ComplexCsrMatrix D_qu_barnett;  // [N*s] Barnett rotational Gilbert cross-damping block
+    ComplexCsrMatrix D_uq_barnett;  // [N*s] = D_qu_barnett^H
+    ComplexCsrMatrix M_G_qq;        // [J*s] Hermitian positive definite (mu0*Ms/gamma0) * M_T for M_track
+    ComplexCsrMatrix A_qphi;        // [J/A] = -mu0 * A_phiq^H
+    ComplexCsrMatrix A_phiq;        // [A*m] (unscaled Poisson source block)
+    ComplexCsrMatrix P_phi;         // [m] Hermitian SPD Poisson stiffness
+    ComplexCsrMatrix A_qu;          // [N = J/m] cross-coupling (conjugation strictly on N_i*)
+    ComplexCsrMatrix A_uq;          // [N = J/m] = A_qu^H
+    ComplexCsrMatrix K_uu;          // [N/m] Hermitian (K_el + K_rot + K_shape)
+    ComplexCsrMatrix D_uu;          // [N*s/m] Hermitian PSD mechanical damping (incl. D_uu^Barnett)
+    ComplexCsrMatrix M_uu;          // [kg] Hermitian SPD mechanical mass
 
     // Congruent scaling factors (always computed before solve/factorization).
     CongruenceScales scales{};
@@ -208,15 +210,17 @@ struct CoupledMagnonPolaronPencil {
     //   L_tilde = E_scale^{-1} * S_L^T * L * S  (strictly Hermitian!)
     //   B_tilde = omega_ref * E_scale^{-1} * S_L^T * B * S
     ComplexCsrMatrix A_qq_s;
-    ComplexCsrMatrix B_qq_s;   // omega_ref * E_scale^{-1} * (-G_qq - D_qq)
-    ComplexCsrMatrix A_qphi_s; // E_scale^{-1} * phi_ref * A_qphi
-    ComplexCsrMatrix A_phiq_s; // E_scale^{-1} * (-mu0 * phi_ref) * A_phiq == A_qphi_s^H
-    ComplexCsrMatrix P_phi_s;  // E_scale^{-1} * (-mu0 * phi_ref^2) * P_phi (strictly negative definite!)
+    ComplexCsrMatrix B_qq_s;         // omega_ref * E_scale^{-1} * (-G_qq - D_qq)
+    ComplexCsrMatrix D_qu_barnett_s; // omega_ref * E_scale^{-1} * u_ref * D_qu_barnett
+    ComplexCsrMatrix D_uq_barnett_s; // omega_ref * E_scale^{-1} * u_ref * D_uq_barnett == D_qu_barnett_s^H
+    ComplexCsrMatrix A_qphi_s;       // E_scale^{-1} * phi_ref * A_qphi
+    ComplexCsrMatrix A_phiq_s;       // E_scale^{-1} * (-mu0 * phi_ref) * A_phiq == A_qphi_s^H
+    ComplexCsrMatrix P_phi_s;        // E_scale^{-1} * (-mu0 * phi_ref^2) * P_phi (strictly negative definite!)
     ComplexCsrMatrix A_qu_s;
     ComplexCsrMatrix A_uq_s;
     ComplexCsrMatrix K_uu_s;
-    ComplexCsrMatrix D_uu_s;   // omega_ref * E_scale^{-1} * u_ref^2 * D_uu
-    ComplexCsrMatrix M_uu_s;   // omega_ref^2 * E_scale^{-1} * u_ref^2 * M_uu
+    ComplexCsrMatrix D_uu_s;         // omega_ref * E_scale^{-1} * u_ref^2 * D_uu
+    ComplexCsrMatrix M_uu_s;         // omega_ref^2 * E_scale^{-1} * u_ref^2 * M_uu
 
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
@@ -466,6 +470,8 @@ struct Waveguide2p5DTemplate {
     ComplexCsrMatrix K_rot_2;
     ComplexCsrMatrix A_qu_0;
     ComplexCsrMatrix A_qu_1;
+    ComplexCsrMatrix D_qu_barnett_0;
+    ComplexCsrMatrix D_qu_barnett_1;
     ComplexCsrMatrix M_uu;
     ComplexCsrMatrix D_uu_0;
     ComplexCsrMatrix D_uu_1;

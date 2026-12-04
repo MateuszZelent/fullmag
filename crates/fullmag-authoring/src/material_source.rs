@@ -35,7 +35,51 @@ pub enum MaterialElasticSymmetry {
     /// Canonical wire string is "trigonal_3m"; alias accepts fullmag-ir's StiffnessTensorIR tag "trigonal3m".
     #[serde(rename = "trigonal_3m", alias = "trigonal3m")]
     Trigonal3m,
+    /// Canonical wire string is "tetragonal_4mmm"; alias accepts fullmag-ir's StiffnessTensorIR tag "tetragonal4mmm".
+    #[serde(rename = "tetragonal_4mmm", alias = "tetragonal4mmm")]
+    Tetragonal4mmm,
+    Orthorhombic,
+    /// Canonical wire string is "anisotropic"; aliases accept IR and legacy DSL tags.
+    #[serde(
+        rename = "anisotropic",
+        alias = "anisotropic_voigt21",
+        alias = "anisotropic_voigt_21",
+        alias = "general_anisotropic"
+    )]
+    Anisotropic,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaterialMechanicalDamping {
+    /// Zero mechanical damping.
+    None,
+    /// Mass-proportional Rayleigh-like drag `f_damp = -rho * eta_m * v` [s^-1].
+    MassProportional { eta_m_per_s: f64 },
+    /// Kelvin-Voigt viscous stress `sigma_visc = eta_V : eps_dot`.
+    /// Strict XOR: either `viscosity_voigt_pa_s` (21 upper-triangular Voigt entries [Pa*s], PSD)
+    /// OR both `fq_longitudinal_hz` and `fq_transverse_hz` (> 0 [Hz], Akhiezer f*Q products
+    /// resolved via `eta_V = D C_V D` at IR lowering).
+    KelvinVoigt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viscosity_voigt_pa_s: Option<[f64; 21]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fq_longitudinal_hz: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fq_transverse_hz: Option<f64>,
+    },
+    /// Rayleigh proportional damping `C = alpha_R M + beta_R K`.
+    Rayleigh { alpha_r_per_s: f64, beta_r_s: f64 },
+    /// Combined mass-proportional drag + Kelvin-Voigt viscous tensor.
+    Combined {
+        eta_m_per_s: f64,
+        viscosity_voigt_pa_s: [f64; 21],
+    },
+}
+
+pub const VOIGT21_DIAGONAL_INDICES: [usize; 6] = [0, 6, 11, 15, 18, 20];
+pub const SO3_TOLERANCE: f64 = 1.0e-12;
+const IDENTITY_3X3: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -93,7 +137,21 @@ pub struct SceneMaterialSourceProperties {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c14_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c22_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c23_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c55_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c66_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voigt_21_pa: Option<[f64; 21]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_damping_eta_m_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping: Option<MaterialMechanicalDamping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnetoelastic_kind: Option<MaterialMagnetoelasticKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,7 +194,14 @@ impl SceneMaterialSourceProperties {
             || self.c13_pa.is_some()
             || self.c33_pa.is_some()
             || self.c14_pa.is_some()
+            || self.c22_pa.is_some()
+            || self.c23_pa.is_some()
+            || self.c55_pa.is_some()
+            || self.c66_pa.is_some()
+            || self.voigt_21_pa.is_some()
+            || self.crystal_rotation_so3.is_some()
             || self.mechanical_damping_eta_m_per_s.is_some()
+            || self.mechanical_damping.is_some()
     }
 
     pub fn has_magnetoelastic_fields(&self) -> bool {
@@ -150,6 +215,307 @@ impl SceneMaterialSourceProperties {
             || self.lambda_111.is_some()
             || self.anisotropy_reference.is_some()
             || self.include_lattice_rotation.is_some()
+    }
+
+    /// Assembles the full symmetric 6x6 crystal-frame Voigt stiffness matrix `[11, 22, 33, 23, 13, 12]`
+    /// in Pascals for any of the 7 supported elastic crystal symmetries.
+    pub fn voigt_matrix_6x6(&self) -> Result<[[f64; 6]; 6], String> {
+        let symmetry = self
+            .elastic_symmetry
+            .ok_or_else(|| "mechanical material requires elastic_symmetry".to_string())?;
+        let mut c = [[0.0_f64; 6]; 6];
+        match symmetry {
+            MaterialElasticSymmetry::Isotropic => {
+                let e = self
+                    .youngs_modulus_pa
+                    .ok_or_else(|| "isotropic elasticity requires youngs_modulus_pa".to_string())?;
+                let nu = self
+                    .poissons_ratio
+                    .ok_or_else(|| "isotropic elasticity requires poissons_ratio".to_string())?;
+                if !e.is_finite() || e <= 0.0 {
+                    return Err(
+                        "isotropic elasticity requires finite youngs_modulus_pa > 0".into(),
+                    );
+                }
+                if !nu.is_finite() || nu <= -1.0 || nu >= 0.5 {
+                    return Err(
+                        "isotropic elasticity requires finite poissons_ratio strictly in (-1, 0.5)"
+                            .into(),
+                    );
+                }
+                let mu = e / (2.0 * (1.0 + nu));
+                let lambda = (e * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu));
+                if !mu.is_finite() || !lambda.is_finite() {
+                    return Err(
+                        "isotropic moduli fail Born stability (mu > 0 and 3*lambda + 2*mu > 0)"
+                            .into(),
+                    );
+                }
+                let c11 = lambda + 2.0 * mu;
+                let c12 = lambda;
+                let c44 = mu;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        c[i][j] = if i == j { c11 } else { c12 };
+                    }
+                }
+                c[3][3] = c44;
+                c[4][4] = c44;
+                c[5][5] = c44;
+            }
+            MaterialElasticSymmetry::Cubic => {
+                let c11 = self
+                    .c11_pa
+                    .ok_or_else(|| "cubic elasticity requires c11_pa".to_string())?;
+                let c12 = self
+                    .c12_pa
+                    .ok_or_else(|| "cubic elasticity requires c12_pa".to_string())?;
+                let c44 = self
+                    .c44_pa
+                    .ok_or_else(|| "cubic elasticity requires c44_pa".to_string())?;
+                if ![c11, c12, c44].iter().all(|v| v.is_finite()) {
+                    return Err("cubic elastic moduli must be finite".into());
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        c[i][j] = if i == j { c11 } else { c12 };
+                    }
+                }
+                c[3][3] = c44;
+                c[4][4] = c44;
+                c[5][5] = c44;
+            }
+            MaterialElasticSymmetry::Hexagonal => {
+                let c11 = self
+                    .c11_pa
+                    .ok_or_else(|| "hexagonal elasticity requires c11_pa".to_string())?;
+                let c12 = self
+                    .c12_pa
+                    .ok_or_else(|| "hexagonal elasticity requires c12_pa".to_string())?;
+                let c13 = self
+                    .c13_pa
+                    .ok_or_else(|| "hexagonal elasticity requires c13_pa".to_string())?;
+                let c33 = self
+                    .c33_pa
+                    .ok_or_else(|| "hexagonal elasticity requires c33_pa".to_string())?;
+                let c44 = self
+                    .c44_pa
+                    .ok_or_else(|| "hexagonal elasticity requires c44_pa".to_string())?;
+                if ![c11, c12, c13, c33, c44].iter().all(|v| v.is_finite()) {
+                    return Err("hexagonal elastic moduli must be finite".into());
+                }
+                c[0][0] = c11;
+                c[1][1] = c11;
+                c[2][2] = c33;
+                c[0][1] = c12;
+                c[1][0] = c12;
+                c[0][2] = c13;
+                c[2][0] = c13;
+                c[1][2] = c13;
+                c[2][1] = c13;
+                c[3][3] = c44;
+                c[4][4] = c44;
+                c[5][5] = 0.5 * (c11 - c12);
+            }
+            MaterialElasticSymmetry::Trigonal3m => {
+                let c11 = self
+                    .c11_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c11_pa".to_string())?;
+                let c12 = self
+                    .c12_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c12_pa".to_string())?;
+                let c13 = self
+                    .c13_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c13_pa".to_string())?;
+                let c14 = self
+                    .c14_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c14_pa".to_string())?;
+                let c33 = self
+                    .c33_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c33_pa".to_string())?;
+                let c44 = self
+                    .c44_pa
+                    .ok_or_else(|| "trigonal_3m elasticity requires c44_pa".to_string())?;
+                if ![c11, c12, c13, c14, c33, c44].iter().all(|v| v.is_finite()) {
+                    return Err("trigonal_3m elastic moduli must be finite".into());
+                }
+                c[0][0] = c11;
+                c[1][1] = c11;
+                c[2][2] = c33;
+                c[0][1] = c12;
+                c[1][0] = c12;
+                c[0][2] = c13;
+                c[2][0] = c13;
+                c[1][2] = c13;
+                c[2][1] = c13;
+                c[3][3] = c44;
+                c[4][4] = c44;
+                c[5][5] = 0.5 * (c11 - c12);
+                c[0][3] = c14;
+                c[3][0] = c14;
+                c[1][3] = -c14;
+                c[3][1] = -c14;
+                c[4][5] = c14;
+                c[5][4] = c14;
+            }
+            MaterialElasticSymmetry::Tetragonal4mmm => {
+                let c11 = self
+                    .c11_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c11_pa".to_string())?;
+                let c12 = self
+                    .c12_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c12_pa".to_string())?;
+                let c13 = self
+                    .c13_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c13_pa".to_string())?;
+                let c33 = self
+                    .c33_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c33_pa".to_string())?;
+                let c44 = self
+                    .c44_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c44_pa".to_string())?;
+                let c66 = self
+                    .c66_pa
+                    .ok_or_else(|| "tetragonal_4mmm elasticity requires c66_pa".to_string())?;
+                if ![c11, c12, c13, c33, c44, c66].iter().all(|v| v.is_finite()) {
+                    return Err("tetragonal_4mmm elastic moduli must be finite".into());
+                }
+                c[0][0] = c11;
+                c[1][1] = c11;
+                c[2][2] = c33;
+                c[0][1] = c12;
+                c[1][0] = c12;
+                c[0][2] = c13;
+                c[2][0] = c13;
+                c[1][2] = c13;
+                c[2][1] = c13;
+                c[3][3] = c44;
+                c[4][4] = c44;
+                c[5][5] = c66;
+            }
+            MaterialElasticSymmetry::Orthorhombic => {
+                let c11 = self
+                    .c11_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c11_pa".to_string())?;
+                let c12 = self
+                    .c12_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c12_pa".to_string())?;
+                let c13 = self
+                    .c13_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c13_pa".to_string())?;
+                let c22 = self
+                    .c22_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c22_pa".to_string())?;
+                let c23 = self
+                    .c23_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c23_pa".to_string())?;
+                let c33 = self
+                    .c33_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c33_pa".to_string())?;
+                let c44 = self
+                    .c44_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c44_pa".to_string())?;
+                let c55 = self
+                    .c55_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c55_pa".to_string())?;
+                let c66 = self
+                    .c66_pa
+                    .ok_or_else(|| "orthorhombic elasticity requires c66_pa".to_string())?;
+                if ![c11, c12, c13, c22, c23, c33, c44, c55, c66]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return Err("orthorhombic elastic moduli must be finite".into());
+                }
+                c[0][0] = c11;
+                c[1][1] = c22;
+                c[2][2] = c33;
+                c[0][1] = c12;
+                c[1][0] = c12;
+                c[0][2] = c13;
+                c[2][0] = c13;
+                c[1][2] = c23;
+                c[2][1] = c23;
+                c[3][3] = c44;
+                c[4][4] = c55;
+                c[5][5] = c66;
+            }
+            MaterialElasticSymmetry::Anisotropic => {
+                let upper = self
+                    .voigt_21_pa
+                    .ok_or_else(|| "anisotropic elasticity requires voigt_21_pa".to_string())?;
+                if upper.iter().any(|v| !v.is_finite()) {
+                    return Err("anisotropic voigt_21_pa entries must be finite".into());
+                }
+                let mut idx = 0usize;
+                for r in 0..6 {
+                    for col in r..6 {
+                        let v = upper[idx];
+                        c[r][col] = v;
+                        c[col][r] = v;
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// Resolves structured `mechanical_damping` and legacy scalar `mechanical_damping_eta_m_per_s`
+    /// while validating variant constraints and enforcing coexistence consistency.
+    pub fn resolve_mechanical_damping(&self) -> Result<MaterialMechanicalDamping, String> {
+        if let Some(eta) = self.mechanical_damping_eta_m_per_s {
+            if !eta.is_finite() || eta < 0.0 {
+                return Err(
+                    "invalid mechanical_damping_eta_m_per_s: expected a finite non-negative value"
+                        .into(),
+                );
+            }
+        }
+        if let Some(damping) = &self.mechanical_damping {
+            validate_material_mechanical_damping(damping)?;
+        }
+        match (self.mechanical_damping_eta_m_per_s, &self.mechanical_damping) {
+            (Some(eta), Some(MaterialMechanicalDamping::None)) => {
+                if eta == 0.0 {
+                    Ok(MaterialMechanicalDamping::None)
+                } else {
+                    Err(
+                        "conflicting mechanical_damping and mechanical_damping_eta_m_per_s; specify only one"
+                            .into(),
+                    )
+                }
+            }
+            (
+                Some(eta),
+                Some(MaterialMechanicalDamping::MassProportional { eta_m_per_s }),
+            ) => {
+                let tol = 1.0e-12 * eta.abs().max(eta_m_per_s.abs()) + 1.0e-15;
+                if (eta - eta_m_per_s).abs() <= tol {
+                    Ok(MaterialMechanicalDamping::MassProportional {
+                        eta_m_per_s: *eta_m_per_s,
+                    })
+                } else {
+                    Err(
+                        "conflicting mechanical_damping and mechanical_damping_eta_m_per_s; specify only one"
+                            .into(),
+                    )
+                }
+            }
+            (Some(_), Some(_)) => Err(
+                "conflicting mechanical_damping and mechanical_damping_eta_m_per_s; specify only one"
+                    .into(),
+            ),
+            (None, Some(damping)) => Ok(damping.clone()),
+            (Some(eta), None) => {
+                if eta > 0.0 {
+                    Ok(MaterialMechanicalDamping::MassProportional { eta_m_per_s: eta })
+                } else {
+                    Ok(MaterialMechanicalDamping::None)
+                }
+            }
+            (None, None) => Ok(MaterialMechanicalDamping::None),
+        }
     }
 
     pub fn to_elasticity_module_ir(
@@ -195,19 +561,90 @@ impl SceneMaterialSourceProperties {
                 c33_pa: self.c33_pa.ok_or_else(|| "missing c33_pa".to_string())?,
                 c44_pa: self.c44_pa.ok_or_else(|| "missing c44_pa".to_string())?,
             },
-        };
-        let damping = match self.mechanical_damping_eta_m_per_s {
-            Some(eta_m_per_s) if eta_m_per_s > 0.0 => {
-                fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s }
+            MaterialElasticSymmetry::Tetragonal4mmm => {
+                fullmag_ir::StiffnessTensorIR::Tetragonal4mmm {
+                    c11_pa: self.c11_pa.ok_or_else(|| "missing c11_pa".to_string())?,
+                    c12_pa: self.c12_pa.ok_or_else(|| "missing c12_pa".to_string())?,
+                    c13_pa: self.c13_pa.ok_or_else(|| "missing c13_pa".to_string())?,
+                    c33_pa: self.c33_pa.ok_or_else(|| "missing c33_pa".to_string())?,
+                    c44_pa: self.c44_pa.ok_or_else(|| "missing c44_pa".to_string())?,
+                    c66_pa: self.c66_pa.ok_or_else(|| "missing c66_pa".to_string())?,
+                }
             }
-            _ => fullmag_ir::MechanicalDampingIR::None,
+            MaterialElasticSymmetry::Orthorhombic => fullmag_ir::StiffnessTensorIR::Orthorhombic {
+                c11_pa: self.c11_pa.ok_or_else(|| "missing c11_pa".to_string())?,
+                c12_pa: self.c12_pa.ok_or_else(|| "missing c12_pa".to_string())?,
+                c13_pa: self.c13_pa.ok_or_else(|| "missing c13_pa".to_string())?,
+                c22_pa: self.c22_pa.ok_or_else(|| "missing c22_pa".to_string())?,
+                c23_pa: self.c23_pa.ok_or_else(|| "missing c23_pa".to_string())?,
+                c33_pa: self.c33_pa.ok_or_else(|| "missing c33_pa".to_string())?,
+                c44_pa: self.c44_pa.ok_or_else(|| "missing c44_pa".to_string())?,
+                c55_pa: self.c55_pa.ok_or_else(|| "missing c55_pa".to_string())?,
+                c66_pa: self.c66_pa.ok_or_else(|| "missing c66_pa".to_string())?,
+            },
+            MaterialElasticSymmetry::Anisotropic => {
+                fullmag_ir::StiffnessTensorIR::AnisotropicVoigt21 {
+                    upper_triangle_pa: self
+                        .voigt_21_pa
+                        .ok_or_else(|| "missing voigt_21_pa".to_string())?,
+                }
+            }
+        };
+        let damping = match self.resolve_mechanical_damping()? {
+            MaterialMechanicalDamping::None => fullmag_ir::MechanicalDampingIR::None,
+            MaterialMechanicalDamping::MassProportional { eta_m_per_s } => {
+                if eta_m_per_s > 0.0 {
+                    fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s }
+                } else {
+                    fullmag_ir::MechanicalDampingIR::None
+                }
+            }
+            MaterialMechanicalDamping::KelvinVoigt {
+                viscosity_voigt_pa_s: Some(viscosity_voigt_pa_s),
+                fq_longitudinal_hz: None,
+                fq_transverse_hz: None,
+            } => fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                viscosity_voigt_pa_s,
+            },
+            MaterialMechanicalDamping::KelvinVoigt {
+                viscosity_voigt_pa_s: None,
+                fq_longitudinal_hz: Some(fq_l),
+                fq_transverse_hz: Some(fq_t),
+            } => {
+                let stiffness_6x6 = self.voigt_matrix_6x6()?;
+                let viscosity_voigt_pa_s =
+                    resolve_kelvin_voigt_from_fq(&stiffness_6x6, fq_l, fq_t)?;
+                fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                    viscosity_voigt_pa_s,
+                }
+            }
+            MaterialMechanicalDamping::KelvinVoigt { .. } => {
+                return Err(
+                    "kelvin_voigt damping requires either viscosity_voigt_pa_s or both fq_longitudinal_hz and fq_transverse_hz"
+                        .into(),
+                );
+            }
+            MaterialMechanicalDamping::Rayleigh {
+                alpha_r_per_s,
+                beta_r_s,
+            } => fullmag_ir::MechanicalDampingIR::Rayleigh {
+                alpha_r_per_s,
+                beta_r_s,
+            },
+            MaterialMechanicalDamping::Combined {
+                eta_m_per_s,
+                viscosity_voigt_pa_s,
+            } => fullmag_ir::MechanicalDampingIR::Combined {
+                eta_m_per_s,
+                viscosity_voigt_pa_s,
+            },
         };
         Ok(fullmag_ir::ObjectElasticityModuleIR {
             id: format!("{object_id}_elasticity"),
             object_id: object_id.to_string(),
             density_kg_m3,
             stiffness,
-            crystal_rotation_so3: None,
+            crystal_rotation_so3: self.crystal_rotation_so3,
             damping,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
@@ -295,6 +732,7 @@ impl SceneMaterialSourceProperties {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference,
+            shape_normal: [0.0, 0.0, 1.0],
         })
     }
 }
@@ -380,6 +818,543 @@ pub struct SceneMaterialSource {
     pub version: Option<SceneMaterialVersionSource>,
 }
 
+/// Validates strict positive-definiteness of a symmetric 6x6 Voigt stiffness matrix
+/// using FP64 Cholesky factorization, returning the 6 diagonal pivots `L[i][i]^2`.
+pub fn validate_voigt6x6_cholesky_spd(matrix: &[[f64; 6]; 6]) -> Result<[f64; 6], String> {
+    for (i, row) in matrix.iter().enumerate() {
+        for (j, &val) in row.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(format!(
+                    "non-finite entry at ({}, {}) in 6x6 Voigt stiffness matrix",
+                    i + 1,
+                    j + 1
+                ));
+            }
+        }
+        if row[i] <= 0.0 {
+            return Err(format!(
+                "diagonal C_{}{} must be > 0 (got {})",
+                i + 1,
+                i + 1,
+                row[i]
+            ));
+        }
+    }
+    let mut lower = [[0.0_f64; 6]; 6];
+    let mut pivots = [0.0_f64; 6];
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut sum = matrix[i][j];
+            for k in 0..j {
+                sum -= lower[i][k] * lower[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return Err(format!(
+                        "6x6 Voigt stiffness is not strictly positive definite (Cholesky pivot {} = {:.6e} <= 0)",
+                        i + 1,
+                        sum
+                    ));
+                }
+                lower[i][j] = sum.sqrt();
+                pivots[i] = sum;
+            } else {
+                lower[i][j] = sum / lower[j][j];
+            }
+        }
+    }
+    Ok(pivots)
+}
+
+/// Validates that a 3x3 row-major matrix belongs to SO(3) within `SO3_TOLERANCE` (1e-12):
+/// all entries finite, `max |R^T R - I| <= 1e-12`, and `|det(R) - 1| <= 1e-12`.
+pub fn validate_crystal_rotation_so3(matrix: &[[f64; 3]; 3]) -> Result<(), String> {
+    if matrix.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("crystal_rotation_so3 must contain finite entries".into());
+    }
+    let mut max_ortho_err = 0.0_f64;
+    for i in 0..3 {
+        for j in 0..3 {
+            let entry = matrix[0][i] * matrix[0][j]
+                + matrix[1][i] * matrix[1][j]
+                + matrix[2][i] * matrix[2][j];
+            let expected = if i == j { 1.0 } else { 0.0 };
+            max_ortho_err = max_ortho_err.max((entry - expected).abs());
+        }
+    }
+    if !max_ortho_err.is_finite() || max_ortho_err > SO3_TOLERANCE {
+        return Err(format!(
+            "crystal_rotation_so3 must be orthonormal within tolerance {SO3_TOLERANCE:e} (max |R^T R - I| = {max_ortho_err:.6e})"
+        ));
+    }
+    let det = matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+    if !det.is_finite() || (det - 1.0).abs() > SO3_TOLERANCE {
+        return Err(format!(
+            "crystal_rotation_so3 must have det(R) == +1 within tolerance {SO3_TOLERANCE:e} (det(R) = {det:.12})"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates positive semi-definiteness of a 21-entry upper-triangular Voigt viscosity tensor
+/// using 6x6 cyclic Jacobi eigenvalue decomposition (matching `fullmag-ir`), returning the
+/// minimum eigenvalue in Pa*s.
+pub fn validate_voigt21_psd(upper: &[f64; 21]) -> Result<f64, String> {
+    if upper.iter().any(|v| !v.is_finite()) {
+        return Err("viscosity_voigt_pa_s entries must be finite".into());
+    }
+    for &idx in &VOIGT21_DIAGONAL_INDICES {
+        if upper[idx] < 0.0 {
+            return Err(format!(
+                "diagonal viscosity entry at index {idx} must be >= 0 (got {})",
+                upper[idx]
+            ));
+        }
+    }
+    let scale = upper.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let mut a = [[0.0_f64; 6]; 6];
+    let mut idx = 0usize;
+    for r in 0..6 {
+        for c in r..6 {
+            let v = upper[idx] / scale;
+            a[r][c] = v;
+            a[c][r] = v;
+            idx += 1;
+        }
+    }
+    let mut frob_sq = 0.0_f64;
+    for row in &a {
+        for &v in row {
+            frob_sq += v * v;
+        }
+    }
+    let frob = frob_sq.sqrt();
+    let eps = 1.0e-15 * frob.max(1.0);
+    for _ in 0..100 {
+        let mut max_off = 0.0_f64;
+        for p in 0..6 {
+            for q in (p + 1)..6 {
+                let apq = a[p][q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= eps {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                let app = a[p][p];
+                let aqq = a[q][q];
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for r in 0..6 {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = a[r][p];
+                    let arq = a[r][q];
+                    let vrp = c * arp - s * arq;
+                    let vrq = s * arp + c * arq;
+                    a[r][p] = vrp;
+                    a[p][r] = vrp;
+                    a[r][q] = vrq;
+                    a[q][r] = vrq;
+                }
+            }
+        }
+        if max_off <= eps {
+            break;
+        }
+    }
+    let mut min_eig_scaled = a[0][0];
+    for row in a.iter().skip(1).enumerate() {
+        let diag = row.1[row.0 + 1];
+        if diag < min_eig_scaled {
+            min_eig_scaled = diag;
+        }
+    }
+    let min_eig = min_eig_scaled * scale;
+    if !min_eig_scaled.is_finite() || min_eig_scaled < -1.0e-12 * frob.max(1.0) {
+        return Err(format!(
+            "viscosity_voigt_pa_s must be positive semidefinite (min eigenvalue {min_eig:.6e} < 0)"
+        ));
+    }
+    Ok(min_eig)
+}
+
+/// Resolves Akhiezer `from_fQ` parameters into a 21-entry Voigt viscosity tensor [Pa*s]
+/// via congruence `eta_V = D C_V D`, where `D = diag(sqrt(tau_L) x 3, sqrt(tau_T) x 3)`
+/// and `tau = 1 / (2 * pi * fQ)`.
+pub fn resolve_kelvin_voigt_from_fq(
+    stiffness_6x6: &[[f64; 6]; 6],
+    fq_l: f64,
+    fq_t: f64,
+) -> Result<[f64; 21], String> {
+    if !fq_l.is_finite() || fq_l <= 0.0 {
+        return Err("kelvin_voigt fq_longitudinal_hz must be finite and > 0".into());
+    }
+    if !fq_t.is_finite() || fq_t <= 0.0 {
+        return Err("kelvin_voigt fq_transverse_hz must be finite and > 0".into());
+    }
+    let tau_l = 1.0 / (2.0 * std::f64::consts::PI * fq_l);
+    let tau_t = 1.0 / (2.0 * std::f64::consts::PI * fq_t);
+    let s_l = tau_l.sqrt();
+    let s_t = tau_t.sqrt();
+    let d = [s_l, s_l, s_l, s_t, s_t, s_t];
+    let mut out = [0.0_f64; 21];
+    let mut idx = 0usize;
+    for r in 0..6 {
+        for c in r..6 {
+            let v = stiffness_6x6[r][c] * d[r] * d[c];
+            if !v.is_finite() {
+                return Err(format!(
+                    "resolved kelvin_voigt viscosity entry ({}, {}) is non-finite",
+                    r + 1,
+                    c + 1
+                ));
+            }
+            out[idx] = v;
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn validate_material_mechanical_damping(damping: &MaterialMechanicalDamping) -> Result<(), String> {
+    match damping {
+        MaterialMechanicalDamping::None => Ok(()),
+        MaterialMechanicalDamping::MassProportional { eta_m_per_s } => {
+            if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
+                return Err(
+                    "invalid mechanical_damping.eta_m_per_s: expected a finite non-negative value"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        MaterialMechanicalDamping::KelvinVoigt {
+            viscosity_voigt_pa_s,
+            fq_longitudinal_hz,
+            fq_transverse_hz,
+        } => match (viscosity_voigt_pa_s, fq_longitudinal_hz, fq_transverse_hz) {
+            (Some(visc), None, None) => {
+                validate_voigt21_psd(visc)?;
+                Ok(())
+            }
+            (None, Some(fq_l), Some(fq_t)) => {
+                if !fq_l.is_finite() || *fq_l <= 0.0 {
+                    return Err(
+                        "kelvin_voigt fq_longitudinal_hz must be finite and strictly positive"
+                            .into(),
+                    );
+                }
+                if !fq_t.is_finite() || *fq_t <= 0.0 {
+                    return Err(
+                        "kelvin_voigt fq_transverse_hz must be finite and strictly positive".into(),
+                    );
+                }
+                Ok(())
+            }
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(
+                "kelvin_voigt damping cannot specify both viscosity_voigt_pa_s and fq_longitudinal_hz/fq_transverse_hz"
+                    .into(),
+            ),
+            (None, Some(_), None) | (None, None, Some(_)) => Err(
+                "kelvin_voigt f*Q damping requires both fq_longitudinal_hz and fq_transverse_hz"
+                    .into(),
+            ),
+            (None, None, None) => Err(
+                "kelvin_voigt damping requires either viscosity_voigt_pa_s or both fq_longitudinal_hz and fq_transverse_hz"
+                    .into(),
+            ),
+        },
+        MaterialMechanicalDamping::Rayleigh {
+            alpha_r_per_s,
+            beta_r_s,
+        } => {
+            if !alpha_r_per_s.is_finite() || *alpha_r_per_s < 0.0 {
+                return Err("rayleigh alpha_r_per_s must be finite and >= 0".into());
+            }
+            if !beta_r_s.is_finite() || *beta_r_s < 0.0 {
+                return Err("rayleigh beta_r_s must be finite and >= 0".into());
+            }
+            Ok(())
+        }
+        MaterialMechanicalDamping::Combined {
+            eta_m_per_s,
+            viscosity_voigt_pa_s,
+        } => {
+            if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
+                return Err("combined eta_m_per_s must be finite and >= 0".into());
+            }
+            validate_voigt21_psd(viscosity_voigt_pa_s)?;
+            Ok(())
+        }
+    }
+}
+
+fn approx_eq_mechanics(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0e-9 * a.abs().max(b.abs()) + 1.0e-12
+}
+
+fn crystal_rotations_match(
+    a: Option<[[f64; 3]; 3]>,
+    b: Option<[[f64; 3]; 3]>,
+) -> bool {
+    let mat_eq = |lhs: &[[f64; 3]; 3], rhs: &[[f64; 3]; 3]| {
+        lhs.iter()
+            .flatten()
+            .zip(rhs.iter().flatten())
+            .all(|(x, y)| (x - y).abs() <= SO3_TOLERANCE)
+    };
+    match (a, b) {
+        (None, None) => true,
+        (Some(ra), Some(rb)) => mat_eq(&ra, &rb),
+        (None, Some(r)) | (Some(r), None) => mat_eq(&r, &IDENTITY_3X3),
+    }
+}
+
+fn stiffness_tensors_match(
+    a: &fullmag_ir::StiffnessTensorIR,
+    b: &fullmag_ir::StiffnessTensorIR,
+) -> bool {
+    use fullmag_ir::StiffnessTensorIR;
+    match (a, b) {
+        (
+            StiffnessTensorIR::Isotropic {
+                lambda_pa: l1,
+                mu_pa: m1,
+            },
+            StiffnessTensorIR::Isotropic {
+                lambda_pa: l2,
+                mu_pa: m2,
+            },
+        ) => approx_eq_mechanics(*l1, *l2) && approx_eq_mechanics(*m1, *m2),
+        (
+            StiffnessTensorIR::Cubic {
+                c11_pa: a11,
+                c12_pa: a12,
+                c44_pa: a44,
+            },
+            StiffnessTensorIR::Cubic {
+                c11_pa: b11,
+                c12_pa: b12,
+                c44_pa: b44,
+            },
+        ) => {
+            approx_eq_mechanics(*a11, *b11)
+                && approx_eq_mechanics(*a12, *b12)
+                && approx_eq_mechanics(*a44, *b44)
+        }
+        (
+            StiffnessTensorIR::Hexagonal {
+                c11_pa: a11,
+                c12_pa: a12,
+                c13_pa: a13,
+                c33_pa: a33,
+                c44_pa: a44,
+            },
+            StiffnessTensorIR::Hexagonal {
+                c11_pa: b11,
+                c12_pa: b12,
+                c13_pa: b13,
+                c33_pa: b33,
+                c44_pa: b44,
+            },
+        ) => {
+            approx_eq_mechanics(*a11, *b11)
+                && approx_eq_mechanics(*a12, *b12)
+                && approx_eq_mechanics(*a13, *b13)
+                && approx_eq_mechanics(*a33, *b33)
+                && approx_eq_mechanics(*a44, *b44)
+        }
+        (
+            StiffnessTensorIR::Trigonal3m {
+                c11_pa: a11,
+                c12_pa: a12,
+                c13_pa: a13,
+                c14_pa: a14,
+                c33_pa: a33,
+                c44_pa: a44,
+            },
+            StiffnessTensorIR::Trigonal3m {
+                c11_pa: b11,
+                c12_pa: b12,
+                c13_pa: b13,
+                c14_pa: b14,
+                c33_pa: b33,
+                c44_pa: b44,
+            },
+        ) => {
+            approx_eq_mechanics(*a11, *b11)
+                && approx_eq_mechanics(*a12, *b12)
+                && approx_eq_mechanics(*a13, *b13)
+                && approx_eq_mechanics(*a14, *b14)
+                && approx_eq_mechanics(*a33, *b33)
+                && approx_eq_mechanics(*a44, *b44)
+        }
+        (
+            StiffnessTensorIR::Tetragonal4mmm {
+                c11_pa: a11,
+                c12_pa: a12,
+                c13_pa: a13,
+                c33_pa: a33,
+                c44_pa: a44,
+                c66_pa: a66,
+            },
+            StiffnessTensorIR::Tetragonal4mmm {
+                c11_pa: b11,
+                c12_pa: b12,
+                c13_pa: b13,
+                c33_pa: b33,
+                c44_pa: b44,
+                c66_pa: b66,
+            },
+        ) => {
+            approx_eq_mechanics(*a11, *b11)
+                && approx_eq_mechanics(*a12, *b12)
+                && approx_eq_mechanics(*a13, *b13)
+                && approx_eq_mechanics(*a33, *b33)
+                && approx_eq_mechanics(*a44, *b44)
+                && approx_eq_mechanics(*a66, *b66)
+        }
+        (
+            StiffnessTensorIR::Orthorhombic {
+                c11_pa: a11,
+                c12_pa: a12,
+                c13_pa: a13,
+                c22_pa: a22,
+                c23_pa: a23,
+                c33_pa: a33,
+                c44_pa: a44,
+                c55_pa: a55,
+                c66_pa: a66,
+            },
+            StiffnessTensorIR::Orthorhombic {
+                c11_pa: b11,
+                c12_pa: b12,
+                c13_pa: b13,
+                c22_pa: b22,
+                c23_pa: b23,
+                c33_pa: b33,
+                c44_pa: b44,
+                c55_pa: b55,
+                c66_pa: b66,
+            },
+        ) => {
+            approx_eq_mechanics(*a11, *b11)
+                && approx_eq_mechanics(*a12, *b12)
+                && approx_eq_mechanics(*a13, *b13)
+                && approx_eq_mechanics(*a22, *b22)
+                && approx_eq_mechanics(*a23, *b23)
+                && approx_eq_mechanics(*a33, *b33)
+                && approx_eq_mechanics(*a44, *b44)
+                && approx_eq_mechanics(*a55, *b55)
+                && approx_eq_mechanics(*a66, *b66)
+        }
+        (
+            StiffnessTensorIR::AnisotropicVoigt21 {
+                upper_triangle_pa: a,
+            },
+            StiffnessTensorIR::AnisotropicVoigt21 {
+                upper_triangle_pa: b,
+            },
+        ) => a.iter().zip(b.iter()).all(|(x, y)| approx_eq_mechanics(*x, *y)),
+        _ => false,
+    }
+}
+
+fn mechanical_damping_ir_matches(
+    a: &fullmag_ir::MechanicalDampingIR,
+    b: &fullmag_ir::MechanicalDampingIR,
+) -> bool {
+    use fullmag_ir::MechanicalDampingIR;
+    match (a, b) {
+        (MechanicalDampingIR::None, MechanicalDampingIR::None) => true,
+        (
+            MechanicalDampingIR::None,
+            MechanicalDampingIR::MassProportional { eta_m_per_s },
+        )
+        | (
+            MechanicalDampingIR::MassProportional { eta_m_per_s },
+            MechanicalDampingIR::None,
+        ) => eta_m_per_s.abs() <= 1.0e-12,
+        (
+            MechanicalDampingIR::MassProportional { eta_m_per_s: e1 },
+            MechanicalDampingIR::MassProportional { eta_m_per_s: e2 },
+        ) => approx_eq_mechanics(*e1, *e2),
+        (
+            MechanicalDampingIR::KelvinVoigt {
+                viscosity_voigt_pa_s: v1,
+            },
+            MechanicalDampingIR::KelvinVoigt {
+                viscosity_voigt_pa_s: v2,
+            },
+        ) => v1
+            .iter()
+            .zip(v2.iter())
+            .all(|(x, y)| approx_eq_mechanics(*x, *y)),
+        (
+            MechanicalDampingIR::Rayleigh {
+                alpha_r_per_s: a1,
+                beta_r_s: b1,
+            },
+            MechanicalDampingIR::Rayleigh {
+                alpha_r_per_s: a2,
+                beta_r_s: b2,
+            },
+        ) => approx_eq_mechanics(*a1, *a2) && approx_eq_mechanics(*b1, *b2),
+        (
+            MechanicalDampingIR::Combined {
+                eta_m_per_s: e1,
+                viscosity_voigt_pa_s: v1,
+            },
+            MechanicalDampingIR::Combined {
+                eta_m_per_s: e2,
+                viscosity_voigt_pa_s: v2,
+            },
+        ) => {
+            approx_eq_mechanics(*e1, *e2)
+                && v1
+                    .iter()
+                    .zip(v2.iter())
+                    .all(|(x, y)| approx_eq_mechanics(*x, *y))
+        }
+        _ => false,
+    }
+}
+
+/// Compares material source properties against an `ObjectElasticityModuleIR` across
+/// density, all 7 stiffness symmetries, SO(3) crystal rotation, and all 5 damping models
+/// (including Akhiezer `from_fQ` against materialized Kelvin-Voigt viscosity).
+pub fn elasticity_module_ir_matches(
+    properties: &SceneMaterialSourceProperties,
+    module: &fullmag_ir::ObjectElasticityModuleIR,
+    object_id: &str,
+) -> bool {
+    let Ok(derived) = properties.to_elasticity_module_ir(object_id) else {
+        return false;
+    };
+    approx_eq_mechanics(derived.density_kg_m3, module.density_kg_m3)
+        && stiffness_tensors_match(&derived.stiffness, &module.stiffness)
+        && crystal_rotations_match(derived.crystal_rotation_so3, module.crystal_rotation_so3)
+        && mechanical_damping_ir_matches(&derived.damping, &module.damping)
+}
+
 fn validate_mechanical_properties(properties: &SceneMaterialSourceProperties) -> Result<(), String> {
     let rho = properties
         .density_kg_m3
@@ -387,55 +1362,65 @@ fn validate_mechanical_properties(properties: &SceneMaterialSourceProperties) ->
     if !rho.is_finite() || rho <= 0.0 {
         return Err("invalid density_kg_m3: expected a finite positive value in kg/m^3".into());
     }
-    if let Some(eta) = properties.mechanical_damping_eta_m_per_s {
-        if !eta.is_finite() || eta < 0.0 {
-            return Err(
-                "invalid mechanical_damping_eta_m_per_s: expected a finite non-negative value"
-                    .into(),
-            );
-        }
-    }
     let symmetry = properties
         .elastic_symmetry
         .ok_or_else(|| "mechanical material requires elastic_symmetry".to_string())?;
-    let reject_fields = |fields: &[(&str, bool)], sym_label: &str| -> Result<(), String> {
-        for (name, present) in fields {
-            if *present {
-                return Err(format!(
-                    "elastic_symmetry '{sym_label}' forbids extraneous stiffness field '{name}'"
-                ));
-            }
-        }
-        Ok(())
-    };
-    match symmetry {
+    let all_stiffness = [
+        ("youngs_modulus_pa", properties.youngs_modulus_pa.is_some()),
+        ("poissons_ratio", properties.poissons_ratio.is_some()),
+        ("c11_pa", properties.c11_pa.is_some()),
+        ("c12_pa", properties.c12_pa.is_some()),
+        ("c44_pa", properties.c44_pa.is_some()),
+        ("c13_pa", properties.c13_pa.is_some()),
+        ("c33_pa", properties.c33_pa.is_some()),
+        ("c14_pa", properties.c14_pa.is_some()),
+        ("c22_pa", properties.c22_pa.is_some()),
+        ("c23_pa", properties.c23_pa.is_some()),
+        ("c55_pa", properties.c55_pa.is_some()),
+        ("c66_pa", properties.c66_pa.is_some()),
+        ("voigt_21_pa", properties.voigt_21_pa.is_some()),
+    ];
+    let (sym_label, allowed): (&str, &[&str]) = match symmetry {
         MaterialElasticSymmetry::Isotropic => {
-            reject_fields(
-                &[
-                    ("c11_pa", properties.c11_pa.is_some()),
-                    ("c12_pa", properties.c12_pa.is_some()),
-                    ("c44_pa", properties.c44_pa.is_some()),
-                    ("c13_pa", properties.c13_pa.is_some()),
-                    ("c33_pa", properties.c33_pa.is_some()),
-                    ("c14_pa", properties.c14_pa.is_some()),
-                ],
-                "isotropic",
-            )?;
-            let e = properties
-                .youngs_modulus_pa
-                .ok_or_else(|| "isotropic elasticity requires youngs_modulus_pa".to_string())?;
-            let nu = properties
-                .poissons_ratio
-                .ok_or_else(|| "isotropic elasticity requires poissons_ratio".to_string())?;
-            if !e.is_finite() || e <= 0.0 {
-                return Err("isotropic elasticity requires finite youngs_modulus_pa > 0".into());
-            }
-            if !nu.is_finite() || nu <= -1.0 || nu >= 0.5 {
-                return Err(
-                    "isotropic elasticity requires finite poissons_ratio strictly in (-1, 0.5)"
-                        .into(),
-                );
-            }
+            ("isotropic", &["youngs_modulus_pa", "poissons_ratio"])
+        }
+        MaterialElasticSymmetry::Cubic => ("cubic", &["c11_pa", "c12_pa", "c44_pa"]),
+        MaterialElasticSymmetry::Hexagonal => (
+            "hexagonal",
+            &["c11_pa", "c12_pa", "c13_pa", "c33_pa", "c44_pa"],
+        ),
+        MaterialElasticSymmetry::Trigonal3m => (
+            "trigonal_3m",
+            &["c11_pa", "c12_pa", "c13_pa", "c14_pa", "c33_pa", "c44_pa"],
+        ),
+        MaterialElasticSymmetry::Tetragonal4mmm => (
+            "tetragonal_4mmm",
+            &["c11_pa", "c12_pa", "c13_pa", "c33_pa", "c44_pa", "c66_pa"],
+        ),
+        MaterialElasticSymmetry::Orthorhombic => (
+            "orthorhombic",
+            &[
+                "c11_pa", "c12_pa", "c13_pa", "c22_pa", "c23_pa", "c33_pa", "c44_pa", "c55_pa",
+                "c66_pa",
+            ],
+        ),
+        MaterialElasticSymmetry::Anisotropic => ("anisotropic", &["voigt_21_pa"]),
+    };
+    for (name, present) in all_stiffness {
+        if present && !allowed.contains(&name) {
+            return Err(format!(
+                "elastic_symmetry '{sym_label}' forbids extraneous stiffness field '{name}'"
+            ));
+        }
+    }
+
+    let matrix = properties.voigt_matrix_6x6()?;
+    // Exact boundary algebraic checks for closed-form symmetries so exact-zero boundaries
+    // cannot slip past FP64 sqrt rounding, followed by the authoritative 6x6 Cholesky gate.
+    let algebraic_failure: Option<&'static str> = match symmetry {
+        MaterialElasticSymmetry::Isotropic => {
+            let e = properties.youngs_modulus_pa.unwrap_or_default();
+            let nu = properties.poissons_ratio.unwrap_or_default();
             let mu_pa = e / (2.0 * (1.0 + nu));
             let lambda_pa = (e * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu));
             if !mu_pa.is_finite()
@@ -443,117 +1428,47 @@ fn validate_mechanical_properties(properties: &SceneMaterialSourceProperties) ->
                 || mu_pa <= 0.0
                 || 3.0 * lambda_pa + 2.0 * mu_pa <= 0.0
             {
-                return Err(
-                    "isotropic moduli fail Born stability (mu > 0 and 3*lambda + 2*mu > 0)".into(),
-                );
+                Some("isotropic moduli fail Born stability (mu > 0 and 3*lambda + 2*mu > 0)")
+            } else {
+                None
             }
         }
         MaterialElasticSymmetry::Cubic => {
-            reject_fields(
-                &[
-                    ("youngs_modulus_pa", properties.youngs_modulus_pa.is_some()),
-                    ("poissons_ratio", properties.poissons_ratio.is_some()),
-                    ("c13_pa", properties.c13_pa.is_some()),
-                    ("c33_pa", properties.c33_pa.is_some()),
-                    ("c14_pa", properties.c14_pa.is_some()),
-                ],
-                "cubic",
-            )?;
-            let c11 = properties
-                .c11_pa
-                .ok_or_else(|| "cubic elasticity requires c11_pa".to_string())?;
-            let c12 = properties
-                .c12_pa
-                .ok_or_else(|| "cubic elasticity requires c12_pa".to_string())?;
-            let c44 = properties
-                .c44_pa
-                .ok_or_else(|| "cubic elasticity requires c44_pa".to_string())?;
-            if ![c11, c12, c44].iter().all(|v| v.is_finite()) {
-                return Err("cubic elastic moduli must be finite".into());
-            }
-            if c11 <= 0.0
-                || c44 <= 0.0
-                || c11 <= c12.abs()
-                || (c11 - c12) <= 0.0
-                || c11 + 2.0 * c12 <= 0.0
-            {
-                return Err(
-                    "cubic moduli fail Born stability (c11 - c12 > 0, c11 + 2*c12 > 0, c44 > 0)"
-                        .into(),
-                );
+            let c11 = properties.c11_pa.unwrap_or_default();
+            let c12 = properties.c12_pa.unwrap_or_default();
+            let c44 = properties.c44_pa.unwrap_or_default();
+            if c11 <= 0.0 || c44 <= 0.0 || c11 <= c12.abs() || c11 + 2.0 * c12 <= 0.0 {
+                Some("cubic moduli fail Born stability (c11 - c12 > 0, c11 + 2*c12 > 0, c44 > 0)")
+            } else {
+                None
             }
         }
         MaterialElasticSymmetry::Hexagonal => {
-            reject_fields(
-                &[
-                    ("youngs_modulus_pa", properties.youngs_modulus_pa.is_some()),
-                    ("poissons_ratio", properties.poissons_ratio.is_some()),
-                    ("c14_pa", properties.c14_pa.is_some()),
-                ],
-                "hexagonal",
-            )?;
-            let c11 = properties
-                .c11_pa
-                .ok_or_else(|| "hexagonal elasticity requires c11_pa".to_string())?;
-            let c12 = properties
-                .c12_pa
-                .ok_or_else(|| "hexagonal elasticity requires c12_pa".to_string())?;
-            let c13 = properties
-                .c13_pa
-                .ok_or_else(|| "hexagonal elasticity requires c13_pa".to_string())?;
-            let c33 = properties
-                .c33_pa
-                .ok_or_else(|| "hexagonal elasticity requires c33_pa".to_string())?;
-            let c44 = properties
-                .c44_pa
-                .ok_or_else(|| "hexagonal elasticity requires c44_pa".to_string())?;
-            if ![c11, c12, c13, c33, c44].iter().all(|v| v.is_finite()) {
-                return Err("hexagonal elastic moduli must be finite".into());
-            }
+            let c11 = properties.c11_pa.unwrap_or_default();
+            let c12 = properties.c12_pa.unwrap_or_default();
+            let c13 = properties.c13_pa.unwrap_or_default();
+            let c33 = properties.c33_pa.unwrap_or_default();
+            let c44 = properties.c44_pa.unwrap_or_default();
             if c11 <= 0.0
                 || c33 <= 0.0
                 || c44 <= 0.0
                 || c11 <= c12.abs()
                 || (c11 + c12) * c33 <= 2.0 * c13 * c13
             {
-                return Err(
-                    "hexagonal moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, c33 > 0, c44 > 0)"
-                        .into(),
-                );
+                Some(
+                    "hexagonal moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, c33 > 0, c44 > 0)",
+                )
+            } else {
+                None
             }
         }
         MaterialElasticSymmetry::Trigonal3m => {
-            reject_fields(
-                &[
-                    ("youngs_modulus_pa", properties.youngs_modulus_pa.is_some()),
-                    ("poissons_ratio", properties.poissons_ratio.is_some()),
-                ],
-                "trigonal_3m",
-            )?;
-            let c11 = properties
-                .c11_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c11_pa".to_string())?;
-            let c12 = properties
-                .c12_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c12_pa".to_string())?;
-            let c13 = properties
-                .c13_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c13_pa".to_string())?;
-            let c14 = properties
-                .c14_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c14_pa".to_string())?;
-            let c33 = properties
-                .c33_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c33_pa".to_string())?;
-            let c44 = properties
-                .c44_pa
-                .ok_or_else(|| "trigonal_3m elasticity requires c44_pa".to_string())?;
-            if ![c11, c12, c13, c14, c33, c44]
-                .iter()
-                .all(|v| v.is_finite())
-            {
-                return Err("trigonal_3m elastic moduli must be finite".into());
-            }
+            let c11 = properties.c11_pa.unwrap_or_default();
+            let c12 = properties.c12_pa.unwrap_or_default();
+            let c13 = properties.c13_pa.unwrap_or_default();
+            let c14 = properties.c14_pa.unwrap_or_default();
+            let c33 = properties.c33_pa.unwrap_or_default();
+            let c44 = properties.c44_pa.unwrap_or_default();
             if c11 <= 0.0
                 || c33 <= 0.0
                 || c44 <= 0.0
@@ -561,13 +1476,83 @@ fn validate_mechanical_properties(properties: &SceneMaterialSourceProperties) ->
                 || (c11 + c12) * c33 <= 2.0 * c13 * c13
                 || (c11 - c12) * c44 <= 2.0 * c14 * c14
             {
-                return Err(
-                    "trigonal_3m moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, (c11 - c12)*c44 > 2*c14^2, c33 > 0, c44 > 0)"
-                        .into(),
-                );
+                Some(
+                    "trigonal_3m moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, (c11 - c12)*c44 > 2*c14^2, c33 > 0, c44 > 0)",
+                )
+            } else {
+                None
             }
         }
+        MaterialElasticSymmetry::Tetragonal4mmm => {
+            let c11 = properties.c11_pa.unwrap_or_default();
+            let c12 = properties.c12_pa.unwrap_or_default();
+            let c13 = properties.c13_pa.unwrap_or_default();
+            let c33 = properties.c33_pa.unwrap_or_default();
+            let c44 = properties.c44_pa.unwrap_or_default();
+            let c66 = properties.c66_pa.unwrap_or_default();
+            if c11 <= 0.0
+                || c33 <= 0.0
+                || c44 <= 0.0
+                || c66 <= 0.0
+                || c11 <= c12.abs()
+                || (c11 + c12) * c33 <= 2.0 * c13 * c13
+            {
+                Some(
+                    "tetragonal_4mmm moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, c33 > 0, c44 > 0, c66 > 0)",
+                )
+            } else {
+                None
+            }
+        }
+        MaterialElasticSymmetry::Orthorhombic | MaterialElasticSymmetry::Anisotropic => None,
+    };
+
+    match (algebraic_failure, validate_voigt6x6_cholesky_spd(&matrix)) {
+        (Some(summary), Err(cholesky_err)) => return Err(format!("{summary}: {cholesky_err}")),
+        (Some(summary), Ok(_)) => return Err(summary.into()),
+        (None, Err(cholesky_err)) => {
+            let prefix = match symmetry {
+                MaterialElasticSymmetry::Isotropic => {
+                    "isotropic moduli fail Born stability (mu > 0 and 3*lambda + 2*mu > 0)"
+                }
+                MaterialElasticSymmetry::Cubic => {
+                    "cubic moduli fail Born stability (c11 - c12 > 0, c11 + 2*c12 > 0, c44 > 0)"
+                }
+                MaterialElasticSymmetry::Hexagonal => {
+                    "hexagonal moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, c33 > 0, c44 > 0)"
+                }
+                MaterialElasticSymmetry::Trigonal3m => {
+                    "trigonal_3m moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, (c11 - c12)*c44 > 2*c14^2, c33 > 0, c44 > 0)"
+                }
+                MaterialElasticSymmetry::Tetragonal4mmm => {
+                    "tetragonal_4mmm moduli fail Born stability (c11 > |c12|, (c11 + c12)*c33 > 2*c13^2, c33 > 0, c44 > 0, c66 > 0)"
+                }
+                MaterialElasticSymmetry::Orthorhombic => "orthorhombic moduli fail Born stability",
+                MaterialElasticSymmetry::Anisotropic => {
+                    "anisotropic voigt_21_pa fails Born stability"
+                }
+            };
+            return Err(format!("{prefix}: {cholesky_err}"));
+        }
+        (None, Ok(_)) => {}
     }
+
+    if let Some(rot) = properties.crystal_rotation_so3 {
+        validate_crystal_rotation_so3(&rot)?;
+    }
+
+    let resolved_damping = properties.resolve_mechanical_damping()?;
+    if let MaterialMechanicalDamping::KelvinVoigt {
+        viscosity_voigt_pa_s: None,
+        fq_longitudinal_hz: Some(fq_l),
+        fq_transverse_hz: Some(fq_t),
+    } = resolved_damping
+    {
+        // Verify congruence materialization produces finite PSD viscosity entries.
+        let visc = resolve_kelvin_voigt_from_fq(&matrix, fq_l, fq_t)?;
+        validate_voigt21_psd(&visc)?;
+    }
+
     Ok(())
 }
 
@@ -1345,5 +2330,630 @@ mod tests {
             }),
         };
         assert!(validate_material_source(&source).is_ok());
+    }
+
+    fn miller_111_rotation() -> [[f64; 3]; 3] {
+        let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
+        let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
+        let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+        // x = (1, -1, 0)/sqrt(2), z = (1, 1, 1)/sqrt(3), y = z x x = (1, 1, -2)/sqrt(6)
+        [
+            [inv_sqrt2, -inv_sqrt2, 0.0],
+            [inv_sqrt6, inv_sqrt6, -2.0 * inv_sqrt6],
+            [inv_sqrt3, inv_sqrt3, inv_sqrt3],
+        ]
+    }
+
+    fn pack_voigt6x6_upper(mat: &[[f64; 6]; 6]) -> [f64; 21] {
+        let mut out = [0.0_f64; 21];
+        let mut idx = 0;
+        for r in 0..6 {
+            for c in r..6 {
+                out[idx] = mat[r][c];
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn symmetry_aliases_deserialize_and_serialize_canonically() {
+        for (wire, expected, canonical) in [
+            ("trigonal3m", MaterialElasticSymmetry::Trigonal3m, "trigonal_3m"),
+            ("trigonal_3m", MaterialElasticSymmetry::Trigonal3m, "trigonal_3m"),
+            (
+                "tetragonal4mmm",
+                MaterialElasticSymmetry::Tetragonal4mmm,
+                "tetragonal_4mmm",
+            ),
+            (
+                "tetragonal_4mmm",
+                MaterialElasticSymmetry::Tetragonal4mmm,
+                "tetragonal_4mmm",
+            ),
+            (
+                "orthorhombic",
+                MaterialElasticSymmetry::Orthorhombic,
+                "orthorhombic",
+            ),
+            ("anisotropic", MaterialElasticSymmetry::Anisotropic, "anisotropic"),
+            (
+                "anisotropic_voigt21",
+                MaterialElasticSymmetry::Anisotropic,
+                "anisotropic",
+            ),
+            (
+                "anisotropic_voigt_21",
+                MaterialElasticSymmetry::Anisotropic,
+                "anisotropic",
+            ),
+            (
+                "general_anisotropic",
+                MaterialElasticSymmetry::Anisotropic,
+                "anisotropic",
+            ),
+        ] {
+            let parsed: MaterialElasticSymmetry = serde_json::from_value(json!(wire)).unwrap();
+            assert_eq!(parsed, expected, "alias {wire}");
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(canonical));
+        }
+    }
+
+    #[test]
+    fn cholesky_born_stability_covers_tetragonal_orthorhombic_and_anisotropic_boundaries() {
+        // 5. Tetragonal 4/mmm (e.g. rutile TiO2-like constants)
+        let tet_ok = SceneMaterialSourceProperties {
+            density_kg_m3: Some(4250.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Tetragonal4mmm),
+            c11_pa: Some(268.0e9),
+            c12_pa: Some(175.0e9),
+            c13_pa: Some(147.0e9),
+            c33_pa: Some(484.0e9),
+            c44_pa: Some(124.0e9),
+            c66_pa: Some(190.0e9),
+            ..Default::default()
+        };
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &tet_ok, true)
+                .is_ok()
+        );
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &tet_ok, "rutile")
+            .unwrap();
+
+        let mut tet_bad_c66 = tet_ok.clone();
+        tet_bad_c66.c66_pa = Some(0.0);
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &tet_bad_c66, false)
+                .is_err()
+        );
+
+        let mut tet_bad_c13 = tet_ok.clone();
+        tet_bad_c13.c13_pa = Some(330.0e9); // 2*330^2 = 217800 > (268+175)*484 = 214412
+        let err = validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &tet_bad_c13,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("(c11 + c12)*c33 > 2*c13^2"), "{err}");
+
+        let mut tet_extra = tet_ok;
+        tet_extra.c55_pa = Some(100.0e9);
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &tet_extra, false)
+                .is_err()
+        );
+
+        // 6. Orthorhombic: positive diagonals & 2x2 minors, but negative 3x3 determinant caught by Cholesky!
+        let ortho_ok = SceneMaterialSourceProperties {
+            density_kg_m3: Some(3200.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Orthorhombic),
+            c11_pa: Some(220.0e9),
+            c12_pa: Some(60.0e9),
+            c13_pa: Some(50.0e9),
+            c22_pa: Some(200.0e9),
+            c23_pa: Some(55.0e9),
+            c33_pa: Some(240.0e9),
+            c44_pa: Some(70.0e9),
+            c55_pa: Some(65.0e9),
+            c66_pa: Some(80.0e9),
+            ..Default::default()
+        };
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &ortho_ok, true)
+                .is_ok()
+        );
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &ortho_ok, "ortho")
+            .unwrap();
+
+        // Construct orthorhombic tensor with C11=100, C22=100, C33=100, C12=70, C13=70, C23=-70:
+        // All diagonals > 0, all 2x2 minors = 10000 - 4900 = 5100 > 0,
+        // but 3x3 det = 100*(10000-4900) - 70*(7000+4900) + 70*(-4900-7000) = 510000 - 1666000 < 0!
+        let ortho_bad_det3 = SceneMaterialSourceProperties {
+            density_kg_m3: Some(3200.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Orthorhombic),
+            c11_pa: Some(100.0e9),
+            c12_pa: Some(70.0e9),
+            c13_pa: Some(70.0e9),
+            c22_pa: Some(100.0e9),
+            c23_pa: Some(-70.0e9),
+            c33_pa: Some(100.0e9),
+            c44_pa: Some(40.0e9),
+            c55_pa: Some(45.0e9),
+            c66_pa: Some(50.0e9),
+            ..Default::default()
+        };
+        let err = validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &ortho_bad_det3,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("Cholesky pivot 3"), "{err}");
+
+        // 7. General Anisotropic (21-entry Voigt upper triangle): SPD quartz/LiNbO3-like passes;
+        //    perturbing off-diagonal to break SPD fails at exact pivot.
+        let mut aniso_mat = yz_linbo3_props().voigt_matrix_6x6().unwrap();
+        // Add small general anisotropic coupling (C15, C26) keeping SPD.
+        aniso_mat[0][4] = 3.0e9;
+        aniso_mat[4][0] = 3.0e9;
+        aniso_mat[1][5] = -2.5e9;
+        aniso_mat[5][1] = -2.5e9;
+        let aniso_ok = SceneMaterialSourceProperties {
+            density_kg_m3: Some(4647.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Anisotropic),
+            voigt_21_pa: Some(pack_voigt6x6_upper(&aniso_mat)),
+            ..Default::default()
+        };
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &aniso_ok, true)
+                .is_ok()
+        );
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &aniso_ok, "aniso")
+            .unwrap();
+
+        // Break pivot 6 by making C56 huge.
+        let mut aniso_bad_mat = aniso_mat;
+        aniso_bad_mat[4][5] = 80.0e9;
+        aniso_bad_mat[5][4] = 80.0e9;
+        let aniso_bad = SceneMaterialSourceProperties {
+            density_kg_m3: Some(4647.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Anisotropic),
+            voigt_21_pa: Some(pack_voigt6x6_upper(&aniso_bad_mat)),
+            ..Default::default()
+        };
+        let err = validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &aniso_bad,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("Cholesky pivot 6"), "{err}");
+
+        // Anisotropic forbids scalar stiffness keys.
+        let mut aniso_extra = aniso_ok;
+        aniso_extra.c11_pa = Some(203.0e9);
+        assert!(
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &aniso_extra, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_crystal_rotation_so3_precision_and_improper_rejections() {
+        assert!(validate_crystal_rotation_so3(&IDENTITY_3X3).is_ok());
+        assert!(validate_crystal_rotation_so3(&miller_111_rotation()).is_ok());
+
+        // Reflection det = -1 fails.
+        let reflection = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(validate_crystal_rotation_so3(&reflection).is_err());
+
+        // Orthogonality error 2e-12 > 1e-12 fails.
+        let slightly_non_ortho = [
+            [1.0 + 1.5e-12, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        assert!(validate_crystal_rotation_so3(&slightly_non_ortho).is_err());
+
+        // Non-finite fails.
+        let nan_mat = [[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(validate_crystal_rotation_so3(&nan_mat).is_err());
+        let inf_mat = [[f64::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(validate_crystal_rotation_so3(&inf_mat).is_err());
+
+        // Flows cleanly into ObjectElasticityModuleIR and passes fullmag-ir validation.
+        let mut props = yz_linbo3_props();
+        props.crystal_rotation_so3 = Some(miller_111_rotation());
+        let ir = props.to_elasticity_module_ir("wafer").unwrap();
+        assert_eq!(ir.crystal_rotation_so3, Some(miller_111_rotation()));
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &props, "wafer")
+            .unwrap();
+    }
+
+    #[test]
+    fn validates_all_five_damping_models_fq_congruence_psd_and_legacy_coexistence() {
+        let base_cubic = SceneMaterialSourceProperties {
+            density_kg_m3: Some(7080.0),
+            elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+            c11_pa: Some(285.7e9),
+            c12_pa: Some(114.9e9),
+            c44_pa: Some(90.2e9),
+            ..Default::default()
+        };
+
+        // 1. None
+        let ir_none = base_cubic.to_elasticity_module_ir("ggg").unwrap();
+        assert_eq!(ir_none.damping, fullmag_ir::MechanicalDampingIR::None);
+
+        // 2. Legacy scalar eta_m preserved
+        let mut legacy = base_cubic.clone();
+        legacy.mechanical_damping_eta_m_per_s = Some(2500.0);
+        let ir_legacy = legacy.to_elasticity_module_ir("ggg").unwrap();
+        assert_eq!(
+            ir_legacy.damping,
+            fullmag_ir::MechanicalDampingIR::MassProportional {
+                eta_m_per_s: 2500.0
+            }
+        );
+
+        // Consistent pair (eta_m + matching MassProportional) accepted; (0.0 + None) accepted.
+        let mut consistent_mp = legacy.clone();
+        consistent_mp.mechanical_damping = Some(MaterialMechanicalDamping::MassProportional {
+            eta_m_per_s: 2500.0,
+        });
+        assert!(validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &consistent_mp,
+            false
+        )
+        .is_ok());
+
+        let mut consistent_zero = base_cubic.clone();
+        consistent_zero.mechanical_damping_eta_m_per_s = Some(0.0);
+        consistent_zero.mechanical_damping = Some(MaterialMechanicalDamping::None);
+        assert!(validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &consistent_zero,
+            false
+        )
+        .is_ok());
+
+        // Conflicting pair rejected with exact contract error message.
+        let mut conflicting = legacy.clone();
+        conflicting.mechanical_damping = Some(MaterialMechanicalDamping::Rayleigh {
+            alpha_r_per_s: 100.0,
+            beta_r_s: 1.0e-12,
+        });
+        let err = validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &conflicting,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "conflicting mechanical_damping and mechanical_damping_eta_m_per_s; specify only one"
+        );
+
+        // 3a. Kelvin-Voigt from_fQ matches exact D C_V D congruence to <= 1e-14 relative error.
+        let mut kv_fq = base_cubic.clone();
+        let fq_l = 1.0e13_f64;
+        let fq_t = 5.0e12_f64;
+        kv_fq.mechanical_damping = Some(MaterialMechanicalDamping::KelvinVoigt {
+            viscosity_voigt_pa_s: None,
+            fq_longitudinal_hz: Some(fq_l),
+            fq_transverse_hz: Some(fq_t),
+        });
+        let ir_kv_fq = kv_fq.to_elasticity_module_ir("ggg").unwrap();
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &kv_fq, "ggg").unwrap();
+        let tau_l = 1.0 / (2.0 * std::f64::consts::PI * fq_l);
+        let tau_t = 1.0 / (2.0 * std::f64::consts::PI * fq_t);
+        match ir_kv_fq.damping {
+            fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                viscosity_voigt_pa_s,
+            } => {
+                let expected_c11 = 285.7e9 * tau_l;
+                let expected_c12 = 114.9e9 * tau_l;
+                let expected_c44 = 90.2e9 * tau_t;
+                assert!((viscosity_voigt_pa_s[0] - expected_c11).abs() / expected_c11 <= 1e-14);
+                assert!((viscosity_voigt_pa_s[1] - expected_c12).abs() / expected_c12 <= 1e-14);
+                assert!((viscosity_voigt_pa_s[15] - expected_c44).abs() / expected_c44 <= 1e-14);
+                assert!(elasticity_module_ir_matches(&kv_fq, &ir_kv_fq, "ggg"));
+            }
+            other => panic!("expected KelvinVoigt IR, got {other:?}"),
+        }
+
+        // 3b. Kelvin-Voigt strict XOR violations rejected.
+        let mut kv_both = base_cubic.clone();
+        kv_both.mechanical_damping = Some(MaterialMechanicalDamping::KelvinVoigt {
+            viscosity_voigt_pa_s: Some([0.0; 21]),
+            fq_longitudinal_hz: Some(1e13),
+            fq_transverse_hz: Some(5e12),
+        });
+        assert!(validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &kv_both,
+            false
+        )
+        .is_err());
+
+        let mut kv_half = base_cubic.clone();
+        kv_half.mechanical_damping = Some(MaterialMechanicalDamping::KelvinVoigt {
+            viscosity_voigt_pa_s: None,
+            fq_longitudinal_hz: Some(1e13),
+            fq_transverse_hz: None,
+        });
+        assert!(validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &kv_half,
+            false
+        )
+        .is_err());
+
+        // Non-PSD viscosity rejected.
+        let mut bad_visc = [0.0; 21];
+        bad_visc[0] = 1.0e-3;
+        bad_visc[6] = 1.0e-3;
+        bad_visc[1] = 2.0e-3; // off-diagonal > diagonal => negative eigenvalue!
+        let mut kv_non_psd = base_cubic.clone();
+        kv_non_psd.mechanical_damping = Some(MaterialMechanicalDamping::KelvinVoigt {
+            viscosity_voigt_pa_s: Some(bad_visc),
+            fq_longitudinal_hz: None,
+            fq_transverse_hz: None,
+        });
+        assert!(validate_material_properties_for_class(
+            MaterialClass::ElasticSolid,
+            &kv_non_psd,
+            false
+        )
+        .is_err());
+
+        // 4. Rayleigh
+        let mut rayleigh = base_cubic.clone();
+        rayleigh.mechanical_damping = Some(MaterialMechanicalDamping::Rayleigh {
+            alpha_r_per_s: 120.0,
+            beta_r_s: 2.5e-12,
+        });
+        let ir_rayleigh = rayleigh.to_elasticity_module_ir("ggg").unwrap();
+        assert_eq!(
+            ir_rayleigh.damping,
+            fullmag_ir::MechanicalDampingIR::Rayleigh {
+                alpha_r_per_s: 120.0,
+                beta_r_s: 2.5e-12,
+            }
+        );
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &rayleigh, "ggg")
+            .unwrap();
+
+        // 5. Combined
+        let mut psd_visc = [0.0; 21];
+        for idx in VOIGT21_DIAGONAL_INDICES {
+            psd_visc[idx] = 1.5e-3;
+        }
+        let mut combined = base_cubic;
+        combined.mechanical_damping = Some(MaterialMechanicalDamping::Combined {
+            eta_m_per_s: 500.0,
+            viscosity_voigt_pa_s: psd_visc,
+        });
+        let ir_combined = combined.to_elasticity_module_ir("ggg").unwrap();
+        assert_eq!(
+            ir_combined.damping,
+            fullmag_ir::MechanicalDampingIR::Combined {
+                eta_m_per_s: 500.0,
+                viscosity_voigt_pa_s: psd_visc,
+            }
+        );
+        validate_material_mechanics_against_ir(MaterialClass::ElasticSolid, &combined, "ggg")
+            .unwrap();
+    }
+
+    #[test]
+    fn ferromagnet_rejects_all_seven_new_mechanical_fields() {
+        let base_ferro = SceneMaterialSourceProperties {
+            ms: Some(800_000.0),
+            aex: Some(1.3e-11),
+            alpha: Some(0.01),
+            ..Default::default()
+        };
+        let mut cases: Vec<(&str, SceneMaterialSourceProperties)> = Vec::new();
+        let mut p = base_ferro.clone();
+        p.c22_pa = Some(200.0e9);
+        cases.push(("c22_pa", p));
+        let mut p = base_ferro.clone();
+        p.c23_pa = Some(55.0e9);
+        cases.push(("c23_pa", p));
+        let mut p = base_ferro.clone();
+        p.c55_pa = Some(65.0e9);
+        cases.push(("c55_pa", p));
+        let mut p = base_ferro.clone();
+        p.c66_pa = Some(80.0e9);
+        cases.push(("c66_pa", p));
+        let mut p = base_ferro.clone();
+        p.voigt_21_pa = Some([0.0; 21]);
+        cases.push(("voigt_21_pa", p));
+        let mut p = base_ferro.clone();
+        p.crystal_rotation_so3 = Some(IDENTITY_3X3);
+        cases.push(("crystal_rotation_so3", p));
+        let mut p = base_ferro;
+        p.mechanical_damping = Some(MaterialMechanicalDamping::Rayleigh {
+            alpha_r_per_s: 10.0,
+            beta_r_s: 1e-12,
+        });
+        cases.push(("mechanical_damping", p));
+
+        for (label, props) in cases {
+            assert!(props.has_mechanical_fields(), "{label} should be mechanical");
+            assert!(
+                validate_material_properties_for_class(MaterialClass::Ferromagnet, &props, false)
+                    .is_err(),
+                "ferromagnet must reject {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_builder_material_state_apply_elasticity_module_ir_round_trips_all_symmetries_so3_and_damping()
+    {
+        let aniso_upper = pack_voigt6x6_upper(&yz_linbo3_props().voigt_matrix_6x6().unwrap());
+        let mut kv_visc = [0.0; 21];
+        for idx in VOIGT21_DIAGONAL_INDICES {
+            kv_visc[idx] = 2.0e-3;
+        }
+        let rot = miller_111_rotation();
+
+        let modules = vec![
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m0".into(),
+                object_id: "o0".into(),
+                density_kg_m3: 2200.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Isotropic {
+                    lambda_pa: 16.0e9,
+                    mu_pa: 31.0e9,
+                },
+                crystal_rotation_so3: None,
+                damping: fullmag_ir::MechanicalDampingIR::None,
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m1".into(),
+                object_id: "o1".into(),
+                density_kg_m3: 7080.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Cubic {
+                    c11_pa: 285.7e9,
+                    c12_pa: 114.9e9,
+                    c44_pa: 90.2e9,
+                },
+                crystal_rotation_so3: Some(rot),
+                damping: fullmag_ir::MechanicalDampingIR::MassProportional {
+                    eta_m_per_s: 2500.0,
+                },
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m2".into(),
+                object_id: "o2".into(),
+                density_kg_m3: 8900.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Hexagonal {
+                    c11_pa: 307.0e9,
+                    c12_pa: 165.0e9,
+                    c13_pa: 103.0e9,
+                    c33_pa: 358.0e9,
+                    c44_pa: 75.5e9,
+                },
+                crystal_rotation_so3: None,
+                damping: fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                    viscosity_voigt_pa_s: kv_visc,
+                },
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m3".into(),
+                object_id: "o3".into(),
+                density_kg_m3: 4647.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Trigonal3m {
+                    c11_pa: 203.0e9,
+                    c12_pa: 53.0e9,
+                    c13_pa: 75.0e9,
+                    c14_pa: 9.0e9,
+                    c33_pa: 245.0e9,
+                    c44_pa: 60.0e9,
+                },
+                crystal_rotation_so3: Some(rot),
+                damping: fullmag_ir::MechanicalDampingIR::Rayleigh {
+                    alpha_r_per_s: 50.0,
+                    beta_r_s: 1.5e-12,
+                },
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m4".into(),
+                object_id: "o4".into(),
+                density_kg_m3: 4250.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Tetragonal4mmm {
+                    c11_pa: 268.0e9,
+                    c12_pa: 175.0e9,
+                    c13_pa: 147.0e9,
+                    c33_pa: 484.0e9,
+                    c44_pa: 124.0e9,
+                    c66_pa: 190.0e9,
+                },
+                crystal_rotation_so3: Some(rot),
+                damping: fullmag_ir::MechanicalDampingIR::Combined {
+                    eta_m_per_s: 400.0,
+                    viscosity_voigt_pa_s: kv_visc,
+                },
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m5".into(),
+                object_id: "o5".into(),
+                density_kg_m3: 3200.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::Orthorhombic {
+                    c11_pa: 220.0e9,
+                    c12_pa: 60.0e9,
+                    c13_pa: 50.0e9,
+                    c22_pa: 200.0e9,
+                    c23_pa: 55.0e9,
+                    c33_pa: 240.0e9,
+                    c44_pa: 70.0e9,
+                    c55_pa: 65.0e9,
+                    c66_pa: 80.0e9,
+                },
+                crystal_rotation_so3: None,
+                damping: fullmag_ir::MechanicalDampingIR::None,
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+            fullmag_ir::ObjectElasticityModuleIR {
+                id: "m6".into(),
+                object_id: "o6".into(),
+                density_kg_m3: 4647.0,
+                stiffness: fullmag_ir::StiffnessTensorIR::AnisotropicVoigt21 {
+                    upper_triangle_pa: aniso_upper,
+                },
+                crystal_rotation_so3: Some(rot),
+                damping: fullmag_ir::MechanicalDampingIR::Rayleigh {
+                    alpha_r_per_s: 10.0,
+                    beta_r_s: 2.0e-12,
+                },
+                absorbing_boundary: None,
+                thermal_bath_enabled: false,
+            },
+        ];
+
+        // Reuse one state across all modules to also verify stale stiffness/damping fields are cleared.
+        let mut state = crate::ScriptBuilderMaterialState::default();
+        for module in &modules {
+            state.apply_elasticity_module_ir(module);
+            let source_props = state.to_source_properties();
+            validate_material_properties_for_class(MaterialClass::ElasticSolid, &source_props, true)
+                .unwrap_or_else(|e| panic!("module {} failed validation: {e}", module.id));
+            assert!(
+                elasticity_module_ir_matches(&source_props, module, &module.object_id),
+                "round-trip mismatch for {}",
+                module.id
+            );
+            // Verify canonical damping serialization rule (MassProportional -> eta_m only, others -> mechanical_damping only).
+            match &module.damping {
+                fullmag_ir::MechanicalDampingIR::None => {
+                    assert!(state.mechanical_damping_eta_m_per_s.is_none());
+                    assert!(state.mechanical_damping.is_none());
+                }
+                fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s } => {
+                    assert_eq!(state.mechanical_damping_eta_m_per_s, Some(*eta_m_per_s));
+                    assert!(state.mechanical_damping.is_none());
+                }
+                _ => {
+                    assert!(state.mechanical_damping_eta_m_per_s.is_none());
+                    assert!(state.mechanical_damping.is_some());
+                }
+            }
+        }
     }
 }

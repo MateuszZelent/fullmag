@@ -44,6 +44,8 @@ mod accepted_fem_gpu_state;
 #[path = "accepted_fem_study_worker.rs"]
 mod accepted_fem_study_worker;
 mod accepted_fem_frequency_response_worker;
+mod accepted_fem_modal_worker;
+mod accepted_relax_equilibrium;
 mod accepted_antenna_inspection_worker;
 use accepted_study_worker::accepted_solver_profile;
 mod accepted_study_worker;
@@ -2644,8 +2646,61 @@ fn parse_texture_projection_mode(value: &str) -> TextureProjectionMode {
     }
 }
 
-#[tokio::main]
-async fn run_api_server() {
+fn build_api_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // The API's accepted execution paths compose large mesh, receipt, and
+    // session projection futures. Reserve headroom on their Tokio workers
+    // while continuing to honor a larger operator-supplied stack size.
+    const MIN_API_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    let requested_stack_bytes = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(MIN_API_WORKER_STACK_BYTES.max(requested_stack_bytes))
+        .build()
+}
+
+fn run_api_server() {
+    build_api_runtime()
+        .expect("failed to build the Fullmag API runtime")
+        .block_on(serve_api());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod api_runtime_tests {
+    #[test]
+    fn production_api_worker_has_stack_headroom_for_accepted_commands() {
+        let runtime = super::build_api_runtime().expect("build the production API runtime");
+        let stack_size = runtime.block_on(async {
+            tokio::spawn(async {
+                let mut attributes = std::mem::MaybeUninit::uninit();
+                let mut stack_size = 0;
+                // SAFETY: pthread_getattr_np initializes the provided attributes
+                // on success. Both following calls use the live attributes.
+                unsafe {
+                    let result =
+                        libc::pthread_getattr_np(libc::pthread_self(), attributes.as_mut_ptr());
+                    assert_eq!(result, 0, "read the Tokio worker attributes");
+                    let mut attributes = attributes.assume_init();
+                    let read = libc::pthread_attr_getstacksize(&attributes, &mut stack_size);
+                    let destroy = libc::pthread_attr_destroy(&mut attributes);
+                    assert_eq!(read, 0, "read the Tokio worker stack size");
+                    assert_eq!(destroy, 0, "destroy the worker attributes");
+                }
+                stack_size
+            })
+            .await
+            .expect("measure stack on the worker")
+        });
+        assert!(
+            stack_size >= 8 * 1024 * 1024,
+            "API worker stack is {stack_size} bytes"
+        );
+    }
+}
+
+async fn serve_api() {
     fullmag_build_info::print_startup_stamp();
     if std::env::args().any(|arg| arg == "--print-openapi-v2") {
         println!(
@@ -2756,6 +2811,7 @@ async fn run_api_server() {
         current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
         current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
         current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+        current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
         current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
         current_control_events: watch::channel(0).0,
         current_control_next_seq: Arc::new(Mutex::new(0)),

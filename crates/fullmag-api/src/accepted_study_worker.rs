@@ -40,6 +40,9 @@ pub(crate) mod completed_inspection_recovery;
 #[path = "accepted_frequency_response_lifecycle.rs"]
 pub(crate) mod frequency_response_lifecycle;
 
+#[path = "accepted_modal_lifecycle.rs"]
+mod modal_lifecycle;
+
 #[path = "accepted_scalar_history.rs"]
 pub(crate) mod scalar_history;
 
@@ -2606,6 +2609,14 @@ fn expected_output_binding_for_contract(
             } else { fullmag_antenna_artifacts::retained_current::RETAINED_CURRENT_FIELD_CODEC_VERSION }));
     }
     match port.data_kind {
+        StudyPortDataKind::Artifact if port.port_id == fullmag_application::MODAL_EIGEN_OUTPUT_PORT => Ok((
+            "artifact", fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_ID,
+            fullmag_application::MODAL_EIGEN_BUNDLE_CODEC_VERSION,
+        )),
+        StudyPortDataKind::Artifact if port.port_id == fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID => Ok((
+            "artifact", fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_ID,
+            fullmag_application::FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION,
+        )),
         StudyPortDataKind::Artifact if port.port_id == "response" => Ok((
             "artifact", fullmag_application::FREQUENCY_RESPONSE_INDEX_CODEC_ID,
             fullmag_application::FREQUENCY_RESPONSE_CODEC_VERSION,
@@ -3561,8 +3572,20 @@ fn execute_accepted_worker_start_with_snapshot(
         return frequency_response_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
     }
-    if study_step.outputs.iter().any(|port| port.data_kind == StudyPortDataKind::Artifact) {
-        bail!("legacy solver steps cannot publish an inspection artifact");
+    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_)) {
+        validate_accepted_worker_parameters(&specification.parameters, &accepted_step.step_id, false, false)?;
+        return modal_lifecycle::execute(
+            store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
+    }
+    let is_fem_relax = matches!(
+        &accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem)
+            if fem.relaxation.is_some()
+    );
+    if study_step.outputs.iter().any(|port| {
+        port.data_kind == StudyPortDataKind::Artifact
+            && (!is_fem_relax || port.port_id != fullmag_application::FEM_RELAX_STAGE_HANDOFF_PORT_ID)
+    }) {
+        bail!("time-domain solver only supports an artifact output for the certified FEM Relax handoff");
     }
     // Validate the same bounded RunSpec metadata before backend dispatch;
     // FEM must not bypass the live-workspace/start-policy binding guard.
@@ -4930,7 +4953,10 @@ fn apply_accepted_start_effect(
     // Evaluate immutable terminal observables while this process still owns
     // the solver's resource lease. HTTP handlers only adopt the CAS bundle.
     if !control.interrupt_requested.load(Ordering::Acquire)
-        && !matches!(accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemFrequencyResponse(_))
+        && !matches!(
+            accepted_step.execution_plan.backend_plan,
+            fullmag_ir::BackendPlanIR::FemFrequencyResponse(_) | fullmag_ir::BackendPlanIR::FemEigen(_)
+        )
     {
         if accepted.run.specification.parameters.get("live_workspace").is_some() {
             let receipt = worker_execution_receipt_identity(start, &accepted_step, DEFAULT_ACCEPTED_CASE_ID)?;

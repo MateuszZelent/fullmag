@@ -2531,12 +2531,15 @@ fn first_unsupported_floquet_airbox_local_interaction(
     interfacial_dmi: Option<f64>,
     bulk_dmi: Option<f64>,
     spin_wave_bc: &fullmag_ir::SpinWaveBoundaryConditionIR,
+    allow_uniform_ku1: bool,
 ) -> Option<&'static str> {
     // Exactly zero scalar coefficients do not activate anisotropy or DMI.
     // Nodal DMI fields stay unsupported by presence; no numerical floor
     // belongs in this capability boundary.
-    if [
-        material.uniaxial_anisotropy,
+    let active_ku1 = material
+        .uniaxial_anisotropy
+        .is_some_and(|coefficient| coefficient != 0.0);
+    let unsupported_scalar_anisotropy = [
         material.uniaxial_anisotropy_k2,
         material.cubic_anisotropy_kc1,
         material.cubic_anisotropy_kc2,
@@ -2544,19 +2547,21 @@ fn first_unsupported_floquet_airbox_local_interaction(
     ]
     .into_iter()
     .flatten()
-    .any(|value| value != 0.0)
-        || [
-            &material.ku_field,
-            &material.ku2_field,
-            &material.kc1_field,
-            &material.kc2_field,
-            &material.kc3_field,
-        ]
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|value| *value != 0.0)
-    {
+    .any(|value| value != 0.0);
+    let unsupported_nodal_anisotropy = [
+        &material.ku_field,
+        &material.ku2_field,
+        &material.kc1_field,
+        &material.kc2_field,
+        &material.kc3_field,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .any(|value| *value != 0.0);
+    let unsupported_ku1 = active_ku1
+        && (!allow_uniform_ku1 || material.ms_field.is_some() || material.ku_field.is_some());
+    if unsupported_scalar_anisotropy || unsupported_nodal_anisotropy || unsupported_ku1 {
         return Some("anisotropy");
     }
     if material.a_field.is_some() {
@@ -3024,6 +3029,8 @@ fn resolve_fem_magnetoelastic_plan(
             thermal_temperature_k: 0.0,
             thermal_rng_seed: 0,
             absorbing_boundaries: Vec::new(),
+            displacement_order: 1,
+            use_taylor_hood_p2_p1: false,
         },
     )))
 }
@@ -6837,6 +6844,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
                     interfacial_dmi,
                     bulk_dmi,
                     spin_wave_bc,
+                    false,
                 )
                 .is_none()
         });
@@ -7021,6 +7029,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
             interfacial_dmi,
             bulk_dmi,
             spin_wave_bc,
+            floquet_airbox_dynamic_demag_cpu_path,
         ) {
             return Err(PlanError {
                 reasons: vec![format!(

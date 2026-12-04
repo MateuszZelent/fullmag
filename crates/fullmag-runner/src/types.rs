@@ -4813,6 +4813,16 @@ pub struct FdmGpuEndpointCacheTelemetry {
     pub last_step_energy_reduction_count: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FemMechanicsV21Telemetry {
+    pub taylor_hood_active: bool,
+    pub barnett_active: bool,
+    pub shape_rotation_active: bool,
+    pub displacement_dofs: u64,
+    pub pressure_dofs: u64,
+    pub max_pressure_residual_rel: f64,
+}
+
 /// Included in artifact metadata for reproducibility.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionProvenance {
@@ -4868,6 +4878,10 @@ pub struct ExecutionProvenance {
     /// (used for `scope: "mech_submesh"` snapshot metadata and FMVP v5 ExplicitNodeIndices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_mech_submesh_node_indices: Option<Vec<u32>>,
+    /// Native FEM v2.1 mechanics telemetry (Taylor-Hood P2/P1 DOFs & pressure residual,
+    /// Barnett gyromagnetic coupling, Nanson shape-rotation activation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_mechanics_v21_telemetry: Option<FemMechanicsV21Telemetry>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.

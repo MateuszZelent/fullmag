@@ -124,8 +124,13 @@ struct SymSparseBuilder {
     }
 };
 
-SymSparseBuilder assemble_base_stiffness_cpu(const CpuHpcWorkspace &ws) {
-    SymSparseBuilder mat(ws.n_dof);
+SymSparseBuilder assemble_base_stiffness_cpu(
+    const CpuHpcWorkspace &ws,
+    bool use_c_red = false,
+    uint32_t matrix_dim = 0u)
+{
+    const uint32_t dim = (matrix_dim >= ws.n_dof) ? matrix_dim : ws.n_dof;
+    SymSparseBuilder mat(dim);
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
 
     auto fx_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
@@ -170,7 +175,9 @@ SymSparseBuilder assemble_base_stiffness_cpu(const CpuHpcWorkspace &ws) {
                 const int n_ax = ws.plane_stress_2d ? 2 : 3;
                 for (int a = 0; a < n_ax; ++a) {
                     for (int b = 0; b < n_ax; ++b) {
-                        const double cab = ws.plane_stress_2d ? m.ps2d_c_in_eff[a][b] : m.c_voigt[a][b];
+                        const double cab = ws.plane_stress_2d
+                            ? m.ps2d_c_in_eff[a][b]
+                            : (use_c_red ? m.c_red_voigt[a][b] : m.c_voigt[a][b]);
                         if (cab != 0.0) {
                             mat.add_bilinear(ws.vc * cab, d[a], w[a], 2, d[b], w[b], 2);
                         }
@@ -439,6 +446,12 @@ void MklPardisoElasticSolver::release() {
     pinned_flags_.clear();
     work_rhs_.clear();
     work_sol_.clear();
+    mixed_up_ = false;
+    n_u_ = 0;
+    n_p_ = 0;
+    alpha_p_ = 1.0;
+    cell_to_p_idx_.clear();
+    p_idx_to_cell_.clear();
     cleanup_ooc_scratch();
 }
 
@@ -718,61 +731,145 @@ bool MklPardisoElasticSolver::init_elastic(
     release();
     if (ws.n_dof == 0u) return true;
 
-    /* 1. Assemble exact symmetric SPD base stiffness K_base */
-    SymSparseBuilder k_mat = assemble_base_stiffness_cpu(ws);
+    const bool want_mixed_up = ws.use_mixed_up_incompressible && !ws.plane_stress_2d;
 
-    /* Characteristic diagonal scale for 3-2-1 isostatic SPD pinning */
+    /* 1. Assemble exact symmetric base stiffness K_base (C_voigt or C_red_voigt for mixed u-p) */
+    std::vector<int32_t> local_cell_to_p;
+    std::vector<int32_t> local_p_to_cell;
+    uint32_t n_u = ws.n_dof;
+    uint32_t n_p = 0u;
+    double local_alpha_p = 1.0;
+
+    if (want_mixed_up) {
+        local_cell_to_p.assign(ws.n_cells, -1);
+        local_p_to_cell.reserve(ws.n_cells);
+        for (uint64_t c = 0; c < ws.n_cells; ++c) {
+            if (ws.material_id_mask[c] != 0u) {
+                local_cell_to_p[c] = static_cast<int32_t>(local_p_to_cell.size());
+                local_p_to_cell.push_back(static_cast<int32_t>(c));
+            }
+        }
+        n_p = static_cast<uint32_t>(local_p_to_cell.size());
+
+        double mu_sum = 0.0;
+        uint32_t mu_cnt = 0u;
+        for (size_t mid = 1; mid < ws.materials.size(); ++mid) {
+            if (ws.materials[mid].mu_eff > 0.0) {
+                mu_sum += ws.materials[mid].mu_eff;
+                ++mu_cnt;
+            }
+        }
+        const double mu_ref = (mu_cnt > 0u) ? (mu_sum / static_cast<double>(mu_cnt)) : 1.0;
+        const double h_ref = std::cbrt(std::max(ws.vc, 1.0e-300));
+        local_alpha_p = (mu_ref > 0.0 && h_ref > 0.0) ? (mu_ref / h_ref) : 1.0;
+    }
+
+    const uint32_t n_tot = n_u + n_p;
+    SymSparseBuilder k_mat = assemble_base_stiffness_cpu(ws, want_mixed_up, n_tot);
+
+    /* Characteristic diagonal scale for 3-2-1 isostatic pinning on displacement DOFs */
     double diag_scale = 0.0;
-    for (uint32_t d = 0; d < ws.n_dof; ++d) {
+    for (uint32_t d = 0; d < n_u; ++d) {
         auto it = k_mat.rows[d].find(d);
         if (it != k_mat.rows[d].end()) diag_scale = std::max(diag_scale, std::fabs(it->second));
     }
     if (diag_scale <= 0.0) diag_scale = 1.0;
 
-    /* 2. Apply exact 3-2-1 SPD pinning on ws.rbm.pinned_dofs */
-    pinned_flags_.assign(ws.n_dof, 0);
+    /* 2. Apply exact 3-2-1 pinning on ws.rbm.pinned_dofs (saved locally because factorize_csr resets state) */
+    std::vector<int32_t> local_pinned(n_u, 0);
     for (int32_t pd : ws.rbm.pinned_dofs) {
-        if (pd >= 0 && static_cast<uint32_t>(pd) < ws.n_dof) {
-            pinned_flags_[pd] = 1;
+        if (pd >= 0 && static_cast<uint32_t>(pd) < n_u) {
+            local_pinned[pd] = 1;
         }
     }
-    for (uint32_t r = 0; r < ws.n_dof; ++r) {
-        if (pinned_flags_[r]) {
+    for (uint32_t r = 0; r < n_u; ++r) {
+        if (local_pinned[r]) {
             k_mat.rows[r].clear();
             k_mat.rows[r][r] = diag_scale;
         } else {
             for (auto it = k_mat.rows[r].begin(); it != k_mat.rows[r].end(); ) {
-                if (pinned_flags_[it->first]) it = k_mat.rows[r].erase(it);
+                if (it->first < n_u && local_pinned[it->first]) it = k_mat.rows[r].erase(it);
                 else ++it;
             }
         }
     }
 
+    /* 2b. Staggered mixed u-p blocks: upper triangle alpha_p * B^T (u-p) & -alpha_p^2 * C_pp (p-p) */
+    if (want_mixed_up && n_p > 0u) {
+        const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
+        auto fx_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix].dof_idx;
+        };
+        auto fy_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix].dof_idx;
+        };
+        auto fz_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws.faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix].dof_idx;
+        };
+
+        const double ax_w = local_alpha_p * ws.vc * ws.inv_dx;
+        const double ay_w = local_alpha_p * ws.vc * ws.inv_dy;
+        const double az_w = local_alpha_p * ws.vc * ws.inv_dz;
+        const double ap2_vc = local_alpha_p * local_alpha_p * ws.vc;
+
+        for (uint32_t p = 0; p < n_p; ++p) {
+            const uint64_t c = static_cast<uint64_t>(local_p_to_cell[p]);
+            const uint16_t mid = ws.material_id_mask[c];
+            const auto &mat = ws.materials[mid];
+            if (!(mat.lambda_split > 0.0) || !std::isfinite(mat.lambda_split)) {
+                err_out = "MklPardisoElasticSolver::init_elastic: non-positive lambda_split in mixed u-p";
+                return false;
+            }
+            const uint32_t ix = static_cast<uint32_t>(c % nx);
+            const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+            const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
+            const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+            const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+            const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+
+            const int32_t fdofs[6] = {
+                fx_dof(ix, iy, iz), fx_dof(ixp, iy, iz),
+                fy_dof(ix, iy, iz), fy_dof(ix, iyp, iz),
+                fz_dof(ix, iy, iz), fz_dof(ix, iy, izp),
+            };
+            const double bw[6] = { +ax_w, -ax_w, +ay_w, -ay_w, +az_w, -az_w };
+            const uint32_t p_col = n_u + p;
+            for (int k = 0; k < 6; ++k) {
+                const int32_t d = fdofs[k];
+                if (d >= 0 && !local_pinned[static_cast<uint32_t>(d)]) {
+                    k_mat.add(static_cast<uint32_t>(d), p_col, bw[k]);
+                }
+            }
+            k_mat.rows[p_col][p_col] = -ap2_vc / mat.lambda_split;
+        }
+    }
+
     /* 3. Convert to strict 0-based `upper_triangle_csr_with_diagonal` (col >= row, diagonal present!) */
-    std::vector<int64_t> ia(static_cast<size_t>(ws.n_dof) + 1u, 0);
+    std::vector<int64_t> ia(static_cast<size_t>(n_tot) + 1u, 0);
     std::vector<int64_t> ja;
     std::vector<double> vals;
     size_t est_nnz = 0;
-    for (uint32_t r = 0; r < ws.n_dof; ++r) est_nnz += k_mat.rows[r].size();
+    for (uint32_t r = 0; r < n_tot; ++r) est_nnz += k_mat.rows[r].size();
     ja.reserve(est_nnz);
     vals.reserve(est_nnz);
 
-    for (uint32_t r = 0; r < ws.n_dof; ++r) {
+    for (uint32_t r = 0; r < n_tot; ++r) {
         ia[r] = static_cast<int64_t>(ja.size());
         bool has_diag = false;
+        const bool is_p_row = want_mixed_up && (r >= n_u);
         for (const auto &kv : k_mat.rows[r]) {
             if (kv.first < r) continue;
             if (kv.first == r) {
                 has_diag = true;
                 double dv = kv.second;
-                if (dv <= 0.0) dv = 1.0e-12 * diag_scale;
+                if (!is_p_row && dv <= 0.0) dv = 1.0e-12 * diag_scale;
                 ja.push_back(static_cast<int64_t>(r));
                 vals.push_back(dv);
             } else {
                 if (!has_diag) {
                     has_diag = true;
                     ja.push_back(static_cast<int64_t>(r));
-                    vals.push_back(1.0e-12 * diag_scale);
+                    vals.push_back(is_p_row ? 0.0 : (1.0e-12 * diag_scale));
                 }
                 ja.push_back(static_cast<int64_t>(kv.first));
                 vals.push_back(kv.second);
@@ -780,17 +877,25 @@ bool MklPardisoElasticSolver::init_elastic(
         }
         if (!has_diag) {
             ja.push_back(static_cast<int64_t>(r));
-            vals.push_back(diag_scale);
+            vals.push_back(is_p_row ? 0.0 : diag_scale);
         }
     }
-    ia[ws.n_dof] = static_cast<int64_t>(ja.size());
+    ia[n_tot] = static_cast<int64_t>(ja.size());
 
-    /* 4. Factorize SPD mtype=2 via Intel oneMKL PARDISO! */
-    if (!factorize_csr(static_cast<int64_t>(ws.n_dof), 2, ooc_mode, ia, ja, vals, err_out)) {
+    /* 4. Factorize SPD mtype=2 (primal) or Symmetric Indefinite mtype=-2 (mixed u-p) via oneMKL PARDISO! */
+    const int64_t target_mtype = want_mixed_up ? -2 : 2;
+    if (!factorize_csr(static_cast<int64_t>(n_tot), target_mtype, ooc_mode, ia, ja, vals, err_out)) {
         return false;
     }
-    work_rhs_.assign(ws.n_dof, 0.0);
-    work_sol_.assign(ws.n_dof, 0.0);
+    mixed_up_ = want_mixed_up;
+    n_u_ = static_cast<int64_t>(n_u);
+    n_p_ = static_cast<int64_t>(n_p);
+    alpha_p_ = local_alpha_p;
+    cell_to_p_idx_ = std::move(local_cell_to_p);
+    p_idx_to_cell_ = std::move(local_p_to_cell);
+    pinned_flags_ = std::move(local_pinned);
+    work_rhs_.assign(n_tot, 0.0);
+    work_sol_.assign(n_tot, 0.0);
     return true;
 }
 
@@ -802,14 +907,49 @@ bool MklPardisoElasticSolver::solve_elastic(
     std::string &err_out)
 {
     out_rel_residual = 0.0;
-    if (ws.n_dof == 0u) return true;
-    if (!factorized_) {
-        if (!init_elastic(ws, ws.mkl_ooc_mode, err_out)) return false;
+    const bool want_mixed_up = ws.use_mixed_up_incompressible && !ws.plane_stress_2d;
+
+    /* Degenerate all-Dirichlet case (0 free displacement DOFs): still recover exact mixed pressure */
+    if (ws.n_dof == 0u) {
+        if (want_mixed_up) {
+            ws.cell_pressure.assign(ws.n_cells, 0.0);
+            const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
+            for (uint64_t c = 0; c < ws.n_cells; ++c) {
+                const uint16_t mid = ws.material_id_mask[c];
+                if (mid == 0u) continue;
+                const uint32_t ix = static_cast<uint32_t>(c % nx);
+                const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+                const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
+                const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+                const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+                const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+                const double uxm = ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix].dirichlet_value;
+                const double uxp = ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ixp].dirichlet_value;
+                const double uym = ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix].dirichlet_value;
+                const double uyp = ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iyp) * nx + ix].dirichlet_value;
+                const double uzm = ws.faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix].dirichlet_value;
+                const double uzp = ws.faces_z[(static_cast<uint64_t>(izp) * ny + iy) * nx + ix].dirichlet_value;
+                const double div_u = (uxp - uxm) * ws.inv_dx + (uyp - uym) * ws.inv_dy + (uzp - uzm) * ws.inv_dz;
+                ws.cell_pressure[c] = -ws.materials[mid].lambda_split * div_u;
+            }
+            ws.cell_pressure_valid = true;
+            ws.last_residual_norm = 0.0;
+            if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+                err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+                return false;
+            }
+        }
+        return true;
     }
 
-    /* 1. Assemble exact quasistatic RHS (including symmetric + rotational MEL & static loads) */
+    if (!factorized_ || mixed_up_ != want_mixed_up) {
+        if (!init_elastic(ws, ws.mkl_ooc_mode, err_out)) return false;
+        ws.resolved_linear_solver = resolved_linear_solver_name();
+    }
+
+    /* 1. Assemble exact quasistatic RHS (using C_red when mixed u-p is active) */
     std::vector<double> rhs;
-    if (!cpu_hpc_assemble_quasistatic_rhs(ws, m_mech, time_s, rhs)) {
+    if (!cpu_hpc_assemble_quasistatic_rhs_ex(ws, m_mech, time_s, rhs, want_mixed_up)) {
         err_out = ws.last_error.empty()
             ? "MklPardisoElasticSolver::solve_elastic: boundary ghost closure failed during RHS assembly"
             : ws.last_error;
@@ -823,13 +963,13 @@ bool MklPardisoElasticSolver::solve_elastic(
         return false;
     }
 
-    /* 2. Resolve exact active RBM nullspace of K_stat = K_FDM + K_rot(m) & check rotational stability */
+    /* 2. Resolve exact active RBM nullspace of K_stat = K_FDM + K_rot(m) + K_shape(m) & check stability */
     const std::vector<std::vector<double>> *active_rbm_ptr = &ws.rbm.basis;
     std::vector<std::vector<double>> active_rbm_rot;
     std::vector<std::vector<double>> stiff_rbm;
     std::vector<double> stiff_eigs;
 
-    if (ws.include_rotation && m_mech != nullptr && !ws.rbm.basis.empty()) {
+    if ((ws.include_rotation || ws.has_any_shape_rotation) && m_mech != nullptr && !ws.rbm.basis.empty()) {
         std::vector<double> elastic_action, action;
         size_t first = 0;
         for (const size_t end : ws.rbm.component_ends) {
@@ -838,8 +978,8 @@ bool MklPardisoElasticSolver::solve_elastic(
             double scale = 0.0;
             for (size_t b = 0; b < m_dim; ++b) {
                 const auto &column = ws.rbm.basis[first + b];
-                if (!cpu_hpc_apply_stiffness_matvec(ws, column, elastic_action, nullptr, 0.0) ||
-                    !cpu_hpc_apply_stiffness_matvec(ws, column, action, m_mech, 0.0)) {
+                if (!cpu_hpc_apply_stiffness_matvec_ex(ws, column, elastic_action, nullptr, 0.0, want_mixed_up) ||
+                    !cpu_hpc_apply_stiffness_matvec_ex(ws, column, action, m_mech, 0.0, want_mixed_up)) {
                     err_out = ws.last_error.empty() ? "rigid curvature stiffness action failed" : ws.last_error;
                     return false;
                 }
@@ -919,6 +1059,286 @@ bool MklPardisoElasticSolver::solve_elastic(
             return false;
         }
     }
+
+    /* ========================================================================
+     * PR 2 (v2.1) Pillar 3: Staggered Mixed u-p Saddle-Point Solve (mtype = -2)
+     * with Right-Preconditioned Restarted GMRES(60) Refinement (NEVER SPD PCG!)
+     * ======================================================================== */
+    if (want_mixed_up) {
+        const uint32_t n_u = static_cast<uint32_t>(n_u_);
+        const uint32_t n_p = static_cast<uint32_t>(n_p_);
+        const uint32_t n_tot = n_u + n_p;
+        const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
+
+        std::vector<double> rhs_full(n_tot, 0.0);
+        std::copy(rhs.begin(), rhs.end(), rhs_full.begin());
+
+        /* Assemble pressure RHS: F_p = -alpha_p * B * u_D = +alpha_p * V_c * div_h(u_D) */
+        for (uint32_t p = 0; p < n_p; ++p) {
+            const uint64_t c = static_cast<uint64_t>(p_idx_to_cell_[p]);
+            const uint32_t ix = static_cast<uint32_t>(c % nx);
+            const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+            const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
+            const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+            const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+            const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+            const auto &fxm = ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix];
+            const auto &fxp = ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ixp];
+            const auto &fym = ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix];
+            const auto &fyp = ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iyp) * nx + ix];
+            const auto &fzm = ws.faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix];
+            const auto &fzp = ws.faces_z[(static_cast<uint64_t>(izp) * ny + iy) * nx + ix];
+            const double uxm = fxm.is_dirichlet ? fxm.dirichlet_value : 0.0;
+            const double uxp = fxp.is_dirichlet ? fxp.dirichlet_value : 0.0;
+            const double uym = fym.is_dirichlet ? fym.dirichlet_value : 0.0;
+            const double uyp = fyp.is_dirichlet ? fyp.dirichlet_value : 0.0;
+            const double uzm = fzm.is_dirichlet ? fzm.dirichlet_value : 0.0;
+            const double uzp = fzp.is_dirichlet ? fzp.dirichlet_value : 0.0;
+            const double div_ud = (uxp - uxm) * ws.inv_dx +
+                                  (uyp - uym) * ws.inv_dy +
+                                  (uzp - uzm) * ws.inv_dz;
+            rhs_full[n_u + p] = alpha_p_ * ws.vc * div_ud;
+        }
+
+        const double rhs_full_norm = std::sqrt(std::max(
+            deterministic_tree_dot_f64(rhs_full.data(), rhs_full.data(), n_tot), 0.0));
+        if (!std::isfinite(rhs_full_norm)) {
+            err_out = "MklPardisoElasticSolver: non-finite mixed u-p equilibrium RHS";
+            return false;
+        }
+        if (rhs_full_norm == 0.0) {
+            std::vector<double> zero_u(n_u, 0.0);
+            cpu_hpc_scatter_dof_to_u(ws, zero_u);
+            ws.cell_pressure.assign(ws.n_cells, 0.0);
+            ws.cell_pressure_valid = true;
+            ws.last_residual_norm = 0.0;
+            if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+                err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+                return false;
+            }
+            return true;
+        }
+
+        auto project_u_block = [&](std::vector<double> &v_full) {
+            if (active_rbm_ptr->empty()) return;
+            for (const auto &q : *active_rbm_ptr) {
+                const double dp = deterministic_tree_dot_f64(q.data(), v_full.data(), n_u);
+                if (dp == 0.0) continue;
+                for (uint32_t d = 0; d < n_u; ++d) v_full[d] -= dp * q[d];
+            }
+        };
+
+        std::vector<double> tmp_xu(n_u, 0.0), tmp_yu(n_u, 0.0);
+        auto apply_saddle_matvec = [&](const std::vector<double> &in_full,
+                                       std::vector<double> &out_full) -> bool {
+            out_full.assign(n_tot, 0.0);
+            std::copy(in_full.begin(), in_full.begin() + n_u, tmp_xu.begin());
+            if (!cpu_hpc_apply_stiffness_matvec_ex(ws, tmp_xu, tmp_yu, m_mech, 0.0, /*use_c_red=*/true)) {
+                err_out = ws.last_error.empty() ? "MklPardisoElasticSolver: mixed u-p matvec failed" : ws.last_error;
+                return false;
+            }
+            std::copy(tmp_yu.begin(), tmp_yu.end(), out_full.begin());
+
+            const double ax_w = alpha_p_ * ws.vc * ws.inv_dx;
+            const double ay_w = alpha_p_ * ws.vc * ws.inv_dy;
+            const double az_w = alpha_p_ * ws.vc * ws.inv_dz;
+            const double ap2_vc = alpha_p_ * alpha_p_ * ws.vc;
+
+            for (uint32_t p = 0; p < n_p; ++p) {
+                const uint64_t c = static_cast<uint64_t>(p_idx_to_cell_[p]);
+                const uint16_t mid = ws.material_id_mask[c];
+                const double lam = ws.materials[mid].lambda_split;
+                const uint32_t ix = static_cast<uint32_t>(c % nx);
+                const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+                const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
+                const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+                const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+                const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+                const int32_t fdofs[6] = {
+                    ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix].dof_idx,
+                    ws.faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ixp].dof_idx,
+                    ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix].dof_idx,
+                    ws.faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iyp) * nx + ix].dof_idx,
+                    ws.faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix].dof_idx,
+                    ws.faces_z[(static_cast<uint64_t>(izp) * ny + iy) * nx + ix].dof_idx,
+                };
+                const double bw[6] = { +ax_w, -ax_w, +ay_w, -ay_w, +az_w, -az_w };
+                const double xp = in_full[n_u + p];
+                double bp = 0.0;
+                for (int k = 0; k < 6; ++k) {
+                    const int32_t d = fdofs[k];
+                    if (d >= 0) {
+                        out_full[static_cast<uint32_t>(d)] += bw[k] * xp;
+                        bp += bw[k] * in_full[static_cast<uint32_t>(d)];
+                    }
+                }
+                out_full[n_u + p] = bp - (ap2_vc / lam) * xp;
+            }
+            return true;
+        };
+
+        auto apply_mixed_precond = [&](const std::vector<double> &in_full,
+                                       std::vector<double> &out_full) -> bool {
+            work_rhs_ = in_full;
+            for (uint32_t d = 0; d < n_u; ++d) {
+                if (pinned_flags_[d]) work_rhs_[d] = 0.0;
+            }
+            out_full.assign(n_tot, 0.0);
+            if (!solve_csr(work_rhs_.data(), out_full.data(), err_out)) return false;
+            for (size_t k = 0; k < stiff_rbm.size(); ++k) {
+                const double proj = deterministic_tree_dot_f64(stiff_rbm[k].data(), in_full.data(), n_u);
+                const double coeff = proj / stiff_eigs[k];
+                for (uint32_t d = 0; d < n_u; ++d) out_full[d] += coeff * stiff_rbm[k][d];
+            }
+            project_u_block(out_full);
+            return true;
+        };
+
+        /* 4. 1-shot PARDISO mtype=-2 direct solve (exact in 1 shot for isotropic/cubic/orthotropic!) */
+        std::vector<double> x_full(n_tot, 0.0);
+        if (!apply_mixed_precond(rhs_full, x_full)) return false;
+
+        std::vector<double> ax_full(n_tot, 0.0);
+        if (!apply_saddle_matvec(x_full, ax_full)) return false;
+        std::vector<double> r_full(n_tot, 0.0);
+        for (uint32_t i = 0; i < n_tot; ++i) r_full[i] = rhs_full[i] - ax_full[i];
+        double res_norm = std::sqrt(std::max(deterministic_tree_dot_f64(r_full.data(), r_full.data(), n_tot), 0.0));
+        double rel_res = res_norm / rhs_full_norm;
+
+        /* 5. Right-Preconditioned Restarted FGMRES(60) for rotated DeltaC_anis / K_rot / K_shape */
+        const double requested_rtol = ws.elastic_rtol;
+        const double target_rtol = std::min(requested_rtol, 1.0e-13);
+        if (rel_res > target_rtol) {
+            constexpr uint32_t kRestart = 60u;
+            const uint32_t max_it = std::min<uint32_t>(std::max<uint32_t>(ws.elastic_max_iter, 256u), 1024u);
+            uint32_t total_it = 0u;
+            std::vector<std::vector<double>> V(kRestart + 1u);
+            std::vector<std::vector<double>> Z(kRestart);
+            std::vector<double> H((kRestart + 1u) * kRestart, 0.0);
+            std::vector<double> cs(kRestart, 0.0), sn(kRestart, 0.0), g(kRestart + 1u, 0.0);
+            std::vector<double> w(n_tot, 0.0);
+
+            while (rel_res > target_rtol && total_it < max_it) {
+                project_u_block(r_full);
+                const double beta = std::sqrt(std::max(
+                    deterministic_tree_dot_f64(r_full.data(), r_full.data(), n_tot), 0.0));
+                if (!(beta > 0.0) || !std::isfinite(beta)) break;
+                V[0].resize(n_tot);
+                const double inv_beta = 1.0 / beta;
+                for (uint32_t i = 0; i < n_tot; ++i) V[0][i] = r_full[i] * inv_beta;
+                std::fill(H.begin(), H.end(), 0.0);
+                std::fill(g.begin(), g.end(), 0.0);
+                g[0] = beta;
+
+                uint32_t j_done = 0u;
+                for (uint32_t j = 0u; j < kRestart && total_it < max_it; ++j) {
+                    ++total_it;
+                    if (!apply_mixed_precond(V[j], Z[j])) return false;
+                    if (!apply_saddle_matvec(Z[j], w)) return false;
+                    project_u_block(w);
+
+                    /* 2-pass Modified Gram-Schmidt for numerical orthogonality at high contrast */
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (uint32_t i = 0; i <= j; ++i) {
+                            const double hij = deterministic_tree_dot_f64(V[i].data(), w.data(), n_tot);
+                            H[i * kRestart + j] += hij;
+                            for (uint32_t idx = 0; idx < n_tot; ++idx) w[idx] -= hij * V[i][idx];
+                        }
+                    }
+                    const double h_next = std::sqrt(std::max(
+                        deterministic_tree_dot_f64(w.data(), w.data(), n_tot), 0.0));
+                    H[(j + 1u) * kRestart + j] = h_next;
+                    V[j + 1u].resize(n_tot);
+                    if (h_next > 1.0e-300) {
+                        const double inv_h = 1.0 / h_next;
+                        for (uint32_t idx = 0; idx < n_tot; ++idx) V[j + 1u][idx] = w[idx] * inv_h;
+                    } else {
+                        std::fill(V[j + 1u].begin(), V[j + 1u].end(), 0.0);
+                    }
+
+                    /* Apply previous Givens rotations to column j */
+                    for (uint32_t i = 0; i < j; ++i) {
+                        const double t0 = H[i * kRestart + j];
+                        const double t1 = H[(i + 1u) * kRestart + j];
+                        H[i * kRestart + j] = cs[i] * t0 + sn[i] * t1;
+                        H[(i + 1u) * kRestart + j] = -sn[i] * t0 + cs[i] * t1;
+                    }
+                    const double a_jj = H[j * kRestart + j];
+                    const double b_jj = H[(j + 1u) * kRestart + j];
+                    const double r_rot = std::hypot(a_jj, b_jj);
+                    if (r_rot > 1.0e-300) {
+                        cs[j] = a_jj / r_rot;
+                        sn[j] = b_jj / r_rot;
+                    } else {
+                        cs[j] = 1.0;
+                        sn[j] = 0.0;
+                    }
+                    H[j * kRestart + j] = cs[j] * a_jj + sn[j] * b_jj;
+                    H[(j + 1u) * kRestart + j] = 0.0;
+                    const double gj = g[j];
+                    g[j] = cs[j] * gj;
+                    g[j + 1u] = -sn[j] * gj;
+
+                    j_done = j + 1u;
+                    if (std::fabs(g[j + 1u]) / rhs_full_norm <= target_rtol || h_next <= 1.0e-300) {
+                        break;
+                    }
+                }
+
+                /* Back-substitute upper triangular H(0..j_done-1, 0..j_done-1) * y = g */
+                std::vector<double> y_g(j_done, 0.0);
+                for (int i = static_cast<int>(j_done) - 1; i >= 0; --i) {
+                    double s = g[static_cast<size_t>(i)];
+                    for (uint32_t k = static_cast<uint32_t>(i) + 1u; k < j_done; ++k) {
+                        s -= H[static_cast<size_t>(i) * kRestart + k] * y_g[k];
+                    }
+                    const double diag = H[static_cast<size_t>(i) * kRestart + static_cast<size_t>(i)];
+                    y_g[static_cast<size_t>(i)] = (std::fabs(diag) > 1.0e-300) ? (s / diag) : 0.0;
+                }
+                for (uint32_t j = 0; j < j_done; ++j) {
+                    const double yj = y_g[j];
+                    for (uint32_t idx = 0; idx < n_tot; ++idx) x_full[idx] += yj * Z[j][idx];
+                }
+                project_u_block(x_full);
+
+                /* True unpreconditioned residual certification */
+                if (!apply_saddle_matvec(x_full, ax_full)) return false;
+                for (uint32_t i = 0; i < n_tot; ++i) r_full[i] = rhs_full[i] - ax_full[i];
+                res_norm = std::sqrt(std::max(
+                    deterministic_tree_dot_f64(r_full.data(), r_full.data(), n_tot), 0.0));
+                rel_res = res_norm / rhs_full_norm;
+                if (j_done == 0u) break;
+            }
+        }
+
+        if (!std::isfinite(rel_res) || rel_res > requested_rtol) {
+            std::ostringstream oss;
+            oss << "MklPardisoElasticSolver: mixed u-p saddle-point solve failed to converge: rel_res="
+                << rel_res << " > elastic_rtol=" << requested_rtol;
+            err_out = oss.str();
+            return false;
+        }
+
+        /* Unscale pressure p_c = alpha_p * x_p[p] and scatter displacement */
+        ws.cell_pressure.assign(ws.n_cells, 0.0);
+        for (uint32_t p = 0; p < n_p; ++p) {
+            ws.cell_pressure[static_cast<size_t>(p_idx_to_cell_[p])] = alpha_p_ * x_full[n_u + p];
+        }
+        ws.cell_pressure_valid = true;
+
+        std::vector<double> x_u(x_full.begin(), x_full.begin() + n_u);
+        cpu_hpc_scatter_dof_to_u(ws, x_u);
+        ws.last_residual_norm = rel_res;
+        out_rel_residual = rel_res;
+        ws.forces_valid = false;
+        if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+            err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+            return false;
+        }
+        return true;
+    }
+
+    ws.cell_pressure_valid = false;
     if (raw_rhs_norm == 0.0) {
         std::vector<double> zero_u(ws.n_dof, 0.0);
         cpu_hpc_scatter_dof_to_u(ws, zero_u);

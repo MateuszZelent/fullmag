@@ -156,6 +156,16 @@ pub(crate) fn bind_elastodynamics_to_handle(
     let mut mat_c3 = Vec::with_capacity(3 * n_mats);
     let mut mat_has_uniaxial = Vec::with_capacity(n_mats);
     let mut mat_has_cubic = Vec::with_capacity(n_mats);
+    let mut mat_include_barnett = Vec::with_capacity(n_mats);
+    let mut mat_include_shape = Vec::with_capacity(n_mats);
+    let mut mat_shape_normal_xyz = Vec::with_capacity(3 * n_mats);
+    let mut mat_gamma0 = Vec::with_capacity(n_mats);
+    let mut mat_alpha = Vec::with_capacity(n_mats);
+    let plan_gamma0 = single_plan
+        .map(|sp| sp.gyromagnetic_ratio)
+        .or_else(|| ml_plan.map(|mp| mp.gyromagnetic_ratio))
+        .unwrap_or(2.2127615e5);
+    let single_alpha_default = single_plan.map_or(0.0, |sp| sp.material.damping);
 
     for (idx, row) in elasto.materials_voigt_lab.iter().enumerate() {
         let ed = &engine.grid.materials[idx];
@@ -204,8 +214,8 @@ pub(crate) fn bind_elastodynamics_to_handle(
             reserved0: 0,
         });
 
-        // Resolve magnetic Ms and anisotropy for this material
-        let (ms_val, ani_val) = if let Some(mp) = ml_plan {
+        // Resolve magnetic Ms, damping alpha, and anisotropy for this material
+        let (ms_val, alpha_val, ani_val) = if let Some(mp) = ml_plan {
             let matched = mp.layers.iter().find(|layer| {
                 layer.object_id == row.object_id || layer.magnet_name == row.geometry_name
             });
@@ -219,6 +229,7 @@ pub(crate) fn bind_elastodynamics_to_handle(
                 };
                 (
                     layer.material.saturation_magnetisation,
+                    layer.material.damping,
                     CellMagneticAnisotropy {
                         ms: layer.material.saturation_magnetisation,
                         ku1: layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0),
@@ -228,12 +239,12 @@ pub(crate) fn bind_elastodynamics_to_handle(
                     },
                 )
             } else {
-                (0.0, CellMagneticAnisotropy::default())
+                (0.0, 0.0, CellMagneticAnisotropy::default())
             }
         } else if row.is_ferromagnet {
-            (single_ms_default, single_ani_default)
+            (single_ms_default, single_alpha_default, single_ani_default)
         } else {
-            (0.0, CellMagneticAnisotropy::default())
+            (0.0, 0.0, CellMagneticAnisotropy::default())
         };
 
         mat_ms.push(ms_val);
@@ -286,6 +297,11 @@ pub(crate) fn bind_elastodynamics_to_handle(
         ]);
         mat_has_uniaxial.push(if ani_val.ku1.abs() > 0.0 { 1 } else { 0 });
         mat_has_cubic.push(if ani_val.kc1.abs() > 0.0 { 1 } else { 0 });
+        mat_include_barnett.push(u8::from(row.include_barnett_gyromagnetic));
+        mat_include_shape.push(u8::from(row.include_shape_rotation));
+        mat_shape_normal_xyz.extend_from_slice(&row.shape_normal);
+        mat_gamma0.push(if row.is_ferromagnet { plan_gamma0 } else { 0.0 });
+        mat_alpha.push(alpha_val);
     }
 
     // Domain mask & u8 material id mask (plus full u16 override in ext)
@@ -766,7 +782,14 @@ pub(crate) fn bind_elastodynamics_to_handle(
             ffi::fullmag_fdm_mech_layout::FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D
         }
     };
-    let solver_choice = match elasto.requested_linear_solver {
+    let effective_solver_kind = if elasto.use_mixed_up_incompressible
+        && elasto.requested_linear_solver == FdmMechanicalSolverKindIR::Auto
+    {
+        elasto.resolved_linear_solver
+    } else {
+        elasto.requested_linear_solver
+    };
+    let solver_choice = match effective_solver_kind {
         FdmMechanicalSolverKindIR::DirectCudssMkl => {
             ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
         }
@@ -1042,6 +1065,57 @@ pub(crate) fn bind_elastodynamics_to_handle(
         };
         return Err(RunError { message: msg });
     }
+    let any_v21 = elasto.use_mixed_up_incompressible
+        || mat_include_barnett.iter().any(|&v| v != 0)
+        || mat_include_shape.iter().any(|&v| v != 0);
+    if any_v21 {
+        let v21_desc = ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1 {
+            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_elastodynamics_v21_physics_desc_v1>()
+                as u32,
+            material_count: n_mats as u32,
+            use_mixed_up_incompressible: u32::from(elasto.use_mixed_up_incompressible),
+            mat_include_barnett_gyromagnetic: if mat_include_barnett.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_include_barnett.as_ptr()
+            },
+            mat_include_shape_rotation: if mat_include_shape.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_include_shape.as_ptr()
+            },
+            mat_shape_normal_xyz: if mat_shape_normal_xyz.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_shape_normal_xyz.as_ptr()
+            },
+            mat_gamma0_m_a_s: if mat_gamma0.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_gamma0.as_ptr()
+            },
+            mat_alpha_llg: if mat_alpha.is_empty() {
+                std::ptr::null()
+            } else {
+                mat_alpha.as_ptr()
+            },
+        };
+        let rc_v21 = unsafe {
+            ffi::fullmag_fdm_context_set_elastodynamics_v21_physics_v1(handle, &v21_desc)
+        };
+        if rc_v21 != ffi::FULLMAG_FDM_OK {
+            let msg = unsafe {
+                let err = ffi::fullmag_fdm_backend_last_error(handle);
+                if err.is_null() {
+                    format!("fullmag_fdm_context_set_elastodynamics_v21_physics_v1 failed (rc={rc_v21})")
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                }
+            };
+            return Err(RunError { message: msg });
+        }
+    }
     Ok(())
 }
 
@@ -1133,6 +1207,30 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             "cell",
             "mech_grid",
             3 * mech_cells,
+        ),
+        "omega_lat_dot" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT,
+            3usize,
+            "xyz",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "sigma_edh" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH,
+            3usize,
+            "yz,xz,xy",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "pressure" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE,
+            1usize,
+            "scalar",
+            "cell",
+            "mech_grid",
+            mech_cells,
         ),
         "H_mel" => (
             ffi::FULLMAG_FDM_MECH_FIELD_H_MEL,

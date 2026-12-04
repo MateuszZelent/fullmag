@@ -82,6 +82,8 @@ export interface DecodedComplexFieldVector {
 }
 
 export interface DecodedTopology {
+  /** Spatial identity from the response that supplied these topology bytes. */
+  topologyFingerprint?: string | null;
   /** Canonical CSR cell count. */
   cellCount?: number;
   /** Canonical Fullmag cell type codes: 1=tet4, 2=prism6, 3=pyramid5, 4=hex8. */

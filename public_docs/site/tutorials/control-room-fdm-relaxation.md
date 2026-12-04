@@ -1,0 +1,128 @@
+---
+title: First FDM Relaxation in Control Room
+status: implemented
+doc_kind: reference
+audience: user
+owner: fullmag-public-docs
+---
+
+(public-docs-tutorials-control-room-fdm-relaxation)=
+# First FDM Relaxation in Control Room
+
+Create a 200 nm diameter sphere, give it permalloy parameters, and relax its magnetization
+on the CPU using a structured grid. You need a running Control Room. See
+{doc}`/getting-started/installation` if you still need to start it.
+
+## 1. Create a simulation
+
+1. On the Start Screen, choose **FDM simulation**.
+2. Name the study **First FDM relaxation**. Select **FDM**, **CPU**, and **Double (f64)**.
+3. Choose **Create simulation**. The Model tree and 3D viewport open.
+
+```{figure} /_static/images/tutorials/control-room-fdm/01-create.png
+:alt: New simulation dialog with FDM, CPU, and Double (f64) selected
+:class: fm-ui-figure
+:width: 100%
+
+The requested FDM backend, CPU device, and double precision.
+```
+
+## 2. Add the sphere
+
+1. Open Command Search with **Ctrl+Shift+P** and choose **Add Sphere**.
+2. In the Inspector, set **New object name** to `Sphere` and **Region** to `Sphere region`.
+3. Set **Radius** to **100 nm**, then choose **Apply**. The diameter is 200 nm.
+
+```{figure} /_static/images/tutorials/control-room-fdm/02-sphere.png
+:alt: Sphere draft in the Inspector with a radius of 100 nm
+:class: fm-ui-figure
+:width: 100%
+
+The Inspector shows the sphere radius before the geometry is applied.
+```
+
+## 3. Assign the material
+
+In the Model tree, open the sphere's **Material** node. Set **New material ID** to
+`material:py-sphere` and **Material display name** to `Permalloy`.
+Enable the switches for saturation magnetization and exchange stiffness when the fields
+are hidden, then enter the following values and select **Apply**.
+
+| Inspector field | Value |
+| --- | ---: |
+| Saturation magnetization, $M_s$ | 800 kA/m |
+| Exchange stiffness, $A_{\mathrm{ex}}$ | 13 pJ/m |
+| Gilbert damping, $\alpha$ | 0.02 |
+
+```{figure} /_static/images/tutorials/control-room-fdm/03-material.png
+:alt: Material Inspector with saturation magnetization, exchange stiffness, and Gilbert damping entered
+:class: fm-ui-figure
+:width: 100%
+
+The values shown are the inputs for this tutorial.
+```
+
+## 4. Set the initial magnetization
+
+Open the sphere's **Magnetic Texture** node. Choose **Uniform**, set **Direction**
+to **(0, 1, 0)**, and select **Apply Texture**. This points the initial magnetization along +Y.
+
+```{figure} /_static/images/tutorials/control-room-fdm/04-texture.png
+:alt: Magnetic Texture Inspector with the Uniform preset and direction (0, 1, 0)
+:class: fm-ui-figure
+:width: 100%
+
+The initial magnetization is uniform along +Y.
+```
+
+## 5. Add relaxation and enable exchange
+
+1. Select **Study → Stages** in the Model tree. Use Command Search to choose **Add Relax Stage**.
+2. Select the new Relax stage, set **Step limit** to **100**, and select **Apply**.
+3. Under the sphere's physics nodes, open **Exchange**. Turn on **Enable Hamiltonian term**
+   and select **Apply**. This example uses the exchange interaction.
+
+```{figure} /_static/images/tutorials/control-room-fdm/05-relax.png
+:alt: Relax stage Inspector showing a step limit of 100
+:class: fm-ui-figure
+:width: 100%
+
+Step limit is the maximum number of steps for the Relax stage.
+```
+
+## 6. Build the structured grid
+
+1. Select **Mesh** in the Model tree. Use **Cell size**, then enter **5 nm** for X, Y, and Z.
+2. Select **Save & Build Grid** and review the current grid settings in the confirmation.
+3. Select **Build Grid & Materialize Masks**. Wait for **FDM Grid Build Complete**.
+
+The 200 nm sphere spans 40 cells along each axis at 5 nm spacing. Only cells in the
+magnetic region participate in the magnetic model.
+
+```{figure} /_static/images/tutorials/control-room-fdm/06-mesh.png
+:alt: FDM Mesh Inspector with a 5 nm cell size on all three axes and the Save & Build Grid button
+:class: fm-ui-figure
+:width: 100%
+
+Set the cell size to 5 nm on X, Y, and Z before building the grid.
+```
+
+## 7. Run the study and inspect the result
+
+Choose **Compute** in the top bar. You can also choose **Study → Compute Study**
+or press **F5**. Open **Operations** in the footer and follow the run to **Completed**.
+If the footer is hidden, choose **Restore Diagnostics**. Inspect the magnetization
+in the viewport.
+
+The run can finish before 100 steps when it meets the convergence criterion.
+A run that reaches the step limit can complete with convergence still unmet.
+
+```{figure} /_static/images/tutorials/control-room-fdm/07-result.png
+:alt: Control Room showing the completed Relax stage and the sphere magnetization
+:class: fm-ui-figure
+:width: 100%
+
+The completed FDM relaxation and its magnetization preview.
+```
+
+For the script workflow and additional solver settings, see {doc}`/getting-started/first-fdm-simulation`.

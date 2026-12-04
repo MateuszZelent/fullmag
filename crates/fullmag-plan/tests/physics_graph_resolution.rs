@@ -1374,7 +1374,7 @@ fn fdm_object_scope_accepts_certified_magnet_and_geometry_aliases() {
         panic!("expected FDM plan");
     };
     let certificate = fdm.grid_certificate.as_ref().expect("grid certificate");
-    assert_eq!(certificate.object_ids, vec!["plate", "strip"]);
+    assert_eq!(certificate.object_ids, vec!["plate"]);
     assert!(certificate.region_legend.is_empty());
 
     let realization = plan
@@ -1390,6 +1390,20 @@ fn fdm_object_scope_accepts_certified_magnet_and_geometry_aliases() {
     );
     assert!(realization.modules[0].realized_cell_count > 0);
     assert!(realization.modules[0].reason.is_none());
+}
+
+#[test]
+fn fdm_grid_certificate_publishes_the_immutable_object_identity() {
+    let mut problem = ProblemIR::bootstrap_example();
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    problem.magnets[0].name = "Perforated film".to_string();
+    problem.magnets[0].object_id = Some("film-id".to_string());
+
+    let plan = fullmag_plan::plan(&problem).expect("single-grid FDM plan with a scene object ID");
+    let fullmag_ir::BackendPlanIR::Fdm(fdm) = &plan.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(fdm.grid_certificate.as_ref().unwrap().object_ids, ["film-id"]);
 }
 
 #[test]

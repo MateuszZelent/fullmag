@@ -19,6 +19,7 @@ export * from "./export3dArrowGeometry";
 export * from "./export3dGltfBuilder";
 export * from "./export3dZipArchive";
 export * from "./export3dVtkSerializer";
+export * from "./plot3dExportHelpers";
 
 const FORMAT_METADATA: Readonly<
   Record<Export3DFormat, { extension: string; mimeType: string }>

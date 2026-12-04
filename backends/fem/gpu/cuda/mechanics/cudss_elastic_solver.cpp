@@ -638,6 +638,7 @@ void GpuElasticCudssSolver::release() noexcept
     lower_.release();
     full_.release();
     reference_has_krot_ = false;
+    krot_dirty_ = false;
     num_rbm_ = 0;
     initialized_ = false;
 }
@@ -881,7 +882,27 @@ bool GpuElasticCudssSolver::initialize(
     const int zero_opt = 0;
     cudssConfigSet(cudss_config_, CUDSS_CONFIG_HYBRID_MEMORY_MODE, &zero_opt, sizeof(zero_opt));
     cudssConfigSet(cudss_config_, CUDSS_CONFIG_HYBRID_EXECUTE_MODE, &zero_opt, sizeof(zero_opt));
-    cudssConfigSet(cudss_config_, CUDSS_CONFIG_IR_N_STEPS, &zero_opt, sizeof(zero_opt));
+    if (config_.symmetric_indefinite) {
+        // Scaled pivot epsilon + device iterative refinement for zero-diagonal saddle-point
+        // Taylor-Hood systems under cuDSS symmetric indefinite LDL^T static pivoting.
+        const auto pivot_eps_alg = CUDSS_PIVOT_EPSILON_ALG_SCALED;
+        const int ir_n_steps = 2;
+        const double ir_tol = std::min(1.0e-12, std::max(1.0e-13, 0.1 * config_.rel_tol));
+        if (!check_cudss(cudssConfigSet(cudss_config_, CUDSS_CONFIG_PIVOT_EPSILON_ALG,
+                                        &pivot_eps_alg, sizeof(pivot_eps_alg)),
+                         "set pivot epsilon alg", error) ||
+            !check_cudss(cudssConfigSet(cudss_config_, CUDSS_CONFIG_IR_N_STEPS,
+                                        &ir_n_steps, sizeof(ir_n_steps)),
+                         "set IR n steps", error) ||
+            !check_cudss(cudssConfigSet(cudss_config_, CUDSS_CONFIG_IR_TOL,
+                                        &ir_tol, sizeof(ir_tol)),
+                         "set IR tol", error)) {
+            release();
+            return false;
+        }
+    } else {
+        cudssConfigSet(cudss_config_, CUDSS_CONFIG_IR_N_STEPS, &zero_opt, sizeof(zero_opt));
+    }
 
     workspace_phase_ = WorkspacePhase::Factorization;
     mem_handler_.ctx = this;
@@ -968,12 +989,30 @@ bool GpuElasticCudssSolver::initialize(
     }
     if (written != sizeof(info) || info != 0) {
         error = "GpuElasticCudssSolver initial factorization failed with cuDSS info=" +
-                std::to_string(info) + " (matrix not SPD)";
+                std::to_string(info) +
+                (config_.symmetric_indefinite ? " (singular or indefinite pivot failure)" : " (matrix not SPD)");
         release();
         return false;
     }
 
     // 10. Warm solve (populates workspace_pool_) + capture CudssElasticDeviceGraph + lock ReusedSolve!
+    // Keep h_warm_rhs alive past cudaStreamSynchronize(stream) so async H2D never dangles!
+    std::vector<double> h_warm_rhs;
+    if (config_.symmetric_indefinite) {
+        // Use a non-zero masked probe RHS during WarmSolve so cuDSS allocates any iterative
+        // refinement scratch slots into workspace_pool_ before locking ReusedSolve.
+        fill_probe_rhs(h_warm_rhs, n, 1u);
+        if (!check_cuda(cudaMemcpyAsync(d_graph_b_, h_warm_rhs.data(), vec_bytes,
+                                        cudaMemcpyHostToDevice, stream), "upload warm probe rhs", error)) {
+            release();
+            return false;
+        }
+        launch_mask_pinned_rhs_kernel(n, d_pinned_mask_, d_graph_b_, d_graph_b_, stream);
+        if (!check_cuda(cudaPeekAtLastError(), "mask warm probe rhs", error)) {
+            release();
+            return false;
+        }
+    }
     workspace_phase_ = WorkspacePhase::WarmSolve;
     if (!check_cudss(cudssExecute(
             cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_, cudss_data_,
@@ -983,7 +1022,19 @@ bool GpuElasticCudssSolver::initialize(
         return false;
     }
     workspace_phase_ = WorkspacePhase::ReusedSolve;
-    if (!device_graph_.capture(
+    if (config_.symmetric_indefinite) {
+        // cuDSS symmetric-indefinite iterative refinement (IR_N_STEPS = 2) performs host
+        // convergence checks incompatible with CUDA stream capture and would invalidate `stream`
+        // if capture were attempted; keep direct-stream cudssExecute(CUDSS_PHASE_SOLVE) reusing
+        // workspace_pool_ instead.
+        device_graph_.reset();
+        if (!check_cuda(cudaMemsetAsync(d_graph_b_, 0, vec_bytes, stream), "clear warm graph b", error) ||
+            !check_cuda(cudaMemsetAsync(d_graph_x_, 0, vec_bytes, stream), "clear warm graph x", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync clear warm buffers", error)) {
+            release();
+            return false;
+        }
+    } else if (!device_graph_.capture(
             cudss_handle_, cudss_config_, cudss_data_, cudss_A_, cudss_x_, cudss_b_,
             d_graph_b_, d_graph_x_, n, stream, error)) {
         // Note: if graph capture fails on an exotic small/driver edge case, fail closed cleanly
@@ -996,6 +1047,8 @@ bool GpuElasticCudssSolver::initialize(
     cM_ref_ = cM_ref;
     cD_ref_ = cD_ref;
     cK_ref_ = cK_ref;
+    reference_has_krot_ = config_.symmetric_indefinite ? (has_krot_lower && has_krot_full) : false;
+    krot_dirty_ = false;
     max_pcg_iters_observed_ = 0u;
     dt_refactor_count_ = 0u;
     max_rel_residual_observed_ = 0.0;
@@ -1016,17 +1069,20 @@ bool GpuElasticCudssSolver::assemble_effective_matrix(
         return false;
     }
     const bool krot_avail = use_krot && lower_.d_Krot_val != nullptr && full_.d_Krot_val != nullptr;
+    const double pinned_diag = config_.symmetric_indefinite
+                                   ? std::max(1.0, config_.pinned_diag_scale)
+                                   : 1.0;
     launch_assemble_effective_csr_kernel(
         lower_.nnz, lower_.d_M_val, lower_.d_D_val, lower_.d_K_val, lower_.d_Krot_val,
         cM, cD, cK, krot_avail, lower_.d_Ktilde_val, stream);
     launch_apply_pinned_dirichlet_csr_kernel(
-        lower_.n_dofs, lower_.d_offsets, lower_.d_columns, d_pinned_mask_, lower_.d_Ktilde_val, stream);
+        lower_.n_dofs, lower_.d_offsets, lower_.d_columns, d_pinned_mask_, lower_.d_Ktilde_val, stream, pinned_diag);
 
     launch_assemble_effective_csr_kernel(
         full_.nnz, full_.d_M_val, full_.d_D_val, full_.d_K_val, full_.d_Krot_val,
         cM, cD, cK, krot_avail, full_.d_Ktilde_val, stream);
     launch_apply_pinned_dirichlet_csr_kernel(
-        full_.n_dofs, full_.d_offsets, full_.d_columns, d_pinned_mask_, full_.d_Ktilde_val, stream);
+        full_.n_dofs, full_.d_offsets, full_.d_columns, d_pinned_mask_, full_.d_Ktilde_val, stream, pinned_diag);
 
     return check_cuda(cudaPeekAtLastError(), "assemble effective CSR", error);
 }
@@ -1038,12 +1094,18 @@ bool GpuElasticCudssSolver::refactorize(
     double cK,
     cudaStream_t stream,
     std::string &error,
-    TransferAudit *transfer_audit)
+    TransferAudit *transfer_audit,
+    bool force_full_factorization)
 {
     if (!initialized_) {
         error = "GpuElasticCudssSolver::refactorize called before initialize";
         return false;
     }
+
+    const cudssPhase_t primary_phase =
+        (force_full_factorization && config_.symmetric_indefinite)
+            ? CUDSS_PHASE_FACTORIZATION
+            : CUDSS_PHASE_REFACTORIZATION;
 
     const bool in_hot_loop = (transfer_audit != nullptr && transfer_audit->hot_loop_depth > 0);
     if (in_hot_loop) {
@@ -1058,10 +1120,21 @@ bool GpuElasticCudssSolver::refactorize(
             return false;
         }
         workspace_phase_ = WorkspacePhase::Factorization;
-        if (!check_cudss(cudssExecute(
-                cudss_handle_, CUDSS_PHASE_REFACTORIZATION, cudss_config_, cudss_data_,
-                cudss_A_, cudss_x_, cudss_b_), "hot-loop refactorization", error)) {
-            return false;
+        std::string refact_err;
+        const bool primary_ok = check_cudss(cudssExecute(
+                cudss_handle_, primary_phase, cudss_config_, cudss_data_,
+                cudss_A_, cudss_x_, cudss_b_), "hot-loop refactorization", refact_err);
+        if (!primary_ok) {
+            if (config_.symmetric_indefinite && primary_phase == CUDSS_PHASE_REFACTORIZATION) {
+                if (!check_cudss(cudssExecute(
+                        cudss_handle_, CUDSS_PHASE_FACTORIZATION, cudss_config_, cudss_data_,
+                        cudss_A_, cudss_x_, cudss_b_), "hot-loop symmetric-indefinite full factorization fallback", error)) {
+                    return false;
+                }
+            } else {
+                error = refact_err;
+                return false;
+            }
         }
         workspace_phase_ = WorkspacePhase::WarmSolve;
         dt_ref_ = new_dt_ref;
@@ -1078,33 +1151,70 @@ bool GpuElasticCudssSolver::refactorize(
     }
 
     // Outside hot loop: full synchronized refactorization + CUDSS_DATA_INFO check + CUDA Graph recompile!
-    workspace_phase_ = WorkspacePhase::Factorization;
-    if (!check_cudss(cudssExecute(
-            cudss_handle_, CUDSS_PHASE_REFACTORIZATION, cudss_config_, cudss_data_,
-            cudss_A_, cudss_x_, cudss_b_), "refactorization", error) ||
-        !check_cuda(cudaStreamSynchronize(stream), "sync refactorization", error)) {
-        return false;
-    }
-    int info = -1;
-    size_t written = 0;
-    if (!check_cudss(cudssDataGet(cudss_handle_, cudss_data_, CUDSS_DATA_INFO, &info, sizeof(info), &written),
-                     "query refactor info", error)) {
-        return false;
-    }
-    if (written != sizeof(info) || info != 0) {
-        error = "GpuElasticCudssSolver refactorization failed with cuDSS info=" + std::to_string(info);
-        return false;
-    }
+    // For symmetric indefinite systems, fall back once to CUDSS_PHASE_FACTORIZATION if stale pivoting fails.
+    auto run_factor_phase = [&](cudssPhase_t phase, const char *label, int &out_info, std::string &phase_err) -> bool {
+        workspace_phase_ = WorkspacePhase::Factorization;
+        if (!check_cudss(cudssExecute(
+                cudss_handle_, phase, cudss_config_, cudss_data_,
+                cudss_A_, cudss_x_, cudss_b_), label, phase_err) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync factorization phase", phase_err)) {
+            return false;
+        }
+        out_info = -1;
+        size_t written = 0;
+        if (!check_cudss(cudssDataGet(cudss_handle_, cudss_data_, CUDSS_DATA_INFO, &out_info, sizeof(out_info), &written),
+                         "query refactor info", phase_err)) {
+            return false;
+        }
+        if (written != sizeof(out_info) || out_info != 0) {
+            phase_err = "GpuElasticCudssSolver refactorization failed with cuDSS info=" + std::to_string(out_info);
+            return false;
+        }
+        return true;
+    };
 
-    // Free stale solve pool slots & warm-solve to repopulate exact workspace before recapturing graph
-    for (auto &block : workspace_pool_) {
-        if (block.ptr != nullptr) {
-            cudaFree(block.ptr);
-            block.ptr = nullptr;
+    int info = -1;
+    std::string primary_err;
+    if (!run_factor_phase(primary_phase, "refactorization", info, primary_err)) {
+        if (config_.symmetric_indefinite && primary_phase == CUDSS_PHASE_REFACTORIZATION) {
+            if (!run_factor_phase(CUDSS_PHASE_FACTORIZATION,
+                                  "symmetric-indefinite full factorization fallback", info, error)) {
+                return false;
+            }
+        } else {
+            error = primary_err;
+            return false;
         }
     }
-    workspace_pool_.clear();
 
+    // Free stale solve pool slots & warm-solve to repopulate exact workspace before recapturing graph.
+    // Under symmetric_indefinite (IR_N_STEPS = 2), cudss_data_ retains live internal solve buffers
+    // allocated from workspace_pool_; keep workspace_pool_ intact across refactorizations and free
+    // only after cudssDataDestroy() in release().
+    if (!config_.symmetric_indefinite) {
+        for (auto &block : workspace_pool_) {
+            if (block.ptr != nullptr) {
+                cudaFree(block.ptr);
+                block.ptr = nullptr;
+            }
+        }
+        workspace_pool_.clear();
+    }
+
+    const size_t vec_bytes = static_cast<size_t>(lower_.n_dofs) * sizeof(double);
+    // Keep h_warm_rhs alive past cudaStreamSynchronize(stream) so async H2D never dangles!
+    std::vector<double> h_warm_rhs;
+    if (config_.symmetric_indefinite) {
+        fill_probe_rhs(h_warm_rhs, lower_.n_dofs, 2u);
+        if (!check_cuda(cudaMemcpyAsync(d_graph_b_, h_warm_rhs.data(), vec_bytes,
+                                        cudaMemcpyHostToDevice, stream), "upload post-refactor probe rhs", error)) {
+            return false;
+        }
+        launch_mask_pinned_rhs_kernel(lower_.n_dofs, d_pinned_mask_, d_graph_b_, d_graph_b_, stream);
+        if (!check_cuda(cudaPeekAtLastError(), "mask post-refactor probe rhs", error)) {
+            return false;
+        }
+    }
     workspace_phase_ = WorkspacePhase::WarmSolve;
     if (!check_cudss(cudssExecute(
             cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_, cudss_data_,
@@ -1113,7 +1223,16 @@ bool GpuElasticCudssSolver::refactorize(
         return false;
     }
     workspace_phase_ = WorkspacePhase::ReusedSolve;
-    if (!device_graph_.capture(
+    if (config_.symmetric_indefinite) {
+        // Skip CUDA stream capture under symmetric-indefinite IR_N_STEPS=2 so `stream` is never
+        // invalidated; direct-stream cudssExecute(CUDSS_PHASE_SOLVE) reuses workspace_pool_.
+        device_graph_.reset();
+        if (!check_cuda(cudaMemsetAsync(d_graph_b_, 0, vec_bytes, stream), "clear post-refactor graph b", error) ||
+            !check_cuda(cudaMemsetAsync(d_graph_x_, 0, vec_bytes, stream), "clear post-refactor graph x", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "sync post-refactor clear", error)) {
+            return false;
+        }
+    } else if (!device_graph_.capture(
             cudss_handle_, cudss_config_, cudss_data_, cudss_A_, cudss_x_, cudss_b_,
             d_graph_b_, d_graph_x_, lower_.n_dofs, stream, error)) {
         return false;
@@ -1409,11 +1528,13 @@ bool GpuElasticCudssSolver::solve(
         if (!rigid_bodies_.check_load(d_b_masked_, stream, transfer_audit, error)) return false;
     }
     auto refine_direct_solution = [&]() -> bool {
-        // Up to 2 steps of device-resident iterative refinement on the certified physical
-        // residual (matching CpuMklPardisoSolver) to eliminate direct Cholesky rounding error
-        // when tight elastic_rtol (~1e-14) is requested on high-aspect-ratio domains.
+        // Device-resident iterative refinement on the certified physical residual (matching
+        // CpuMklPardisoSolver): up to 2 steps for SPD and up to 4 steps for symmetric-indefinite
+        // Taylor-Hood saddle-point systems to eliminate direct LDL^T rounding error on
+        // ill-conditioned incompressible domains (e.g. nu = 0.49999 cantilevers).
+        const int max_ref_iters = config_.symmetric_indefinite ? 4 : 2;
         for (int ref_it = 0;
-             ref_it < 2 && !out_result.converged && std::isfinite(out_result.true_rel_residual);
+             ref_it < max_ref_iters && !out_result.converged && std::isfinite(out_result.true_rel_residual);
              ++ref_it) {
             launch_mask_pinned_rhs_kernel(lower_.n_dofs, d_pinned_mask_, d_r_true_, d_b_masked_, stream);
             if (!check_cuda(cudaPeekAtLastError(), "mask refinement residual", error) ||
@@ -1428,6 +1549,61 @@ bool GpuElasticCudssSolver::solve(
         }
         return true;
     };
+
+    if (config_.symmetric_indefinite) {
+        // Saddle-point [H1(P2)]^3 x H1(P1^cont) matrix is symmetric indefinite (CUDSS_MTYPE_SYMMETRIC):
+        // NEVER invoke SPD Frozen-Factor PCG! Reuse the factorized LDL^T matrix whenever
+        // (cM, cD, cK, use_krot) match and K_rot has not changed; otherwise assemble and refactorize.
+        const bool krot_avail = use_krot && lower_.d_Krot_val != nullptr && full_.d_Krot_val != nullptr;
+        const bool same_matrix =
+            (cM == cM_ref_ && cD == cD_ref_ && cK == cK_ref_ &&
+             krot_avail == reference_has_krot_ &&
+             (!krot_avail || !krot_dirty_));
+        if (same_matrix) {
+            if (!run_direct_solve_device(d_b, d_x, stream, error) ||
+                !certify_solution(d_b, d_x, cM, cD, cK, krot_avail, stream, transfer_audit, out_result, error) ||
+                !refine_direct_solution()) {
+                return false;
+            }
+            if (out_result.converged) {
+                return true;
+            }
+        }
+        if (!assemble_effective_matrix(cM, cD, cK, krot_avail, stream, error) ||
+            !refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit)) {
+            return false;
+        }
+        reference_has_krot_ = krot_avail;
+        krot_dirty_ = false;
+        if (!run_direct_solve_device(d_b, d_x, stream, error) ||
+            !certify_solution(d_b, d_x, cM, cD, cK, krot_avail, stream, transfer_audit, out_result, error) ||
+            !refine_direct_solution()) {
+            return false;
+        }
+        if (!out_result.converged) {
+            // Dynamic RBM pin or stiffness-sign change can invalidate stale refactorization pivots;
+            // retry once with full CUDSS_PHASE_FACTORIZATION before failing closed.
+            error.clear();
+            if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit,
+                             /*force_full_factorization=*/true) ||
+                !run_direct_solve_device(d_b, d_x, stream, error) ||
+                !certify_solution(d_b, d_x, cM, cD, cK, krot_avail, stream, transfer_audit, out_result, error) ||
+                !refine_direct_solution()) {
+                return false;
+            }
+        }
+        if (workspace_phase_ == WorkspacePhase::WarmSolve) {
+            workspace_phase_ = WorkspacePhase::ReusedSolve;
+        }
+        out_result.triggered_refactor = true;
+        if (!out_result.converged && error.empty()) {
+            std::ostringstream oss;
+            oss << "GpuElasticCudssSolver (symmetric indefinite) failed to converge after refactorization (rel_res="
+                << out_result.true_rel_residual << ", abs_res=" << out_result.true_abs_residual << ")";
+            error = oss.str();
+        }
+        return out_result.converged;
+    }
 
     // cK can be of order dt^2. An absolute tolerance here aliases distinct time steps.
     if (!force_pcg && !use_krot && !reference_has_krot_ &&

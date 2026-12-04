@@ -2,8 +2,17 @@
 
 import { CopyPlus, Cpu } from "lucide-react";
 
-import { ELASTIC_SYMMETRY_LABELS } from "@/shared/domain/material/materialLibrary";
+import {
+  ELASTIC_SYMMETRIES,
+  ELASTIC_SYMMETRY_LABELS,
+  ELASTIC_SYMMETRY_OPTION_LABELS,
+} from "@/shared/domain/material/materialLibrary";
 import { Button } from "@/shared/ui/Button";
+import {
+  CrystalOrientationEditor,
+  MechanicalDampingEditor,
+  Voigt21MatrixEditor,
+} from "@/shared/ui/material";
 
 import {
   CONDUCTIVITY_UNITS,
@@ -16,8 +25,13 @@ import type {
   InspectorSectionSpec,
 } from "../../../template";
 import {
+  draftToMaterialMechanicalDamping,
+  draftToStiffness6x6,
+  patchDraftFromMechanicalDamping,
   type UnifiedObjectMaterialDraft,
   validateDraftBornStability,
+  validateDraftCrystalOrientation,
+  validateDraftMechanicalDamping,
 } from "./materialShared";
 
 function hasActiveElasticity(d: UnifiedObjectMaterialDraft): boolean {
@@ -45,7 +59,9 @@ function validateMagnetoelasticSymmetryCompatibility(
 
 /**
  * Builds Section 5 ("Mechanical & elasticity" for `elastic_solid`, or
- * "Electrical, mechanical & magnetoelastic" for magnetic/conducting bodies).
+ * "Electrical, mechanical & magnetoelastic" for magnetic/conducting bodies),
+ * exposing all 7 crystal symmetries, Voigt-21 stiffness editor, SO(3) crystal
+ * orientation editor, and all 5 v2 mechanical damping models.
  */
 export function buildElasticAndMagnetoelasticSection(
   baseline: UnifiedObjectMaterialDraft,
@@ -114,12 +130,10 @@ export function buildElasticAndMagnetoelasticSection(
         showWhen: hasActiveElasticity,
         validate: (v, d) =>
           validateMagnetoelasticSymmetryCompatibility(v, d.magnetoelasticKind, d),
-        options: [
-          { value: "isotropic", label: "Isotropic (E, \u03bd)" },
-          { value: "cubic", label: "Cubic (C11, C12, C44)" },
-          { value: "hexagonal", label: "Hexagonal (C11, C12, C13, C33, C44)" },
-          { value: "trigonal_3m", label: "Trigonal 3m (C11, C12, C13, C14, C33, C44)" },
-        ],
+        options: ELASTIC_SYMMETRIES.map((sym) => ({
+          value: sym,
+          label: ELASTIC_SYMMETRY_OPTION_LABELS[sym],
+        })),
       },
       {
         key: "youngsModulusPa",
@@ -155,7 +169,10 @@ export function buildElasticAndMagnetoelasticSection(
         defaultDisplayUnit: "GPa",
         min: 0,
         minExclusive: true,
-        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry !== "isotropic",
+        showWhen: (d) =>
+          hasActiveElasticity(d) &&
+          d.elasticSymmetry !== "isotropic" &&
+          d.elasticSymmetry !== "anisotropic",
         validate: (v, d) => validateDraftBornStability({ ...d, c11: v }),
       },
       {
@@ -169,7 +186,10 @@ export function buildElasticAndMagnetoelasticSection(
         ),
         units: ELASTIC_MODULUS_UNITS,
         defaultDisplayUnit: "GPa",
-        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry !== "isotropic",
+        showWhen: (d) =>
+          hasActiveElasticity(d) &&
+          d.elasticSymmetry !== "isotropic" &&
+          d.elasticSymmetry !== "anisotropic",
         validate: (v, d) => validateDraftBornStability({ ...d, c12: v }),
       },
       {
@@ -185,7 +205,10 @@ export function buildElasticAndMagnetoelasticSection(
         defaultDisplayUnit: "GPa",
         min: 0,
         minExclusive: true,
-        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry !== "isotropic",
+        showWhen: (d) =>
+          hasActiveElasticity(d) &&
+          d.elasticSymmetry !== "isotropic" &&
+          d.elasticSymmetry !== "anisotropic",
         validate: (v, d) => validateDraftBornStability({ ...d, c44: v }),
       },
       {
@@ -201,7 +224,10 @@ export function buildElasticAndMagnetoelasticSection(
         defaultDisplayUnit: "GPa",
         showWhen: (d) =>
           hasActiveElasticity(d) &&
-          (d.elasticSymmetry === "hexagonal" || d.elasticSymmetry === "trigonal_3m"),
+          (d.elasticSymmetry === "hexagonal" ||
+            d.elasticSymmetry === "trigonal_3m" ||
+            d.elasticSymmetry === "tetragonal_4mmm" ||
+            d.elasticSymmetry === "orthorhombic"),
         validate: (v, d) => validateDraftBornStability({ ...d, c13: v }),
       },
       {
@@ -219,7 +245,10 @@ export function buildElasticAndMagnetoelasticSection(
         minExclusive: true,
         showWhen: (d) =>
           hasActiveElasticity(d) &&
-          (d.elasticSymmetry === "hexagonal" || d.elasticSymmetry === "trigonal_3m"),
+          (d.elasticSymmetry === "hexagonal" ||
+            d.elasticSymmetry === "trigonal_3m" ||
+            d.elasticSymmetry === "tetragonal_4mmm" ||
+            d.elasticSymmetry === "orthorhombic"),
         validate: (v, d) => validateDraftBornStability({ ...d, c33: v }),
       },
       {
@@ -237,19 +266,120 @@ export function buildElasticAndMagnetoelasticSection(
         validate: (v, d) => validateDraftBornStability({ ...d, c14: v }),
       },
       {
-        key: "mechanicalDampingEta",
-        type: "number",
-        label: "Mechanical damping \u03b7 (s\u207b\u00b9)",
+        key: "c66",
+        type: "quantity",
+        label: "Shear stiffness C66",
+        symbol: (
+          <>
+            C<sub>66</sub>
+          </>
+        ),
+        units: ELASTIC_MODULUS_UNITS,
+        defaultDisplayUnit: "GPa",
         min: 0,
-        step: 100,
-        showWhen: hasActiveElasticity,
-        validate: (v) => (v < 0 ? "Mechanical damping \u03b7 must be non-negative." : null),
+        minExclusive: true,
+        showWhen: (d) =>
+          hasActiveElasticity(d) &&
+          (d.elasticSymmetry === "tetragonal_4mmm" || d.elasticSymmetry === "orthorhombic"),
+        validate: (v, d) => validateDraftBornStability({ ...d, c66: v }),
+      },
+      {
+        key: "c22",
+        type: "quantity",
+        label: "Orthorhombic stiffness C22",
+        symbol: (
+          <>
+            C<sub>22</sub>
+          </>
+        ),
+        units: ELASTIC_MODULUS_UNITS,
+        defaultDisplayUnit: "GPa",
+        min: 0,
+        minExclusive: true,
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry === "orthorhombic",
+        validate: (v, d) => validateDraftBornStability({ ...d, c22: v }),
+      },
+      {
+        key: "c23",
+        type: "quantity",
+        label: "Orthorhombic stiffness C23",
+        symbol: (
+          <>
+            C<sub>23</sub>
+          </>
+        ),
+        units: ELASTIC_MODULUS_UNITS,
+        defaultDisplayUnit: "GPa",
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry === "orthorhombic",
+        validate: (v, d) => validateDraftBornStability({ ...d, c23: v }),
+      },
+      {
+        key: "c55",
+        type: "quantity",
+        label: "Shear stiffness C55",
+        symbol: (
+          <>
+            C<sub>55</sub>
+          </>
+        ),
+        units: ELASTIC_MODULUS_UNITS,
+        defaultDisplayUnit: "GPa",
+        min: 0,
+        minExclusive: true,
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry === "orthorhombic",
+        validate: (v, d) => validateDraftBornStability({ ...d, c55: v }),
+      },
+      {
+        key: "voigt21Pa",
+        type: "custom",
+        wide: true,
+        label: "Voigt-21 stiffness tensor",
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticSymmetry === "anisotropic",
+        validate: (_v, d) => validateDraftBornStability(d),
+        render: (ctx) => (
+          <Voigt21MatrixEditor
+            mode="stiffness"
+            value={ctx.draft.voigt21Pa}
+            onChange={(next) => ctx.setField("voigt21Pa", next)}
+          />
+        ),
       },
       {
         type: "readonly",
         label: "Born elastic stability",
         showWhen: hasActiveElasticity,
         format: (d) => validateDraftBornStability(d) ?? "Stable (SPD)",
+      },
+      {
+        key: "crystalRotationSo3",
+        type: "custom",
+        wide: true,
+        label: "Crystal orientation",
+        showWhen: hasActiveElasticity,
+        validate: (_v, d) => validateDraftCrystalOrientation(d),
+        render: (ctx) => (
+          <CrystalOrientationEditor
+            value={ctx.draft.crystalRotationSo3}
+            onChange={(next) => ctx.setField("crystalRotationSo3", next)}
+          />
+        ),
+      },
+      {
+        key: "mechanicalDampingEta",
+        type: "custom",
+        wide: true,
+        label: "Mechanical damping",
+        showWhen: hasActiveElasticity,
+        validate: (_v, d) => validateDraftMechanicalDamping(d),
+        render: (ctx) => (
+          <MechanicalDampingEditor
+            stiffness6x6={draftToStiffness6x6(ctx.draft)}
+            value={draftToMaterialMechanicalDamping(ctx.draft)}
+            onChange={(next) =>
+              ctx.patchDraft(patchDraftFromMechanicalDamping(next, ctx.draft))
+            }
+          />
+        ),
       },
       {
         key: "magnetoelasticKind",

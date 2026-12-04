@@ -1112,7 +1112,14 @@ impl ProblemIR {
             fn is_elastic_only_field_name(name: &str) -> bool {
                 matches!(
                     name,
-                    "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
+                    "u" | "u_dot"
+                        | "eps"
+                        | "sigma"
+                        | "eden_el"
+                        | "eden_kin_el"
+                        | "omega_rot"
+                        | "pressure"
+                        | "omega_lat_dot"
                 )
             }
             fn is_elastic_only_scalar_name(name: &str) -> bool {

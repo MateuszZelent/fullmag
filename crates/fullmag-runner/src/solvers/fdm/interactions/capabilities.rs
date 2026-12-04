@@ -41,6 +41,9 @@ pub(crate) fn unsupported_cpu_fdm_terms(
                         | "eden_kin_el"
                         | "omega_rot"
                         | "sigma_rot"
+                        | "pressure"
+                        | "omega_lat_dot"
+                        | "sigma_edh"
                 )
         }
         OutputIR::Snapshot { field, .. } => {
@@ -58,6 +61,9 @@ pub(crate) fn unsupported_cpu_fdm_terms(
                             | "eden_kin_el"
                             | "omega_rot"
                             | "sigma_rot"
+                            | "pressure"
+                            | "omega_lat_dot"
+                            | "sigma_edh"
                     ))
         }
         _ => false,

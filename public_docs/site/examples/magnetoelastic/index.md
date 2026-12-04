@@ -29,6 +29,9 @@ conditions, and numerical solvers, see
 - **Flauger Ni/Al bilayer & CoFeB/$\mathrm{SiO}_2$ cantilever (`G2`):** `examples/validation/magnetoelastic_g2_bilayer_ni_al_and_cantilever.py`
 - **Rayleigh SAW, Thomsen laser pulse & oblique PML/ABL (`G3`):** `examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py`
 - **Thermal FDT equipartition, 4-lane parity & 4-rank MPI (`G8`):** `examples/validation/magnetoelastic_g8_four_lane_parity.py`
+- **Barnett gyromagnetic effect, Einstein–de Haas conservation & $(k,\omega)$ cross-susceptibility (`G9`):** `examples/validation/magnetoelastic_g9_barnett_edh.py`
+- **Nanson surface-tilt shape-anisotropy rotation, Goldstone mode & chiral SAW rectification (`G10`):** `examples/validation/magnetoelastic_g10_shape_rotation.py`
+- **Near-incompressible FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$ elasticity ($\nu \in [0.499, 0.49999]$, `G11`):** `examples/validation/magnetoelastic_g11_taylor_hood.py`
 
 ```{toctree}
 :maxdepth: 1

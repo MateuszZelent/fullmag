@@ -3130,6 +3130,7 @@ def _apply_stage(
                 "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
                 "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
                 "eigen_magnetostatic_bc", "eigen_bias_field_sweep",
+                "eigen_calculation_mode",
                 "eigen_include_mechanics", "eigen_equilibrium_mechanics",
                 "eigen_mechanical_damping_policy",
             },
@@ -3213,9 +3214,25 @@ def _apply_stage(
             bc["kind"] = stage["eigen_spin_wave_bc"]
         if isinstance(bc, (str, Mapping)) and bc:
             e_kw["bc"] = _build_spin_wave_bc(bc)
-        _apply_solver(study, stage)
-        spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
-        study.stages.add_stage(spec, **stage_id_kw)
+        capture_dispersion = stage.get("eigen_calculation_mode") == "dispersion_modal"
+        state = world._state.current() if capture_dispersion else None
+        previous_outputs = list(state._outputs) if state is not None else None
+        previous_outputs_explicit = state._outputs_explicit if state is not None else None
+        try:
+            if state is not None:
+                from fullmag.model.outputs import SaveDispersion, SaveSpectrum
+
+                if not any(isinstance(output, SaveSpectrum) for output in state._outputs):
+                    study.save("spectrum")
+                if not any(isinstance(output, SaveDispersion) for output in state._outputs):
+                    study.save("dispersion")
+            _apply_solver(study, stage)
+            spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
+            study.stages.add_stage(spec, **stage_id_kw)
+        finally:
+            if state is not None:
+                state._outputs = previous_outputs
+                state._outputs_explicit = previous_outputs_explicit
         return
 
     if kind == "frequency_response":
@@ -3658,7 +3675,7 @@ def materialize_loaded_problem(
                 pipeline = _flat_pipeline_for_stage_magnetization(study_map)
                 if pipeline is not None:
                     scene["study"] = {**study_map, "study_pipeline": pipeline}
-        builder = build_builder_from_scene_document(scene)
+        builder = build_builder_from_scene_document(scene, source_root=source_root)
         if include_authored_stages and _scene_pipeline_contains_macro(
             builder.get("study_pipeline")
         ):

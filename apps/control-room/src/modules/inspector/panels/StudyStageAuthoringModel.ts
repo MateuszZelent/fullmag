@@ -3978,6 +3978,24 @@ function spectralDraft(
   index: number,
   kind: "eigenmodes" | "frequency_response",
 ): StudyStageDraft {
+  const calculationMode = spectralRecordValue(record, kind, "calculation_mode");
+  const kPath =
+    kind === "eigenmodes"
+      ? spectralRecordValue(record, kind, "k_path")
+      : undefined;
+  const inferredCalculationMode =
+    kind === "eigenmodes" &&
+    calculationMode === undefined &&
+    typeof kPath === "string" &&
+    kPath.trim().length > 0
+      ? "dispersion_modal"
+      : base.calculationMode;
+  const spinWaveBc =
+    kind === "eigenmodes"
+      ? spectralRecordValue(record, kind, "spin_wave_bc_config") ??
+        spectralRecordValue(record, kind, "spin_wave_bc") ??
+        record?.bc
+      : spectralRecordValue(record, kind, "spin_wave_bc") ?? record?.bc;
   const biasFieldSweep = asRecord(
     kind === "eigenmodes"
       ? spectralRecordValue(record, kind, "bias_field_sweep")
@@ -3997,12 +4015,12 @@ function spectralDraft(
       biasFieldSweep?.samples_a_per_m,
     ),
     bc: scalarOrObjectText(
-      spectralRecordValue(record, kind, "spin_wave_bc") ?? record?.bc,
+      spinWaveBc,
       base.bc,
     ),
     calculationMode: scalarText(
-      spectralRecordValue(record, kind, "calculation_mode"),
-      base.calculationMode,
+      calculationMode,
+      inferredCalculationMode,
     ),
     count: scalarText(spectralRecordValue(record, kind, "count"), base.count),
     dampingPolicy: canonicalSpectralOption(
@@ -4032,15 +4050,13 @@ function spectralDraft(
       base.includeDemag,
     ),
     kPath: scalarText(
-      kind === "eigenmodes" ? spectralRecordValue(record, kind, "k_path") : undefined,
+      kPath,
       base.kPath,
     ),
     kSampling: objectText(spectralRecordValue(record, kind, "k_sampling")),
     kVector: vectorText(spectralRecordValue(record, kind, "k_vector"), ""),
     magnetostaticBc: scalarText(
-      kind === "frequency_response"
-        ? spectralRecordValue(record, kind, "magnetostatic_bc")
-        : record?.magnetostatic_bc,
+      spectralRecordValue(record, kind, "magnetostatic_bc"),
       base.magnetostaticBc,
     ),
     normalization: canonicalSpectralOption(
