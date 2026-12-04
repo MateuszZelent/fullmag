@@ -14,20 +14,22 @@ Cut three through-holes into a 600 × 320 × 12 nm magnetic film using Boolean S
 ## 1. Create the film
 
 1. Open a new **FDM simulation**. Choose **CPU** and **Double (f64)**.
-2. In Command Search, choose **Add Box**. Set **New object name** to `Film` and **Region** to `Film region`.
-3. Set **Extent X** to **600 nm**, **Extent Y** to **320 nm**, and **Thickness Z** to **12 nm**. Choose **Apply**.
+2. Choose **Geometry → Box**. Set **New object name** to `Film` and **Region** to `Film region`.
+3. Set **Extent X** to **600 nm**, **Extent Y** to **320 nm**, and **Thickness Z** to **12 nm**.
 
 ```{figure} /_static/images/tutorials/control-room-perforated-film/01-film.png
 :alt: Geometry Inspector with a box measuring 600 by 320 by 12 nm
 :class: fm-ui-figure
 :width: 100%
 
-The box supplies the full volume of the film before cutting.
+The box draft shows the full volume of the film before cutting.
 ```
+
+Choose **Apply** to commit the film box.
 
 ## 2. Add three cutting cylinders
 
-Use **Add Cylinder** once for each row. Give each cylinder **Radius** **35 nm** and **Height / thickness** **24 nm**. In **Placement**, set **Center translation x** from the table. Leave Y and Z at **0 nm**. Choose **Apply** after entering each cylinder.
+Choose **Geometry → Cylinder** once for each row. Give each cylinder **Radius** **35 nm** and **Height / thickness** **24 nm**. In **Placement**, set **Center translation x** from the table. Leave Y and Z at **0 nm**. Choose **Apply** after entering each cylinder.
 
 | Object name | Region | X translation |
 | --- | --- | ---: |
@@ -52,11 +54,11 @@ The last cutter is translated along X while its axis stays along Z.
 3. Choose **Boolean Subtract** in Command Search or **Geometry → Subtract A − B** in the ribbon. Expand the film's **Geometry** node to inspect the resulting Difference and its operands.
 
 ```{figure} /_static/images/tutorials/control-room-perforated-film/03-selection.png
-:alt: Model tree with the film and three cutting cylinders selected
+:alt: Model tree with Film marked A and three cutting cylinders marked B1 through B3
 :class: fm-ui-figure
 :width: 100%
 
-In this capture the objects are named Audit film and Audit hole 1–3. The A badge marks the base and B1–B3 mark the cutters.
+The A badge marks Film as the base. B1–B3 mark Hole 1–3 as cutters.
 ```
 
 ```{figure} /_static/images/tutorials/control-room-perforated-film/04-difference.png

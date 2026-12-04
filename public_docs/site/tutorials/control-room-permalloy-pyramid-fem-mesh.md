@@ -28,18 +28,34 @@ The six triangles in the STL define the closed pyramid surface.
 
 1. In **Airbox**, enable **Author explicit exterior padding** and enter **20 nm** on X, Y, and Z. Choose **Apply**.
 2. Open **Mesh**. Enter **3 nm** for **Global min element size** and **12 nm** for **Global max element size**. Choose **Apply**.
-3. In Command Search, choose **Build Shared-Domain Mesh**, then **Accept & Build**. Wait for **Mesh Build Complete**. Record the number under **Elements**, then close the dialog.
+3. Choose **Mesh → Build All**, then **Accept & Build**. Wait for **Mesh Build Complete**. Review the quality summary and close the dialog. Record **Elements** in the **Mesh** Inspector.
+
+```{figure} /_static/images/tutorials/control-room-permalloy-pyramid/02-coarse.png
+:alt: The Mesh Inspector beside the pyramid showing FEM elements at a 12 nm maximum size
+:class: fm-ui-figure
+:width: 100%
+
+The Mesh Inspector reports the published coarse element count and maximum element size.
+```
 
 ## 3. Reduce the maximum size and rebuild
 
 1. Change **Global max element size** to **6 nm** and keep the minimum and airbox padding fixed. Choose **Apply**.
 2. Build the shared-domain mesh again. Compare the **Elements** count and the quality summary with the first build.
 
+```{figure} /_static/images/tutorials/control-room-permalloy-pyramid/03-fine.png
+:alt: The Mesh Inspector beside the pyramid showing the higher element count at a 6 nm maximum size
+:class: fm-ui-figure
+:width: 100%
+
+Reducing the maximum element size increases the element count for the unchanged geometry and airbox.
+```
+
 | Shared-domain setting | Coarse mesh | Fine mesh |
 | --- | ---: | ---: |
 | Exterior padding on each axis | 20 nm | 20 nm |
 | Global min element size | 3 nm | 3 nm |
 | Global max element size | 12 nm | 6 nm |
-| Elements in the completed build | Record from first build | Record from rebuild |
+| Elements in this run | 37,343 | 62,667 |
 
-Use the same element type for both builds and record the element count before rebuilding. This comparison measures the change in discretization. To check convergence, also compare a physical observable across the meshes, such as the relaxed exchange energy for a fixed study. See {doc}`/numerical-methods/meshing/refinement`.
+The element counts include the shared domain with its airbox. Counts can vary between builds. Use the same element type and record the element count before rebuilding. This comparison measures the change in discretization. To check convergence, also compare a physical observable across the meshes, such as the relaxed exchange energy for a fixed study. See {doc}`/numerical-methods/meshing/refinement`.

@@ -13,7 +13,7 @@ Place a rectangular box at a precise point in the 3D scene, then turn it around 
 
 ## 1. Create a reference shape
 
-1. In a new simulation, use Command Search to choose **Add Box**.
+1. In a new simulation, choose **Geometry → Box**.
 2. Name the object `Reference box` and set **Region** to `Box region`.
 3. Set **Extent X** to **100 nm**, **Extent Y** to **50 nm**, and **Thickness Z** to **30 nm**. Choose **Apply**.
 4. Open **Objects → Reference box → Geometry** in the **Model** tree. Select **Placement**.
@@ -22,18 +22,26 @@ Place a rectangular box at a precise point in the 3D scene, then turn it around 
 
 Under **Spatial placement & orientation**, enter **(60, −25, 15) nm** in **Center translation** for X, Y, and Z. Choose **Apply**. Use the viewport's axes and the saved values in **Placement** to check the new position.
 
+```{figure} /_static/images/tutorials/control-room-3d-transforms/01-translation.png
+:alt: Placement Inspector with translation fields X 60, Y minus 25, Z 15 nm
+:class: fm-ui-figure
+:width: 100%
+
+After Apply, the new center is recorded in the Placement Inspector.
+```
+
 ## 3. Rotate about the center
 
 1. Under **Rotation & scale pivot**, select **Centroid**.
 2. Under **Rotation (Euler XYZ)**, enter **(0°, 0°, 90°)**. Choose **Apply**.
-3. Use the orientation cube to view along Z and check that the long side now follows Y. Return to an angled view to inspect the box in 3D.
+3. In the viewport toolbar, choose **Camera → Top** and check that the long side now follows Y. Return to an angled view to inspect the box in 3D.
 
-```{figure} /_static/images/tutorials/control-room-perforated-film/02-cutter.png
-:alt: Geometry Placement Inspector with the axis fields under Center translation
+```{figure} /_static/images/tutorials/control-room-3d-transforms/03-rotation.png
+:alt: Top view of the reference box after a 90 degree rotation about Z
 :class: fm-ui-figure
 :width: 100%
 
-The same Placement Inspector is used for any primitive. Here the selected primitive is a cylinder from the perforated-film tutorial.
+The box’s long side now follows Y. The Placement Inspector retains the three translation values.
 ```
 
 ```{figure} /_static/images/tutorials/control-room-3d-transforms/02-poses.png
