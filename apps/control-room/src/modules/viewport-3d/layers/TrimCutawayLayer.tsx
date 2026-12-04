@@ -15,12 +15,13 @@ import {
   Vector3,
 } from "three";
 
-import type { DecodedTopology } from "@/kernel/api/codecs";
+import type { DecodedFieldVector, DecodedTopology } from "@/kernel/api/codecs";
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import {
   createPrimitiveSurfaceColorAssignments,
   isFerromagneticPrimitiveRole,
 } from "@/kernel/visualization/primitiveSurfaceColor";
+import { resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
 import {
   getTextureDraftBridgeSnapshot,
   subscribeTextureDraftBridge,
@@ -42,14 +43,19 @@ import type {
   Viewport3DTopologyRenderModel,
 } from "../viewport3dRenderModel";
 import {
+  applyScalarSurfaceMaterialPolicy,
   createScalarSurfaceShaderMaterial,
+  scalarSurfaceShaderVariantKey,
   updateScalarSurfaceShaderMaterial,
   VIEWPORT_3D_COMPLEX_IMAG_VALUE_ATTRIBUTE,
   VIEWPORT_3D_COMPLEX_REAL_VALUE_ATTRIBUTE,
   VIEWPORT_3D_SCALAR_VALUE_ATTRIBUTE,
   VIEWPORT_3D_VECTOR_VALUE_ATTRIBUTE,
 } from "../viewport3dScalarSurfaceShader";
-import { useViewport3DCommandState, viewport3dStore } from "../viewport3dStore";
+import {
+  useViewport3DTrimAndPeelState,
+  viewport3dStore,
+} from "../viewport3dStore";
 import {
   isTargetAffectedByViewport3DTrim,
   resolveViewport3DTrimBounds,
@@ -62,12 +68,16 @@ import {
 import {
   applyViewport3DTrimShaderPatch,
   sharedViewport3DTrimUniforms,
+  syncViewport3DMaterialProgramFlags,
   syncViewport3DMaterialTrimGate,
   syncViewport3DSharedTrimUniforms,
 } from "../viewport3dTrimShader";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import type { Viewport3DTextureTransformModel } from "../TextureTransformGizmo";
-import { resolveMeshPartScalarColors } from "./MeshPartLayer.model";
+import {
+  applyMechanicalDisplacementWarp,
+  resolveMeshPartScalarColors,
+} from "./MeshPartLayer.model";
 import { primitiveObjectSurfaceColor } from "./PrimitiveObjectLayerModel";
 import {
   resolveMeshPartPresentationColor,
@@ -81,6 +91,7 @@ import {
 } from "./viewport3dVolumeCutCap";
 
 export interface TrimCutawayLayerProps {
+  readonly authoredTextureSurfaceObjectIds?: ReadonlySet<string>;
   readonly bounds: Viewport3DBounds | null;
   readonly colors: Viewport3DColors;
   readonly fieldModel: Viewport3DFieldRenderModel | null;
@@ -89,6 +100,7 @@ export interface TrimCutawayLayerProps {
   ) => VisualizationTargetSettings;
   readonly getPartSettings: (part: Viewport3DMeshPart) => VisualizationTargetSettings;
   readonly materialProfile: Viewport3DMaterialProfile;
+  readonly mechanicalDisplacementField?: DecodedFieldVector | null;
   readonly onGestureActiveChange?: (active: boolean) => void;
   readonly primitiveModel: Viewport3DPrimitiveRenderModel | null;
   readonly realizedObjectIds?: ReadonlySet<string>;
@@ -211,54 +223,61 @@ const PrimitiveTrimCutCap = memo(function PrimitiveTrimCutCap({
   const material = useMemo(() => {
     const common = {
       depthTest: true,
-      depthWrite: !transparent,
-      opacity,
+      depthWrite: true,
+      opacity: 1,
       polygonOffset: true,
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
       side: DoubleSide,
       toneMapped: usePbr ? materialProfile.uniformGeometry.toneMapped : false,
-      transparent,
+      transparent: false,
       vertexColors: useVertexColors,
     };
     const next = usePbr
       ? new MeshStandardMaterial({
           ...common,
-          ...(useVertexColors ? {} : { color: fallbackColor }),
           metalness: materialProfile.uniformGeometry.metalness,
           roughness: materialProfile.uniformGeometry.roughness,
         })
-      : new MeshBasicMaterial({
-          ...common,
-          ...(useVertexColors ? {} : { color: fallbackColor }),
-        });
+      : new MeshBasicMaterial(common);
     applyViewport3DTrimShaderPatch(next, {
       isCutCap: true,
-      peelApply: peelApplies,
+      peelApply: false,
       trimApply: false,
     });
     return tracker.track("material", next);
   }, [
-    fallbackColor,
     materialProfile.uniformGeometry.metalness,
     materialProfile.uniformGeometry.roughness,
     materialProfile.uniformGeometry.toneMapped,
-    opacity,
-    peelApplies,
     tracker,
-    transparent,
     usePbr,
     useVertexColors,
   ]);
 
   useLayoutEffect(() => {
+    material.opacity = opacity;
+    material.transparent = transparent;
+    material.depthWrite = !transparent;
+    if (!useVertexColors) {
+      material.color.set(fallbackColor);
+    }
+    syncViewport3DMaterialProgramFlags(material);
     syncViewport3DMaterialTrimGate(material, {
       isCutCap: true,
       peelApply: peelApplies,
       trimApply: false,
     });
     invalidate();
-  }, [invalidate, material, peelApplies]);
+  }, [
+    fallbackColor,
+    invalidate,
+    material,
+    opacity,
+    peelApplies,
+    transparent,
+    useVertexColors,
+  ]);
 
   useEffect(
     () => () => tracker.release("material", material),
@@ -419,6 +438,9 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     return {
       ...scalarBuffer,
       colors: new Float32Array(0),
+      // Strip tensorRows so createScalarSurfaceShaderMaterial never binds
+      // missing fmTensorRow0/1/2 attributes on interpolated cut-cap geometry.
+      tensorRows: undefined,
       ...(sliced.scalarValues ? { scalarValues: sliced.scalarValues } : {}),
       ...(sliced.vectorValues ? { vectorValues: sliced.vectorValues } : {}),
       ...(sliced.complexRealValues && sliced.complexImagValues
@@ -436,12 +458,21 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     colors,
   );
 
+  // Key shader material creation strictly on shader program variant shape so
+  // interactive slider/handle drags reuse the compiled GPU program in place.
+  const capShaderVariantKey = capBuffer
+    ? scalarSurfaceShaderVariantKey(capBuffer)
+    : null;
+  const latestCapBufferRef = useRef<ScalarColorBuffer | null>(capBuffer);
+  latestCapBufferRef.current = capBuffer;
+
   const material = useMemo(() => {
-    if (capBuffer) {
-      const mat = createScalarSurfaceShaderMaterial(capBuffer, {
+    const initialCapBuffer = latestCapBufferRef.current;
+    if (capShaderVariantKey && initialCapBuffer) {
+      const mat = createScalarSurfaceShaderMaterial(initialCapBuffer, {
         depthTest: true,
-        depthWrite: !transparent,
-        opacity,
+        depthWrite: true,
+        opacity: 1,
         polygonOffset: true,
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1,
@@ -449,51 +480,48 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
         shadeStrength: materialProfile.magneticSurface.shadeStrength,
         side: DoubleSide,
         toneMapped: materialProfile.magneticSurface.toneMapped,
-        transparent,
+        transparent: false,
       });
       syncViewport3DMaterialTrimGate(mat, {
         isCutCap: true,
-        peelApply: peelApplies,
+        peelApply: false,
         trimApply: false,
       });
       return tracker.track("material", mat);
     }
     const next = materialProfile.uniformGeometry.pbr
       ? new MeshStandardMaterial({
-          color: fallbackColor,
           depthTest: true,
-          depthWrite: !transparent,
+          depthWrite: true,
           metalness: materialProfile.uniformGeometry.metalness,
-          opacity,
+          opacity: 1,
           polygonOffset: true,
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
           roughness: materialProfile.uniformGeometry.roughness,
           side: DoubleSide,
           toneMapped: materialProfile.uniformGeometry.toneMapped,
-          transparent,
+          transparent: false,
         })
       : new MeshBasicMaterial({
-          color: fallbackColor,
           depthTest: true,
-          depthWrite: !transparent,
-          opacity,
+          depthWrite: true,
+          opacity: 1,
           polygonOffset: true,
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
           side: DoubleSide,
           toneMapped: false,
-          transparent,
+          transparent: false,
         });
     applyViewport3DTrimShaderPatch(next, {
       isCutCap: true,
-      peelApply: peelApplies,
+      peelApply: false,
       trimApply: false,
     });
     return tracker.track("material", next);
   }, [
-    capBuffer,
-    fallbackColor,
+    capShaderVariantKey,
     materialProfile.magneticSurface.presentation,
     materialProfile.magneticSurface.shadeStrength,
     materialProfile.magneticSurface.toneMapped,
@@ -501,14 +529,20 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     materialProfile.uniformGeometry.pbr,
     materialProfile.uniformGeometry.roughness,
     materialProfile.uniformGeometry.toneMapped,
-    opacity,
-    peelApplies,
     tracker,
-    transparent,
   ]);
 
   useLayoutEffect(() => {
     if (capBuffer && "uniforms" in material) {
+      applyScalarSurfaceMaterialPolicy(material, {
+        depthTest: true,
+        depthWrite: !transparent,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+        side: DoubleSide,
+        transparent,
+      });
       updateScalarSurfaceShaderMaterial(
         material,
         capBuffer,
@@ -516,6 +550,12 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
         materialProfile.magneticSurface.shadeStrength,
         materialProfile.magneticSurface.presentation,
       );
+    } else if ("color" in material) {
+      material.color.set(fallbackColor);
+      material.opacity = opacity;
+      material.transparent = transparent;
+      material.depthWrite = !transparent;
+      syncViewport3DMaterialProgramFlags(material);
     }
     syncViewport3DMaterialTrimGate(material, {
       isCutCap: true,
@@ -525,12 +565,14 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     invalidate();
   }, [
     capBuffer,
+    fallbackColor,
     invalidate,
     material,
     materialProfile.magneticSurface.presentation,
     materialProfile.magneticSurface.shadeStrength,
     opacity,
     peelApplies,
+    transparent,
   ]);
 
   useEffect(
@@ -574,9 +616,15 @@ const TrimGuideOverlay = memo(function TrimGuideOverlay({
   const invalidate = useBatchedInvalidate();
   const draggingRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const onGestureActiveChangeRef = useRef(onGestureActiveChange);
+  onGestureActiveChangeRef.current = onGestureActiveChange;
 
   useEffect(() => {
     return () => {
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        onGestureActiveChangeRef.current?.(false);
+      }
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
     };
@@ -682,11 +730,10 @@ const TrimGuideOverlay = memo(function TrimGuideOverlay({
       const raycaster = new Raycaster();
       const pointer = new Vector2();
       const axisDir = new Vector3(
-        -handlePlaneInfo.normal[0],
-        -handlePlaneInfo.normal[1],
-        -handlePlaneInfo.normal[2],
+        handlePlaneInfo.sweepAxis[0],
+        handlePlaneInfo.sweepAxis[1],
+        handlePlaneInfo.sweepAxis[2],
       ).normalize();
-      if (trim.invert) axisDir.negate();
       const camDir = new Vector3();
       camera.getWorldDirection(camDir);
       const planeNormal = new Vector3()
@@ -745,7 +792,7 @@ const TrimGuideOverlay = memo(function TrimGuideOverlay({
         window.removeEventListener("pointercancel", handleUp);
       };
     },
-    [bounds.radius, bounds.size, camera, gl.domElement, handlePlaneInfo, onGestureActiveChange, trim.invert, trim.mode, trim.position],
+    [bounds.radius, bounds.size, camera, gl.domElement, handlePlaneInfo, onGestureActiveChange, trim.mode, trim.position],
   );
 
   const handleRadius = Math.max(bounds.radius * 0.045, 1e-11);
@@ -781,12 +828,14 @@ const TrimGuideOverlay = memo(function TrimGuideOverlay({
 });
 
 export const TrimCutawayLayer = memo(function TrimCutawayLayer({
+  authoredTextureSurfaceObjectIds,
   bounds,
   colors,
   fieldModel,
   getObjectSettings,
   getPartSettings,
   materialProfile,
+  mechanicalDisplacementField = null,
   onGestureActiveChange,
   primitiveModel,
   realizedObjectIds,
@@ -799,9 +848,12 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
 }: TrimCutawayLayerProps) {
   const invalidate = useBatchedInvalidate();
   const { camera } = useThree();
-  const commandState = useViewport3DCommandState();
-  const trim = commandState.widgets.trim;
-  const peel = commandState.widgets.dynamicCameraPeel;
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const mechanicalWarpScale = useSyncExternalStore(
+    (listener) => viewport3dStore.subscribe(listener),
+    () => viewport3dStore.getSnapshot().widgets.mechanicalWarpScale,
+    () => 0,
+  );
 
   const textureBinding = useSyncExternalStore(
     subscribeTextureDraftBridge,
@@ -893,6 +945,19 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
   const trimActive = trim.mode !== "off" && Boolean(trimBounds);
   const showCaps = trimActive && trim.showCap && !savedViewportActive;
 
+  const effectiveTopologyPositions = useMemo(() => {
+    if (!topologyModel) return null;
+    if (!mechanicalDisplacementField || !(mechanicalWarpScale > 0)) {
+      return topologyModel.positions;
+    }
+    return applyMechanicalDisplacementWarp({
+      basePositions: topologyModel.positions,
+      displacementField: mechanicalDisplacementField,
+      isAirboxPart: false,
+      warpScale: mechanicalWarpScale,
+    });
+  }, [mechanicalDisplacementField, mechanicalWarpScale, topologyModel]);
+
   const primitiveCapTargets = useMemo(() => {
     if (!showCaps || !primitiveModel?.objects.length) return [];
     return primitiveModel.objects.filter((obj) => {
@@ -907,15 +972,17 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
       if (!settings.visible || (!settings.shaderVisible && !settings.primitiveVisible)) {
         return false;
       }
-      const hasLiveOrAuthoredTexture =
-        Boolean(resolveLiveBindingForObject(textureBinding, obj.objectId)) ||
-        (settings.surfaceColorSource !== "solid" &&
-          textureTransformModel.hasAuthoredMagnetization(obj.objectId));
-      // Render analytical primitive cut cap when object isn't owned by a realized
-      // FEM/FDM volume, OR when it carries an authored magnetic texture preview.
-      return !realizedObjectIds?.has(obj.objectId) || hasLiveOrAuthoredTexture;
+      // If `authoredTextureSurfaceObjectIds` is supplied, obey exact surface ownership
+      // so solved live FEM/FDM fields never Z-fight with stale authored initial textures.
+      const authoredTextureOwns = authoredTextureSurfaceObjectIds
+        ? authoredTextureSurfaceObjectIds.has(obj.objectId)
+        : Boolean(resolveLiveBindingForObject(textureBinding, obj.objectId)) ||
+          (settings.surfaceColorSource !== "solid" &&
+            textureTransformModel.hasAuthoredMagnetization(obj.objectId));
+      return !realizedObjectIds?.has(obj.objectId) || authoredTextureOwns;
     });
   }, [
+    authoredTextureSurfaceObjectIds,
     getObjectSettings,
     peel,
     primitiveModel?.objects,
@@ -939,11 +1006,34 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
       });
       if (!target.trimActive) return false;
       const settings = getPartSettings(partModel.part);
-      return settings.visible && settings.shaderVisible;
+      if (!settings.visible || !settings.shaderVisible) return false;
+      // Avoid coplanar double-cap when an authored texture owns this part's surface.
+      if (
+        authoredTextureSurfaceObjectIds &&
+        settings.surfaceColorSource !== "solid" &&
+        resolveCanonicalQuantityId(settings.activeQuantityId) === "m"
+      ) {
+        const matchedObject = primitiveModel?.objects.find((object) =>
+          [
+            object.objectId,
+            object.objectId.endsWith("_geom")
+              ? object.objectId.slice(0, -5)
+              : `${object.objectId}_geom`,
+          ].some(
+            (id) => id === partModel.part.object_id || id === partModel.part.geometry_id,
+          ),
+        );
+        if (matchedObject && authoredTextureSurfaceObjectIds.has(matchedObject.objectId)) {
+          return false;
+        }
+      }
+      return true;
     });
   }, [
+    authoredTextureSurfaceObjectIds,
     getPartSettings,
     peel,
+    primitiveModel?.objects,
     selectedObjectId,
     showCaps,
     topology,
@@ -985,7 +1075,7 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
             );
           })
         : null}
-      {trimBounds && topology && topologyModel
+      {trimBounds && topology && topologyModel && effectiveTopologyPositions
         ? femCapParts.map((partModel) => {
             const objectId =
               partModel.part.object_id ?? partModel.part.geometry_id ?? null;
@@ -1007,7 +1097,7 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
                 primitiveObjects={primitiveModel?.objects ?? []}
                 settings={getPartSettings(partModel.part)}
                 topology={topology}
-                topologyPositions={topologyModel.positions}
+                topologyPositions={effectiveTopologyPositions}
                 tracker={tracker}
                 trim={trim}
                 trimBounds={trimBounds}

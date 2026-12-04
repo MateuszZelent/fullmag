@@ -164,4 +164,29 @@ describe("viewport3dTrimModel", () => {
       }),
     ).toBe(sphereBounds);
   });
+
+  it("sweeps Y-axis cut plane continuously without mirror jump when tilted", () => {
+    const untitled = resolveViewport3DTrimPlane(
+      normalizeViewport3DTrimState({
+        mode: "plane",
+        axis: "y",
+        position: 0.25,
+        azimuthDeg: 0,
+      }),
+      sphereBounds,
+    );
+    const slightlyTilted = resolveViewport3DTrimPlane(
+      normalizeViewport3DTrimState({
+        mode: "plane",
+        axis: "y",
+        position: 0.25,
+        azimuthDeg: 1,
+      }),
+      sphereBounds,
+    );
+    expect(untitled.sweepAxis).toEqual([0, 1, 0]);
+    expect(untitled.point[1]).toBeCloseTo(-50e-9, 12);
+    expect(Math.abs(slightlyTilted.point[1] - untitled.point[1])).toBeLessThan(2e-9);
+    expect(slightlyTilted.sweepAxis[1]).toBeGreaterThan(0.99);
+  });
 });

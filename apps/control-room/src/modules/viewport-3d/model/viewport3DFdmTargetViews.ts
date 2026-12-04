@@ -671,6 +671,7 @@ function fdmVisualSettingsEquivalent(
     left.surfaceColorSource === right.surfaceColorSource &&
     left.shaderColorMode === right.shaderColorMode &&
     left.shaderMonoColor === right.shaderMonoColor &&
+    left.surfaceProjectionMode === right.surfaceProjectionMode &&
     left.activeQuantityId === right.activeQuantityId &&
     left.scalarColorPalette === right.scalarColorPalette &&
     left.scalarRangePolicy?.mode === right.scalarRangePolicy?.mode &&
@@ -679,16 +680,22 @@ function fdmVisualSettingsEquivalent(
     left.wireframeVisible === right.wireframeVisible &&
     left.wireframeOpacityPercent === right.wireframeOpacityPercent &&
     left.wireframeColor === right.wireframeColor &&
+    left.wireframeGeometryScope === right.wireframeGeometryScope &&
     left.pointsVisible === right.pointsVisible &&
     left.pointOpacityPercent === right.pointOpacityPercent &&
     left.pointColor === right.pointColor &&
     left.vectorsVisible === right.vectorsVisible &&
     left.vectorColorMode === right.vectorColorMode &&
+    left.vectorMonoColor === right.vectorMonoColor &&
+    left.vectorAlphaPercent === right.vectorAlphaPercent &&
+    left.vectorThickness === right.vectorThickness &&
+    left.vectorBudget === right.vectorBudget &&
     left.vectorLengthScale === right.vectorLengthScale &&
     left.vectorCenteringEnabled === right.vectorCenteringEnabled &&
     left.vectorSurfaceOffsetEnabled === right.vectorSurfaceOffsetEnabled &&
     left.vectorSurfaceOffsetScale === right.vectorSurfaceOffsetScale &&
     left.boundsVisible === right.boundsVisible &&
+    left.boundsOpacityPercent === right.boundsOpacityPercent &&
     left.geometryScope === right.geometryScope
   );
 }
@@ -703,6 +710,9 @@ function fdmSurfaceColorsCompatible(
     regionColors.quantityId === ownerColors.quantityId &&
     regionColors.colorMode === ownerColors.colorMode &&
     regionColors.colorPalette === ownerColors.colorPalette &&
+    regionColors.complexRepresentation === ownerColors.complexRepresentation &&
+    regionColors.complexPhaseRad === ownerColors.complexPhaseRad &&
+    regionColors.amplitudeScale === ownerColors.amplitudeScale &&
     regionColors.range.min === ownerColors.range.min &&
     regionColors.range.max === ownerColors.range.max
   );

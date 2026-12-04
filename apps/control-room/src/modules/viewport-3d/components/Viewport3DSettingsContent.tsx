@@ -192,8 +192,8 @@ export function Viewport3DSettingsContent({
                 options={[
                   ["off", "Off"],
                   ["plane", "Plane"],
-                  ["box", "Box / Slab"],
-                  ["corner", "Quarter / Octant"],
+                  ["box", "Box"],
+                  ["corner", "Octant"],
                 ]}
                 value={state.widgets.trim.mode}
               />
@@ -249,6 +249,84 @@ export function Viewport3DSettingsContent({
                   />
                 </>
               ) : null}
+              {state.widgets.trim.mode === "box" ? (
+                <>
+                  {(
+                    [
+                      ["x", 0, "X"],
+                      ["y", 1, "Y"],
+                      ["z", 2, "Z"],
+                    ] as const
+                  ).map(([axis, idx, label]) => (
+                    <div key={axis} className="fm-viewport-3d-settings__field-list">
+                      <RangePreference
+                        id={`fm-view-trim-box-${axis}-min`}
+                        label={`${label} min`}
+                        max={0.98}
+                        min={0}
+                        onChange={(next) => {
+                          const nextMin: [number, number, number] = [
+                            state.widgets.trim.boxMin[0],
+                            state.widgets.trim.boxMin[1],
+                            state.widgets.trim.boxMin[2],
+                          ];
+                          nextMin[idx] = next;
+                          viewport3dStore.setTrim({ boxMin: nextMin });
+                        }}
+                        step={0.01}
+                        value={state.widgets.trim.boxMin[idx]}
+                      />
+                      <RangePreference
+                        id={`fm-view-trim-box-${axis}-max`}
+                        label={`${label} max`}
+                        max={1}
+                        min={0.02}
+                        onChange={(next) => {
+                          const nextMax: [number, number, number] = [
+                            state.widgets.trim.boxMax[0],
+                            state.widgets.trim.boxMax[1],
+                            state.widgets.trim.boxMax[2],
+                          ];
+                          nextMax[idx] = next;
+                          viewport3dStore.setTrim({ boxMax: nextMax });
+                        }}
+                        step={0.01}
+                        value={state.widgets.trim.boxMax[idx]}
+                      />
+                    </div>
+                  ))}
+                </>
+              ) : null}
+              {state.widgets.trim.mode === "corner" ? (
+                <>
+                  {(
+                    [
+                      ["x", 0, "X"],
+                      ["y", 1, "Y"],
+                      ["z", 2, "Z"],
+                    ] as const
+                  ).map(([axis, idx, label]) => (
+                    <RangePreference
+                      key={axis}
+                      id={`fm-view-trim-corner-${axis}`}
+                      label={`${label} apex`}
+                      max={1}
+                      min={0}
+                      onChange={(next) => {
+                        const nextOrigin: [number, number, number] = [
+                          state.widgets.trim.cornerOrigin[0],
+                          state.widgets.trim.cornerOrigin[1],
+                          state.widgets.trim.cornerOrigin[2],
+                        ];
+                        nextOrigin[idx] = next;
+                        viewport3dStore.setTrim({ cornerOrigin: nextOrigin });
+                      }}
+                      step={0.01}
+                      value={state.widgets.trim.cornerOrigin[idx]}
+                    />
+                  ))}
+                </>
+              ) : null}
               {state.widgets.trim.mode !== "off" ? (
                 <>
                   <TogglePreference
@@ -302,11 +380,11 @@ export function Viewport3DSettingsContent({
               <Choice
                 disabled={!state.widgets.dynamicCameraPeel.enabled}
                 id="fm-view-peel-mode"
-                label="Peel geometry"
+                label="Peel shape"
                 onChange={(value) => viewport3dStore.setDynamicCameraPeel({ mode: value as Viewport3DDynamicPeelMode })}
                 options={[
-                  ["depth-plane", "View-depth plane"],
-                  ["radial-sphere", "Radial proximity lens"],
+                  ["depth-plane", "View plane"],
+                  ["radial-sphere", "Radial lens"],
                 ]}
                 value={state.widgets.dynamicCameraPeel.mode}
               />
@@ -316,8 +394,8 @@ export function Viewport3DSettingsContent({
                 label="Fade style"
                 onChange={(value) => viewport3dStore.setDynamicCameraPeel({ style: value as Viewport3DDynamicPeelStyle })}
                 options={[
-                  ["alpha", "Smooth alpha gradient"],
-                  ["dither", "Exact-depth dither"],
+                  ["alpha", "Smooth fade"],
+                  ["dither", "Exact dither"],
                 ]}
                 value={state.widgets.dynamicCameraPeel.style}
               />

@@ -1554,6 +1554,38 @@ export function useViewport3DArtifactInspectionPresentation(key: string | null):
   return useSyncExternalStore(listener => viewport3dStore.subscribe(listener), getSnapshot, () => null);
 }
 
+export interface Viewport3DTrimAndPeelSnapshot {
+  readonly trim: Viewport3DTrimState;
+  readonly dynamicCameraPeel: Viewport3DDynamicCameraPeelState;
+}
+
+let cachedTrimAndPeelSnapshot: Viewport3DTrimAndPeelSnapshot | null = null;
+
+function getTrimAndPeelSnapshot(): Viewport3DTrimAndPeelSnapshot {
+  const { trim, dynamicCameraPeel } = viewport3dStore.getSnapshot().widgets;
+  if (
+    cachedTrimAndPeelSnapshot &&
+    cachedTrimAndPeelSnapshot.trim === trim &&
+    cachedTrimAndPeelSnapshot.dynamicCameraPeel === dynamicCameraPeel
+  ) {
+    return cachedTrimAndPeelSnapshot;
+  }
+  cachedTrimAndPeelSnapshot = { dynamicCameraPeel, trim };
+  return cachedTrimAndPeelSnapshot;
+}
+
+/**
+ * Narrow store selector for 3D scene layers — re-renders ONLY when trim or
+ * dynamicCameraPeel state changes (ignores unrelated camera/probe/colorbar updates).
+ */
+export function useViewport3DTrimAndPeelState(): Viewport3DTrimAndPeelSnapshot {
+  return useSyncExternalStore(
+    (listener) => viewport3dStore.subscribe(listener),
+    getTrimAndPeelSnapshot,
+    getTrimAndPeelSnapshot,
+  );
+}
+
 export function useViewport3DRenderedVectorAdoption(
   targetId: string | null,
 ): Viewport3DTargetVectorAdoptionPresentation | null {

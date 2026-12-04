@@ -21,7 +21,7 @@ import {
   memo,
   type RefObject,
 } from "react";
-import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
+import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, type Material, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import { useViewport3DCommandState } from "../viewport3dStore";
 import {
@@ -943,19 +943,30 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
   mechanicalDisplacementField,
   mechanicalWarpScale = 0,
   model,
+  peelApply = true,
   renderSettings,
   opacity,
   tracker,
+  trimApply = true,
 }: {
   colors: Viewport3DColors;
   instanceOrdinals?: Uint32Array | null;
   mechanicalDisplacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
   mechanicalWarpScale?: number;
   model: FdmCuboidInstanceModel;
+  peelApply?: boolean;
   renderSettings: VisualizationTargetSettings;
   opacity: number;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
 }) {
+  const attachPointsTrimMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, { peelApply, trimApply });
+    },
+    [peelApply, trimApply],
+  );
   const displacementRevision =
     mechanicalWarpScale > 0 && mechanicalDisplacementField
       ? resolveMechanicalDisplacementRevisionToken(mechanicalDisplacementField)
@@ -997,6 +1008,7 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
       renderOrder={RENDER_POLICIES.points.renderOrder}
     >
       <pointsMaterial
+        ref={attachPointsTrimMaterial}
         color={pointColorFromSettings(renderSettings, colors.wire)}
         opacity={opacity}
         sizeAttenuation={false}
@@ -1393,6 +1405,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         glyphColorsOverride={vectorGlyphColors}
         materialProfile={materialProfile.glyphs}
         opacity={targetRenderPlan.vectors.opacity}
+        peelAlphaActive={peelAlphaActive}
         peelApply={peelApply}
         sessionIdentity={sessionIdentity}
         renderOnTop={false}
@@ -1482,8 +1495,10 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           mechanicalWarpScale={mechanicalWarpScale}
           model={model}
           opacity={targetRenderPlan.points.opacity}
+          peelApply={peelApply}
           renderSettings={renderSettings}
           tracker={tracker}
+          trimApply={trimApply}
         />
       ) : null}
       {vectorPass}

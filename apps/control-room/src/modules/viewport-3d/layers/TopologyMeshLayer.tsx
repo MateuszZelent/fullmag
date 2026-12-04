@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import { resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
-import { useViewport3DCommandState } from "../viewport3dStore";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
@@ -178,7 +178,7 @@ export function TopologyMeshLayer({
     topologyCurrent,
   ]);
 
-  const { trim, dynamicCameraPeel: peel } = useViewport3DCommandState().widgets;
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
   const effectiveCutOpen = cutOpen || trim.mode !== "off" || peel.enabled;
 
   const sharedFemInterface = useMemo(() => {

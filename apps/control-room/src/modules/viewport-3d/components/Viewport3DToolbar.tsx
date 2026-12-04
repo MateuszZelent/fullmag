@@ -348,7 +348,7 @@ export function Viewport3DToolbar({
               </PopoverTrigger>
             </ToolbarTooltip>
             <PopoverContent
-              align="start"
+              align="center"
               aria-label="3D Trim and Dynamic Camera Peel"
               className="fm-viewport-3d-toolbar__trim-content"
               side="bottom"

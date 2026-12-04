@@ -11,6 +11,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
+  BackSide,
   BufferAttribute,
   BufferGeometry,
   Color,
@@ -35,9 +36,12 @@ import {
   type Object3D,
   type Ray,
 } from "three";
-import { useViewport3DCommandState } from "./viewport3dStore";
+import { useViewport3DTrimAndPeelState } from "./viewport3dStore";
 import { isTargetAffectedByViewport3DTrim } from "./viewport3dTrimModel";
-import { applyViewport3DTrimShaderPatch } from "./viewport3dTrimShader";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
+} from "./viewport3dTrimShader";
 
 import type { SceneResource } from "@/kernel/api/apiTypes";
 import { resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
@@ -3107,7 +3111,7 @@ export function Viewport3DTextureTransformLayer({
   );
   const { colors } = useViewport3DColors();
   const invalidate = useBatchedInvalidate();
-  const { trim, dynamicCameraPeel: peel } = useViewport3DCommandState().widgets;
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -3283,6 +3287,33 @@ export function Viewport3DTextureTransformLayer({
       : [];
 
   const fallbackVectorMonoColor = colors?.accent ?? colors?.field;
+  const liveSurfaceMaterialRef = useRef<Material | null>(null);
+  const liveTargetTrim = useMemo(
+    () =>
+      selectedObject
+        ? isTargetAffectedByViewport3DTrim({
+            objectId: selectedObject.objectId,
+            peel,
+            selectedObjectId,
+            trim,
+          })
+        : { cutOpen: false, peelActive: false, trimActive: false },
+    [peel, selectedObject, selectedObjectId, trim],
+  );
+  const attachLiveSurfaceTrimMaterial = useCallback(
+    (material: Material | null) => {
+      liveSurfaceMaterialRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: liveTargetTrim.peelActive,
+        trimApply: liveTargetTrim.trimActive,
+      });
+    },
+    [liveTargetTrim.peelActive, liveTargetTrim.trimActive],
+  );
+  useLayoutEffect(() => {
+    syncViewport3DMaterialProgramFlags(liveSurfaceMaterialRef.current);
+  }, [liveTargetTrim.cutOpen, liveTargetTrim.peelActive, peel.style]);
 
   if (!colors || !selectedObject || !effectiveDraftAndBounds) {
     if (persistentOverlayObjects.length === 0 && persistentVectorObjects.length === 0) return null;
@@ -3311,6 +3342,7 @@ export function Viewport3DTextureTransformLayer({
                 fallbackMonoColor={fallbackVectorMonoColor}
                 liveBinding={obj.objectId === activeBindingObjectId ? bridge.activeBinding : null}
                 object={obj}
+                selectedObjectId={selectedObjectId}
                 settings={getObjectSettings(obj)}
                 textureTransformModel={textureTransformModel}
                 tracker={tracker}
@@ -3326,21 +3358,8 @@ export function Viewport3DTextureTransformLayer({
   const liveSurfaceOpacity = getObjectSettings
     ? Math.max(0, Math.min(1, (getObjectSettings(selectedObject).surfaceOpacityPercent ?? 100) / 100))
     : 0.92;
-  const liveTargetTrim = isTargetAffectedByViewport3DTrim({
-    objectId: selectedObject.objectId,
-    peel,
-    selectedObjectId,
-    trim,
-  });
   const livePeelAlphaActive = liveTargetTrim.peelActive && peel.style === "alpha";
   const liveSurfaceTransparent = liveSurfaceOpacity < 0.99 || livePeelAlphaActive;
-  const attachLiveSurfaceTrimMaterial = (material: Material | null) => {
-    if (!material) return;
-    applyViewport3DTrimShaderPatch(material, {
-      peelApply: liveTargetTrim.peelActive,
-      trimApply: liveTargetTrim.trimActive,
-    });
-  };
 
   return (
     <>
@@ -3367,6 +3386,7 @@ export function Viewport3DTextureTransformLayer({
               fallbackMonoColor={fallbackVectorMonoColor}
               liveBinding={obj.objectId === activeBindingObjectId ? bridge.activeBinding : null}
               object={obj}
+              selectedObjectId={selectedObjectId}
               settings={getObjectSettings(obj)}
               textureTransformModel={textureTransformModel}
               tracker={tracker}
@@ -3378,34 +3398,80 @@ export function Viewport3DTextureTransformLayer({
         userData={{ gizmo: "texture-transform-layer", objectId: selectedObject.objectId }}
       >
         {surfaceGeometry ? (
-          <mesh
-            geometry={surfaceGeometry}
-            onPointerDown={(event) =>
-              forwardTextureSurfacePick(selectedObject, onSelectObject, event)
-            }
-            renderOrder={
-              liveSurfaceTransparent
-                ? RENDER_POLICIES.contextSurface.renderOrder
-                : RENDER_POLICIES.solidSurface.renderOrder
-            }
-            userData={{
-              gizmo: "texture-surface-preview",
-              objectId: selectedObject.objectId,
-            }}
-          >
-            <meshBasicMaterial
-              ref={attachLiveSurfaceTrimMaterial}
-              depthWrite={!liveSurfaceTransparent}
-              opacity={liveSurfaceOpacity}
-              polygonOffset
-              polygonOffsetFactor={1}
-              polygonOffsetUnits={1}
-              side={liveTargetTrim.cutOpen ? DoubleSide : FrontSide}
-              toneMapped={false}
-              transparent={liveSurfaceTransparent}
-              vertexColors
-            />
-          </mesh>
+          liveSurfaceTransparent ? (
+            <>
+              <mesh
+                geometry={surfaceGeometry}
+                renderOrder={RENDER_POLICIES.contextSurface.renderOrder}
+                userData={{
+                  gizmo: "texture-surface-preview-back",
+                  objectId: selectedObject.objectId,
+                }}
+              >
+                <meshBasicMaterial
+                  ref={attachLiveSurfaceTrimMaterial}
+                  depthWrite={false}
+                  opacity={liveSurfaceOpacity}
+                  polygonOffset
+                  polygonOffsetFactor={1}
+                  polygonOffsetUnits={1}
+                  side={BackSide}
+                  toneMapped={false}
+                  transparent
+                  vertexColors
+                />
+              </mesh>
+              <mesh
+                geometry={surfaceGeometry}
+                onPointerDown={(event) =>
+                  forwardTextureSurfacePick(selectedObject, onSelectObject, event)
+                }
+                renderOrder={RENDER_POLICIES.contextSurfaceFront.renderOrder}
+                userData={{
+                  gizmo: "texture-surface-preview",
+                  objectId: selectedObject.objectId,
+                }}
+              >
+                <meshBasicMaterial
+                  ref={attachLiveSurfaceTrimMaterial}
+                  depthWrite={false}
+                  opacity={liveSurfaceOpacity}
+                  polygonOffset
+                  polygonOffsetFactor={1}
+                  polygonOffsetUnits={1}
+                  side={FrontSide}
+                  toneMapped={false}
+                  transparent
+                  vertexColors
+                />
+              </mesh>
+            </>
+          ) : (
+            <mesh
+              geometry={surfaceGeometry}
+              onPointerDown={(event) =>
+                forwardTextureSurfacePick(selectedObject, onSelectObject, event)
+              }
+              renderOrder={RENDER_POLICIES.solidSurface.renderOrder}
+              userData={{
+                gizmo: "texture-surface-preview",
+                objectId: selectedObject.objectId,
+              }}
+            >
+              <meshBasicMaterial
+                ref={attachLiveSurfaceTrimMaterial}
+                depthWrite
+                opacity={liveSurfaceOpacity}
+                polygonOffset
+                polygonOffsetFactor={1}
+                polygonOffsetUnits={1}
+                side={liveTargetTrim.cutOpen ? DoubleSide : FrontSide}
+                toneMapped={false}
+                transparent={false}
+                vertexColors
+              />
+            </mesh>
+          )
         ) : null}
 
         {handlesActive && bridge.gizmoMode !== "view" ? (
@@ -3473,7 +3539,7 @@ function AuthoredMagnetizationPersistentSurface({
   tracker?: Viewport3DResourceTracker;
 }) {
   const invalidate = useBatchedInvalidate();
-  const { trim, dynamicCameraPeel: peel } = useViewport3DCommandState().widgets;
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
   const targetTrim = useMemo(
     () =>
       isTargetAffectedByViewport3DTrim({
@@ -3484,8 +3550,10 @@ function AuthoredMagnetizationPersistentSurface({
       }),
     [object.objectId, peel, selectedObjectId, trim],
   );
+  const surfaceMaterialRef = useRef<Material | null>(null);
   const attachTrimMaterial = useCallback(
     (material: Material | null) => {
+      surfaceMaterialRef.current = material;
       if (!material) return;
       applyViewport3DTrimShaderPatch(material, {
         peelApply: targetTrim.peelActive,
@@ -3494,6 +3562,9 @@ function AuthoredMagnetizationPersistentSurface({
     },
     [targetTrim.peelActive, targetTrim.trimActive],
   );
+  useLayoutEffect(() => {
+    syncViewport3DMaterialProgramFlags(surfaceMaterialRef.current);
+  }, [targetTrim.cutOpen, targetTrim.peelActive, peel.style, opacity]);
 
   const draftAndBounds = useMemo(
     () => textureTransformModel.getAuthoredDraft(object.objectId),
@@ -3544,17 +3615,65 @@ function AuthoredMagnetizationPersistentSurface({
   const peelAlphaActive = targetTrim.peelActive && peel.style === "alpha";
   const isTransparent = opacity < 0.99 || peelAlphaActive;
 
+  if (isTransparent) {
+    return (
+      <>
+        <mesh
+          geometry={surfaceGeometry}
+          renderOrder={RENDER_POLICIES.contextSurface.renderOrder}
+          userData={{
+            gizmo: "texture-surface-preview-back",
+            objectId: object.objectId,
+          }}
+        >
+          <meshBasicMaterial
+            ref={attachTrimMaterial}
+            depthWrite={false}
+            opacity={opacity}
+            polygonOffset
+            polygonOffsetFactor={1}
+            polygonOffsetUnits={1}
+            side={BackSide}
+            toneMapped={false}
+            transparent
+            vertexColors
+          />
+        </mesh>
+        <mesh
+          geometry={surfaceGeometry}
+          onPointerDown={(event) =>
+            forwardTextureSurfacePick(object, onSelectObject, event)
+          }
+          renderOrder={RENDER_POLICIES.contextSurfaceFront.renderOrder}
+          userData={{
+            gizmo: "texture-surface-preview",
+            objectId: object.objectId,
+          }}
+        >
+          <meshBasicMaterial
+            ref={attachTrimMaterial}
+            depthWrite={false}
+            opacity={opacity}
+            polygonOffset
+            polygonOffsetFactor={1}
+            polygonOffsetUnits={1}
+            side={FrontSide}
+            toneMapped={false}
+            transparent
+            vertexColors
+          />
+        </mesh>
+      </>
+    );
+  }
+
   return (
     <mesh
       geometry={surfaceGeometry}
       onPointerDown={(event) =>
         forwardTextureSurfacePick(object, onSelectObject, event)
       }
-      renderOrder={
-        isTransparent
-          ? RENDER_POLICIES.contextSurface.renderOrder
-          : RENDER_POLICIES.solidSurface.renderOrder
-      }
+      renderOrder={RENDER_POLICIES.solidSurface.renderOrder}
       userData={{
         gizmo: "texture-surface-preview",
         objectId: object.objectId,
@@ -3562,14 +3681,14 @@ function AuthoredMagnetizationPersistentSurface({
     >
       <meshBasicMaterial
         ref={attachTrimMaterial}
-        depthWrite={!isTransparent}
+        depthWrite
         opacity={opacity}
         polygonOffset
         polygonOffsetFactor={1}
         polygonOffsetUnits={1}
         side={targetTrim.cutOpen ? DoubleSide : FrontSide}
         toneMapped={false}
-        transparent={isTransparent}
+        transparent={false}
         vertexColors
       />
     </mesh>
@@ -3583,6 +3702,8 @@ function syncAuthoredVectorMaterial(
     readonly transparent: boolean;
     readonly depthTest: boolean;
     readonly depthWrite: boolean;
+    readonly trimApply?: boolean;
+    readonly peelApply?: boolean;
   },
 ): void {
   material.opacity = options.opacity;
@@ -3592,7 +3713,10 @@ function syncAuthoredVectorMaterial(
   material.toneMapped = false;
   material.vertexColors = true;
   material.color.set("white");
-  applyViewport3DTrimShaderPatch(material);
+  applyViewport3DTrimShaderPatch(material, {
+    peelApply: options.peelApply,
+    trimApply: options.trimApply,
+  });
   material.needsUpdate = true;
 }
 
@@ -3674,6 +3798,7 @@ function AuthoredMagnetizationPersistentVectors({
   fallbackMonoColor,
   liveBinding = null,
   object,
+  selectedObjectId = null,
   settings,
   textureTransformModel,
   tracker,
@@ -3681,11 +3806,24 @@ function AuthoredMagnetizationPersistentVectors({
   fallbackMonoColor?: ColorRepresentation;
   liveBinding?: TextureInspectorDraftBinding | null;
   object: Viewport3DPrimitiveObject;
+  selectedObjectId?: string | null;
   settings: VisualizationTargetSettings;
   textureTransformModel: Viewport3DTextureTransformModel;
   tracker?: Viewport3DResourceTracker;
 }) {
   const invalidate = useBatchedInvalidate();
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const vectorTargetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: object.objectId,
+        peel,
+        selectedObjectId,
+        trim,
+      }),
+    [object.objectId, peel, selectedObjectId, trim],
+  );
+  const vectorPeelAlphaActive = vectorTargetTrim.peelActive && peel.style === "alpha";
   const shaftRef = useRef<InstancedMesh>(null);
   const headRef = useRef<InstancedMesh>(null);
   const glyphPolicy = RENDER_POLICIES.glyphs;
@@ -3862,9 +4000,11 @@ function AuthoredMagnetizationPersistentVectors({
   useLayoutEffect(() => {
     syncAuthoredVectorMaterial(material, {
       opacity,
-      transparent: glyphPolicy.transparent || opacity < 0.99,
+      transparent: glyphPolicy.transparent || vectorPeelAlphaActive || opacity < 0.99,
       depthTest: depthPolicy.depthTest,
       depthWrite: depthPolicy.depthWrite,
+      peelApply: vectorTargetTrim.peelActive,
+      trimApply: vectorTargetTrim.trimActive,
     });
     tracker?.recordDirtyFrame("vector-glyph-material");
     invalidate();
@@ -3876,6 +4016,9 @@ function AuthoredMagnetizationPersistentVectors({
     material,
     opacity,
     tracker,
+    vectorPeelAlphaActive,
+    vectorTargetTrim.peelActive,
+    vectorTargetTrim.trimActive,
   ]);
 
   useLayoutEffect(() => {

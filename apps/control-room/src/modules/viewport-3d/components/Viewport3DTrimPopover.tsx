@@ -1,5 +1,6 @@
 "use client";
 
+import { useId } from "react";
 import { RotateCcw } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
@@ -129,9 +130,23 @@ function formatTrimStatus(
   return parts.join(", ");
 }
 
+function formatTrimModeBadge(mode: Viewport3DTrimMode): string {
+  switch (mode) {
+    case "plane":
+      return "Plane";
+    case "box":
+      return "Box";
+    case "corner":
+      return "Octant";
+    default:
+      return "Off";
+  }
+}
+
 export function Viewport3DTrimPopover({
   hasSelectedObject,
 }: Viewport3DTrimPopoverProps) {
+  const idPrefix = useId();
   const { widgets } = useViewport3DCommandState();
   const trim = widgets.trim;
   const peel = widgets.dynamicCameraPeel;
@@ -155,7 +170,7 @@ export function Viewport3DTrimPopover({
               className="fm-viewport-3d-trim__badge"
               data-active={trimActive ? "true" : "false"}
             >
-              {trimActive ? trim.mode : "Off"}
+              {formatTrimModeBadge(trim.mode)}
             </span>
           </div>
           <div className="fm-viewport-3d-trim__header-actions">
@@ -308,7 +323,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__row">
               <div className="fm-viewport-3d-trim__label-row">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-pos-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-pos-label`}>
                   Position
                 </span>
                 <span className="fm-viewport-3d-trim__value">
@@ -316,7 +331,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Slider
-                aria-labelledby="fm-trim-pos-label"
+                aria-labelledby={`${idPrefix}-pos-label`}
                 className="fm-viewport-3d-trim__slider"
                 max={100}
                 min={0}
@@ -333,7 +348,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__row">
               <div className="fm-viewport-3d-trim__label-row">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-az-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-az-label`}>
                   Tilt azimuth
                 </span>
                 <span className="fm-viewport-3d-trim__value">
@@ -341,7 +356,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Slider
-                aria-labelledby="fm-trim-az-label"
+                aria-labelledby={`${idPrefix}-az-label`}
                 className="fm-viewport-3d-trim__slider"
                 max={180}
                 min={-180}
@@ -358,7 +373,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__row">
               <div className="fm-viewport-3d-trim__label-row">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-el-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-el-label`}>
                   Tilt elevation
                 </span>
                 <span className="fm-viewport-3d-trim__value">
@@ -366,7 +381,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Slider
-                aria-labelledby="fm-trim-el-label"
+                aria-labelledby={`${idPrefix}-el-label`}
                 className="fm-viewport-3d-trim__slider"
                 max={90}
                 min={-90}
@@ -388,7 +403,7 @@ export function Viewport3DTrimPopover({
             {AXES.map(({ axis, index, label }) => {
               const minPct = Math.round(trim.boxMin[index] * 100);
               const maxPct = Math.round(trim.boxMax[index] * 100);
-              const labelId = `fm-trim-box-${axis}-label`;
+              const labelId = `${idPrefix}-box-${axis}-label`;
               return (
                 <div className="fm-viewport-3d-trim__row" key={axis}>
                   <div className="fm-viewport-3d-trim__label-row">
@@ -422,6 +437,7 @@ export function Viewport3DTrimPopover({
                       viewport3dStore.setTrim({ boxMin: nextMin, boxMax: nextMax });
                     }}
                     step={1}
+                    thumbLabels={[`${label} minimum`, `${label} maximum`]}
                     value={[minPct, maxPct]}
                     valueText={(v) => `${v}%`}
                   />
@@ -430,7 +446,7 @@ export function Viewport3DTrimPopover({
             })}
             <div className="fm-viewport-3d-trim__toggle">
               <div className="fm-viewport-3d-trim__toggle-copy">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-box-invert-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-box-invert-label`}>
                   Invert region
                 </span>
                 <span className="fm-viewport-3d-trim__hint">
@@ -438,7 +454,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Switch
-                aria-labelledby="fm-trim-box-invert-label"
+                aria-labelledby={`${idPrefix}-box-invert-label`}
                 checked={trim.invert}
                 onCheckedChange={(checked) =>
                   viewport3dStore.setTrim({ invert: checked })
@@ -453,7 +469,7 @@ export function Viewport3DTrimPopover({
             {AXES.map(({ axis, index, label }) => {
               const pct = Math.round(trim.cornerOrigin[index] * 100);
               const sign = trim.cornerSign[index];
-              const labelId = `fm-trim-corner-${axis}-label`;
+              const labelId = `${idPrefix}-corner-${axis}-label`;
               return (
                 <div className="fm-viewport-3d-trim__row" key={axis}>
                   <div className="fm-viewport-3d-trim__label-row">
@@ -507,7 +523,7 @@ export function Viewport3DTrimPopover({
             })}
             <div className="fm-viewport-3d-trim__toggle">
               <div className="fm-viewport-3d-trim__toggle-copy">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-corner-invert-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-corner-invert-label`}>
                   Keep removed wedge
                 </span>
                 <span className="fm-viewport-3d-trim__hint">
@@ -515,7 +531,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Switch
-                aria-labelledby="fm-trim-corner-invert-label"
+                aria-labelledby={`${idPrefix}-corner-invert-label`}
                 checked={trim.invert}
                 onCheckedChange={(checked) =>
                   viewport3dStore.setTrim({ invert: checked })
@@ -529,7 +545,7 @@ export function Viewport3DTrimPopover({
           <>
             <div className="fm-viewport-3d-trim__toggle">
               <div className="fm-viewport-3d-trim__toggle-copy">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-cap-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-cap-label`}>
                   Interior cap
                 </span>
                 <span className="fm-viewport-3d-trim__hint">
@@ -537,7 +553,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Switch
-                aria-labelledby="fm-trim-cap-label"
+                aria-labelledby={`${idPrefix}-cap-label`}
                 checked={trim.showCap}
                 data-testid="viewport-trim-cap-toggle"
                 onCheckedChange={(checked) =>
@@ -548,7 +564,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__toggle">
               <div className="fm-viewport-3d-trim__toggle-copy">
-                <span className="fm-viewport-3d-trim__label" id="fm-trim-guide-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-guide-label`}>
                   Cut guide
                 </span>
                 <span className="fm-viewport-3d-trim__hint">
@@ -556,7 +572,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Switch
-                aria-labelledby="fm-trim-guide-label"
+                aria-labelledby={`${idPrefix}-guide-label`}
                 checked={trim.showGuide}
                 data-testid="viewport-trim-guide-toggle"
                 onCheckedChange={(checked) =>
@@ -576,7 +592,7 @@ export function Viewport3DTrimPopover({
       >
         <div className="fm-viewport-3d-trim__header">
           <div className="fm-viewport-3d-trim__title-group">
-            <h3 className="fm-viewport-3d-trim__title">Dynamic Camera Peel</h3>
+            <h3 className="fm-viewport-3d-trim__title">Camera Peel</h3>
             <span
               className="fm-viewport-3d-trim__badge"
               data-active={peel.enabled ? "true" : "false"}
@@ -701,7 +717,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__row">
               <div className="fm-viewport-3d-trim__label-row">
-                <span className="fm-viewport-3d-trim__label" id="fm-peel-depth-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-peel-depth-label`}>
                   Peel depth
                 </span>
                 <span className="fm-viewport-3d-trim__value">
@@ -709,7 +725,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Slider
-                aria-labelledby="fm-peel-depth-label"
+                aria-labelledby={`${idPrefix}-peel-depth-label`}
                 className="fm-viewport-3d-trim__slider"
                 max={150}
                 min={0}
@@ -728,7 +744,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__row">
               <div className="fm-viewport-3d-trim__label-row">
-                <span className="fm-viewport-3d-trim__label" id="fm-peel-soft-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-peel-soft-label`}>
                   Fade softness
                 </span>
                 <span className="fm-viewport-3d-trim__value">
@@ -736,7 +752,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Slider
-                aria-labelledby="fm-peel-soft-label"
+                aria-labelledby={`${idPrefix}-peel-soft-label`}
                 className="fm-viewport-3d-trim__slider"
                 max={100}
                 min={5}
@@ -755,7 +771,7 @@ export function Viewport3DTrimPopover({
 
             <div className="fm-viewport-3d-trim__toggle">
               <div className="fm-viewport-3d-trim__toggle-copy">
-                <span className="fm-viewport-3d-trim__label" id="fm-peel-rim-label">
+                <span className="fm-viewport-3d-trim__label" id={`${idPrefix}-peel-rim-label`}>
                   Fade edge highlight
                 </span>
                 <span className="fm-viewport-3d-trim__hint">
@@ -763,7 +779,7 @@ export function Viewport3DTrimPopover({
                 </span>
               </div>
               <Switch
-                aria-labelledby="fm-peel-rim-label"
+                aria-labelledby={`${idPrefix}-peel-rim-label`}
                 checked={peel.highlightRim}
                 data-testid="viewport-peel-rim-toggle"
                 onCheckedChange={(checked) =>

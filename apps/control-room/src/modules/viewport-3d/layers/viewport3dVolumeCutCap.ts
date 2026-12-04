@@ -658,9 +658,9 @@ export function buildPrimitiveCutCapData(
   const cutPlanes = resolveActiveTrimCutPlanes(trim, bounds);
   if (cutPlanes.length === 0) return null;
 
-  const rings = options.rings ?? 12;
-  const segments = options.segments ?? 48;
-  const gridRes = options.gridRes ?? 12;
+  const rings = options.rings ?? 18;
+  const segments = options.segments ?? 56;
+  const gridRes = options.gridRes ?? 24;
 
   const worldMatrix = composePrimitiveObjectWorldMatrix(object);
   const invWorldMatrix = worldMatrix.clone().invert();
@@ -724,7 +724,9 @@ export function buildPrimitiveCutCapData(
         segments,
       );
       const innerR2 = csg.innerRadius * csg.innerRadius;
-      const [ox, oy, oz] = csg.innerCenter;
+      const ox = csg.innerCenter[0] - csg.outerCenter[0];
+      const oy = csg.innerCenter[1] - csg.outerCenter[1];
+      const oz = csg.innerCenter[2] - csg.outerCenter[2];
       const axLen = Math.hypot(csg.cylinderAxis[0], csg.cylinderAxis[1], csg.cylinderAxis[2]) || 1;
       const ax = [csg.cylinderAxis[0] / axLen, csg.cylinderAxis[1] / axLen, csg.cylinderAxis[2] / axLen] as const;
       const halfInnerH = csg.innerHeight / 2;
@@ -766,13 +768,17 @@ export function buildPrimitiveCutCapData(
         const pz = dz - proj * ax[2];
         return px * px + py * py + pz * pz >= r2;
       };
-    } else {
+    } else if (object.kind === "box") {
       localTriangles = buildBoxPlaneLocalTriangles(
         [sx / 2, sy / 2, sz / 2],
         localPlane.normal,
         localPlane.constant,
         gridRes,
       );
+    } else {
+      // Skip analytical AABB slabs for composite/microstrip/cpw/imported surfaces
+      // whose silhouette is non-box; avoids protruding rectangular caps in empty space.
+      continue;
     }
 
     appendClippedLocalTriangles(

@@ -167,7 +167,7 @@ import {
 } from "./ClipPlaneLayer";
 import { TrimCutawayLayer } from "./TrimCutawayLayer";
 import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
-import { useViewport3DCommandState } from "../viewport3dStore";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
 import { PlanarMonitorFacePicker } from "./PlanarMonitorFacePicker";
 import { PlanarMonitorNormalHandle } from "./PlanarMonitorNormalHandle";
 import { PlanarMonitorRotationRings } from "./PlanarMonitorRotationRings";
@@ -1778,7 +1778,26 @@ function Viewport3DModelLayerStack({
     return colorsByTarget;
   }, [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews, textureBinding, textureTransformModel]);
   const { trim: trimState, dynamicCameraPeel: peelState } =
-    useViewport3DCommandState().widgets;
+    useViewport3DTrimAndPeelState();
+  const fdmTargetTrimById = useMemo(() => {
+    const map = new Map<
+      string,
+      { cutOpen: boolean; peelActive: boolean; peelAlphaActive: boolean; trimActive: boolean }
+    >();
+    for (const view of fdmTargetViews) {
+      const resolved = isTargetAffectedByViewport3DTrim({
+        objectId: fdmTargetObjectId(view),
+        peel: peelState,
+        selectedObjectId,
+        trim: trimState,
+      });
+      map.set(view.target.id, {
+        ...resolved,
+        peelAlphaActive: resolved.peelActive && peelState.style === "alpha",
+      });
+    }
+    return map;
+  }, [fdmTargetViews, peelState, selectedObjectId, trimState]);
 
   if (!sceneLayersEnabled) return null;
 
@@ -1897,38 +1916,12 @@ function Viewport3DModelLayerStack({
               adoptionRegistry={adoptionRegistry}
               carrierId={view.target.id}
               colors={colors}
-              cutOpen={
-                isTargetAffectedByViewport3DTrim({
-                  objectId: fdmTargetObjectId(view),
-                  peel: peelState,
-                  selectedObjectId,
-                  trim: trimState,
-                }).cutOpen
-              }
+              cutOpen={fdmTargetTrimById.get(view.target.id)?.cutOpen ?? false}
               peelAlphaActive={
-                isTargetAffectedByViewport3DTrim({
-                  objectId: fdmTargetObjectId(view),
-                  peel: peelState,
-                  selectedObjectId,
-                  trim: trimState,
-                }).peelActive && peelState.style === "alpha"
+                fdmTargetTrimById.get(view.target.id)?.peelAlphaActive ?? false
               }
-              peelApply={
-                isTargetAffectedByViewport3DTrim({
-                  objectId: fdmTargetObjectId(view),
-                  peel: peelState,
-                  selectedObjectId,
-                  trim: trimState,
-                }).peelActive
-              }
-              trimApply={
-                isTargetAffectedByViewport3DTrim({
-                  objectId: fdmTargetObjectId(view),
-                  peel: peelState,
-                  selectedObjectId,
-                  trim: trimState,
-                }).trimActive
-              }
+              peelApply={fdmTargetTrimById.get(view.target.id)?.peelActive ?? false}
+              trimApply={fdmTargetTrimById.get(view.target.id)?.trimActive ?? false}
               sessionIdentity={sessionIdentity}
               fieldVector={view.fieldVector}
               mechanicalDisplacementField={mechanicalDisplacementField}
@@ -1971,6 +1964,14 @@ function Viewport3DModelLayerStack({
             adoptionRegistry={adoptionRegistry}
             carrierId="fdm-universe-outside-support"
             colors={colors}
+            cutOpen={trimState.mode !== "off" || peelState.enabled}
+            peelAlphaActive={
+              peelState.enabled &&
+              peelState.scope === "scene" &&
+              peelState.style === "alpha"
+            }
+            peelApply={peelState.enabled && peelState.scope === "scene"}
+            trimApply={trimState.mode !== "off" && trimState.scope === "scene"}
             sessionIdentity={sessionIdentity}
             fieldVector={fdmAirboxFieldVector}
             vectorGlyphColors={fdmAirboxVectorGlyphColors?.colors ?? null}
@@ -2062,12 +2063,14 @@ function Viewport3DModelLayerStack({
         fdmSurfaceObjectIds={fdmSurfaceObjectIds}
       />
       <TrimCutawayLayer
+        authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}
         bounds={bounds}
         colors={colors}
         fieldModel={fieldModel}
         getObjectSettings={getObjectSettings}
         getPartSettings={effectiveGetPartSettings}
         materialProfile={materialProfile}
+        mechanicalDisplacementField={mechanicalDisplacementField}
         onGestureActiveChange={onMoveGestureActiveChange}
         primitiveModel={primitiveModel}
         realizedObjectIds={realizedObjectIds}

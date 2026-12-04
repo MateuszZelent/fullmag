@@ -1,4 +1,4 @@
-import { MeshBasicMaterial, MeshStandardMaterial } from "three";
+import { DoubleSide, FrontSide, MeshBasicMaterial, MeshStandardMaterial } from "three";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -10,6 +10,7 @@ import {
 import {
   applyViewport3DTrimShaderPatch,
   createViewport3DSharedTrimUniforms,
+  syncViewport3DMaterialProgramFlags,
   syncViewport3DMaterialTrimGate,
   syncViewport3DSharedTrimUniforms,
 } from "./viewport3dTrimShader";
@@ -129,5 +130,30 @@ describe("viewport3dTrimShader", () => {
     });
     expect(uniforms.uFmTrimMode.value).toBe(0);
     expect(uniforms.uFmPeelEnabled.value).toBe(0);
+  });
+
+  it("increments material.version only when transparent or side transitions", () => {
+    const mat = new MeshStandardMaterial({ side: FrontSide, transparent: false });
+    applyViewport3DTrimShaderPatch(mat);
+    const v0 = mat.version;
+
+    // Unchanged flags must not trigger shader recompilation
+    syncViewport3DMaterialProgramFlags(mat);
+    expect(mat.version).toBe(v0);
+
+    // Enabling smooth-alpha peel toggles transparent -> must increment version
+    mat.transparent = true;
+    syncViewport3DMaterialProgramFlags(mat);
+    expect(mat.version).toBe(v0 + 1);
+
+    // Opening cut-open toggles side FrontSide -> DoubleSide -> must increment version
+    mat.side = DoubleSide;
+    syncViewport3DMaterialProgramFlags(mat);
+    expect(mat.version).toBe(v0 + 2);
+
+    // Stable again -> no further bumps
+    syncViewport3DMaterialProgramFlags(mat);
+    expect(mat.version).toBe(v0 + 2);
+    mat.dispose();
   });
 });

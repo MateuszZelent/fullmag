@@ -55,6 +55,7 @@ export interface Viewport3DDynamicCameraPeelState {
 
 export interface ResolvedViewport3DTrimPlane {
   readonly normal: [number, number, number];
+  readonly sweepAxis: [number, number, number];
   readonly point: [number, number, number];
   /** Plane equation `dot(normal, p) + constant >= 0` is KEPT, `< 0` is DISCARDED. */
   readonly constant: number;
@@ -420,8 +421,7 @@ export function resolveViewport3DTrimPlane(
   trim: Viewport3DTrimState,
   bounds: Viewport3DBounds,
 ): ResolvedViewport3DTrimPlane {
-  const { min, size } = boundsExtents(bounds);
-  const axisIndex = trim.axis === "x" ? 0 : trim.axis === "y" ? 1 : 2;
+  const { size } = boundsExtents(bounds);
 
   // Base normal points toward the KEPT half-space so the removed side faces the
   // default (+X, -Y, +Z) isometric camera cleanly.
@@ -431,6 +431,14 @@ export function resolveViewport3DTrimPlane(
       : trim.axis === "y"
         ? [0, 1, 0]
         : [0, 0, -1];
+  // Sweep axis always runs along +X / +Y / +Z at zero tilt and rotates smoothly
+  // with azimuth/elevation so position 0 -> 1 never jumps or mirrors when tilted.
+  let sweepAxis: [number, number, number] =
+    trim.axis === "x"
+      ? [1, 0, 0]
+      : trim.axis === "y"
+        ? [0, 1, 0]
+        : [0, 0, 1];
 
   const azRad = (trim.azimuthDeg * Math.PI) / 180;
   const elRad = (trim.elevationDeg * Math.PI) / 180;
@@ -438,38 +446,31 @@ export function resolveViewport3DTrimPlane(
     const rotAxis: [number, number, number] =
       trim.axis === "z" ? [0, 1, 0] : [0, 0, 1];
     normal = rotateAroundAxis(normal, rotAxis, azRad);
+    sweepAxis = rotateAroundAxis(sweepAxis, rotAxis, azRad);
   }
   if (Math.abs(elRad) > 1e-9) {
     const { basisU } = buildOrthonormalBasisForNormal(normal);
     normal = rotateAroundAxis(normal, basisU, elRad);
+    sweepAxis = rotateAroundAxis(sweepAxis, basisU, elRad);
   }
   normal = normalizeVec3(normal[0], normal[1], normal[2]);
+  sweepAxis = normalizeVec3(sweepAxis[0], sweepAxis[1], sweepAxis[2]);
   if (trim.invert) {
     normal = [-normal[0], -normal[1], -normal[2]];
   }
 
-  // Position 0..1 sweeps along the plane normal across the bounding box extent.
-  const hasTilt =
-    Math.abs(trim.azimuthDeg) > 1e-6 || Math.abs(trim.elevationDeg) > 1e-6;
-  let point: [number, number, number];
-  if (!hasTilt) {
-    point = [bounds.center[0], bounds.center[1], bounds.center[2]];
-    point[axisIndex] = min[axisIndex]! + size[axisIndex]! * trim.position;
-  } else {
-    const halfProj =
-      0.5 *
-      (Math.abs(normal[0]) * size[0] +
-        Math.abs(normal[1]) * size[1] +
-        Math.abs(normal[2]) * size[2]);
-    // Travel along -normal so 0 -> 1 sweeps smoothly across the entire object.
-    const signedOffset = (trim.position - 0.5) * 2 * halfProj;
-    const sweepDir = trim.invert ? 1 : -1;
-    point = [
-      bounds.center[0] + normal[0] * signedOffset * sweepDir,
-      bounds.center[1] + normal[1] * signedOffset * sweepDir,
-      bounds.center[2] + normal[2] * signedOffset * sweepDir,
-    ];
-  }
+  // Position 0..1 sweeps continuously along sweepAxis across the bounding box.
+  const halfProj =
+    0.5 *
+    (Math.abs(sweepAxis[0]) * size[0] +
+      Math.abs(sweepAxis[1]) * size[1] +
+      Math.abs(sweepAxis[2]) * size[2]);
+  const signedOffset = (trim.position - 0.5) * 2 * halfProj;
+  const point: [number, number, number] = [
+    bounds.center[0] + sweepAxis[0] * signedOffset,
+    bounds.center[1] + sweepAxis[1] * signedOffset,
+    bounds.center[2] + sweepAxis[2] * signedOffset,
+  ];
 
   const constant = -(
     normal[0] * point[0] +
@@ -488,6 +489,7 @@ export function resolveViewport3DTrimPlane(
 
   return {
     normal,
+    sweepAxis,
     point,
     constant,
     basisU,

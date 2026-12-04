@@ -300,6 +300,7 @@ function useVectorGlyphMaterialSync({
   materialProfile,
   materialColor,
   materialOpacity,
+  peelAlphaActive = false,
   tracker,
   useInstanceColors,
 }: {
@@ -309,6 +310,7 @@ function useVectorGlyphMaterialSync({
   materialColor: string;
   materialOpacity: number;
   materialProfile?: Viewport3DMaterialProfile["glyphs"];
+  peelAlphaActive?: boolean;
   tracker: Viewport3DResourceTracker;
   useInstanceColors: boolean;
 }): void {
@@ -318,6 +320,7 @@ function useVectorGlyphMaterialSync({
       material,
       materialColor,
       materialOpacity,
+      peelAlphaActive,
       toneMapped: materialProfile?.toneMapped ?? false,
       useInstanceColors,
     });
@@ -328,6 +331,7 @@ function useVectorGlyphMaterialSync({
     materialOpacity,
     glyphPolicy.transparent,
     materialProfile?.toneMapped,
+    peelAlphaActive,
     useInstanceColors,
     materialColor,
     invalidate,
@@ -807,6 +811,7 @@ export function VectorFieldLayer({
   visibleColorScaleStore,
   glyphColorsOverride,
   opacity = 1,
+  peelAlphaActive = false,
   peelApply = true,
   segments,
   fieldBufferId,
@@ -829,6 +834,7 @@ export function VectorFieldLayer({
   glyphColorsOverride?: Float32Array | null;
   materialProfile?: Viewport3DMaterialProfile["glyphs"];
   opacity?: number;
+  peelAlphaActive?: boolean;
   peelApply?: boolean;
   renderOnTop?: boolean;
   sessionIdentity?: SessionResourceIdentity | null;
@@ -990,6 +996,7 @@ export function VectorFieldLayer({
     materialColor: resolvedStyle.materialColor,
     materialOpacity: resolvedStyle.materialOpacity,
     materialProfile,
+    peelAlphaActive,
     tracker,
     useInstanceColors: material.vertexColors,
   });

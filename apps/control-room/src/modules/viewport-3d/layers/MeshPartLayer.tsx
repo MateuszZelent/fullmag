@@ -2,7 +2,7 @@
 
 import { type ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useId, useMemo, memo, useRef, useLayoutEffect } from "react";
-import { BufferAttribute, BufferGeometry, type MeshBasicMaterial, type MeshLambertMaterial, type MeshStandardMaterial } from "three";
+import { BufferAttribute, BufferGeometry, type Material, type MeshBasicMaterial, type MeshLambertMaterial, type MeshStandardMaterial } from "three";
 import { RENDER_POLICIES, materialPolicyProps } from "./viewport3DRenderPolicy";
 
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
@@ -70,6 +70,7 @@ import { useViewport3DCommandState } from "../viewport3dStore";
 import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
 import {
   applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
   syncViewport3DMaterialTrimGate,
 } from "../viewport3dTrimShader";
 import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, suppressSharedFemInterfaceTriangles, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
@@ -738,20 +739,63 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     targetTrim.trimActive,
   ]);
 
+  const wireframeMaterialRef = useRef<Material | null>(null);
+  const pointsMaterialRef = useRef<Material | null>(null);
+
+  const attachOverlayTrimMaterial = useCallback(
+    (targetRef: { current: Material | null }) => (material: Material | null) => {
+      targetRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
+  const attachWireframeTrimMaterial = useMemo(
+    () => attachOverlayTrimMaterial(wireframeMaterialRef),
+    [attachOverlayTrimMaterial],
+  );
+  const attachPointsTrimMaterial = useMemo(
+    () => attachOverlayTrimMaterial(pointsMaterialRef),
+    [attachOverlayTrimMaterial],
+  );
+
   useLayoutEffect(() => {
     const patchOpts = {
       peelApply: targetTrim.peelActive,
       trimApply: targetTrim.trimActive,
     };
-    applyViewport3DTrimShaderPatch(materialRef.current, patchOpts);
-    applyViewport3DTrimShaderPatch(litMaterialRef.current, patchOpts);
-    applyViewport3DTrimShaderPatch(standardMaterialRef.current, patchOpts);
-    applyViewport3DTrimShaderPatch(materialFrontRef.current, patchOpts);
-    applyViewport3DTrimShaderPatch(litMaterialFrontRef.current, patchOpts);
-    applyViewport3DTrimShaderPatch(standardMaterialFrontRef.current, patchOpts);
+    const declarativeMaterials = [
+      materialRef.current,
+      litMaterialRef.current,
+      standardMaterialRef.current,
+      materialFrontRef.current,
+      litMaterialFrontRef.current,
+      standardMaterialFrontRef.current,
+      wireframeMaterialRef.current,
+      pointsMaterialRef.current,
+    ];
+    for (const mat of declarativeMaterials) {
+      if (!mat) continue;
+      applyViewport3DTrimShaderPatch(mat, patchOpts);
+      syncViewport3DMaterialProgramFlags(mat);
+    }
   }, [
+    edgeGeometry,
+    geometry,
+    modalSurfaceActive,
+    pointGeometry,
+    renderPlan.points.visible,
+    renderPlan.surface.visible,
+    renderPlan.wireframe.visible,
+    scalarShaderMaterial,
     surfaceMaterialPlan.kind,
-    surfacePolicyFront,
+    surfacePolicy.side,
+    surfacePolicy.transparent,
+    surfacePolicyFront?.side,
+    surfacePolicyFront?.transparent,
     targetTrim.peelActive,
     targetTrim.trimActive,
   ]);
@@ -976,6 +1020,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           tracker={tracker}
         >
           <lineBasicMaterial
+            ref={attachWireframeTrimMaterial}
             color={wireframeColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.wireframe.opacity}
             {...materialPolicyProps("featureEdges")}
@@ -995,6 +1040,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           renderOrder={RENDER_POLICIES.points.renderOrder}
         >
           <pointsMaterial
+            ref={attachPointsTrimMaterial}
             color={pointColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.points.opacity}
             sizeAttenuation={false}
@@ -1047,6 +1093,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           materialProfile={materialProfile.glyphs}
           sessionIdentity={sessionIdentity}
           opacity={renderPlan.vectors.opacity}
+          peelAlphaActive={peelAlphaActive}
           peelApply={targetTrim.peelActive}
           segments={vectorLayerInput.segments}
           glyphColorsOverride={vectorLayerInput.glyphColors}

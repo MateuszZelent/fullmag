@@ -66,6 +66,8 @@ export function createViewport3DSharedTrimUniforms(): Viewport3DSharedTrimUnifor
 export const sharedViewport3DTrimUniforms: Viewport3DSharedTrimUniforms =
   createViewport3DSharedTrimUniforms();
 
+const SCRATCH_RIM_COLOR = new Color();
+
 /**
  * Updates the shared GPU uniforms from trim/peel state and current camera pose.
  * Returns `true` if any uniform value meaningfully changed.
@@ -196,13 +198,13 @@ export function syncViewport3DSharedTrimUniforms({
   }
 
   if (rimColor) {
-    const nextColor = new Color(rimColor);
+    SCRATCH_RIM_COLOR.set(rimColor);
     if (
-      Math.abs(uniforms.uFmPeelRimColor.value.r - nextColor.r) > 1e-4 ||
-      Math.abs(uniforms.uFmPeelRimColor.value.g - nextColor.g) > 1e-4 ||
-      Math.abs(uniforms.uFmPeelRimColor.value.b - nextColor.b) > 1e-4
+      Math.abs(uniforms.uFmPeelRimColor.value.r - SCRATCH_RIM_COLOR.r) > 1e-4 ||
+      Math.abs(uniforms.uFmPeelRimColor.value.g - SCRATCH_RIM_COLOR.g) > 1e-4 ||
+      Math.abs(uniforms.uFmPeelRimColor.value.b - SCRATCH_RIM_COLOR.b) > 1e-4
     ) {
-      uniforms.uFmPeelRimColor.value.copy(nextColor);
+      uniforms.uFmPeelRimColor.value.copy(SCRATCH_RIM_COLOR);
       changed = true;
     }
   }
@@ -305,6 +307,34 @@ void fmEvaluateTrimAndPeel(inout vec3 fmRgb, inout float fmAlpha) {
 
 const MATERIAL_TRIM_GATE_KEY = "__fmTrimGateUniforms";
 const MATERIAL_TRIM_PATCHED_KEY = "__fmTrimPatched";
+const MATERIAL_TRIM_LAST_TRANSPARENT_KEY = "__fmTrimLastTransparent";
+const MATERIAL_TRIM_LAST_SIDE_KEY = "__fmTrimLastSide";
+
+/**
+ * Built-in Three.js materials bake `#define OPAQUE` and `#define DOUBLE_SIDED`
+ * into the compiled shader program and do not recompile when `transparent` or
+ * `side` mutates declaratively unless `material.needsUpdate = true`.
+ * Tracks the last applied pair on `material.userData` and marks `needsUpdate`
+ * strictly when either flag transitions.
+ */
+export function syncViewport3DMaterialProgramFlags(
+  material: Material | null | undefined,
+): void {
+  if (!material || !material.userData) return;
+  const userData = material.userData as Record<string, unknown>;
+  const prevTransparent = userData[MATERIAL_TRIM_LAST_TRANSPARENT_KEY];
+  const prevSide = userData[MATERIAL_TRIM_LAST_SIDE_KEY];
+  const nextTransparent = Boolean(material.transparent);
+  const nextSide = material.side;
+  userData[MATERIAL_TRIM_LAST_TRANSPARENT_KEY] = nextTransparent;
+  userData[MATERIAL_TRIM_LAST_SIDE_KEY] = nextSide;
+  if (
+    (prevTransparent !== undefined && prevTransparent !== nextTransparent) ||
+    (prevSide !== undefined && prevSide !== nextSide)
+  ) {
+    material.needsUpdate = true;
+  }
+}
 
 export interface ApplyViewport3DTrimPatchOptions {
   readonly trimApply?: boolean;
@@ -348,9 +378,12 @@ export function applyViewport3DTrimShaderPatch(
   }
 
   if (userData[MATERIAL_TRIM_PATCHED_KEY]) {
+    syncViewport3DMaterialProgramFlags(material);
     return gate;
   }
   userData[MATERIAL_TRIM_PATCHED_KEY] = true;
+  userData[MATERIAL_TRIM_LAST_TRANSPARENT_KEY] = Boolean(material.transparent);
+  userData[MATERIAL_TRIM_LAST_SIDE_KEY] = material.side;
 
   const shared = options.uniforms ?? sharedViewport3DTrimUniforms;
   const previousOnBeforeCompile = material.onBeforeCompile;
