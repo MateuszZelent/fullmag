@@ -177,7 +177,7 @@ export function WorkspaceShellClient() {
     const previous = shownScopeKey.current;
     shownScopeKey.current = sessionScopeKey;
     if (previous === null && sessionScopeKey !== null) return;
-    homeView.close();
+    homeView.closeForActiveSession();
   }, [sessionScopeKey, startOwnsPage]);
 
   // If a live session connects while the user was in empty-session Analyze, clear the empty flag.

@@ -514,6 +514,24 @@ fn parse_loopback_bind_endpoint(api_base: &str) -> Result<(SocketAddr, String, S
     Ok((SocketAddr::new(ip, port), host_header, path))
 }
 
+/// Rust-only managed state holding the private local window-bridge session
+/// credential when running behind `LocalAuthorizedWindowBridge`. Never exposed
+/// to the WebView renderer via any Tauri IPC command.
+pub struct LocalWindowBridgeSession(
+    pub Option<fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap>,
+);
+
+fn bridge_cookie_header_for_api_base(
+    bootstrap: Option<&fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap>,
+    api_base: &str,
+) -> Option<String> {
+    let bootstrap = bootstrap?;
+    bootstrap
+        .validate_for_url(api_base)
+        .ok()
+        .map(|()| bootstrap.to_cookie_header_value())
+}
+
 /// Calls the loopback `fullmag-api` R2 bind endpoint (`POST /v2/sessions/current/model/script/bind`)
 /// with the opaque `workspace_item_id`, active `x-fullmag-session-scope`, and desktop
 /// authoring pin (`X-Fullmag-Authoring-Pin`). Never sends a filesystem path and never
@@ -521,6 +539,25 @@ fn parse_loopback_bind_endpoint(api_base: &str) -> Result<(SocketAddr, String, S
 pub fn confirm_active_session_script_bind(
     api_base: &str,
     operator_pin: Option<&str>,
+    session_scope_key: &str,
+    workspace_item_id: i64,
+) -> Result<(), String> {
+    confirm_active_session_script_bind_with_cookie(
+        api_base,
+        operator_pin,
+        None,
+        session_scope_key,
+        workspace_item_id,
+    )
+}
+
+/// Same as `confirm_active_session_script_bind`, attaching a Rust-owned local
+/// window-bridge session `Cookie` header when `api_base` targets the local
+/// `LocalAuthorizedWindowBridge`.
+pub fn confirm_active_session_script_bind_with_cookie(
+    api_base: &str,
+    operator_pin: Option<&str>,
+    bridge_cookie_header: Option<&str>,
     session_scope_key: &str,
     workspace_item_id: i64,
 ) -> Result<(), String> {
@@ -534,6 +571,11 @@ pub fn confirm_active_session_script_bind(
     if let Some(pin) = operator_pin {
         if pin.contains('\r') || pin.contains('\n') {
             return Err("invalid desktop authoring pin header value".to_string());
+        }
+    }
+    if let Some(cookie) = bridge_cookie_header {
+        if cookie.contains('\r') || cookie.contains('\n') {
+            return Err("invalid window bridge session cookie header value".to_string());
         }
     }
     let (addr, host_header, path) = parse_loopback_bind_endpoint(api_base)?;
@@ -555,6 +597,9 @@ pub fn confirm_active_session_script_bind(
     );
     if let Some(pin) = operator_pin.filter(|value| !value.is_empty()) {
         request.push_str(&format!("{AUTHORING_PIN_HEADER}: {pin}\r\n"));
+    }
+    if let Some(cookie) = bridge_cookie_header.filter(|value| !value.is_empty()) {
+        request.push_str(&format!("Cookie: {cookie}\r\n"));
     }
     request.push_str(&format!(
         "Content-Length: {}\r\n\
@@ -662,6 +707,7 @@ pub async fn script_save_and_bind(
     workspace: State<'_, WorkspaceHost>,
     config: State<'_, AppConfig>,
     operator_cap: State<'_, LocalComputeOperatorCapability>,
+    bridge_session: State<'_, LocalWindowBridgeSession>,
     request: ScriptSaveAndBindRequest,
 ) -> Result<Option<WorkspaceItem>, String> {
     let prepared = prepare_save_and_bind(&request)?;
@@ -682,6 +728,7 @@ pub async fn script_save_and_bind(
         .map_err(|_| "the chosen path is not available on this platform".to_string())?;
     let api_base = config.api_base.clone();
     let operator_pin = operator_cap.0.clone();
+    let bridge_cookie = bridge_cookie_header_for_api_base(bridge_session.0.as_ref(), &api_base);
     let session_scope_key = prepared.session_scope_key.clone();
     let Some(item) = workspace_commands::run(
         workspace.inner().clone(),
@@ -697,9 +744,10 @@ pub async fn script_save_and_bind(
     if let Some(scope_key) = session_scope_key {
         let item_id = item.id;
         tauri::async_runtime::spawn_blocking(move || {
-            confirm_active_session_script_bind(
+            confirm_active_session_script_bind_with_cookie(
                 &api_base,
                 operator_pin.as_deref(),
+                bridge_cookie.as_deref(),
                 &scope_key,
                 item_id,
             )
@@ -1211,5 +1259,61 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("too long"), "{err}");
+    }
+
+    #[test]
+    fn active_session_script_bind_attaches_bridge_cookie_only_for_matching_origin() {
+        use fullmag_runtime_control::window_bridge::{
+            WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_SCHEMA,
+        };
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bootstrap = WindowBridgeSessionBootstrap {
+            schema: WINDOW_BRIDGE_BOOTSTRAP_SCHEMA.to_string(),
+            cookie_name: format!("fullmag_window_bridge_session_{port}"),
+            cookie_value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+            origin: format!("http://127.0.0.1:{port}"),
+        };
+        let matching_base = format!("http://127.0.0.1:{port}/");
+        let foreign_base = format!("http://127.0.0.1:{}/", port.saturating_add(1));
+
+        let cookie_hdr = bridge_cookie_header_for_api_base(Some(&bootstrap), &matching_base)
+            .expect("matching bridge origin must yield Cookie header");
+        assert_eq!(cookie_hdr, bootstrap.to_cookie_header_value());
+        assert!(
+            bridge_cookie_header_for_api_base(Some(&bootstrap), &foreign_base).is_none(),
+            "bridge cookie MUST NOT be attached to a mismatched API base origin"
+        );
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            raw
+        });
+
+        confirm_active_session_script_bind_with_cookie(
+            &matching_base,
+            Some("desktop-pin-77"),
+            Some(&cookie_hdr),
+            "s1|s1@1|api:1",
+            42,
+        )
+        .expect("script bind with matching bridge cookie must succeed");
+
+        let captured = server.join().unwrap();
+        assert!(
+            captured.contains(&format!("Cookie: {cookie_hdr}\r\n")),
+            "script bind request must carry the bridge session cookie: {captured}"
+        );
+        assert!(captured.contains("X-Fullmag-Authoring-Pin: desktop-pin-77\r\n"));
     }
 }

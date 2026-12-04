@@ -10,29 +10,45 @@ import { workspaceViewGeneration } from "./localViewGeneration";
 type Listener = () => void;
 type DocsListener = (page: string) => void;
 
+export type HomeViewTransitionSource = "user" | "system";
+
+export interface HomeViewTransitionOptions {
+  readonly source?: HomeViewTransitionSource;
+}
+
 const listeners = new Set<Listener>();
 const docsListeners = new Set<DocsListener>();
 let open = false;
 let snapshot: { readonly open: boolean } = { open: false };
 
-function publish(next: boolean): void {
+function publish(next: boolean, source: HomeViewTransitionSource = "user"): void {
   if (open === next) return;
   open = next;
   snapshot = { open };
-  workspaceViewGeneration.bump();
+  if (source === "user") {
+    workspaceViewGeneration.bump();
+  }
   for (const listener of listeners) listener();
 }
 
 export const homeView = {
   isOpen: (): boolean => open,
   getSnapshot: (): { readonly open: boolean } => snapshot,
-  open: (): void => publish(true),
+  open: (): void => publish(true, "user"),
   openDocs: (page = "index.html"): void => {
     for (const listener of docsListeners) listener(page);
-    publish(true);
+    publish(true, "user");
   },
-  close: (): void => publish(false),
-  toggle: (): void => publish(!open),
+  close: (options?: HomeViewTransitionOptions): void =>
+    publish(false, options?.source ?? "user"),
+  /**
+   * Automatic shell reconciliation when a live session activates or replaces
+   * the current workspace scope. Closes Home without bumping the explicit
+   * user-navigation generation so an import started from Home can finish
+   * restoring its `ui_state`.
+   */
+  closeForActiveSession: (): void => publish(false, "system"),
+  toggle: (): void => publish(!open, "user"),
   subscribe: (listener: Listener): (() => void) => {
     listeners.add(listener);
     return () => listeners.delete(listener);

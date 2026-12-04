@@ -952,6 +952,30 @@ pub(crate) fn resolve_canonical_script_path(
     resolve_canonical_script_path_with_verified_sync(workspace_root, session_id, script_path, None)
 }
 
+async fn render_canonical_scene_source_text(
+    repo_root: PathBuf,
+    workspace_root: PathBuf,
+    doc: SceneDocument,
+) -> Result<String, ApiError> {
+    run_blocking_script_operation(move || {
+        let generated = render_accepted_scene_source_bounded(&repo_root, &workspace_root, &doc)?;
+        let text = std::fs::read_to_string(&generated.path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to read rendered canonical scene script '{}': {error}",
+                generated.path.display()
+            ))
+        })?;
+        if text.trim().is_empty() {
+            return Err(ApiError::unprocessable_with_code(
+                "accepted_ui_source_missing",
+                "canonical UI export did not produce executable source",
+            ));
+        }
+        Ok(text)
+    })
+    .await
+}
+
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
@@ -975,6 +999,7 @@ fn get_current_live_script_source_inner(
             script_path: PathBuf,
             script_revision: u64,
             scene_revision: Option<u64>,
+            scene_document: Option<SceneDocument>,
             script_binding_id: String,
             binding_revision: u64,
             origin: &'static str,
@@ -1020,6 +1045,7 @@ fn get_current_live_script_source_inner(
                 script_path: PathBuf::from(&trimmed_path),
                 script_revision: snapshot.script_revision,
                 scene_revision,
+                scene_document: snapshot.scene_document.clone(),
                 script_binding_id,
                 binding_revision,
                 origin,
@@ -1057,6 +1083,7 @@ fn get_current_live_script_source_inner(
             script_path,
             script_revision,
             scene_revision,
+            scene_document,
             script_binding_id,
             binding_revision,
             origin,
@@ -1187,30 +1214,91 @@ fn get_current_live_script_source_inner(
                 })
                 .await?;
 
+            let mut effective_source = applied.source;
+            let mut effective_source_sha256 = applied.source_sha256;
+            let mut effective_bindings = applied.bindings;
+            let mut effective_canonical = origin != SCRIPT_ORIGIN_USER_FILE;
+            let mut effective_scene_revision = scene_revision;
+            let mut effective_unpatched_scene_drift = applied.unpatched_scene_drift;
+
+            // For Fullmag-generated canonical snapshots (`generated_canonical == true`)
+            // backed by a synced canonical script (e.g. imported `.fms` after
+            // `POST /model/syncs` or a synced generated scratch script), never return
+            // stale revision-N Python after a subsequent API scene edit while `.fms`
+            // export renders revision N+1. Manually authored user-applied scripts
+            // (`generated_canonical == false`), `user_file` scripts, and unsynced
+            // `LazyScratch` starter scripts (`last_synced == None`, where the Code
+            // Editor relies on `applied.scene_revision` to detect `SCENE_AHEAD` drift)
+            // are preserved strictly untouched.
+            if applied.generated_canonical && origin == SCRIPT_ORIGIN_GENERATED {
+                if let (Some(doc), Some(synced)) = (scene_document.as_ref(), last_synced.as_ref()) {
+                    let current_scene_sha256 = canonical_scene_document_sha256(doc)?;
+                    let synced_matches_scene = (script_path.as_os_str().is_empty()
+                        || comparable_path(&synced.path) == comparable_path(&script_path))
+                        && synced.scene_revision == doc.revision
+                        && synced.scene_sha256 == current_scene_sha256
+                        && synced.script_sha256 == effective_source_sha256;
+                    let applied_is_stale = applied.scene_revision != doc.revision
+                        || applied.unpatched_scene_drift
+                        || !synced_matches_scene;
+                    if applied_is_stale {
+                        match render_canonical_scene_source_text(
+                            state.repo_root.clone(),
+                            workspace_root.clone(),
+                            doc.clone(),
+                        )
+                        .await
+                        {
+                            Ok(rendered_source) => {
+                                let script_display = script_path.display().to_string();
+                                let analysis = fullmag_script_cst::analyze_script_with_path(
+                                    &rendered_source,
+                                    Some(&script_display),
+                                    None,
+                                    &cached_schema.schema,
+                                    None,
+                                );
+                                effective_source_sha256 = sha256_hex(rendered_source.as_bytes());
+                                effective_source = rendered_source;
+                                effective_bindings = analysis.bindings;
+                                effective_canonical = true;
+                                effective_scene_revision = Some(doc.revision);
+                                effective_unpatched_scene_drift = false;
+                            }
+                            Err(_) => {
+                                effective_canonical = false;
+                                effective_scene_revision = Some(applied.scene_revision);
+                                effective_unpatched_scene_drift = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let disk_write_policy = resolve_disk_write_policy(&workspace_root, &script_path, origin);
-            let applied_normalized_sha = normalized_lf_sha256_hex(applied.source.as_bytes());
-            let unsaved_to_disk = disk_sha256.as_deref() != Some(applied.source_sha256.as_str())
-                && disk_normalized_sha256.as_deref() != Some(applied_normalized_sha.as_str());
+            let effective_normalized_sha = normalized_lf_sha256_hex(effective_source.as_bytes());
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(effective_source_sha256.as_str())
+                && disk_normalized_sha256.as_deref() != Some(effective_normalized_sha.as_str());
 
             Ok(ScriptSourceResponse {
                 script_path: script_path.display().to_string(),
-                bytes: applied.source.len(),
-                source: applied.source,
+                bytes: effective_source.len(),
+                source: effective_source,
                 origin: origin.to_string(),
                 managed_copy_path,
-                canonical: origin != SCRIPT_ORIGIN_USER_FILE,
+                canonical: effective_canonical,
                 script_revision,
-                scene_revision,
+                scene_revision: effective_scene_revision,
                 script_binding_id,
                 binding_revision,
-                source_sha256: applied.source_sha256,
+                source_sha256: effective_source_sha256,
                 disk_sha256,
                 disk_source,
                 disk_write_policy,
                 unsaved_to_disk,
                 disk_drift,
-                bindings: applied.bindings,
-                unpatched_scene_drift: applied.unpatched_scene_drift,
+                bindings: effective_bindings,
+                unpatched_scene_drift: effective_unpatched_scene_drift,
             })
         }
         LoadPlan::LazyScratch {
@@ -1472,30 +1560,11 @@ fn get_current_live_script_source_inner(
                             && synced.scene_sha256 == current_scene_sha256
                             && disk_sha256.as_deref() == Some(synced.script_sha256.as_str());
                     if !synced_matches_scene {
-                        let repo_root = state.repo_root.clone();
-                        let ws_root = workspace_root.clone();
-                        let doc_for_render = doc.clone();
-                        let rendered = run_blocking_script_operation(move || {
-                            let generated = render_accepted_scene_source_bounded(
-                                &repo_root,
-                                &ws_root,
-                                &doc_for_render,
-                            )?;
-                            let text =
-                                std::fs::read_to_string(&generated.path).map_err(|error| {
-                                    ApiError::internal(format!(
-                                        "failed to read rendered canonical scene script '{}': {error}",
-                                        generated.path.display()
-                                    ))
-                                })?;
-                            if text.trim().is_empty() {
-                                return Err(ApiError::unprocessable_with_code(
-                                    "accepted_ui_source_missing",
-                                    "canonical UI export did not produce executable source",
-                                ));
-                            }
-                            Ok(text)
-                        })
+                        let rendered = render_canonical_scene_source_text(
+                            state.repo_root.clone(),
+                            workspace_root.clone(),
+                            doc.clone(),
+                        )
                         .await;
                         match rendered {
                             Ok(rendered_source) => {

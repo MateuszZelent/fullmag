@@ -111,6 +111,7 @@ pub fn discover_host_gpus(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let _ = registry.reconcile_pending_releases();
     let mut active_reservations = registry.list_active().unwrap_or_default();
     let mut reservation_by_uuid: BTreeMap<String, GpuReservationRecord> = BTreeMap::new();
     // External reservations (active compute allocations from HostResourceLedger)
@@ -524,5 +525,48 @@ mod tests {
         assert_eq!(devices[1].name, "NVIDIA GeForce RTX 2080 Ti");
         assert_eq!(devices[2].utilization_gpu_percent, 12.0);
         assert_eq!(devices[2].temperature_c, Some(42.0));
+    }
+
+    #[test]
+    fn discover_host_gpus_reconciles_durable_pending_owner_releases() {
+        use crate::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join("gpu-reservations.v1.json");
+        let registry = GpuReservationRegistry::open(&ledger_path);
+        let gpu_a = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+        registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: gpu_a.into(),
+                gpu_name: "RTX 3080".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-retired-inventory".into(),
+                owner_label: "Retired".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: false,
+            })
+            .unwrap();
+        registry.mark_owner_release_pending(
+            GpuReservationOwnerKind::Session,
+            "session-retired-inventory",
+            None,
+        );
+
+        // Reopen from disk (simulating a separate scheduler / CLI / restarted API process).
+        let reopened = GpuReservationRegistry::open(&ledger_path);
+        assert_eq!(reopened.list_active().unwrap().len(), 1);
+
+        let snapshot = discover_host_gpus(&reopened, &GpuInventoryOptions::default());
+        assert!(
+            snapshot.active_reservations.is_empty(),
+            "discover_host_gpus must reconcile durable pending releases before reporting active reservations"
+        );
+        assert!(reopened.list_active().unwrap().is_empty());
+        assert!(!reopened.has_pending_owner_release(
+            GpuReservationOwnerKind::Session,
+            "session-retired-inventory"
+        ));
     }
 }

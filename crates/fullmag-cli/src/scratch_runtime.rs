@@ -25,6 +25,7 @@ const SCRATCH_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Clone, PartialEq, Eq)]
 struct BootstrapOwner {
     session_id: String,
+    session_scope: Option<String>,
     backend: String,
     scene_revision: Option<u64>,
     command_id: String,
@@ -168,6 +169,7 @@ enum DiscoveredSessions {
 #[derive(Default)]
 struct SessionWorkerState {
     attached_session: Option<String>,
+    owner_session_scope: Option<String>,
     attached_backend: Option<String>,
     attached_scene_revision: Option<u64>,
     handled_command_id: Option<String>,
@@ -192,9 +194,40 @@ impl SessionWorkerState {
             && !self.synchronization_unknown
     }
 
+    fn scope_differs(&self, observed_scope: Option<&str>) -> bool {
+        let Some(observed) = observed_scope.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if self
+            .owner_session_scope
+            .as_deref()
+            .is_some_and(|active| active != observed)
+        {
+            return true;
+        }
+        if self
+            .grid_command
+            .as_ref()
+            .is_some_and(|grid| grid.scope.header_value() != observed)
+        {
+            return true;
+        }
+        if self
+            .bootstrap_retry
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.session_scope.as_deref())
+            .is_some_and(|active| active != observed)
+        {
+            return true;
+        }
+        false
+    }
+
     fn reset_and_terminate(&mut self) {
         terminate_child(&mut self.child, &mut self.child_proof);
         self.attached_session = None;
+        self.owner_session_scope = None;
         self.attached_backend = None;
         self.attached_scene_revision = None;
         self.handled_command_id = None;
@@ -202,6 +235,7 @@ impl SessionWorkerState {
         self.pending_failure = None;
         self.grid_command = None;
         self.bootstrap_retry = BootstrapRetryState::default();
+        self.synchronization_unknown = false;
     }
 }
 
@@ -711,7 +745,23 @@ fn discover_live_sessions(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|scope| !scope.is_empty())
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| {
+                        entry
+                            .get("session_epoch")
+                            .and_then(Value::as_str)
+                            .zip(entry.get("request_scope_epoch").and_then(Value::as_str))
+                            .filter(|(epoch, rse)| !epoch.is_empty() && !rse.is_empty())
+                            .map(|(epoch, rse)| {
+                                GridSessionScope {
+                                    api_instance_id: expected_api_instance_id.to_string(),
+                                    session_id: session_id.to_string(),
+                                    session_epoch: epoch.to_string(),
+                                    request_scope_epoch: rse.to_string(),
+                                }
+                                .header_value()
+                            })
+                    });
                 let current = entry
                     .get("current")
                     .and_then(Value::as_bool)
@@ -870,8 +920,18 @@ fn run(
         // 3. Process EVERY live session using explicit /v2/sessions/{id}/... routes
         //    and its exact session_scope while enforcing per-session and global worker caps.
         for entry in discovered {
-            let active_workers = sessions.values().filter(|s| s.child.is_some()).count();
+            let mut active_workers = sessions.values().filter(|s| s.child.is_some()).count();
             let slot = sessions.entry(entry.session_id.clone()).or_default();
+            // Detect a delete + re-import generation/epoch change for the same
+            // session_id BEFORE grid custody or sync-unknown gates so stale
+            // workers are terminated immediately and retry state is reset.
+            if slot.scope_differs(entry.session_scope.as_deref()) {
+                let had_child = slot.child.is_some();
+                slot.reset_and_terminate();
+                if had_child {
+                    active_workers = active_workers.saturating_sub(1);
+                }
+            }
             if slot.synchronization_unknown {
                 continue;
             }
@@ -888,6 +948,7 @@ fn run(
                     slot.settling_command = None;
                     slot.handled_command_id = None;
                     slot.attached_session = None;
+                    slot.owner_session_scope = None;
                     slot.attached_backend = None;
                     slot.attached_scene_revision = None;
                 } else {
@@ -946,6 +1007,8 @@ fn run(
                         .attached_session
                         .as_deref()
                         .is_some_and(|active| active != session_id);
+                    let scope_changed = slot.scope_differs(effective_scope);
+                    let generation_changed = session_changed || scope_changed;
                     let backend_changed = matches!(backend.as_str(), "fdm" | "fem")
                         && slot
                             .attached_backend
@@ -955,13 +1018,12 @@ fn run(
                         .attached_scene_revision
                         .zip(scene_revision)
                         .is_some_and(|(active, current)| active != current);
-                    if session_changed || backend_changed || scene_changed {
-                        terminate_child(&mut slot.child, &mut slot.child_proof);
-                        if session_changed {
-                            slot.handled_command_id = None;
-                            slot.settling_command = None;
-                            slot.pending_failure = None;
+                    if generation_changed || backend_changed || scene_changed {
+                        let had_child = slot.child.is_some();
+                        if generation_changed {
+                            slot.reset_and_terminate();
                         } else {
+                            terminate_child(&mut slot.child, &mut slot.child_proof);
                             if let Some(command_id) = slot.handled_command_id.take() {
                                 slot.pending_failure = Some((
                                     command_id,
@@ -976,10 +1038,14 @@ fn run(
                                         .to_string(),
                                 ));
                             }
+                            slot.attached_session = None;
+                            slot.owner_session_scope = None;
+                            slot.attached_backend = None;
+                            slot.attached_scene_revision = None;
                         }
-                        slot.attached_session = None;
-                        slot.attached_backend = None;
-                        slot.attached_scene_revision = None;
+                        if had_child && slot.child.is_none() {
+                            active_workers = active_workers.saturating_sub(1);
+                        }
                     }
 
                     if let Some((command_id, exited_cleanly, deadline)) =
@@ -1038,6 +1104,7 @@ fn run(
                         ) {
                             let owner = BootstrapOwner {
                                 session_id: session_id.clone(),
+                                session_scope: effective_scope.map(str::to_string),
                                 backend: backend.clone(),
                                 scene_revision,
                                 command_id: command_id.clone(),
@@ -1172,6 +1239,8 @@ fn run(
                                                         "[fullmag] attached scratch runtime started for {backend} session {session_id} command {command_id}"
                                                     );
                                                     slot.attached_session = Some(session_id);
+                                                    slot.owner_session_scope =
+                                                        Some(pinned_scope_header);
                                                     slot.attached_backend = Some(backend);
                                                     slot.attached_scene_revision = scene_revision;
                                                     slot.grid_command = grid_scope.map(|scope| {
@@ -1199,6 +1268,7 @@ fn run(
                                     }
                                     Err(error) => {
                                         if error.is_unknown() {
+                                            slot.owner_session_scope = Some(pinned_scope_header);
                                             slot.synchronization_unknown = true;
                                             eprintln!("[fullmag] model synchronization outcome is unknown for session {session_id}; automatic replay and runtime attachment are fenced until workspace recovery: {error}");
                                             continue;
@@ -1283,6 +1353,14 @@ fn current_session(
             }
             .header_value()
         })
+        .or_else(|| {
+            session_obj
+                .get("session_scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| session_scope.map(str::to_string));
 
     let scene_url = session_api_url(api_base, session_id, "model/scene");
@@ -1362,10 +1440,11 @@ fn current_session_matches(
             session_id,
             backend,
             scene_revision,
-            ..
+            session_scope: active_scope,
         } if session_id == expected_session_id
             && backend == expected_backend
             && scene_revision == expected_scene_revision
+            && (session_scope.is_none() || active_scope.as_deref() == session_scope)
     )
 }
 
@@ -1454,6 +1533,7 @@ mod bootstrap_tests {
     fn owner() -> BootstrapOwner {
         BootstrapOwner {
             session_id: "session-A".to_string(),
+            session_scope: Some("session-A|session-A@1700000000001|api:1".to_string()),
             backend: "fdm".to_string(),
             scene_revision: Some(7),
             command_id: "command-A".to_string(),
@@ -1493,6 +1573,9 @@ mod bootstrap_tests {
         let mut session = owner();
         session.session_id = "session-B".to_string();
         variants.push(session);
+        let mut scope = owner();
+        scope.session_scope = Some("session-A|session-A@1700000000002|api:2".to_string());
+        variants.push(scope);
         let mut backend = owner();
         backend.backend = "fem".to_string();
         variants.push(backend);
@@ -2397,6 +2480,324 @@ mod multi_session_and_auth_tests {
             !rogue_reqs[0].to_ascii_lowercase().contains("authorization:"),
             "rogue server MUST NEVER receive Bearer token: {}",
             rogue_reqs[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reimported_same_session_id_and_revision_with_new_scope_terminates_stale_worker_and_starts_new_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicU8;
+
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = EnvAuthReset(std::env::var_os(crate::control_room::API_AUTH_TOKEN_ENV));
+
+        let instance_id = "33333333-4444-4555-8666-777777777777";
+        let secret = "scratch-reimport-scope-secret";
+        let session_id = "session-reimport";
+        let scope_1 = GridSessionScope {
+            api_instance_id: instance_id.to_string(),
+            session_id: session_id.to_string(),
+            session_epoch: format!("{session_id}@1700000000001"),
+            request_scope_epoch: format!("{instance_id}:1"),
+        };
+        let scope_2 = GridSessionScope {
+            api_instance_id: instance_id.to_string(),
+            session_id: session_id.to_string(),
+            session_epoch: format!("{session_id}@1700000000002"),
+            request_scope_epoch: format!("{instance_id}:2"),
+        };
+        let scope_1_hdr = scope_1.header_value();
+        let scope_2_hdr = scope_2.header_value();
+
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("reimport_scene.py");
+        std::fs::write(&script_path, "# reimported scene\n").unwrap();
+        let epoch1_pid_path = dir.path().join("epoch1.pid");
+        let epoch2_receipt_path = dir.path().join("epoch2.receipt");
+        let epoch2_done_flag = dir.path().join("epoch2.done");
+
+        // Fake worker executable:
+        // - For Epoch 1 (scope_1): writes PID & sleeps 60s so it remains actively busy across re-import!
+        // - For Epoch 2 (scope_2): writes scope receipt + done flag and exits 0 immediately!
+        let fake_exe = dir.path().join("fake-fullmag-reimport.sh");
+        std::fs::write(
+            &fake_exe,
+            format!(
+                "#!/bin/sh\nif [ \"$FULLMAG_ATTACHED_SESSION_SCOPE\" = \"{scope_1_hdr}\" ]; then\n  echo \"$$\" > \"{}\"\n  exec sleep 60\nfi\necho \"SID=$FULLMAG_ATTACHED_SESSION_ID\" > \"{}\"\necho \"SCOPE=$FULLMAG_ATTACHED_SESSION_SCOPE\" >> \"{}\"\ntouch \"{}\"\nexit 0\n",
+                epoch1_pid_path.display(),
+                epoch2_receipt_path.display(),
+                epoch2_receipt_path.display(),
+                epoch2_done_flag.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_exe, perms).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock API");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        // Generation 1 -> Generation 2 happens directly between polls (same session_id,
+        // same backend "fdm", same scene_revision 3, ONLY session_scope changes!).
+        let generation = Arc::new(AtomicU8::new(1));
+        let generation_srv = Arc::clone(&generation);
+        let epoch2_terminal_polled = Arc::new(AtomicBool::new(false));
+        let epoch2_terminal_polled_srv = Arc::clone(&epoch2_terminal_polled);
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let scope_1_srv = scope_1_hdr.clone();
+        let scope_2_srv = scope_2_hdr.clone();
+        let script_srv = script_path.display().to_string();
+        let done_flag_srv = epoch2_done_flag.clone();
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(&mut stream);
+                        while let Some(req) = read_mock_request(&mut reader) {
+                            let first = req.lines().next().unwrap_or_default().to_string();
+                            captured_srv.lock().unwrap().push(req.clone());
+                            let mut parts = first.split_whitespace();
+                            let method = parts.next().unwrap_or_default();
+                            let path = parts.next().unwrap_or_default();
+                            let gen = generation_srv.load(Ordering::Acquire);
+                            let (cur_epoch, cur_rse, cur_scope, cur_cmd) = if gen == 1 {
+                                (
+                                    format!("{session_id}@1700000000001"),
+                                    format!("{instance_id}:1"),
+                                    scope_1_srv.as_str(),
+                                    "cmd-relax-1",
+                                )
+                            } else {
+                                (
+                                    format!("{session_id}@1700000000002"),
+                                    format!("{instance_id}:2"),
+                                    scope_2_srv.as_str(),
+                                    "cmd-relax-2",
+                                )
+                            };
+                            let epoch2_done = gen == 2 && done_flag_srv.is_file();
+
+                            let (status, extra_hdr, body) = if method == "GET" && path == "/healthz"
+                            {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    r#"{"status":"ok","service":"fullmag-api"}"#.to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "schema_version": "2.0.0",
+                                        "sessions": [{
+                                            "session_id": session_id,
+                                            "status": "active",
+                                            "current": true,
+                                            "session_scope": cur_scope,
+                                        }]
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET"
+                                && path == format!("/v2/sessions/{session_id}/status")
+                            {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "session": {
+                                            "session_id": session_id,
+                                            "session_epoch": cur_epoch,
+                                            "request_scope_epoch": cur_rse,
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET"
+                                && path == format!("/v2/sessions/{session_id}/model/scene")
+                            {
+                                // IDENTICAL backend & scene_revision across both generations!
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "revision": 3,
+                                        "study": { "backend": "fdm" }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET"
+                                && path == format!("/v2/sessions/{session_id}/simulation/commands")
+                            {
+                                let body = if epoch2_done {
+                                    serde_json::json!({ "commands": [] }).to_string()
+                                } else {
+                                    serde_json::json!({
+                                        "commands": [{
+                                            "command_id": cur_cmd,
+                                            "kind": "relax",
+                                            "status": "queued"
+                                        }]
+                                    })
+                                    .to_string()
+                                };
+                                ("200 OK", String::new(), body)
+                            } else if method == "POST"
+                                && path == format!("/v2/sessions/{session_id}/model/syncs")
+                            {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        "{}: {}\r\n",
+                                        crate::control_room::live_publisher_scope::HEADER_NAME,
+                                        cur_scope
+                                    ),
+                                    serde_json::json!({ "script_path": script_srv }).to_string(),
+                                )
+                            } else if method == "GET"
+                                && path
+                                    == format!(
+                                        "/v2/sessions/{session_id}/simulation/commands/cmd-relax-2"
+                                    )
+                            {
+                                if epoch2_done {
+                                    epoch2_terminal_polled_srv.store(true, Ordering::Release);
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "command_id": "cmd-relax-2",
+                                            "kind": "relax",
+                                            "status": "completed",
+                                            "completion_status": "completed"
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "command_id": "cmd-relax-2",
+                                            "kind": "relax",
+                                            "status": "running"
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            } else {
+                                ("404 Not Found", String::new(), "{}".to_string())
+                            };
+
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\n{extra_hdr}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if reader.get_mut().write_all(resp.as_bytes()).is_err()
+                                || reader.get_mut().flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        std::env::set_var(crate::control_room::API_AUTH_TOKEN_ENV, secret);
+        crate::control_room::pin_verified_api_auth_target_for_test(
+            "http",
+            "127.0.0.1",
+            port,
+            instance_id,
+        );
+
+        let handle = spawn_for_endpoint(
+            crate::control_room::ApiEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            fake_exe,
+            None,
+            instance_id.to_string(),
+        );
+
+        // 1. Wait until Epoch 1's worker is actively running (sleeping 60s).
+        let deadline1 = Instant::now() + Duration::from_secs(10);
+        let epoch1_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&epoch1_pid_path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline1,
+                "Epoch 1 scratch worker never started"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        // 2. Flip directly to Epoch 2 with IDENTICAL session_id, backend ("fdm"), and scene_revision (3)!
+        generation.store(2, Ordering::Release);
+
+        // 3. Supervisor MUST immediately terminate Epoch 1's sleeping worker, reset slot state,
+        //    and start & complete Epoch 2's Compute worker with scope_2!
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline2 {
+            if epoch2_receipt_path.is_file() && epoch2_terminal_polled.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let pause_guard = handle
+            .pause_if_idle(Duration::from_secs(5))
+            .expect("supervisor must terminate Epoch 1 worker and reach idle after Epoch 2 completes");
+        drop(pause_guard);
+        drop(handle);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        // Assert Epoch 1's sleeping worker process was killed (not still alive!).
+        let epoch1_alive = unsafe { libc::kill(epoch1_pid, 0) == 0 };
+        assert!(
+            !epoch1_alive,
+            "stale Epoch 1 worker PID {epoch1_pid} must have been terminated immediately on scope change"
+        );
+
+        let receipt2 = std::fs::read_to_string(&epoch2_receipt_path)
+            .expect("Epoch 2 worker must have started and written its receipt");
+        assert!(
+            receipt2.contains(&format!("SID={session_id}")),
+            "Epoch 2 receipt missing session_id: {receipt2}"
+        );
+        assert!(
+            receipt2.contains(&format!("SCOPE={scope_2_hdr}")),
+            "Epoch 2 worker must receive the new generation's session_scope: {receipt2}"
+        );
+
+        let reqs = captured.lock().unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.contains("/failure ")),
+            "stale Epoch 1 termination on scope change must not post failure to Epoch 2: {:?}",
+            *reqs
         );
     }
 }

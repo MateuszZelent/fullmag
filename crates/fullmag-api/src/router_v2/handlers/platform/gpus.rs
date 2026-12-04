@@ -36,6 +36,7 @@ pub(crate) async fn discover_platform_gpu_inventory(
     #[cfg(test)]
     if let Some(mut devices) = override_devices {
         return tokio::task::spawn_blocking(move || {
+            let _ = registry.reconcile_pending_releases();
             let active_reservations = registry.list_active().unwrap_or_default();
             for dev in &mut devices {
                 dev.reservation = active_reservations
@@ -57,6 +58,7 @@ pub(crate) async fn discover_platform_gpu_inventory(
         .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")));
     }
     tokio::task::spawn_blocking(move || {
+        let _ = registry.reconcile_pending_releases();
         discover_host_gpus(&registry, &GpuInventoryOptions::default())
     })
     .await

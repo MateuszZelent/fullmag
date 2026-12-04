@@ -382,7 +382,10 @@ async fn retire_current_live_checked(
                 format!("current workspace changed or durable evidence drifted before replay: {error}"),
             ));
         }
-        if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
+        if let Err(error) =
+            finish_current_workspace_clear(&primary_state, &current_fence.session_id, &realtime)
+                .await
+        {
             return Err(error);
         }
         acquisition
@@ -493,7 +496,9 @@ async fn retire_current_live_checked(
             format!("retirement archive is durable but current workspace changed: {error}"),
         ));
     }
-    if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
+    if let Err(error) =
+        finish_current_workspace_clear(&primary_state, &current_fence.session_id, &realtime).await
+    {
         return Err(error);
     }
     acquisition
@@ -1263,9 +1268,19 @@ fn clear_current_workspace_pointer(
 
 async fn finish_current_workspace_clear(
     state: &AppState,
+    retired_session_id: &str,
     realtime: &crate::CurrentLiveRealtimeState,
 ) -> Result<(), ApiError> {
-    crate::reset_current_live_session_resources(state).await;
+    if let Err(error) =
+        crate::reset_current_live_session_resources_for_session(state, Some(retired_session_id))
+            .await
+    {
+        tracing::warn!(
+            session_id = %retired_session_id,
+            error = %error.message,
+            "GPU reservation release during retirement failed and was queued for durable reconciliation"
+        );
+    }
     crate::publish_current_live_realtime_batch_changed(state, realtime, false, 0).await
 }
 

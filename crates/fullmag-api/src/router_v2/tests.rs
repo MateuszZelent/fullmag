@@ -61163,6 +61163,18 @@ async fn multi_session_concurrent_create_and_targeted_replace_preserve_gpu_selec
     );
 
     // 4. Register distinct session-scoped GPU reservations for Session A and Session B
+    for sid in [&session_a, &session_b] {
+        let ctx = state.get_live_session(sid).unwrap();
+        let mut guard = ctx.current_live_state.write().await;
+        if let Some(gpu) = guard
+            .as_mut()
+            .and_then(|s| s.scene_document.as_mut())
+            .and_then(|d| d.study.compute_resources.as_mut())
+            .and_then(|r| r.gpu.as_mut())
+        {
+            gpu.allocation_mode = fullmag_ir::GpuAllocationModeIR::SessionReserved;
+        }
+    }
     state
         .gpu_reservations
         .reserve(GpuReservationRequest {
@@ -65055,6 +65067,945 @@ async fn stale_session_scope_returns_consistent_409_request_context_stale_when_r
         "unscoped snapshot must still bootstrap cleanly when registry is empty"
     );
     assert!(state.get_live_session("fresh-unscoped-bootstrap").is_some());
+}
+
+#[tokio::test]
+async fn gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gpu() {
+    use fullmag_ir::{ComputeResourcesIR, GpuAllocationModeIR, GpuResourcesIR, GpuSelectorIR};
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRegistry};
+
+    const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const GPU_B: &str = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+
+    let fake_device = |uuid: &str, idx: u32, name: &str| GpuInventoryDevice {
+        uuid: uuid.to_string(),
+        host_index: idx,
+        cuda_ordinal: Some(idx),
+        name: name.to_string(),
+        pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 2.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(42.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let ledger_path = tempdir.path().join("gpu-reservations.v1.json");
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+        state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    }
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+        fake_device(GPU_A, 0, "Synthetic RTX A"),
+        fake_device(GPU_B, 1, "Synthetic RTX B"),
+    ]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_session = |app: &axum::Router, name: &str| {
+        let app = app.clone();
+        let name = name.to_string();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v2/sessions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "name": name,
+                                "backend": "fem",
+                                "device": "gpu",
+                                "precision": "double",
+                                "create_new_slot": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            body_json(resp).await["session_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // ── Part A: DELETE /v2/sessions/{s1} when fail_next_release_for_test triggers ──
+    let s1 = create_session(&app, "Delete Fail Session 1").await;
+    let s2 = create_session(&app, "Delete Fail Session 2").await;
+
+    let reserve_s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s1}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reserve_s1.status(), StatusCode::OK);
+
+    // Inject release failure on DELETE /v2/sessions/{s1}:
+    // must NOT silently return 204 while leaking GPU_A; must return 500 AND
+    // record a durable pending release outside the deleted session context!
+    state.gpu_reservations.fail_next_release_for_test();
+    let failed_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        failed_delete.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DELETE /v2/sessions/{{id}} must fail loudly when GPU release fails"
+    );
+    assert!(
+        state
+            .gpu_reservations
+            .has_pending_owner_release(GpuReservationOwnerKind::Session, &s1),
+        "pending owner release must be retained outside the deleted LiveSessionContext"
+    );
+
+    // Session 2 calls GET /v2/platform/gpus -> reconciles deleted s1's lease and sees GPU_A FREE!
+    let platform_gpus = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/platform/gpus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(platform_gpus.status(), StatusCode::OK);
+    let gpus_json = body_json(platform_gpus).await;
+    let gpu_a_entry = gpus_json["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["uuid"].as_str() == Some(GPU_A))
+        .expect("GPU_A in inventory");
+    assert!(
+        gpu_a_entry["reservation"].is_null(),
+        "GET /v2/platform/gpus must reconcile deleted s1's pending release and report GPU_A free: {gpu_a_entry:#}"
+    );
+
+    // Session 2 immediately reserves GPU_A without waiting for the 15-minute TTL!
+    let s2_claim_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2_claim_a.status(), StatusCode::OK);
+
+    // Also verify idempotent retry of DELETE /v2/sessions/{s2} after a failed release!
+    state.gpu_reservations.fail_next_release_for_test();
+    let failed_del_s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{s2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_del_s2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let retry_del_s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{s2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry_del_s2.status(),
+        StatusCode::NO_CONTENT,
+        "retrying DELETE /v2/sessions/{{id}} must reconcile pending GPU release idempotently"
+    );
+    assert!(state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &s2)
+        .unwrap()
+        .is_empty());
+
+    // ── Part B: Simulated process restart (fresh AppState sharing the same ledger file) ──
+    // Seed a leftover active lease for `restarted-s1` on GPU_A directly in the file ledger
+    // (simulating Windows / crash survival where pending_gpu_reservation_reconcile in memory is lost
+    // AND even pending_owner_releases is empty, while the restored scene is already OnCompute!).
+    let restarted_id = "restarted-session-1".to_string();
+    let pre_restart_registry = GpuReservationRegistry::open(&ledger_path);
+    let _leftover = pre_restart_registry
+        .reserve(fullmag_runner::gpu_reservations::GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "Synthetic RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: restarted_id.clone(),
+            owner_label: "Pre-Restart Session".to_string(),
+            api_instance_id: Some("old-instance".to_string()),
+            ttl_ms: Some(60_000),
+            replace_owner_reservations: true,
+        })
+        .unwrap();
+
+    // Fresh AppState (simulating restarted API process) pointing to the same ledger file.
+    let mut restarted_state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut restarted_state).expect("unique restarted state");
+        state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    }
+    *restarted_state.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+        fake_device(GPU_A, 0, "Synthetic RTX A"),
+        fake_device(GPU_B, 1, "Synthetic RTX B"),
+    ]);
+    let restarted_app = crate::router_v2::build_v2_app(restarted_state.clone());
+
+    // Hydrate `restarted-session-1` with a persisted scene whose GPU mode is OnCompute.
+    let restarted_ctx = restarted_state.new_live_session_context(64, 1_700_000_000_000);
+    let restarted_epoch = restarted_state.allocate_live_session_epoch().unwrap();
+    restarted_ctx
+        .current_live_session_epoch
+        .store(restarted_epoch, std::sync::atomic::Ordering::Release);
+    {
+        let mut scene = sample_scene_document();
+        scene.scene.id = restarted_id.clone();
+        scene.study.compute_resources = Some(ComputeResourcesIR {
+            gpu: Some(GpuResourcesIR {
+                selector: GpuSelectorIR::Required,
+                device_uuids: vec![GPU_A.to_string()],
+                allocation_mode: GpuAllocationModeIR::OnCompute,
+                ..GpuResourcesIR::default()
+            }),
+            ..ComputeResourcesIR::default()
+        });
+        let snap = SessionStateResponse {
+            preclaim_cancelled_run_id: None,
+            session_protocol_version: "1.0.0".into(),
+            capability_profile_version: "1.0.0".into(),
+            session: SessionManifest {
+                session_id: restarted_id.clone(),
+                run_id: "run-restarted-1".into(),
+                status: "awaiting_command".into(),
+                interactive_session_requested: false,
+                script_path: String::new(),
+                problem_name: "Restarted OnCompute Study".into(),
+                requested_backend: "fem".into(),
+                explicit_selection: false,
+                authored_requested_device: "gpu".into(),
+                requested_device: "gpu".into(),
+                requested_precision: "double".into(),
+                requested_mode: "strict".into(),
+                requested_cpu_threads: None,
+                execution_mode: "strict".into(),
+                precision: "double".into(),
+                resolved_backend: Some("fem".into()),
+                resolved_device: Some("gpu".into()),
+                resolved_precision: Some("double".into()),
+                resolved_mode: Some("strict".into()),
+                resolved_runtime_family: None,
+                resolved_engine_id: None,
+                resolved_worker: None,
+                resolved_cpu_threads: None,
+                resolved_fallback: None,
+                fem_crossover_decision: None,
+                artifact_dir: ".".into(),
+                started_at_unix_ms: 1_700_000_000_000,
+                finished_at_unix_ms: 0,
+                plan_summary: serde_json::json!({}),
+            },
+            run: None,
+            live_state: None,
+            coupled_checkpoint: None,
+            imported_antenna_mesh_proof: None,
+            runtime_status: RuntimeStatusView {
+                kind: RuntimeStatus::AwaitingCommand,
+                code: "awaiting_command".into(),
+                is_busy: false,
+                can_accept_commands: true,
+            },
+            capabilities: Some(resolved_all_field_capabilities()),
+            metadata: None,
+            mesh_workspace: None,
+            stage_execution: None,
+            simulation_preparation: None,
+            scene_document: Some(scene),
+            scalar_rows: Vec::new(),
+            latest_scalar_source: None,
+            engine_log: Vec::new(),
+            solver_profile: crate::schemas::diagnostics::SolverProfileResource::default(),
+            quantities: Vec::new(),
+            fem_mesh: None,
+            latest_fields: LatestFields::default(),
+            field_publication_bundles: BTreeMap::new(),
+            authored_initial_state: None,
+            magnetization_applies: Default::default(),
+            preview_cache: Default::default(),
+            artifacts: Vec::new(),
+            display_selection: CurrentDisplaySelection::default(),
+            preview_config: Default::default(),
+            preview: None,
+            builder_adapter: None,
+            state_version: 1,
+            scalar_revision: 0,
+            mesh_revision: 0,
+            mesh_build_revision: 0,
+            field_catalog_revision: 0,
+            field_samples_revision: 0,
+            field_quantity_revisions: BTreeMap::new(),
+            accepted_terminal_field_generation: None,
+            terminal_field_generations: BTreeMap::new(),
+            accepted_mesh_reinitializations: Default::default(),
+            stage_execution_revision: 0,
+            simulation_preparation_revision: 0,
+            region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+            applied_script: None,
+            scene_history: std::collections::VecDeque::new(),
+            script_restore_history: std::collections::VecDeque::new(),
+            script_revision: 0,
+            script_binding_id: String::new(),
+            binding_revision: 0,
+        };
+        *restarted_ctx.current_live_state.write().await = Some(snap);
+    }
+    restarted_state.register_or_rekey_live_session(
+        None,
+        restarted_id.clone(),
+        restarted_ctx.clone(),
+        true,
+    );
+
+    // Confirm leftover lease exists before GET, and GET releases it instead of renewing!
+    assert_eq!(
+        restarted_state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &restarted_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let get_after_restart = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{restarted_id}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_after_restart.status(), StatusCode::OK);
+    let restart_body = body_json(get_after_restart).await;
+    assert_eq!(
+        restart_body["allocation_mode"], "on_compute",
+        "GET after restart with OnCompute scene must release stale lease and return on_compute: {restart_body:#}"
+    );
+    assert!(restart_body["reservation"].is_null());
+    assert!(restarted_state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &restarted_id)
+        .unwrap()
+        .is_empty());
+
+    // Another session on the restarted server can immediately claim freed GPU_A!
+    let fresh_s2 = create_session(&restarted_app, "Post-Restart Session 2").await;
+    let claim_a = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{fresh_s2}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_a.status(), StatusCode::OK);
+
+    // ── Part 3: Post-restart SessionReserved with UPPERCASE UUID in Required scene must KEEP lease ──
+    {
+        let fresh_ctx = restarted_state.get_live_session(&fresh_s2).unwrap();
+        let mut guard = fresh_ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        let scene = snap.scene_document.as_mut().unwrap();
+        let gpu = scene
+            .study
+            .compute_resources
+            .as_mut()
+            .unwrap()
+            .gpu
+            .as_mut()
+            .unwrap();
+        gpu.allocation_mode = fullmag_ir::GpuAllocationModeIR::SessionReserved;
+        gpu.selector = fullmag_ir::GpuSelectorIR::Required;
+        gpu.device_uuids = vec![GPU_A.to_ascii_uppercase()];
+    }
+    let get_upper = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{fresh_s2}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_upper.status(), StatusCode::OK);
+    let upper_body = body_json(get_upper).await;
+    assert_eq!(upper_body["allocation_mode"], "session_reserved");
+    assert_eq!(
+        upper_body["reservation"]["gpu_uuid"], GPU_A,
+        "uppercase UUID in persisted Required scene must normalize and preserve valid lease: {upper_body:#}"
+    );
+    assert_eq!(
+        restarted_state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &fresh_s2)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // ── Part 4: Post-restart SessionReserved with AllowList holding 2 leases (one outside list) ──
+    // Simulate a crash mid-switch where fresh_s2 still holds BOTH GPU_A and GPU_B while the
+    // persisted scene has AllowList([GPU_B_UPPER]): GET must prune GPU_A and keep GPU_B!
+    let res_b_for_fresh = restarted_state
+        .gpu_reservations
+        .reserve(fullmag_runner::gpu_reservations::GpuReservationRequest {
+            gpu_uuid: GPU_B.into(),
+            gpu_name: "NVIDIA GeForce RTX 2080 Ti".into(),
+            gpu_ordinal_hint: Some(1),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: fresh_s2.clone(),
+            owner_label: "Post-Restart Session 2".into(),
+            api_instance_id: Some(restarted_state.request_scope_instance_id.clone()),
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    assert_eq!(
+        restarted_state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &fresh_s2)
+            .unwrap()
+            .len(),
+        2
+    );
+    {
+        let fresh_ctx = restarted_state.get_live_session(&fresh_s2).unwrap();
+        let mut guard = fresh_ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        let scene = snap.scene_document.as_mut().unwrap();
+        let gpu = scene
+            .study
+            .compute_resources
+            .as_mut()
+            .unwrap()
+            .gpu
+            .as_mut()
+            .unwrap();
+        gpu.allocation_mode = fullmag_ir::GpuAllocationModeIR::SessionReserved;
+        gpu.selector = fullmag_ir::GpuSelectorIR::AllowList;
+        gpu.device_uuids = vec![GPU_B.to_ascii_uppercase()];
+    }
+    let get_allowlist = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{fresh_s2}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_allowlist.status(), StatusCode::OK);
+    let allowlist_body = body_json(get_allowlist).await;
+    assert_eq!(allowlist_body["allocation_mode"], "session_reserved");
+    assert_eq!(
+        allowlist_body["reservation"]["reservation_id"], res_b_for_fresh.reservation_id,
+        "GET with AllowList must prune lease outside allow list and keep GPU_B: {allowlist_body:#}"
+    );
+    let remaining_after_allowlist = restarted_state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &fresh_s2)
+        .unwrap();
+    assert_eq!(remaining_after_allowlist.len(), 1);
+    assert_eq!(remaining_after_allowlist[0].gpu_uuid, GPU_B);
+
+    // ── Part 5: Post-restart SessionReserved with AnyCompatible holding 2 leases keeps newest ──
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let res_a_newest = restarted_state
+        .gpu_reservations
+        .reserve(fullmag_runner::gpu_reservations::GpuReservationRequest {
+            gpu_uuid: GPU_A.into(),
+            gpu_name: "NVIDIA GeForce RTX 3080".into(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: fresh_s2.clone(),
+            owner_label: "Post-Restart Session 2".into(),
+            api_instance_id: Some(restarted_state.request_scope_instance_id.clone()),
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    assert_eq!(
+        restarted_state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &fresh_s2)
+            .unwrap()
+            .len(),
+        2
+    );
+    {
+        let fresh_ctx = restarted_state.get_live_session(&fresh_s2).unwrap();
+        let mut guard = fresh_ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        let scene = snap.scene_document.as_mut().unwrap();
+        let gpu = scene
+            .study
+            .compute_resources
+            .as_mut()
+            .unwrap()
+            .gpu
+            .as_mut()
+            .unwrap();
+        gpu.allocation_mode = fullmag_ir::GpuAllocationModeIR::SessionReserved;
+        gpu.selector = fullmag_ir::GpuSelectorIR::AnyCompatible;
+        gpu.device_uuids.clear();
+    }
+    let get_any_two = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{fresh_s2}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get_any_two.status(),
+        StatusCode::OK,
+        "GET with AnyCompatible and 2 surviving post-restart leases must reconcile to newest instead of returning 500"
+    );
+    let any_body = body_json(get_any_two).await;
+    assert_eq!(any_body["allocation_mode"], "session_reserved");
+    assert_eq!(
+        any_body["reservation"]["reservation_id"], res_a_newest.reservation_id,
+        "GET with AnyCompatible must keep newest lease and prune older superseded lease: {any_body:#}"
+    );
+    let remaining_after_any = restarted_state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &fresh_s2)
+        .unwrap();
+    assert_eq!(remaining_after_any.len(), 1);
+    assert_eq!(remaining_after_any[0].reservation_id, res_a_newest.reservation_id);
+}
+
+#[tokio::test]
+async fn imported_fms_sync_then_material_patch_get_script_matches_fms_export_and_preserves_user_script() {
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-imported-fms-sync-patch-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let user_script = user_dir.join("seed_archive.py");
+    let seed_script = concat!(
+        "import fullmag as fm\n",
+        "\n",
+        "study = fm.study(\"seed_sync_patch\")\n",
+        "study.engine(\"fem\")\n",
+        "\n",
+        "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+        "body.Ms = 710e3\n",
+        "body.Aex = 13e-12\n",
+        "body.alpha = 0.015\n",
+        "body.m = fm.texture.uniform(1, 0, 0)\n",
+        "\n",
+        "study.run(1e-12)\n",
+    );
+    fs::write(&user_script, seed_script).unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Seed, export `.fms`, and delete seed session.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Seed Sync Patch Session",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let seed_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let material_id = {
+        let ctx = state.get_live_session(&seed_id).unwrap();
+        let mut scene = sample_scene_document();
+        scene.revision = 1;
+        scene.scene.id = seed_id.clone();
+        scene.scene.name = "Seed Sync Patch Archive".to_string();
+        let mat_id = scene.materials[0].id.clone();
+        scene.materials[0].properties.ms = Some(710e3);
+        scene.materials[0].properties.alpha = Some(0.015);
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+        mat_id
+    };
+
+    let seed_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{seed_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_export.status(), StatusCode::OK);
+    let seed_fms_base64 = body_json(seed_export).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let del_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{seed_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_seed.status(), StatusCode::NO_CONTENT);
+
+    // 2. Import `.fms` archive.
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let imported_id = body_json(import_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Call POST /model/syncs -> writes generated `AppliedScriptSnapshot` at revision N!
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let pre_patch_rev = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        let snap = guard.as_ref().unwrap();
+        let applied = snap
+            .applied_script
+            .as_ref()
+            .expect("Sync on generated imported script must populate applied_script");
+        assert!(applied.generated_canonical);
+        applied.scene_revision
+    };
+
+    // 4. PATCH material (Ms = 975e3, alpha = 0.085) WITHOUT calling Sync again!
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": {
+                            "Ms": 975000.0,
+                            "alpha": 0.085
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let post_patch_rev = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        guard.as_ref().unwrap().scene_document.as_ref().unwrap().revision
+    };
+    assert_eq!(post_patch_rev, pre_patch_rev + 1);
+
+    // 5. GET /model/script MUST reflect the patched revision N+1 parameters AND be
+    //    byte-for-byte identical to `project/main.py` in the exported `.fms` ZIP!
+    let get_script_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_script_resp.status(), StatusCode::OK);
+    let script_json = body_json(get_script_resp).await;
+    let script_src = script_json["source"].as_str().unwrap().to_string();
+    assert_eq!(script_json["canonical"], true);
+    assert_eq!(script_json["unpatched_scene_drift"], false);
+    assert_eq!(script_json["scene_revision"].as_u64(), Some(post_patch_rev));
+    assert!(
+        script_src.contains("975000")
+            || script_src.contains("975e3")
+            || script_src.contains("9.75e5")
+            || script_src.contains("9.75e+05"),
+        "GET /model/script after import->Sync->PATCH must reflect Ms=975e3: {script_src}"
+    );
+    assert!(
+        script_src.contains("0.085"),
+        "GET /model/script after import->Sync->PATCH must reflect alpha=0.085: {script_src}"
+    );
+    assert!(
+        !script_src.contains("710000") && !script_src.contains("710e3") && !script_src.contains("0.015"),
+        "GET /model/script after import->Sync->PATCH must NOT return stale rev-N values: {script_src}"
+    );
+
+    let reexport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reexport_resp.status(), StatusCode::OK);
+    let reexported_b64 = body_json(reexport_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reexported_bytes = base64::engine::general_purpose::STANDARD
+        .decode(reexported_b64)
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(reexported_bytes)).unwrap();
+    let mut main_py_bytes = Vec::new();
+    archive
+        .by_name("project/main.py")
+        .unwrap()
+        .read_to_end(&mut main_py_bytes)
+        .unwrap();
+    assert_eq!(
+        script_src.as_bytes(),
+        main_py_bytes.as_slice(),
+        "GET /model/script bytes MUST be byte-for-byte identical to exported project/main.py"
+    );
+
+    // 6. Manually-applied user script (`generated_canonical == false`) MUST be preserved
+    //    untouched after a subsequent material PATCH (never overwritten by canonical re-render)!
+    let user_custom_source = concat!(
+        "# user custom comment preserved across PATCH\n",
+        "import fullmag as fm\n",
+        "study = fm.study(\"user_manual_script\")\n",
+        "study.engine(\"fem\")\n",
+        "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+        "body.Ms = 600e3\n",
+        "body.Aex = 13e-12\n",
+        "body.alpha = 0.03\n",
+        "body.m = fm.texture.uniform(1, 0, 0)\n",
+        "study.run(1e-12)\n",
+    );
+    let user_custom_sha = crate::script::sha256_hex(user_custom_source.as_bytes());
+    {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.applied_script = Some(crate::types::AppliedScriptSnapshot {
+            source: user_custom_source.to_string(),
+            source_sha256: user_custom_sha.clone(),
+            disk_sha256_at_apply: None,
+            scene_revision: post_patch_rev,
+            bindings: Vec::new(),
+            runtime_trace: Vec::new(),
+            unpatched_scene_drift: false,
+            dependency_fingerprints: std::collections::BTreeMap::new(),
+            generated_canonical: false,
+        });
+    }
+
+    let patch_after_manual = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": {
+                            "Ms": 550000.0,
+                            "alpha": 0.04
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_after_manual.status(), StatusCode::OK);
+
+    let get_manual_script = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        get_manual_script["source"].as_str(),
+        Some(user_custom_source),
+        "manually-applied user script MUST be preserved untouched after material PATCH"
+    );
+    assert_eq!(
+        get_manual_script["scene_revision"].as_u64(),
+        Some(post_patch_rev),
+        "manually-applied user script must report its actual applied scene_revision"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[path = "tests_multi_gpu.rs"]

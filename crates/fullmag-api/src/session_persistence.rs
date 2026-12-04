@@ -4216,7 +4216,7 @@ pub(crate) async fn import_session_commit_with_context(
 
         // Clear and close old context A before atomically swapping A -> B in
         // the registry, cancelling A's projector, and evicting A's router cache.
-        crate::reset_current_live_session_resources(&state).await;
+        let _ = crate::reset_current_live_session_resources_for_session(&state, Some(prev_id)).await;
         {
             let mut old_current = state.bound_session.current_live_state.write().await;
             *old_current = None;
@@ -4236,7 +4236,11 @@ pub(crate) async fn import_session_commit_with_context(
         new_state
     } else {
         let new_epoch = state.allocate_live_session_epoch()?;
-        crate::reset_current_live_session_resources(&state).await;
+        let _ = crate::reset_current_live_session_resources_for_session(
+            &state,
+            previous_session_id.as_deref(),
+        )
+        .await;
         {
             let mut current = state.current_live_state.write().await;
             state.bound_session.closed_tx.send_replace(false);

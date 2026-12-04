@@ -568,6 +568,7 @@ pub fn is_private_env(name: &str) -> bool {
                 | "FULLMAG_API_BASE"
                 | "FULLMAG_LAUNCH_INTENT"
                 | "FULLMAG_API_PORT"
+                | "FULLMAG_WINDOW_BRIDGE_BOOTSTRAP_STDIN"
         )
 }
 

@@ -161,20 +161,82 @@ fn ensure_bound_context_is_active(
     Ok(())
 }
 
+fn normalized_scene_gpu_uuids(gpu: &GpuResourcesIR) -> Vec<String> {
+    gpu.device_uuids
+        .iter()
+        .filter_map(|raw| normalize_gpu_uuid(raw))
+        .collect()
+}
+
+fn select_newest_reservation<'a>(
+    records: &'a [GpuReservationRecord],
+) -> Option<&'a GpuReservationRecord> {
+    records.iter().max_by(|a, b| {
+        (
+            a.heartbeat_at_unix_ms,
+            a.created_at_unix_ms,
+            a.reservation_id.as_str(),
+        )
+            .cmp(&(
+                b.heartbeat_at_unix_ms,
+                b.created_at_unix_ms,
+                b.reservation_id.as_str(),
+            ))
+    })
+}
+
+fn filter_eligible_reservations_for_scene_gpu(
+    records: Vec<GpuReservationRecord>,
+    gpu: &GpuResourcesIR,
+) -> Vec<GpuReservationRecord> {
+    match gpu.selector {
+        GpuSelectorIR::Required | GpuSelectorIR::AllowList => {
+            let allowed = normalized_scene_gpu_uuids(gpu);
+            records
+                .into_iter()
+                .filter(|r| allowed.iter().any(|uuid| uuid == &r.gpu_uuid))
+                .collect()
+        }
+        GpuSelectorIR::AnyCompatible => records,
+    }
+}
+
 pub(crate) fn session_gpu_reservation_summary(
     state: &AppState,
     session_id: &str,
     scene: Option<&fullmag_authoring::SceneDocument>,
 ) -> Option<SessionGpuReservationSummary> {
+    let authored_gpu = scene
+        .and_then(|doc| doc.study.compute_resources.as_ref())
+        .and_then(|res| res.gpu.as_ref());
+    let scene_is_explicitly_not_reserved = scene.is_some()
+        && authored_gpu.is_none_or(|gpu| gpu.allocation_mode != GpuAllocationModeIR::SessionReserved);
+
     let pending = state
         .pending_gpu_reservation_reconcile
         .try_read()
         .ok()
         .and_then(|guard| guard.clone());
-    let active = if matches!(
-        pending,
-        Some(PendingGpuReservationReconcile::ReleaseAllForSession)
-    ) {
+    let durable_pending = if pending.is_none() {
+        state
+            .gpu_reservations
+            .pending_owner_release(GpuReservationOwnerKind::Session, session_id)
+    } else {
+        None
+    };
+    let active = if scene_is_explicitly_not_reserved
+        || matches!(
+            pending,
+            Some(PendingGpuReservationReconcile::ReleaseAllForSession)
+        )
+        || matches!(
+            durable_pending,
+            Some(fullmag_runner::gpu_reservations::PendingOwnerRelease {
+                keep_reservation_id: None,
+                ..
+            })
+        )
+    {
         None
     } else {
         let records = state
@@ -182,14 +244,32 @@ pub(crate) fn session_gpu_reservation_summary(
             .list_active_for_owner(GpuReservationOwnerKind::Session, session_id)
             .ok()
             .unwrap_or_default();
-        match pending {
-            Some(PendingGpuReservationReconcile::ReleaseSuperseded {
-                ref keep_reservation_id,
-                ..
-            }) => records
+        match (pending, durable_pending) {
+            (
+                Some(PendingGpuReservationReconcile::ReleaseSuperseded {
+                    ref keep_reservation_id,
+                    ..
+                }),
+                _,
+            ) => records
                 .into_iter()
                 .find(|r| r.reservation_id == *keep_reservation_id),
-            _ => records.into_iter().next(),
+            (
+                _,
+                Some(fullmag_runner::gpu_reservations::PendingOwnerRelease {
+                    keep_reservation_id: Some(ref keep_id),
+                    ..
+                }),
+            ) => records.into_iter().find(|r| r.reservation_id == *keep_id),
+            _ => match authored_gpu
+                .filter(|gpu| gpu.allocation_mode == GpuAllocationModeIR::SessionReserved)
+            {
+                Some(gpu) => {
+                    let eligible = filter_eligible_reservations_for_scene_gpu(records, gpu);
+                    select_newest_reservation(&eligible).cloned()
+                }
+                None => select_newest_reservation(&records).cloned(),
+            },
         }
     };
     if let Some(record) = active {
@@ -285,12 +365,31 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
 ) -> Result<Option<Vec<GpuReservationRecord>>, ApiError> {
     let pending = state.pending_gpu_reservation_reconcile.read().await.clone();
     let Some(intent) = pending else {
+        if state
+            .gpu_reservations
+            .has_pending_owner_release(GpuReservationOwnerKind::Session, session_id)
+        {
+            let registry = state.gpu_reservations.clone();
+            let owner_id = session_id.to_string();
+            let reconciled = tokio::task::spawn_blocking(
+                move || -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
+                    let _ = registry.reconcile_pending_releases()?;
+                    registry.list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
+                },
+            )
+            .await
+            .map_err(|err| {
+                ApiError::internal(format!("GPU reservation reconciliation task failed: {err}"))
+            })?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+            return Ok(Some(reconciled));
+        }
         return Ok(None);
     };
     let registry = state.gpu_reservations.clone();
     let owner_id = session_id.to_string();
     let intent_for_task = intent.clone();
-    let final_active = tokio::task::spawn_blocking(
+    let task_result = tokio::task::spawn_blocking(
         move || -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
             match intent_for_task {
                 PendingGpuReservationReconcile::ReleaseSuperseded {
@@ -332,9 +431,43 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
             }
         },
     )
-    .await
-    .map_err(|err| ApiError::internal(format!("GPU reservation reconciliation task failed: {err}")))?
-    .map_err(|err| ApiError::internal(err.to_string()))?;
+    .await;
+
+    let final_active = match task_result {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(err)) => {
+            let keep_id = match &intent {
+                PendingGpuReservationReconcile::ReleaseSuperseded {
+                    keep_reservation_id,
+                    ..
+                } => Some(keep_reservation_id.clone()),
+                PendingGpuReservationReconcile::ReleaseAllForSession => None,
+            };
+            state.gpu_reservations.mark_owner_release_pending(
+                GpuReservationOwnerKind::Session,
+                session_id,
+                keep_id,
+            );
+            return Err(ApiError::internal(err.to_string()));
+        }
+        Err(join_err) => {
+            let keep_id = match &intent {
+                PendingGpuReservationReconcile::ReleaseSuperseded {
+                    keep_reservation_id,
+                    ..
+                } => Some(keep_reservation_id.clone()),
+                PendingGpuReservationReconcile::ReleaseAllForSession => None,
+            };
+            state.gpu_reservations.mark_owner_release_pending(
+                GpuReservationOwnerKind::Session,
+                session_id,
+                keep_id,
+            );
+            return Err(ApiError::internal(format!(
+                "GPU reservation reconciliation task failed: {join_err}"
+            )));
+        }
+    };
 
     let mut guard = state.pending_gpu_reservation_reconcile.write().await;
     if guard.as_ref() == Some(&intent) {
@@ -361,13 +494,14 @@ pub async fn get_session_gpu_reservation(
     let session_id = request_context.session_id.clone();
 
     // Serialize GET with PUT/DELETE under `current_live_session_transition` so
-    // pending post-commit reconciliation (including 1-lease `ReleaseAllForSession`)
-    // and lease lookup/renewal can never interleave with a racing PUT or DELETE.
+    // pending post-commit reconciliation (including 1-lease `ReleaseAllForSession`),
+    // persisted scene-vs-registry reconciliation after restart, and lease
+    // lookup/renewal can never interleave with a racing PUT or DELETE.
     let session_transition = state.current_live_session_transition.lock().await;
     ensure_bound_context_is_active(&state, &session_id, expected_context_id)?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
 
-    let active_list = match reconcile_pending_gpu_reservation_under_transition_lock(
+    let mut active_list = match reconcile_pending_gpu_reservation_under_transition_lock(
         &state,
         &session_id,
         &session_transition,
@@ -386,6 +520,65 @@ pub async fn get_session_gpu_reservation(
             .map_err(|err: GpuReservationError| ApiError::internal(err.to_string()))?
         }
     };
+
+    // Reconcile the persisted scene document's GPU mode against the registry
+    // so a leftover lease that survived a crash/restart never gets renewed when
+    // the scene was already persisted as `OnCompute` or pinned to another GPU.
+    if !active_list.is_empty() {
+        let scene_gpu = {
+            let guard = state.current_live_state.read().await;
+            guard.as_ref().and_then(|snap| {
+                snap.scene_document.as_ref().map(|doc| {
+                    doc.study
+                        .compute_resources
+                        .as_ref()
+                        .and_then(|res| res.gpu.clone())
+                })
+            })
+        };
+        if let Some(authored_gpu_opt) = scene_gpu {
+            match authored_gpu_opt {
+                Some(ref gpu) if gpu.allocation_mode == GpuAllocationModeIR::SessionReserved => {
+                    let eligible =
+                        filter_eligible_reservations_for_scene_gpu(active_list.clone(), gpu);
+                    let keep = select_newest_reservation(&eligible).cloned();
+                    let reconcile_intent = match keep {
+                        None => Some(PendingGpuReservationReconcile::ReleaseAllForSession),
+                        Some(keep_rec) => active_list
+                            .iter()
+                            .find(|r| r.reservation_id != keep_rec.reservation_id)
+                            .map(|stray| PendingGpuReservationReconcile::ReleaseSuperseded {
+                                release_reservation_id: stray.reservation_id.clone(),
+                                keep_reservation_id: keep_rec.reservation_id,
+                            }),
+                    };
+                    if let Some(intent) = reconcile_intent {
+                        *state.pending_gpu_reservation_reconcile.write().await = Some(intent);
+                        active_list = reconcile_pending_gpu_reservation_under_transition_lock(
+                            &state,
+                            &session_id,
+                            &session_transition,
+                        )
+                        .await?
+                        .unwrap_or_default();
+                    }
+                }
+                _ => {
+                    // Scene is persisted as OnCompute (not SessionReserved):
+                    // release stale registry leases instead of renewing them!
+                    *state.pending_gpu_reservation_reconcile.write().await =
+                        Some(PendingGpuReservationReconcile::ReleaseAllForSession);
+                    active_list = reconcile_pending_gpu_reservation_under_transition_lock(
+                        &state,
+                        &session_id,
+                        &session_transition,
+                    )
+                    .await?
+                    .unwrap_or_default();
+                }
+            }
+        }
+    }
 
     if active_list.len() > 1 {
         return Err(ApiError::internal(format!(
@@ -460,7 +653,11 @@ pub async fn put_session_gpu_reservation(
 
     // Finish any pending post-commit GPU release BEFORE inventory discovery so
     // `select_gpu` sees the exact reconciled lease state and retries are idempotent.
-    if state.pending_gpu_reservation_reconcile.read().await.is_some() {
+    if state.pending_gpu_reservation_reconcile.read().await.is_some()
+        || state
+            .gpu_reservations
+            .has_pending_owner_release(GpuReservationOwnerKind::Session, &session_id)
+    {
         let session_transition = state.current_live_session_transition.lock().await;
         if state.current_live_session_epoch.load(Ordering::Acquire) != expected_epoch {
             return Err(ApiError::conflict_with_code(
@@ -645,6 +842,11 @@ pub async fn put_session_gpu_reservation(
                     if rollback_failed {
                         match previous_record {
                             Some(prev) if prev.reservation_id != record.reservation_id => {
+                                state.gpu_reservations.mark_owner_release_pending(
+                                    GpuReservationOwnerKind::Session,
+                                    &session_id,
+                                    Some(prev.reservation_id.clone()),
+                                );
                                 *state.pending_gpu_reservation_reconcile.write().await = Some(
                                     PendingGpuReservationReconcile::ReleaseSuperseded {
                                         release_reservation_id: record.reservation_id.clone(),
@@ -653,6 +855,11 @@ pub async fn put_session_gpu_reservation(
                                 );
                             }
                             None => {
+                                state.gpu_reservations.mark_owner_release_pending(
+                                    GpuReservationOwnerKind::Session,
+                                    &session_id,
+                                    None,
+                                );
                                 *state.pending_gpu_reservation_reconcile.write().await =
                                     Some(PendingGpuReservationReconcile::ReleaseAllForSession);
                             }

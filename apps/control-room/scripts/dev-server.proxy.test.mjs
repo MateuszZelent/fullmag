@@ -4,7 +4,11 @@ import https from "node:https";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 
-import { proxyWebSocketUpgrade } from "../dev-server.mjs";
+import {
+  proxyApiRequest,
+  proxyWebSocketUpgrade,
+  resolveProxyTargetUrl,
+} from "../dev-server.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -234,6 +238,75 @@ function rawUpgradeRequest(port, path) {
   });
 }
 
+function httpJsonRequest(port, path, options = {}) {
+  return new Promise((resolve, reject) => {
+    const bodyText = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path,
+        method: options.method ?? "GET",
+        headers: {
+          ...(bodyText !== undefined
+            ? {
+                "content-type": "application/json",
+                "content-length": String(Buffer.byteLength(bodyText)),
+              }
+            : {}),
+          ...(options.headers ?? {}),
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (bodyText !== undefined) {
+      req.write(bodyText);
+    }
+    req.end();
+  });
+}
+
+function attachPrefixedApiHandler(server, expectedPrefix) {
+  const receivedRestRequests = [];
+  server.on("request", (req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const url = req.url ?? "/";
+      const body = Buffer.concat(chunks).toString("utf8");
+      receivedRestRequests.push({ method: req.method, url, body });
+      if (!url.startsWith(`${expectedPrefix}/v2/`)) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found", received: url }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          method: req.method,
+          receivedUrl: url,
+          echoBody: body ? JSON.parse(body) : null,
+        }),
+      );
+    });
+  });
+  return {
+    getReceivedRestRequests: () => receivedRestRequests,
+  };
+}
+
 describe("dev-server proxyWebSocketUpgrade", () => {
   it("completes a real 101 WebSocket upgrade to an HTTPS upstream and relays an event payload end-to-end", async () => {
     const { cert, key } = createEphemeralLoopbackTlsCredentials();
@@ -329,6 +402,34 @@ describe("dev-server proxyWebSocketUpgrade", () => {
     }
   });
 
+  it("preserves default TLS verification (rejectUnauthorized: true) for REST proxyApiRequest and returns 502 cleanly for untrusted certs", async () => {
+    const { cert, key } = createEphemeralLoopbackTlsCredentials();
+    const upstream = https.createServer({ cert, key });
+    attachPrefixedApiHandler(upstream, "/team/fullmag/backend");
+    const upstreamPort = await listenServer(upstream);
+
+    const proxyServer = http.createServer((req, res) => {
+      const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      // No `ca` passed: production TLS verification must reject the self-signed cert cleanly.
+      proxyApiRequest(req, res, requestUrl, {
+        targetBase: `https://127.0.0.1:${upstreamPort}/team/fullmag/backend`,
+      });
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    try {
+      const result = await httpJsonRequest(
+        proxyPort,
+        "/v2/sessions/current/status",
+      );
+      expect(result.statusCode).toBe(502);
+      expect(result.body).toMatch(/API proxy failed/i);
+    } finally {
+      await closeServer(proxyServer);
+      await closeServer(upstream);
+    }
+  });
+
   it("relays WebSocket upgrades over plain HTTP targets as well", async () => {
     const upstreamEvent = { type: "session_status", session_id: "sess-http-1" };
     const upstream = http.createServer();
@@ -371,12 +472,17 @@ describe("dev-server proxyWebSocketUpgrade", () => {
     }
   });
 
-  it("rejects unsupported protocols, malformed URLs, and cross-origin targets cleanly without throwing", () => {
+  it("rejects unsupported protocols, malformed URLs, traversal, and cross-origin targets cleanly without throwing", () => {
     const invalidCases = [
       { reqUrl: "/v2/sessions/current/events/ws", targetBase: "ftp://127.0.0.1:8081" },
       { reqUrl: "/v2/sessions/current/events/ws", targetBase: "ws://127.0.0.1:8081" },
       { reqUrl: "/v2/sessions/current/events/ws", targetBase: ":::not-a-valid-url:::" },
       { reqUrl: "https://evil.example/v2/sessions/current/events/ws", targetBase: "https://127.0.0.1:8081" },
+      { reqUrl: "//evil.example/v2/sessions/current/events/ws", targetBase: "https://127.0.0.1:8081/team/fullmag/backend" },
+      { reqUrl: "/\\evil.example/v2/sessions/current/events/ws", targetBase: "https://127.0.0.1:8081/team/fullmag/backend" },
+      { reqUrl: "/v2/../../admin/events/ws", targetBase: "https://127.0.0.1:8081/team/fullmag/backend" },
+      { reqUrl: "/v2/%2e%2e/%2e%2e/admin/events/ws", targetBase: "https://127.0.0.1:8081/team/fullmag/backend" },
+      { reqUrl: "/v2/..%2f..%2fadmin/events/ws", targetBase: "https://127.0.0.1:8081/team/fullmag/backend" },
     ];
 
     for (const testCase of invalidCases) {
@@ -400,6 +506,226 @@ describe("dev-server proxyWebSocketUpgrade", () => {
       const rawResponse = Buffer.concat(chunks).toString("utf8");
       expect(rawResponse).toContain("HTTP/1.1 502 Bad Gateway");
       expect(rawResponse).toContain("WebSocket proxy failed:");
+    }
+  });
+});
+
+describe("dev-server path-prefixed --api-target REST and WebSocket proxy", () => {
+  it("preserves configured path prefixes and query strings in resolveProxyTargetUrl and rejects traversal", () => {
+    expect(
+      resolveProxyTargetUrl(
+        "/v2/sessions/s1/status?rev=4&mode=full",
+        "https://hpc.example.org/team/fullmag/backend",
+      ).href,
+    ).toBe("https://hpc.example.org/team/fullmag/backend/v2/sessions/s1/status?rev=4&mode=full");
+
+    expect(
+      resolveProxyTargetUrl(
+        "/v2/sessions/s1/events/ws?scope=a%3A1",
+        "https://hpc.example.org/team/fullmag/backend/",
+      ).href,
+    ).toBe("https://hpc.example.org/team/fullmag/backend/v2/sessions/s1/events/ws?scope=a%3A1");
+
+    expect(
+      resolveProxyTargetUrl("/v2/sessions/current/status", "http://127.0.0.1:8081/").href,
+    ).toBe("http://127.0.0.1:8081/v2/sessions/current/status");
+
+    for (const badPath of [
+      "https://evil.example/v2/status",
+      "//evil.example/v2/status",
+      "/\\evil.example/v2/status",
+      "/v2/../../other/status",
+      "/v2/%2e%2e/%2e%2e/other/status",
+      "/v2/..%2f..%2fother/status",
+    ]) {
+      expect(() =>
+        resolveProxyTargetUrl(badPath, "https://hpc.example.org/team/fullmag/backend"),
+      ).toThrow();
+    }
+  });
+
+  it("preserves /team/fullmag/backend prefix for REST GET/POST (with query) and WS 101 + event payload over HTTPS TLS", async () => {
+    const prefix = "/team/fullmag/backend";
+    const { cert, key } = createEphemeralLoopbackTlsCredentials();
+    const upstreamEvent = {
+      type: "session_status",
+      session_id: "sess-prefixed-https",
+      revision: 11,
+    };
+    const upstream = https.createServer({ cert, key });
+    const restInspector = attachPrefixedApiHandler(upstream, prefix);
+    const wsInspector = attachWebSocketEchoServer(upstream, upstreamEvent);
+    const upstreamPort = await listenServer(upstream);
+    const prefixedTarget = `https://127.0.0.1:${upstreamPort}${prefix}`;
+
+    const proxyServer = http.createServer((req, res) => {
+      const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      proxyApiRequest(req, res, requestUrl, {
+        targetBase: prefixedTarget,
+        ca: cert,
+      });
+    });
+    proxyServer.on("upgrade", (req, clientSocket, head) => {
+      proxyWebSocketUpgrade(req, clientSocket, head, {
+        targetBase: prefixedTarget,
+        ca: cert,
+      });
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    try {
+      // 1. REST GET with query string preserves prefix.
+      const getRes = await httpJsonRequest(
+        proxyPort,
+        "/v2/sessions/sess-prefixed-https/status?detail=full&rev=11",
+      );
+      expect(getRes.statusCode).toBe(200);
+      expect(JSON.parse(getRes.body)).toEqual({
+        ok: true,
+        method: "GET",
+        receivedUrl: `${prefix}/v2/sessions/sess-prefixed-https/status?detail=full&rev=11`,
+        echoBody: null,
+      });
+
+      // 2. REST POST with JSON body and query string preserves prefix.
+      const postRes = await httpJsonRequest(
+        proxyPort,
+        "/v2/sessions/sess-prefixed-https/simulation/commands?async=1",
+        {
+          method: "POST",
+          body: { kind: "relax", client_intent_id: "intent-prefixed-1" },
+        },
+      );
+      expect(postRes.statusCode).toBe(200);
+      expect(JSON.parse(postRes.body)).toEqual({
+        ok: true,
+        method: "POST",
+        receivedUrl: `${prefix}/v2/sessions/sess-prefixed-https/simulation/commands?async=1`,
+        echoBody: { kind: "relax", client_intent_id: "intent-prefixed-1" },
+      });
+
+      // 3. Traversal attempt over REST is rejected with 502 and never reaches upstream.
+      const traversalRes = await httpJsonRequest(
+        proxyPort,
+        "/v2/%2e%2e/%2e%2e/other-service/secret",
+      );
+      expect(traversalRes.statusCode).toBe(502);
+      expect(traversalRes.body).toMatch(/API proxy failed:/i);
+      expect(restInspector.getReceivedRestRequests()).toHaveLength(2);
+
+      // 4. WebSocket upgrade completes 101 and relays event payload under the exact prefix.
+      const receivedMessage = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${proxyPort}/v2/sessions/sess-prefixed-https/events/ws?scope=s1%401`,
+        );
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("Timed out waiting for prefixed HTTPS WebSocket event"));
+        }, 5000);
+        ws.addEventListener("message", (event) => {
+          clearTimeout(timer);
+          ws.close();
+          resolve(String(event.data));
+        });
+        ws.addEventListener("error", () => {
+          clearTimeout(timer);
+          reject(new Error("Prefixed HTTPS WebSocket client errored"));
+        });
+      });
+
+      expect(JSON.parse(receivedMessage)).toEqual(upstreamEvent);
+      expect(wsInspector.getReceivedUpgradeUrl()).toBe(
+        `${prefix}/v2/sessions/sess-prefixed-https/events/ws?scope=s1%401`,
+      );
+    } finally {
+      wsInspector.destroyAllSockets();
+      await closeServer(proxyServer);
+      await closeServer(upstream);
+    }
+  });
+
+  it("preserves /team/fullmag/backend/ trailing-slash prefix for REST and WS over plain HTTP", async () => {
+    const prefix = "/team/fullmag/backend";
+    const upstreamEvent = {
+      type: "session_status",
+      session_id: "sess-prefixed-http",
+      revision: 3,
+    };
+    const upstream = http.createServer();
+    attachPrefixedApiHandler(upstream, prefix);
+    const wsInspector = attachWebSocketEchoServer(upstream, upstreamEvent);
+    const upstreamPort = await listenServer(upstream);
+    const prefixedTarget = `http://127.0.0.1:${upstreamPort}${prefix}/`;
+
+    const proxyServer = http.createServer((req, res) => {
+      const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      proxyApiRequest(req, res, requestUrl, {
+        targetBase: prefixedTarget,
+      });
+    });
+    proxyServer.on("upgrade", (req, clientSocket, head) => {
+      proxyWebSocketUpgrade(req, clientSocket, head, {
+        targetBase: prefixedTarget,
+      });
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    try {
+      const getRes = await httpJsonRequest(
+        proxyPort,
+        "/v2/sessions/sess-prefixed-http/status?view=compact",
+      );
+      expect(getRes.statusCode).toBe(200);
+      expect(JSON.parse(getRes.body)).toEqual({
+        ok: true,
+        method: "GET",
+        receivedUrl: `${prefix}/v2/sessions/sess-prefixed-http/status?view=compact`,
+        echoBody: null,
+      });
+
+      const postRes = await httpJsonRequest(
+        proxyPort,
+        "/v2/sessions/sess-prefixed-http/model/transactions?sync=true",
+        {
+          method: "POST",
+          body: { kind: "apply_magnetization" },
+        },
+      );
+      expect(postRes.statusCode).toBe(200);
+      expect(JSON.parse(postRes.body)).toEqual({
+        ok: true,
+        method: "POST",
+        receivedUrl: `${prefix}/v2/sessions/sess-prefixed-http/model/transactions?sync=true`,
+        echoBody: { kind: "apply_magnetization" },
+      });
+
+      const receivedMessage = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${proxyPort}/v2/sessions/sess-prefixed-http/events/ws?rev=3`,
+        );
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("Timed out waiting for prefixed HTTP WebSocket event"));
+        }, 5000);
+        ws.addEventListener("message", (event) => {
+          clearTimeout(timer);
+          ws.close();
+          resolve(String(event.data));
+        });
+        ws.addEventListener("error", () => {
+          clearTimeout(timer);
+          reject(new Error("Prefixed HTTP WebSocket client errored"));
+        });
+      });
+
+      expect(JSON.parse(receivedMessage)).toEqual(upstreamEvent);
+      expect(wsInspector.getReceivedUpgradeUrl()).toBe(
+        `${prefix}/v2/sessions/sess-prefixed-http/events/ws?rev=3`,
+      );
+    } finally {
+      wsInspector.destroyAllSockets();
+      await closeServer(proxyServer);
+      await closeServer(upstream);
     }
   });
 });

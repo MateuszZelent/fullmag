@@ -1794,8 +1794,11 @@ mod live_retirement_router_tests {
         drop(permit);
     }
 
+    static RETIREMENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn live_retirement_get_and_post_operate_on_scratch_session_in_fresh_context() {
+        let _env_lock = RETIREMENT_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir for retirement store");
         let store_root = dir.path().join("accepted-store");
         let ledger_root = dir.path().join("host-ledger");
@@ -2039,6 +2042,461 @@ mod live_retirement_router_tests {
         let after_json: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
         assert!(after_json["session_id"].is_null());
         assert!(after_json["run_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn managed_retirement_releases_session_gpu_reservation_and_handles_release_failure() {
+        use axum::body::Body;
+        use axum::http::{header::CONTENT_TYPE, Request};
+        use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+        use fullmag_runner::gpu_reservations::GpuReservationOwnerKind;
+        use tower::ServiceExt;
+
+        const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+
+        let fake_gpu = GpuInventoryDevice {
+            uuid: GPU_A.to_string(),
+            host_index: 0,
+            cuda_ordinal: Some(0),
+            name: "Synthetic Retire GPU A".to_string(),
+            pci_bus_id: "0000:01:00.0".to_string(),
+            compute_capability: "8.6".to_string(),
+            compute_capability_major: 8,
+            compute_capability_minor: 6,
+            memory_total_bytes: 12 * 1024 * 1024 * 1024,
+            memory_free_bytes: 11 * 1024 * 1024 * 1024,
+            memory_used_bytes: 1024 * 1024 * 1024,
+            utilization_gpu_percent: 2.0,
+            utilization_memory_percent: 5.0,
+            temperature_c: Some(42.0),
+            arch_compatible: true,
+            arch_compatibility_reason: None,
+            policy_allowed: true,
+            reservation: None,
+        };
+
+        let _env_lock = RETIREMENT_ENV_LOCK.lock().await;
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let store_root = tempdir.path().join("submit-store");
+        let ledger_root = tempdir.path().join("host-ledger");
+        let app_state_root = tempdir.path().join("app-state");
+        std::fs::create_dir_all(&app_state_root).unwrap();
+        let store = fullmag_session::SessionStore::open(&store_root).unwrap();
+        let budget = fullmag_session::FmsResourceBudget {
+            cpu_millis: 1000,
+            memory_bytes: 1024,
+            storage_bytes: 1024,
+            gpu_memory_bytes: 0,
+        };
+        let policy = fullmag_session::host_resource_ledger::HostResourceLedgerPolicy {
+            schema_version:
+                fullmag_session::host_resource_ledger::HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+            host_id: "host-retire-gpu-test".into(),
+            topology_sha256: "c".repeat(64),
+            revision: 1,
+            owner_epoch: 1,
+            total_budget: fullmag_session::FmsResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: 8192,
+                storage_bytes: 8192,
+                gpu_memory_bytes: 0,
+            },
+            allowed_cpu_ids: std::collections::BTreeSet::new(),
+            gpu_vram_bytes_by_uuid: std::collections::BTreeMap::new(),
+        };
+        let _ledger =
+            fullmag_session::host_resource_ledger::HostResourceLedger::initialize_for_application(
+                &app_state_root,
+                &ledger_root,
+                policy.clone(),
+            )
+            .unwrap();
+        let config_path = store.root().join("runtime-services/APPLICATION.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let config = fullmag_session::runtime_service::RuntimeServiceConfig {
+            schema_version: "runtime_service_config.v2".into(),
+            store_root: store.root().to_owned(),
+            target_id: "desktop".into(),
+            compute_pool_id: "compute.retire-gpu-test".into(),
+            preparation_pool_id: "prep.retire-gpu-test".into(),
+            compute_resources: vec![fullmag_session::FmsSchedulerResourceOffer {
+                resource_id: "compute.retire-gpu-test".into(),
+                kind: fullmag_session::FmsResourceKind::Cpu,
+                budget: budget.clone(),
+            }],
+            preparation_resources: vec![fullmag_session::FmsPreparationResourceOffer {
+                resource_id: "prep.retire-gpu-test".into(),
+                budget,
+            }],
+            worker_timeout_seconds: 30,
+            preparation_timeout_seconds: 30,
+            heartbeat_interval_milliseconds: 1000,
+            startup_timeout_seconds: 10,
+            drain_timeout_seconds: 30,
+            host_execution: Some(
+                fullmag_session::runtime_service_host::RuntimeServiceHostExecution {
+                    schema_version:
+                        fullmag_session::runtime_service_host::RUNTIME_SERVICE_HOST_EXECUTION_SCHEMA_V1
+                            .into(),
+                    ledger_root,
+                    policy,
+                    runtime_generation_sha256: None,
+                    compute_max_concurrency: 1,
+                    preparation_max_concurrency: 1,
+                    compute_placements: std::collections::BTreeMap::from([(
+                        "compute.retire-gpu-test".into(),
+                        fullmag_session::runtime_service_host::RuntimeServiceHostPlacement {
+                            cpu_ids: std::collections::BTreeSet::new(),
+                            gpu_uuid: None,
+                        },
+                    )]),
+                    preparation_cpu_ids: std::collections::BTreeMap::from([(
+                        "prep.retire-gpu-test".into(),
+                        std::collections::BTreeSet::new(),
+                    )]),
+                },
+            ),
+        };
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.prev.as_ref() {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let _state_root_guard = EnvRestore {
+            key: "FULLMAG_STATE_ROOT",
+            prev: std::env::var_os("FULLMAG_STATE_ROOT"),
+        };
+        std::env::set_var("FULLMAG_STATE_ROOT", &app_state_root);
+        let ledger_path = tempdir.path().join("gpu-reservations.v1.json");
+
+        let mut state = operator_state();
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.submit_store_root = Some(store_root.clone());
+            state_mut.current_workspace_root = tempdir.path().join("workspace");
+            state_mut.gpu_reservations =
+                fullmag_runner::gpu_reservations::GpuReservationRegistry::open(&ledger_path);
+        }
+        *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![fake_gpu]);
+
+        let v2_app = crate::router_v2::build_v2_app(state.clone());
+
+        // Case 1: Normal managed retirement releases GPU_A immediately so Session 2 can claim it.
+        let create_s1 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Retire GPU Session 1",
+                            "backend": "fem",
+                            "device": "gpu",
+                            "precision": "double",
+                            "create_new_slot": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_s1.status(), StatusCode::CREATED);
+        let s1_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_s1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let s1 = s1_json["session_id"].as_str().unwrap().to_string();
+
+        let reserve_s1 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{s1}/gpu-reservation"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reserve_s1.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .gpu_reservations
+                .list_active_for_owner(GpuReservationOwnerKind::Session, &s1)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (header_name, header_value) = operator_header();
+        let ctx_s1 = state.get_live_session(&s1).unwrap();
+        let get_retire = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_retire.status(), StatusCode::OK);
+        let get_retire_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_retire.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let s1_run_id = get_retire_json["run_id"].as_str().unwrap().to_string();
+        let s1_scope = get_retire_json["request_scope_epoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        {
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.scene.id = s1.clone();
+            let mut guard = ctx_s1.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.scene_document = Some(scene);
+            snap.session.status = "startup_failed".to_string();
+            snap.runtime_status = crate::session::build_runtime_status_view("startup_failed");
+            snap.run = None;
+            snap.stage_execution = None;
+            snap.live_state = None;
+        }
+
+        let retire_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.live-workspace-retirement-request.v1",
+                            "operation_id": "11111111111111111111111111111111",
+                            "session_id": s1,
+                            "run_id": s1_run_id,
+                            "request_scope_epoch": s1_scope,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retire_resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .gpu_reservations
+                .list_active_for_owner(GpuReservationOwnerKind::Session, &s1)
+                .unwrap()
+                .is_empty(),
+            "managed retirement MUST immediately release the retired session's GPU reservation"
+        );
+
+        // Session 2 can immediately reserve GPU_A!
+        let create_s2 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Retire GPU Session 2",
+                            "backend": "fem",
+                            "device": "gpu",
+                            "precision": "double",
+                            "create_new_slot": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_s2.status(), StatusCode::CREATED);
+        let s2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_s2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let s2 = s2_json["session_id"].as_str().unwrap().to_string();
+
+        let reserve_s2 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reserve_s2.status(),
+            StatusCode::OK,
+            "Session 2 must immediately reserve GPU_A freed by managed retirement"
+        );
+
+        // Case 2: If release_by_owner fails during managed retirement, durable pending release
+        // is persisted outside the retired context so Session 3 reconciles and acquires GPU_A!
+        let ctx_s2 = state.get_live_session(&s2).unwrap();
+        let get_retire_2 = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_retire_2.status(), StatusCode::OK);
+        let get_retire_2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_retire_2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let s2_run_id = get_retire_2_json["run_id"].as_str().unwrap().to_string();
+        let s2_scope = get_retire_2_json["request_scope_epoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.scene.id = s2.clone();
+            let mut guard = ctx_s2.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.scene_document = Some(scene);
+            snap.session.status = "startup_failed".to_string();
+            snap.runtime_status = crate::session::build_runtime_status_view("startup_failed");
+            snap.run = None;
+            snap.stage_execution = None;
+            snap.live_state = None;
+        }
+
+        state.gpu_reservations.fail_next_release_for_test();
+        let retire_2_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.live-workspace-retirement-request.v1",
+                            "operation_id": "22222222222222222222222222222222",
+                            "session_id": s2,
+                            "run_id": s2_run_id,
+                            "request_scope_epoch": s2_scope,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retire_2_resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .gpu_reservations
+                .has_pending_owner_release(GpuReservationOwnerKind::Session, &s2),
+            "failed GPU release during retirement must persist pending release outside retired context"
+        );
+
+        let create_s3 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Retire GPU Session 3",
+                            "backend": "fem",
+                            "device": "gpu",
+                            "precision": "double",
+                            "create_new_slot": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_s3.status(), StatusCode::CREATED);
+        let s3_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_s3.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let s3 = s3_json["session_id"].as_str().unwrap().to_string();
+
+        let reserve_s3 = v2_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{s3}/gpu-reservation"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reserve_s3.status(),
+            StatusCode::OK,
+            "Session 3 must reconcile retired Session 2's pending release and acquire GPU_A immediately"
+        );
+        assert_eq!(
+            state
+                .gpu_reservations
+                .find_for_owner(GpuReservationOwnerKind::Session, &s3)
+                .unwrap()
+                .unwrap()
+                .gpu_uuid,
+            GPU_A
+        );
     }
 }
 
@@ -4585,19 +5043,62 @@ mod authoring_grid_heartbeat_tests {
     }
 }
 
-pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
-    let outgoing_session_id = state
-        .current_live_state
-        .read()
-        .await
-        .as_ref()
-        .map(|snap| snap.session.session_id.clone());
-    if let Some(session_id) = outgoing_session_id {
-        let _ = state.gpu_reservations.release_by_owner(
+pub(crate) async fn release_or_enqueue_session_gpu_reservations(
+    state: &AppState,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    let registry = state.gpu_reservations.clone();
+    let owner_id = session_id.to_string();
+    let release_result = tokio::task::spawn_blocking(move || {
+        registry.release_by_owner(
             fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-            &session_id,
-        );
+            &owner_id,
+        )
+    })
+    .await;
+    match release_result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => {
+            state.gpu_reservations.mark_owner_release_pending(
+                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                session_id,
+                None,
+            );
+            Err(ApiError::internal(format!(
+                "failed to release GPU reservation for session '{session_id}': {err}"
+            )))
+        }
+        Err(join_err) => {
+            state.gpu_reservations.mark_owner_release_pending(
+                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                session_id,
+                None,
+            );
+            Err(ApiError::internal(format!(
+                "GPU reservation release task failed for session '{session_id}': {join_err}"
+            )))
+        }
     }
+}
+
+pub(crate) async fn reset_current_live_session_resources_for_session(
+    state: &AppState,
+    explicit_session_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let outgoing_session_id = match explicit_session_id {
+        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+        _ => state
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .map(|snap| snap.session.session_id.clone()),
+    };
+    let gpu_release_result = if let Some(session_id) = outgoing_session_id {
+        release_or_enqueue_session_gpu_reservations(state, &session_id).await
+    } else {
+        Ok(())
+    };
     *state.pending_gpu_reservation_reconcile.write().await = None;
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
     *state.current_display_presentation.write().await = DisplayPresentationState::default();
@@ -4645,6 +5146,12 @@ pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
         .store(0, Ordering::Relaxed);
     *state.current_live_preparation_receipt.write().await = None;
     *state.last_synced_canonical_script.write().await = None;
+    gpu_release_result
+}
+
+#[allow(dead_code)]
+pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
+    let _ = reset_current_live_session_resources_for_session(state, None).await;
 }
 
 async fn sync_current_live_preparation_receipt(

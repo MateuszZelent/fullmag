@@ -1,5 +1,12 @@
+use fullmag_runtime_control::verified_loopback_http::{
+    api_auth_token_from_env, canonical_non_nil_uuid, optional_single_header,
+    read_http_response_from_reader, ApiEndpoint,
+};
+use fullmag_runtime_control::window_bridge::{
+    LocalAuthorizedWindowBridge, WindowBridgeSessionBootstrap,
+};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -19,6 +26,7 @@ pub struct ApiSidecar {
     port: u16,
     api_instance_id: String,
     local_compute_operator_capability: String,
+    window_bridge: Option<LocalAuthorizedWindowBridge>,
     prepared_attach: Option<fullmag_runtime_control::application_attach::PreparedApplicationAttach>,
     runtime_attach:
         Option<fullmag_runtime_control::application_attach::BackgroundApplicationAttach>,
@@ -89,17 +97,45 @@ impl ApiSidecar {
             port,
             api_instance_id: String::new(),
             local_compute_operator_capability,
+            window_bridge: None,
             prepared_attach: None,
             runtime_attach: None,
         };
-        sidecar.wait_healthy()?;
-        let binding = fullmag_runtime_control::application_attach::prepare_for_authoring(
-            &repo_root,
-            &state_root,
-            port,
-        )
-        .map_err(|error| format!("API authoring binding failed: {error:#}"))?;
-        sidecar.api_instance_id = binding.api_instance_id().to_string();
+        let health_instance_id = sidecar.wait_healthy()?;
+        let auth_token = api_auth_token_from_env();
+        let target =
+            fullmag_runtime_control::application_attach::ApiConnectionTarget::loopback_http(port)
+                .with_expected_instance_id(Some(health_instance_id))
+                .with_bearer_token(auth_token.clone());
+        let binding =
+            fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
+                &repo_root,
+                &state_root,
+                target,
+            )
+            .map_err(|error| format!("API authoring binding failed: {error:#}"))?;
+        let verified_instance_id = binding.api_instance_id().to_string();
+        if let Some(token) = auth_token {
+            let bridge = LocalAuthorizedWindowBridge::start(
+                ApiEndpoint {
+                    scheme: "http".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port,
+                },
+                verified_instance_id.clone(),
+                token,
+            )
+            .map_err(|error| {
+                format!("local authorized window bridge failed to start: {error:#}")
+            })?;
+            if !bridge.verify_static_root_ready(Duration::from_secs(20)) {
+                return Err(format!(
+                    "Control Room static root did not become ready through local authorized window bridge for http://127.0.0.1:{port}"
+                ));
+            }
+            sidecar.window_bridge = Some(bridge);
+        }
+        sidecar.api_instance_id = verified_instance_id;
         sidecar.prepared_attach = Some(binding);
         Ok(sidecar)
     }
@@ -116,34 +152,43 @@ impl ApiSidecar {
     }
 
     pub fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+        match self.window_bridge.as_ref() {
+            Some(bridge) => bridge.web_url(),
+            None => format!("http://127.0.0.1:{}/", self.port),
+        }
     }
 
     pub(crate) fn local_compute_operator_capability(&self) -> String {
         self.local_compute_operator_capability.clone()
     }
 
+    pub(crate) fn window_bridge_cookie(&self) -> Option<WindowBridgeSessionBootstrap> {
+        self.window_bridge
+            .as_ref()
+            .map(LocalAuthorizedWindowBridge::session_cookie)
+    }
+
     pub fn ui_url(&self) -> String {
         format!(
-            "{}workspace?fullmag_api_instance={}",
+            "{}workspace/?fullmag_api_instance={}",
             self.base_url(),
             self.api_instance_id
         )
     }
 
-    fn wait_healthy(&mut self) -> Result<(), String> {
+    fn wait_healthy(&mut self) -> Result<String, String> {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().ok().flatten() {
                 return Err(format!("fullmag-api exited early with status {status}"));
             }
-            if health_check(self.port) {
-                return Ok(());
+            if let Some(instance_id) = health_check_instance_id(self.port) {
+                return Ok(instance_id);
             }
             std::thread::sleep(Duration::from_millis(150));
         }
         Err(format!(
-            "fullmag-api did not become healthy on :{} within {}s",
+            "fullmag-api did not become healthy with a valid x-fullmag-api-instance on :{} within {}s",
             self.port,
             HEALTH_TIMEOUT.as_secs()
         ))
@@ -152,6 +197,7 @@ impl ApiSidecar {
 
 impl Drop for ApiSidecar {
     fn drop(&mut self) {
+        drop(self.window_bridge.take());
         // The observer must finish before its pinned API is terminated.
         drop(self.runtime_attach.take());
         let _ = self.child.kill();
@@ -348,23 +394,37 @@ fn find_free_port() -> Option<u16> {
         .find(|&port| TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_ok())
 }
 
-fn health_check(port: u16) -> bool {
+fn health_check_instance_id(port: u16) -> Option<String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    if stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
+    stream
+        .write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .ok()?;
+    let mut reader = BufReader::new(&mut stream);
+    let response = read_http_response_from_reader(&mut reader, "GET", 64 * 1024).ok()?;
+    if response.status_code != 200 {
+        return None;
     }
-    let mut buf = String::new();
-    let _ = stream.read_to_string(&mut buf);
-    buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200")
+    let health: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    if health.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+        || health.get("service").and_then(serde_json::Value::as_str) != Some("fullmag-api")
+    {
+        return None;
+    }
+    let instance_id = optional_single_header(&response.headers, "x-fullmag-api-instance")
+        .ok()
+        .flatten()?;
+    if !canonical_non_nil_uuid(instance_id) {
+        return None;
+    }
+    Some(instance_id.to_string())
 }
 
 /// Set PATH / LD_LIBRARY_PATH so fullmag-api can find native shared libraries.

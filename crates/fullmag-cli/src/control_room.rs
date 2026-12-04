@@ -15,13 +15,15 @@ use crate::types::*;
 
 pub(crate) mod live_publisher_scope;
 pub(crate) mod verified_loopback_http;
-pub(crate) mod window_bridge;
 use live_publisher_scope::LivePublisherScope;
+pub(crate) use fullmag_runtime_control::verified_loopback_http::ApiEndpoint;
+pub(crate) use fullmag_runtime_control::window_bridge::{
+    LocalAuthorizedWindowBridge, WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV,
+};
 pub(crate) use verified_loopback_http::{
     send_verified_api_request, send_verified_api_request_with_client, VerifiedLoopbackHttpClient,
     DEFAULT_MAX_API_RESPONSE_BYTES,
 };
-pub(crate) use window_bridge::LocalAuthorizedWindowBridge;
 
 mod development_active_run_probe;
 mod development_consumer_probe;
@@ -38,24 +40,6 @@ const DEFAULT_API_HOST: &str = "127.0.0.1";
 
 static RESOLVED_API_ENDPOINT: OnceLock<ApiEndpoint> = OnceLock::new();
 static RESOLVED_API_PORT_EXPLICIT: OnceLock<bool> = OnceLock::new();
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApiEndpoint {
-    pub(crate) scheme: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
-}
-
-impl ApiEndpoint {
-    pub(crate) fn base_url(&self) -> String {
-        format!(
-            "{}://{}:{}",
-            self.scheme,
-            format_url_host(&self.host),
-            self.port
-        )
-    }
-}
 
 struct CliHttpsApiTransport;
 
@@ -518,14 +502,6 @@ pub(crate) fn ensure_url_transport_security_for_auth(url: &str) -> Result<()> {
         );
     };
     ensure_transport_security_for_auth(&endpoint.scheme, &endpoint.host)
-}
-
-#[cfg(test)]
-pub(crate) fn test_https_root_cert_pem() -> Option<Vec<u8>> {
-    TEST_HTTPS_ROOT_CERT_PEM
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
 }
 
 pub(crate) fn build_https_probe_client_for_host(
@@ -4354,6 +4330,13 @@ fn prune_control_room_logs(log_dir: &Path) {
 }
 
 pub(crate) fn open_in_browser(ready: &ControlPlaneReady) {
+    if ready.window_bridge.is_some() {
+        terminal_logger().emit(
+            TerminalLogSource::Cli,
+            "refusing browser auto-launch for Bearer-protected local authorized window bridge; launch fullmag-ui instead",
+        );
+        return;
+    }
     terminal_logger().emit(
         TerminalLogSource::Web,
         format!("gui server: {}", ready.web_url),
@@ -4457,13 +4440,68 @@ fn build_open_in_tauri_env(
         ),
         ("FULLMAG_LAUNCH_INTENT".to_string(), intent.to_string()),
     ];
-    if !is_bridged
-        && (ready.api_endpoint.scheme.eq_ignore_ascii_case("https")
-            || !is_loopback_host(&ready.api_endpoint.host))
+    if is_bridged {
+        env.push((
+            WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV.to_string(),
+            "1".to_string(),
+        ));
+    } else if ready.api_endpoint.scheme.eq_ignore_ascii_case("https")
+        || !is_loopback_host(&ready.api_endpoint.host)
     {
         env.push(("FULLMAG_API_URL".to_string(), api_base_url));
     }
     Ok(env)
+}
+
+fn spawn_tauri_child_with_bootstrap(
+    ui_exe: &Path,
+    env: Vec<(String, String)>,
+    bootstrap: Option<WindowBridgeSessionBootstrap>,
+) -> Result<std::process::Child> {
+    let mut command = ProcessCommand::new(ui_exe);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let has_bootstrap = bootstrap.is_some();
+    command
+        .stdin(if has_bootstrap {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child_process(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to launch fullmag-ui: {}", ui_exe.display()))?;
+    if let Some(bootstrap) = bootstrap {
+        let payload = format!(
+            "{}\n",
+            serde_json::to_string(&bootstrap)
+                .context("failed to serialize window bridge bootstrap payload")?
+        );
+        let write_result = (|| -> Result<()> {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("fullmag-ui private bootstrap stdin pipe unavailable")?;
+            stdin
+                .write_all(payload.as_bytes())
+                .context("failed to write window bridge bootstrap payload to fullmag-ui stdin")?;
+            stdin
+                .flush()
+                .context("failed to flush window bridge bootstrap payload to fullmag-ui stdin")?;
+            drop(stdin);
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
+    Ok(child)
 }
 
 pub(crate) fn open_in_tauri(
@@ -4473,19 +4511,42 @@ pub(crate) fn open_in_tauri(
 ) -> Result<std::process::Child> {
     let env = build_open_in_tauri_env(ready, intent, api_instance_id)?;
     let ui_exe = find_fullmag_ui_binary()?;
-    let mut command = ProcessCommand::new(&ui_exe);
-    for (key, value) in env {
-        command.env(key, value);
+    let bootstrap = ready
+        .window_bridge
+        .as_ref()
+        .map(LocalAuthorizedWindowBridge::session_cookie);
+    spawn_tauri_child_with_bootstrap(&ui_exe, env, bootstrap)
+}
+
+fn ensure_ui_plan_allowed_for_packaged_bearer(
+    dev_mode: bool,
+    bearer_configured: bool,
+    ui_plan: crate::script_launch::UiPlan,
+) -> Result<()> {
+    if !dev_mode
+        && bearer_configured
+        && matches!(
+            ui_plan,
+            crate::script_launch::UiPlan::Browser | crate::script_launch::UiPlan::None
+        )
+    {
+        bail!(
+            "packaged Control Room with FULLMAG_API_AUTH_TOKEN requires the native desktop window (`fullmag-ui`); browser/unmanaged UI launch cannot receive private window-bridge session credentials"
+        );
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_child_process(&mut command);
-    let child = command
-        .spawn()
-        .with_context(|| format!("failed to launch fullmag-ui: {}", ui_exe.display()))?;
-    Ok(child)
+    Ok(())
+}
+
+fn cleanup_failed_control_plane_ready(mut ready: ControlPlaneReady) {
+    drop(ready.window_bridge.take());
+    if let Some(mut child) = ready.frontend_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(mut child) = ready.api_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub(crate) fn spawn_control_room(
@@ -4501,10 +4562,23 @@ pub(crate) fn spawn_control_room(
     Option<LocalAuthorizedWindowBridge>,
 )> {
     use crate::script_launch::UiPlan;
+    ensure_ui_plan_allowed_for_packaged_bearer(
+        dev_mode,
+        api_auth_token_from_env().is_some(),
+        ui_plan,
+    )?;
     let ready =
         bootstrap_control_plane(session_id, dev_mode, requested_port, Some(live_workspace))?;
     match ui_plan {
-        UiPlan::Browser | UiPlan::None => open_in_browser(&ready),
+        UiPlan::Browser | UiPlan::None => {
+            if ready.window_bridge.is_some() {
+                cleanup_failed_control_plane_ready(ready);
+                bail!(
+                    "packaged Control Room with FULLMAG_API_AUTH_TOKEN requires the native desktop window (`fullmag-ui`); refusing unauthenticated browser launch"
+                );
+            }
+            open_in_browser(&ready)
+        }
         // The launching host opens its own window for this API.
         UiPlan::DesktopHost => {}
         UiPlan::DesktopSelf => {
@@ -4518,6 +4592,12 @@ pub(crate) fn spawn_control_room(
                 .map_err(anyhow::Error::from)
                 .and_then(|binding| open_in_tauri(&ready, "workspace", binding.api_instance_id()));
             if let Err(error) = opened {
+                if ready.window_bridge.is_some() {
+                    cleanup_failed_control_plane_ready(ready);
+                    return Err(error.context(
+                        "packaged Control Room with FULLMAG_API_AUTH_TOKEN requires fullmag-ui and refuses falling back to an unauthenticated browser launch",
+                    ));
+                }
                 eprintln!(
                     "[fullmag] could not open the desktop window ({error:#}); opening the browser"
                 );
@@ -8629,7 +8709,7 @@ mod verified_loopback_and_window_bridge_tests {
     }
 
     #[test]
-    fn local_authorized_window_bridge_serves_protected_static_api_and_ws_without_token_in_url() {
+    fn local_authorized_window_bridge_launcher_delivers_private_stdin_bootstrap_and_refuses_browser() {
         let _lock = TEST_AUTH_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8639,8 +8719,7 @@ mod verified_loopback_and_window_bridge_tests {
         let rogue_uuid = "55555555-5555-4555-8555-555555555555";
         let secret = "packaged-ui-bearer-secret-xyz";
 
-        // 1. Mock Bearer-protected static + REST + WebSocket server returning 401
-        //    whenever Authorization: Bearer <secret> or x-fullmag-api-instance is missing.
+        // 1. Mock Bearer-protected static + REST server returning 401 without Bearer.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind protected API server");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -8681,26 +8760,9 @@ mod verified_loopback_and_window_bridge_tests {
                                 break;
                             }
 
-                            if first.starts_with("GET /v2/sessions/s1/events/ws ")
-                                && lower.contains("upgrade: websocket")
+                            let (content_type, body) = if first.starts_with("GET / ")
+                                || first.starts_with("GET /workspace/")
                             {
-                                let resp = format!(
-                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy-accept\r\nx-fullmag-api-instance: {valid_uuid}\r\n\r\n"
-                                );
-                                if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                    break;
-                                }
-                                let mut ws_buf = [0u8; 64];
-                                if let Ok(n) = reader.read(&mut ws_buf) {
-                                    if &ws_buf[..n] == b"ws-client-ping" {
-                                        let _ = reader.get_mut().write_all(b"ws-event-ok");
-                                        let _ = reader.get_mut().flush();
-                                    }
-                                }
-                                break;
-                            }
-
-                            let (content_type, body) = if first.starts_with("GET / ") {
                                 ("text/html", "<!doctype html><html><body>Control Room</body></html>")
                             } else if first.starts_with("GET /v2/sessions ") {
                                 (
@@ -8738,7 +8800,6 @@ mod verified_loopback_and_window_bridge_tests {
             port,
         };
 
-        // Direct unauthenticated static readiness against protected API returns false (401!).
         assert!(
             !static_control_room_is_ready_for_endpoint(&endpoint, Duration::from_secs(2)),
             "protected static root must reject direct unauthenticated GET / with 401"
@@ -8751,104 +8812,32 @@ mod verified_loopback_and_window_bridge_tests {
         )
         .expect("window bridge must start");
 
-        // Bridge URL is strictly 127.0.0.1:<port>/ and contains ZERO Bearer token!
         assert!(bridge.web_url().starts_with("http://127.0.0.1:"));
-        assert!(bridge.web_url().ends_with('/'));
         assert!(!bridge.web_url().contains(secret));
-
-        // Readiness through the bridge returns true (200 OK on /)!
         assert!(
             bridge.verify_static_root_ready(Duration::from_secs(5)),
-            "static readiness through LocalAuthorizedWindowBridge must succeed with 200 OK"
+            "bridge internal authenticated probe must confirm static root readiness"
         );
 
-        // Fetch GET / through bridge -> 200 OK + HttpOnly; SameSite=Strict session cookie!
+        // External unauthenticated GET / and /workspace/ MUST fail closed with 403 and ZERO Set-Cookie!
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let root_resp = http.get(bridge.web_url()).send().expect("GET / via bridge");
-        assert_eq!(root_resp.status().as_u16(), 200);
-        let set_cookie = root_resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .expect("GET / must issue window bridge session cookie")
-            .to_str()
-            .unwrap()
-            .to_string();
-        let expected_cookie_prefix = format!("fullmag_window_bridge_session_{}=", bridge.port());
-        assert!(
-            set_cookie.contains(&expected_cookie_prefix)
-                && set_cookie.contains("HttpOnly")
-                && set_cookie.contains("SameSite=Strict"),
-            "unexpected Set-Cookie attributes: {set_cookie}"
-        );
-        let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
-        let html = root_resp.text().unwrap();
-        assert!(html.contains("Control Room"));
-
-        // Direct GET /v2/sessions WITHOUT window cookie -> 403 Forbidden!
-        let no_cookie_resp = http
-            .get(format!("{}/v2/sessions", bridge.base_url()))
-            .send()
-            .expect("GET /v2/sessions without cookie");
-        assert_eq!(no_cookie_resp.status().as_u16(), 403);
-
-        // GET /v2/sessions WITH window cookie -> 200 OK with protected payload!
-        let sessions_resp = http
-            .get(format!("{}/v2/sessions", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .send()
-            .expect("GET /v2/sessions with window cookie");
-        assert_eq!(sessions_resp.status().as_u16(), 200);
-        let sessions_json: serde_json::Value = sessions_resp.json().unwrap();
-        assert_eq!(sessions_json["sessions"][0]["session_id"], "s1");
-
-        // Cross-origin request (even WITH valid window cookie!) -> 403 Forbidden!
-        let evil_origin_resp = http
-            .get(format!("{}/v2/sessions", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .header(reqwest::header::ORIGIN, "https://evil.example")
-            .send()
-            .expect("cross-origin request to bridge");
-        assert_eq!(evil_origin_resp.status().as_u16(), 403);
-
-        // WebSocket upgrade WITH window cookie -> 101 Switching Protocols + bidirectional relay!
-        let mut ws_stream =
-            TcpStream::connect(("127.0.0.1", bridge.port())).expect("connect bridge WS");
-        ws_stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let ws_upgrade = format!(
-            "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            bridge.port(),
-            bridge.port()
-        );
-        ws_stream.write_all(ws_upgrade.as_bytes()).unwrap();
-        let mut ws_reader = BufReader::new(ws_stream);
-        let mut ws_resp_head = String::new();
-        loop {
-            let mut line = String::new();
-            let n = ws_reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "bridge closed before 101 response");
-            ws_resp_head.push_str(&line);
-            if ws_resp_head.ends_with("\r\n\r\n") {
-                break;
-            }
+        for path in ["/", "/workspace/", "/v2/sessions"] {
+            let resp = http
+                .get(format!("{}{path}", bridge.base_url()))
+                .send()
+                .expect("unauth request");
+            assert_eq!(resp.status().as_u16(), 403);
+            assert!(resp.headers().get(reqwest::header::SET_COOKIE).is_none());
         }
-        assert!(
-            ws_resp_head.starts_with("HTTP/1.1 101 "),
-            "expected 101 Switching Protocols, got: {ws_resp_head}"
-        );
-        ws_reader.get_mut().write_all(b"ws-client-ping").unwrap();
-        ws_reader.get_mut().flush().unwrap();
-        let mut ws_payload = [0u8; 11];
-        ws_reader.read_exact(&mut ws_payload).unwrap();
-        assert_eq!(&ws_payload, b"ws-event-ok");
 
-        // Verify Tauri env points to the bridge with ZERO Bearer token anywhere in env!
+        // Verify Tauri env points to the bridge with FULLMAG_WINDOW_BRIDGE_BOOTSTRAP_STDIN=1
+        // and ZERO Bearer or cookie secrets anywhere in env!
+        let expected_bootstrap = bridge.session_cookie();
         let bridge_port = bridge.port();
         let ready = ControlPlaneReady {
             api_port: port,
@@ -8867,14 +8856,115 @@ mod verified_loopback_and_window_bridge_tests {
                 !v.contains(secret),
                 "Tauri env {k} must NEVER contain Bearer secret: {v}"
             );
+            assert!(
+                !v.contains(&expected_bootstrap.cookie_value),
+                "Tauri env {k} must NEVER contain window bridge cookie secret: {v}"
+            );
         }
-        assert!(tauri_env.iter().any(|(k, v)| {
-            k == "FULLMAG_UI_URL"
-                && v == &format!("http://127.0.0.1:{bridge_port}/workspace/?fullmag_api_instance={valid_uuid}")
-        }));
+        let ui_url = tauri_env
+            .iter()
+            .find_map(|(k, v)| (k == "FULLMAG_UI_URL").then_some(v.clone()))
+            .expect("FULLMAG_UI_URL must be set");
+        assert_eq!(
+            ui_url,
+            format!("http://127.0.0.1:{bridge_port}/workspace/?fullmag_api_instance={valid_uuid}")
+        );
         assert!(tauri_env.iter().any(|(k, v)| {
             k == "FULLMAG_API_BASE" && v == &format!("http://127.0.0.1:{bridge_port}/")
         }));
+        assert!(tauri_env.iter().any(|(k, v)| {
+            k == WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV && v == "1"
+        }));
+
+        // Verify spawn_tauri_child_with_bootstrap delivers the exact bootstrap JSON over private stdin!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let captured_stdin_path = tmp.path().join("stdin.json");
+            let helper_exe = tmp.path().join("fake-fullmag-ui.sh");
+            std::fs::write(
+                &helper_exe,
+                format!(
+                    "#!/bin/sh\ncat > \"{}\"\n",
+                    captured_stdin_path.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&helper_exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&helper_exe, perms).unwrap();
+
+            let mut child = spawn_tauri_child_with_bootstrap(
+                &helper_exe,
+                tauri_env.clone(),
+                Some(expected_bootstrap.clone()),
+            )
+            .expect("spawn_tauri_child_with_bootstrap must deliver stdin payload");
+            let status = child.wait().expect("fake fullmag-ui must exit");
+            assert!(status.success());
+
+            let raw_stdin = std::fs::read(&captured_stdin_path).unwrap();
+            let parsed = WindowBridgeSessionBootstrap::parse_from_reader(raw_stdin.as_slice())
+                .expect("child stdin must carry valid window bridge bootstrap JSON");
+            assert_eq!(parsed, expected_bootstrap);
+            parsed
+                .validate_for_url(&ui_url)
+                .expect("parsed stdin bootstrap must match FULLMAG_UI_URL origin");
+
+            // Presenting that private pre-seeded cookie grants 200 OK to /workspace/ and /v2/sessions!
+            let cookie_header = parsed.to_cookie_header_value();
+            assert_eq!(
+                http.get(&ui_url)
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                200
+            );
+            assert_eq!(
+                http.get(format!("http://127.0.0.1:{bridge_port}/v2/sessions"))
+                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                200
+            );
+        }
+
+        // Verify packaged Bearer mode refuses `--ui browser` and `UiPlan::None` fail-closed!
+        assert!(ensure_ui_plan_allowed_for_packaged_bearer(
+            false,
+            true,
+            crate::script_launch::UiPlan::Browser,
+        )
+        .is_err());
+        assert!(ensure_ui_plan_allowed_for_packaged_bearer(
+            false,
+            true,
+            crate::script_launch::UiPlan::None,
+        )
+        .is_err());
+        assert!(ensure_ui_plan_allowed_for_packaged_bearer(
+            false,
+            true,
+            crate::script_launch::UiPlan::DesktopSelf,
+        )
+        .is_ok());
+        assert!(ensure_ui_plan_allowed_for_packaged_bearer(
+            true,
+            true,
+            crate::script_launch::UiPlan::Browser,
+        )
+        .is_ok());
+        assert!(ensure_ui_plan_allowed_for_packaged_bearer(
+            false,
+            false,
+            crate::script_launch::UiPlan::Browser,
+        )
+        .is_ok());
 
         drop(ready);
         stop.store(true, Ordering::Release);
@@ -8944,967 +9034,5 @@ mod verified_loopback_and_window_bridge_tests {
                 "bridge MUST NEVER transmit Bearer to rogue upstream: {req}"
             );
         }
-    }
-
-    #[test]
-    fn verified_loopback_client_does_not_replay_timed_out_post_but_retries_closed_idle_socket() {
-        let instance_id = "66666666-6666-4666-8666-666666666666";
-        let secret = "retry-policy-secret";
-
-        // Subcase A: Reused keep-alive socket times out after receiving POST -> MUST NOT replay POST!
-        let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
-        let slow_port = slow_listener.local_addr().unwrap().port();
-        let slow_stop = Arc::new(AtomicBool::new(false));
-        let slow_stop_srv = Arc::clone(&slow_stop);
-        let post_count = Arc::new(AtomicUsize::new(0));
-        let post_count_srv = Arc::clone(&post_count);
-        let slow_thread = thread::spawn(move || {
-            slow_listener.set_nonblocking(true).unwrap();
-            while !slow_stop_srv.load(Ordering::Acquire) {
-                match slow_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = BufReader::new(&mut stream);
-                        while let Some(req) = read_http_req_on_socket(&mut reader) {
-                            let first = req.lines().next().unwrap_or_default();
-                            if first.starts_with("GET /healthz ") {
-                                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                    break;
-                                }
-                            } else if first.starts_with("GET /v2/sessions ") {
-                                let body = r#"{"sessions":[]}"#;
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                    break;
-                                }
-                            } else if first.starts_with("POST /v2/sessions/s1/model/syncs ") {
-                                post_count_srv.fetch_add(1, Ordering::AcqRel);
-                                // Delay longer than client timeout so read_http_response_from_reader hits TimedOut.
-                                thread::sleep(Duration::from_millis(450));
-                                break;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let client = VerifiedLoopbackHttpClient::new();
-        let get_resp = client
-            .send(
-                "GET",
-                &format!("http://127.0.0.1:{slow_port}/v2/sessions"),
-                &[],
-                None,
-                secret,
-                instance_id,
-                Duration::from_secs(2),
-                DEFAULT_MAX_API_RESPONSE_BYTES,
-            )
-            .expect("initial GET must populate idle keep-alive socket");
-        assert_eq!(get_resp.status, 200);
-
-        let post_err = client
-            .send(
-                "POST",
-                &format!("http://127.0.0.1:{slow_port}/v2/sessions/s1/model/syncs"),
-                &[("Content-Type".to_string(), "application/json".to_string())],
-                Some(b"{}"),
-                secret,
-                instance_id,
-                Duration::from_millis(150),
-                DEFAULT_MAX_API_RESPONSE_BYTES,
-            )
-            .expect_err("timed-out POST must fail rather than retrying");
-        let _ = post_err;
-        slow_stop.store(true, Ordering::Release);
-        slow_thread.join().unwrap();
-        assert_eq!(
-            post_count.load(Ordering::Acquire),
-            1,
-            "mutating POST MUST NEVER be replayed after a TimedOut on a reused keep-alive socket"
-        );
-
-        // Subcase B: Reused keep-alive socket closes before sending response headers (EOF)
-        // -> retries ONCE on a fresh socket with /healthz verification and succeeds!
-        let eof_listener = TcpListener::bind("127.0.0.1:0").expect("bind eof server");
-        let eof_port = eof_listener.local_addr().unwrap().port();
-        let conn_count = Arc::new(AtomicUsize::new(0));
-        let conn_count_srv = Arc::clone(&conn_count);
-        let eof_thread = thread::spawn(move || {
-            // Connection 1: /healthz -> GET #1 (keep-alive) -> receives GET #2 and drops with EOF before headers.
-            let (mut s1, _) = eof_listener.accept().expect("accept eof conn 1");
-            conn_count_srv.fetch_add(1, Ordering::AcqRel);
-            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut r1 = BufReader::new(&mut s1);
-            let req = read_http_req_on_socket(&mut r1).expect("healthz 1");
-            assert!(req.starts_with("GET /healthz "));
-            let health = r#"{"status":"ok","service":"fullmag-api"}"#;
-            r1.get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
-                        health.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            let req2 = read_http_req_on_socket(&mut r1).expect("get 1");
-            assert!(req2.starts_with("GET /v2/sessions "));
-            let body = r#"{"sessions":[]}"#;
-            r1.get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            // Read GET #2 on the reused socket, then close immediately with 0 response bytes (pre-header EOF).
-            let req3 = read_http_req_on_socket(&mut r1).expect("get 2 on stale socket");
-            assert!(req3.starts_with("GET /v2/sessions "));
-            drop(r1);
-            drop(s1);
-
-            // Connection 2: fresh /healthz -> retried GET #2 succeeds!
-            let (mut s2, _) = eof_listener.accept().expect("accept eof conn 2");
-            conn_count_srv.fetch_add(1, Ordering::AcqRel);
-            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut r2 = BufReader::new(&mut s2);
-            let h2 = read_http_req_on_socket(&mut r2).expect("healthz 2");
-            assert!(h2.starts_with("GET /healthz "));
-            assert!(!h2.to_ascii_lowercase().contains("authorization:"));
-            r2.get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
-                        health.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            let g2 = read_http_req_on_socket(&mut r2).expect("retried get 2");
-            assert!(g2.starts_with("GET /v2/sessions "));
-            r2.get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-        });
-
-        let eof_client = VerifiedLoopbackHttpClient::new();
-        let url = format!("http://127.0.0.1:{eof_port}/v2/sessions");
-        assert_eq!(
-            eof_client
-                .send(
-                    "GET",
-                    &url,
-                    &[],
-                    None,
-                    secret,
-                    instance_id,
-                    Duration::from_secs(2),
-                    DEFAULT_MAX_API_RESPONSE_BYTES
-                )
-                .expect("GET #1 should succeed")
-                .status,
-            200
-        );
-        assert_eq!(
-            eof_client
-                .send(
-                    "GET",
-                    &url,
-                    &[],
-                    None,
-                    secret,
-                    instance_id,
-                    Duration::from_secs(2),
-                    DEFAULT_MAX_API_RESPONSE_BYTES
-                )
-                .expect("pre-header EOF on reused socket should retry cleanly with /healthz")
-                .status,
-            200
-        );
-        eof_thread.join().unwrap();
-        assert_eq!(conn_count.load(Ordering::Acquire), 2);
-    }
-
-    #[test]
-    fn window_bridge_handles_304_204_safe_relative_redirects_and_rejects_external_redirects() {
-        let uuid = "77777777-7777-4777-8777-777777777777";
-        let secret = "bridge-304-redirect-secret";
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let server = thread::spawn(move || {
-            while !stop_srv.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = BufReader::new(&mut stream);
-                        while let Some(req) = read_http_req_on_socket(&mut reader) {
-                            let first = req.lines().next().unwrap_or_default();
-                            let resp = if first.starts_with("GET /healthz ") {
-                                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                    body.len()
-                                )
-                            } else if first.starts_with("GET /workspace?x=1 ") {
-                                format!(
-                                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: /workspace/?x=1\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
-                                )
-                            } else if first.starts_with("GET /workspace/?x=1 ") {
-                                let body = "<html>workspace</html>";
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                    body.len()
-                                )
-                            } else if first.starts_with("GET /v2/etag-resource ") {
-                                format!(
-                                    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nx-fullmag-api-instance: {uuid}\r\nConnection: keep-alive\r\n\r\n"
-                                )
-                            } else if first.starts_with("DELETE /v2/sessions/s1 ") {
-                                format!(
-                                    "HTTP/1.1 204 No Content\r\nx-fullmag-api-instance: {uuid}\r\nConnection: keep-alive\r\n\r\n"
-                                )
-                            } else if first.starts_with("GET /v2/evil-abs ") {
-                                format!(
-                                    "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
-                                )
-                            } else if first.starts_with("GET /v2/evil-proto-rel ") {
-                                format!(
-                                    "HTTP/1.1 302 Found\r\nLocation: //evil.example/steal\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
-                                )
-                            } else {
-                                format!(
-                                    "HTTP/1.1 404 Not Found\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{{}}"
-                                )
-                            };
-                            if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let bridge = LocalAuthorizedWindowBridge::start(
-            ApiEndpoint {
-                scheme: "http".to_string(),
-                host: "127.0.0.1".to_string(),
-                port,
-            },
-            uuid.to_string(),
-            secret.to_string(),
-        )
-        .expect("start bridge");
-
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // 1. Relative 307 /workspace?x=1 -> /workspace/?x=1 passes through cleanly AND issues port-scoped cookie!
-        let redir_resp = http
-            .get(format!("{}/workspace?x=1", bridge.base_url()))
-            .send()
-            .expect("GET /workspace?x=1");
-        assert_eq!(redir_resp.status().as_u16(), 307);
-        assert_eq!(
-            redir_resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("/workspace/?x=1")
-        );
-        let set_cookie = redir_resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .expect("307 shell navigation must issue session cookie")
-            .to_str()
-            .unwrap()
-            .to_string();
-        let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
-
-        // 2. 304 Not Modified passes through cleanly WITH NO Content-Length header!
-        let mut raw_304 = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
-        raw_304
-            .write_all(
-                format!(
-                    "GET /v2/etag-resource HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n",
-                    bridge.port()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let mut raw_304_resp = String::new();
-        raw_304.read_to_string(&mut raw_304_resp).unwrap();
-        assert!(raw_304_resp.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{raw_304_resp}");
-        assert!(
-            !raw_304_resp.to_ascii_lowercase().contains("content-length:"),
-            "304 response MUST omit Content-Length: {raw_304_resp}"
-        );
-        assert!(raw_304_resp.to_ascii_lowercase().contains("etag: \"v1\""));
-
-        // 3. 204 No Content passes through cleanly WITH NO Content-Length header!
-        let mut raw_204 = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
-        raw_204
-            .write_all(
-                format!(
-                    "DELETE /v2/sessions/s1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n",
-                    bridge.port()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let mut raw_204_resp = String::new();
-        raw_204.read_to_string(&mut raw_204_resp).unwrap();
-        assert!(raw_204_resp.starts_with("HTTP/1.1 204 No Content\r\n"), "{raw_204_resp}");
-        assert!(
-            !raw_204_resp.to_ascii_lowercase().contains("content-length:"),
-            "204 response MUST omit Content-Length: {raw_204_resp}"
-        );
-
-        // 4. Cross-origin absolute and protocol-relative redirects MUST be rejected with 502!
-        let evil_abs = http
-            .get(format!("{}/v2/evil-abs", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .send()
-            .expect("GET /v2/evil-abs");
-        assert_eq!(evil_abs.status().as_u16(), 502);
-
-        let evil_proto_rel = http
-            .get(format!("{}/v2/evil-proto-rel", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .send()
-            .expect("GET /v2/evil-proto-rel");
-        assert_eq!(evil_proto_rel.status().as_u16(), 502);
-
-        drop(bridge);
-        stop.store(true, Ordering::Release);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn window_bridge_port_scoped_cookies_isolate_concurrent_windows_and_refresh_stale_shell_cookie()
-    {
-        let uuid = "88888888-8888-4888-8888-888888888888";
-        let secret = "bridge-multi-window-secret";
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let upstream_cookies = Arc::new(Mutex::new(Vec::<String>::new()));
-        let upstream_cookies_srv = Arc::clone(&upstream_cookies);
-        let server = thread::spawn(move || {
-            while !stop_srv.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = BufReader::new(&mut stream);
-                        while let Some(req) = read_http_req_on_socket(&mut reader) {
-                            let first = req.lines().next().unwrap_or_default();
-                            if !first.starts_with("GET /healthz ") {
-                                for line in req.lines().skip(1) {
-                                    if line.to_ascii_lowercase().starts_with("cookie:") {
-                                        upstream_cookies_srv.lock().unwrap().push(line.to_string());
-                                    }
-                                }
-                            }
-                            let body = if first.starts_with("GET /healthz ") {
-                                r#"{"status":"ok","service":"fullmag-api"}"#
-                            } else if first.starts_with("GET / ") {
-                                "<html>ok</html>"
-                            } else {
-                                r#"{"sessions":[]}"#
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                body.len()
-                            );
-                            if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let endpoint = ApiEndpoint {
-            scheme: "http".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-        };
-        let bridge_a =
-            LocalAuthorizedWindowBridge::start(endpoint.clone(), uuid.to_string(), secret.to_string())
-                .expect("start bridge A");
-        let bridge_b =
-            LocalAuthorizedWindowBridge::start(endpoint, uuid.to_string(), secret.to_string())
-                .expect("start bridge B");
-        assert_ne!(bridge_a.port(), bridge_b.port());
-
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let resp_a = http.get(bridge_a.web_url()).send().unwrap();
-        assert_eq!(resp_a.status().as_u16(), 200);
-        let cookie_a = resp_a
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_string();
-        assert!(cookie_a.starts_with(&format!("fullmag_window_bridge_session_{}=", bridge_a.port())));
-
-        let resp_b = http.get(bridge_b.web_url()).send().unwrap();
-        assert_eq!(resp_b.status().as_u16(), 200);
-        let cookie_b = resp_b
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_string();
-        assert!(cookie_b.starts_with(&format!("fullmag_window_bridge_session_{}=", bridge_b.port())));
-        assert_ne!(cookie_a, cookie_b);
-
-        // RFC 6265 browser sends BOTH host-level cookies to BOTH bridges; both succeed without clobbering!
-        let combined_jar = format!("{cookie_a}; {cookie_b}");
-        assert_eq!(
-            http.get(format!("{}/v2/sessions", bridge_a.base_url()))
-                .header(reqwest::header::COOKIE, &combined_jar)
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
-        assert_eq!(
-            http.get(format!("{}/v2/sessions", bridge_b.base_url()))
-                .header(reqwest::header::COOKIE, &combined_jar)
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
-
-        // Stale cookie on valid shell_nav refreshes cookie (200 + Set-Cookie),
-        // while stale cookie on /v2/... or WS upgrade returns 403!
-        let stale_cookie_a = format!("fullmag_window_bridge_session_{}=stale-deadbeef", bridge_a.port());
-        let refreshed = http
-            .get(bridge_a.web_url())
-            .header(reqwest::header::COOKIE, &stale_cookie_a)
-            .send()
-            .unwrap();
-        assert_eq!(refreshed.status().as_u16(), 200);
-        let refreshed_set_cookie = refreshed
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .expect("stale cookie on shell_nav must be refreshed")
-            .to_str()
-            .unwrap();
-        assert!(refreshed_set_cookie.starts_with(&cookie_a));
-
-        assert_eq!(
-            http.get(format!("{}/v2/sessions", bridge_a.base_url()))
-                .header(reqwest::header::COOKIE, &stale_cookie_a)
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            403
-        );
-        let mut stale_ws = TcpStream::connect(("127.0.0.1", bridge_a.port())).unwrap();
-        stale_ws
-            .write_all(
-                format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {stale_cookie_a}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                    bridge_a.port()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let mut stale_ws_resp = String::new();
-        stale_ws.read_to_string(&mut stale_ws_resp).unwrap();
-        assert!(stale_ws_resp.starts_with("HTTP/1.1 403 "), "{stale_ws_resp}");
-
-        drop(bridge_a);
-        drop(bridge_b);
-        stop.store(true, Ordering::Release);
-        server.join().unwrap();
-
-        assert!(
-            upstream_cookies.lock().unwrap().is_empty(),
-            "bridge session cookies must never leak to upstream API"
-        );
-    }
-
-    #[test]
-    fn window_bridge_tunnels_verified_https_websocket_and_polls_static_readiness() {
-        let _lock = TEST_AUTH_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let uuid = "99999999-9999-4999-8999-999999999999";
-        let secret = "https-ws-bridge-secret";
-
-        // Part 1: verify_static_root_ready polls through transient 503 startup responses until ready.
-        let flaky_listener = TcpListener::bind("127.0.0.1:0").expect("bind flaky static server");
-        let flaky_port = flaky_listener.local_addr().unwrap().port();
-        flaky_listener.set_nonblocking(true).unwrap();
-        let flaky_stop = Arc::new(AtomicBool::new(false));
-        let flaky_stop_srv = Arc::clone(&flaky_stop);
-        let root_attempts = Arc::new(AtomicUsize::new(0));
-        let root_attempts_srv = Arc::clone(&root_attempts);
-        let flaky_server = thread::spawn(move || {
-            while !flaky_stop_srv.load(Ordering::Acquire) {
-                match flaky_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = BufReader::new(&mut stream);
-                        while let Some(req) = read_http_req_on_socket(&mut reader) {
-                            let first = req.lines().next().unwrap_or_default();
-                            let resp = if first.starts_with("GET /healthz ") {
-                                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                    body.len()
-                                )
-                            } else {
-                                let attempt = root_attempts_srv.fetch_add(1, Ordering::AcqRel) + 1;
-                                if attempt < 3 {
-                                    format!(
-                                        "HTTP/1.1 503 Service Unavailable\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
-                                    )
-                                } else {
-                                    let body = "<html>ready</html>";
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                        body.len()
-                                    )
-                                }
-                            };
-                            if reader.get_mut().write_all(resp.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let flaky_bridge = LocalAuthorizedWindowBridge::start(
-            ApiEndpoint {
-                scheme: "http".to_string(),
-                host: "127.0.0.1".to_string(),
-                port: flaky_port,
-            },
-            uuid.to_string(),
-            secret.to_string(),
-        )
-        .expect("start flaky bridge");
-        assert!(
-            flaky_bridge.verify_static_root_ready(Duration::from_secs(5)),
-            "verify_static_root_ready must poll until static root returns 200"
-        );
-        assert!(root_attempts.load(Ordering::Acquire) >= 3);
-        drop(flaky_bridge);
-        flaky_stop.store(true, Ordering::Release);
-        flaky_server.join().unwrap();
-
-        // Part 2: Real verified TLS (rustls) WebSocket upgrade + bidirectional frame relay!
-        let tempdir = tempfile::tempdir().expect("tempdir for TLS cert");
-        let ca_key_path = tempdir.path().join("ca.key.pem");
-        let ca_cert_path = tempdir.path().join("ca.cert.pem");
-        let leaf_key_path = tempdir.path().join("leaf.key.pem");
-        let leaf_csr_path = tempdir.path().join("leaf.csr.pem");
-        let leaf_ext_path = tempdir.path().join("leaf.ext");
-        let leaf_cert_path = tempdir.path().join("leaf.cert.pem");
-        let leaf_cert_der_path = tempdir.path().join("leaf.cert.der");
-        let leaf_key_der_path = tempdir.path().join("leaf.key.der");
-        assert!(
-            ProcessCommand::new("openssl")
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-keyout",
-                    ca_key_path.to_str().unwrap(),
-                    "-out",
-                    ca_cert_path.to_str().unwrap(),
-                    "-days",
-                    "1",
-                    "-nodes",
-                    "-subj",
-                    "/CN=FullmagWindowBridgeTestCA",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE",
-                    "-addext",
-                    "keyUsage=critical,keyCertSign,cRLSign",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
-            "openssl must generate ephemeral test CA certificate"
-        );
-        assert!(
-            ProcessCommand::new("openssl")
-                .args([
-                    "req",
-                    "-newkey",
-                    "rsa:2048",
-                    "-keyout",
-                    leaf_key_path.to_str().unwrap(),
-                    "-out",
-                    leaf_csr_path.to_str().unwrap(),
-                    "-nodes",
-                    "-subj",
-                    "/CN=127.0.0.1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
-            "openssl must generate ephemeral test leaf CSR"
-        );
-        std::fs::write(
-            &leaf_ext_path,
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
-        )
-        .unwrap();
-        assert!(
-            ProcessCommand::new("openssl")
-                .args([
-                    "x509",
-                    "-req",
-                    "-in",
-                    leaf_csr_path.to_str().unwrap(),
-                    "-CA",
-                    ca_cert_path.to_str().unwrap(),
-                    "-CAkey",
-                    ca_key_path.to_str().unwrap(),
-                    "-CAcreateserial",
-                    "-out",
-                    leaf_cert_path.to_str().unwrap(),
-                    "-days",
-                    "1",
-                    "-extfile",
-                    leaf_ext_path.to_str().unwrap(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
-            "openssl must sign leaf certificate with test CA"
-        );
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "x509",
-                "-in",
-                leaf_cert_path.to_str().unwrap(),
-                "-outform",
-                "DER",
-                "-out",
-                leaf_cert_der_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "pkcs8",
-                "-topk8",
-                "-nocrypt",
-                "-in",
-                leaf_key_path.to_str().unwrap(),
-                "-outform",
-                "DER",
-                "-out",
-                leaf_key_der_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-
-        let ca_cert_pem = std::fs::read(&ca_cert_path).unwrap();
-        let leaf_cert_der =
-            rustls_pki_types::CertificateDer::from(std::fs::read(&leaf_cert_der_path).unwrap());
-        let leaf_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
-            rustls_pki_types::PrivatePkcs8KeyDer::from(
-                std::fs::read(&leaf_key_der_path).unwrap(),
-            ),
-        );
-        let server_tls_config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
-            .unwrap(),
-        );
-
-        struct ResetTestCert;
-        impl Drop for ResetTestCert {
-            fn drop(&mut self) {
-                *TEST_HTTPS_ROOT_CERT_PEM
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
-            }
-        }
-        let _cert_reset = ResetTestCert;
-        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = Some(ca_cert_pem);
-
-        let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS server");
-        let tls_port = tls_listener.local_addr().unwrap().port();
-        tls_listener.set_nonblocking(true).unwrap();
-        let tls_stop = Arc::new(AtomicBool::new(false));
-        let tls_stop_srv = Arc::clone(&tls_stop);
-        let tls_seen_auth = Arc::new(AtomicBool::new(false));
-        let tls_seen_auth_srv = Arc::clone(&tls_seen_auth);
-        let tls_server = thread::spawn(move || {
-            while !tls_stop_srv.load(Ordering::Acquire) {
-                match tls_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let cfg = Arc::clone(&server_tls_config);
-                        let seen_auth = Arc::clone(&tls_seen_auth_srv);
-                        thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                            let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
-                                return;
-                            };
-                            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-                            let mut raw = Vec::new();
-                            let mut buf = [0u8; 4096];
-                            let header_end = loop {
-                                match tls.read(&mut buf) {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(n) => {
-                                        raw.extend_from_slice(&buf[..n]);
-                                        if let Some(pos) = raw
-                                            .windows(4)
-                                            .position(|w| w == b"\r\n\r\n")
-                                        {
-                                            break pos + 4;
-                                        }
-                                    }
-                                }
-                            };
-                            let req_head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-                            let lower = req_head.to_ascii_lowercase();
-                            let authorized = lower
-                                .contains(&format!("authorization: bearer {secret}"))
-                                && lower.contains(&format!("x-fullmag-api-instance: {uuid}"));
-                            if authorized {
-                                seen_auth.store(true, Ordering::Release);
-                            }
-                            if !authorized {
-                                let _ = tls.write_all(
-                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                                );
-                                let _ = tls.flush();
-                                return;
-                            }
-                            if req_head.starts_with("GET /v2/sessions/s1/events/ws ")
-                                && lower.contains("upgrade: websocket")
-                            {
-                                let upgrade_resp = format!(
-                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: tls-accept\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
-                                );
-                                if tls.write_all(upgrade_resp.as_bytes()).is_err()
-                                    || tls.flush().is_err()
-                                {
-                                    return;
-                                }
-                                let mut ping = Vec::from(&raw[header_end..]);
-                                while ping.len() < b"tls-ws-ping".len() {
-                                    match tls.read(&mut buf) {
-                                        Ok(0) | Err(_) => return,
-                                        Ok(n) => ping.extend_from_slice(&buf[..n]),
-                                    }
-                                }
-                                if ping.starts_with(b"tls-ws-ping") {
-                                    let _ = tls.write_all(b"tls-ws-pong");
-                                    let _ = tls.flush();
-                                }
-                            } else {
-                                let body = "<html>tls-ok</html>";
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                let _ = tls.write_all(resp.as_bytes());
-                                let _ = tls.flush();
-                            }
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let tls_bridge = LocalAuthorizedWindowBridge::start(
-            ApiEndpoint {
-                scheme: "https".to_string(),
-                host: "127.0.0.1".to_string(),
-                port: tls_port,
-            },
-            uuid.to_string(),
-            secret.to_string(),
-        )
-        .expect("start HTTPS window bridge");
-
-        assert!(tls_bridge.verify_static_root_ready(Duration::from_secs(5)));
-
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let root_resp = http.get(tls_bridge.web_url()).send().unwrap();
-        assert_eq!(root_resp.status().as_u16(), 200);
-        let cookie_pair = root_resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_string();
-
-        // Real bidirectional WebSocket relay over verified TLS!
-        let mut ws_stream =
-            TcpStream::connect(("127.0.0.1", tls_bridge.port())).expect("connect TLS bridge WS");
-        ws_stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        ws_stream
-            .write_all(
-                format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                    tls_bridge.port(),
-                    tls_bridge.port()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let mut ws_reader = BufReader::new(ws_stream);
-        let mut ws_head = String::new();
-        loop {
-            let mut line = String::new();
-            let n = ws_reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "TLS bridge closed before 101");
-            ws_head.push_str(&line);
-            if ws_head.ends_with("\r\n\r\n") {
-                break;
-            }
-        }
-        assert!(
-            ws_head.starts_with("HTTP/1.1 101 "),
-            "expected 101 Switching Protocols over verified TLS, got: {ws_head}"
-        );
-        ws_reader.get_mut().write_all(b"tls-ws-ping").unwrap();
-        ws_reader.get_mut().flush().unwrap();
-        let mut pong = [0u8; 11];
-        ws_reader.read_exact(&mut pong).unwrap();
-        assert_eq!(&pong, b"tls-ws-pong");
-        assert!(tls_seen_auth.load(Ordering::Acquire));
-
-        // Removing trusted test CA must fail TLS verification with 502 and NEVER transmit Bearer!
-        tls_seen_auth.store(false, Ordering::Release);
-        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = None;
-        let mut untrusted_ws = TcpStream::connect(("127.0.0.1", tls_bridge.port())).unwrap();
-        untrusted_ws
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        untrusted_ws
-            .write_all(
-                format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                    tls_bridge.port(),
-                    tls_bridge.port()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let mut untrusted_resp = String::new();
-        untrusted_ws.read_to_string(&mut untrusted_resp).unwrap();
-        assert!(
-            untrusted_resp.starts_with("HTTP/1.1 502 "),
-            "untrusted TLS cert must be rejected with 502: {untrusted_resp}"
-        );
-        assert!(
-            !tls_seen_auth.load(Ordering::Acquire),
-            "untrusted TLS server MUST NEVER receive Bearer token"
-        );
-
-        drop(tls_bridge);
-        tls_stop.store(true, Ordering::Release);
-        tls_server.join().unwrap();
     }
 }

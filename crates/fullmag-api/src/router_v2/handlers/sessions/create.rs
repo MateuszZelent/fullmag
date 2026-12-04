@@ -5,7 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 
 use crate::{
     current_live_realtime_state_from_snapshot, default_current_live_state,
-    publish_current_live_realtime_batch_changed, reset_current_live_session_resources,
+    publish_current_live_realtime_batch_changed, reset_current_live_session_resources_for_session,
     schemas::{
         authoring::SceneResource,
         sessions::{
@@ -152,7 +152,8 @@ pub async fn create(
             let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
                 || state.current_session_id().is_none();
             let old_state = state.with_live_session(old_ctx.clone());
-            reset_current_live_session_resources(&old_state).await;
+            let _ = reset_current_live_session_resources_for_session(&old_state, Some(&old_id))
+                .await;
             *old_ctx.current_live_state.write().await = None;
             old_ctx
                 .current_live_session_epoch
@@ -327,6 +328,21 @@ pub async fn delete_session(
     };
 
     let Some(ctx) = target_ctx else {
+        // Idempotent retry after a prior DELETE closed the session context but
+        // encountered a transient GPU reservation release failure.
+        if state.gpu_reservations.has_pending_owner_release(
+            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+            &session_id,
+        ) {
+            let registry = state.gpu_reservations.clone();
+            tokio::task::spawn_blocking(move || registry.reconcile_pending_releases())
+                .await
+                .map_err(|err| {
+                    ApiError::internal(format!("GPU reservation reconciliation task failed: {err}"))
+                })?
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
         return Err(ApiError::not_found_with_code(
             "session_not_found",
             format!("live session '{session_id}' was not found"),
@@ -354,12 +370,17 @@ pub async fn delete_session(
 
     let retired_epoch = state.allocate_live_session_epoch()?;
     let target_state = state.with_live_session(ctx.clone());
-    reset_current_live_session_resources(&target_state).await;
+    let release_result =
+        reset_current_live_session_resources_for_session(&target_state, Some(&session_id)).await;
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .store(retired_epoch, Ordering::Release);
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
+    // Propagate any GPU reservation release failure (the durable pending owner
+    // release was already persisted outside the deleted context so either a
+    // retry of DELETE or the next GPU inventory/reserve call reconciles it).
+    release_result?;
     Ok(StatusCode::NO_CONTENT)
 }
 

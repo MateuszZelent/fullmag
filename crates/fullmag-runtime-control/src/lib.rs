@@ -26,6 +26,8 @@ pub mod host_runtime;
 pub mod local_resources;
 pub mod process_environment;
 pub mod runtime_service_client;
+pub mod verified_loopback_http;
+pub mod window_bridge;
 #[cfg(target_os = "linux")]
 pub mod worker_cgroup;
 use fullmag_application::{

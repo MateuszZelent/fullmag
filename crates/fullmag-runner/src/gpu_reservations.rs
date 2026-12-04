@@ -109,12 +109,25 @@ impl std::fmt::Display for GpuReservationError {
 
 impl std::error::Error for GpuReservationError {}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOwnerRelease {
+    #[serde(default)]
+    pub request_id: String,
+    pub owner_kind: GpuReservationOwnerKind,
+    pub owner_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_reservation_id: Option<String>,
+    pub requested_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GpuReservationLedgerDoc {
     schema_version: String,
     updated_at_unix_ms: u64,
     #[serde(default)]
     reservations: Vec<GpuReservationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_owner_releases: Vec<PendingOwnerRelease>,
 }
 
 impl Default for GpuReservationLedgerDoc {
@@ -123,8 +136,57 @@ impl Default for GpuReservationLedgerDoc {
             schema_version: GPU_RESERVATIONS_SCHEMA_V1.to_string(),
             updated_at_unix_ms: now_unix_ms(),
             reservations: Vec::new(),
+            pending_owner_releases: Vec::new(),
         }
     }
+}
+
+fn upsert_pending_release(list: &mut Vec<PendingOwnerRelease>, entry: PendingOwnerRelease) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.owner_kind == entry.owner_kind && e.owner_id == entry.owner_id)
+    {
+        *existing = entry;
+    } else {
+        list.push(entry);
+    }
+}
+
+fn apply_pending_owner_releases(doc: &mut GpuReservationLedgerDoc, now: u64) -> (usize, bool) {
+    if doc.pending_owner_releases.is_empty() {
+        return (0, false);
+    }
+    let before = doc.reservations.len();
+    for pending in &doc.pending_owner_releases {
+        doc.reservations.retain(|r| {
+            if r.owner_kind != pending.owner_kind || r.owner_id != pending.owner_id {
+                return true;
+            }
+            match pending.keep_reservation_id.as_deref() {
+                Some(keep_id) => r.reservation_id == keep_id,
+                None => false,
+            }
+        });
+    }
+    let removed = before.saturating_sub(doc.reservations.len());
+    doc.pending_owner_releases.clear();
+    doc.updated_at_unix_ms = now;
+    (removed, true)
+}
+
+fn prune_satisfied_pending_releases(doc: &mut GpuReservationLedgerDoc) -> bool {
+    let before = doc.pending_owner_releases.len();
+    doc.pending_owner_releases.retain(|pending| {
+        doc.reservations.iter().any(|r| {
+            r.owner_kind == pending.owner_kind
+                && r.owner_id == pending.owner_id
+                && pending
+                    .keep_reservation_id
+                    .as_deref()
+                    .is_none_or(|keep| r.reservation_id != keep)
+        })
+    });
+    doc.pending_owner_releases.len() != before
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +200,10 @@ enum RegistryBacking {
 pub struct GpuReservationRegistry {
     backing: RegistryBacking,
     fail_next_releases: Arc<AtomicUsize>,
+    /// Process-wide pending owner releases retained outside any per-session
+    /// context so deleted/retired sessions and transient ledger write failures
+    /// are automatically reconciled on subsequent registry operations.
+    pending_releases_mem: Arc<Mutex<Vec<PendingOwnerRelease>>>,
 }
 
 impl GpuReservationRegistry {
@@ -146,6 +212,7 @@ impl GpuReservationRegistry {
         Self {
             backing: RegistryBacking::File(path.into()),
             fail_next_releases: Arc::new(AtomicUsize::new(0)),
+            pending_releases_mem: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -156,29 +223,194 @@ impl GpuReservationRegistry {
                 GpuReservationLedgerDoc::default(),
             ))),
             fail_next_releases: Arc::new(AtomicUsize::new(0)),
+            pending_releases_mem: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Fault-injection hook for tests: causes the next `release` or
-    /// `release_by_owner` call to fail with `GpuReservationError::Storage`.
+    /// Fault-injection hook for tests: causes the next `release`,
+    /// `release_by_owner`, or non-empty `reconcile_pending_releases` call to
+    /// fail with `GpuReservationError::Storage`.
     #[doc(hidden)]
     pub fn fail_next_release_for_test(&self) {
         self.fail_next_releases.fetch_add(1, Ordering::AcqRel);
     }
 
     fn consume_injected_release_failure(&self) -> Result<(), GpuReservationError> {
-        let injected = self
-            .fail_next_releases
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok();
-        if injected {
-            return Err(GpuReservationError::Storage(
-                "injected GPU reservation release failure".into(),
-            ));
+        let mut current = self.fail_next_releases.load(Ordering::Acquire);
+        loop {
+            if current == 0 {
+                return Ok(());
+            }
+            match self.fail_next_releases.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Err(GpuReservationError::Storage(
+                        "injected GPU reservation release failure".into(),
+                    ));
+                }
+                Err(observed) => current = observed,
+            }
         }
-        Ok(())
+    }
+
+    /// Record a pending GPU release for `(owner_kind, owner_id)` outside any
+    /// per-session context (both in process-wide memory and persisted in the
+    /// ledger file) so deleted/retired sessions and crashes/restarts never
+    /// orphan GPU leases.
+    pub fn mark_owner_release_pending(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+        keep_reservation_id: Option<String>,
+    ) {
+        let entry = PendingOwnerRelease {
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
+            owner_kind,
+            owner_id: owner_id.to_string(),
+            keep_reservation_id,
+            requested_at_unix_ms: now_unix_ms(),
+        };
+        {
+            let mut mem = self
+                .pending_releases_mem
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            upsert_pending_release(&mut mem, entry.clone());
+        }
+        let now = entry.requested_at_unix_ms;
+        let req_id = entry.request_id.clone();
+        let _ = self.with_locked_doc(true, |doc| {
+            // Re-verify under the exclusive backing lock (strict lock order:
+            // backing lock -> `pending_releases_mem`) that this exact pending
+            // request was not already reconciled or superseded while waiting
+            // for the lock.
+            let still_pending = {
+                let mem = self
+                    .pending_releases_mem
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                mem.iter().any(|e| e.request_id == req_id)
+            };
+            if !still_pending {
+                return Ok(((), false));
+            }
+            upsert_pending_release(&mut doc.pending_owner_releases, entry);
+            doc.updated_at_unix_ms = now;
+            Ok(((), true))
+        });
+    }
+
+    /// Return any unreconciled pending owner release for `(owner_kind, owner_id)`
+    /// from process-wide memory or the durable ledger.
+    pub fn pending_owner_release(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+    ) -> Option<PendingOwnerRelease> {
+        {
+            let mem = self
+                .pending_releases_mem
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(found) = mem
+                .iter()
+                .find(|e| e.owner_kind == owner_kind && e.owner_id == owner_id)
+            {
+                return Some(found.clone());
+            }
+        }
+        self.with_locked_doc(false, |doc| {
+            let found = doc
+                .pending_owner_releases
+                .iter()
+                .find(|e| e.owner_kind == owner_kind && e.owner_id == owner_id)
+                .cloned();
+            Ok((found, false))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Check whether `(owner_kind, owner_id)` currently has an unreconciled
+    /// pending owner release in memory or in the durable ledger.
+    pub fn has_pending_owner_release(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+    ) -> bool {
+        self.pending_owner_release(owner_kind, owner_id).is_some()
+    }
+
+    /// Execute and clear all pending owner releases recorded in memory or on
+    /// disk. No-op (without writing or consuming fault injection) when no
+    /// pending releases exist.
+    pub fn reconcile_pending_releases(&self) -> Result<usize, GpuReservationError> {
+        let mem_has_entries = {
+            let mem = self
+                .pending_releases_mem
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !mem.is_empty()
+        };
+        if !mem_has_entries {
+            let has_persisted = self.with_locked_doc(false, |doc| {
+                Ok((!doc.pending_owner_releases.is_empty(), false))
+            })?;
+            if !has_persisted {
+                return Ok(0);
+            }
+        }
+
+        let now = now_unix_ms();
+        let (removed, _applied_ids) = self.with_locked_doc_with_commit(
+            true,
+            |doc| {
+                // Snapshot `pending_releases_mem` strictly INSIDE the exclusive
+                // backing lock so concurrent reconcile + reserve calls can never
+                // replay a stale pending entry over a newly committed lease.
+                let mem_snapshot: Vec<PendingOwnerRelease> = {
+                    let mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.clone()
+                };
+                let had_persisted_pending = !doc.pending_owner_releases.is_empty();
+                if mem_snapshot.is_empty() && !had_persisted_pending {
+                    return Ok(((0, Vec::new()), false));
+                }
+                self.consume_injected_release_failure()?;
+                let mut changed = prune_stale_records(doc, now);
+                let applied_ids: Vec<String> = mem_snapshot
+                    .iter()
+                    .map(|entry| entry.request_id.clone())
+                    .collect();
+                for entry in mem_snapshot {
+                    upsert_pending_release(&mut doc.pending_owner_releases, entry);
+                }
+                let (removed, _applied) = apply_pending_owner_releases(doc, now);
+                if removed > 0 || had_persisted_pending {
+                    changed = true;
+                }
+                Ok(((removed, applied_ids), changed))
+            },
+            |(_removed, applied_ids)| {
+                if !applied_ids.is_empty() {
+                    let mut mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.retain(|existing| {
+                        !applied_ids.iter().any(|id| id == &existing.request_id)
+                    });
+                }
+            },
+        )?;
+        Ok(removed)
     }
 
     /// Resolve the default registry path from Fullmag's environment hierarchy:
@@ -290,87 +522,128 @@ impl GpuReservationRegistry {
             .clamp(5_000, MAX_GPU_RESERVATION_TTL_MS);
         let now = now_unix_ms();
 
-        self.with_locked_doc(true, |doc| {
-            prune_stale_records(doc, now);
-
-            let is_replaced_owner = |r: &GpuReservationRecord| {
-                replaced_owner.is_some_and(|(kind, id)| r.owner_kind == kind && r.owner_id == id)
-            };
-
-            // Check for conflict with any OTHER owner (excluding the atomically replaced owner)
-            // BEFORE modifying `doc.reservations` so failed handoffs leave the old record intact.
-            if let Some(existing) = doc.reservations.iter().find(|r| {
-                r.gpu_uuid == gpu_uuid && r.owner_id != request.owner_id && !is_replaced_owner(r)
-            }) {
-                return Err(GpuReservationError::Conflict {
-                    gpu_uuid: gpu_uuid.clone(),
-                    held_by: Box::new(existing.clone()),
-                });
-            }
-
-            // If this exact owner already holds this exact GPU with the same kind, renew in place.
-            if let Some(idx) = doc.reservations.iter().position(|r| {
-                r.gpu_uuid == gpu_uuid
-                    && r.owner_id == request.owner_id
-                    && r.owner_kind == request.owner_kind
-            }) {
-                let renewed = {
-                    let existing = &mut doc.reservations[idx];
-                    existing.gpu_name = request.gpu_name.clone();
-                    existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
-                    existing.owner_label = request.owner_label.clone();
-                    existing.api_instance_id = request.api_instance_id.clone();
-                    existing.heartbeat_at_unix_ms = now;
-                    existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
-                    existing.host_pid = Some(std::process::id());
-                    existing.boot_id = current_boot_id();
-                    existing.pid_namespace_id = current_pid_namespace_id();
-                    existing.clone()
+        // Reconcile any durable pending releases and acquire/renew the new lease
+        // inside ONE atomic locked transaction so a concurrent reconciler can
+        // never race against or wipe a freshly committed lease.
+        let (record, _applied_ids) = self.with_locked_doc_with_commit(
+            true,
+            |doc| {
+                let mem_snapshot: Vec<PendingOwnerRelease> = {
+                    let mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.clone()
                 };
-                if let Some((old_kind, old_id)) = replaced_owner {
-                    if !(old_kind == request.owner_kind && old_id == request.owner_id) {
-                        doc.reservations
-                            .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
+                let applied_ids: Vec<String> = if !mem_snapshot.is_empty()
+                    || !doc.pending_owner_releases.is_empty()
+                {
+                    self.consume_injected_release_failure()?;
+                    let ids: Vec<String> = mem_snapshot
+                        .iter()
+                        .map(|entry| entry.request_id.clone())
+                        .collect();
+                    for entry in mem_snapshot {
+                        upsert_pending_release(&mut doc.pending_owner_releases, entry);
                     }
-                }
-                doc.updated_at_unix_ms = now;
-                return Ok((renewed, true));
-            }
-
-            if let Some((old_kind, old_id)) = replaced_owner {
-                doc.reservations
-                    .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
-            }
-            if request.replace_owner_reservations {
-                doc.reservations.retain(|r| {
-                    !(r.owner_kind == request.owner_kind && r.owner_id == request.owner_id)
-                });
-            }
-
-            let record = GpuReservationRecord {
-                reservation_id: format!("gpu-res-{}", uuid::Uuid::new_v4().simple()),
-                gpu_uuid: gpu_uuid.clone(),
-                gpu_name: request.gpu_name.clone(),
-                gpu_ordinal_hint: request.gpu_ordinal_hint,
-                owner_kind: request.owner_kind,
-                owner_id: request.owner_id.clone(),
-                owner_label: if request.owner_label.trim().is_empty() {
-                    request.owner_id.clone()
+                    let _ = apply_pending_owner_releases(doc, now);
+                    ids
                 } else {
-                    request.owner_label.clone()
-                },
-                api_instance_id: request.api_instance_id.clone(),
-                host_pid: Some(std::process::id()),
-                boot_id: current_boot_id(),
-                pid_namespace_id: current_pid_namespace_id(),
-                created_at_unix_ms: now,
-                heartbeat_at_unix_ms: now,
-                expires_at_unix_ms: now.saturating_add(ttl_ms),
-            };
-            doc.reservations.push(record.clone());
-            doc.updated_at_unix_ms = now;
-            Ok((record, true))
-        })
+                    Vec::new()
+                };
+                prune_stale_records(doc, now);
+
+                let is_replaced_owner = |r: &GpuReservationRecord| {
+                    replaced_owner.is_some_and(|(kind, id)| r.owner_kind == kind && r.owner_id == id)
+                };
+
+                // Check for conflict with any OTHER owner (excluding the atomically replaced owner)
+                // BEFORE modifying `doc.reservations` so failed handoffs leave the old record intact.
+                if let Some(existing) = doc.reservations.iter().find(|r| {
+                    r.gpu_uuid == gpu_uuid && r.owner_id != request.owner_id && !is_replaced_owner(r)
+                }) {
+                    return Err(GpuReservationError::Conflict {
+                        gpu_uuid: gpu_uuid.clone(),
+                        held_by: Box::new(existing.clone()),
+                    });
+                }
+
+                // If this exact owner already holds this exact GPU with the same kind, renew in place.
+                if let Some(idx) = doc.reservations.iter().position(|r| {
+                    r.gpu_uuid == gpu_uuid
+                        && r.owner_id == request.owner_id
+                        && r.owner_kind == request.owner_kind
+                }) {
+                    let renewed = {
+                        let existing = &mut doc.reservations[idx];
+                        existing.gpu_name = request.gpu_name.clone();
+                        existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
+                        existing.owner_label = request.owner_label.clone();
+                        existing.api_instance_id = request.api_instance_id.clone();
+                        existing.heartbeat_at_unix_ms = now;
+                        existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
+                        existing.host_pid = Some(std::process::id());
+                        existing.boot_id = current_boot_id();
+                        existing.pid_namespace_id = current_pid_namespace_id();
+                        existing.clone()
+                    };
+                    if let Some((old_kind, old_id)) = replaced_owner {
+                        if !(old_kind == request.owner_kind && old_id == request.owner_id) {
+                            doc.reservations
+                                .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
+                        }
+                    }
+                    doc.updated_at_unix_ms = now;
+                    return Ok(((renewed, applied_ids), true));
+                }
+
+                if let Some((old_kind, old_id)) = replaced_owner {
+                    doc.reservations
+                        .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
+                }
+                if request.replace_owner_reservations {
+                    doc.reservations.retain(|r| {
+                        !(r.owner_kind == request.owner_kind && r.owner_id == request.owner_id)
+                    });
+                }
+
+                let record = GpuReservationRecord {
+                    reservation_id: format!("gpu-res-{}", uuid::Uuid::new_v4().simple()),
+                    gpu_uuid: gpu_uuid.clone(),
+                    gpu_name: request.gpu_name.clone(),
+                    gpu_ordinal_hint: request.gpu_ordinal_hint,
+                    owner_kind: request.owner_kind,
+                    owner_id: request.owner_id.clone(),
+                    owner_label: if request.owner_label.trim().is_empty() {
+                        request.owner_id.clone()
+                    } else {
+                        request.owner_label.clone()
+                    },
+                    api_instance_id: request.api_instance_id.clone(),
+                    host_pid: Some(std::process::id()),
+                    boot_id: current_boot_id(),
+                    pid_namespace_id: current_pid_namespace_id(),
+                    created_at_unix_ms: now,
+                    heartbeat_at_unix_ms: now,
+                    expires_at_unix_ms: now.saturating_add(ttl_ms),
+                };
+                doc.reservations.push(record.clone());
+                doc.updated_at_unix_ms = now;
+                Ok(((record, applied_ids), true))
+            },
+            |(_record, applied_ids)| {
+                if !applied_ids.is_empty() {
+                    let mut mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.retain(|existing| {
+                        !applied_ids.iter().any(|id| id == &existing.request_id)
+                    });
+                }
+            },
+        )?;
+        Ok(record)
     }
 
     /// Atomically restore an exact prior reservation record (for transactional rollback
@@ -455,19 +728,57 @@ impl GpuReservationRegistry {
     ) -> Result<Option<GpuReservationRecord>, GpuReservationError> {
         self.consume_injected_release_failure()?;
         let now = now_unix_ms();
-        self.with_locked_doc(true, |doc| {
-            let mut changed = prune_stale_records(doc, now);
-            let pos = doc.reservations.iter().position(|r| {
-                r.reservation_id == reservation_id
-                    && expected_owner_id.map_or(true, |owner| r.owner_id == owner)
-            });
-            let removed = pos.map(|idx| {
-                changed = true;
-                doc.updated_at_unix_ms = now;
-                doc.reservations.remove(idx)
-            });
-            Ok((removed, changed))
-        })
+        let (removed, _satisfied_ids) = self.with_locked_doc_with_commit(
+            true,
+            |doc| {
+                let mut changed = prune_stale_records(doc, now);
+                let pos = doc.reservations.iter().position(|r| {
+                    r.reservation_id == reservation_id
+                        && expected_owner_id.map_or(true, |owner| r.owner_id == owner)
+                });
+                let removed = pos.map(|idx| {
+                    changed = true;
+                    doc.updated_at_unix_ms = now;
+                    doc.reservations.remove(idx)
+                });
+                if prune_satisfied_pending_releases(doc) {
+                    changed = true;
+                    doc.updated_at_unix_ms = now;
+                }
+                let satisfied_ids: Vec<String> = {
+                    let mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.iter()
+                        .filter(|pending| {
+                            !doc.reservations.iter().any(|r| {
+                                r.owner_kind == pending.owner_kind
+                                    && r.owner_id == pending.owner_id
+                                    && pending
+                                        .keep_reservation_id
+                                        .as_deref()
+                                        .is_none_or(|keep| r.reservation_id != keep)
+                            })
+                        })
+                        .map(|pending| pending.request_id.clone())
+                        .collect()
+                };
+                Ok(((removed, satisfied_ids), changed))
+            },
+            |(_removed, satisfied_ids)| {
+                if !satisfied_ids.is_empty() {
+                    let mut mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.retain(|existing| {
+                        !satisfied_ids.iter().any(|id| id == &existing.request_id)
+                    });
+                }
+            },
+        )?;
+        Ok(removed)
     }
 
     /// Release all reservations owned by `(owner_kind, owner_id)`.
@@ -478,18 +789,47 @@ impl GpuReservationRegistry {
     ) -> Result<usize, GpuReservationError> {
         self.consume_injected_release_failure()?;
         let now = now_unix_ms();
-        self.with_locked_doc(true, |doc| {
-            let mut changed = prune_stale_records(doc, now);
-            let before = doc.reservations.len();
-            doc.reservations
-                .retain(|r| !(r.owner_kind == owner_kind && r.owner_id == owner_id));
-            let removed = before.saturating_sub(doc.reservations.len());
-            if removed > 0 {
-                changed = true;
-                doc.updated_at_unix_ms = now;
-            }
-            Ok((removed, changed))
-        })
+        let (removed, _cleared_ids) = self.with_locked_doc_with_commit(
+            true,
+            |doc| {
+                let mut changed = prune_stale_records(doc, now);
+                let before = doc.reservations.len();
+                doc.reservations
+                    .retain(|r| !(r.owner_kind == owner_kind && r.owner_id == owner_id));
+                let removed = before.saturating_sub(doc.reservations.len());
+                let before_pending = doc.pending_owner_releases.len();
+                doc.pending_owner_releases
+                    .retain(|p| !(p.owner_kind == owner_kind && p.owner_id == owner_id));
+                let cleared_pending = doc.pending_owner_releases.len() != before_pending;
+                if removed > 0 || cleared_pending {
+                    changed = true;
+                    doc.updated_at_unix_ms = now;
+                }
+                let cleared_ids: Vec<String> = {
+                    let mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.iter()
+                        .filter(|p| p.owner_kind == owner_kind && p.owner_id == owner_id)
+                        .map(|p| p.request_id.clone())
+                        .collect()
+                };
+                Ok(((removed, cleared_ids), changed))
+            },
+            |(_removed, cleared_ids)| {
+                if !cleared_ids.is_empty() {
+                    let mut mem = self
+                        .pending_releases_mem
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mem.retain(|existing| {
+                        !cleared_ids.iter().any(|id| id == &existing.request_id)
+                    });
+                }
+            },
+        )?;
+        Ok(removed)
     }
 
     /// Release all session reservations belonging to one API instance (e.g. on clean shutdown).
@@ -520,12 +860,35 @@ impl GpuReservationRegistry {
     where
         F: FnOnce(&mut GpuReservationLedgerDoc) -> Result<(T, bool), GpuReservationError>,
     {
+        self.with_locked_doc_with_commit(create_parent, f, |_| {})
+    }
+
+    /// Execute `f` while holding the exclusive backing lock (file `flock` or
+    /// in-memory `Mutex`). If `f` returns `Ok((result, changed))` and any
+    /// required disk write succeeds, `on_commit(&result)` runs BEFORE the
+    /// backing lock is released. On error (from `f` or from disk I/O), neither
+    /// backing state nor `on_commit` is applied.
+    fn with_locked_doc_with_commit<T, F, C>(
+        &self,
+        create_parent: bool,
+        f: F,
+        on_commit: C,
+    ) -> Result<T, GpuReservationError>
+    where
+        F: FnOnce(&mut GpuReservationLedgerDoc) -> Result<(T, bool), GpuReservationError>,
+        C: FnOnce(&T),
+    {
         match &self.backing {
             RegistryBacking::Memory(mutex) => {
                 let mut guard = mutex
                     .lock()
                     .map_err(|_| GpuReservationError::Storage("memory lock poisoned".into()))?;
-                let (result, _changed) = f(&mut guard)?;
+                let mut working = guard.clone();
+                let (result, changed) = f(&mut working)?;
+                if changed {
+                    *guard = working;
+                }
+                on_commit(&result);
                 Ok(result)
             }
             RegistryBacking::File(path) => {
@@ -541,6 +904,7 @@ impl GpuReservationRegistry {
                         } else {
                             let mut empty = GpuReservationLedgerDoc::default();
                             let (result, _changed) = f(&mut empty)?;
+                            on_commit(&result);
                             return Ok(result);
                         }
                     }
@@ -564,6 +928,7 @@ impl GpuReservationRegistry {
                 if changed {
                     write_doc_atomic(path, &doc)?;
                 }
+                on_commit(&result);
                 Ok(result)
             }
         }
@@ -1282,5 +1647,184 @@ mod tests {
             .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn durable_pending_owner_release_persists_across_reopen_and_unblocks_next_owner_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join("gpu-reservations.v1.json");
+        let registry = GpuReservationRegistry::open(&ledger_path);
+
+        let res_a = registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_A.into(),
+                gpu_name: "RTX 3080".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-deleted".into(),
+                owner_label: "Deleted Study".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: false,
+            })
+            .unwrap();
+        assert_eq!(res_a.gpu_uuid, GPU_A);
+
+        // Simulate a failed release on session deletion that persists a durable pending release.
+        registry.fail_next_release_for_test();
+        assert!(registry
+            .release_by_owner(GpuReservationOwnerKind::Session, "session-deleted")
+            .is_err());
+        registry.mark_owner_release_pending(
+            GpuReservationOwnerKind::Session,
+            "session-deleted",
+            None,
+        );
+        assert!(registry.has_pending_owner_release(
+            GpuReservationOwnerKind::Session,
+            "session-deleted"
+        ));
+
+        // Simulate full process restart: reopen a brand-new registry handle on the same ledger file!
+        let reopened = GpuReservationRegistry::open(&ledger_path);
+        assert!(reopened.has_pending_owner_release(
+            GpuReservationOwnerKind::Session,
+            "session-deleted"
+        ));
+        assert_eq!(
+            reopened
+                .list_active_for_owner(GpuReservationOwnerKind::Session, "session-deleted")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Another session reserving GPU_A automatically reconciles the durable pending release
+        // and immediately acquires GPU_A without conflict!
+        let res_s2 = reopened
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_A.into(),
+                gpu_name: "RTX 3080".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-2".into(),
+                owner_label: "Study 2".into(),
+                api_instance_id: Some("inst-2".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: false,
+            })
+            .expect("reserve must reconcile durable pending owner release and claim GPU_A");
+        assert_eq!(res_s2.owner_id, "session-2");
+        assert!(!reopened.has_pending_owner_release(
+            GpuReservationOwnerKind::Session,
+            "session-deleted"
+        ));
+        assert!(reopened
+            .list_active_for_owner(GpuReservationOwnerKind::Session, "session-deleted")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn concurrent_reconcile_and_reserve_never_wipes_fresh_lease_and_request_id_prevents_same_ms_drop(
+    ) {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join("gpu-reservations.v1.json");
+        let registry = GpuReservationRegistry::open(&ledger_path);
+
+        // 1. Repeatedly race `reconcile_pending_releases` against `reserve` for the
+        //    SAME owner_id right after `mark_owner_release_pending`: the newly reserved
+        //    lease MUST ALWAYS survive and never be wiped by a stale snapshot replay!
+        for iter in 0..40 {
+            let old = registry
+                .reserve(GpuReservationRequest {
+                    gpu_uuid: GPU_A.into(),
+                    gpu_name: "RTX 3080".into(),
+                    gpu_ordinal_hint: Some(0),
+                    owner_kind: GpuReservationOwnerKind::Session,
+                    owner_id: "session-race".into(),
+                    owner_label: format!("Iter {iter} old"),
+                    api_instance_id: Some("inst-1".into()),
+                    ttl_ms: Some(60_000),
+                    replace_owner_reservations: false,
+                })
+                .unwrap();
+            registry.mark_owner_release_pending(
+                GpuReservationOwnerKind::Session,
+                "session-race",
+                None,
+            );
+
+            let barrier = Arc::new(Barrier::new(2));
+            let reg_reconcile = registry.clone();
+            let bar_reconcile = barrier.clone();
+            let t_reconcile = std::thread::spawn(move || {
+                bar_reconcile.wait();
+                reg_reconcile.reconcile_pending_releases().unwrap()
+            });
+
+            let reg_reserve = registry.clone();
+            let bar_reserve = barrier.clone();
+            let t_reserve = std::thread::spawn(move || {
+                bar_reserve.wait();
+                reg_reserve
+                    .reserve(GpuReservationRequest {
+                        gpu_uuid: GPU_B.into(),
+                        gpu_name: "RTX 2080 Ti".into(),
+                        gpu_ordinal_hint: Some(1),
+                        owner_kind: GpuReservationOwnerKind::Session,
+                        owner_id: "session-race".into(),
+                        owner_label: format!("Iter {iter} new"),
+                        api_instance_id: Some("inst-1".into()),
+                        ttl_ms: Some(60_000),
+                        replace_owner_reservations: false,
+                    })
+                    .unwrap()
+            });
+
+            let _ = t_reconcile.join().unwrap();
+            let fresh = t_reserve.join().unwrap();
+            assert_ne!(fresh.reservation_id, old.reservation_id);
+
+            let active = registry
+                .list_active_for_owner(GpuReservationOwnerKind::Session, "session-race")
+                .unwrap();
+            assert_eq!(
+                active.len(),
+                1,
+                "iter {iter}: concurrent reconcile+reserve must leave exactly the fresh lease, got {active:?}"
+            );
+            assert_eq!(
+                active[0].reservation_id, fresh.reservation_id,
+                "iter {iter}: stale reconcile snapshot must NEVER delete freshly committed lease"
+            );
+            assert!(!registry.has_pending_owner_release(
+                GpuReservationOwnerKind::Session,
+                "session-race"
+            ));
+            let _ = registry
+                .release_by_owner(GpuReservationOwnerKind::Session, "session-race")
+                .unwrap();
+        }
+
+        // 2. Verify two back-to-back pending marks in the same millisecond get distinct
+        //    `request_id` values so clearing an older request_id cannot drop a newer mark.
+        registry.mark_owner_release_pending(GpuReservationOwnerKind::Session, "same-ms", None);
+        let first = registry
+            .pending_owner_release(GpuReservationOwnerKind::Session, "same-ms")
+            .unwrap();
+        registry.mark_owner_release_pending(GpuReservationOwnerKind::Session, "same-ms", None);
+        let second = registry
+            .pending_owner_release(GpuReservationOwnerKind::Session, "same-ms")
+            .unwrap();
+        assert!(!first.request_id.is_empty());
+        assert_ne!(
+            first.request_id, second.request_id,
+            "consecutive pending marks must carry unique request_ids even in the same millisecond"
+        );
+        let _ = registry.reconcile_pending_releases().unwrap();
+        assert!(!registry.has_pending_owner_release(GpuReservationOwnerKind::Session, "same-ms"));
     }
 }

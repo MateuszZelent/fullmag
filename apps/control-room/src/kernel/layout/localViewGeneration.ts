@@ -1,10 +1,11 @@
 /**
- * Monotonic generation counter incremented on every local workspace view
- * transition (Home overlay, preview selection, Analyze session tab, peer
- * instance tab, or tab strip selection). Async operations such as
- * `study.import-state` compare this generation so late responses never
- * overwrite the active session or apply stale UI state after the user leaves
- * (or leaves and returns to) the originating view.
+ * Monotonic generation counter incremented on every explicit user local
+ * workspace view transition (Home overlay open/close, preview selection,
+ * Analyze session tab, peer instance tab, or tab strip selection).
+ * Programmatic/automatic shell reconciliation (such as `WorkspaceShellClient`
+ * auto-closing Home when a newly imported session activates) intentionally
+ * does NOT bump this counter so an import initiated from Home can still apply
+ * its restored `ui_state`.
  */
 let generation = 0;
 
