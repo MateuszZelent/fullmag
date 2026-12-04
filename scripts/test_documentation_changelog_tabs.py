@@ -13,14 +13,14 @@ EXTENSION = ROOT / "public_docs/site/_extensions/documentation_changelog.py"
 WORKFLOW = ROOT / ".github/workflows/documentation.yml"
 
 
-def _git_sha(*pathspecs: str) -> str:
+def _git_shas(*pathspecs: str, limit: int = 40) -> list[str]:
     result = subprocess.run(
         [
             "git",
             "log",
             "--first-parent",
             "--no-merges",
-            "-1",
+            f"-{limit}",
             "--format=%H",
             "--",
             *pathspecs,
@@ -31,7 +31,7 @@ def _git_sha(*pathspecs: str) -> str:
         text=True,
         encoding="utf-8",
     )
-    return result.stdout.strip()
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
 class DocumentationChangelogTabsContractTests(unittest.TestCase):
@@ -57,8 +57,8 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
         self.assertIn(":(exclude)**/*.rst", extension)
 
     def test_current_history_scopes_resolve_to_different_commits(self) -> None:
-        documentation_sha = _git_sha("public_docs/site")
-        code_sha = _git_sha(
+        documentation_shas = _git_shas("public_docs/site", limit=40)
+        code_shas = _git_shas(
             ".",
             ":(exclude)public_docs/site",
             ":(exclude)docs",
@@ -78,10 +78,13 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
             ":(exclude)scripts/physics_diagrams",
             ":(exclude)scripts/generate_physics_diagrams.py",
             ":(exclude)scripts/test_public_docs_physics_diagrams.py",
+            limit=40,
         )
-        self.assertTrue(documentation_sha)
-        self.assertTrue(code_sha)
-        self.assertNotEqual(documentation_sha, code_sha)
+        self.assertTrue(documentation_shas)
+        self.assertTrue(code_shas)
+        self.assertNotEqual(documentation_shas, code_shas)
+        self.assertTrue(set(documentation_shas) - set(code_shas))
+        self.assertTrue(set(code_shas) - set(documentation_shas))
 
     def test_workflow_verifies_both_panels_and_directory_report(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")

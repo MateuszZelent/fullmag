@@ -3886,6 +3886,27 @@ impl NativeFemBackend {
         Self::create_with_initial_effective_field(plan, true)
     }
 
+    pub(crate) fn create_for_coupled_spectral(
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Result<Self, RunError> {
+        #[cfg(feature = "fem-gpu")]
+        {
+            Self::create_backend_with_options(plan, false, false)
+        }
+        #[cfg(not(feature = "fem-gpu"))]
+        {
+            if native_fem_plan_requests_gpu_mfem_device(plan) {
+                return Err(RunError {
+                    message: "native FEM CPU execution cannot satisfy an explicit GPU device request; select the fem-gpu feature and GPU engine"
+                        .to_string(),
+                });
+            }
+            let mut cpu_plan = plan.clone();
+            cpu_plan.mfem_device_string = Some("cpu".to_string());
+            Self::create_backend_with_options(&cpu_plan, false, false)
+        }
+    }
+
     pub fn create_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
@@ -3919,6 +3940,14 @@ impl NativeFemBackend {
     fn create_backend_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
+    ) -> Result<Self, RunError> {
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true)
+    }
+
+    fn create_backend_with_options(
+        plan: &fullmag_ir::FemPlanIR,
+        eager_initial_effective_field: bool,
+        configure_time_domain_mechanics: bool,
     ) -> Result<Self, RunError> {
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
@@ -4743,7 +4772,9 @@ impl NativeFemBackend {
             has_cpu_mechanics: false,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
-        backend.configure_cpu_mechanics_if_needed(plan)?;
+        if configure_time_domain_mechanics {
+            backend.configure_cpu_mechanics_if_needed(plan)?;
+        }
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
                 ffi::fullmag_fem_backend_set_gpu_bb_preconditioner(backend.handle, policy.native_id())
