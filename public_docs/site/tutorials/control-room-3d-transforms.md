@@ -40,7 +40,7 @@ The same Placement Inspector is used for any primitive. Here the selected primit
 :alt: Scale drawings from above showing the original box, the translated box, and the box rotated around its new center
 :width: 100%
 
-Expected XY footprints. The center stays at (60, −25) nm during the rotation. Its height remains 15 nm.
+Expected XY footprints. The center stays at (60, −25) nm during the rotation. The center’s Z coordinate remains 15 nm.
 ```
 
 ## 4. Move directly in the viewport
