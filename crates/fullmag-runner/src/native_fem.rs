@@ -6681,6 +6681,9 @@ impl NativeFemBackend {
             "pressure" => (9u32, 1usize, "scalar"),
             "omega_lat_dot" => (10u32, 3usize, "xyz"),
             "sigma_edh" => (11u32, 3usize, "yz,xz,xy"),
+            "gl_strain" => (12u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "pk2_stress" => (13u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "pk1_stress" => (14u32, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
             other => {
                 return Err(RunError {
                     message: format!("unsupported FEM CPU mechanics field snapshot '{other}'"),

@@ -254,7 +254,8 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     UnionImpedanceCsr out;
     const int n = pencil.n_aug();
     const int off_phi = pencil.n_q;
-    const int off_u = pencil.n_q + pencil.n_phi;
+    const int off_p = pencil.n_q + pencil.n_phi;
+    const int off_u = pencil.n_q + pencil.n_alg();
     out.n = n;
     out.lower_only = lower_only;
 
@@ -267,6 +268,7 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
         pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() +
         pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
         pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
+        pencil.C_pp_s.nnz() + pencil.B_pu_s.nnz() + pencil.B_up_s.nnz() +
         pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
         pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
 
@@ -302,9 +304,18 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
 
-    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s => B1_uq = +D_uq_barnett_s, B1_uu = +D_uu_s, M2_uu = +M_uu_s
+    // Row 2b (Taylor-Hood pressure constraint): C_pp_s (< 0), B_pu_s
+    if (pencil.n_p > 0) {
+        push_mat(pencil.C_pp_s, off_p, off_p, 0, +1.0);
+        push_mat(pencil.B_pu_s, off_p, off_u, 0, +1.0);
+    }
+
+    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, B_up_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
     push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
+    if (pencil.n_p > 0) {
+        push_mat(pencil.B_up_s, off_u, off_p, 0, +1.0);
+    }
     push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
     push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
     push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);
@@ -1154,14 +1165,14 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
     for (int restart = 0; restart < max_restarts; ++restart) {
         int s = 0;
         int accepted = 0;
-        // Apply 1 initial shift-invert step so V enters the physical range of B (deflating phi nullspace!)
+        // Apply 1 initial shift-invert step so V enters the physical range of B (deflating phi & p algebraic nullspace!)
         if (!spmm_device(d_iB, d_V.ptr, d_R_full.ptr, block_size)) {
             cleanup();
             error = "solve_magnon_polaron_gpu_block_ritz: initial iB SpMM failed";
             return false;
         }
         form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
-            pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+            pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_R_full.ptr, d_R_hat.ptr);
         if (cudaGetLastError() != cudaSuccess) {
             cleanup();
@@ -1174,7 +1185,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
             return false;
         }
         recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
-            pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+            pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
         if (cudaGetLastError() != cudaSuccess) {
             cleanup();
@@ -1221,7 +1232,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
                 return false;
             }
             form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
-                pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+                pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_R_full.ptr, d_R_hat.ptr);
             if (cudaGetLastError() != cudaSuccess) {
                 cleanup();
@@ -1234,7 +1245,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
                 return false;
             }
             recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
-                pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+                pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
             if (cudaGetLastError() != cudaSuccess) {
                 cleanup();
@@ -1368,17 +1379,20 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
         }
 
         // Unscale and certify every lifted Ritz mode on the original SI descriptor!
-        const int off_u = pencil.n_q + pencil.n_phi;
+        const int off_p = pencil.n_q + pencil.n_phi;
+        const int off_u = pencil.n_q + pencil.n_alg();
         std::vector<UnscaledModeCertification> certified;
         certified.reserve(static_cast<size_t>(k_lift));
         for (int j = 0; j < k_lift; ++j) {
             const Complex *col_ptr = h_X.data() + static_cast<size_t>(j) * static_cast<size_t>(n_full);
             std::vector<Complex> qt(col_ptr, col_ptr + pencil.n_q);
-            std::vector<Complex> phit(col_ptr + pencil.n_q, col_ptr + off_u);
+            std::vector<Complex> phit(col_ptr + pencil.n_q, col_ptr + off_p);
+            std::vector<Complex> pt(col_ptr + off_p, col_ptr + off_u);
             std::vector<Complex> ut(col_ptr + off_u, col_ptr + n_aug);
             std::vector<Complex> vt(col_ptr + n_aug, col_ptr + n_full);
             UnscaledModeCertification mode = unscale_and_certify_mode(
-                pencil, cands[static_cast<size_t>(j)].omega_rad_s, qt, phit, ut, &vt);
+                pencil, cands[static_cast<size_t>(j)].omega_rad_s, qt, phit, ut, &vt,
+                pencil.n_p > 0 ? &pt : nullptr);
             certified.push_back(std::move(mode));
         }
 

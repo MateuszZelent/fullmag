@@ -189,7 +189,8 @@ bool execute_coupled_magnon_polaron_api(
     std::string &error, int32_t *out_max_cudss_pivots = nullptr,
     uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr,
     double *out_susceptibility = nullptr,
-    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr);
+    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

@@ -45,6 +45,9 @@ pub(crate) fn is_mechanical_field_name(name: &str) -> bool {
             | "omega_lat_dot"
             | "sigma_edh"
             | "pressure"
+            | "gl_strain"
+            | "pk2_stress"
+            | "pk1_stress"
             | "H_mel"
     )
 }
@@ -204,6 +207,42 @@ pub(crate) fn build_mechanical_field_snapshot(
             scope: "mech_grid".to_string(),
             revision: rev,
             values: rec.pressure.clone(),
+        },
+        "gl_strain" => FieldSnapshot {
+            name: "gl_strain".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 6,
+            component_order: "xx,yy,zz,2yz,2xz,2xy".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone()),
+        },
+        "pk2_stress" => FieldSnapshot {
+            name: "pk2_stress".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 6,
+            component_order: "xx,yy,zz,yz,xz,xy".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec6(rec.pk2_stress_voigt.clone()),
+        },
+        "pk1_stress" => FieldSnapshot {
+            name: "pk1_stress".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 9,
+            component_order: "xx,xy,xz,yx,yy,yz,zx,zy,zz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: rec.pk1_stress_9.iter().flat_map(|v| v.iter().copied()).collect(),
         },
         "H_mel" => {
             let values = h_mel_mag.ok_or_else(|| RunError {

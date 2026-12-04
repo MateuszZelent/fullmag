@@ -1526,6 +1526,9 @@ mod native_impl {
                 "omega_lat_dot" => (ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, 3usize, "xyz"),
                 "sigma_edh" => (ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH, 3usize, "yz,xz,xy"),
                 "pressure" => (ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE, 1usize, "scalar"),
+                "gl_strain" => (ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN, 6usize, "xx,yy,zz,2yz,2xz,2xy"),
+                "pk2_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK2_STRESS, 6usize, "xx,yy,zz,yz,xz,xy"),
+                "pk1_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK1_STRESS, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
                 other => {
                     return Err(RunError {
                         message: format!("unsupported mechanical field snapshot '{other}'"),

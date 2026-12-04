@@ -14,7 +14,7 @@ pub use oracle::constant_z_field_llg_from_positive_x;
 pub use cpu::elastodynamics::{
     step_dp45_hermite_coupled, step_rk23_hermite_coupled, CoupledMechanicsTarget,
     CoupledMultirateStepConfig, CoupledMultirateStepOutcome, FdmCpuElastodynamicsEngine,
-    MechanicalEnergySummary, MultilayerMagneticMapping, ReconstructedCellMechanics,
+    FdmV22Telemetry, MechanicalEnergySummary, MultilayerMagneticMapping, ReconstructedCellMechanics,
     SingleGridMagneticMapping, StaggeredMechanicalState,
 };
 pub use cpu::fft::{

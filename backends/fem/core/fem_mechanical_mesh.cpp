@@ -328,12 +328,150 @@ void symmetric_eigen_small(
 
 } // namespace
 
+bool parse_schoenberg_interface_abi(
+    const fullmag_fem_schoenberg_interface_v1 &desc,
+    SchoenbergInterfaceSpec &out_spec,
+    std::string &error)
+{
+    error.clear();
+    out_spec = {};
+    if (desc.cell_marker_a == 0u || desc.cell_marker_b == 0u) {
+        error = "schoenberg_interface_invalid_markers: cell_marker_a and cell_marker_b must be non-zero";
+        return false;
+    }
+    if (desc.cell_marker_a == desc.cell_marker_b) {
+        error = "schoenberg_interface_invalid_markers: cell_marker_a and cell_marker_b must differ";
+        return false;
+    }
+    auto check_finite_arr = [&](const double *p, int n, const char *name) -> bool {
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(p[i])) {
+                error = std::string("schoenberg_interface_non_finite: ") + name + " contains non-finite value";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_finite_arr(desc.normal_lab, 3, "normal_lab") ||
+        !check_finite_arr(desc.tangent1_lab, 3, "tangent1_lab") ||
+        !check_finite_arr(desc.tangent2_lab, 3, "tangent2_lab") ||
+        !check_finite_arr(desc.k_principal_pa_per_m, 3, "k_principal_pa_per_m") ||
+        !check_finite_arr(desc.d_principal_pa_s_per_m, 3, "d_principal_pa_s_per_m") ||
+        !check_finite_arr(desc.k_lab_upper6_pa_per_m, 6, "k_lab_upper6_pa_per_m") ||
+        !check_finite_arr(desc.d_lab_upper6_pa_s_per_m, 6, "d_lab_upper6_pa_s_per_m")) {
+        return false;
+    }
+
+    auto upper6_to_mat3 = [](const double u[6]) -> Mat3 {
+        return {{
+            {u[0], u[1], u[2]},
+            {u[1], u[3], u[4]},
+            {u[2], u[4], u[5]},
+        }};
+    };
+    auto max_abs_arr = [](const double *p, int n) -> double {
+        double m = 0.0;
+        for (int i = 0; i < n; ++i) m = std::max(m, std::abs(p[i]));
+        return m;
+    };
+    auto build_from_principal = [&](const double vals[3]) -> Mat3 {
+        Vec3 e[3] = {
+            {desc.normal_lab[0], desc.normal_lab[1], desc.normal_lab[2]},
+            {desc.tangent1_lab[0], desc.tangent1_lab[1], desc.tangent1_lab[2]},
+            {desc.tangent2_lab[0], desc.tangent2_lab[1], desc.tangent2_lab[2]},
+        };
+        for (int a = 0; a < 3; ++a) {
+            const double ln = norm3(e[a]);
+            if (ln > 1e-12) {
+                e[a] = {e[a][0] / ln, e[a][1] / ln, e[a][2] / ln};
+            }
+        }
+        Mat3 out{};
+        for (int a = 0; a < 3; ++a) {
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    out[static_cast<size_t>(i)][static_cast<size_t>(j)] +=
+                        vals[a] * e[a][static_cast<size_t>(i)] * e[a][static_cast<size_t>(j)];
+                }
+            }
+        }
+        return out;
+    };
+
+    out_spec.cell_marker_a = desc.cell_marker_a;
+    out_spec.cell_marker_b = desc.cell_marker_b;
+    out_spec.interface_facet_marker = desc.interface_facet_marker;
+    Vec3 n_lab{desc.normal_lab[0], desc.normal_lab[1], desc.normal_lab[2]};
+    const double n_norm = norm3(n_lab);
+    out_spec.normal_lab = (n_norm > 1e-12)
+        ? Vec3{n_lab[0] / n_norm, n_lab[1] / n_norm, n_lab[2] / n_norm}
+        : Vec3{0.0, 0.0, 1.0};
+
+    out_spec.k_lab_pa_per_m = (max_abs_arr(desc.k_lab_upper6_pa_per_m, 6) > 0.0)
+        ? upper6_to_mat3(desc.k_lab_upper6_pa_per_m)
+        : build_from_principal(desc.k_principal_pa_per_m);
+
+    out_spec.d_lab_pa_s_per_m = (max_abs_arr(desc.d_lab_upper6_pa_s_per_m, 6) > 0.0)
+        ? upper6_to_mat3(desc.d_lab_upper6_pa_s_per_m)
+        : build_from_principal(desc.d_principal_pa_s_per_m);
+
+    auto check_psd = [&](const Mat3 &M, bool require_positive, const char *name, bool &out_nonzero) -> bool {
+        std::vector<double> a(9u, 0.0);
+        double max_entry = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                const double v = 0.5 * (M[i][j] + M[j][i]);
+                a[static_cast<size_t>(i * 3 + j)] = v;
+                max_entry = std::max(max_entry, std::abs(v));
+            }
+        }
+        out_nonzero = (max_entry > 0.0);
+        if (!out_nonzero) {
+            if (require_positive) {
+                error = std::string("schoenberg_interface_non_positive: ") + name + " must be positive-definite";
+                return false;
+            }
+            return true;
+        }
+        std::vector<double> evals, evecs;
+        symmetric_eigen_small(3, a, evals, evecs);
+        double lmin = evals[0], lmax = evals[0];
+        for (double ev : evals) {
+            if (!std::isfinite(ev)) {
+                error = std::string("schoenberg_interface_non_finite: ") + name + " has non-finite eigenvalue";
+                return false;
+            }
+            lmin = std::min(lmin, ev);
+            lmax = std::max(lmax, ev);
+        }
+        if (lmin < -1e-12 * std::max(1.0, lmax)) {
+            error = std::string("schoenberg_interface_indefinite: ") + name + " must be symmetric positive-semidefinite";
+            return false;
+        }
+        if (require_positive && !(lmax > 0.0)) {
+            error = std::string("schoenberg_interface_non_positive: ") + name + " must have positive stiffness";
+            return false;
+        }
+        return true;
+    };
+
+    bool k_nonzero = false;
+    bool d_nonzero = false;
+    if (!check_psd(out_spec.k_lab_pa_per_m, true, "K_if", k_nonzero) ||
+        !check_psd(out_spec.d_lab_pa_s_per_m, false, "D_if", d_nonzero)) {
+        return false;
+    }
+    out_spec.has_damping = d_nonzero;
+    return true;
+}
+
 bool MechanicalSubMeshSpace::build_from_parent(
     const FemMeshRuntimeState &parent_state,
     const std::vector<uint32_t> &mech_region_markers,
     const std::set<uint32_t> &fm_region_markers,
     int displacement_fe_order,
-    std::string &error)
+    std::string &error,
+    const std::vector<SchoenbergInterfaceSpec> &interfaces)
 {
     error.clear();
 #if !FULLMAG_HAS_MFEM_STACK
@@ -341,6 +479,7 @@ bool MechanicalSubMeshSpace::build_from_parent(
     (void)mech_region_markers;
     (void)fm_region_markers;
     (void)displacement_fe_order;
+    (void)interfaces;
     error = "MechanicalSubMeshSpace requires MFEM stack";
     return false;
 #else
@@ -521,11 +660,12 @@ bool MechanicalSubMeshSpace::build_from_parent(
     }
 
     owned_parent_mesh = std::move(parent);
-    submesh = std::make_unique<mfem::SubMesh>(
+    auto base_submesh = std::make_unique<mfem::SubMesh>(
         mfem::SubMesh::CreateFromDomain(*owned_parent_mesh, domain_attrs));
 
-    n_mech_vertices = static_cast<uint32_t>(submesh->GetNV());
-    n_mech_elements = static_cast<uint32_t>(submesh->GetNE());
+    unsplit_mech_vertex_count = static_cast<uint32_t>(base_submesh->GetNV());
+    n_mech_vertices = unsplit_mech_vertex_count;
+    n_mech_elements = static_cast<uint32_t>(base_submesh->GetNE());
 
     if (n_mech_elements != static_cast<uint32_t>(expected_mech_elements)) {
         error = "MechanicalSubMeshSpace: SubMesh element count disagrees with mechanical region mask";
@@ -537,9 +677,9 @@ bool MechanicalSubMeshSpace::build_from_parent(
     mech_elem_to_parent.resize(n_mech_elements, 0u);
     parent_elem_to_mech.assign(n_parent_elements, -1);
 
-    const mfem::Array<int> &parent_elem_map = submesh->GetParentElementIDMap();
-    for (int e = 0; e < submesh->GetNE(); ++e) {
-        if (submesh->GetElementGeometry(e) == mfem::Geometry::PYRAMID) {
+    const mfem::Array<int> &parent_elem_map = base_submesh->GetParentElementIDMap();
+    for (int e = 0; e < base_submesh->GetNE(); ++e) {
+        if (base_submesh->GetElementGeometry(e) == mfem::Geometry::PYRAMID) {
             ++mech_pyramid5_count;
         }
         const int pe = parent_elem_map[e];
@@ -556,12 +696,9 @@ bool MechanicalSubMeshSpace::build_from_parent(
     }
 
     mech_air_only_vertex_count = 0u;
-    mech_vertex_to_parent.resize(n_mech_vertices, 0u);
-    parent_vertex_to_mech.assign(n_parent_vertices, -1);
-    fm_vertex_to_mech.assign(n_parent_vertices, -1);
-
-    const mfem::Array<int> &parent_vert_map = submesh->GetParentVertexIDMap();
-    for (int v = 0; v < submesh->GetNV(); ++v) {
+    std::vector<uint32_t> base_vert_to_parent(unsplit_mech_vertex_count, 0u);
+    const mfem::Array<int> &parent_vert_map = base_submesh->GetParentVertexIDMap();
+    for (int v = 0; v < base_submesh->GetNV(); ++v) {
         const int pv = parent_vert_map[v];
         if (pv < 0 || static_cast<uint32_t>(pv) >= n_parent_vertices) {
             error = "MechanicalSubMeshSpace: invalid parent vertex index from SubMesh";
@@ -571,15 +708,471 @@ bool MechanicalSubMeshSpace::build_from_parent(
         if (parent_vertex_in_mech[pvu] == 0u) {
             ++mech_air_only_vertex_count;
         }
-        mech_vertex_to_parent[static_cast<size_t>(v)] = pvu;
-        parent_vertex_to_mech[pvu] = v;
-        if (parent_vertex_in_fm[pvu] != 0u) {
-            fm_vertex_to_mech[pvu] = v;
-        }
+        base_vert_to_parent[static_cast<size_t>(v)] = pvu;
     }
     if (mech_air_only_vertex_count != 0u) {
         error = "MechanicalSubMeshSpace: mechanical SubMesh contains air-only vertices";
         return false;
+    }
+
+    schoenberg_interfaces.clear();
+    schoenberg_split_facets.clear();
+    bdr_elem_is_schoenberg_interface.clear();
+    std::vector<int> bdr_elem_to_schoenberg_idx;
+
+    if (interfaces.empty()) {
+        submesh = std::move(base_submesh);
+        mech_vertex_to_parent = base_vert_to_parent;
+        parent_vertex_to_mech.assign(n_parent_vertices, -1);
+        fm_vertex_to_mech.assign(n_parent_vertices, -1);
+        for (int v = 0; v < submesh->GetNV(); ++v) {
+            const uint32_t pvu = mech_vertex_to_parent[static_cast<size_t>(v)];
+            parent_vertex_to_mech[pvu] = v;
+            if (parent_vertex_in_fm[pvu] != 0u) {
+                fm_vertex_to_mech[pvu] = v;
+            }
+        }
+        bdr_elem_is_schoenberg_interface.assign(static_cast<size_t>(submesh->GetNBE()), 0u);
+        bdr_elem_to_schoenberg_idx.assign(static_cast<size_t>(submesh->GetNBE()), -1);
+    } else {
+        // 3b. Schoenberg linear-slip interface topology splitting on Omega_mech:
+        //     Detect every shared interior facet separating cell_marker_a and cell_marker_b,
+        //     partition each vertex's incident elements into bonded-face-connected clusters,
+        //     duplicate vertices across the cut, and rebuild a conforming split mfem::Mesh
+        //     whose coincident boundary facet pairs carry cohesive K_if / D_if bilinear forms.
+        schoenberg_interfaces = interfaces;
+        const int n_faces_base = base_submesh->GetNumFaces();
+        std::vector<uint8_t> is_interface_face(static_cast<size_t>(n_faces_base), 0u);
+        std::vector<size_t> iface_match_counts(interfaces.size(), 0u);
+
+        struct RawSplitFace {
+            uint32_t iface_idx = 0u;
+            int elem_a = -1;
+            int elem_b = -1;
+            uint8_t arity = 0u;
+            std::array<int, 4> old_verts{{-1, -1, -1, -1}};
+        };
+        std::vector<RawSplitFace> raw_split_faces;
+
+        for (int f = 0; f < n_faces_base; ++f) {
+            int e1 = -1, e2 = -1;
+            base_submesh->GetFaceElements(f, &e1, &e2);
+            if (e1 < 0 || e2 < 0) {
+                continue;
+            }
+            const uint32_t a1 = static_cast<uint32_t>(base_submesh->GetAttribute(e1));
+            const uint32_t a2 = static_cast<uint32_t>(base_submesh->GetAttribute(e2));
+            if (a1 == a2) {
+                continue;
+            }
+            for (size_t idx = 0; idx < interfaces.size(); ++idx) {
+                const auto &spec = interfaces[idx];
+                int ea = -1, eb = -1;
+                if (a1 == spec.cell_marker_a && a2 == spec.cell_marker_b) {
+                    ea = e1;
+                    eb = e2;
+                } else if (a1 == spec.cell_marker_b && a2 == spec.cell_marker_a) {
+                    ea = e2;
+                    eb = e1;
+                } else {
+                    continue;
+                }
+                mfem::Array<int> fverts;
+                base_submesh->GetFaceVertices(f, fverts);
+                const uint8_t arity = static_cast<uint8_t>(fverts.Size());
+                if (arity != 3u && arity != 4u) {
+                    error = "schoenberg_interface_unsupported_facet: expected triangular or quad interior facet";
+                    return false;
+                }
+                if (spec.interface_facet_marker != 0u) {
+                    uint32_t pv[4] = {0u, 0u, 0u, 0u};
+                    for (uint8_t k = 0; k < arity; ++k) {
+                        pv[k] = base_vert_to_parent[static_cast<size_t>(fverts[k])];
+                    }
+                    const auto it_pf = parent_facet_table.find(make_mechanical_face_key(pv, arity));
+                    if (it_pf != parent_facet_table.end() &&
+                        it_pf->second.marker != spec.interface_facet_marker) {
+                        continue;
+                    }
+                }
+                RawSplitFace rsf{};
+                rsf.iface_idx = static_cast<uint32_t>(idx);
+                rsf.elem_a = ea;
+                rsf.elem_b = eb;
+                rsf.arity = arity;
+                for (uint8_t k = 0; k < arity; ++k) {
+                    rsf.old_verts[k] = fverts[k];
+                }
+                raw_split_faces.push_back(rsf);
+                is_interface_face[static_cast<size_t>(f)] = 1u;
+                ++iface_match_counts[idx];
+                break;
+            }
+        }
+
+        for (size_t idx = 0; idx < interfaces.size(); ++idx) {
+            if (iface_match_counts[idx] == 0u) {
+                error =
+                    "schoenberg_interface_no_contact_faces: Schoenberg interface " + std::to_string(idx) +
+                    " between cell markers " + std::to_string(interfaces[idx].cell_marker_a) + " and " +
+                    std::to_string(interfaces[idx].cell_marker_b) + " matched 0 shared interior facets";
+                return false;
+            }
+        }
+
+        // Build bonded-face adjacency between mechanical elements (excluding cut interface faces).
+        std::vector<std::vector<int>> bonded_adj(n_mech_elements);
+        for (int f = 0; f < n_faces_base; ++f) {
+            if (is_interface_face[static_cast<size_t>(f)] != 0u) {
+                continue;
+            }
+            int e1 = -1, e2 = -1;
+            base_submesh->GetFaceElements(f, &e1, &e2);
+            if (e1 >= 0 && e2 >= 0) {
+                bonded_adj[static_cast<size_t>(e1)].push_back(e2);
+                bonded_adj[static_cast<size_t>(e2)].push_back(e1);
+            }
+        }
+
+        std::vector<std::vector<int>> base_v_to_elems(unsplit_mech_vertex_count);
+        for (int e = 0; e < static_cast<int>(n_mech_elements); ++e) {
+            mfem::Array<int> ev;
+            base_submesh->GetElementVertices(e, ev);
+            for (int k = 0; k < ev.Size(); ++k) {
+                base_v_to_elems[static_cast<size_t>(ev[k])].push_back(e);
+            }
+        }
+
+        // Partition each vertex's star into bonded-face-connected clusters and allocate split vertex IDs.
+        std::vector<int> split_vert_to_base(unsplit_mech_vertex_count);
+        std::iota(split_vert_to_base.begin(), split_vert_to_base.end(), 0);
+        std::vector<std::unordered_map<int, int>> elem_oldv_to_newv(n_mech_elements);
+
+        std::vector<int> in_star(n_mech_elements, -1);
+        std::vector<int> visited(n_mech_elements, -1);
+        for (int v = 0; v < static_cast<int>(unsplit_mech_vertex_count); ++v) {
+            const auto &star = base_v_to_elems[static_cast<size_t>(v)];
+            if (star.empty()) {
+                continue;
+            }
+            for (int e : star) {
+                in_star[static_cast<size_t>(e)] = v;
+            }
+            std::vector<std::vector<int>> clusters;
+            for (int seed : star) {
+                if (visited[static_cast<size_t>(seed)] == v) {
+                    continue;
+                }
+                std::vector<int> cluster;
+                std::queue<int> q;
+                visited[static_cast<size_t>(seed)] = v;
+                q.push(seed);
+                while (!q.empty()) {
+                    const int cur = q.front();
+                    q.pop();
+                    cluster.push_back(cur);
+                    for (int nbr : bonded_adj[static_cast<size_t>(cur)]) {
+                        if (in_star[static_cast<size_t>(nbr)] == v &&
+                            visited[static_cast<size_t>(nbr)] != v) {
+                            visited[static_cast<size_t>(nbr)] = v;
+                            q.push(nbr);
+                        }
+                    }
+                }
+                std::sort(cluster.begin(), cluster.end());
+                clusters.push_back(std::move(cluster));
+            }
+            std::sort(clusters.begin(), clusters.end(),
+                      [](const auto &a, const auto &b) { return a.front() < b.front(); });
+            for (size_t ci = 0; ci < clusters.size(); ++ci) {
+                int assigned_v = v;
+                if (ci > 0u) {
+                    assigned_v = static_cast<int>(split_vert_to_base.size());
+                    split_vert_to_base.push_back(v);
+                }
+                for (int e : clusters[ci]) {
+                    elem_oldv_to_newv[static_cast<size_t>(e)][v] = assigned_v;
+                }
+            }
+        }
+
+        n_mech_vertices = static_cast<uint32_t>(split_vert_to_base.size());
+        const int n_orig_bdr = base_submesh->GetNBE();
+        const int n_split_bdr = 2 * static_cast<int>(raw_split_faces.size());
+        auto split_mesh = std::make_unique<mfem::Mesh>(
+            3,
+            static_cast<int>(n_mech_vertices),
+            static_cast<int>(n_mech_elements),
+            n_orig_bdr + n_split_bdr,
+            3);
+
+        for (uint32_t nv = 0; nv < n_mech_vertices; ++nv) {
+            const double *x = base_submesh->GetVertex(split_vert_to_base[nv]);
+            split_mesh->AddVertex(x);
+        }
+
+        for (int e = 0; e < static_cast<int>(n_mech_elements); ++e) {
+            mfem::Array<int> ev;
+            base_submesh->GetElementVertices(e, ev);
+            int nv_buf[8] = {};
+            for (int k = 0; k < ev.Size(); ++k) {
+                nv_buf[k] = elem_oldv_to_newv[static_cast<size_t>(e)].at(ev[k]);
+            }
+            const int attr = base_submesh->GetAttribute(e);
+            switch (base_submesh->GetElementGeometry(e)) {
+                case mfem::Geometry::TETRAHEDRON:
+                    split_mesh->AddTet(nv_buf, attr);
+                    break;
+                case mfem::Geometry::PRISM:
+                    split_mesh->AddWedge(nv_buf, attr);
+                    break;
+                case mfem::Geometry::CUBE:
+                    split_mesh->AddHex(nv_buf, attr);
+                    break;
+                default:
+                    error = "MechanicalSubMeshSpace: unsupported element geometry during Schoenberg interface split";
+                    return false;
+            }
+        }
+
+        int max_bdr_attr = 1;
+        for (int be = 0; be < n_orig_bdr; ++be) {
+            const int fidx = base_submesh->GetBdrElementFaceIndex(be);
+            int e1 = -1, e2 = -1;
+            base_submesh->GetFaceElements(fidx, &e1, &e2);
+            const int owner_e = (e1 >= 0) ? e1 : e2;
+            if (owner_e < 0) {
+                error = "MechanicalSubMeshSpace: exterior boundary element missing owning element during split";
+                return false;
+            }
+            mfem::Array<int> bverts;
+            base_submesh->GetBdrElementVertices(be, bverts);
+            int nbv[4] = {};
+            for (int k = 0; k < bverts.Size(); ++k) {
+                nbv[k] = elem_oldv_to_newv[static_cast<size_t>(owner_e)].at(bverts[k]);
+            }
+            const int battr = std::max(1, base_submesh->GetBdrAttribute(be));
+            max_bdr_attr = std::max(max_bdr_attr, battr);
+            if (bverts.Size() == 3) {
+                split_mesh->AddBdrTriangle(nbv, battr);
+            } else if (bverts.Size() == 4) {
+                split_mesh->AddBdrQuad(nbv, battr);
+            } else {
+                error = "MechanicalSubMeshSpace: unsupported boundary facet arity during Schoenberg split";
+                return false;
+            }
+        }
+
+        struct ExpectedSplitBdr {
+            uint32_t iface_idx = 0u;
+            int elem_a = -1;
+            int elem_b = -1;
+            uint8_t arity = 0u;
+            std::array<int, 4> va{{-1, -1, -1, -1}};
+            std::array<int, 4> vb{{-1, -1, -1, -1}};
+        };
+        std::vector<ExpectedSplitBdr> expected_splits;
+        expected_splits.reserve(raw_split_faces.size());
+        const int schoenberg_bdr_attr_base = max_bdr_attr + 1000;
+
+        for (const auto &rsf : raw_split_faces) {
+            ExpectedSplitBdr es{};
+            es.iface_idx = rsf.iface_idx;
+            es.elem_a = rsf.elem_a;
+            es.elem_b = rsf.elem_b;
+            es.arity = rsf.arity;
+            bool any_diff = false;
+            for (uint8_t k = 0; k < rsf.arity; ++k) {
+                es.va[k] = elem_oldv_to_newv[static_cast<size_t>(rsf.elem_a)].at(rsf.old_verts[k]);
+                es.vb[k] = elem_oldv_to_newv[static_cast<size_t>(rsf.elem_b)].at(rsf.old_verts[k]);
+                if (es.va[k] != es.vb[k]) {
+                    any_diff = true;
+                }
+            }
+            if (!any_diff) {
+                error =
+                    "schoenberg_interface_unsplit_facet: interface facet between elements " +
+                    std::to_string(rsf.elem_a) + " and " + std::to_string(rsf.elem_b) +
+                    " could not be decoupled due to bonded perimeter loop";
+                return false;
+            }
+            const int battr = schoenberg_bdr_attr_base + static_cast<int>(rsf.iface_idx);
+            if (rsf.arity == 3u) {
+                split_mesh->AddBdrTriangle(es.va.data(), battr);
+                split_mesh->AddBdrTriangle(es.vb.data(), battr);
+            } else {
+                split_mesh->AddBdrQuad(es.va.data(), battr);
+                split_mesh->AddBdrQuad(es.vb.data(), battr);
+            }
+            expected_splits.push_back(es);
+        }
+
+        split_mesh->FinalizeMesh(1, true);
+
+        // Build vertex-to-parent maps on split mesh (ensuring fm_vertex_to_mech points to an FM-side vertex).
+        mech_vertex_to_parent.resize(n_mech_vertices, 0u);
+        parent_vertex_to_mech.assign(n_parent_vertices, -1);
+        fm_vertex_to_mech.assign(n_parent_vertices, -1);
+        for (uint32_t nv = 0; nv < n_mech_vertices; ++nv) {
+            const uint32_t pvu = base_vert_to_parent[static_cast<size_t>(split_vert_to_base[nv])];
+            mech_vertex_to_parent[nv] = pvu;
+            if (parent_vertex_to_mech[pvu] < 0) {
+                parent_vertex_to_mech[pvu] = static_cast<int32_t>(nv);
+            }
+        }
+        for (int e = 0; e < split_mesh->GetNE(); ++e) {
+            const uint32_t marker = static_cast<uint32_t>(split_mesh->GetAttribute(e));
+            const bool is_fm = fm_region_markers.empty()
+                ? (marker != 0u)
+                : (fm_region_markers.find(marker) != fm_region_markers.end());
+            if (!is_fm) {
+                continue;
+            }
+            mfem::Array<int> ev;
+            split_mesh->GetElementVertices(e, ev);
+            for (int k = 0; k < ev.Size(); ++k) {
+                const int mv = ev[k];
+                const uint32_t pvu = mech_vertex_to_parent[static_cast<size_t>(mv)];
+                if (parent_vertex_in_fm[pvu] != 0u && fm_vertex_to_mech[pvu] < 0) {
+                    fm_vertex_to_mech[pvu] = mv;
+                }
+            }
+        }
+
+        // Index finalized boundary elements by (owner_elem, sorted submesh vertex key) to pair A/B exactly.
+        struct SplitBdrLookupKey {
+            int owner_elem = -1;
+            MechanicalFaceKey face_key{};
+            bool operator==(const SplitBdrLookupKey &o) const noexcept {
+                return owner_elem == o.owner_elem && face_key == o.face_key;
+            }
+        };
+        struct SplitBdrLookupHash {
+            size_t operator()(const SplitBdrLookupKey &k) const noexcept {
+                const size_t h1 = std::hash<int>{}(k.owner_elem);
+                const size_t h2 = MechanicalFaceKeyHash{}(k.face_key);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            }
+        };
+        std::unordered_map<SplitBdrLookupKey, int, SplitBdrLookupHash> split_bdr_map;
+        split_bdr_map.reserve(static_cast<size_t>(split_mesh->GetNBE()) * 2u);
+        for (int be = 0; be < split_mesh->GetNBE(); ++be) {
+            const int fidx = split_mesh->GetBdrElementFaceIndex(be);
+            int e1 = -1, e2 = -1;
+            split_mesh->GetFaceElements(fidx, &e1, &e2);
+            const int owner_e = (e1 >= 0) ? e1 : e2;
+            mfem::Array<int> bverts;
+            split_mesh->GetBdrElementVertices(be, bverts);
+            const uint8_t arity = static_cast<uint8_t>(bverts.Size());
+            if (owner_e < 0 || (arity != 3u && arity != 4u)) {
+                continue;
+            }
+            uint32_t sv[4] = {0u, 0u, 0u, 0u};
+            for (uint8_t k = 0; k < arity; ++k) {
+                sv[k] = static_cast<uint32_t>(bverts[k]);
+            }
+            split_bdr_map[{owner_e, make_mechanical_face_key(sv, arity)}] = be;
+        }
+
+        bdr_elem_is_schoenberg_interface.assign(static_cast<size_t>(split_mesh->GetNBE()), 0u);
+        bdr_elem_to_schoenberg_idx.assign(static_cast<size_t>(split_mesh->GetNBE()), -1);
+        schoenberg_split_facets.reserve(expected_splits.size());
+
+        for (const auto &es : expected_splits) {
+            uint32_t key_a_v[4] = {0u, 0u, 0u, 0u};
+            uint32_t key_b_v[4] = {0u, 0u, 0u, 0u};
+            for (uint8_t k = 0; k < es.arity; ++k) {
+                key_a_v[k] = static_cast<uint32_t>(es.va[k]);
+                key_b_v[k] = static_cast<uint32_t>(es.vb[k]);
+            }
+            const auto it_a = split_bdr_map.find({es.elem_a, make_mechanical_face_key(key_a_v, es.arity)});
+            const auto it_b = split_bdr_map.find({es.elem_b, make_mechanical_face_key(key_b_v, es.arity)});
+            if (it_a == split_bdr_map.end() || it_b == split_bdr_map.end() ||
+                it_a->second == it_b->second) {
+                error = "MechanicalSubMeshSpace: failed to locate split Schoenberg boundary facet pair after FinalizeMesh";
+                return false;
+            }
+            const int be_a = it_a->second;
+            const int be_b = it_b->second;
+
+            mfem::Array<int> bva, bvb;
+            split_mesh->GetBdrElementVertices(be_a, bva);
+            split_mesh->GetBdrElementVertices(be_b, bvb);
+            if (bva.Size() != es.arity || bvb.Size() != es.arity) {
+                error = "MechanicalSubMeshSpace: split Schoenberg facet arity mismatch";
+                return false;
+            }
+
+            SchoenbergSplitFacet sf{};
+            sf.interface_index = es.iface_idx;
+            sf.elem_a = es.elem_a;
+            sf.elem_b = es.elem_b;
+            sf.bdr_elem_a = be_a;
+            sf.bdr_elem_b = be_b;
+            sf.arity = es.arity;
+            for (uint8_t k = 0; k < es.arity; ++k) {
+                sf.verts_a[k] = bva[k];
+                sf.verts_b[k] = bvb[k];
+            }
+            std::array<bool, 4> used_b{{false, false, false, false}};
+            for (uint8_t k = 0; k < es.arity; ++k) {
+                const uint32_t pva = mech_vertex_to_parent[static_cast<size_t>(bva[k])];
+                int match_m = -1;
+                for (uint8_t m = 0; m < es.arity; ++m) {
+                    if (!used_b[m] && mech_vertex_to_parent[static_cast<size_t>(bvb[m])] == pva) {
+                        match_m = static_cast<int>(m);
+                        used_b[m] = true;
+                        break;
+                    }
+                }
+                if (match_m < 0) {
+                    error = "MechanicalSubMeshSpace: failed to pair split Schoenberg facet vertices across interface";
+                    return false;
+                }
+                sf.perm_a_to_b[k] = match_m;
+            }
+
+            // Compute facet area and outward normal from elem_a toward elem_b.
+            std::vector<Vec3> pts(es.arity);
+            for (uint8_t k = 0; k < es.arity; ++k) {
+                const double *x = split_mesh->GetVertex(bva[k]);
+                pts[k] = {x[0], x[1], x[2]};
+            }
+            double area = 0.0;
+            Vec3 vec_area{0.0, 0.0, 0.0};
+            Vec3 fcent{0.0, 0.0, 0.0};
+            for (uint8_t k = 0; k < es.arity; ++k) {
+                for (int c = 0; c < 3; ++c) fcent[c] += pts[k][c] / static_cast<double>(es.arity);
+            }
+            for (uint8_t k = 1; k + 1u < es.arity; ++k) {
+                const Vec3 cr = cross3(sub3(pts[k], pts[0]), sub3(pts[k + 1u], pts[0]));
+                area += 0.5 * norm3(cr);
+                for (int c = 0; c < 3; ++c) vec_area[c] += 0.5 * cr[c];
+            }
+            sf.area_m2 = area;
+            const double vn = norm3(vec_area);
+            Vec3 n_ab = (vn > 0.0) ? Vec3{vec_area[0] / vn, vec_area[1] / vn, vec_area[2] / vn}
+                                   : interfaces[es.iface_idx].normal_lab;
+            mfem::Array<int> eva;
+            split_mesh->GetElementVertices(es.elem_a, eva);
+            Vec3 ca{0.0, 0.0, 0.0};
+            for (int k = 0; k < eva.Size(); ++k) {
+                const double *x = split_mesh->GetVertex(eva[k]);
+                for (int c = 0; c < 3; ++c) ca[c] += x[c] / static_cast<double>(eva.Size());
+            }
+            if (dot3(n_ab, sub3(ca, fcent)) > 0.0) {
+                n_ab = {-n_ab[0], -n_ab[1], -n_ab[2]};
+            }
+            sf.normal_a_to_b = n_ab;
+
+            bdr_elem_is_schoenberg_interface[static_cast<size_t>(be_a)] = 1u;
+            bdr_elem_is_schoenberg_interface[static_cast<size_t>(be_b)] = 1u;
+            bdr_elem_to_schoenberg_idx[static_cast<size_t>(be_a)] = static_cast<int>(es.iface_idx);
+            bdr_elem_to_schoenberg_idx[static_cast<size_t>(be_b)] = static_cast<int>(es.iface_idx);
+            schoenberg_split_facets.push_back(sf);
+        }
+
+        submesh = std::move(split_mesh);
     }
 
     // Verify bijection completeness on every mechanical & FM parent vertex.
@@ -657,16 +1250,21 @@ bool MechanicalSubMeshSpace::build_from_parent(
         }
         const MechanicalFaceKey fk = make_mechanical_face_key(parent_verts, arity);
 
+        const bool is_schoenberg =
+            (static_cast<size_t>(be) < bdr_elem_is_schoenberg_interface.size() &&
+             bdr_elem_is_schoenberg_interface[static_cast<size_t>(be)] != 0u);
         int bdr_attr = submesh->GetBdrAttribute(be);
         bool from_interface = false;
         bool matched_parent = false;
-        auto it = parent_facet_table.find(fk);
-        if (it != parent_facet_table.end()) {
-            matched_parent = true;
-            bdr_attr = static_cast<int>(it->second.marker);
-            from_interface = (it->second.role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE);
-            if (from_interface) {
-                ++reconstructed_interface_face_count;
+        if (!is_schoenberg) {
+            auto it = parent_facet_table.find(fk);
+            if (it != parent_facet_table.end()) {
+                matched_parent = true;
+                bdr_attr = static_cast<int>(it->second.marker);
+                from_interface = (it->second.role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE);
+                if (from_interface) {
+                    ++reconstructed_interface_face_count;
+                }
             }
         }
         if (bdr_attr <= 0) {
@@ -741,6 +1339,11 @@ bool MechanicalSubMeshSpace::build_from_parent(
         info.reconstructed_bdr_attr = bdr_attr;
         info.from_parent_material_interface = from_interface;
         info.matched_parent_facet = matched_parent;
+        info.is_schoenberg_interface = is_schoenberg;
+        info.schoenberg_interface_index =
+            (static_cast<size_t>(be) < bdr_elem_to_schoenberg_idx.size())
+                ? bdr_elem_to_schoenberg_idx[static_cast<size_t>(be)]
+                : -1;
         info.parent_face_key = fk;
         info.submesh_vertices.resize(arity);
         for (uint8_t k = 0; k < arity; ++k) {
@@ -750,28 +1353,30 @@ bool MechanicalSubMeshSpace::build_from_parent(
         info.outward_normal = normal;
         info.area_m2 = total_area;
 
-        const Vec3 &rmin = region_bbox_min[region_marker];
-        const Vec3 &rmax = region_bbox_max[region_marker];
-        for (int f = 0; f < 6; ++f) {
-            if (dot3(normal, kCardinalNormals[f]) <= 0.9) {
-                continue;
-            }
-            const int axis = f / 2;
-            const bool is_max = (f % 2) == 1;
-            const double g_target = is_max ? mech_bbox_max[axis] : mech_bbox_min[axis];
-            const double r_target = is_max ? rmax[axis] : rmin[axis];
-            bool all_g = true;
-            bool all_r = true;
-            for (const Vec3 &p : pts) {
-                if (std::abs(p[axis] - g_target) > face_tol) {
-                    all_g = false;
+        if (!is_schoenberg) {
+            const Vec3 &rmin = region_bbox_min[region_marker];
+            const Vec3 &rmax = region_bbox_max[region_marker];
+            for (int f = 0; f < 6; ++f) {
+                if (dot3(normal, kCardinalNormals[f]) <= 0.9) {
+                    continue;
                 }
-                if (std::abs(p[axis] - r_target) > face_tol) {
-                    all_r = false;
+                const int axis = f / 2;
+                const bool is_max = (f % 2) == 1;
+                const double g_target = is_max ? mech_bbox_max[axis] : mech_bbox_min[axis];
+                const double r_target = is_max ? rmax[axis] : rmin[axis];
+                bool all_g = true;
+                bool all_r = true;
+                for (const Vec3 &p : pts) {
+                    if (std::abs(p[axis] - g_target) > face_tol) {
+                        all_g = false;
+                    }
+                    if (std::abs(p[axis] - r_target) > face_tol) {
+                        all_r = false;
+                    }
                 }
+                info.global_face_mask[static_cast<size_t>(f)] = all_g;
+                info.region_face_mask[static_cast<size_t>(f)] = all_r;
             }
-            info.global_face_mask[static_cast<size_t>(f)] = all_g;
-            info.region_face_mask[static_cast<size_t>(f)] = all_r;
         }
         boundary_facets.push_back(std::move(info));
     }
@@ -821,6 +1426,14 @@ bool MechanicalSubMeshSpace::build_from_parent(
         submesh->GetFaceElements(face, &left, &right);
         if (left >= 0 && right >= 0) face_parent[face_root(right)] = face_root(left);
     }
+    std::vector<std::vector<int>> schoenberg_elem_adj(n_mech_elements);
+    for (const auto &sf : schoenberg_split_facets) {
+        if (sf.elem_a >= 0 && sf.elem_b >= 0) {
+            face_parent[face_root(sf.elem_b)] = face_root(sf.elem_a);
+            schoenberg_elem_adj[static_cast<size_t>(sf.elem_a)].push_back(sf.elem_b);
+            schoenberg_elem_adj[static_cast<size_t>(sf.elem_b)].push_back(sf.elem_a);
+        }
+    }
     quasistatic_contact_parent_vertex = -1;
     for (size_t v = 0; v < vert_to_elems.size(); ++v) {
         const auto &adjacent = vert_to_elems[v];
@@ -857,6 +1470,12 @@ bool MechanicalSubMeshSpace::build_from_parent(
                         elem_to_component[static_cast<size_t>(nbr)] = next_comp_id;
                         q.push(nbr);
                     }
+                }
+            }
+            for (int nbr : schoenberg_elem_adj[static_cast<size_t>(cur)]) {
+                if (elem_to_component[static_cast<size_t>(nbr)] == std::numeric_limits<uint32_t>::max()) {
+                    elem_to_component[static_cast<size_t>(nbr)] = next_comp_id;
+                    q.push(nbr);
                 }
             }
         }
@@ -920,7 +1539,7 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
     for (size_t i = 0; i < nf; ++i) {
         const auto &fa = boundary_facets[i];
         const auto &ga = geoms[i];
-        if (fa.area_m2 <= 0.0) {
+        if (fa.area_m2 <= 0.0 || fa.is_schoenberg_interface) {
             continue;
         }
         // Build orthonormal tangent basis (u_axis, v_axis) in plane of facet A.
@@ -939,7 +1558,7 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
         for (size_t j : candidates) {
             const auto &fb = boundary_facets[j];
             const auto &gb = geoms[j];
-            if (fb.area_m2 <= 0.0) {
+            if (fb.area_m2 <= 0.0 || fb.is_schoenberg_interface) {
                 continue;
             }
             // Must have nearly opposite outward normals (two exterior solid faces pressing against each other).
@@ -995,6 +1614,9 @@ std::vector<int> MechanicalSubMeshSpace::match_boundary_facets(
     std::vector<int> matched;
     const bool select_all = (face_selector_mask & (1u << 6u)) != 0u;
     for (const auto &bf : boundary_facets) {
+        if (bf.is_schoenberg_interface) {
+            continue;
+        }
         if (region_marker != 0u && bf.region_marker != region_marker) {
             continue;
         }
@@ -1014,6 +1636,120 @@ std::vector<int> MechanicalSubMeshSpace::match_boundary_facets(
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+
+bool MechanicalSubMeshSpace::map_schoenberg_facet_ip(
+    const SchoenbergSplitFacet &sf,
+    const mfem::IntegrationPoint &ip_a,
+    mfem::IntegrationPoint &out_ip_b) noexcept
+{
+    out_ip_b = ip_a;
+    if (sf.arity == 3u) {
+        static constexpr double kTriRef[3][2] = {{0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}};
+        const double l[3] = {1.0 - ip_a.x - ip_a.y, ip_a.x, ip_a.y};
+        double xb = 0.0, yb = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const int m = sf.perm_a_to_b[static_cast<size_t>(k)];
+            if (m < 0 || m >= 3) return false;
+            xb += l[k] * kTriRef[m][0];
+            yb += l[k] * kTriRef[m][1];
+        }
+        out_ip_b.x = xb;
+        out_ip_b.y = yb;
+        out_ip_b.z = 0.0;
+        out_ip_b.weight = ip_a.weight;
+        return true;
+    }
+    if (sf.arity == 4u) {
+        static constexpr double kQuadRef[4][2] = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+        const double x = ip_a.x;
+        const double y = ip_a.y;
+        const double l[4] = {(1.0 - x) * (1.0 - y), x * (1.0 - y), x * y, (1.0 - x) * y};
+        double xb = 0.0, yb = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const int m = sf.perm_a_to_b[static_cast<size_t>(k)];
+            if (m < 0 || m >= 4) return false;
+            xb += l[k] * kQuadRef[m][0];
+            yb += l[k] * kQuadRef[m][1];
+        }
+        out_ip_b.x = xb;
+        out_ip_b.y = yb;
+        out_ip_b.z = 0.0;
+        out_ip_b.weight = ip_a.weight;
+        return true;
+    }
+    return false;
+}
+
+uint64_t MechanicalSubMeshSpace::count_split_interface_vdofs(
+    const mfem::FiniteElementSpace &u_fespace) const
+{
+    if (!submesh || schoenberg_split_facets.empty()) {
+        return 0ull;
+    }
+    const int n_scalar = u_fespace.GetNDofs();
+    mfem::GridFunction node_coords(const_cast<mfem::FiniteElementSpace *>(&u_fespace));
+    if (submesh->GetNodes() != nullptr) {
+        submesh->GetNodes(node_coords);
+    } else {
+        mfem::VectorFunctionCoefficient id_coeff(3, [](const mfem::Vector &x, mfem::Vector &y) {
+            y = x;
+        });
+        node_coords.ProjectCoefficient(id_coeff);
+    }
+    const double diag = norm3(sub3(mech_bbox_max, mech_bbox_min));
+    const double tol = (std::isfinite(diag) && diag > 0.0) ? std::max(diag * 1e-9, 1e-16) : 1e-12;
+    const double inv_tol = 1.0 / tol;
+
+    std::unordered_set<int> iface_sdofs;
+    for (const auto &sf : schoenberg_split_facets) {
+        mfem::Array<int> da, db;
+        u_fespace.GetBdrElementDofs(sf.bdr_elem_a, da);
+        u_fespace.GetBdrElementDofs(sf.bdr_elem_b, db);
+        for (int k = 0; k < da.Size(); ++k) {
+            const int s = (da[k] >= 0) ? da[k] : (-1 - da[k]);
+            if (s >= 0 && s < n_scalar) iface_sdofs.insert(s);
+        }
+        for (int k = 0; k < db.Size(); ++k) {
+            const int s = (db[k] >= 0) ? db[k] : (-1 - db[k]);
+            if (s >= 0 && s < n_scalar) iface_sdofs.insert(s);
+        }
+    }
+
+    struct QPosKey {
+        int64_t x, y, z;
+        bool operator==(const QPosKey &o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+    };
+    struct QPosHash {
+        size_t operator()(const QPosKey &k) const noexcept {
+            uint64_t h = 1469598103934665603ull;
+            for (int64_t v : {k.x, k.y, k.z}) {
+                h ^= static_cast<uint64_t>(v);
+                h *= 1099511628211ull;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<QPosKey, uint32_t, QPosHash> pos_mult;
+    pos_mult.reserve(iface_sdofs.size() * 2u);
+    for (int s : iface_sdofs) {
+        const double px = node_coords(u_fespace.DofToVDof(s, 0));
+        const double py = node_coords(u_fespace.DofToVDof(s, 1));
+        const double pz = node_coords(u_fespace.DofToVDof(s, 2));
+        const QPosKey key{
+            static_cast<int64_t>(std::llround(px * inv_tol)),
+            static_cast<int64_t>(std::llround(py * inv_tol)),
+            static_cast<int64_t>(std::llround(pz * inv_tol)),
+        };
+        ++pos_mult[key];
+    }
+    uint64_t dup_scalar = 0ull;
+    for (const auto &kv : pos_mult) {
+        if (kv.second > 1u) {
+            dup_scalar += static_cast<uint64_t>(kv.second - 1u);
+        }
+    }
+    return 3ull * dup_scalar;
+}
 
 bool MechanicalSubMeshSpace::resolve_boundary_conditions(
     const mfem::FiniteElementSpace &u_fespace,

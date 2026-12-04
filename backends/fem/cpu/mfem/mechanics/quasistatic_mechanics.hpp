@@ -83,6 +83,13 @@ void project_vector_oblique_rollers(
     const NodalRotationConstraintPlan &plan,
     mfem::Vector &in_out_v_lab);
 
+struct NonlinearMechanicsConfig {
+    uint32_t max_iterations = 25u;
+    uint32_t load_steps = 1u;
+    double rtol = 1.0e-10;
+    double atol = 1.0e-12;
+};
+
 struct QuasistaticSolveDiagnostics {
     double relative_residual = 0.0;
     double pressure_residual_rel = 0.0;
@@ -94,7 +101,28 @@ struct QuasistaticSolveDiagnostics {
     double e_mel_j = 0.0;
     bool converged = false;
     std::string resolved_linear_solver;
+    // v2.2 finite-strain & Schoenberg telemetry:
+    uint32_t newton_iterations = 0u;
+    double newton_rel_residual = 0.0;
+    double interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 };
+
+/// Symmetric linear solver supporting both SPD (allow_indefinite == false) and symmetric indefinite
+/// (allow_indefinite == true: MKL PARDISO mtype=-2, MUMPS SymmetricIndefinite, dense LU, or HyprePCG).
+bool solve_cpu_symmetric_linear_system(
+    const mfem::SparseMatrix &a_mat,
+    const mfem::Vector &rhs,
+    const std::vector<int> &ess_dofs,
+    const std::vector<double> &ess_vals,
+    const FemMechanicalSolverPolicy &policy,
+    const mfem::FiniteElementSpace *u_fespace_for_amg,
+    bool allow_indefinite,
+    mfem::Vector &out_x,
+    double &out_rel_residual,
+    int &out_iterations,
+    std::string &error);
 
 /// Reusable baseline CPU SPD linear solver (HyprePCG + HypreBoomerAMG SetElasticityOptions
 /// on MPI_COMM_SELF, or exact dense/banded Cholesky/LDL^T direct solve for small-to-medium systems).
@@ -179,8 +207,19 @@ public:
     const MechanicalSubMeshSpace *mesh_space() const noexcept { return mesh_space_; }
     const std::string &resolved_linear_solver() const noexcept { return resolved_solver_label_; }
     const mfem::Vector &last_pressure() const noexcept { return last_p_mech_; }
+    void set_nonlinear_config(const NonlinearMechanicsConfig &cfg) noexcept { nonlinear_cfg_ = cfg; }
+    const NonlinearMechanicsConfig &nonlinear_config() const noexcept { return nonlinear_cfg_; }
 
 private:
+    bool solve_for_load_green_lagrange(
+        const mfem::Vector &f_total,
+        const mfem::SparseMatrix *k_rot_opt,
+        const NodalRotationConstraintPlan &roller_plan,
+        const std::vector<uint8_t> &ess_mask,
+        mfem::Vector &out_u_mech,
+        QuasistaticSolveDiagnostics &out_diag,
+        std::string &error);
+
     bool solve_for_load_taylor_hood(
         const mfem::Vector &f_total,
         const mfem::SparseMatrix *k_rot_opt,
@@ -211,6 +250,7 @@ private:
     double cached_alpha_p_ = 1.0;
     mfem::Vector last_p_mech_;
     std::string resolved_solver_label_;
+    NonlinearMechanicsConfig nonlinear_cfg_{};
 };
 
 #endif // FULLMAG_HAS_MFEM_STACK

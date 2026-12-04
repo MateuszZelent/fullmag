@@ -501,6 +501,123 @@ struct CpuMechanicalSnapshot {
     std::vector<double> cell_sigma_edh;
     std::vector<double> cell_pressure;
     bool cell_pressure_valid = false;
+    /* Track B2 (v2.2) snapshot state */
+    std::vector<double> v22_u_split_plus;
+    std::vector<double> v22_v_split_plus;
+    std::vector<double> v22_f_split_plus;
+    std::vector<double> v22_hht_a_split_plus;
+    std::vector<double> v22_hht_ax, v22_hht_ay, v22_hht_az;
+    bool v22_hht_initialized = false;
+    std::vector<double> v22_edge_slip_w;
+    std::vector<double> v22_edge_slip_w_dot;
+    std::vector<double> v22_gl_ghost_g;
+    std::vector<double> v22_gl_ghost_g_dot;
+};
+
+/* ── Track B2 (v2.2) Schoenberg Interfaces & Green-Lagrange Finite Strain ── */
+struct CpuSchoenbergInterface {
+    uint32_t material_id_a = 0;
+    uint32_t material_id_b = 0;
+    uint32_t axis = UINT32_MAX; /* 0=x, 1=y, 2=z, UINT32_MAX=any */
+    double normal_lab[3]{};
+    double tangent1_lab[3]{};
+    double tangent2_lab[3]{};
+    double k_principal[3]{};
+    double d_principal[3]{};
+    double k_lab[3][3]{};
+    double d_lab[3][3]{};
+    bool has_offdiag_k = false;
+    bool has_damping = false;
+};
+
+struct CpuSchoenbergFaceSplit {
+    uint8_t axis = 0;
+    uint32_t face_idx = 0;
+    int32_t c_minus = -1;
+    int32_t c_plus = -1;
+    uint32_t iface_idx = 0;
+    double area = 0.0;
+    double h_axis = 0.0;
+    double mass_minus = 0.0;
+    double mass_plus = 0.0;
+    double cv_half = 0.0;
+    double rayleigh_minus = 0.0;
+    double rayleigh_plus = 0.0;
+    double thermal_minus = 0.0;
+    double thermal_plus = 0.0;
+    double abl_plus = 0.0;
+    double static_force_half = 0.0;
+    double k_nn = 0.0;
+    double d_nn = 0.0;
+    uint8_t tan_axes[2]{0, 1};
+    uint32_t tan_slip_edges[2][2]{{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}};
+    uint8_t tan_slip_counts[2]{0, 0};
+};
+
+struct CpuSchoenbergEdgeSlip {
+    uint8_t family = 0;
+    uint32_t edge_idx = 0;
+    uint32_t iface_idx = 0;
+    uint8_t normal_axis = 0;
+    uint8_t slip_axis = 0;
+    bool normal_is_q = false;
+    double area_e = 0.0;
+    double h_axis = 0.0;
+    double c_harm = 0.0;
+    double eta_harm = 0.0;
+    double k_slip = 0.0;
+    double d_slip = 0.0;
+    double c_eff_series = 0.0;
+    uint32_t norm_split_m = UINT32_MAX;
+    uint32_t norm_split_p = UINT32_MAX;
+    uint32_t adj_splits[2]{UINT32_MAX, UINT32_MAX};
+    uint8_t adj_split_count = 0;
+};
+
+struct CpuV22State {
+    bool has_v22 = false;
+    bool has_schoenberg = false;
+    bool has_green_lagrange = false;
+    bool has_offdiag_interface = false;
+    bool has_interface_damping = false;
+    uint32_t kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
+    uint32_t newton_max_iterations = 25u;
+    uint32_t load_steps = 1u;
+    double newton_rtol = 1.0e-10;
+    double newton_atol = 1.0e-12;
+    /* 1-based material arrays matching ws.materials */
+    std::vector<uint32_t> mat_kinematics;
+    std::vector<uint32_t> mat_constitutive;
+    std::vector<CpuSchoenbergInterface> interfaces;
+    std::vector<CpuSchoenbergFaceSplit> split_faces;
+    std::vector<uint32_t> face_to_split[3];
+    std::vector<CpuSchoenbergEdgeSlip> slip_edges;
+    std::vector<uint32_t> edge_to_slip[3];
+
+    /* Dynamic / nonlinear state */
+    std::vector<double> u_split_plus;
+    std::vector<double> v_split_plus;
+    std::vector<double> f_split_plus;
+    std::vector<double> hht_a_split_plus;
+    std::vector<double> hht_ax, hht_ay, hht_az;
+    bool hht_initialized = false;
+    std::vector<double> edge_slip_w;
+    std::vector<double> edge_slip_w_dot;
+    std::vector<double> gl_ghost_g;
+    std::vector<double> gl_ghost_g_dot;
+
+    /* Reconstructed cell fields for C ABI IDs 14/15/16 */
+    std::vector<double> cell_gl_strain_voigt; /* 6 * n_cells */
+    std::vector<double> cell_pk2_stress_voigt; /* 6 * n_cells */
+    std::vector<double> cell_pk1_stress_9; /* 9 * n_cells */
+
+    /* Telemetry matching fullmag_fdm_elastodynamics_v22_telemetry_v1 */
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    double last_newton_rel_residual = 0.0;
+    double last_interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 };
 
 /* ── Intel oneMKL PARDISO Elastic & General Sparse Direct Solver ── */
@@ -990,6 +1107,8 @@ struct CpuHpcWorkspace {
     std::unique_ptr<MpiCartesianColumnHalo> mpi_halo;
     CpuMechanicalSnapshot snapshot_slot;
     bool has_snapshot = false;
+    /* Track B2 (v2.2) Schoenberg interfaces + Green-Lagrange finite strain */
+    CpuV22State v22;
 
     /* Cached scalar observables */
     double last_e_el = 0.0;
@@ -1074,6 +1193,54 @@ bool cpu_hpc_workspace_init(
 bool cpu_hpc_set_v21_physics(
     CpuHpcWorkspace &ws,
     const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc,
+    std::string &err_out);
+
+bool cpu_hpc_set_v22(
+    CpuHpcWorkspace &ws,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 &desc,
+    std::string &err_out);
+
+bool cpu_hpc_get_v22_telemetry(
+    const CpuHpcWorkspace &ws,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 &out);
+
+bool cpu_hpc_v22_solve_quasistatic(
+    CpuHpcWorkspace &ws,
+    const double *m_mech,
+    double time_s,
+    double &out_rel_residual,
+    std::string &err_out);
+
+bool cpu_hpc_v22_verlet_substep(
+    CpuHpcWorkspace &ws,
+    const double *m_start,
+    const double *m_end,
+    double t_start,
+    double dt_sub);
+
+bool cpu_hpc_v22_implicit_hht_substep(
+    CpuHpcWorkspace &ws,
+    const double *m_start,
+    const double *m_end,
+    double t_start,
+    double dt_sub,
+    double alpha_hht = -0.05);
+
+bool cpu_hpc_v22_eval_h_mel_and_energies(
+    CpuHpcWorkspace &ws,
+    const double *m_mech,
+    double time_s,
+    double *out_h_mel_soa);
+
+bool cpu_hpc_v22_reconstruct_and_copy_field_f64(
+    const CpuHpcWorkspace &ws,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len);
+
+bool cpu_hpc_v22_run_probe(
+    const char *case_name,
+    std::string &out_json,
     std::string &err_out);
 
 bool cpu_hpc_set_dm_dt(

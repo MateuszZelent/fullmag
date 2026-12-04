@@ -1552,9 +1552,12 @@ bool elasto_solve_quasistatic(
         if (!elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream)) return false;
     }
 
-    /* 2. Solve K_h u*(m) = f_mel(m) + f_ext(t) with selected solver */
+    /* 2. Solve K_h u*(m) = f_mel(m) + f_ext(t) with selected solver (or v2.2 Newton-PCG) */
     bool ok = false;
-    if (ws->solver_resolved == FULLMAG_FDM_MECH_SOLVER_DIRECT) {
+    if (ws->v22.has_v22) {
+        const bool has_m = is_multilayer ? !ctx.multilayer_layers.empty() : (ctx.cell_count > 0u && ctx.m.x != nullptr);
+        ok = elasto_v22_solve_quasistatic_gpu(ctx, has_m ? ws->d_cell_m_mech : nullptr, time_s, stream);
+    } else if (ws->solver_resolved == FULLMAG_FDM_MECH_SOLVER_DIRECT) {
         ok = elasto_cudss_solve(ctx, ws->d_cell_m_mech, time_s, stream);
     } else if (ws->solver_resolved == FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG) {
         ok = elasto_spectral_pcg_solve(ctx, ws->d_cell_m_mech, time_s, stream);

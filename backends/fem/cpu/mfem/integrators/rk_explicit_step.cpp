@@ -1034,6 +1034,16 @@ bool context_step_explicit_rk_mfem(
             rt.elastic_residual_norm = mech_diag.linear_rel_residual;
             rt.max_pressure_residual_rel = std::max(
                 rt.max_pressure_residual_rel, mech_diag.pressure_residual_rel);
+            rt.interface_energy_j = mech_diag.interface_energy_j;
+            if (rt.green_lagrange_active) {
+                rt.last_newton_iterations = mech_diag.newton_iterations;
+                rt.total_newton_iterations += mech_diag.newton_iterations;
+                rt.last_newton_rel_residual = mech_diag.newton_rel_residual;
+                rt.min_deformation_jacobian = std::min(
+                    rt.min_deformation_jacobian, mech_diag.min_deformation_jacobian);
+                rt.max_green_lagrange_strain = std::max(
+                    rt.max_green_lagrange_strain, mech_diag.max_green_lagrange_strain);
+            }
             rt.max_pcg_iters = std::max({
                 rt.max_pcg_iters,
                 static_cast<uint32_t>(std::max(0, mech_diag.linear_iterations)),

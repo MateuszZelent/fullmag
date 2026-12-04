@@ -79,6 +79,12 @@ extern bool elasto_bind_workspace_ext_c(
 extern bool elasto_set_v21_physics_c(
     Context &ctx,
     const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc);
+extern bool elasto_set_v22_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 &desc);
+extern bool elasto_get_v22_telemetry_c(
+    const Context &ctx,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 &out_telemetry);
 extern int elasto_get_mech_checkpoint_v1_struct(
     Context &ctx,
     fullmag_fdm_mech_checkpoint_v1 *out_ckpt);
@@ -6653,6 +6659,8 @@ int validate_spectral_v22_interfaces_desc_v1(
 
 } // namespace
 
+/* ── Track B2 (v2.2) Append-Only FDM Mechanics C ABI Entrypoints ── */
+
 int fullmag_fdm_context_set_elastodynamics_v22_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_v22_desc_v1 *desc)
@@ -6662,12 +6670,30 @@ int fullmag_fdm_context_set_elastodynamics_v22_v1(
     }
     const int status = validate_v22_desc_v1(desc);
     if (status != FULLMAG_FDM_OK) {
+#if FULLMAG_HAS_CUDA
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->last_error = status == FULLMAG_FDM_ERR_ABI
+            ? "fullmag_fdm_context_set_elastodynamics_v22_v1 ABI version/size mismatch"
+            : "fullmag_fdm_context_set_elastodynamics_v22_v1 invalid v2.2 descriptor";
+#endif
         return status;
     }
-    if (desc->kinematics == FULLMAG_FDM_KINEMATICS_SMALL_STRAIN && desc->interface_count == 0u) {
-        return FULLMAG_FDM_OK;
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!elastodynamics::elasto_set_v22_c(*ctx, *desc)) {
+        if (ctx->last_error.empty()) {
+            ctx->last_error = "fullmag_fdm_context_set_elastodynamics_v22_v1 failed";
+        }
+        if (ctx->last_error.find("unsupported") != std::string::npos) {
+            return FULLMAG_FDM_ERR_UNSUPPORTED;
+        }
+        return FULLMAG_FDM_ERR_CUDA;
     }
+    context_invalidate_observables(*ctx);
+    return FULLMAG_FDM_OK;
+#else
     return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
 }
 
 int fullmag_fdm_context_get_elastodynamics_v22_telemetry_v1(
@@ -6681,12 +6707,20 @@ int fullmag_fdm_context_get_elastodynamics_v22_telemetry_v1(
         out_telemetry->struct_size != sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1)) {
         return FULLMAG_FDM_ERR_ABI;
     }
+#if FULLMAG_HAS_CUDA
+    const auto *ctx = reinterpret_cast<const Context *>(handle);
+    if (!elastodynamics::elasto_get_v22_telemetry_c(*ctx, *out_telemetry)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
     *out_telemetry = {};
     out_telemetry->abi_version = FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1;
     out_telemetry->struct_size =
         static_cast<uint32_t>(sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1));
     out_telemetry->min_deformation_jacobian = 1.0;
     return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
 }
 
 int fullmag_fdm_cpu_hpc_set_v22_v1(
@@ -6700,10 +6734,12 @@ int fullmag_fdm_cpu_hpc_set_v22_v1(
     if (status != FULLMAG_FDM_OK) {
         return status;
     }
-    if (desc->kinematics == FULLMAG_FDM_KINEMATICS_SMALL_STRAIN && desc->interface_count == 0u) {
-        return FULLMAG_FDM_OK;
+    std::string err;
+    if (!fullmag::fdm::cpu::cpu_hpc_set_v22(handle->ws, *desc, err)) {
+        handle->ws.last_error = err;
+        return FULLMAG_FDM_ERR_INVALID;
     }
-    return FULLMAG_FDM_ERR_UNSUPPORTED;
+    return FULLMAG_FDM_OK;
 }
 
 int fullmag_fdm_cpu_hpc_get_v22_telemetry_v1(
@@ -6717,12 +6753,8 @@ int fullmag_fdm_cpu_hpc_get_v22_telemetry_v1(
         out_telemetry->struct_size != sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1)) {
         return FULLMAG_FDM_ERR_ABI;
     }
-    *out_telemetry = {};
-    out_telemetry->abi_version = FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1;
-    out_telemetry->struct_size =
-        static_cast<uint32_t>(sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1));
-    out_telemetry->min_deformation_jacobian = 1.0;
-    return FULLMAG_FDM_ERR_UNSUPPORTED;
+    fullmag::fdm::cpu::cpu_hpc_get_v22_telemetry(handle->ws, *out_telemetry);
+    return FULLMAG_FDM_OK;
 }
 
 int fullmag_fdm_solve_floquet_1d_v22_v1(
@@ -6737,22 +6769,38 @@ int fullmag_fdm_solve_floquet_1d_v22_v1(
     }
     const int v21_status = validate_spectral_v21_desc_v1(v21);
     if (v21_status != FULLMAG_FDM_OK) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const char *msg = v21_status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_floquet_1d_v22_v1 ABI version/size mismatch (v21)"
+                : "fullmag_fdm_solve_floquet_1d_v22_v1 invalid v2.1 spectral descriptor";
+            const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, msg, n);
+            err_buf[n] = '\0';
+        }
         return v21_status;
     }
     const int v22_status = validate_spectral_v22_interfaces_desc_v1(v22);
     if (v22_status != FULLMAG_FDM_OK) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const char *msg = v22_status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_floquet_1d_v22_v1 ABI version/size mismatch (v22)"
+                : "fullmag_fdm_solve_floquet_1d_v22_v1 invalid v2.2 spectral descriptor";
+            const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, msg, n);
+            err_buf[n] = '\0';
+        }
         return v22_status;
     }
-    if (v22 == nullptr || v22->interface_count == 0u) {
-        return fullmag_fdm_solve_floquet_1d_v21_v1(desc, v21, out, err_buf, err_cap);
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_floquet_1d_v22(*desc, v21, v22, *out, err_str)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
     }
-    if (err_buf != nullptr && err_cap > 0u) {
-        const char *msg = "fdm_floquet_1d_schoenberg_v22_pending_abc_b2_fdm";
-        const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
-        std::memcpy(err_buf, msg, n);
-        err_buf[n] = '\0';
-    }
-    return FULLMAG_FDM_ERR_UNSUPPORTED;
+    return FULLMAG_FDM_OK;
 }
 
 int fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
@@ -6769,22 +6817,38 @@ int fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
     }
     const int v21_status = validate_spectral_v21_desc_v1(v21);
     if (v21_status != FULLMAG_FDM_OK) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const char *msg = v21_status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_harmonic_balance_3d_v22_v1 ABI version/size mismatch (v21)"
+                : "fullmag_fdm_solve_harmonic_balance_3d_v22_v1 invalid v2.1 spectral descriptor";
+            const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, msg, n);
+            err_buf[n] = '\0';
+        }
         return v21_status;
     }
     const int v22_status = validate_spectral_v22_interfaces_desc_v1(v22);
     if (v22_status != FULLMAG_FDM_OK) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const char *msg = v22_status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_harmonic_balance_3d_v22_v1 ABI version/size mismatch (v22)"
+                : "fullmag_fdm_solve_harmonic_balance_3d_v22_v1 invalid v2.2 spectral descriptor";
+            const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, msg, n);
+            err_buf[n] = '\0';
+        }
         return v22_status;
     }
-    if (v22 == nullptr || v22->interface_count == 0u) {
-        return fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
-            desc, v21, out, out_u_cell_re_im, u_double_count,
-            out_strain, out_stress, tensor_double_count, err_buf, err_cap);
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_harmonic_balance_3d_v22(
+            *desc, v21, v22, *out, err_str, out_u_cell_re_im, u_double_count,
+            out_strain, out_stress, tensor_double_count)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
     }
-    if (err_buf != nullptr && err_cap > 0u) {
-        const char *msg = "fdm_harmonic_balance_3d_schoenberg_v22_pending_abc_b2_fdm";
-        const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
-        std::memcpy(err_buf, msg, n);
-        err_buf[n] = '\0';
-    }
-    return FULLMAG_FDM_ERR_UNSUPPORTED;
+    return FULLMAG_FDM_OK;
 }

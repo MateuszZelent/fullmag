@@ -69,6 +69,17 @@ struct FemCpuMechanicsRuntime {
     bool shape_rotation_active = false;
     double max_pressure_residual_rel = 0.0;
 
+    // v2.2 runtime telemetry (Green-Lagrange finite strain & Schoenberg linear-slip interfaces)
+    bool green_lagrange_active = false;
+    uint32_t schoenberg_interface_count = 0u;
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    uint64_t split_interface_dof_count = 0u;
+    double last_newton_rel_residual = 0.0;
+    double interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
+
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
     double e_mel_j = 0.0;
@@ -79,26 +90,33 @@ struct FemCpuMechanicsRuntime {
 };
 
 /// Configure bidirectional FEM CPU mechanics on an initialized Context from frozen ABI v1
-/// plus optional append-only extensions fullmag_fem_mechanics_ext_v1 and fullmag_fem_mechanics_v21_ext_v1.
+/// plus optional append-only extensions fullmag_fem_mechanics_ext_v1, v21, and v22.
 bool configure_cpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext_opt,
     std::string &error,
-    const fullmag_fem_mechanics_v21_ext_v1 *v21_opt = nullptr);
+    const fullmag_fem_mechanics_v21_ext_v1 *v21_opt = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22_opt = nullptr);
 
 inline bool configure_cpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     std::string &error)
 {
-    return configure_cpu_mechanics_from_abi(ctx, desc, nullptr, error, nullptr);
+    return configure_cpu_mechanics_from_abi(ctx, desc, nullptr, error, nullptr, nullptr);
 }
 
 /// Query v2.1 FEM CPU mechanics telemetry (Taylor-Hood DOFs/residual, Barnett/shape flags).
 bool query_cpu_mechanics_v21_telemetry(
     const Context &ctx,
     fullmag_fem_mechanics_v21_telemetry_v1 &out_telemetry,
+    std::string &error);
+
+/// Query v2.2 FEM CPU mechanics telemetry (Green-Lagrange Newton & Schoenberg interface metrics).
+bool query_cpu_mechanics_v22_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v22_telemetry_v1 &out_telemetry,
     std::string &error);
 
 /// Add inertial lab-frame direct Barnett gyromagnetic LLG torque (v2.1 Pillar 1) to AoS RHS k_aos.

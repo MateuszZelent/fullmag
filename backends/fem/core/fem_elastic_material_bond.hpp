@@ -104,6 +104,13 @@ struct ElasticRegionMaterial {
     Mat6 c_red_lab{};
     bool has_volumetric_split = false;
 
+    // v2.2 finite-strain kinematics & constitutive model (default SmallStrain + SVK => bit-exact v2.1).
+    uint32_t kinematics = FULLMAG_FEM_KINEMATICS_SMALL_STRAIN;
+    uint32_t constitutive_model = FULLMAG_FEM_CONSTITUTIVE_SVK;
+    bool is_green_lagrange() const noexcept {
+        return kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE;
+    }
+
     // Optional per-object sponge ABL damping profile(s) (added to eta_m in ABL layer).
     struct SpongeAblProfile {
         double eta_max_per_s = 0.0;

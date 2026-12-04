@@ -77,6 +77,8 @@ struct MechanicalBoundaryFacetInfo {
     int reconstructed_bdr_attr = 1;
     bool from_parent_material_interface = false;
     bool matched_parent_facet = false;
+    bool is_schoenberg_interface = false;
+    int schoenberg_interface_index = -1;
     MechanicalFaceKey parent_face_key{};
     std::vector<int> submesh_vertices;
     Vec3 centroid{0.0, 0.0, 0.0};
@@ -85,6 +87,41 @@ struct MechanicalBoundaryFacetInfo {
     // Cardinal face alignment masks: 0=x-, 1=x+, 2=y-, 3=y+, 4=z-, 5=z+.
     std::array<bool, 6> global_face_mask{{false, false, false, false, false, false}};
     std::array<bool, 6> region_face_mask{{false, false, false, false, false, false}};
+};
+
+/// Parsed Schoenberg linear-slip interface specification for mechanical submesh splitting & cohesive assembly.
+struct SchoenbergInterfaceSpec {
+    uint32_t cell_marker_a = 0u;
+    uint32_t cell_marker_b = 0u;
+    uint32_t interface_facet_marker = 0u;
+    Vec3 normal_lab{0.0, 0.0, 1.0};
+    Mat3 k_lab_pa_per_m{{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}};
+    Mat3 d_lab_pa_s_per_m{{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}};
+    bool has_damping = false;
+};
+
+/// Parse and validate one frozen C ABI v2.2 Schoenberg linear-slip interface descriptor.
+bool parse_schoenberg_interface_abi(
+    const fullmag_fem_schoenberg_interface_v1 &desc,
+    SchoenbergInterfaceSpec &out_spec,
+    std::string &error);
+
+/// One split interior facet pair across a Schoenberg interface on the mechanical submesh.
+/// Side A belongs to an element with attribute == cell_marker_a; side B belongs to cell_marker_b.
+struct SchoenbergSplitFacet {
+    uint32_t interface_index = 0u;
+    int elem_a = -1;
+    int elem_b = -1;
+    int bdr_elem_a = -1;
+    int bdr_elem_b = -1;
+    uint8_t arity = 0u; // 3 (triangle) or 4 (quad)
+    std::array<int, 4> verts_a{{-1, -1, -1, -1}};
+    std::array<int, 4> verts_b{{-1, -1, -1, -1}};
+    // Permutation mapping local vertex k of bdr_elem_a to local vertex perm_a_to_b[k] of bdr_elem_b
+    // at identical physical coordinates (exact for both P1 and P2 affine/bilinear facet mappings).
+    std::array<int, 4> perm_a_to_b{{0, 1, 2, 3}};
+    Vec3 normal_a_to_b{0.0, 0.0, 1.0};
+    double area_m2 = 0.0;
 };
 
 /// 3-2-1 Q_s-rotated isostatic pin specification for a fully free 3D component (d_null == 6).
@@ -130,7 +167,7 @@ struct MechanicalConstraintSet {
 struct MechanicalSubMeshSpace {
 #if FULLMAG_HAS_MFEM_STACK
     std::unique_ptr<mfem::Mesh> owned_parent_mesh;
-    std::unique_ptr<mfem::SubMesh> submesh;
+    std::unique_ptr<mfem::Mesh> submesh;
 #endif
     int fe_order = 1;
     int parent_air_attribute = 0;
@@ -139,11 +176,17 @@ struct MechanicalSubMeshSpace {
     uint32_t n_parent_vertices = 0u;
     uint32_t n_parent_elements = 0u;
     uint32_t n_mech_vertices = 0u;
+    uint32_t unsplit_mech_vertex_count = 0u;
     uint32_t n_mech_elements = 0u;
     uint32_t mech_pyramid5_count = 0u;
     uint32_t mech_air_only_vertex_count = 0u;
     uint32_t reconstructed_interface_face_count = 0u;
     uint32_t facekey_attribute_mismatch_count = 0u;
+
+    // Schoenberg linear-slip interface specs & split facet pairs (empty when no interfaces configured).
+    std::vector<SchoenbergInterfaceSpec> schoenberg_interfaces;
+    std::vector<SchoenbergSplitFacet> schoenberg_split_facets;
+    std::vector<uint8_t> bdr_elem_is_schoenberg_interface; // [submesh->GetNBE()]
 
     std::vector<uint32_t> mech_vertex_to_parent; // [n_mech_vertices] -> parent vertex ID
     std::vector<int32_t> parent_vertex_to_mech;  // [n_parent_vertices] -> mech vertex ID or -1
@@ -176,7 +219,21 @@ struct MechanicalSubMeshSpace {
         const std::vector<uint32_t> &mech_region_markers,
         const std::set<uint32_t> &fm_region_markers,
         int displacement_fe_order,
-        std::string &error);
+        std::string &error,
+        const std::vector<SchoenbergInterfaceSpec> &interfaces = {});
+
+#if FULLMAG_HAS_MFEM_STACK
+    /// Map a reference integration point `ip_a` on `sf.bdr_elem_a` to the exact coincident
+    /// reference point `out_ip_b` on `sf.bdr_elem_b` (works identically for Tri/Quad, P1 and P2).
+    static bool map_schoenberg_facet_ip(
+        const SchoenbergSplitFacet &sf,
+        const mfem::IntegrationPoint &ip_a,
+        mfem::IntegrationPoint &out_ip_b) noexcept;
+
+    /// Compute the exact number of duplicated displacement vector DOFs created by Schoenberg splitting
+    /// on the given vector H1 finite-element space (works for both P1 and P2).
+    uint64_t count_split_interface_vdofs(const mfem::FiniteElementSpace &u_fespace) const;
+#endif
 
     /// Detect geometrically overlapping boundary facets on Omega_mech that lack conforming
     /// shared-face topological connectivity (Audit #2 §2 fail-closed guard).

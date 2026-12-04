@@ -204,10 +204,13 @@ public:
         cudaStream_t stream,
         std::string &error);
 
-    /// Update d_Krot_val in-place on GPU (when K_rot(m) changes in nonlinear/quasistatic solve).
+    /// Update d_Krot_val or d_K_val in-place on GPU (for K_rot(m) or Green-Lagrange tangent K_T(u)).
     double *lower_krot_values() noexcept { return lower_.d_Krot_val; }
     double *full_krot_values() noexcept { return full_.d_Krot_val; }
+    double *lower_k_values() noexcept { return lower_.d_K_val; }
+    double *full_k_values() noexcept { return full_.d_K_val; }
     void mark_krot_dirty() noexcept { krot_dirty_ = true; }
+    void mark_k_dirty() noexcept { k_dirty_ = true; }
     const UnionFullCsrDevice &full_csr() const noexcept { return full_; }
     const UnionLowerCsrDevice &lower_csr() const noexcept { return lower_; }
 
@@ -316,6 +319,7 @@ private:
     double dt_ref_ = 0.0;
     bool reference_has_krot_ = false;
     bool krot_dirty_ = false;
+    bool k_dirty_ = false;
     double cM_ref_ = 0.0;
     double cD_ref_ = 0.0;
     double cK_ref_ = 0.0;

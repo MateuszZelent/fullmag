@@ -42,11 +42,12 @@ pub fn compute_explicit_cfl_s(grid: &StaggeredVirieuxGrid, cfl_safety: f64) -> f
         };
         dt_min = dt_min.min(dt_mat);
     }
-    if !dt_min.is_finite() || dt_min <= 0.0 {
+    let dt_bulk = if !dt_min.is_finite() || dt_min <= 0.0 {
         1.0e-15
     } else {
         cfl_safety.clamp(0.05, 0.99) * dt_min
-    }
+    };
+    super::v22_mechanics::refine_cfl_for_schoenberg(grid, dt_bulk, cfl_safety)
 }
 
 /// Compute horizontal `(x, y)` IMEX-z HEVI CFL timestep [s] when the vertical `z` stiffness
