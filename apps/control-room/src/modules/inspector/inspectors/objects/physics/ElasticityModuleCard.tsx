@@ -3,8 +3,10 @@
 import { useState } from "react";
 import { Activity, ShieldAlert, ShieldCheck } from "lucide-react";
 
+import { computeEffectiveVoigtPoissonRatio } from "@/shared/domain/material/elasticMath";
 import { Badge } from "@/shared/ui/Badge";
 import { Input } from "@/shared/ui/Input";
+import { IncompressibleMechanicsStatusBadge } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
 
@@ -48,6 +50,8 @@ export interface ElasticityModuleCardValue {
   thermalBathEnabled: boolean;
   hasCrystalRotation?: boolean;
   hasAbsorbingBoundary?: boolean;
+  displacementOrder?: number | null;
+  useTaylorHoodP2P1?: boolean | null;
 }
 
 export interface ElasticityModuleCardProps {
@@ -394,6 +398,10 @@ export function ElasticityModuleCard({
       : null;
 
   const bornError = validateStiffnessTensorSpd(value);
+  const stiffnessMatrix = bornError === null ? buildVoigt6x6StiffnessMatrix(value) : null;
+  const effectivePoissonRatio = stiffnessMatrix
+    ? computeEffectiveVoigtPoissonRatio(stiffnessMatrix)
+    : null;
   const densityError = !(value.densityKgM3 > 0)
     ? "Mass density ρ must be strictly positive."
     : null;
@@ -680,6 +688,14 @@ export function ElasticityModuleCard({
           onCheckedChange={(checked) => onChange?.({ thermalBathEnabled: checked })}
         />
       </div>
+
+      {bornError === null && effectivePoissonRatio !== null ? (
+        <IncompressibleMechanicsStatusBadge
+          displacementOrder={value.displacementOrder}
+          nuEff={effectivePoissonRatio}
+          useTaylorHoodP2P1={value.useTaylorHoodP2P1}
+        />
+      ) : null}
 
       {value.hasCrystalRotation || value.hasAbsorbingBoundary ? (
         <div className="flex flex-wrap gap-1.5 text-xs">

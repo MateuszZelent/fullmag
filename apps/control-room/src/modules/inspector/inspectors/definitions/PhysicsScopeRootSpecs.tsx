@@ -47,6 +47,8 @@ interface GlobalPhysicsDraft {
   activeCount: number;
   fieldDriveCount: number;
   couplingCount: number;
+  mechanicalBcCount: number;
+  acousticDriveCount: number;
 }
 
 export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelProps) {
@@ -147,6 +149,8 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
 
   const fieldDriveCount = extractFieldDriveItems(fieldDrives.data).length;
   const couplingCount = scene.data?.couplings?.length ?? 0;
+  const mechanicalBcCount = scene.data?.mechanical_bcs?.length ?? 0;
+  const acousticDriveCount = scene.data?.acoustic_drives?.length ?? 0;
 
   const baseline = useMemo<GlobalPhysicsDraft>(
     () => ({
@@ -154,8 +158,10 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       activeCount: terms.filter((t) => t.enabled).length,
       fieldDriveCount,
       couplingCount,
+      mechanicalBcCount,
+      acousticDriveCount,
     }),
-    [couplingCount, fieldDriveCount, terms],
+    [acousticDriveCount, couplingCount, fieldDriveCount, mechanicalBcCount, terms],
   );
 
   const handleToggleTerm = useCallback(
@@ -365,6 +371,28 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
                         "physics.couplings",
                         "model:physics:couplings",
                         "Couplings",
+                      ),
+                    },
+                    {
+                      id: "mechanical-bcs",
+                      title: "Mechanical BCs",
+                      subtitle: "Clamped, Dirichlet, traction, roller, periodic, Robin & PML",
+                      badge: `${ctx.draft.mechanicalBcCount}`,
+                      selection: buildRootSelection(
+                        "physics.mechanical-bcs",
+                        "model:physics:mechanical-bcs",
+                        "Mechanical BCs",
+                      ),
+                    },
+                    {
+                      id: "acoustic-drives",
+                      title: "Acoustic Drives",
+                      subtitle: "IDT surface acoustic waves, picosecond laser & harmonic traction",
+                      badge: `${ctx.draft.acousticDriveCount}`,
+                      selection: buildRootSelection(
+                        "physics.acoustic-drives",
+                        "model:physics:acoustic-drives",
+                        "Acoustic Drives",
                       ),
                     },
                   ]}
