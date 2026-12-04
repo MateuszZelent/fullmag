@@ -13828,6 +13828,71 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
     assert_eq!(resolution.resolved_device, fullmag_ir::ExecutionDevice::Cpu);
     assert!(!resolution.fallback_used);
 
+    let mut uniform_ku1_ir = ir.clone();
+    uniform_ku1_ir.materials[0].ms_field = None;
+    uniform_ku1_ir.materials[0].uniaxial_anisotropy = Some(161_950.0);
+    uniform_ku1_ir.materials[0].anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    let uniform_ku1_plan = plan(&uniform_ku1_ir)
+        .expect("uniform Ku1 must pass the bounded CPU Floquet airbox gate");
+    let ku1_resolution = uniform_ku1_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("uniform Ku1 keeps explicit execution provenance");
+    assert_eq!(
+        ku1_resolution.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
+    );
+    assert_eq!(ku1_resolution.resolved_device, fullmag_ir::ExecutionDevice::Cpu);
+    assert!(!ku1_resolution.fallback_used);
+    match &uniform_ku1_plan.backend_plan {
+        BackendPlanIR::FemEigen(fem) => {
+            assert_eq!(fem.material.uniaxial_anisotropy, Some(161_950.0));
+            assert_eq!(fem.material.anisotropy_axis, Some([0.0, 0.0, 1.0]));
+            assert!(fem.material.ms_field.is_none());
+        }
+        other => panic!("expected FEM eigen plan, got {other:?}"),
+    }
+
+    for (name, mutate) in [
+        ("Ku2", 0),
+        ("cubic anisotropy", 1),
+        ("nodal Ku1", 2),
+    ] {
+        let mut unsupported = uniform_ku1_ir.clone();
+        match mutate {
+            0 => unsupported.materials[0].uniaxial_anisotropy_k2 = Some(1.0),
+            1 => unsupported.materials[0].cubic_anisotropy_kc1 = Some(1.0),
+            _ => unsupported.materials[0].ku_field = Some(vec![161_950.0; 8]),
+        }
+        let error = plan(&unsupported)
+            .unwrap_err();
+        assert!(
+            error.reasons.iter().any(|reason| {
+                reason.contains("floquet_airbox_dynamic_demag_unsupported_local_interaction")
+                    && reason.contains("anisotropy")
+            }),
+            "{name} remains unsupported: {:?}",
+            error.reasons
+        );
+    }
+
+    let mut explicit_gpu_ku1 = uniform_ku1_ir.clone();
+    explicit_gpu_ku1.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "gpu"}),
+    );
+    if let fullmag_ir::StudyIR::Eigenmodes { target, .. } = &mut explicit_gpu_ku1.study {
+        *target = fullmag_ir::EigenTargetIR::Nearest {
+            frequency_hz: 2.0e9,
+        };
+    }
+    let gpu_error = plan(&explicit_gpu_ku1)
+        .expect_err("explicit GPU must keep rejecting the new CPU-only Ku1 lane");
+    assert!(gpu_error.reasons.iter().any(|reason|
+        reason.contains("floquet_airbox_dynamic_demag_gpu_requires_effective_alpha_zero_and_supported_local_terms")
+            && reason.contains("fallback=none")));
+
     let mut policy_ir = ir.clone();
     policy_ir.problem_meta.runtime_metadata.insert(
         "modal_solver_policy".to_string(),

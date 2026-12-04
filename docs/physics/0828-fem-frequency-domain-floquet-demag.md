@@ -296,6 +296,13 @@ wykonanie w runtime wymagają oddzielnych dowodów.
 | $r_q$, $r_\phi$, $r_g$ | original magnetic, scalar and gauge residuals | $\mathrm{m^3\,s^{-1}}$, $\mathrm{A\,m}$, $\mathrm{A\,m^3}$ |
 | $\epsilon_q$, $\epsilon_\phi$, $\epsilon_g$, $\epsilon_{\mathrm{full}}$ | normalized residuals | $1$ |
 | $\operatorname{Re}$, $\exp$, $\mathrm{i}$, $\pi$, $(\cdot)^\mathsf{T}$, $(\cdot)^\mathsf{H}$, $(\cdot)^\ast$, $\cdot$, $\max$ | real part, exponential, imaginary unit, circle constant, transpose, Hermitian transpose, conjugation, contraction and maximum | $1$ |
+| $K_{u1}$ | Jednorodna pierwsza stała anizotropii jednoosiowej | $\mathrm{J\,m^{-3}}$ |
+| $\hat{\mathbf u}$ | Jednostkowa oś anizotropii | $1$ |
+| $\mathbf a$, $\mathbf b$ | Zespolone styczne wariacje magnetyzacji | $1$ |
+| $\mathcal H_u[\mathbf a,\mathbf b]$ | Anizotropowy człon drugiej wariacji energii na sferze jednostkowej | $\mathrm{J}$ |
+| $B_0$ | Indukcja statycznego pola w płaszczyźnie filmu | $\mathrm{T}$ |
+| $\gamma_T$ | Współczynnik żyromagnetyczny dla pola w teslach | $\mathrm{rad\,s^{-1}\,T^{-1}}$ |
+| $f_{k=0}$ | Częstotliwość jednorodnego modu przy zerowym wektorze falowym | $\mathrm{Hz}$ |
 | $B_{qq}$ | undamped gyrotropic block of the generalized magnetic pencil | $\mathrm{m^3}$ |
 | $\mu_0$ | vacuum permeability | $\mathrm{T\,m\,A^{-1}}$ |
 | $s$ | operator normalization scale from `operator_scale` | $\mathrm{s\,m^{-3}}$ |
@@ -356,6 +363,63 @@ ujemny gradient P1 w każdym tetraedrze, bez uśredniania na interfejsach.
 Potencjał i magnetyzacja zachowują wspólną normalizację i fazę. Weryfikacja
 wymaga porównania masy z referencją, testu faz na szwach, gradientu pola
 liniowego oraz residuali oryginalnego układu po natywnym solve.
+
+(floquet-cpu-uniform-ku1)=
+### FEM CPU modalny z jednorodną anizotropią jednoosiową
+
+W zachowawczym problemie własnym przy zerowym prądzie składnik
+$-K_{u1}(\mathbf m\cdot\hat{\mathbf u})^2$ z
+[noty anizotropii](0402-uniaxial-anisotropy.md) wnosi następujący człon
+do stycznego hesjanu energii na sferze jednostkowej:
+
+```{math}
+:label: eq-0828-floquet-uniform-ku1
+\mathcal H_u[\mathbf a,\mathbf b]
+=2K_{u1}\int_{\Omega_m}
+\left[
+(\mathbf m_0\cdot\hat{\mathbf u})^2(\mathbf a^\ast\cdot\mathbf b)
+-(\mathbf a^\ast\cdot\hat{\mathbf u})(\hat{\mathbf u}\cdot\mathbf b)
+\right]\,\mathrm dV .
+```
+
+Operator FEM sumuje wkłady wymiany, pola statycznego i anizotropii
+w bloku magnetycznym, po czym stosuje projekcję Floqueta. Pierwszy człon
+hesjanu pochodzi z podłużnej składowej całkowitego pola równowagi.
+Do osobnego bloku anizotropii trafia pochodna pola po stycznej
+magnetyzacji, dzięki czemu wkład podłużny jest liczony raz. Dynamiczna
+demagnetyzacja pochodzi z eliminacji potencjału z tego samego
+problemu Poissona. Dla namagnesowania w płaszczyźnie filmu
+z osią łatwą prostopadłą do płaszczyzny składnik proporcjonalny do
+$(\mathbf m_0\cdot\hat{\mathbf u})^2$ znika, a dodatnie $K_{u1}$ obniża
+sztywność kierunku poza płaszczyzną. Potencjał dynamiczny zachowuje
+pełną zależność od $\mathbf k$.
+
+`film.Ku1` i `film.anisU` stosują istniejące mapowanie materiału do
+`ProblemIR` z noty 0402. Ustawienia sceny zachowują
+`full_2x2`, `include_demag`, `floquet_airbox`, `FloquetBC`, `KPath`
+i granice okna częstotliwości przy przekazaniu do wykonania. W trybie
+dyspersji zapisanym w Inspektorze etap z niezerowym wektorem na ścieżce
+zamawia też wynik dyspersji, gdy model bazowy nie ma takiego wyjścia.
+Ścieżka obejmuje jednorodne $K_{u1}$, stałą oś i jednorodne $M_s$ na CPU
+w podwójnej precyzji, przy ignorowanym tłumieniu. Test CoFeB ma pole statyczne w płaszczyźnie
+filmu oraz zerowy prąd. Parametry testu pomijają sprzężenie
+magnetoelastyczne. Anizotropia wyższego rzędu, przestrzennie zmienne
+współczynniki, DMI oraz analogiczna kombinacja na GPU wymagają odrębnej
+obsługi i dowodów wykonania.
+
+Niezależna kontrola próbki $\mathbf k=0$ używa granicy jednorodnego
+filmu w otwartej przestrzeni:
+
+```{math}
+:label: eq-0828-floquet-uniform-ku1-gamma
+f_{k=0} = \frac{\gamma_T}{2\pi}
+\sqrt{B_0\left(B_0+\mu_0 M_s-\frac{2K_{u1}}{M_s}\right)} .
+```
+
+Wzór sprawdza znak i skalę wkładu anizotropii. Skan testowy sprawdza
+ponadto pary częstotliwości przy przeciwnych $\mathbf k$ dla jednorodnego
+symetrycznego filmu oraz diagnostykę residualów magnetycznych i Poissona.
+Zbieżność względem siatki i rozmiaru powietrza pozostaje osobną bramką.
 
 (floquet-gpu-cudss-modal-scope)=
 ### 4.1.1 Planowany FEM GPU cuDSS: modalne Single-k
@@ -825,6 +889,8 @@ $D_{\mathbf k}$ to already phase-constrained fields.
 (scientific-bibliography)=
 ## 11. Scientific bibliography and presentation references
 
+- C. Kittel, *On the Theory of Ferromagnetic Resonance Absorption*,
+  Phys. Rev. 73, 155–161 (1948), [DOI](https://doi.org/10.1103/PhysRev.73.155).
 - W. Yu, Micromagnetics Module User's Guide, V2.13, local repository copy
   docs/plans/active/fd_sovler_masterplan/MicromagneticsModuleUsersGuideV2.13.pdf,
   SHA-256 6c212ed2ee9580f2917118c58ed1caafec18488076a3e7bcb3eb15a64b5e49e1;
@@ -877,6 +943,9 @@ visibility into runtime or physical qualification.
 | Native full Bloch prolongation | FEM CPU | backends/fem/cpu/frequency_domain/operators/floquet_magnetic_operator.hpp + class FloquetTangentProlongation | Foundational phase/frame map for interleaved local coefficients. | fem_floquet_magnetic_operator_contract; not compiled here | integrated in native CPU Floquet source; managed execution and physics unverified |
 | Native reduced action | FEM CPU | backends/fem/cpu/frequency_domain/operators/floquet_magnetic_operator.hpp + class FloquetReducedMagneticOperator | Foundational C^H A C MFEM boundary. | same standalone contract test; not a FEM run | integrated in native CPU Floquet source; managed execution and physics unverified |
 | Dynamic nonzero-k demagnetization oracle | FEM CPU | backends/fem/include/frequency_domain/floquet_dynamic_demag_k.hpp + build_floquet_dynamic_demag_k_real_split | Provide the bounded dense Schur oracle for complex nonzero-k dynamic demagnetization; mesh assembly and production qualification remain separate. | fem_floquet_dynamic_demag_k_contract source is present; managed compile/runtime unvalidated | integrated in source; managed execution and physics unverified |
+| CPU Floquet airbox with uniform Ku1 | FEM CPU | backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp + assemble_poisson_airbox_shared_domain_payload | Form the magnetic and scalar-potential blocks before phase reduction. | Native FEM and passive CoFeB checks | source implementation |
+| Tangent anisotropy and uniform-film reference | FEM CPU | docs/physics/0828-fem-frequency-domain-floquet-demag.md + DOC-ANCHOR:floquet-cpu-uniform-ku1 | Specify the constrained energy curvature and zero-k reference frequency. | Frequency and residual comparison | scientific contract |
+| Accepted modal stage configuration | Control Room | crates/fullmag-application/src/script_stage_materialization.rs + materialize_pipeline_eigenmodes | Preserve the authored modal operator and magnetostatic boundary. | Accepted stage regression | source implementation |
 | MFEM Floquet airbox bridge | FEM CPU | backends/fem/cpu/frequency_domain/floquet_airbox_operator.hpp + assemble_floquet_airbox_dynamic_demag_k | Materialize bounded `C(k)^H P_full(k) C(k)` and `C(k)^H A_{phi q}` blocks, then delegate Schur elimination to the dynamic demag-k provider; production mesh assembly and capability promotion remain separate. | fem_floquet_airbox_operator_contract source is present; managed compile/runtime unvalidated | integrated in source; managed execution and physics unverified |
 | Waveguide nonzero-k demagnetization oracle | FEM CPU | backends/fem/include/frequency_domain/floquet_waveguide_demag_k.hpp + build_floquet_waveguide_demag_k_real_split | Provide the bounded 2.5D modified-Helmholtz and Schur oracle; transverse MFEM assembly and open-boundary convergence remain separate. | fem_floquet_waveguide_demag_k_contract source is present; managed compile/runtime unvalidated | integrated in source; managed execution and physics unverified |
 | Shared harmonic pencil | common native | backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp + apply_Aomega | Preserve the shared i omega B_alpha minus L convention. | existing dynamic-pencil contract tests | source visible; managed physics unvalidated |

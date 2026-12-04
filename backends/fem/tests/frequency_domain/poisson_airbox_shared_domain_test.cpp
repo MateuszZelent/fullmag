@@ -4478,6 +4478,141 @@ int main()
         "Floquet demag feedback A_qphi(k) must be -mu0 times the conjugate transpose "
         "of A_phiq(k) so the Schur Hessian is positive");
 
+    // CoFeB Ku1 must flow through the native magnetic Hessian at Gamma and at
+    // signed nonzero k without a caller-provided dense Floquet matrix. The
+    // fixture keeps m0 on the easy axis, making the uniaxial Cartesian field
+    // derivative vanish in the tangent plane; comparing against the same
+    // accepted total H_eff without Ku1 catches accidental double counting.
+    constexpr double cofeb_ms_a_per_m = 521.0e3;
+    constexpr double cofeb_aex_j_per_m = 15.0e-12;
+    constexpr double cofeb_ku1_j_per_m3 = 161950.0;
+    const double cofeb_hk_a_per_m = 2.0 * cofeb_ku1_j_per_m3 /
+        (fullmag::fem::kMu0 * cofeb_ms_a_per_m);
+    std::vector<double> cofeb_axis_xyz(15u, 0.0);
+    std::vector<double> cofeb_h_eff0_xyz(15u, 0.0);
+    const std::vector<double> cofeb_alpha(5u, 0.0);
+    for (std::uint64_t node = 0u; node < 5u; ++node) {
+        cofeb_axis_xyz[3u * node + 2u] = 1.0;
+        cofeb_h_eff0_xyz[3u * node + 2u] = cofeb_hk_a_per_m;
+    }
+    FullmagFemModalLinearizationDescriptor cofeb_descriptor = film_air_descriptor;
+    cofeb_descriptor.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
+    cofeb_descriptor.field_term_digest = film_air_valid_digest;
+    cofeb_descriptor.anisotropy_term_digest = film_air_valid_digest;
+    cofeb_descriptor.effective_field_h_eff0_xyz = cofeb_h_eff0_xyz.data();
+    cofeb_descriptor.effective_field_h_eff0_xyz_count = cofeb_h_eff0_xyz.size();
+    cofeb_descriptor.alpha_per_node = cofeb_alpha.data();
+    cofeb_descriptor.alpha_per_node_count = cofeb_alpha.size();
+    cofeb_descriptor.uniaxial_axis_xyz = cofeb_axis_xyz.data();
+    cofeb_descriptor.uniaxial_axis_xyz_count = cofeb_axis_xyz.size();
+    cofeb_descriptor.uniaxial_anisotropy_field_a_per_m = &cofeb_hk_a_per_m;
+    cofeb_descriptor.uniaxial_anisotropy_field_count = 1u;
+    cofeb_descriptor.uniform_saturation_magnetisation_a_per_m = cofeb_ms_a_per_m;
+    FullmagFemModalExchangeMaterialView cofeb_material = film_air_material;
+    cofeb_material.exchange_stiffness_j_per_m = cofeb_aex_j_per_m;
+    FullmagFemModalSharedDomainPayload cofeb_payload = film_air_payload;
+    cofeb_payload.linearization_h_eff0_xyz = cofeb_h_eff0_xyz.data();
+    cofeb_payload.linearization_h_eff0_xyz_count = cofeb_h_eff0_xyz.size();
+    cofeb_payload.uniform_saturation_magnetisation_a_per_m = cofeb_ms_a_per_m;
+    cofeb_payload.linearization_descriptor = &cofeb_descriptor;
+    cofeb_payload.exchange_material_view = &cofeb_material;
+
+    FullmagFemModalLinearizationDescriptor cofeb_field_only_descriptor = cofeb_descriptor;
+    cofeb_field_only_descriptor.term_presence_mask &=
+        ~FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
+    cofeb_field_only_descriptor.anisotropy_term_digest = nullptr;
+    cofeb_field_only_descriptor.uniaxial_axis_xyz = nullptr;
+    cofeb_field_only_descriptor.uniaxial_axis_xyz_count = 0u;
+    cofeb_field_only_descriptor.uniaxial_anisotropy_field_a_per_m = nullptr;
+    cofeb_field_only_descriptor.uniaxial_anisotropy_field_count = 0u;
+    FullmagFemModalSharedDomainPayload cofeb_field_only_payload = cofeb_payload;
+    cofeb_field_only_payload.linearization_descriptor = &cofeb_field_only_descriptor;
+
+    fd::PoissonAirboxSharedDomainAssemblyResult cofeb_gamma_result{};
+    fd::PoissonAirboxSharedDomainAssemblyResult cofeb_field_only_gamma_result{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_payload, &cofeb_gamma_result) == fd::FrequencyDomainStatus::ok,
+          cofeb_gamma_result.error_message);
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_field_only_payload, &cofeb_field_only_gamma_result) ==
+              fd::FrequencyDomainStatus::ok,
+          cofeb_field_only_gamma_result.error_message);
+    check(cofeb_gamma_result.a_qq.values.size() > 0u &&
+              cofeb_gamma_result.p.values.size() > 0u &&
+              cofeb_gamma_result.a_qphi.values.size() > 0u &&
+              cofeb_gamma_result.a_phiq.values.size() > 0u,
+          "CoFeB Ku1 Gamma provider must assemble magnetic and Poisson-airbox blocks");
+    double cofeb_gamma_scale = 1.0;
+    for (const double value : cofeb_gamma_result.a_qq.values) {
+        cofeb_gamma_scale = std::max(cofeb_gamma_scale, std::abs(value));
+    }
+    check(max_matrix_difference(cofeb_gamma_result.a_qq,
+                                cofeb_field_only_gamma_result.a_qq) <=
+              1.0e-12 * cofeb_gamma_scale,
+          "easy-axis Ku1 must not double count curvature already present in total H_eff");
+
+    // 60 rad/um, expressed in the descriptor's SI unit rad/m.
+    const std::array<double, 3> cofeb_k_plus{{60.0e6, 0.0, 0.0}};
+    const std::array<double, 3> cofeb_k_minus{{-60.0e6, 0.0, 0.0}};
+    fd::PoissonAirboxSharedDomainAssemblyResult cofeb_k_plus_result{};
+    fd::PoissonAirboxSharedDomainAssemblyResult cofeb_k_minus_result{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_payload, &cofeb_k_plus_result, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          cofeb_k_plus_result.error_message);
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_payload, &cofeb_k_minus_result, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_minus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          cofeb_k_minus_result.error_message);
+    check(cofeb_k_plus_result.floquet_sparse_operator_ready &&
+              cofeb_k_minus_result.floquet_sparse_operator_ready,
+          "CoFeB signed-k provider must publish sparse Floquet operators");
+    check(cofeb_k_plus_result.floquet_k_rad_per_m == cofeb_k_plus &&
+              cofeb_k_minus_result.floquet_k_rad_per_m == cofeb_k_minus,
+          "CoFeB signed-k provider must retain both wavevector signs");
+    const auto check_cofeb_signed_conjugates = [](
+        const fd::PoissonAirboxSharedDomainComplexCsrMatrix &positive,
+        const fd::PoissonAirboxSharedDomainComplexCsrMatrix &negative,
+        const char *message) {
+        check(positive.row_count == negative.row_count &&
+                  positive.column_count == negative.column_count,
+              "signed-k conjugacy requires matching operator dimensions");
+        double error = 0.0;
+        double scale = 0.0;
+        for (std::uint64_t row = 0u; row < positive.row_count; ++row) {
+            for (std::uint64_t column = 0u; column < positive.column_count; ++column) {
+                const std::complex<double> positive_value = complex_matrix_value(
+                    positive, row, column);
+                const std::complex<double> negative_value = complex_matrix_value(
+                    negative, row, column);
+                error = std::max(error,
+                    std::abs(positive_value - std::conj(negative_value)));
+                scale = std::max(scale,
+                    std::max(std::abs(positive_value), std::abs(negative_value)));
+            }
+        }
+        check(scale > 0.0 && error <= 1.0e-9 * std::max(1.0, scale), message);
+    };
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_a_qq,
+        cofeb_k_minus_result.floquet_a_qq,
+        "CoFeB magnetic Hessian must retain conjugate signed-k phase reduction");
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_b_qq,
+        cofeb_k_minus_result.floquet_b_qq,
+        "CoFeB gyrotropic block must retain conjugate signed-k phase reduction");
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_p,
+        cofeb_k_minus_result.floquet_p,
+        "CoFeB Poisson-airbox block must retain conjugate signed-k phase reduction");
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_a_qphi,
+        cofeb_k_minus_result.floquet_a_qphi,
+        "CoFeB dynamic demag feedback must retain conjugate signed-k phase reduction");
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_a_phiq,
+        cofeb_k_minus_result.floquet_a_phiq,
+        "CoFeB dynamic demag source must retain conjugate signed-k phase reduction");
+    check_cofeb_signed_conjugates(cofeb_k_plus_result.floquet_positive_tangent_mass,
+        cofeb_k_minus_result.floquet_positive_tangent_mass,
+        "CoFeB tangent mass must retain conjugate signed-k phase reduction");
+
     // A pure-Neumann Floquet block has no k=0 mean-zero gauge unless the
     // assembled scalar operator actually retains that nullspace. Do not
     // reject nonzero k using a geometry-independent |k|*L proxy; the actual
