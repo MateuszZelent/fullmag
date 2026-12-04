@@ -154,7 +154,12 @@ class FdmUiRoundTripTests(unittest.TestCase):
             "study.universe.mesh(cell_size=(2e-09, 2e-09, 2.5e-09))",
             rendered,
         )
-        self.assertIn("study.demag()", rendered)
+        original_energy = [term.to_ir() for term in loaded.problem.energy]
+        self.assertIn({"kind": "demag", "realization": "auto"}, original_energy)
+        self.assertEqual(
+            [term.to_ir() for term in round_tripped.problem.energy],
+            original_energy,
+        )
         self.assertNotIn("study.fdm(", rendered)
         self.assertNotIn("fm.fdm(", rendered)
         self.assertNotIn("FDMGrid", rendered)
