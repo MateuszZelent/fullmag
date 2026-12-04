@@ -29,6 +29,10 @@ The 5 October 2026 documentation update corrected the getting-started, Control R
 The November 2026 documentation synchronization updated the getting-started, architecture, Control Room, physics, numerical-methods, Python API, and validation references against commit `752450f8d2` and added the dedicated {ref}`Computational Optimizations and Hardware Acceleration <numerical-methods-performance>` subtree covering FDM/FEM CPU and CUDA acceleration, preflight budgets, and verified A/B parity evidence.
 ```
 
+```{versionchanged} development
+The December 2026 magnetoelastic & material-classes update documented the v2 bidirectional magnetoelastic physics and solver qualification (**PR #631**, **PR #636** — `G1`–`G8` 91/91, 4-rank MPI `G8`, and pure-phonon `elastic_only` 6/6 on RTX 4080 SUPER) alongside first-class `ferromagnet`, `magnetoelastic`, and `elastic_solid` material classes, the verified 10-material SI catalog (`fm.materials`), `fm.MagnetoelasticMaterial`, upgraded v1+v2 `fm.ElasticMaterial`, `fm.NonMagneticSolid`, Control Room Material Library & elastic solid authoring, and physics-grouped viewport defaults (**PR #639**).
+```
+
 FullMag exposes two complementary change records:
 
 1. **Documentation history** below is generated from the repository's first-parent Git history and

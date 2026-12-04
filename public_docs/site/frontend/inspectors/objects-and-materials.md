@@ -9,10 +9,10 @@ owner: fullmag-public-docs
 (public-docs-frontend-inspectors-objects-and-materials)=
 # Geometry, Materials, Regions & Magnetic Textures
 
-Domain entity panels edit scene objects, magnetic material properties, absorbing boundaries,
-sub-object regions, topological charge extensions, and initial magnetization textures using isolated
-drafts and unit-aware SI inputs (`PropertyRow` via `InspectorTemplate`, supporting `m`, `mm`,
-`um`/`µm`, and `nm`).
+Domain entity panels edit scene objects, ferromagnetic, magnetoelastic, and non-magnetic elastic
+material properties, absorbing boundaries, sub-object regions, topological charge extensions, and
+initial magnetization textures using isolated drafts and unit-aware SI inputs (`PropertyRow` via
+`InspectorTemplate`, supporting `m`, `mm`, `um`/`µm`, and `nm`).
 
 ## Geometry, CSG Stack, Array 3D & Placement (`GeometryObjectInspectorPanel`)
 
@@ -42,7 +42,8 @@ into **Geometry** and **Placement** mode tabs:
 
 ## Materials, Absorbing Boundaries, Regions & Extensions
 
-- **Materials (`ObjectMaterialInspectorPanel`, `ObjectAbsorbingBoundaryInspectorPanel`)**: Edits scalar magnetic parameters ($M_{\text{sat}}$, exchange stiffness $A_{\text{ex}}$, Gilbert damping $\alpha$, uniaxial/cubic anisotropy, and opt-in material physics activation), creates or assigns library/session materials (`MaterialLibraryPickerDialog`).
+- **Three Material Classes & 10-Material SI Library (`MaterialLibraryDialog`, `MaterialLibraryPickerDialog`)**: Organizes library entries across `ferromagnet`, `magnetoelastic`, and `elastic_solid` classes with filter chips (`All`, `Ferromagnet`, `Magnetoelastic`, `Elastic Solid`), class badges, and ten verified built-in SI entries (five magnetoelastic: `Permalloy Ni80Fe20`, `CoFeB`, `YIG`, `Ni`, `Fe`; five elastic solids: `GGG`, `Fused Silica (SiO2)`, `Silicon (Si)`, `Aluminum (Al)`, `YZ-LiNbO3`). The editor enforces live Born positive-definiteness validation (`validateElasticBornStability`), displays mechanical damping in $\mathrm{s^{-1}}$, and gates **Use in Model** against the selected body's `targetObjectRole` so an `elastic_solid` cannot be assigned to a magnet and a magnetic/magnetoelastic material cannot be assigned to a non-magnetic solid.
+- **Role-Aware Material Inspector (`ObjectMaterialInspectorPanel`, `ObjectMaterialHeaderFacts.ts`, `materialCanonicalPatch.ts`)**: Edits both ferromagnetic/magnetoelastic bodies and non-magnetic elastic solids (`role == "solid"`). Magnetic targets display magnetic header facts ($\mu_0 M_s$, $l_{\mathrm{ex}}$, $\alpha$, uniaxial regime) and scalar magnetic, anisotropy, elastic (`isotropic`, `cubic`, `hexagonal`, `trigonal_3m`), and magnetostriction (`cubic`, `isotropic`, `hexagonal`, Melcher rotation, `stress_free`/`clamped` reference) sections; `role == "solid"` bodies hide magnetic sections and display mechanical header facts ($\rho$, symmetry, $E$ or $C_{11}$, longitudinal wave speed $v_L$). Applying a draft atomically commits material properties, `elasticity_modules`, `magnetoelastic_modules`, and `physics_stack` (`buildCanonicalElasticityModuleIR`, `buildCanonicalMagnetoelasticModuleIR`), while session material selectors and Quick Picker filter candidates by object role (`isMaterialClassCompatibleWithObjectRole`).
 - **Absorbing boundaries**: Select a magnet and choose **Physics → Add ABL**. Its **Absorbing Boundary** inspector (`ObjectAbsorbingBoundaryInspectorPanel`) edits independently positioned layers, region targets, frame, widths, peak contribution, and profile. See {doc}`/frontend/inspectors/absorbing-boundaries` for a strip and a region-clipped half-ring.
 - **Topological charge extension (`TopologicalChargeExtensionPanel`)**: Dedicated per-object extension inspector (`object.extension.topological-charge`) for skyrmion / topological-charge postprocessing configuration.
 - **Spatial Regions (`RegionsCollectionInspectorPanel`, `ObjectRegionOverviewInspectorPanel`)**: Organizes region authoring across declarative specs (`RegionsRootSpec.tsx`, `RegionDetailSpec.tsx`, `RegionMagneticParametersSpec.tsx`, `RegionMeshSpec.tsx`), validating bounds and scalar material/mesh/texture overrides before commit.
@@ -91,7 +92,10 @@ viewport once applied.
 |---|---|---|
 | Geometry, CSG stack, Array 3D & Placement | `apps/control-room/src/modules/inspector/inspectors/objects/geometry/ObjectGeometrySpec.tsx` | `GeometryObjectInspectorPanel`, `BuilderPrimitiveInspectorPanel` |
 | Placement transform sections (Euler, pivot, scale) | `apps/control-room/src/modules/inspector/inspectors/objects/geometry/GeometryTransformSections.tsx` | `buildGeometryTransformSections` |
-| Scalar material & anisotropy authoring | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx` | `ObjectMaterialInspectorPanel` |
+| Role-aware material, elastic & magnetoelastic authoring | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx` | `ObjectMaterialInspectorPanel` |
+| Material header facts & role compatibility | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialHeaderFacts.ts` | `buildMaterialHeaderFacts`, `isMaterialClassCompatibleWithObjectRole` |
+| Canonical elasticity & magnetoelastic IR builders | `apps/control-room/src/modules/inspector/inspectors/objects/material/materialShared.ts` | `buildCanonicalElasticityModuleIR`, `buildCanonicalMagnetoelasticModuleIR` |
+| 10-material SI library dialog & Born validation | `apps/control-room/src/kernel/layout/MaterialLibraryDialog.tsx`, `apps/control-room/src/shared/domain/material/materialLibrary.ts` | `MaterialLibraryDialog`, `validateElasticBornStability` |
 | Absorbing boundary layer configuration | `apps/control-room/src/modules/inspector/panels/constraint/ObjectExtensionsSpecs.tsx` | `ObjectAbsorbingBoundaryInspectorPanel` |
 | Topological charge extension | `apps/control-room/src/modules/inspector/extensions/topological-charge/TopologicalChargeExtensionPanel.tsx` | `TopologicalChargeExtensionPanel` |
 | Object-owned regions & overrides | `apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionsRootSpec.tsx` | `RegionsCollectionInspectorPanel` |
