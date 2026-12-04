@@ -2311,7 +2311,8 @@
           "default_repr": "('x+',)",
           "kind": "positional_or_keyword",
           "name": "faces",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "str",
@@ -4461,7 +4462,8 @@
           "default_repr": "False",
           "kind": "positional_or_keyword",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -4500,6 +4502,7 @@
       "aliases": [
         "Elasticity"
       ],
+      "doc_path": "python-api/materials/elastic-materials.md",
       "domain": "mechanics",
       "id": "fm.Elasticity",
       "name": "Elasticity",
@@ -4508,31 +4511,44 @@
         {
           "annotation": "ElasticSymmetry",
           "kind": "keyword_only",
+          "meaning": "crystal symmetry class for stiffness assembly",
           "name": "symmetry",
-          "required": true
+          "problem_ir": "elasticity_modules[].stiffness.symmetry",
+          "required": true,
+          "unit": "1",
+          "validation": "one of 7 crystal symmetry classes"
         },
         {
           "annotation": "float",
           "kind": "keyword_only",
+          "meaning": "mass density",
           "name": "rho",
+          "problem_ir": "elasticity_modules[].density_kg_m3",
           "required": true,
-          "unit": "\\mathrmkg m^-3"
+          "unit": "\\mathrmkg m^-3",
+          "validation": "finite and positive"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "Voigt stiffness $C_{11}$",
           "name": "C11",
+          "problem_ir": "elasticity_modules[].stiffness.c11_pa",
           "required": false,
-          "unit": "Pa"
+          "unit": "Pa",
+          "validation": "required for cubic/hex/trig/tet/ortho; Born SPD"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "Voigt stiffness $C_{12}$ (or Lamé $\\lambda$)",
           "name": "C12",
+          "problem_ir": "elasticity_modules[].stiffness.c12_pa",
           "required": false,
-          "unit": "Pa"
+          "unit": "Pa",
+          "validation": "Born SPD with sibling constants"
         },
         {
           "annotation": "float | None",
@@ -4573,9 +4589,12 @@
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "Voigt shear stiffness $C_{44}$ (or Lamé $\\mu$)",
           "name": "C44",
+          "problem_ir": "elasticity_modules[].stiffness.c44_pa",
           "required": false,
-          "unit": "Pa"
+          "unit": "Pa",
+          "validation": "finite positive; Born SPD"
         },
         {
           "annotation": "float | None",
@@ -4595,44 +4614,68 @@
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "Young's modulus",
           "name": "E",
-          "required": false
+          "problem_ir": "elasticity_modules[].stiffness",
+          "required": false,
+          "unit": "Pa",
+          "validation": "positive when `symmetry=\"isotropic\"` with `nu`"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "Poisson's ratio",
           "name": "nu",
-          "required": false
+          "problem_ir": "elasticity_modules[].stiffness",
+          "required": false,
+          "unit": "1",
+          "validation": "$-1 < \\nu < 0.5$ when paired with `E`"
         },
         {
           "annotation": "Sequence[float] | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "general anisotropic stiffness matrix",
           "name": "voigt_21",
-          "required": false
+          "problem_ir": "elasticity_modules[].stiffness.upper_triangle_pa",
+          "required": false,
+          "unit": "Pa",
+          "validation": "21 finite upper-triangular entries; Born SPD"
         },
         {
           "annotation": "CrystalOrientation | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "crystal-to-lab rotation matrix",
           "name": "crystal_axes",
-          "required": false
+          "problem_ir": "elasticity_modules[].crystal_rotation_so3",
+          "required": false,
+          "unit": "1",
+          "validation": "proper rotation $R \\in SO(3)$"
         },
         {
           "annotation": "MechanicalDampingSpec | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "mechanical damping model (default zero)",
           "name": "damping",
-          "required": false
+          "problem_ir": "elasticity_modules[].damping",
+          "required": false,
+          "unit": "\\mathrms^-1$ / $Pa s",
+          "validation": "non-negative scalar or PSD 21-entry viscosity"
         },
         {
           "annotation": "bool",
           "default": false,
           "default_repr": "False",
           "kind": "keyword_only",
+          "meaning": "enable Langevin thermal phonon bath",
           "name": "thermal_bath",
-          "required": false
+          "problem_ir": "elasticity_modules[].thermal_bath_enabled",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean; nonzero damping required when `True`"
         },
         {
           "annotation": "SpatialAbsorbingLayer | None",
@@ -5960,7 +6003,8 @@
           "default_repr": "False",
           "kind": "positional_or_keyword",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -6761,6 +6805,7 @@
       "aliases": [
         "MagnetoelasticCoupling"
       ],
+      "doc_path": "python-api/materials/magnetostriction-laws.md",
       "domain": "mechanics",
       "id": "fm.MagnetoelasticCoupling",
       "name": "MagnetoelasticCoupling",
@@ -6771,8 +6816,12 @@
           "default": "cubic",
           "default_repr": "'cubic'",
           "kind": "positional_or_keyword",
+          "meaning": "magnetostriction symmetry family",
           "name": "kind",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].law.kind",
+          "required": false,
+          "unit": "1",
+          "validation": "`\"cubic\"`, `\"isotropic\"`, or `\"hexagonal\"`"
         },
         {
           "annotation": "str | None",
@@ -6785,61 +6834,90 @@
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
+          "meaning": "first magnetoelastic constant $B_1$",
           "name": "B1",
+          "problem_ir": "magnetoelastic_modules[].law.b1",
           "required": false,
-          "unit": "Pa"
+          "unit": "Pa",
+          "validation": "finite; cubic (or via `lambda_100`) and hexagonal"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
+          "meaning": "second magnetoelastic constant $B_2$",
           "name": "B2",
+          "problem_ir": "magnetoelastic_modules[].law.b2",
           "required": false,
-          "unit": "Pa"
+          "unit": "Pa",
+          "validation": "finite; cubic (or via `lambda_111`) and hexagonal"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
+          "meaning": "third hexagonal constant $B_3$",
           "name": "B3",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "name": "B4",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "name": "lambda_100",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "name": "lambda_111",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "name": "lambda_s",
+          "problem_ir": "magnetoelastic_modules[].law.b3_pa",
           "required": false,
-          "unit": "1"
+          "unit": "Pa",
+          "validation": "finite; required for `\"hexagonal\"`"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "fourth hexagonal shear constant $B_4$",
+          "name": "B4",
+          "problem_ir": "magnetoelastic_modules[].law.b4_pa",
+          "required": false,
+          "unit": "Pa",
+          "validation": "finite; required for `\"hexagonal\"`"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "cubic $[100]$ saturation magnetostriction",
+          "name": "lambda_100",
+          "problem_ir": "magnetoelastic_modules[].law.b1",
+          "required": false,
+          "unit": "1",
+          "validation": "finite; converted to `b1` via `.elasticity`"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "cubic $[111]$ saturation magnetostriction",
+          "name": "lambda_111",
+          "problem_ir": "magnetoelastic_modules[].law.b2",
+          "required": false,
+          "unit": "1",
+          "validation": "finite; converted to `b2` via `.elasticity`"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "isotropic saturation magnetostriction",
+          "name": "lambda_s",
+          "problem_ir": "magnetoelastic_modules[].law.lambda_s",
+          "required": false,
+          "unit": "1",
+          "validation": "finite; required for `\"isotropic\"`"
         },
         {
           "annotation": "bool",
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
+          "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ rotational coupling",
           "name": "include_rotation",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_lattice_rotation",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean"
         },
         {
           "annotation": "bool",
@@ -6862,8 +6940,12 @@
           "default": "stress_free",
           "default_repr": "'stress_free'",
           "kind": "positional_or_keyword",
+          "meaning": "reference state for $K_{c1}$ renormalization",
           "name": "anisotropy_reference",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].anisotropy_reference",
+          "required": false,
+          "unit": "1",
+          "validation": "`\"stress_free\"` or `\"clamped\"`"
         }
       ],
       "summary": "Magnetoelastic coupling attached to a ferromagnetic object (``Omega_FM``).",
@@ -7280,75 +7362,95 @@
           "problem_ir": "kind",
           "required": true,
           "unit": "1",
-          "validation": "`\"traction_free\"`, `\"clamped\"`, `\"prescribed_displacement\"`, or `\"prescribed_traction\"`"
+          "validation": "one of the 8 BC kinds listed above"
         },
         {
           "annotation": "str | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "named boundary surface selector",
+          "meaning": "boundary surface selector (`\"obj:z-\"` or face name)",
           "name": "surface",
           "problem_ir": "surface",
           "required": false,
           "unit": "1",
-          "validation": "non-empty string"
+          "validation": "non-empty for surface-scoped kinds"
         },
         {
           "annotation": "Sequence[float] | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "prescribed displacement vector",
+          "meaning": "prescribed Dirichlet displacement",
           "name": "u",
           "problem_ir": "u",
           "required": false,
           "unit": "m",
-          "validation": "3-component vector; required when `kind=\"prescribed_displacement\"`"
+          "validation": "3-vector; required for `\"prescribed_displacement\"`"
         },
         {
           "annotation": "Sequence[float] | None",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "prescribed surface traction vector",
+          "meaning": "prescribed Neumann surface traction",
           "name": "t",
           "problem_ir": "t",
           "required": false,
           "unit": "Pa",
-          "validation": "3-component vector; required when `kind=\"prescribed_traction\"`"
+          "validation": "3-vector; required for `\"prescribed_traction\"`"
         },
         {
           "annotation": "str | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "periodic boundary pair identifier",
           "name": "pair_id",
-          "required": false
+          "problem_ir": "pair_id",
+          "required": false,
+          "unit": "1",
+          "validation": "non-empty; required for `\"periodic\"`"
         },
         {
           "annotation": "Sequence[str] | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "faces carrying ADE-CFS-PML collars",
           "name": "faces",
-          "required": false
+          "problem_ir": "faces",
+          "required": false,
+          "unit": "1",
+          "validation": "non-empty sequence; required for `\"ade_cfs_pml\"`"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "PML collar thickness",
           "name": "width_m",
-          "required": false
+          "problem_ir": "width_m",
+          "required": false,
+          "unit": "m",
+          "validation": "positive; required for `\"ade_cfs_pml\"`"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "target normal-incidence amplitude reflection",
           "name": "target_reflection",
-          "required": false
+          "problem_ir": "target_reflection",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly in `(0, 1)`; required for `\"ade_cfs_pml\"`"
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "CFS-PML complex frequency shift $f_0$",
           "name": "f0_hz",
-          "required": false
+          "problem_ir": "f0_hz",
+          "required": false,
+          "unit": "Hz",
+          "validation": "positive; required for `\"ade_cfs_pml\"`"
         }
       ],
       "summary": "Mechanical boundary condition (v1 + v2 variants).",
@@ -10381,7 +10483,8 @@
           "default_repr": "None",
           "kind": "positional_or_keyword",
           "name": "target_reflection",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "str | None",
@@ -12585,7 +12688,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and queue/run an eigenmodes analysis.",
@@ -12803,7 +12907,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -13288,7 +13393,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and queue/run a driven frequency-response analysis.",
@@ -13482,7 +13588,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -13542,7 +13649,6 @@
       "aliases": [
         "geometry"
       ],
-      "doc_path": "python-api/materials/elastic-materials.md",
       "domain": "geometry_materials",
       "id": "fm.geometry",
       "name": "geometry",
@@ -15102,6 +15208,7 @@
       "aliases": [
         "solid"
       ],
+      "doc_path": "python-api/materials/elastic-materials.md",
       "domain": "geometry_materials",
       "id": "fm.solid",
       "name": "solid",
@@ -17702,7 +17809,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and queue/run an eigenmodes analysis.",
@@ -18167,7 +18275,8 @@
           "default_repr": "None",
           "kind": "keyword_only",
           "name": "include_mechanics",
-          "required": false
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and queue/run a driven frequency-response analysis.",
@@ -18215,7 +18324,6 @@
       "aliases": [
         "StudyBuilder.geometry"
       ],
-      "doc_path": "python-api/materials/elastic-materials.md",
       "domain": "geometry_materials",
       "id": "study.geometry",
       "name": "geometry",
@@ -19873,6 +19981,7 @@
       "aliases": [
         "StudyBuilder.solid"
       ],
+      "doc_path": "python-api/materials/elastic-materials.md",
       "domain": "geometry_materials",
       "id": "study.solid",
       "name": "solid",
@@ -20291,6 +20400,7 @@
       "aliases": [
         "StudyStagesBuilder.add_eigenmodes"
       ],
+      "doc_path": "python-api/interactions/magnetoelastic.md",
       "domain": "stages",
       "id": "study.stages.add_eigenmodes",
       "name": "add_eigenmodes",
@@ -20503,8 +20613,12 @@
           "annotation": "bool | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "enable coupled magnon–polaron eigenproblem",
           "name": "include_mechanics",
-          "required": false
+          "problem_ir": "study.include_mechanics",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean requiring active elasticity"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -20561,6 +20675,7 @@
       "aliases": [
         "StudyStagesBuilder.add_frequency_response"
       ],
+      "doc_path": "python-api/interactions/magnetoelastic.md",
       "domain": "stages",
       "id": "study.stages.add_frequency_response",
       "name": "add_frequency_response",
@@ -20742,8 +20857,12 @@
           "annotation": "bool | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "enable coupled driven harmonic response",
           "name": "include_mechanics",
-          "required": false
+          "problem_ir": "study.include_mechanics",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean requiring active elasticity"
         },
         {
           "annotation": "EquilibriumMechanicalState | None",
@@ -21249,6 +21368,7 @@
       "aliases": [
         "StudyStagesBuilder.add_relax"
       ],
+      "doc_path": "python-api/interactions/magnetoelastic.md",
       "domain": "stages",
       "id": "study.stages.add_relax",
       "name": "add_relax",
@@ -21502,9 +21622,12 @@
           "choices_ref": "SUPPORTED_RELAX_MECHANICS",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "mechanical coupling mode for a relax stage",
           "name": "mechanics",
+          "problem_ir": "study.mechanics",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "`\"none\"`, `\"prescribed_strain\"`, or `\"quasistatic\"`"
         },
         {
           "annotation": "float",
@@ -21512,10 +21635,13 @@
           "default_repr": "1e-10",
           "exclusive_min": true,
           "kind": "keyword_only",
+          "meaning": "relative residual tolerance for quasistatic equilibrium",
           "min": 0.0,
           "name": "elastic_rtol",
+          "problem_ir": "study.mechanics.picard_tolerance",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "finite positive scalar"
         },
         {
           "annotation": "Literal['auto', 'direct', 'iterative']",
@@ -21642,6 +21768,7 @@
       "aliases": [
         "StudyStagesBuilder.add_run"
       ],
+      "doc_path": "python-api/interactions/magnetoelastic.md",
       "domain": "stages",
       "id": "study.stages.add_run",
       "name": "add_run",
@@ -23569,6 +23696,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "6f6292c04e4cea8904d111f8122eafc6087cde9aacfbed1403f45ea60bccdd7c",
+  "schema_sha256": "6d1377d263228508d1fce37aba196fe7f1784203e92e3d9090d9bf3da19b6e90",
   "schema_version": "dsl_schema.v1"
 }
