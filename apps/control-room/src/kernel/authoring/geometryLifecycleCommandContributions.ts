@@ -1282,6 +1282,14 @@ function openPrimitiveDraft(
   primitiveKind: PrimitiveDraftAuthoringKind,
   draftIdentity: PrimitiveDraftIdentity = primitiveKind,
 ): void {
+  context.layout?.setActiveViewportMainModule("viewport-3d");
+  context.layout?.setActiveTab("geometry");
+  context.layout?.setPanelVisible("left", true);
+  context.layout?.setPanelVisible("right", true);
+  context.bus?.emit("explorer:tab-requested", {
+    source: "explorer",
+    tab: "model",
+  });
   context.selection?.set(
     {
       kind: "builder.primitive",

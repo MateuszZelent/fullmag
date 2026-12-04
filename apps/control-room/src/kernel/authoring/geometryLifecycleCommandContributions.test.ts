@@ -1407,6 +1407,36 @@ describe("geometry lifecycle command contributions", () => {
     });
   });
 
+  it("opens a primitive draft in the 3D Model workspace", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const bus = new EventBus<KernelEventMap>();
+    const tabRequested = vi.fn();
+    bus.on("explorer:tab-requested", tabRequested);
+    const layout = {
+      setActiveTab: vi.fn(),
+      setActiveViewportMainModule: vi.fn(),
+      setPanelVisible: vi.fn(),
+    };
+
+    await registry.execute("geometry.add-sphere", {
+      bus,
+      layout,
+      selection,
+      source: "test",
+    });
+
+    expect(layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
+    expect(layout.setActiveTab).toHaveBeenCalledWith("geometry");
+    expect(layout.setPanelVisible).toHaveBeenCalledWith("left", true);
+    expect(layout.setPanelVisible).toHaveBeenCalledWith("right", true);
+    expect(tabRequested).toHaveBeenCalledWith({ source: "explorer", tab: "model" });
+    expect(selection.get()).toMatchObject({
+      kind: "builder.primitive",
+      nodeId: "geometry:draft:sphere",
+    });
+  });
+
   it("renames a stale default draft name that the scene already took", async () => {
     const registry = registryWithLifecycleCommands();
     const selection = new SelectionController(new EventBus<KernelEventMap>());

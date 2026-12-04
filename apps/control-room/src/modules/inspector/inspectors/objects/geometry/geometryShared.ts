@@ -33,6 +33,10 @@ export type CanonicalPrimitiveKind =
   | "PolygonExtrusion"
   | "ImportedMesh";
 
+export function primitiveKindDisplayLabel(kind: CanonicalPrimitiveKind): string {
+  return kind === "PolygonExtrusion" ? "Polygon Prism" : kind;
+}
+
 export type ArchProfileMode = "parabolic_arch" | "circular_arc";
 export type CsgOperationMode = "none" | "union" | "difference" | "intersection";
 export type RevisionConflictPhase =
