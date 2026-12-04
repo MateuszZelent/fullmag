@@ -52,6 +52,8 @@ set(FEM_SOURCES
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp
     cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp
+    cpu/mfem/transport/mtj_circuit_bridge.cpp
+    ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_surface_rt0.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_direct_rt0.cpp
     gpu/cuda/exchange/exchange_plan.cpp
@@ -581,6 +583,12 @@ target_include_directories(fullmag_fem
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+set_source_files_properties(
+    cpu/mfem/transport/mtj_circuit_bridge.cpp
+    ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
+    PROPERTIES
+    INCLUDE_DIRECTORIES "${FULLMAG_BACKENDS_ROOT}/fdm/core;${FULLMAG_BACKENDS_ROOT}/fdm/include;${CMAKE_SOURCE_DIR}/include"
 )
 
 if(FULLMAG_USE_MFEM_STACK)
@@ -2555,6 +2563,27 @@ target_include_directories(fem_mtj_interface_stt_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 add_test(NAME fem_mtj_interface_stt_contract COMMAND fem_mtj_interface_stt_contract)
+
+add_executable(fem_mtj_circuit_oersted_contract tests/mtj_circuit_oersted_contract.cpp)
+target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_circuit_oersted_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_circuit_oersted_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_circuit_oersted_contract COMMAND fem_mtj_circuit_oersted_contract)
 
 add_executable(fem_mtj_gpu_zero_warm_transfer_test tests/fem_mtj_gpu_zero_warm_transfer_test.cpp)
 target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE fullmag_fem)

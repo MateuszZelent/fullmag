@@ -1,6 +1,7 @@
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
@@ -264,11 +265,18 @@ struct TunnelTransportSnapshot {
     bool unit_potential_valid = false;
     bool breakdown_triggered = false;
     bool last_converged = false;
+    bool circuit_enabled = false;
+    bool oersted_enabled = false;
+    bool circuit_has_snapshot = false;
     uint32_t last_newton_iterations = 0u;
     uint32_t last_linear_iterations = 0u;
+    uint32_t oersted_lead_closure = FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z;
     uint64_t solve_count = 0u;
     uint64_t cache_hit_count = 0u;
     uint64_t breakdown_warning_count = 0u;
+    double minus_terminal_potential_v = 0.0;
+    double plus_terminal_potential_v = 0.0;
+    double last_stage_time_s = 0.0;
     double current_a = 0.0;
     double terminal_current_a = 0.0;
     double mean_delta_phi_v = 0.0;
@@ -294,6 +302,8 @@ struct TunnelTransportSnapshot {
     std::vector<double> vcma_delta_phi_buffer;
     std::vector<double> refresh_ref_m;
     std::vector<double> stt_torque_g_xyz_per_s;
+    std::vector<double> oersted_h_xyz;
+    transport::MtjCircuitSnapshotData circuit_snapshot{};
 
     uint64_t prepare_like(const Context &ctx)
     {
@@ -308,6 +318,7 @@ struct TunnelTransportSnapshot {
         allocations += prepare_vector_capacity(vcma_delta_phi_buffer, tt.vcma_delta_phi_buffer);
         allocations += prepare_vector_capacity(refresh_ref_m, tt.refresh_ref_m);
         allocations += prepare_vector_capacity(stt_torque_g_xyz_per_s, tt.stt.torque_g_xyz_per_s);
+        allocations += prepare_vector_capacity(oersted_h_xyz, tt.oersted_h_xyz);
         return allocations;
     }
 
@@ -324,6 +335,12 @@ struct TunnelTransportSnapshot {
         unit_potential_valid = tt.unit_potential_valid;
         breakdown_triggered = tt.breakdown_triggered;
         last_converged = tt.last_converged;
+        circuit_enabled = tt.circuit_enabled;
+        oersted_enabled = tt.oersted_enabled;
+        oersted_lead_closure = tt.oersted_lead_closure;
+        minus_terminal_potential_v = tt.minus_terminal_potential_v;
+        plus_terminal_potential_v = tt.plus_terminal_potential_v;
+        last_stage_time_s = tt.last_stage_time_s;
         last_newton_iterations = tt.last_newton_iterations;
         last_linear_iterations = tt.last_linear_iterations;
         solve_count = tt.solve_count;
@@ -358,6 +375,14 @@ struct TunnelTransportSnapshot {
         refresh_ref_m.assign(tt.refresh_ref_m.begin(), tt.refresh_ref_m.end());
         stt_torque_g_xyz_per_s.assign(
             tt.stt.torque_g_xyz_per_s.begin(), tt.stt.torque_g_xyz_per_s.end());
+        oersted_h_xyz.assign(tt.oersted_h_xyz.begin(), tt.oersted_h_xyz.end());
+        if (tt.circuit_enabled && tt.circuit != nullptr) {
+            circuit_has_snapshot = true;
+            circuit_snapshot = tt.circuit->capture_snapshot();
+        } else {
+            circuit_has_snapshot = false;
+            circuit_snapshot.runtime_bytes.clear();
+        }
     }
 
     void restore_into(Context &ctx) const
@@ -373,6 +398,12 @@ struct TunnelTransportSnapshot {
         tt.unit_potential_valid = unit_potential_valid;
         tt.breakdown_triggered = breakdown_triggered;
         tt.last_converged = last_converged;
+        tt.circuit_enabled = circuit_enabled;
+        tt.oersted_enabled = oersted_enabled;
+        tt.oersted_lead_closure = oersted_lead_closure;
+        tt.minus_terminal_potential_v = minus_terminal_potential_v;
+        tt.plus_terminal_potential_v = plus_terminal_potential_v;
+        tt.last_stage_time_s = last_stage_time_s;
         tt.last_newton_iterations = last_newton_iterations;
         tt.last_linear_iterations = last_linear_iterations;
         tt.solve_count = solve_count;
@@ -401,6 +432,10 @@ struct TunnelTransportSnapshot {
         tt.refresh_ref_m.assign(refresh_ref_m.begin(), refresh_ref_m.end());
         tt.stt.torque_g_xyz_per_s.assign(
             stt_torque_g_xyz_per_s.begin(), stt_torque_g_xyz_per_s.end());
+        tt.oersted_h_xyz.assign(oersted_h_xyz.begin(), oersted_h_xyz.end());
+        if (circuit_has_snapshot && tt.circuit != nullptr) {
+            tt.circuit->restore_snapshot(circuit_snapshot);
+        }
         if (tt.vcma_bound && ctx.interfacial_anisotropy.enabled) {
             ctx.interfacial_anisotropy.barrier_voltage_view.host_delta_phi =
                 tt.vcma_delta_phi_buffer.empty() ? nullptr : tt.vcma_delta_phi_buffer.data();
@@ -428,6 +463,8 @@ struct TunnelTransportSnapshot {
         add_payload_bytes(bytes, vector_payload_bytes(vcma_delta_phi_buffer));
         add_payload_bytes(bytes, vector_payload_bytes(refresh_ref_m));
         add_payload_bytes(bytes, vector_payload_bytes(stt_torque_g_xyz_per_s));
+        add_payload_bytes(bytes, vector_payload_bytes(oersted_h_xyz));
+        add_payload_bytes(bytes, vector_payload_bytes(circuit_snapshot.runtime_bytes));
         return bytes;
     }
 };

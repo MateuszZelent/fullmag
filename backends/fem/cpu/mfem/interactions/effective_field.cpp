@@ -28,6 +28,7 @@
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/thermal_brown.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/phase_timings.hpp"
@@ -225,6 +226,7 @@ bool compute_effective_fields_for_magnetization(
             return false;
         }
         add_materialized_oersted_field(ctx, h_eff_xyz);
+        add_tunnel_transport_oersted_field(ctx, h_eff_xyz);
 
         if (ctx.thermal_brown.temperature > 0.0) {
             refresh_thermal_brown_field(ctx);

@@ -190,6 +190,134 @@ FULLMAG_FEM_API int fullmag_fem_mtj_copy_tunnel_potential_v1(
     double *out_delta_phi_per_facet,
     uint64_t facet_len);
 
+/*
+ * Milestone 2.2d-1 ExternalCircuit DAE, dynamic multi-source Oersted, and
+ * electrical/spin-diode observables ABI.
+ *
+ * Uses the exact §5.1 frozen records from docs/specs/mtj-dynamics-runtime-contract-v1.md
+ * plus additive FEM circuit/Oersted configuration descriptor.
+ */
+#ifndef FULLMAG_MTJ_CIRCUIT_ENUMS_V1_DEFINED
+#define FULLMAG_MTJ_CIRCUIT_ENUMS_V1_DEFINED
+#define FULLMAG_MTJ_CIRCUIT_FOUR_TERMINAL UINT32_C(0)
+#define FULLMAG_MTJ_CIRCUIT_TWO_TERMINAL_WITH_FL UINT32_C(1)
+#define FULLMAG_MTJ_CIRCUIT_SERIES_RECTENNA UINT32_C(2)
+
+#define FULLMAG_MTJ_DC_SOURCE_NONE UINT32_C(0)
+#define FULLMAG_MTJ_DC_SOURCE_CURRENT UINT32_C(1)
+#define FULLMAG_MTJ_DC_SOURCE_VOLTAGE UINT32_C(2)
+
+#define FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE UINT32_C(0)
+#define FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z UINT32_C(1)
+#endif
+
+#ifndef FULLMAG_MTJ_CIRCUIT_RECORDS_V1_DEFINED
+#define FULLMAG_MTJ_CIRCUIT_RECORDS_V1_DEFINED
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_circuit_desc_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    uint32_t topology;
+    uint32_t dc_source_kind;
+    uint32_t rf_enabled;
+    uint32_t has_r_load;
+    double z0_ohm;
+    double r_series_ohm;
+    double r_shunt_ohm;
+    double c_pad_f;
+    double l_field_line_h;
+    double bias_tee_c_f;
+    double bias_tee_l_h;
+    double r_load_ohm;
+    double dc_bias_si;
+    double rf_v_th_peak_v;
+    double rf_frequency_hz;
+    double rf_phase_rad;
+} fullmag_mtj_circuit_desc_v1; /* MIN_SIZE_V1 = 144 */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_circuit_stage_state_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    double time_s;
+    double v_c_pad_v;
+    double v_c_bias_tee_v;
+    double i_l_bias_tee_a;
+    double i_l_field_line_a;
+    double v_mtj_v;
+    double i_mtj_a;
+    double i_field_line_a;
+    double r_mtj_ohm;
+    double g_mtj_s;
+    double max_barrier_voltage_v;
+    double lockin_v_dc_acc;
+    double lockin_in_phase_acc;
+    double lockin_quad_acc;
+    double lockin_weight_s;
+} fullmag_mtj_circuit_stage_state_v1; /* MIN_SIZE_V1 = 152 */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_electrical_observables_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    double time_s;
+    double mtj_resistance_ohm;
+    double mtj_conductance_s;
+    double mtj_voltage_v;
+    double mtj_current_a;
+    double mtj_tmr_ratio;
+    double mtj_joule_power_w;
+    double mtj_breakdown_ratio;
+    double spin_diode_rectified_voltage_v;
+    double spin_diode_in_phase_v;
+    double spin_diode_quadrature_v;
+    double spin_diode_sensitivity_v_per_w;
+} fullmag_mtj_electrical_observables_v1; /* MIN_SIZE_V1 = 128 */
+#endif
+
+#define FULLMAG_MTJ_CIRCUIT_DESC_V1_MIN_SIZE_V1 UINT32_C(144)
+#define FULLMAG_MTJ_CIRCUIT_STAGE_STATE_V1_MIN_SIZE_V1 UINT32_C(152)
+#define FULLMAG_MTJ_ELECTRICAL_OBSERVABLES_V1_MIN_SIZE_V1 UINT32_C(128)
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fem_mtj_circuit_config_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    fullmag_mtj_circuit_desc_v1 base;
+    uint32_t ideal_bias_tee;
+    uint32_t lockin_enabled;
+    uint32_t newton_max_iters;
+    uint32_t oersted_enabled;
+    uint32_t oersted_lead_closure;
+    uint32_t refresh_effective_fields;
+    double newton_tol_v;
+    double lockin_window_start_s;
+    double lockin_window_end_s;
+    double fl_ext_current_a;
+    double v_dc_baseline_v;
+    const double *dc_envelope_program;
+    uint64_t dc_envelope_program_len;
+    const double *fl_ext_program;
+    uint64_t fl_ext_program_len;
+    const double *field_line_h_basis_xyz;
+    uint64_t field_line_h_basis_len;
+} fullmag_fem_mtj_circuit_config_v1; /* MIN_SIZE_V1 = 288 */
+
+#define FULLMAG_FEM_MTJ_CIRCUIT_CONFIG_V1_MIN_SIZE_V1 UINT32_C(288)
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_mtj_circuit_desc_v1) == 144,
+              "fullmag_mtj_circuit_desc_v1 ABI size must stay 144 bytes");
+static_assert(sizeof(fullmag_mtj_circuit_stage_state_v1) == 152,
+              "fullmag_mtj_circuit_stage_state_v1 ABI size must stay 152 bytes");
+static_assert(sizeof(fullmag_mtj_electrical_observables_v1) == 128,
+              "fullmag_mtj_electrical_observables_v1 ABI size must stay 128 bytes");
+static_assert(sizeof(fullmag_fem_mtj_circuit_config_v1) == 288,
+              "fullmag_fem_mtj_circuit_config_v1 ABI size must stay 288 bytes");
+#endif
+
+FULLMAG_FEM_API int fullmag_fem_mtj_configure_circuit_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_circuit_config_v1 *config);
+
+FULLMAG_FEM_API int fullmag_fem_mtj_query_electrical_observables_v1(
+    fullmag_fem_backend *handle,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    double *out_r_p_ref_ohm);
+
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -263,6 +264,118 @@ std::array<uint32_t, 3> sorted_tri_key(const std::array<uint32_t, 3> &tri) noexc
     return k;
 }
 
+bool is_linear_barrier(const fullmag_mtj_tunnel_barrier_desc_v1 &barrier) noexcept
+{
+    return barrier.v_half_v <= 0.0 &&
+           barrier.bdr_c1_p_per_v == 0.0 &&
+           barrier.bdr_c2_p_per_v2 == 0.0 &&
+           barrier.bdr_c1_ap_per_v == 0.0 &&
+           barrier.bdr_c2_ap_per_v2 == 0.0;
+}
+
+double assemble_tangent_conductance(
+    const std::vector<std::array<uint32_t, 3>> &minus_facets,
+    const std::vector<std::array<uint32_t, 3>> &plus_facets,
+    const std::vector<double> &facet_areas,
+    const std::vector<double> &unit_m_xyz,
+    const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+    const Tri7Quadrature &quad,
+    const mfem::Vector *phi_or_null,
+    const mfem::Vector &psi) noexcept
+{
+    double g_tan = 0.0;
+    const size_t n_facets = minus_facets.size();
+    for (size_t f = 0u; f < n_facets; ++f) {
+        const auto &m_tri = minus_facets[f];
+        const auto &p_tri = plus_facets[f];
+        const double area = facet_areas[f];
+        for (size_t q_idx = 0u; q_idx < 7u; ++q_idx) {
+            const auto &lam = quad.bary[q_idx];
+            const double wq_area = quad.weights[q_idx] * area;
+            std::array<double, 3> mm{{0.0, 0.0, 0.0}};
+            std::array<double, 3> mp{{0.0, 0.0, 0.0}};
+            double phi_m = 0.0;
+            double phi_p = 0.0;
+            double psi_m = 0.0;
+            double psi_p = 0.0;
+            for (size_t a = 0u; a < 3u; ++a) {
+                const size_t mb = static_cast<size_t>(m_tri[a]) * 3u;
+                const size_t pb = static_cast<size_t>(p_tri[a]) * 3u;
+                for (size_t c = 0u; c < 3u; ++c) {
+                    mm[c] += lam[a] * unit_m_xyz[mb + c];
+                    mp[c] += lam[a] * unit_m_xyz[pb + c];
+                }
+                if (phi_or_null != nullptr) {
+                    phi_m += lam[a] * (*phi_or_null)[static_cast<int>(m_tri[a])];
+                    phi_p += lam[a] * (*phi_or_null)[static_cast<int>(p_tri[a])];
+                }
+                psi_m += lam[a] * psi[static_cast<int>(m_tri[a])];
+                psi_p += lam[a] * psi[static_cast<int>(p_tri[a])];
+            }
+            const double norm_m = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+            const double norm_p = std::sqrt(mp[0] * mp[0] + mp[1] * mp[1] + mp[2] * mp[2]);
+            double cos_theta = 1.0;
+            if (norm_m > 1.0e-15 && norm_p > 1.0e-15) {
+                cos_theta =
+                    (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (norm_m * norm_p);
+            }
+            const double delta_phi = (phi_or_null != nullptr) ? (phi_m - phi_p) : 0.0;
+            const BdrConductanceEval bdr = eval_bdr_conductance(
+                barrier.g_p_s_per_m2,
+                barrier.g_ap_s_per_m2,
+                barrier.v_half_v,
+                barrier.bdr_c1_p_per_v,
+                barrier.bdr_c2_p_per_v2,
+                barrier.bdr_c1_ap_per_v,
+                barrier.bdr_c2_ap_per_v2,
+                cos_theta,
+                delta_phi);
+            g_tan += wq_area * bdr.g_diff * (psi_m - psi_p);
+        }
+    }
+    return g_tan;
+}
+
+struct OerstedQuadPoint {
+    std::array<double, 3> pos{};
+    double w_det_j = 0.0;
+    std::vector<double> dshape_xyz;
+};
+
+struct OerstedElemRecord {
+    double sigma = 0.0;
+    std::vector<int> dofs;
+    std::vector<double> center_dshape_xyz;
+    std::vector<OerstedQuadPoint> qpts;
+};
+
+struct TerminalLeadQuadPoint {
+    std::array<double, 3> pos{};
+    double wq_area = 0.0;
+    uint32_t oersted_elem_idx = 0u;
+    bool is_top_lead = false;
+};
+
+struct SortedFaceKey {
+    uint8_t arity = 0u;
+    std::array<uint32_t, 4> sorted{};
+
+    bool operator<(const SortedFaceKey &other) const noexcept
+    {
+        return arity < other.arity || (arity == other.arity && sorted < other.sorted);
+    }
+};
+
+struct FaceOwnerRecord {
+    uint8_t arity = 0u;
+    uint32_t owner_count = 0u;
+    uint32_t first_oersted_elem_idx = 0u;
+    std::array<uint32_t, 4> verts{};
+};
+
+constexpr double kPiConst = 3.141592653589793238462643383279502884;
+constexpr double kInvFourPi = 1.0 / (4.0 * kPiConst);
+
 struct TunnelTopologyInputs {
     const FemMeshRuntimeState *mesh_state = nullptr;
     const double *element_sigma_spm = nullptr;
@@ -318,6 +431,311 @@ struct TunnelBarrierRobinSession {
     mfem::Vector phi_cand;
     mfem::Vector r_cand;
     mfem::Vector res_cand;
+
+    // Precomputed geometry & gradients for non-variational dynamic pillar Oersted.
+    std::vector<double> node_coords_xyz;
+    std::vector<OerstedElemRecord> oersted_elements;
+    std::vector<TerminalLeadQuadPoint> terminal_lead_qpts;
+
+    bool initialize_oersted_geometry(
+        const FemMeshRuntimeState &mesh_state,
+        std::string &error)
+    {
+        node_coords_xyz = mesh_state.nodes_xyz;
+        oersted_elements.clear();
+        terminal_lead_qpts.clear();
+
+        std::unordered_set<uint32_t> minus_term_set(
+            minus_term_nodes.begin(), minus_term_nodes.end());
+        std::unordered_set<uint32_t> plus_term_set(
+            plus_term_nodes.begin(), plus_term_nodes.end());
+
+        std::map<SortedFaceKey, FaceOwnerRecord> conducting_faces;
+        std::vector<double> elem_center_z;
+
+        for (uint32_t e = 0u; e < mesh_state.n_elements; ++e) {
+            const double sigma = element_sigma_spm[e];
+            if (!(sigma > 0.0)) {
+                continue;
+            }
+            const mfem::FiniteElement *fe = fes->GetFE(static_cast<int>(e));
+            mfem::ElementTransformation *T = mfem_mesh->GetElementTransformation(static_cast<int>(e));
+            if (fe == nullptr || T == nullptr) {
+                error = "failed to retrieve MFEM finite element or transformation for Oersted";
+                return false;
+            }
+            mfem::Array<int> mfem_dofs;
+            fes->GetElementDofs(static_cast<int>(e), mfem_dofs);
+            const int ndof = mfem_dofs.Size();
+            const int dim = T->GetSpaceDim();
+            if (ndof <= 0 || dim != 3) {
+                error = "Oersted conducting element must have 3D positive DOFs";
+                return false;
+            }
+
+            OerstedElemRecord rec{};
+            rec.sigma = sigma;
+            rec.dofs.resize(static_cast<size_t>(ndof));
+            for (int a = 0; a < ndof; ++a) {
+                rec.dofs[static_cast<size_t>(a)] = mfem_dofs[a];
+            }
+
+            const mfem::IntegrationPoint &center_ip =
+                mfem::Geometries.GetCenter(fe->GetGeomType());
+            T->SetIntPoint(&center_ip);
+            mfem::DenseMatrix center_dshape(ndof, 3);
+            fe->CalcPhysDShape(*T, center_dshape);
+            rec.center_dshape_xyz.resize(static_cast<size_t>(ndof) * 3u);
+            for (int a = 0; a < ndof; ++a) {
+                for (int c = 0; c < 3; ++c) {
+                    rec.center_dshape_xyz[static_cast<size_t>(a) * 3u + static_cast<size_t>(c)] =
+                        center_dshape(a, c);
+                }
+            }
+            mfem::Vector center_phys(3);
+            T->Transform(center_ip, center_phys);
+            const double center_z = center_phys[2];
+
+            const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2);
+            rec.qpts.reserve(static_cast<size_t>(ir.GetNPoints()));
+            mfem::Vector phys(3);
+            mfem::DenseMatrix dshape(ndof, 3);
+            for (int q_idx = 0; q_idx < ir.GetNPoints(); ++q_idx) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q_idx);
+                T->SetIntPoint(&ip);
+                T->Transform(ip, phys);
+                fe->CalcPhysDShape(*T, dshape);
+                OerstedQuadPoint qp{};
+                qp.pos = {phys[0], phys[1], phys[2]};
+                qp.w_det_j = ip.weight * std::abs(T->Weight());
+                qp.dshape_xyz.resize(static_cast<size_t>(ndof) * 3u);
+                for (int a = 0; a < ndof; ++a) {
+                    for (int c = 0; c < 3; ++c) {
+                        qp.dshape_xyz[static_cast<size_t>(a) * 3u + static_cast<size_t>(c)] =
+                            dshape(a, c);
+                    }
+                }
+                rec.qpts.push_back(std::move(qp));
+            }
+
+            const uint32_t oersted_idx = static_cast<uint32_t>(oersted_elements.size());
+            oersted_elements.push_back(std::move(rec));
+            elem_center_z.push_back(center_z);
+
+            ElementTopology topo{};
+            if (!element_topology(mesh_state.cell_types[e], topo)) {
+                error = "unsupported cell type while extracting conducting terminal faces";
+                return false;
+            }
+            const uint32_t cell_begin = mesh_state.cell_offsets[e];
+            for (uint8_t lf = 0u; lf < topo.faces.entity_count; ++lf) {
+                const uint8_t f_begin = topo.faces.offsets[lf];
+                const uint8_t f_end = topo.faces.offsets[lf + 1u];
+                const uint8_t arity = static_cast<uint8_t>(f_end - f_begin);
+                if (arity != 3u && arity != 4u) {
+                    continue;
+                }
+                SortedFaceKey key{};
+                key.arity = arity;
+                std::array<uint32_t, 4> raw_verts{};
+                for (uint8_t a = 0u; a < arity; ++a) {
+                    const uint32_t node =
+                        mesh_state.cell_nodes[cell_begin + topo.faces.nodes[f_begin + a]];
+                    raw_verts[a] = node;
+                    key.sorted[a] = node;
+                }
+                std::sort(key.sorted.begin(), key.sorted.begin() + arity);
+                auto &entry = conducting_faces[key];
+                if (entry.owner_count == 0u) {
+                    entry.arity = arity;
+                    entry.first_oersted_elem_idx = oersted_idx;
+                    entry.verts = raw_verts;
+                }
+                entry.owner_count += 1u;
+            }
+        }
+
+        const auto append_lead_tri = [&](
+            const std::array<uint32_t, 3> &tri,
+            uint32_t oersted_elem_idx,
+            double ez) {
+            const double area = triangle_area_from_xyz(node_coords_xyz, tri);
+            if (!(area > 0.0) || !std::isfinite(area)) {
+                return;
+            }
+            double tri_z = 0.0;
+            for (size_t a = 0u; a < 3u; ++a) {
+                tri_z += node_coords_xyz[static_cast<size_t>(tri[a]) * 3u + 2u];
+            }
+            tri_z /= 3.0;
+            const bool is_top = tri_z > ez;
+            for (size_t q_idx = 0u; q_idx < 7u; ++q_idx) {
+                const auto &lam = quad.bary[q_idx];
+                TerminalLeadQuadPoint lqp{};
+                lqp.wq_area = quad.weights[q_idx] * area;
+                lqp.oersted_elem_idx = oersted_elem_idx;
+                lqp.is_top_lead = is_top;
+                for (size_t a = 0u; a < 3u; ++a) {
+                    const size_t b = static_cast<size_t>(tri[a]) * 3u;
+                    for (size_t c = 0u; c < 3u; ++c) {
+                        lqp.pos[c] += lam[a] * node_coords_xyz[b + c];
+                    }
+                }
+                terminal_lead_qpts.push_back(lqp);
+            }
+        };
+
+        for (const auto &kv : conducting_faces) {
+            const FaceOwnerRecord &rec = kv.second;
+            if (rec.owner_count != 1u) {
+                continue;
+            }
+            bool all_minus = true;
+            bool all_plus = true;
+            for (uint8_t a = 0u; a < rec.arity; ++a) {
+                const uint32_t v = rec.verts[a];
+                if (minus_term_set.count(v) == 0u) {
+                    all_minus = false;
+                }
+                if (plus_term_set.count(v) == 0u) {
+                    all_plus = false;
+                }
+            }
+            if (!all_minus && !all_plus) {
+                continue;
+            }
+            const double ez = elem_center_z[rec.first_oersted_elem_idx];
+            if (rec.arity == 3u) {
+                append_lead_tri(
+                    {rec.verts[0], rec.verts[1], rec.verts[2]},
+                    rec.first_oersted_elem_idx,
+                    ez);
+            } else if (rec.arity == 4u) {
+                append_lead_tri(
+                    {rec.verts[0], rec.verts[1], rec.verts[2]},
+                    rec.first_oersted_elem_idx,
+                    ez);
+                append_lead_tri(
+                    {rec.verts[0], rec.verts[2], rec.verts[3]},
+                    rec.first_oersted_elem_idx,
+                    ez);
+            }
+        }
+        return true;
+    }
+
+    void compute_pillar_oersted(
+        const std::vector<double> &potential_v,
+        const std::vector<uint8_t> &magnetic_node_mask,
+        uint32_t lead_closure,
+        std::vector<double> &out_h_xyz) const
+    {
+        const size_t target_len = static_cast<size_t>(n_nodes) * 3u;
+        out_h_xyz.assign(target_len, 0.0);
+        if (potential_v.size() != static_cast<size_t>(n_nodes) || oersted_elements.empty()) {
+            return;
+        }
+
+        // Precompute weighted volume currents (J_w = w_detJ * J) and element-center J_z for leads.
+        struct SrcVolumeCurrent {
+            std::array<double, 3> pos{};
+            std::array<double, 3> j_weighted{};
+        };
+        std::vector<SrcVolumeCurrent> vol_sources;
+        size_t total_qpts = 0u;
+        for (const auto &el : oersted_elements) {
+            total_qpts += el.qpts.size();
+        }
+        vol_sources.reserve(total_qpts);
+        std::vector<double> elem_center_jz(oersted_elements.size(), 0.0);
+
+        for (size_t ei = 0u; ei < oersted_elements.size(); ++ei) {
+            const auto &el = oersted_elements[ei];
+            const size_t ndof = el.dofs.size();
+            double grad_center_z = 0.0;
+            for (size_t a = 0u; a < ndof; ++a) {
+                grad_center_z += el.center_dshape_xyz[a * 3u + 2u] * potential_v[static_cast<size_t>(el.dofs[a])];
+            }
+            elem_center_jz[ei] = -el.sigma * grad_center_z;
+
+            for (const auto &qp : el.qpts) {
+                double gx = 0.0;
+                double gy = 0.0;
+                double gz = 0.0;
+                for (size_t a = 0u; a < ndof; ++a) {
+                    const double phi_a = potential_v[static_cast<size_t>(el.dofs[a])];
+                    gx += qp.dshape_xyz[a * 3u + 0u] * phi_a;
+                    gy += qp.dshape_xyz[a * 3u + 1u] * phi_a;
+                    gz += qp.dshape_xyz[a * 3u + 2u] * phi_a;
+                }
+                const double scale = -el.sigma * qp.w_det_j;
+                SrcVolumeCurrent src{};
+                src.pos = qp.pos;
+                src.j_weighted = {scale * gx, scale * gy, scale * gz};
+                vol_sources.push_back(src);
+            }
+        }
+
+        const bool use_leads =
+            (lead_closure == FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z) &&
+            !terminal_lead_qpts.empty();
+        const std::ptrdiff_t n_nodes_s = static_cast<std::ptrdiff_t>(n_nodes);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (std::ptrdiff_t i = 0; i < n_nodes_s; ++i) {
+            const size_t ni = static_cast<size_t>(i);
+            if (!magnetic_node_mask.empty() && magnetic_node_mask[ni] == 0u) {
+                continue;
+            }
+            const double rx = node_coords_xyz[ni * 3u + 0u];
+            const double ry = node_coords_xyz[ni * 3u + 1u];
+            const double rz = node_coords_xyz[ni * 3u + 2u];
+            double hx = 0.0;
+            double hy = 0.0;
+            double hz = 0.0;
+
+            for (const auto &src : vol_sources) {
+                const double dx = rx - src.pos[0];
+                const double dy = ry - src.pos[1];
+                const double dz = rz - src.pos[2];
+                const double r2 = dx * dx + dy * dy + dz * dz;
+                if (r2 <= 1.0e-34) {
+                    continue;
+                }
+                const double inv_r3 = kInvFourPi / (r2 * std::sqrt(r2));
+                const double jx = src.j_weighted[0];
+                const double jy = src.j_weighted[1];
+                const double jz = src.j_weighted[2];
+                hx += inv_r3 * (jy * dz - jz * dy);
+                hy += inv_r3 * (jz * dx - jx * dz);
+                hz += inv_r3 * (jx * dy - jy * dx);
+            }
+
+            if (use_leads) {
+                for (const auto &lqp : terminal_lead_qpts) {
+                    const double dx = rx - lqp.pos[0];
+                    const double dy = ry - lqp.pos[1];
+                    const double rho2 = dx * dx + dy * dy;
+                    if (rho2 <= 1.0e-32) {
+                        continue;
+                    }
+                    const double s = lqp.is_top_lead ? (lqp.pos[2] - rz) : (rz - lqp.pos[2]);
+                    const double r = std::sqrt(rho2 + s * s);
+                    const double jz = elem_center_jz[lqp.oersted_elem_idx];
+                    const double factor =
+                        (jz * lqp.wq_area * kInvFourPi / rho2) * (1.0 - s / r);
+                    hx -= factor * dy;
+                    hy += factor * dx;
+                }
+            }
+
+            out_h_xyz[ni * 3u + 0u] = hx;
+            out_h_xyz[ni * 3u + 1u] = hy;
+            out_h_xyz[ni * 3u + 2u] = hz;
+        }
+    }
 
     bool normalize_magnetization(
         const double *node_m_xyz,
@@ -570,7 +988,8 @@ struct TunnelBarrierRobinSession {
         TunnelBarrierRobinSolution &out,
         std::vector<double> *out_facet_delta_phi,
         std::string &error,
-        int *error_code_out = nullptr)
+        int *error_code_out = nullptr,
+        double *out_tangent_conductance_s = nullptr)
     {
         if (!std::isfinite(v_minus) || !std::isfinite(v_plus)) {
             return set_invalid(error, error_code_out, "tunnel robin terminal potentials must be finite");
@@ -584,8 +1003,90 @@ struct TunnelBarrierRobinSession {
         out.newton_iterations = 0u;
         out.linear_iterations_total = 0u;
         out.converged = false;
+        if (out_tangent_conductance_s != nullptr) {
+            *out_tangent_conductance_s = 0.0;
+        }
 
         try {
+            const double applied_dv = v_minus - v_plus;
+            if (std::abs(applied_dv) <= 1.0e-30) {
+                out.potential_v.assign(static_cast<size_t>(vsize), v_plus);
+                for (uint32_t d = 0u; d < n_nodes; ++d) {
+                    if (!active_dof[d]) {
+                        out.potential_v[static_cast<size_t>(d)] = 0.0;
+                    }
+                }
+                out.current_a = 0.0;
+                out.mean_delta_phi_v = 0.0;
+                out.max_abs_delta_phi_v = 0.0;
+                out.terminal_current_a = 0.0;
+                out.flux_balance_rel_error = 0.0;
+                out.final_residual_norm = 0.0;
+                out.newton_iterations = 0u;
+                out.converged = true;
+                out.resolved_solver = "zero_bias_tangent";
+                if (out_facet_delta_phi != nullptr) {
+                    out_facet_delta_phi->assign(minus_facets.size(), 0.0);
+                }
+                if (out_tangent_conductance_s != nullptr) {
+                    mfem::SparseMatrix r_unit(vsize, vsize);
+                    RobinIntegrals robin_unit{};
+                    assemble_robin_terms(
+                        n_nodes,
+                        active_dof,
+                        minus_facets,
+                        plus_facets,
+                        facet_areas,
+                        total_area,
+                        unit_m_xyz,
+                        barrier,
+                        quad,
+                        nullptr,
+                        true,
+                        nullptr,
+                        &r_unit,
+                        robin_unit);
+                    phi_dir = 0.0;
+                    clamp_dirichlet(phi_dir, 1.0, 0.0);
+                    k_bulk->Mult(phi_dir, k_phi);
+                    r_unit.Mult(phi_dir, r_vec);
+                    res_total = k_phi;
+                    res_total += r_vec;
+                    res_total.Neg();
+                    uint32_t lin_iters = 0u;
+                    if (!solve_linear_system(
+                            r_unit,
+                            res_total,
+                            linear_rel_tol,
+                            linear_max_iters,
+                            delta_phi,
+                            lin_iters,
+                            out.resolved_solver,
+                            error,
+                            error_code_out)) {
+                        return false;
+                    }
+                    out.linear_iterations_total += lin_iters;
+                    phi_cand = phi_dir;
+                    phi_cand += delta_phi;
+                    clamp_dirichlet(phi_cand, 1.0, 0.0);
+                    const double g_tan = assemble_tangent_conductance(
+                        minus_facets,
+                        plus_facets,
+                        facet_areas,
+                        unit_m_xyz,
+                        barrier,
+                        quad,
+                        nullptr,
+                        phi_cand);
+                    *out_tangent_conductance_s = g_tan;
+                    out.resistance_ohm = (g_tan > 0.0) ? (1.0 / g_tan) : 0.0;
+                } else {
+                    out.resistance_ohm = 0.0;
+                }
+                return true;
+            }
+
             phi_dir = 0.0;
             clamp_dirichlet(phi_dir, v_minus, v_plus);
 
@@ -727,7 +1228,6 @@ struct TunnelBarrierRobinSession {
                 (std::abs(out.current_a) > 1.0e-30)
                     ? std::abs(out.terminal_current_a - out.current_a) / std::abs(out.current_a)
                     : std::abs(out.terminal_current_a);
-            const double applied_dv = v_minus - v_plus;
             out.resistance_ohm =
                 (std::abs(out.current_a) > 1.0e-30) ? (applied_dv / out.current_a) : 0.0;
             out.converged =
@@ -756,6 +1256,63 @@ struct TunnelBarrierRobinSession {
                     error_code_out,
                     FULLMAG_FEM_ERR_INTERNAL,
                     "FEM MTJ tunnel Robin Newton solver failed to reach newton_rel_tol");
+            }
+            if (out_tangent_conductance_s != nullptr) {
+                if (force_linear_picard_only || is_linear_barrier(barrier)) {
+                    *out_tangent_conductance_s = out.current_a / applied_dv;
+                } else {
+                    mfem::SparseMatrix r_jac(vsize, vsize);
+                    RobinIntegrals robin_jac{};
+                    assemble_robin_terms(
+                        n_nodes,
+                        active_dof,
+                        minus_facets,
+                        plus_facets,
+                        facet_areas,
+                        total_area,
+                        unit_m_xyz,
+                        barrier,
+                        quad,
+                        &phi,
+                        true,
+                        nullptr,
+                        &r_jac,
+                        robin_jac);
+                    phi_dir = 0.0;
+                    clamp_dirichlet(phi_dir, 1.0, 0.0);
+                    k_bulk->Mult(phi_dir, k_phi);
+                    r_jac.Mult(phi_dir, r_vec);
+                    res_total = k_phi;
+                    res_total += r_vec;
+                    res_total.Neg();
+                    uint32_t tan_lin_iters = 0u;
+                    std::string tan_solver;
+                    if (!solve_linear_system(
+                            r_jac,
+                            res_total,
+                            linear_rel_tol,
+                            linear_max_iters,
+                            delta_phi,
+                            tan_lin_iters,
+                            tan_solver,
+                            error,
+                            error_code_out)) {
+                        return false;
+                    }
+                    out.linear_iterations_total += tan_lin_iters;
+                    phi_cand = phi_dir;
+                    phi_cand += delta_phi;
+                    clamp_dirichlet(phi_cand, 1.0, 0.0);
+                    *out_tangent_conductance_s = assemble_tangent_conductance(
+                        minus_facets,
+                        plus_facets,
+                        facet_areas,
+                        unit_m_xyz,
+                        barrier,
+                        quad,
+                        &phi,
+                        phi_cand);
+                }
             }
             return true;
         } catch (const std::runtime_error &ex) {
@@ -999,6 +1556,9 @@ bool build_session_from_inputs(
         session->phi_cand.SetSize(vsize);
         session->r_cand.SetSize(vsize);
         session->res_cand.SetSize(vsize);
+        if (!session->initialize_oersted_geometry(mesh_state, error)) {
+            return set_invalid(error, error_code_out, error);
+        }
     } catch (const std::exception &ex) {
         return set_error(error, error_code_out, FULLMAG_FEM_ERR_INTERNAL, ex.what());
     }
@@ -1058,6 +1618,33 @@ void populate_scaled_unit_solution(
     state.last_newton_iterations = 0u;
     state.last_converged = true;
     state.has_valid_solution = true;
+}
+
+void store_unit_solution(
+    TunnelTransportRuntimeState &tt,
+    const std::vector<std::array<uint32_t, 3>> &minus_facets,
+    const std::vector<std::array<uint32_t, 3>> &plus_facets,
+    TunnelBarrierRobinSolution &&sol)
+{
+    tt.unit_potential_v = std::move(sol.potential_v);
+    tt.unit_current_a = sol.current_a;
+    tt.unit_terminal_current_a = sol.terminal_current_a;
+    tt.unit_mean_delta_phi_v = sol.mean_delta_phi_v;
+    tt.unit_max_abs_delta_phi_v = sol.max_abs_delta_phi_v;
+    tt.unit_resistance_ohm = sol.resistance_ohm;
+    tt.unit_flux_balance_rel_error = sol.flux_balance_rel_error;
+    tt.unit_delta_phi_per_facet.resize(minus_facets.size());
+    for (size_t f = 0u; f < minus_facets.size(); ++f) {
+        double df = 0.0;
+        for (size_t a = 0u; a < 3u; ++a) {
+            df += tt.unit_potential_v[minus_facets[f][a]] -
+                  tt.unit_potential_v[plus_facets[f][a]];
+        }
+        tt.unit_delta_phi_per_facet[f] = df / 3.0;
+    }
+    tt.unit_potential_valid = true;
+    tt.last_linear_iterations = sol.linear_iterations_total;
+    tt.resolved_solver = std::move(sol.resolved_solver);
 }
 
 void publish_vcma_voltage_view(Context &ctx) noexcept
@@ -1277,7 +1864,47 @@ bool configure_tunnel_transport(
     tt.potential_v.assign(static_cast<size_t>(ctx.mesh.n_nodes), 0.0);
     tt.unit_potential_v.assign(static_cast<size_t>(ctx.mesh.n_nodes), 0.0);
     tt.delta_phi_per_facet.assign(session->minus_facets.size(), 0.0);
+    tt.unit_delta_phi_per_facet.assign(session->minus_facets.size(), 0.0);
     tt.session = session;
+
+    // Precompute reference parallel 4T stack resistance R_{P,ref,4T} at zero bias (linearized G_P).
+    {
+        fullmag_mtj_tunnel_barrier_desc_v1 barrier_p0 = barrier;
+        barrier_p0.v_half_v = 0.0;
+        barrier_p0.bdr_c1_p_per_v = 0.0;
+        barrier_p0.bdr_c2_p_per_v2 = 0.0;
+        barrier_p0.bdr_c1_ap_per_v = 0.0;
+        barrier_p0.bdr_c2_ap_per_v2 = 0.0;
+        std::vector<double> m_parallel(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
+        for (uint32_t i = 0u; i < ctx.mesh.n_nodes; ++i) {
+            m_parallel[static_cast<size_t>(i) * 3u + 2u] = 1.0;
+        }
+        TunnelBarrierRobinSolution sol_p;
+        int p_err = FULLMAG_FEM_OK;
+        if (!session->solve(
+                m_parallel.data(),
+                m_parallel.size(),
+                barrier_p0,
+                1.0,
+                0.0,
+                tt.linear_rel_tol,
+                tt.linear_max_iters,
+                tt.newton_rel_tol,
+                tt.newton_max_iters,
+                true,
+                nullptr,
+                sol_p,
+                nullptr,
+                error,
+                &p_err)) {
+            tt = TunnelTransportRuntimeState{};
+            if (error_code_out != nullptr) {
+                *error_code_out = (p_err == FULLMAG_FEM_OK) ? FULLMAG_FEM_ERR_INTERNAL : p_err;
+            }
+            return false;
+        }
+        tt.r_p_ref_4t_ohm = (sol_p.current_a > 0.0) ? (1.0 / sol_p.current_a) : 0.0;
+    }
 
     // Collect sorted unique barrier interface node indices for threshold refresh checks.
     {
@@ -1391,6 +2018,213 @@ bool configure_tunnel_transport(
     return true;
 }
 
+bool configure_tunnel_circuit(
+    Context &ctx,
+    const fullmag_fem_mtj_circuit_config_v1 *config,
+    std::string &error,
+    int *error_code_out)
+{
+    error.clear();
+    if (error_code_out != nullptr) {
+        *error_code_out = FULLMAG_FEM_OK;
+    }
+
+    auto &tt = ctx.tunnel_transport;
+    tt.circuit_enabled = false;
+    tt.oersted_enabled = false;
+    tt.oersted_lead_closure = FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z;
+    tt.circuit.reset();
+    tt.field_line_h_basis_xyz.clear();
+    tt.oersted_h_xyz.clear();
+    ctx.stepper.workspace.fsal_valid = false;
+
+    if (config == nullptr) {
+        return true;
+    }
+
+    const bool gpu_requested =
+        ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
+        ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE ||
+        ctx.gpu_state.device.lifecycle.allocated;
+    if (gpu_requested) {
+        return set_error(
+            error,
+            error_code_out,
+            FULLMAG_FEM_ERR_UNAVAILABLE,
+            "FEM MTJ ExternalCircuit DAE supports CPU FP64 execution only (strict GPU lane refused without CPU fallback)");
+    }
+    if (!tt.enabled || tt.session == nullptr) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "fullmag_fem_mtj_configure_circuit_v1 requires tunnel_transport to be configured first");
+    }
+    if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "FEM MTJ ExternalCircuit DAE requires FP64 (FULLMAG_FEM_PRECISION_DOUBLE)");
+    }
+    if (!validate_mtj_abi_prefix_v1(
+            config->prefix,
+            FULLMAG_FEM_MTJ_CIRCUIT_CONFIG_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_fem_mtj_circuit_config_v1",
+            error)) {
+        return set_invalid(error, error_code_out, error);
+    }
+    const bool enable_circuit =
+        (config->prefix.required_features & FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE) != 0u ||
+        (config->base.prefix.required_features & FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE) != 0u;
+    const bool enable_oersted = config->oersted_enabled != 0u;
+    if (!enable_circuit && !enable_oersted) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "fullmag_fem_mtj_configure_circuit_v1 requires external circuit and/or Oersted enabled");
+    }
+    if (enable_circuit &&
+        !validate_mtj_abi_prefix_v1(
+            config->base.prefix,
+            FULLMAG_MTJ_CIRCUIT_DESC_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_mtj_circuit_desc_v1",
+            error)) {
+        return set_invalid(error, error_code_out, error);
+    }
+    if (config->oersted_lead_closure > FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z) {
+        return set_invalid(
+            error, error_code_out, "mtj_circuit invalid oersted_lead_closure policy");
+    }
+    const uint64_t expected_field_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    if (config->field_line_h_basis_len > 0u) {
+        if (config->field_line_h_basis_xyz == nullptr ||
+            config->field_line_h_basis_len != expected_field_len) {
+            return set_invalid(
+                error,
+                error_code_out,
+                "fullmag_fem_mtj_circuit_config_v1 field_line_h_basis_xyz pointer/length mismatch");
+        }
+        for (uint64_t i = 0u; i < config->field_line_h_basis_len; ++i) {
+            if (!std::isfinite(config->field_line_h_basis_xyz[i])) {
+                return set_invalid(
+                    error,
+                    error_code_out,
+                    "fullmag_fem_mtj_circuit_config_v1 field_line_h_basis_xyz contains non-finite value");
+            }
+        }
+    }
+    if (config->dc_envelope_program_len > 0u && config->dc_envelope_program == nullptr) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "fullmag_fem_mtj_circuit_config_v1 dc_envelope_program is null");
+    }
+    if (config->fl_ext_program_len > 0u && config->fl_ext_program == nullptr) {
+        return set_invalid(
+            error,
+            error_code_out,
+            "fullmag_fem_mtj_circuit_config_v1 fl_ext_program is null");
+    }
+
+    std::shared_ptr<MtjCircuitBridge> bridge;
+    if (enable_circuit) {
+        MtjCircuitBridgeConfig bcfg{};
+        bcfg.topology = config->base.topology;
+        bcfg.dc_source_kind = config->base.dc_source_kind;
+        bcfg.rf_enabled = config->base.rf_enabled;
+        bcfg.has_r_load = config->base.has_r_load;
+        bcfg.ideal_bias_tee = config->ideal_bias_tee;
+        bcfg.lockin_enabled = config->lockin_enabled;
+        bcfg.newton_max_iters = config->newton_max_iters;
+        bcfg.z0_ohm = config->base.z0_ohm;
+        bcfg.r_series_ohm = config->base.r_series_ohm;
+        bcfg.r_shunt_ohm = config->base.r_shunt_ohm;
+        bcfg.c_pad_f = config->base.c_pad_f;
+        bcfg.l_field_line_h = config->base.l_field_line_h;
+        bcfg.bias_tee_c_f = config->base.bias_tee_c_f;
+        bcfg.bias_tee_l_h = config->base.bias_tee_l_h;
+        bcfg.r_load_ohm = config->base.r_load_ohm;
+        bcfg.dc_bias_si = config->base.dc_bias_si;
+        bcfg.rf_v_th_peak_v = config->base.rf_v_th_peak_v;
+        bcfg.rf_frequency_hz = config->base.rf_frequency_hz;
+        bcfg.rf_phase_rad = config->base.rf_phase_rad;
+        bcfg.newton_tol_v = config->newton_tol_v;
+        bcfg.lockin_window_start_s = config->lockin_window_start_s;
+        bcfg.lockin_window_end_s = config->lockin_window_end_s;
+        bcfg.fl_ext_current_a = config->fl_ext_current_a;
+        bcfg.v_dc_baseline_v = config->v_dc_baseline_v;
+        bcfg.r_p_ref_4t_ohm = tt.r_p_ref_4t_ohm;
+        bcfg.v_breakdown_v = tt.barrier.v_breakdown_v;
+        if (config->dc_envelope_program_len > 0u) {
+            bcfg.dc_envelope_program.assign(
+                config->dc_envelope_program,
+                config->dc_envelope_program + config->dc_envelope_program_len);
+        }
+        if (config->fl_ext_program_len > 0u) {
+            bcfg.fl_ext_program.assign(
+                config->fl_ext_program,
+                config->fl_ext_program + config->fl_ext_program_len);
+        }
+
+        bridge = std::make_shared<MtjCircuitBridge>();
+        if (!bridge->initialize(bcfg, error)) {
+            return set_invalid(error, error_code_out, error);
+        }
+    }
+
+    tt.circuit = std::move(bridge);
+    tt.circuit_enabled = enable_circuit;
+    tt.oersted_enabled = enable_oersted;
+    tt.oersted_lead_closure = config->oersted_lead_closure;
+    if (config->field_line_h_basis_len > 0u) {
+        tt.field_line_h_basis_xyz.assign(
+            config->field_line_h_basis_xyz,
+            config->field_line_h_basis_xyz + config->field_line_h_basis_len);
+    }
+    if (tt.oersted_enabled) {
+        tt.oersted_h_xyz.assign(static_cast<size_t>(expected_field_len), 0.0);
+    }
+    tt.has_valid_solution = false;
+    tt.unit_potential_valid = false;
+    tt.breakdown_triggered = false;
+
+    if (!evaluate_tunnel_transport_stage(ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
+        tt.circuit_enabled = false;
+        tt.oersted_enabled = false;
+        tt.circuit.reset();
+        tt.field_line_h_basis_xyz.clear();
+        tt.oersted_h_xyz.clear();
+        if (error_code_out != nullptr) {
+            *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+        }
+        return false;
+    }
+
+    if (config->refresh_effective_fields != 0u) {
+        if (!compute_effective_fields_for_magnetization(
+                ctx,
+                ctx.state.m_xyz,
+                ctx.state.current_time,
+                ctx.exchange.h_xyz,
+                ctx.demag.h_xyz,
+                ctx.effective_field.h_xyz,
+                nullptr,
+                nullptr,
+                false,
+                nullptr,
+                error,
+                0u)) {
+            if (error_code_out != nullptr) {
+                *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool evaluate_tunnel_transport_stage(
     Context &ctx,
     const std::vector<double> &m_xyz,
@@ -1398,7 +2232,6 @@ bool evaluate_tunnel_transport_stage(
     uint64_t stage_identity,
     std::string &error)
 {
-    (void)evaluation_time_s;
     (void)stage_identity;
 
     auto &tt = ctx.tunnel_transport;
@@ -1417,17 +2250,21 @@ bool evaluate_tunnel_transport_stage(
         error = "FEM MTJ broken-H1 tunnel transport refused on GPU lane without CPU fallback";
         return false;
     }
+    if (m_xyz.size() != static_cast<size_t>(tt.session->n_nodes) * 3u) {
+        error = "tunnel transport stage m_xyz length mismatch";
+        return false;
+    }
 
-    bool skip_solve = false;
-    if (tt.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD &&
-        tt.has_valid_solution &&
-        tt.refresh_ref_m.size() == tt.barrier_node_indices.size() * 3u) {
-        double max_dm_sq = 0.0;
-        const size_t n_bn = tt.barrier_node_indices.size();
-        if (m_xyz.size() != static_cast<size_t>(tt.session->n_nodes) * 3u) {
-            error = "tunnel transport stage m_xyz length mismatch";
+    tt.last_stage_time_s = evaluation_time_s;
+
+    auto mag_within_threshold = [&]() -> bool {
+        if (tt.barrier.refresh_mode != FULLMAG_MTJ_REFRESH_MAG_THRESHOLD ||
+            !tt.has_valid_solution ||
+            tt.refresh_ref_m.size() != tt.barrier_node_indices.size() * 3u) {
             return false;
         }
+        double max_dm_sq = 0.0;
+        const size_t n_bn = tt.barrier_node_indices.size();
         for (size_t k = 0u; k < n_bn; ++k) {
             const size_t b = static_cast<size_t>(tt.barrier_node_indices[k]) * 3u;
             const size_t rb = k * 3u;
@@ -1439,18 +2276,37 @@ bool evaluate_tunnel_transport_stage(
                 max_dm_sq = dsq;
             }
         }
-        const double max_dm = std::sqrt(max_dm_sq);
-        if (max_dm < tt.barrier.refresh_epsilon_m) {
-            skip_solve = true;
-            tt.cache_hit_count += 1u;
-        }
-    }
+        return std::sqrt(max_dm_sq) < tt.barrier.refresh_epsilon_m;
+    };
 
-    if (!skip_solve) {
-        if (tt.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_UNIT_BIAS_LINEAR) {
-            const double dv = tt.minus_terminal_potential_v - tt.plus_terminal_potential_v;
-            if (std::abs(dv) > 1.0e-30) {
-                TunnelBarrierRobinSolution sol;
+    auto update_refresh_ref_m = [&]() {
+        if (tt.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD) {
+            const size_t n_bn = tt.barrier_node_indices.size();
+            tt.refresh_ref_m.resize(n_bn * 3u);
+            for (size_t k = 0u; k < n_bn; ++k) {
+                const size_t b = static_cast<size_t>(tt.barrier_node_indices[k]) * 3u;
+                const size_t rb = k * 3u;
+                tt.refresh_ref_m[rb + 0u] = m_xyz[b + 0u];
+                tt.refresh_ref_m[rb + 1u] = m_xyz[b + 1u];
+                tt.refresh_ref_m[rb + 2u] = m_xyz[b + 2u];
+            }
+        }
+    };
+
+    if (tt.circuit_enabled) {
+        if (tt.circuit == nullptr) {
+            error = "tunnel_transport circuit_enabled without an active MtjCircuitBridge";
+            return false;
+        }
+        const double dt_stage_s = std::max(0.0, evaluation_time_s - ctx.state.current_time);
+        const bool linear_bar = is_linear_barrier(tt.barrier);
+
+        if (linear_bar) {
+            const bool cache_hit = mag_within_threshold() && tt.unit_potential_valid;
+            if (cache_hit) {
+                tt.cache_hit_count += 1u;
+            } else {
+                TunnelBarrierRobinSolution unit_sol;
                 int err_code = FULLMAG_FEM_OK;
                 if (!tt.session->solve(
                         m_xyz.data(),
@@ -1464,89 +2320,302 @@ bool evaluate_tunnel_transport_stage(
                         tt.newton_max_iters,
                         true,
                         nullptr,
-                        sol,
+                        unit_sol,
                         nullptr,
                         error,
                         &err_code)) {
                     return false;
                 }
-                tt.unit_potential_v = std::move(sol.potential_v);
-                tt.unit_current_a = sol.current_a;
-                tt.unit_terminal_current_a = sol.terminal_current_a;
-                tt.unit_mean_delta_phi_v = sol.mean_delta_phi_v;
-                tt.unit_max_abs_delta_phi_v = sol.max_abs_delta_phi_v;
-                tt.unit_resistance_ohm = sol.resistance_ohm;
-                tt.unit_flux_balance_rel_error = sol.flux_balance_rel_error;
-                tt.unit_potential_valid = true;
-                tt.last_linear_iterations = sol.linear_iterations_total;
-                tt.resolved_solver = std::move(sol.resolved_solver);
-            } else {
-                tt.last_linear_iterations = 0u;
-                tt.resolved_solver = "zero_bias_shortcut";
+                store_unit_solution(
+                    tt,
+                    tt.session->minus_facets,
+                    tt.session->plus_facets,
+                    std::move(unit_sol));
+                tt.solve_count += 1u;
+                update_refresh_ref_m();
             }
-            populate_scaled_unit_solution(
-                tt.session,
-                tt.minus_terminal_potential_v,
-                tt.plus_terminal_potential_v,
-                tt);
-            tt.solve_count += 1u;
-        } else {
-            TunnelBarrierRobinSolution sol;
-            sol.potential_v.swap(tt.potential_v);
-            int err_code = FULLMAG_FEM_OK;
-            const bool can_warm =
-                tt.has_valid_solution &&
-                sol.potential_v.size() == static_cast<size_t>(tt.session->n_nodes);
-            // Move into local ref so warm_start_phi stays separate from out.potential_v.
-            std::vector<double> warm_copy;
-            const std::vector<double> *warm_ptr = nullptr;
-            if (can_warm) {
-                warm_copy.swap(sol.potential_v);
-                warm_ptr = &warm_copy;
-                sol.potential_v.resize(warm_copy.size());
-            }
-            if (!tt.session->solve(
-                    m_xyz.data(),
-                    m_xyz.size(),
-                    tt.barrier,
-                    tt.minus_terminal_potential_v,
-                    tt.plus_terminal_potential_v,
-                    tt.linear_rel_tol,
-                    tt.linear_max_iters,
-                    tt.newton_rel_tol,
-                    tt.newton_max_iters,
-                    false,
-                    warm_ptr,
-                    sol,
-                    &tt.delta_phi_per_facet,
-                    error,
-                    &err_code)) {
+
+            struct LinearIvCtx {
+                double g_unit_s = 0.0;
+            } lin_ctx{tt.unit_current_a};
+
+            const auto linear_iv_cb = [](
+                void *user_data,
+                double v_junc,
+                double &out_i_mtj,
+                double &out_g_tan) {
+                const auto *c = static_cast<const LinearIvCtx *>(user_data);
+                out_i_mtj = c->g_unit_s * v_junc;
+                out_g_tan = c->g_unit_s;
+            };
+
+            if (!tt.circuit->solve_stage(
+                    evaluation_time_s, dt_stage_s, linear_iv_cb, &lin_ctx, error)) {
                 return false;
             }
-            tt.potential_v = std::move(sol.potential_v);
-            tt.current_a = sol.current_a;
-            tt.terminal_current_a = sol.terminal_current_a;
-            tt.mean_delta_phi_v = sol.mean_delta_phi_v;
-            tt.max_abs_delta_phi_v = sol.max_abs_delta_phi_v;
-            tt.resistance_ohm = sol.resistance_ohm;
-            tt.flux_balance_rel_error = sol.flux_balance_rel_error;
-            tt.last_newton_iterations = sol.newton_iterations;
-            tt.last_linear_iterations = sol.linear_iterations_total;
-            tt.last_converged = sol.converged;
-            tt.has_valid_solution = true;
-            tt.solve_count += 1u;
-            tt.resolved_solver = std::move(sol.resolved_solver);
 
-            if (tt.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD) {
-                const size_t n_bn = tt.barrier_node_indices.size();
-                tt.refresh_ref_m.resize(n_bn * 3u);
-                for (size_t k = 0u; k < n_bn; ++k) {
-                    const size_t b = static_cast<size_t>(tt.barrier_node_indices[k]) * 3u;
-                    const size_t rb = k * 3u;
-                    tt.refresh_ref_m[rb + 0u] = m_xyz[b + 0u];
-                    tt.refresh_ref_m[rb + 1u] = m_xyz[b + 1u];
-                    tt.refresh_ref_m[rb + 2u] = m_xyz[b + 2u];
+            const double v_junc = tt.circuit->stage_v_junc_v();
+            tt.minus_terminal_potential_v = v_junc;
+            tt.plus_terminal_potential_v = 0.0;
+            populate_scaled_unit_solution(tt.session, v_junc, 0.0, tt);
+            if (tt.unit_resistance_ohm > 0.0) {
+                tt.resistance_ohm = tt.unit_resistance_ohm;
+            }
+        } else {
+            struct NonlinearIvCtx {
+                TunnelBarrierRobinSession *session = nullptr;
+                const double *m_xyz = nullptr;
+                size_t m_len = 0u;
+                const fullmag_mtj_tunnel_barrier_desc_v1 *barrier = nullptr;
+                double linear_rel_tol = 1.0e-12;
+                uint32_t linear_max_iters = 2000u;
+                double newton_rel_tol = 1.0e-10;
+                uint32_t newton_max_iters = 30u;
+                std::vector<double> initial_warm_phi;
+                bool has_initial_warm = false;
+                TunnelBarrierRobinSolution last_sol{};
+                std::vector<double> last_facet_dphi;
+                double last_v_junc = 0.0;
+                double last_g_tan = 0.0;
+                bool has_last = false;
+                uint32_t newton_sum = 0u;
+                uint32_t lin_sum = 0u;
+                uint64_t robin_calls = 0u;
+                bool failed = false;
+                std::string inner_error;
+            } nl_ctx;
+
+            nl_ctx.session = tt.session.get();
+            nl_ctx.m_xyz = m_xyz.data();
+            nl_ctx.m_len = m_xyz.size();
+            nl_ctx.barrier = &tt.barrier;
+            nl_ctx.linear_rel_tol = tt.linear_rel_tol;
+            nl_ctx.linear_max_iters = tt.linear_max_iters;
+            nl_ctx.newton_rel_tol = tt.newton_rel_tol;
+            nl_ctx.newton_max_iters = tt.newton_max_iters;
+            if (tt.has_valid_solution &&
+                tt.potential_v.size() == static_cast<size_t>(tt.session->n_nodes)) {
+                nl_ctx.initial_warm_phi = tt.potential_v;
+                nl_ctx.has_initial_warm = true;
+            }
+
+            const auto nonlinear_iv_cb = [](
+                void *user_data,
+                double v_junc,
+                double &out_i_mtj,
+                double &out_g_tan) {
+                auto *c = static_cast<NonlinearIvCtx *>(user_data);
+                if (c->failed) {
+                    out_i_mtj = 0.0;
+                    out_g_tan = -1.0;
+                    return;
                 }
+                if (c->has_last && v_junc == c->last_v_junc) {
+                    out_i_mtj = c->last_sol.current_a;
+                    out_g_tan = c->last_g_tan;
+                    return;
+                }
+                const std::vector<double> *warm_ptr = nullptr;
+                if (c->has_last &&
+                    c->last_sol.potential_v.size() == static_cast<size_t>(c->session->n_nodes)) {
+                    warm_ptr = &c->last_sol.potential_v;
+                } else if (c->has_initial_warm) {
+                    warm_ptr = &c->initial_warm_phi;
+                }
+                TunnelBarrierRobinSolution sol;
+                std::vector<double> facet_dphi;
+                int err_code = FULLMAG_FEM_OK;
+                std::string err;
+                double g_tan = 0.0;
+                if (!c->session->solve(
+                        c->m_xyz,
+                        c->m_len,
+                        *c->barrier,
+                        v_junc,
+                        0.0,
+                        c->linear_rel_tol,
+                        c->linear_max_iters,
+                        c->newton_rel_tol,
+                        c->newton_max_iters,
+                        false,
+                        warm_ptr,
+                        sol,
+                        &facet_dphi,
+                        err,
+                        &err_code,
+                        &g_tan)) {
+                    c->failed = true;
+                    c->inner_error = std::move(err);
+                    out_i_mtj = 0.0;
+                    out_g_tan = -1.0;
+                    return;
+                }
+                c->newton_sum += sol.newton_iterations;
+                c->lin_sum += sol.linear_iterations_total;
+                c->robin_calls += 1u;
+                c->last_sol = std::move(sol);
+                c->last_facet_dphi = std::move(facet_dphi);
+                c->last_v_junc = v_junc;
+                c->last_g_tan = g_tan;
+                c->has_last = true;
+                out_i_mtj = c->last_sol.current_a;
+                out_g_tan = c->last_g_tan;
+            };
+
+            std::string stage_err;
+            const bool circuit_ok = tt.circuit->solve_stage(
+                evaluation_time_s, dt_stage_s, nonlinear_iv_cb, &nl_ctx, stage_err);
+            if (nl_ctx.failed) {
+                error = nl_ctx.inner_error;
+                return false;
+            }
+            if (!circuit_ok) {
+                error = std::move(stage_err);
+                return false;
+            }
+
+            const double v_junc = tt.circuit->stage_v_junc_v();
+            if (!nl_ctx.has_last ||
+                std::abs(nl_ctx.last_v_junc - v_junc) >
+                    1.0e-13 * std::max(1.0, std::abs(v_junc))) {
+                const std::vector<double> *warm_ptr =
+                    nl_ctx.has_last
+                        ? &nl_ctx.last_sol.potential_v
+                        : (nl_ctx.has_initial_warm ? &nl_ctx.initial_warm_phi : nullptr);
+                int err_code = FULLMAG_FEM_OK;
+                double g_tan = 0.0;
+                if (!tt.session->solve(
+                        m_xyz.data(),
+                        m_xyz.size(),
+                        tt.barrier,
+                        v_junc,
+                        0.0,
+                        tt.linear_rel_tol,
+                        tt.linear_max_iters,
+                        tt.newton_rel_tol,
+                        tt.newton_max_iters,
+                        false,
+                        warm_ptr,
+                        nl_ctx.last_sol,
+                        &nl_ctx.last_facet_dphi,
+                        error,
+                        &err_code,
+                        &g_tan)) {
+                    return false;
+                }
+                nl_ctx.robin_calls += 1u;
+            }
+
+            tt.potential_v = std::move(nl_ctx.last_sol.potential_v);
+            tt.delta_phi_per_facet = std::move(nl_ctx.last_facet_dphi);
+            tt.current_a = nl_ctx.last_sol.current_a;
+            tt.terminal_current_a = nl_ctx.last_sol.terminal_current_a;
+            tt.mean_delta_phi_v = nl_ctx.last_sol.mean_delta_phi_v;
+            tt.max_abs_delta_phi_v = nl_ctx.last_sol.max_abs_delta_phi_v;
+            tt.resistance_ohm = nl_ctx.last_sol.resistance_ohm;
+            tt.flux_balance_rel_error = nl_ctx.last_sol.flux_balance_rel_error;
+            tt.last_newton_iterations = nl_ctx.newton_sum;
+            tt.last_linear_iterations = nl_ctx.lin_sum;
+            tt.last_converged = nl_ctx.last_sol.converged;
+            tt.has_valid_solution = true;
+            tt.solve_count += nl_ctx.robin_calls;
+            tt.resolved_solver = std::move(nl_ctx.last_sol.resolved_solver);
+            tt.minus_terminal_potential_v = v_junc;
+            tt.plus_terminal_potential_v = 0.0;
+            update_refresh_ref_m();
+        }
+
+        tt.circuit->set_stage_max_barrier_voltage(tt.max_abs_delta_phi_v);
+    } else {
+        const bool skip_solve = mag_within_threshold();
+        if (skip_solve) {
+            tt.cache_hit_count += 1u;
+        } else {
+            if (tt.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_UNIT_BIAS_LINEAR) {
+                const double dv = tt.minus_terminal_potential_v - tt.plus_terminal_potential_v;
+                if (std::abs(dv) > 1.0e-30) {
+                    TunnelBarrierRobinSolution sol;
+                    int err_code = FULLMAG_FEM_OK;
+                    if (!tt.session->solve(
+                            m_xyz.data(),
+                            m_xyz.size(),
+                            tt.barrier,
+                            1.0,
+                            0.0,
+                            tt.linear_rel_tol,
+                            tt.linear_max_iters,
+                            tt.newton_rel_tol,
+                            tt.newton_max_iters,
+                            true,
+                            nullptr,
+                            sol,
+                            nullptr,
+                            error,
+                            &err_code)) {
+                        return false;
+                    }
+                    store_unit_solution(
+                        tt,
+                        tt.session->minus_facets,
+                        tt.session->plus_facets,
+                        std::move(sol));
+                } else {
+                    tt.last_linear_iterations = 0u;
+                    tt.resolved_solver = "zero_bias_shortcut";
+                }
+                populate_scaled_unit_solution(
+                    tt.session,
+                    tt.minus_terminal_potential_v,
+                    tt.plus_terminal_potential_v,
+                    tt);
+                tt.solve_count += 1u;
+            } else {
+                TunnelBarrierRobinSolution sol;
+                sol.potential_v.swap(tt.potential_v);
+                int err_code = FULLMAG_FEM_OK;
+                const bool can_warm =
+                    tt.has_valid_solution &&
+                    sol.potential_v.size() == static_cast<size_t>(tt.session->n_nodes);
+                // Move into local ref so warm_start_phi stays separate from out.potential_v.
+                std::vector<double> warm_copy;
+                const std::vector<double> *warm_ptr = nullptr;
+                if (can_warm) {
+                    warm_copy.swap(sol.potential_v);
+                    warm_ptr = &warm_copy;
+                    sol.potential_v.resize(warm_copy.size());
+                }
+                if (!tt.session->solve(
+                        m_xyz.data(),
+                        m_xyz.size(),
+                        tt.barrier,
+                        tt.minus_terminal_potential_v,
+                        tt.plus_terminal_potential_v,
+                        tt.linear_rel_tol,
+                        tt.linear_max_iters,
+                        tt.newton_rel_tol,
+                        tt.newton_max_iters,
+                        false,
+                        warm_ptr,
+                        sol,
+                        &tt.delta_phi_per_facet,
+                        error,
+                        &err_code)) {
+                    return false;
+                }
+                tt.potential_v = std::move(sol.potential_v);
+                tt.current_a = sol.current_a;
+                tt.terminal_current_a = sol.terminal_current_a;
+                tt.mean_delta_phi_v = sol.mean_delta_phi_v;
+                tt.max_abs_delta_phi_v = sol.max_abs_delta_phi_v;
+                tt.resistance_ohm = sol.resistance_ohm;
+                tt.flux_balance_rel_error = sol.flux_balance_rel_error;
+                tt.last_newton_iterations = sol.newton_iterations;
+                tt.last_linear_iterations = sol.linear_iterations_total;
+                tt.last_converged = sol.converged;
+                tt.has_valid_solution = true;
+                tt.solve_count += 1u;
+                tt.resolved_solver = std::move(sol.resolved_solver);
+                update_refresh_ref_m();
             }
         }
     }
@@ -1563,6 +2632,30 @@ bool evaluate_tunnel_transport_stage(
         tt.breakdown_warning_count += 1u;
     }
 
+    if (tt.oersted_enabled) {
+        tt.session->compute_pillar_oersted(
+            tt.potential_v,
+            ctx.mesh.magnetic_node_mask,
+            tt.oersted_lead_closure,
+            tt.oersted_h_xyz);
+        if (tt.circuit_enabled &&
+            tt.circuit != nullptr &&
+            tt.field_line_h_basis_xyz.size() == tt.oersted_h_xyz.size()) {
+            const double i_fl = tt.circuit->stage_i_field_line_a();
+            const auto &mask = ctx.mesh.magnetic_node_mask;
+            for (size_t i = 0u; i < static_cast<size_t>(tt.session->n_nodes); ++i) {
+                if (!mask.empty() && mask[i] == 0u) {
+                    continue;
+                }
+                tt.oersted_h_xyz[3u * i + 0u] += i_fl * tt.field_line_h_basis_xyz[3u * i + 0u];
+                tt.oersted_h_xyz[3u * i + 1u] += i_fl * tt.field_line_h_basis_xyz[3u * i + 1u];
+                tt.oersted_h_xyz[3u * i + 2u] += i_fl * tt.field_line_h_basis_xyz[3u * i + 2u];
+            }
+        }
+    } else if (!tt.oersted_h_xyz.empty()) {
+        std::fill(tt.oersted_h_xyz.begin(), tt.oersted_h_xyz.end(), 0.0);
+    }
+
     publish_vcma_voltage_view(ctx);
 
     if (tt.interface_stt_enabled) {
@@ -1572,6 +2665,147 @@ bool evaluate_tunnel_transport_stage(
         }
     }
 
+    return true;
+}
+
+void commit_tunnel_transport_accepted_step(
+    Context &ctx,
+    double t_n,
+    double dt) noexcept
+{
+    auto &tt = ctx.tunnel_transport;
+    if (tt.enabled && tt.circuit_enabled && tt.circuit != nullptr) {
+        tt.circuit->commit_accepted_step(t_n, dt);
+    }
+}
+
+void add_tunnel_transport_oersted_field(
+    const Context &ctx,
+    std::vector<double> &h_eff_xyz) noexcept
+{
+    const auto &tt = ctx.tunnel_transport;
+    if (!tt.enabled || !tt.oersted_enabled || tt.oersted_h_xyz.empty()) {
+        return;
+    }
+    const size_t limit = std::min(h_eff_xyz.size(), tt.oersted_h_xyz.size());
+    for (size_t i = 0u; i < limit; ++i) {
+        h_eff_xyz[i] += tt.oersted_h_xyz[i];
+    }
+}
+
+bool query_tunnel_electrical_observables(
+    const Context &ctx,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    double *out_r_p_ref_ohm,
+    std::string &error)
+{
+    error.clear();
+    const auto &tt = ctx.tunnel_transport;
+    if (!tt.enabled) {
+        error = "tunnel_transport is not enabled on this FEM backend";
+        return false;
+    }
+    if (out_stage_state != nullptr &&
+        !validate_mtj_abi_prefix_v1(
+            out_stage_state->prefix,
+            FULLMAG_MTJ_CIRCUIT_STAGE_STATE_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_mtj_circuit_stage_state_v1",
+            error)) {
+        return false;
+    }
+    if (out_observables != nullptr &&
+        !validate_mtj_abi_prefix_v1(
+            out_observables->prefix,
+            FULLMAG_MTJ_ELECTRICAL_OBSERVABLES_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_mtj_electrical_observables_v1",
+            error)) {
+        return false;
+    }
+
+    if (tt.circuit_enabled && tt.circuit != nullptr) {
+        if (out_stage_state != nullptr) {
+            const MtjCircuitStageStateData st = tt.circuit->stage_state();
+            out_stage_state->time_s = st.time_s;
+            out_stage_state->v_c_pad_v = st.v_c_pad_v;
+            out_stage_state->v_c_bias_tee_v = st.v_c_bias_tee_v;
+            out_stage_state->i_l_bias_tee_a = st.i_l_bias_tee_a;
+            out_stage_state->i_l_field_line_a = st.i_l_field_line_a;
+            out_stage_state->v_mtj_v = st.v_mtj_v;
+            out_stage_state->i_mtj_a = st.i_mtj_a;
+            out_stage_state->i_field_line_a = st.i_field_line_a;
+            out_stage_state->r_mtj_ohm = st.r_mtj_ohm;
+            out_stage_state->g_mtj_s = st.g_mtj_s;
+            out_stage_state->max_barrier_voltage_v = st.max_barrier_voltage_v;
+            out_stage_state->lockin_v_dc_acc = st.lockin_v_dc_acc;
+            out_stage_state->lockin_in_phase_acc = st.lockin_in_phase_acc;
+            out_stage_state->lockin_quad_acc = st.lockin_quad_acc;
+            out_stage_state->lockin_weight_s = st.lockin_weight_s;
+        }
+        if (out_observables != nullptr) {
+            const MtjElectricalObservablesData obs = tt.circuit->electrical_observables();
+            out_observables->time_s = obs.time_s;
+            out_observables->mtj_resistance_ohm = obs.mtj_resistance_ohm;
+            out_observables->mtj_conductance_s = obs.mtj_conductance_s;
+            out_observables->mtj_voltage_v = obs.mtj_voltage_v;
+            out_observables->mtj_current_a = obs.mtj_current_a;
+            out_observables->mtj_tmr_ratio = obs.mtj_tmr_ratio;
+            out_observables->mtj_joule_power_w = obs.mtj_joule_power_w;
+            out_observables->mtj_breakdown_ratio = obs.mtj_breakdown_ratio;
+            out_observables->spin_diode_rectified_voltage_v = obs.spin_diode_rectified_voltage_v;
+            out_observables->spin_diode_in_phase_v = obs.spin_diode_in_phase_v;
+            out_observables->spin_diode_quadrature_v = obs.spin_diode_quadrature_v;
+            out_observables->spin_diode_sensitivity_v_per_w = obs.spin_diode_sensitivity_v_per_w;
+        }
+        if (out_r_p_ref_ohm != nullptr) {
+            *out_r_p_ref_ohm = tt.circuit->r_p_ref_ohm();
+        }
+        return true;
+    }
+
+    const double dv = tt.minus_terminal_potential_v - tt.plus_terminal_potential_v;
+    const double r_p_ref = tt.r_p_ref_4t_ohm;
+    const double r_mtj = (tt.resistance_ohm > 0.0) ? tt.resistance_ohm : r_p_ref;
+    const double g_mtj = (r_mtj > 0.0) ? (1.0 / r_mtj) : 0.0;
+    const double tmr = (r_p_ref > 0.0 && r_mtj > 0.0) ? ((r_mtj - r_p_ref) / r_p_ref) : 0.0;
+    const double joule = dv * tt.current_a;
+
+    if (out_stage_state != nullptr) {
+        out_stage_state->time_s = tt.last_stage_time_s;
+        out_stage_state->v_c_pad_v = dv;
+        out_stage_state->v_c_bias_tee_v = 0.0;
+        out_stage_state->i_l_bias_tee_a = 0.0;
+        out_stage_state->i_l_field_line_a = tt.current_a;
+        out_stage_state->v_mtj_v = dv;
+        out_stage_state->i_mtj_a = tt.current_a;
+        out_stage_state->i_field_line_a = 0.0;
+        out_stage_state->r_mtj_ohm = r_mtj;
+        out_stage_state->g_mtj_s = g_mtj;
+        out_stage_state->max_barrier_voltage_v = tt.max_abs_delta_phi_v;
+        out_stage_state->lockin_v_dc_acc = 0.0;
+        out_stage_state->lockin_in_phase_acc = 0.0;
+        out_stage_state->lockin_quad_acc = 0.0;
+        out_stage_state->lockin_weight_s = 0.0;
+    }
+    if (out_observables != nullptr) {
+        out_observables->time_s = tt.last_stage_time_s;
+        out_observables->mtj_resistance_ohm = r_mtj;
+        out_observables->mtj_conductance_s = g_mtj;
+        out_observables->mtj_voltage_v = dv;
+        out_observables->mtj_current_a = tt.current_a;
+        out_observables->mtj_tmr_ratio = tmr;
+        out_observables->mtj_joule_power_w = joule;
+        out_observables->mtj_breakdown_ratio = tt.breakdown_ratio;
+        out_observables->spin_diode_rectified_voltage_v = 0.0;
+        out_observables->spin_diode_in_phase_v = 0.0;
+        out_observables->spin_diode_quadrature_v = 0.0;
+        out_observables->spin_diode_sensitivity_v_per_w = 0.0;
+    }
+    if (out_r_p_ref_ohm != nullptr) {
+        *out_r_p_ref_ohm = r_p_ref;
+    }
     return true;
 }
 
@@ -1625,6 +2859,37 @@ bool evaluate_tunnel_transport_stage(
         return true;
     }
     error = "FEM MTJ broken-H1 tunnel transport requires FULLMAG_USE_MFEM_STACK=ON";
+    return false;
+}
+
+bool configure_tunnel_circuit(
+    Context &,
+    const fullmag_fem_mtj_circuit_config_v1 *config,
+    std::string &error,
+    int *error_code_out)
+{
+    if (config == nullptr) {
+        return true;
+    }
+    error = "FEM MTJ ExternalCircuit DAE requires FULLMAG_USE_MFEM_STACK=ON";
+    if (error_code_out != nullptr) {
+        *error_code_out = FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    return false;
+}
+
+void commit_tunnel_transport_accepted_step(Context &, double, double) noexcept {}
+
+void add_tunnel_transport_oersted_field(const Context &, std::vector<double> &) noexcept {}
+
+bool query_tunnel_electrical_observables(
+    const Context &,
+    fullmag_mtj_circuit_stage_state_v1 *,
+    fullmag_mtj_electrical_observables_v1 *,
+    double *,
+    std::string &error)
+{
+    error = "FEM MTJ electrical observables query requires FULLMAG_USE_MFEM_STACK=ON";
     return false;
 }
 

@@ -15,6 +15,7 @@
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
@@ -75,7 +76,9 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
         }
     }
     if (ctx.tunnel_transport.enabled &&
-        ctx.tunnel_transport.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD) {
+        (ctx.tunnel_transport.circuit_enabled ||
+         ctx.tunnel_transport.oersted_enabled ||
+         ctx.tunnel_transport.barrier.refresh_mode == FULLMAG_MTJ_REFRESH_MAG_THRESHOLD)) {
         return false;
     }
     if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
@@ -936,7 +939,9 @@ bool context_step_explicit_rk_mfem(
                  ctx.oersted.stage_source_state_revision != 0);
             validity.transport = validity.time &&
                 (!ctx.stage_transport.has_stage_callback ||
-                 ctx.stage_transport.stage_source_state_revision != 0);
+                 ctx.stage_transport.stage_source_state_revision != 0) &&
+                !(ctx.tunnel_transport.enabled &&
+                  (ctx.tunnel_transport.circuit_enabled || ctx.tunnel_transport.oersted_enabled));
             validity.projection = validity.state;
             final_stage_cache_valid = validity.valid();
         }
@@ -1036,6 +1041,7 @@ bool context_step_explicit_rk_mfem(
     if (ctx.frozen_spins.enabled()) {
         ctx.frozen_spins.project_onto_reference(ctx.state.m_xyz);
     }
+    commit_tunnel_transport_accepted_step(ctx, ctx.state.current_time, dt);
     ctx.state.current_time += dt;
     ctx.state.step_count += 1;
     ctx.exchange.mfem.ready = true;

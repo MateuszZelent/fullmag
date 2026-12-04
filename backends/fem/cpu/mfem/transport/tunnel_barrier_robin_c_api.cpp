@@ -301,4 +301,49 @@ int fullmag_fem_mtj_copy_tunnel_potential_v1(
     return FULLMAG_FEM_OK;
 }
 
+int fullmag_fem_mtj_configure_circuit_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_circuit_config_v1 *config)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_mtj_configure_circuit_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    std::string msg;
+    int err_code = FULLMAG_FEM_OK;
+    if (!fullmag::fem::configure_tunnel_circuit(handle->context, config, msg, &err_code)) {
+        const int code = (err_code == FULLMAG_FEM_OK) ? FULLMAG_FEM_ERR_INVALID : err_code;
+        fullmag_fem_set_handle_error(handle, msg);
+        return code;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_query_electrical_observables_v1(
+    fullmag_fem_backend *handle,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    double *out_r_p_ref_ohm)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_mtj_query_electrical_observables_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    std::string msg;
+    if (!fullmag::fem::query_tunnel_electrical_observables(
+            handle->context, out_stage_state, out_observables, out_r_p_ref_ohm, msg)) {
+        fullmag_fem_set_handle_error(handle, msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return FULLMAG_FEM_OK;
+}
+
 } // extern "C"
