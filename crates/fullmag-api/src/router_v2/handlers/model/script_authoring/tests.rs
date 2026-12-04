@@ -3344,7 +3344,9 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         let patched = result.patched_source
             .expect("custom region name should produce a surgical script patch");
         assert!(
-            patched.contains("added_layer.region_name = \"custom_core\""),
+            patched
+                .lines()
+                .any(|line| line.trim() == "added_layer.region_name = 'custom_core'"),
             "custom region name was lost from the inserted object: {patched}"
         );
     }
