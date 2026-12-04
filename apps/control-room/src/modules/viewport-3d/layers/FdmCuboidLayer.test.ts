@@ -1415,4 +1415,11 @@ describe("FdmCuboidLayer model", () => {
     );
     expect(resolveFdmVectorGlyphScale(sampledModel, 0.25e-9, 1) / 1e-9).toBeCloseTo(0.25);
   });
+
+  it("uses closed-solid FrontSide culling when opaque and uncut, plus two-pass transparency", () => {
+    const layerSource = readFileSync(fdmCuboidLayerPath, "utf8").replace(/\r\n/g, "\n");
+    expect(layerSource).toContain("closedSolid: true");
+    expect(layerSource).toContain("surfaceMaterialPolicyPropsFront(surfaceOpacity)");
+    expect(layerSource).toContain("RENDER_POLICIES.contextSurfaceFront.renderOrder");
+  });
 });

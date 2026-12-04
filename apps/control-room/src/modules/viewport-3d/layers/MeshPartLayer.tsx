@@ -2,7 +2,7 @@
 
 import { type ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useId, useMemo, memo, useRef, useLayoutEffect } from "react";
-import { BufferAttribute, BufferGeometry, type MeshBasicMaterial, type MeshLambertMaterial, type MeshStandardMaterial } from "three";
+import { BufferAttribute, BufferGeometry, type Material, type MeshBasicMaterial, type MeshLambertMaterial, type MeshStandardMaterial } from "three";
 import { RENDER_POLICIES, materialPolicyProps } from "./viewport3DRenderPolicy";
 
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
@@ -67,7 +67,13 @@ import {
 } from "../model/modeCompositionViewportProjection";
 import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { useViewport3DCommandState } from "../viewport3dStore";
-import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
+  syncViewport3DMaterialTrimGate,
+} from "../viewport3dTrimShader";
+import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, suppressSharedFemInterfaceTriangles, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 
 const MESH_PART_GEOMETRY_UPLOAD_FRAME_BUDGET_MS = 3;
 
@@ -91,6 +97,9 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase = null,
   modeCompositionSnapshot,
   settings,
+  selectedObjectId = null,
+  suppressedInterfaceFaceKeys,
+  suppressedInterfaceKey = "",
   topologyModel,
   tracker,
   vectorStyle,
@@ -117,6 +126,9 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase?: LivePhaseUniform | null;
   modeCompositionSnapshot: ModeCompositionFieldLayerSnapshot | null;
   settings: VisualizationTargetSettings;
+  selectedObjectId?: string | null;
+  suppressedInterfaceFaceKeys?: ReadonlySet<string> | null;
+  suppressedInterfaceKey?: string;
   topologyModel: Viewport3DTopologyRenderModel | null;
   tracker: Viewport3DResourceTracker;
   vectorStyle: VectorFieldLayerVectorStyle;
@@ -140,7 +152,20 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   useEffect(() => () => topologyUploadManager.dispose(), [topologyUploadManager]);
 
   const part = partModel.part;
-  const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
+  const widgets = useViewport3DCommandState().widgets;
+  const mechanicalWarpScale = widgets.mechanicalWarpScale;
+  const targetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: part.object_id ?? part.geometry_id ?? null,
+        peel: widgets.dynamicCameraPeel,
+        selectedObjectId,
+        trim: widgets.trim,
+      }),
+    [part.geometry_id, part.object_id, selectedObjectId, widgets.dynamicCameraPeel, widgets.trim],
+  );
+  const peelAlphaActive =
+    targetTrim.peelActive && widgets.dynamicCameraPeel.style === "alpha";
   const isAirboxPart = isVisualizationAirboxIdentity(part);
   const resolvedDisplacementField = useMemo<MechanicalDisplacementCarrier | null>(() => {
     if (isAirboxPart || mechanicalWarpScale <= 0) return null;
@@ -181,6 +206,16 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       : "";
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const surfaceIndices = partModel.surfaceIndices;
+  const effectiveSurfaceIndices = useMemo(
+    () =>
+      surfaceIndices && suppressedInterfaceFaceKeys?.size
+        ? suppressSharedFemInterfaceTriangles(
+            surfaceIndices,
+            suppressedInterfaceFaceKeys,
+          )
+        : surfaceIndices,
+    [surfaceIndices, suppressedInterfaceFaceKeys],
+  );
   const surfaceGeometryProjection = resolveMeshPartSurfaceGeometryProjection(
     renderSettings,
   );
@@ -198,11 +233,11 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     const next = createMeshPartSurfaceGeometry({
       expandSurfaceFaces,
       positions: effectivePositions,
-      surfaceIndices,
+      surfaceIndices: effectiveSurfaceIndices,
     });
     if (next) surfaceOwners.set(next, { positions: effectivePositions, indices: surfaceIndices });
     return next;
-  }, [effectivePositions, expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
+  }, [effectivePositions, effectiveSurfaceIndices, expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
   const geometry = useViewport3DGeometryUpload({
     createGeometry: createSurfaceGeometry,
     dirtyReason: "mesh-part-surface",
@@ -218,7 +253,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       positionsByteLength: effectivePositions?.byteLength ?? 0,
       projection: surfaceGeometryProjection,
       topologyRevision,
-    })}${effectiveWarpKey}`,
+    })}${effectiveWarpKey}${suppressedInterfaceKey ? `:iface=${suppressedInterfaceKey}` : ""}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,
@@ -562,8 +597,11 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     ? Math.min(1, Math.max(0, modeCompositionSnapshot?.layer?.appearance.opacity ?? 1))
     : renderPlan.surface.opacity;
   const surfacePassPolicies = useMemo(
-    () => resolveMeshPartSurfacePassPolicies(surfaceOpacity),
-    [surfaceOpacity],
+    () =>
+      resolveMeshPartSurfacePassPolicies(
+        peelAlphaActive ? Math.min(surfaceOpacity, 0.999) : surfaceOpacity,
+      ),
+    [peelAlphaActive, surfaceOpacity],
   );
   const surfacePolicy = surfacePassPolicies.back;
   const surfacePolicyFront = surfacePassPolicies.front;
@@ -657,6 +695,10 @@ export const MeshPartLayer = memo(function MeshPartLayer({
         materialProfile.magneticSurface.presentation,
       );
       applyScalarSurfaceMaterialPolicy(scalarShaderMaterial, surfacePolicy);
+      syncViewport3DMaterialTrimGate(scalarShaderMaterial, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
       scalarShaderMaterial.toneMapped =
         materialProfile.magneticSurface.toneMapped ?? false;
     }
@@ -671,6 +713,10 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       if (surfacePolicyFront) {
         applyScalarSurfaceMaterialPolicy(scalarShaderMaterialFront, surfacePolicyFront);
       }
+      syncViewport3DMaterialTrimGate(scalarShaderMaterialFront, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
       scalarShaderMaterialFront.toneMapped =
         materialProfile.magneticSurface.toneMapped ?? false;
     }
@@ -689,6 +735,69 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     surfaceOpacity,
     surfacePolicy,
     surfacePolicyFront,
+    targetTrim.peelActive,
+    targetTrim.trimActive,
+  ]);
+
+  const wireframeMaterialRef = useRef<Material | null>(null);
+  const pointsMaterialRef = useRef<Material | null>(null);
+
+  const attachOverlayTrimMaterial = useCallback(
+    (targetRef: { current: Material | null }) => (material: Material | null) => {
+      targetRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
+  const attachWireframeTrimMaterial = useMemo(
+    () => attachOverlayTrimMaterial(wireframeMaterialRef),
+    [attachOverlayTrimMaterial],
+  );
+  const attachPointsTrimMaterial = useMemo(
+    () => attachOverlayTrimMaterial(pointsMaterialRef),
+    [attachOverlayTrimMaterial],
+  );
+
+  useLayoutEffect(() => {
+    const patchOpts = {
+      peelApply: targetTrim.peelActive,
+      trimApply: targetTrim.trimActive,
+    };
+    const declarativeMaterials = [
+      materialRef.current,
+      litMaterialRef.current,
+      standardMaterialRef.current,
+      materialFrontRef.current,
+      litMaterialFrontRef.current,
+      standardMaterialFrontRef.current,
+      wireframeMaterialRef.current,
+      pointsMaterialRef.current,
+    ];
+    for (const mat of declarativeMaterials) {
+      if (!mat) continue;
+      applyViewport3DTrimShaderPatch(mat, patchOpts);
+      syncViewport3DMaterialProgramFlags(mat);
+    }
+  }, [
+    edgeGeometry,
+    geometry,
+    modalSurfaceActive,
+    pointGeometry,
+    renderPlan.points.visible,
+    renderPlan.surface.visible,
+    renderPlan.wireframe.visible,
+    scalarShaderMaterial,
+    surfaceMaterialPlan.kind,
+    surfacePolicy.side,
+    surfacePolicy.transparent,
+    surfacePolicyFront?.side,
+    surfacePolicyFront?.transparent,
+    targetTrim.peelActive,
+    targetTrim.trimActive,
   ]);
 
   useEffect(() => {
@@ -911,6 +1020,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           tracker={tracker}
         >
           <lineBasicMaterial
+            ref={attachWireframeTrimMaterial}
             color={wireframeColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.wireframe.opacity}
             {...materialPolicyProps("featureEdges")}
@@ -930,6 +1040,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           renderOrder={RENDER_POLICIES.points.renderOrder}
         >
           <pointsMaterial
+            ref={attachPointsTrimMaterial}
             color={pointColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.points.opacity}
             sizeAttenuation={false}
@@ -982,12 +1093,15 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           materialProfile={materialProfile.glyphs}
           sessionIdentity={sessionIdentity}
           opacity={renderPlan.vectors.opacity}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={targetTrim.peelActive}
           segments={vectorLayerInput.segments}
           glyphColorsOverride={vectorLayerInput.glyphColors}
           colorScale={vectorLayerInput.colorScale}
           fieldBufferId={requestedFieldBufferId}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={targetTrim.trimActive}
         />
       ) : null}
     </group>

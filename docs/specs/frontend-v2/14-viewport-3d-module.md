@@ -356,3 +356,20 @@ renderer/composer dimensions and state even on failure. Ray tracing is outside
 this implementation.
 
 Adapter N8AO stabilizuje normalne z pochodnych w jednostkach SI przez skalowanie operandów iloczynu wektorowego. Nie zmienia jednostek, geometrii ani kamery. Śledzenie nowej shadow map odbywa się po renderze sceny i HUD; dodatkowy callback nie renderuje sceny. Po zakończeniu gestu OrbitControls kompozycja współczynnika tłumienia według czasu ogranicza długi ogon przy wolnych klatkach; zapis pozycji wymaga zaobserwowanego spoczynku.
+
+## 3D Trim, Interior Cut Caps, Dynamic Camera Proximity Peel, and Bilayer Depth Stability (2026-12-04)
+
+`viewport-3d` provides local interactive **3D Trim / Cutaway** and **Dynamic Camera Proximity Peel** widget controls without mutating physical simulation state or triggering topology rebuilds or field refetches:
+
+- **Trim modes and scopes**: `off`, arbitrary-angle `plane` (axis + normalized position + azimuth/elevation + flip), axis-aligned `box`, and three-plane `corner` (octant/quarter cutaway), scoped to either the `scene` or the currently `selected` object. Quick presets cover `Half X`, `Half Y`, `Half Z`, `Quarter`, `Octant`, and `Slab`.
+- **Interior Cross-Section Caps**: When `showCap` is enabled, cut closed solids render filled interior cross-sections rather than hollow shells:
+  - Authored 3D primitives (`sphere`, `cylinder`, `box`, `microstrip`, `cpw`, CSG) generate analytical cut-cap meshes clipped to the active trim planes; when an authored magnetic texture is active on the object, interior cap vertices are sampled directly at their 3D world coordinates through `textureTransformModel.sampleSurfaceColors`.
+  - Volume FEM meshes slice active volume elements (`tet4`, `prism6`, `pyramid5`, `hex8`) with linear nodal field interpolation along intersected edges and render using the active Scientific or Presentation scalar-surface shader and palette.
+  - Trimmed FDM volumes expose interior cut-plane cells even when `geometryScope === "surface"`.
+- **Dynamic Camera Proximity Peel**: Shared imperative shader uniforms update inside `useFrame` only when camera pose or peel configuration changes (preserving zero idle redraws). As the camera approaches or enters a structure, nearest layers peel away via either a camera view-plane (`depth-plane`) or spherical camera lens (`radial-sphere`), using smooth alpha gradients (`alpha`) or interleaved-gradient-noise dithering (`dither`) that preserves exact depth writes. Quantitative Scientific colors remain unmodified outside the active fade band.
+- **Bilayer Depth & Interface Stability**:
+  - Perspective camera near-plane computation tightens `near` outside the scene bounding sphere to preserve 24-bit depth resolution on high-aspect-ratio thin bilayers and prevents near-plane collapse near the bounding-sphere boundary.
+  - Authored texture previews (`TextureTransformGizmo`) align `polygonOffset` (`1, 1`) with `RENDER_POLICIES.solidSurface` and share FDM surface hiding semantics.
+  - Closed outward-wound solids (`FdmCuboidLayer`, closed `PrimitiveObjectLayer`, derived outward-oriented `MeshPartLayer`) use `FrontSide` when opaque and uncut (switching to `DoubleSide` when clipped, trimmed, peeled, or for open `imported-surface` meshes), and render two-pass `BackSide` (`renderOrder: 10`) + `FrontSide` (`renderOrder: 11`) when transparent (`opacity < 1`).
+  - Rendered FDM target views partition overlapping `object` and `region` cell ordinals so no cell is rendered twice at coplanar coordinates.
+

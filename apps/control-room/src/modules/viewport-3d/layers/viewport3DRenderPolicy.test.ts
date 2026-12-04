@@ -77,6 +77,18 @@ describe("viewport3DRenderPolicy", () => {
       expect(surfaceMaterialPolicyProps(1).depthWrite).toBe(true);
       expect(surfaceMaterialPolicyProps(0.5).depthWrite).toBe(false);
     });
+
+    it("uses FrontSide for closed opaque uncut solids and DoubleSide when cut open", () => {
+      expect(
+        surfaceMaterialPolicyProps(1, { closedSolid: true, cutOpen: false }).side,
+      ).toBe(FrontSide);
+      expect(
+        surfaceMaterialPolicyProps(1, { closedSolid: true, cutOpen: true }).side,
+      ).toBe(DoubleSide);
+      expect(
+        surfaceMaterialPolicyProps(0.6, { closedSolid: true, cutOpen: false }).side,
+      ).toBe(BackSide);
+    });
   });
 });
 

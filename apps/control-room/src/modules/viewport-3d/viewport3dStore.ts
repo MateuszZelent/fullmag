@@ -30,6 +30,18 @@ import {
   type Viewport3DVisualProfileId,
 } from "./viewport3dVisualProfile";
 import { sameTuple3 } from "./viewport3dMath";
+import {
+  applyViewport3DTrimPreset,
+  DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
+  DEFAULT_VIEWPORT_3D_TRIM_STATE,
+  normalizeViewport3DDynamicCameraPeelState,
+  normalizeViewport3DTrimState,
+  sameViewport3DDynamicCameraPeelState,
+  sameViewport3DTrimState,
+  type Viewport3DDynamicCameraPeelState,
+  type Viewport3DTrimPreset,
+  type Viewport3DTrimState,
+} from "./viewport3dTrimModel";
 import type { Viewport3DFieldScopeKind } from "./model/viewport3DFieldDataPlan";
 import type { Viewport3DTargetVectorAdoptionPresentation } from "./model/viewport3DVectorAdoptionPresentation";
 
@@ -171,6 +183,7 @@ interface Viewport3DWidgetState {
   dimensionFrameAnnotation: Viewport3DDimensionFrameAnnotation;
   dimensionFrameDensity: Viewport3DDimensionFrameDensity;
   dimensionFrameMode: Viewport3DDimensionFrameMode;
+  dynamicCameraPeel: Viewport3DDynamicCameraPeelState;
   effectAmbientOcclusion: boolean;
   effectAntialias: boolean;
   effectBloom: boolean;
@@ -187,6 +200,7 @@ interface Viewport3DWidgetState {
   scaleUnitMode: Viewport3DScaleUnitMode;
   export3dDialogOpen: boolean;
   settingsDialogOpen: boolean;
+  trim: Viewport3DTrimState;
   viewCubeVisible: boolean;
 }
 
@@ -227,6 +241,7 @@ const DEFAULT_VIEWPORT_3D_STATE: Viewport3DCommandState = {
     dimensionFrameAnnotation: "ticks",
     dimensionFrameDensity: "auto",
     dimensionFrameMode: "floor",
+    dynamicCameraPeel: DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
     effectAmbientOcclusion: false,
     effectAntialias: true,
     effectBloom: false,
@@ -243,6 +258,7 @@ const DEFAULT_VIEWPORT_3D_STATE: Viewport3DCommandState = {
     scaleUnitMode: "auto",
     export3dDialogOpen: false,
     settingsDialogOpen: false,
+    trim: DEFAULT_VIEWPORT_3D_TRIM_STATE,
     viewCubeVisible: true,
   },
 };
@@ -1065,6 +1081,104 @@ class Viewport3DStore {
     this.notify();
   }
 
+  setTrim(patch: Partial<Viewport3DTrimState>): void {
+    const nextTrim = normalizeViewport3DTrimState(
+      patch,
+      this.snapshot.widgets.trim,
+    );
+    if (sameViewport3DTrimState(this.snapshot.widgets.trim, nextTrim)) return;
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: { ...this.snapshot.widgets, trim: nextTrim },
+    };
+    this.notify();
+  }
+
+  applyTrimPreset(preset: Viewport3DTrimPreset): void {
+    const nextTrim = applyViewport3DTrimPreset(
+      this.snapshot.widgets.trim,
+      preset,
+    );
+    if (sameViewport3DTrimState(this.snapshot.widgets.trim, nextTrim)) return;
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: { ...this.snapshot.widgets, trim: nextTrim },
+    };
+    this.notify();
+  }
+
+  toggleTrim(): void {
+    if (this.snapshot.widgets.trim.mode === "off") {
+      this.applyTrimPreset("half-x");
+    } else {
+      this.setTrim({ mode: "off" });
+    }
+  }
+
+  resetTrim(): void {
+    if (
+      sameViewport3DTrimState(
+        this.snapshot.widgets.trim,
+        DEFAULT_VIEWPORT_3D_TRIM_STATE,
+      )
+    ) {
+      return;
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: {
+        ...this.snapshot.widgets,
+        trim: DEFAULT_VIEWPORT_3D_TRIM_STATE,
+      },
+    };
+    this.notify();
+  }
+
+  setDynamicCameraPeel(patch: Partial<Viewport3DDynamicCameraPeelState>): void {
+    const nextPeel = normalizeViewport3DDynamicCameraPeelState(
+      patch,
+      this.snapshot.widgets.dynamicCameraPeel,
+    );
+    if (
+      sameViewport3DDynamicCameraPeelState(
+        this.snapshot.widgets.dynamicCameraPeel,
+        nextPeel,
+      )
+    ) {
+      return;
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: { ...this.snapshot.widgets, dynamicCameraPeel: nextPeel },
+    };
+    this.notify();
+  }
+
+  toggleDynamicCameraPeel(): void {
+    this.setDynamicCameraPeel({
+      enabled: !this.snapshot.widgets.dynamicCameraPeel.enabled,
+    });
+  }
+
+  resetDynamicCameraPeel(): void {
+    if (
+      sameViewport3DDynamicCameraPeelState(
+        this.snapshot.widgets.dynamicCameraPeel,
+        DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
+      )
+    ) {
+      return;
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: {
+        ...this.snapshot.widgets,
+        dynamicCameraPeel: DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
+      },
+    };
+    this.notify();
+  }
+
   private notify(): void {
     for (const listener of this.listeners) {
       listener();
@@ -1438,6 +1552,38 @@ function normalizeFdmTopographyAmplitudeCells(value: number): number {
 export function useViewport3DArtifactInspectionPresentation(key: string | null): Viewport3DArtifactInspectionPresentation | null {
   const getSnapshot = useCallback(() => viewport3dStore.getArtifactInspectionPresentation(key), [key]);
   return useSyncExternalStore(listener => viewport3dStore.subscribe(listener), getSnapshot, () => null);
+}
+
+export interface Viewport3DTrimAndPeelSnapshot {
+  readonly trim: Viewport3DTrimState;
+  readonly dynamicCameraPeel: Viewport3DDynamicCameraPeelState;
+}
+
+let cachedTrimAndPeelSnapshot: Viewport3DTrimAndPeelSnapshot | null = null;
+
+function getTrimAndPeelSnapshot(): Viewport3DTrimAndPeelSnapshot {
+  const { trim, dynamicCameraPeel } = viewport3dStore.getSnapshot().widgets;
+  if (
+    cachedTrimAndPeelSnapshot &&
+    cachedTrimAndPeelSnapshot.trim === trim &&
+    cachedTrimAndPeelSnapshot.dynamicCameraPeel === dynamicCameraPeel
+  ) {
+    return cachedTrimAndPeelSnapshot;
+  }
+  cachedTrimAndPeelSnapshot = { dynamicCameraPeel, trim };
+  return cachedTrimAndPeelSnapshot;
+}
+
+/**
+ * Narrow store selector for 3D scene layers — re-renders ONLY when trim or
+ * dynamicCameraPeel state changes (ignores unrelated camera/probe/colorbar updates).
+ */
+export function useViewport3DTrimAndPeelState(): Viewport3DTrimAndPeelSnapshot {
+  return useSyncExternalStore(
+    (listener) => viewport3dStore.subscribe(listener),
+    getTrimAndPeelSnapshot,
+    getTrimAndPeelSnapshot,
+  );
 }
 
 export function useViewport3DRenderedVectorAdoption(

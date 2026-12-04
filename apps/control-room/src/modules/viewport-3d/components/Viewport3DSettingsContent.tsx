@@ -26,6 +26,15 @@ import {
 } from "./Viewport3DSettingsPrimitives";
 import { Viewport3DVisualizationModeControl } from "./Viewport3DVisualizationModeControl";
 import { viewport3dStore, useViewport3DCommandState } from "../viewport3dStore";
+import type {
+  Viewport3DDynamicCameraPeelState,
+  Viewport3DDynamicPeelMode,
+  Viewport3DDynamicPeelStyle,
+  Viewport3DTrimAxis,
+  Viewport3DTrimMode,
+  Viewport3DTrimScope,
+  Viewport3DTrimState,
+} from "../viewport3dTrimModel";
 
 export type Viewport3DSettingsSection = "view" | "appearance" | "quality";
 
@@ -172,6 +181,11 @@ export function Viewport3DSettingsContent({
                 Deforms mechanical solid vertices (Ω_mech) by x + s_warp·u without distorting airbox vertices.
               </p>
             </SettingsGroup>
+
+            <Viewport3DTrimAndPeelSettings
+              peel={state.widgets.dynamicCameraPeel}
+              trim={state.widgets.trim}
+            />
 
             <SettingsGroup title="Orientation aids">
               <TogglePreference
@@ -425,6 +439,268 @@ export function Viewport3DSettingsContent({
             </SettingsGroup>
           </TabsContent>
     </Viewport3DInspectorTemplateShell>
+  );
+}
+
+const TRIM_SETTING_AXES = [
+  ["x", 0, "X"],
+  ["y", 1, "Y"],
+  ["z", 2, "Z"],
+] as const;
+
+function Viewport3DTrimModeFields({ trim }: { trim: Viewport3DTrimState }) {
+  if (trim.mode === "plane") {
+    return (
+      <>
+        <Choice
+          id="fm-view-trim-axis"
+          label="Cut plane axis"
+          onChange={(value) => viewport3dStore.setTrim({ axis: value as Viewport3DTrimAxis })}
+          options={[["x", "X axis"], ["y", "Y axis"], ["z", "Z axis"]]}
+          value={trim.axis}
+        />
+        <RangePreference
+          id="fm-view-trim-position"
+          label="Cut position"
+          max={1}
+          min={0}
+          onChange={(position) => viewport3dStore.setTrim({ position })}
+          step={0.01}
+          value={trim.position}
+        />
+        <RangePreference
+          id="fm-view-trim-azimuth"
+          label="Tilt azimuth (deg)"
+          max={180}
+          min={-180}
+          onChange={(azimuthDeg) => viewport3dStore.setTrim({ azimuthDeg })}
+          step={1}
+          value={trim.azimuthDeg}
+        />
+        <RangePreference
+          id="fm-view-trim-elevation"
+          label="Tilt elevation (deg)"
+          max={90}
+          min={-90}
+          onChange={(elevationDeg) => viewport3dStore.setTrim({ elevationDeg })}
+          step={1}
+          value={trim.elevationDeg}
+        />
+      </>
+    );
+  }
+  if (trim.mode === "box") {
+    return (
+      <>
+        {TRIM_SETTING_AXES.map(([axis, idx, label]) => (
+          <div key={axis} className="fm-viewport-3d-settings__field-list">
+            <RangePreference
+              id={`fm-view-trim-box-${axis}-min`}
+              label={`${label} min`}
+              max={0.98}
+              min={0}
+              onChange={(next) => {
+                const nextMin: [number, number, number] = [
+                  trim.boxMin[0],
+                  trim.boxMin[1],
+                  trim.boxMin[2],
+                ];
+                nextMin[idx] = next;
+                viewport3dStore.setTrim({ boxMin: nextMin });
+              }}
+              step={0.01}
+              value={trim.boxMin[idx]}
+            />
+            <RangePreference
+              id={`fm-view-trim-box-${axis}-max`}
+              label={`${label} max`}
+              max={1}
+              min={0.02}
+              onChange={(next) => {
+                const nextMax: [number, number, number] = [
+                  trim.boxMax[0],
+                  trim.boxMax[1],
+                  trim.boxMax[2],
+                ];
+                nextMax[idx] = next;
+                viewport3dStore.setTrim({ boxMax: nextMax });
+              }}
+              step={0.01}
+              value={trim.boxMax[idx]}
+            />
+          </div>
+        ))}
+      </>
+    );
+  }
+  if (trim.mode === "corner") {
+    return (
+      <>
+        {TRIM_SETTING_AXES.map(([axis, idx, label]) => (
+          <RangePreference
+            key={axis}
+            id={`fm-view-trim-corner-${axis}`}
+            label={`${label} apex`}
+            max={1}
+            min={0}
+            onChange={(next) => {
+              const nextOrigin: [number, number, number] = [
+                trim.cornerOrigin[0],
+                trim.cornerOrigin[1],
+                trim.cornerOrigin[2],
+              ];
+              nextOrigin[idx] = next;
+              viewport3dStore.setTrim({ cornerOrigin: nextOrigin });
+            }}
+            step={0.01}
+            value={trim.cornerOrigin[idx]}
+          />
+        ))}
+      </>
+    );
+  }
+  return null;
+}
+
+function Viewport3DTrimAndPeelSettings({
+  peel,
+  trim,
+}: {
+  peel: Viewport3DDynamicCameraPeelState;
+  trim: Viewport3DTrimState;
+}) {
+  return (
+    <>
+      <SettingsGroup
+        onReset={() => viewport3dStore.resetTrim()}
+        resetLabel="Reset 3D trim"
+        title="3D Trim & Cutaway"
+      >
+        <Choice
+          id="fm-view-trim-mode"
+          label="Cutaway mode"
+          onChange={(value) => viewport3dStore.setTrim({ mode: value as Viewport3DTrimMode })}
+          options={[
+            ["off", "Off"],
+            ["plane", "Plane"],
+            ["box", "Box"],
+            ["corner", "Octant"],
+          ]}
+          value={trim.mode}
+        />
+        <Choice
+          id="fm-view-trim-scope"
+          label="Trim scope"
+          onChange={(value) => viewport3dStore.setTrim({ scope: value as Viewport3DTrimScope })}
+          options={[
+            ["scene", "Whole scene"],
+            ["selected", "Selected object"],
+          ]}
+          value={trim.scope}
+        />
+        <Viewport3DTrimModeFields trim={trim} />
+        {trim.mode !== "off" ? (
+          <>
+            <TogglePreference
+              checked={trim.invert}
+              description="Flip which side of the cut remains visible."
+              id="fm-view-trim-invert"
+              label="Invert cutaway"
+              onCheckedChange={(invert) => viewport3dStore.setTrim({ invert })}
+            />
+            <TogglePreference
+              checked={trim.showCap}
+              description="Fill cut faces with solid magnetic texture or interior field values."
+              id="fm-view-trim-cap"
+              label="Interior cross-section cap"
+              onCheckedChange={(showCap) => viewport3dStore.setTrim({ showCap })}
+            />
+            <TogglePreference
+              checked={trim.showGuide}
+              description="Show translucent cut plane frame and drag handle."
+              id="fm-view-trim-guide"
+              label="Cut plane guide"
+              onCheckedChange={(showGuide) => viewport3dStore.setTrim({ showGuide })}
+            />
+          </>
+        ) : null}
+      </SettingsGroup>
+
+      <SettingsGroup
+        onReset={() => viewport3dStore.resetDynamicCameraPeel()}
+        resetLabel="Reset camera peel"
+        title="Dynamic Camera Peel"
+      >
+        <TogglePreference
+          checked={peel.enabled}
+          description="Peel away nearest layers smoothly with a transparency gradient as the camera moves closer."
+          id="fm-view-peel-enabled"
+          label="Dynamic proximity peel"
+          onCheckedChange={(enabled) => viewport3dStore.setDynamicCameraPeel({ enabled })}
+        />
+        <Choice
+          disabled={!peel.enabled}
+          id="fm-view-peel-scope"
+          label="Peel scope"
+          onChange={(value) => viewport3dStore.setDynamicCameraPeel({ scope: value as Viewport3DTrimScope })}
+          options={[
+            ["scene", "Whole scene"],
+            ["selected", "Selected object"],
+          ]}
+          value={peel.scope}
+        />
+        <Choice
+          disabled={!peel.enabled}
+          id="fm-view-peel-mode"
+          label="Peel shape"
+          onChange={(value) => viewport3dStore.setDynamicCameraPeel({ mode: value as Viewport3DDynamicPeelMode })}
+          options={[
+            ["depth-plane", "View plane"],
+            ["radial-sphere", "Radial lens"],
+          ]}
+          value={peel.mode}
+        />
+        <Choice
+          disabled={!peel.enabled}
+          id="fm-view-peel-style"
+          label="Fade style"
+          onChange={(value) => viewport3dStore.setDynamicCameraPeel({ style: value as Viewport3DDynamicPeelStyle })}
+          options={[
+            ["alpha", "Smooth fade"],
+            ["dither", "Exact dither"],
+          ]}
+          value={peel.style}
+        />
+        <RangePreference
+          disabled={!peel.enabled}
+          id="fm-view-peel-depth"
+          label="Peel depth reach"
+          max={1.5}
+          min={0}
+          onChange={(depthFraction) => viewport3dStore.setDynamicCameraPeel({ depthFraction })}
+          step={0.05}
+          value={peel.depthFraction}
+        />
+        <RangePreference
+          disabled={!peel.enabled}
+          id="fm-view-peel-softness"
+          label="Fade softness"
+          max={1}
+          min={0.05}
+          onChange={(softnessFraction) => viewport3dStore.setDynamicCameraPeel({ softnessFraction })}
+          step={0.05}
+          value={peel.softnessFraction}
+        />
+        <TogglePreference
+          checked={peel.highlightRim}
+          description="Add a subtle luminous cue along the peeling front without tinting intact regions."
+          disabled={!peel.enabled}
+          id="fm-view-peel-rim"
+          label="Fade edge highlight"
+          onCheckedChange={(highlightRim) => viewport3dStore.setDynamicCameraPeel({ highlightRim })}
+        />
+      </SettingsGroup>
+    </>
   );
 }
 
