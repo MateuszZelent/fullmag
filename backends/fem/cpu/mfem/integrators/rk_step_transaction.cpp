@@ -296,6 +296,7 @@ struct TunnelTransportSnapshot {
     uint64_t barrier_voltage_view_revision = 0u;
     uint64_t barrier_voltage_view_facet_count = 0u;
     bool barrier_voltage_view_m_dependent_nonvariational = false;
+    const double *barrier_voltage_view_device_delta_phi = nullptr;
     std::vector<double> potential_v;
     std::vector<double> unit_potential_v;
     std::vector<double> delta_phi_per_facet;
@@ -367,16 +368,20 @@ struct TunnelTransportSnapshot {
             ctx.interfacial_anisotropy.barrier_voltage_view.facet_count;
         barrier_voltage_view_m_dependent_nonvariational =
             ctx.interfacial_anisotropy.barrier_voltage_view.m_dependent_nonvariational;
-        potential_v.assign(tt.potential_v.begin(), tt.potential_v.end());
-        unit_potential_v.assign(tt.unit_potential_v.begin(), tt.unit_potential_v.end());
-        delta_phi_per_facet.assign(tt.delta_phi_per_facet.begin(), tt.delta_phi_per_facet.end());
-        vcma_delta_phi_buffer.assign(
-            tt.vcma_delta_phi_buffer.begin(), tt.vcma_delta_phi_buffer.end());
-        refresh_ref_m.assign(tt.refresh_ref_m.begin(), tt.refresh_ref_m.end());
-        stt_torque_g_xyz_per_s.assign(
-            tt.stt.torque_g_xyz_per_s.begin(), tt.stt.torque_g_xyz_per_s.end());
-        oersted_h_xyz.assign(tt.oersted_h_xyz.begin(), tt.oersted_h_xyz.end());
-        if (tt.circuit_enabled && tt.circuit != nullptr) {
+        barrier_voltage_view_device_delta_phi =
+            ctx.interfacial_anisotropy.barrier_voltage_view.device_delta_phi;
+        if (tt.gpu == nullptr) {
+            potential_v.assign(tt.potential_v.begin(), tt.potential_v.end());
+            unit_potential_v.assign(tt.unit_potential_v.begin(), tt.unit_potential_v.end());
+            delta_phi_per_facet.assign(tt.delta_phi_per_facet.begin(), tt.delta_phi_per_facet.end());
+            vcma_delta_phi_buffer.assign(
+                tt.vcma_delta_phi_buffer.begin(), tt.vcma_delta_phi_buffer.end());
+            refresh_ref_m.assign(tt.refresh_ref_m.begin(), tt.refresh_ref_m.end());
+            stt_torque_g_xyz_per_s.assign(
+                tt.stt.torque_g_xyz_per_s.begin(), tt.stt.torque_g_xyz_per_s.end());
+            oersted_h_xyz.assign(tt.oersted_h_xyz.begin(), tt.oersted_h_xyz.end());
+        }
+        if (tt.gpu == nullptr && tt.circuit_enabled && tt.circuit != nullptr) {
             circuit_has_snapshot = true;
             circuit_snapshot = tt.circuit->capture_snapshot();
         } else {
@@ -425,21 +430,26 @@ struct TunnelTransportSnapshot {
         tt.resolved_solver = resolved_solver;
         tt.stt.enabled = stt_enabled;
         tt.stt.max_torque_per_s = stt_max_torque_per_s;
-        tt.potential_v.assign(potential_v.begin(), potential_v.end());
-        tt.unit_potential_v.assign(unit_potential_v.begin(), unit_potential_v.end());
-        tt.delta_phi_per_facet.assign(delta_phi_per_facet.begin(), delta_phi_per_facet.end());
-        tt.vcma_delta_phi_buffer.assign(vcma_delta_phi_buffer.begin(), vcma_delta_phi_buffer.end());
-        tt.refresh_ref_m.assign(refresh_ref_m.begin(), refresh_ref_m.end());
-        tt.stt.torque_g_xyz_per_s.assign(
-            stt_torque_g_xyz_per_s.begin(), stt_torque_g_xyz_per_s.end());
-        tt.oersted_h_xyz.assign(oersted_h_xyz.begin(), oersted_h_xyz.end());
-        if (circuit_has_snapshot && tt.circuit != nullptr) {
-            tt.circuit->restore_snapshot(circuit_snapshot);
+        if (tt.gpu == nullptr) {
+            tt.potential_v.assign(potential_v.begin(), potential_v.end());
+            tt.unit_potential_v.assign(unit_potential_v.begin(), unit_potential_v.end());
+            tt.delta_phi_per_facet.assign(delta_phi_per_facet.begin(), delta_phi_per_facet.end());
+            tt.vcma_delta_phi_buffer.assign(vcma_delta_phi_buffer.begin(), vcma_delta_phi_buffer.end());
+            tt.refresh_ref_m.assign(refresh_ref_m.begin(), refresh_ref_m.end());
+            tt.stt.torque_g_xyz_per_s.assign(
+                stt_torque_g_xyz_per_s.begin(), stt_torque_g_xyz_per_s.end());
+            tt.oersted_h_xyz.assign(oersted_h_xyz.begin(), oersted_h_xyz.end());
+            if (circuit_has_snapshot && tt.circuit != nullptr) {
+                tt.circuit->restore_snapshot(circuit_snapshot);
+            }
         }
         if (tt.vcma_bound && ctx.interfacial_anisotropy.enabled) {
             ctx.interfacial_anisotropy.barrier_voltage_view.host_delta_phi =
-                tt.vcma_delta_phi_buffer.empty() ? nullptr : tt.vcma_delta_phi_buffer.data();
-            ctx.interfacial_anisotropy.barrier_voltage_view.device_delta_phi = nullptr;
+                (tt.gpu == nullptr && !tt.vcma_delta_phi_buffer.empty())
+                    ? tt.vcma_delta_phi_buffer.data()
+                    : nullptr;
+            ctx.interfacial_anisotropy.barrier_voltage_view.device_delta_phi =
+                barrier_voltage_view_device_delta_phi;
             ctx.interfacial_anisotropy.barrier_voltage_view.facet_count =
                 barrier_voltage_view_facet_count;
             ctx.interfacial_anisotropy.barrier_voltage_view.revision =

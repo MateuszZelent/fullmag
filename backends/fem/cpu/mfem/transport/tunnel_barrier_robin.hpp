@@ -18,6 +18,7 @@ struct FemMeshRuntimeState;
 namespace fullmag::fem::transport {
 
 struct TunnelBarrierRobinSession;
+struct GpuTunnelTransportState;
 
 struct TunnelBarrierRobinSolution {
     std::vector<double> potential_v;
@@ -91,6 +92,7 @@ struct TunnelTransportRuntimeState {
     InterfaceSttRuntimeState stt{};
     std::shared_ptr<MtjCircuitBridge> circuit;
     std::shared_ptr<TunnelBarrierRobinSession> session;
+    std::shared_ptr<GpuTunnelTransportState> gpu;
 };
 
 /*

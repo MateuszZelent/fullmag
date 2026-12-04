@@ -1,7 +1,12 @@
 #pragma once
 
-#include <algorithm>
 #include <cmath>
+
+#ifdef __CUDACC__
+#define FULLMAG_FEM_BDR_HD __host__ __device__
+#else
+#define FULLMAG_FEM_BDR_HD
+#endif
 
 namespace fullmag::fem::transport {
 
@@ -12,7 +17,7 @@ struct BdrConductanceEval {
 
 // Matches FDM canonical eval_bdr_conductance in
 // backends/fdm/gpu/cuda/transport/charge/multilayer_tunnel_solver.cuh.
-inline BdrConductanceEval eval_bdr_conductance(
+FULLMAG_FEM_BDR_HD inline BdrConductanceEval eval_bdr_conductance(
     double g_p,
     double g_ap,
     double v_half,
@@ -23,7 +28,7 @@ inline BdrConductanceEval eval_bdr_conductance(
     double cos_theta,
     double v) noexcept
 {
-    const double c = std::max(-1.0, std::min(1.0, cos_theta));
+    const double c = cos_theta < -1.0 ? -1.0 : (cos_theta > 1.0 ? 1.0 : cos_theta);
     const double w_p = 0.5 * (1.0 + c);
     const double w_ap = 0.5 * (1.0 - c);
 

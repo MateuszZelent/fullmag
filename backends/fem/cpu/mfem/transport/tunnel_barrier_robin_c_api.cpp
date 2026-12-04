@@ -5,6 +5,7 @@
 #include "core/fem_mesh.hpp"
 #include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -216,8 +217,14 @@ int fullmag_fem_mtj_query_tunnel_transport_state_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
 
-    const auto &ctx = handle->context;
-    const auto &tt = ctx.tunnel_transport;
+    auto &ctx = handle->context;
+    auto &tt = ctx.tunnel_transport;
+    if (tt.enabled && tt.gpu != nullptr) {
+        if (!fullmag::fem::gpu_tunnel_transport_sync_host_state(ctx, msg)) {
+            fullmag_fem_set_handle_error(handle, msg);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+    }
     out_state->enabled = tt.enabled ? 1u : 0u;
     out_state->interface_stt_enabled = (tt.enabled && tt.interface_stt_enabled) ? 1u : 0u;
     out_state->vcma_bound = (tt.enabled && tt.vcma_bound) ? 1u : 0u;
@@ -264,11 +271,25 @@ int fullmag_fem_mtj_copy_tunnel_potential_v1(
     }
     handle->last_error.clear();
 
-    const auto &tt = handle->context.tunnel_transport;
+    auto &tt = handle->context.tunnel_transport;
     if (!tt.enabled) {
         fullmag_fem_set_handle_error(
             handle, "tunnel_transport is not enabled on this FEM backend");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (tt.gpu != nullptr) {
+        std::string msg;
+        if (!fullmag::fem::gpu_tunnel_transport_copy_potential_to_host(
+                handle->context,
+                out_potential_v,
+                potential_len,
+                out_delta_phi_per_facet,
+                facet_len,
+                msg)) {
+            fullmag_fem_set_handle_error(handle, msg);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        return FULLMAG_FEM_OK;
     }
     if (out_potential_v != nullptr) {
         if (potential_len != tt.potential_v.size()) {

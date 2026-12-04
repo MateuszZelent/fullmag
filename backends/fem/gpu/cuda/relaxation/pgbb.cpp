@@ -68,6 +68,7 @@ bool gpu_relax_pgbb_field_reuse_key(
         (ctx.sot.enabled && ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT) ||
         (ctx.interfacial_anisotropy.enabled &&
          ctx.interfacial_anisotropy.m_dependent_nonvariational) ||
+        ctx.tunnel_transport.enabled ||
         gpu_mechanics_is_active(ctx)) {
         return false;
     }
@@ -920,6 +921,15 @@ int gpu_relax_projected_gradient_bb_step(
         ctx.interfacial_anisotropy.m_dependent_nonvariational) {
         error =
             "GPU projected-gradient BB relaxation refuses m-dependent non-variational BarrierVoltageView";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ctx.tunnel_transport.enabled &&
+        (ctx.tunnel_transport.interface_stt_enabled ||
+         ctx.tunnel_transport.oersted_enabled ||
+         ctx.tunnel_transport.circuit_enabled ||
+         ctx.tunnel_transport.vcma_bound)) {
+        error =
+            "GPU projected-gradient BB relaxation refuses non-variational MTJ tunnel transport terms";
         return FULLMAG_FEM_ERR_INVALID;
     }
 

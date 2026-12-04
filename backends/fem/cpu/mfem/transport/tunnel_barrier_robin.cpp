@@ -11,6 +11,8 @@
 #include "core/fem_marker_map.hpp"
 #include "cpu/mfem/common/sparse_linear_solver.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
+#include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #include <mfem.hpp>
 
@@ -1749,6 +1751,41 @@ void publish_vcma_voltage_view(Context &ctx) noexcept
     ctx.interfacial_anisotropy.m_dependent_nonvariational = true;
 }
 
+bool refresh_gpu_effective_fields_after_transport_config(
+    Context &ctx,
+    std::string &error)
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto &gpu = ctx.gpu_state.device;
+    auto stream = static_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+    const int n = static_cast<int>(gpu.lifecycle.node_count);
+    if (!gpu_rk_compute_effective_field_for_magnetization(
+            ctx,
+            gpu.magnetization.m,
+            stream,
+            n,
+            ctx.state.current_time,
+            "launch GPU tunnel transport refresh H_eff",
+            error)) {
+        return false;
+    }
+    const cudaError_t sync_rc = cudaStreamSynchronize(stream);
+    if (sync_rc != cudaSuccess) {
+        error = std::string("sync GPU tunnel transport refresh H_eff failed: ") +
+                cudaGetErrorString(sync_rc);
+        return false;
+    }
+    gpu.residency.source_of_truth = FULLMAG_FEM_RESIDENCY_DEVICE_SOURCE_OF_TRUTH;
+    gpu.residency.device_state = FemGpuSyncState::DeviceDirty;
+    gpu.residency.host_state = FemGpuSyncState::HostStale;
+    return true;
+#else
+    (void)ctx;
+    error = "GPU tunnel transport H_eff refresh requires FULLMAG_USE_CUDA=ON";
+    return false;
+#endif
+}
+
 } // namespace
 
 bool solve_tunnel_barrier_robin_cpu(
@@ -1833,16 +1870,26 @@ bool configure_tunnel_transport(
         return true;
     }
 
+    const bool gpu_device_active =
+        (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0) &&
+        ctx.gpu_state.device.lifecycle.allocated;
     const bool gpu_requested =
         ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE ||
         ctx.gpu_state.device.lifecycle.allocated;
-    if (gpu_requested) {
+    if (gpu_requested && !gpu_device_active) {
         return set_error(
             error,
             error_code_out,
             FULLMAG_FEM_ERR_UNAVAILABLE,
-            "FEM MTJ broken-H1 tunnel transport supports CPU FP64 execution only (strict GPU lane refused without CPU fallback)");
+            "FEM MTJ broken-H1 tunnel transport refused strict GPU request without active GPU device state");
+    }
+    if (gpu_device_active && !gpu_tunnel_transport_available()) {
+        return set_error(
+            error,
+            error_code_out,
+            FULLMAG_FEM_ERR_UNAVAILABLE,
+            "FEM GPU MTJ broken-H1 tunnel transport requires CUDA + cuDSS (no silent CPU fallback)");
     }
     if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
         return set_invalid(
@@ -1947,8 +1994,9 @@ bool configure_tunnel_transport(
     tt.unit_delta_phi_per_facet.assign(session->minus_facets.size(), 0.0);
     tt.session = session;
 
-    // Precompute reference parallel 4T stack resistance R_{P,ref,4T} at zero bias (linearized G_P).
-    {
+    // Precompute reference parallel 4T stack resistance R_{P,ref,4T} at zero bias (linearized G_P) on CPU only;
+    // GPU computes R_{P,ref,4T} natively inside gpu_tunnel_transport_initialize (never touching CPU Hypre!).
+    if (!gpu_device_active) {
         fullmag_mtj_tunnel_barrier_desc_v1 barrier_p0 = barrier;
         barrier_p0.v_half_v = 0.0;
         barrier_p0.bdr_c1_p_per_v = 0.0;
@@ -2061,6 +2109,162 @@ bool configure_tunnel_transport(
         ctx.interfacial_anisotropy.m_dependent_nonvariational = true;
     }
 
+    if (gpu_device_active) {
+        TunnelBarrierGpuBuildInput build_in{};
+        build_in.n_nodes = session->n_nodes;
+        build_in.active_dof.resize(session->n_nodes, 0u);
+        build_in.is_essential.resize(session->n_nodes, 0u);
+        for (uint32_t d = 0u; d < session->n_nodes; ++d) {
+            build_in.active_dof[d] = session->active_dof[d] ? 1u : 0u;
+            build_in.is_essential[d] = session->is_essential[d] ? 1u : 0u;
+        }
+        build_in.minus_term_nodes = session->minus_term_nodes.data();
+        build_in.minus_term_node_count = session->minus_term_nodes.size();
+        build_in.plus_term_nodes = session->plus_term_nodes.data();
+        build_in.plus_term_node_count = session->plus_term_nodes.size();
+        build_in.barrier_node_indices =
+            tt.barrier_node_indices.empty() ? nullptr : tt.barrier_node_indices.data();
+        build_in.barrier_node_count = tt.barrier_node_indices.size();
+        build_in.minus_facets = &session->minus_facets;
+        build_in.plus_facets = &session->plus_facets;
+        build_in.facet_areas = &session->facet_areas;
+        build_in.total_area = session->total_area;
+        build_in.vcma_facet_to_barrier_facet =
+            tt.vcma_bound ? &tt.vcma_facet_to_barrier_facet : nullptr;
+        build_in.k_bulk_row_ptr = session->k_bulk->HostReadI();
+        build_in.k_bulk_col_idx = session->k_bulk->HostReadJ();
+        build_in.k_bulk_vals = session->k_bulk->HostReadData();
+
+        build_in.node_coords_xyz =
+            session->node_coords_xyz.empty() ? nullptr : session->node_coords_xyz.data();
+        build_in.elem_dof_offsets.reserve(session->oersted_elements.size() + 1u);
+        build_in.elem_dof_offsets.push_back(0u);
+        build_in.elem_sigma.reserve(session->oersted_elements.size());
+        build_in.qpt_dshape_offsets.push_back(0u);
+        for (uint32_t ei = 0u; ei < static_cast<uint32_t>(session->oersted_elements.size()); ++ei) {
+            const auto &el = session->oersted_elements[ei];
+            build_in.elem_sigma.push_back(el.sigma);
+            for (int dof : el.dofs) {
+                build_in.elem_dofs.push_back(static_cast<int32_t>(dof));
+            }
+            build_in.elem_dof_offsets.push_back(static_cast<uint32_t>(build_in.elem_dofs.size()));
+            build_in.elem_center_dshape_xyz.insert(
+                build_in.elem_center_dshape_xyz.end(),
+                el.center_dshape_xyz.begin(),
+                el.center_dshape_xyz.end());
+            for (const auto &qp : el.qpts) {
+                build_in.qpt_pos_x.push_back(qp.pos[0]);
+                build_in.qpt_pos_y.push_back(qp.pos[1]);
+                build_in.qpt_pos_z.push_back(qp.pos[2]);
+                build_in.qpt_w_det_j.push_back(qp.w_det_j);
+                build_in.qpt_elem_idx.push_back(ei);
+                build_in.qpt_dshape_xyz.insert(
+                    build_in.qpt_dshape_xyz.end(),
+                    qp.dshape_xyz.begin(),
+                    qp.dshape_xyz.end());
+                build_in.qpt_dshape_offsets.push_back(
+                    build_in.qpt_dshape_offsets.back() + static_cast<uint32_t>(el.dofs.size()));
+            }
+        }
+        build_in.lead_pos_x.reserve(session->terminal_lead_qpts.size());
+        build_in.lead_pos_y.reserve(session->terminal_lead_qpts.size());
+        build_in.lead_pos_z.reserve(session->terminal_lead_qpts.size());
+        build_in.lead_wq_area.reserve(session->terminal_lead_qpts.size());
+        build_in.lead_elem_idx.reserve(session->terminal_lead_qpts.size());
+        build_in.lead_is_top.reserve(session->terminal_lead_qpts.size());
+        for (const auto &lqp : session->terminal_lead_qpts) {
+            build_in.lead_pos_x.push_back(lqp.pos[0]);
+            build_in.lead_pos_y.push_back(lqp.pos[1]);
+            build_in.lead_pos_z.push_back(lqp.pos[2]);
+            build_in.lead_wq_area.push_back(lqp.wq_area);
+            build_in.lead_elem_idx.push_back(lqp.oersted_elem_idx);
+            build_in.lead_is_top.push_back(lqp.is_top_lead ? 1u : 0u);
+        }
+        for (size_t f = 0u; f < session->minus_facets.size(); ++f) {
+            const auto tri_c = [&](const std::array<uint32_t, 3> &tri) {
+                std::array<double, 3> c{{0.0, 0.0, 0.0}};
+                for (size_t a = 0u; a < 3u; ++a) {
+                    const size_t b = static_cast<size_t>(tri[a]) * 3u;
+                    c[0] += session->node_coords_xyz[b + 0u] / 3.0;
+                    c[1] += session->node_coords_xyz[b + 1u] / 3.0;
+                    c[2] += session->node_coords_xyz[b + 2u] / 3.0;
+                }
+                return c;
+            };
+            const auto cm = tri_c(session->minus_facets[f]);
+            const auto cp = tri_c(session->plus_facets[f]);
+            const double dx = cp[0] - cm[0];
+            const double dy = cp[1] - cm[1];
+            const double dz = cp[2] - cm[2];
+            if (dx * dx + dy * dy + dz * dz > 1.0e-28) {
+                TunnelGapFacetInput gf{};
+                gf.facet_idx = static_cast<uint32_t>(f);
+                gf.cx = 0.5 * (cm[0] + cp[0]);
+                gf.cy = 0.5 * (cm[1] + cp[1]);
+                gf.cz = 0.5 * (cm[2] + cp[2]);
+                gf.dx = dx;
+                gf.dy = dy;
+                gf.dz = dz;
+                build_in.gap_facets.push_back(gf);
+            }
+        }
+        build_in.stt = tt.interface_stt_enabled ? &tt.stt : nullptr;
+
+        if (!gpu_tunnel_transport_initialize(ctx, build_in, error, error_code_out)) {
+            const bool was_vcma = tt.vcma_bound;
+            tt = TunnelTransportRuntimeState{};
+            if (was_vcma && ctx.interfacial_anisotropy.enabled) {
+                ctx.interfacial_anisotropy.barrier_voltage_view = BarrierVoltageView{};
+                ctx.interfacial_anisotropy.m_dependent_nonvariational = false;
+            }
+            return false;
+        }
+        if (tt.vcma_bound) {
+            ctx.interfacial_anisotropy.barrier_voltage_view = BarrierVoltageView{
+                nullptr,
+                gpu_tunnel_transport_device_vcma_delta_phi_ptr(ctx),
+                ctx.interfacial_anisotropy.vcma_facet_count,
+                0u,
+                true,
+            };
+            ctx.interfacial_anisotropy.m_dependent_nonvariational = true;
+        }
+
+        if (!gpu_tunnel_transport_evaluate_stage(
+                ctx,
+                ctx.gpu_state.device.magnetization.m,
+                ctx.gpu_state.cuda.compute_stream,
+                ctx.state.current_time,
+                0.0,
+                true,
+                error) ||
+            !gpu_tunnel_transport_check_step_abort(
+                ctx, ctx.gpu_state.cuda.compute_stream, error) ||
+            !gpu_tunnel_transport_sync_host_state(ctx, error)) {
+            const bool was_vcma = tt.vcma_bound;
+            tt = TunnelTransportRuntimeState{};
+            if (was_vcma && ctx.interfacial_anisotropy.enabled) {
+                ctx.interfacial_anisotropy.barrier_voltage_view = BarrierVoltageView{};
+                ctx.interfacial_anisotropy.m_dependent_nonvariational = false;
+            }
+            if (error_code_out != nullptr && *error_code_out == FULLMAG_FEM_OK) {
+                *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+            }
+            return false;
+        }
+
+        ctx.gpu_state.device.rk.fsal_valid = false;
+        if (config->refresh_effective_fields != 0u) {
+            if (!refresh_gpu_effective_fields_after_transport_config(ctx, error)) {
+                if (error_code_out != nullptr) {
+                    *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
     if (!evaluate_tunnel_transport_stage(ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
         const bool was_vcma = tt.vcma_bound;
         tt = TunnelTransportRuntimeState{};
@@ -2117,20 +2321,32 @@ bool configure_tunnel_circuit(
         tt.circuit.reset();
         tt.field_line_h_basis_xyz.clear();
         tt.oersted_h_xyz.clear();
+        gpu_tunnel_transport_clear_circuit_and_oersted(ctx);
         ctx.stepper.workspace.fsal_valid = false;
+        ctx.gpu_state.device.rk.fsal_valid = false;
         return true;
     }
 
+    const bool gpu_device_active =
+        (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0) &&
+        ctx.gpu_state.device.lifecycle.allocated;
     const bool gpu_requested =
         ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE ||
         ctx.gpu_state.device.lifecycle.allocated;
-    if (gpu_requested) {
+    if (gpu_requested && !gpu_device_active) {
         return set_error(
             error,
             error_code_out,
             FULLMAG_FEM_ERR_UNAVAILABLE,
-            "FEM MTJ ExternalCircuit DAE supports CPU FP64 execution only (strict GPU lane refused without CPU fallback)");
+            "FEM MTJ ExternalCircuit DAE refused strict GPU request without active GPU device state");
+    }
+    if (gpu_device_active && !gpu_tunnel_transport_available()) {
+        return set_error(
+            error,
+            error_code_out,
+            FULLMAG_FEM_ERR_UNAVAILABLE,
+            "FEM GPU MTJ ExternalCircuit DAE requires CUDA + cuDSS (no silent CPU fallback)");
     }
     if (!tt.enabled || tt.session == nullptr) {
         return set_invalid(
@@ -2207,8 +2423,8 @@ bool configure_tunnel_circuit(
     }
 
     std::shared_ptr<MtjCircuitBridge> bridge;
+    MtjCircuitBridgeConfig bcfg{};
     if (enable_circuit) {
-        MtjCircuitBridgeConfig bcfg{};
         bcfg.topology = config->base.topology;
         bcfg.dc_source_kind = config->base.dc_source_kind;
         bcfg.rf_enabled = config->base.rf_enabled;
@@ -2246,9 +2462,11 @@ bool configure_tunnel_circuit(
                 config->fl_ext_program + config->fl_ext_program_len);
         }
 
-        bridge = std::make_shared<MtjCircuitBridge>();
-        if (!bridge->initialize(bcfg, error)) {
-            return set_invalid(error, error_code_out, error);
+        if (!gpu_device_active) {
+            bridge = std::make_shared<MtjCircuitBridge>();
+            if (!bridge->initialize(bcfg, error)) {
+                return set_invalid(error, error_code_out, error);
+            }
         }
     }
 
@@ -2281,6 +2499,58 @@ bool configure_tunnel_circuit(
     tt.unit_potential_valid = false;
     tt.breakdown_triggered = false;
     ctx.stepper.workspace.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+
+    if (gpu_device_active) {
+        if (!gpu_tunnel_transport_configure_circuit(
+                ctx,
+                enable_circuit ? &bcfg : nullptr,
+                enable_oersted,
+                config->oersted_lead_closure,
+                tt.field_line_h_basis_xyz,
+                error,
+                error_code_out)) {
+            tt.circuit_enabled = prev_circuit_enabled;
+            tt.oersted_enabled = prev_oersted_enabled;
+            tt.oersted_lead_closure = prev_closure;
+            tt.circuit = prev_circuit;
+            tt.field_line_h_basis_xyz = std::move(prev_basis);
+            tt.oersted_h_xyz = std::move(prev_oersted_h);
+            return false;
+        }
+        if (!gpu_tunnel_transport_evaluate_stage(
+                ctx,
+                ctx.gpu_state.device.magnetization.m,
+                ctx.gpu_state.cuda.compute_stream,
+                ctx.state.current_time,
+                0.0,
+                true,
+                error) ||
+            !gpu_tunnel_transport_check_step_abort(
+                ctx, ctx.gpu_state.cuda.compute_stream, error) ||
+            !gpu_tunnel_transport_sync_host_state(ctx, error)) {
+            tt.circuit_enabled = prev_circuit_enabled;
+            tt.oersted_enabled = prev_oersted_enabled;
+            tt.oersted_lead_closure = prev_closure;
+            tt.circuit = prev_circuit;
+            tt.field_line_h_basis_xyz = std::move(prev_basis);
+            tt.oersted_h_xyz = std::move(prev_oersted_h);
+            gpu_tunnel_transport_clear_circuit_and_oersted(ctx);
+            if (error_code_out != nullptr) {
+                *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+            }
+            return false;
+        }
+        if (config->refresh_effective_fields != 0u) {
+            if (!refresh_gpu_effective_fields_after_transport_config(ctx, error)) {
+                if (error_code_out != nullptr) {
+                    *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
 
     if (!evaluate_tunnel_transport_stage(ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
         tt.circuit_enabled = prev_circuit_enabled;
@@ -2819,6 +3089,11 @@ bool query_tunnel_electrical_observables(
             "fullmag_mtj_electrical_observables_v1",
             error)) {
         return false;
+    }
+
+    if (tt.gpu != nullptr) {
+        return gpu_tunnel_transport_query_electrical_observables(
+            ctx, out_stage_state, out_observables, out_r_p_ref_ohm, error);
     }
 
     if (tt.circuit_enabled && tt.circuit != nullptr) {

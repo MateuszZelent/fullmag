@@ -398,6 +398,9 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu
             gpu/cuda/interactions/mtj/exchange_bias_kernels.cu
             gpu/cuda/interactions/mtj/interfacial_anisotropy_kernels.cu
+            gpu/cuda/transport/mtj_circuit_gpu_bridge.cu
+            gpu/cuda/transport/interface_stt_gpu.cu
+            gpu/cuda/transport/tunnel_barrier_robin_gpu.cu
             gpu/cuda/interactions/oersted/oersted_kernels.cu
             gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.cu
             gpu/cuda/interactions/stt/stt_kernels.cu
@@ -587,6 +590,7 @@ target_include_directories(fullmag_fem
 )
 set_source_files_properties(
     cpu/mfem/transport/mtj_circuit_bridge.cpp
+    gpu/cuda/transport/mtj_circuit_gpu_bridge.cu
     ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
     PROPERTIES
     INCLUDE_DIRECTORIES "${FULLMAG_BACKENDS_ROOT}/fdm/core;${FULLMAG_BACKENDS_ROOT}/fdm/include;${CMAKE_SOURCE_DIR}/include"
@@ -2628,6 +2632,32 @@ target_include_directories(fem_mtj_gpu_zero_warm_transfer_test PRIVATE
 )
 add_test(NAME fem_mtj_gpu_zero_warm_transfer_test COMMAND fem_mtj_gpu_zero_warm_transfer_test)
 set_tests_properties(fem_mtj_gpu_zero_warm_transfer_test PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(fem_mtj_gpu_tunnel_transport_contract tests/fem_mtj_gpu_tunnel_transport_contract.cpp)
+target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
+        target_compile_definitions(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+            FULLMAG_FEM_CUDSS_ENABLED=1)
+    endif()
+endif()
+target_include_directories(fem_mtj_gpu_tunnel_transport_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_gpu_tunnel_transport_contract COMMAND fem_mtj_gpu_tunnel_transport_contract)
+set_tests_properties(fem_mtj_gpu_tunnel_transport_contract PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(fem_eigen_mtj_analytical_test tests/fem_eigen_mtj_analytical_test.cpp)
 target_link_libraries(fem_eigen_mtj_analytical_test PRIVATE fullmag_fem)
