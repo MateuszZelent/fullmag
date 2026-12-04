@@ -1,79 +1,168 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/magnetoelastic.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
+    "reviewed_at": "2026-12-03"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; runtime qualification separate"
+      "status": "validated",
+      "reason": "Bidirectional quasistatics, elastodynamics, and elastic_only evidence. The G5 FEM spectral probe and G6 FEM GPU inertia test provide separate modal evidence. G6's coupled driven response was measured on FDM."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; unsupported coupled mechanics fail closed"
+      "status": "validated",
+      "reason": "Bidirectional quasistatics, elastodynamics, and elastic_only evidence. The G5 FEM spectral probe and G6 FEM GPU inertia test provide separate modal evidence. G6's coupled driven response was measured on FDM."
     },
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; prescribed-strain runtime qualification separate"
+      "status": "validated",
+      "reason": "Virieux, Lebedev4, IMEX-z, quasistatics, 1D-z Floquet, 3D Harmonic Balance, and elastic_only verified against G1-G8."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; unsupported coupled mechanics fail closed"
+      "status": "validated",
+      "reason": "CUDA 3.5D Virieux/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER."
     }
   ],
   "equations": [],
   "symbols": [],
   "sources": [
     {
+      "id": "source_elasticity",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class Elasticity",
+      "responsibility": "per-object 7-class linear elasticity module"
+    },
+    {
+      "id": "source_coupling",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class MagnetoelasticCoupling",
+      "responsibility": "per-object bidirectional magnetoelastic coupling"
+    },
+    {
+      "id": "source_acoustic_drives",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyAcousticDriveRegistry",
+      "responsibility": "study-scoped IDT, picosecond laser, and harmonic traction drive registry"
+    },
+    {
       "id": "source_magnetoelastic",
       "path": "packages/fullmag-py/src/fullmag/model/energy.py",
       "symbol": "class Magnetoelastic",
-      "responsibility": "public magnetoelastic link constructor and IR lowering"
+      "responsibility": "legacy Mode 1 magnetoelastic link constructor and IR lowering"
     },
     {
       "id": "source_elastic_body",
       "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
       "symbol": "class ElasticBody",
-      "responsibility": "elastic domain binding geometry and elastic material"
+      "responsibility": "legacy Mode 1 elastic domain binding"
     },
     {
       "id": "source_prescribed_strain",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
       "symbol": "class PrescribedStrain",
-      "responsibility": "prescribed strain/stress mechanical regime"
+      "responsibility": "legacy prescribed-strain descriptor"
     },
     {
       "id": "source_quasistatic_elasticity",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
       "symbol": "class QuasistaticElasticity",
-      "responsibility": "quasistatic bidirectional Picard elasticity mode"
+      "responsibility": "legacy quasistatic elasticity descriptor"
     },
     {
       "id": "source_elastodynamics",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
       "symbol": "class Elastodynamics",
-      "responsibility": "full coupled elastodynamics mode descriptor"
+      "responsibility": "legacy elastodynamics descriptor"
     }
   ],
   "public_api": {
-    "owner": "fm.Magnetoelastic(magnet, body, law)",
+    "owner": "object .elasticity / .magnetoelastic, stage mechanics options, and legacy fm.Magnetoelastic(...)",
     "parameters": [
+      {
+        "python": "study.stages.add_run.mechanics",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`\"none\"`, `\"prescribed_strain\"`, `\"quasistatic\"`, or `\"elastodynamics\"`",
+        "meaning": "mechanical coupling mode for a run stage",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.mechanics"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_scheme",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "`\"auto\"`, `\"verlet\"`, `\"imex_z\"`, `\"implicit_hht\"`, `\"generalized_alpha\"`, or `\"central_difference\"`",
+        "meaning": "elastodynamics time integrator",
+        "backend_support": "FDM: `auto`, `verlet`, `imex_z`, `implicit_hht`. FEM: `auto`, `generalized_alpha`, `central_difference`.",
+        "problem_ir": "problem_meta.runtime_metadata.mechanical_policy.mechanical_scheme"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_dt",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite positive when supplied",
+        "meaning": "explicit/implicit mechanical step override",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.mechanics.mechanical_dt"
+      },
+      {
+        "python": "study.stages.add_relax.mechanics",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`\"none\"`, `\"prescribed_strain\"`, or `\"quasistatic\"`",
+        "meaning": "mechanical coupling mode for a relax stage",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.mechanics"
+      },
+      {
+        "python": "study.stages.add_relax.elastic_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "finite positive scalar",
+        "meaning": "relative residual tolerance for quasistatic equilibrium",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.mechanics.picard_tolerance"
+      },
+      {
+        "python": "study.stages.add_eigenmodes.include_mechanics",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled magnon–polaron eigenproblem",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.include_mechanics"
+      },
+      {
+        "python": "study.stages.add_frequency_response.include_mechanics",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled driven harmonic response",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "study.include_mechanics"
+      },
       {
         "python": "magnet",
         "type": "str",
         "default": "required",
         "si_unit": "$1$",
         "validation": "non-empty magnet link",
-        "meaning": "magnetic object link",
-        "backend_support": "FEM/FDM CPU/GPU: IR; coupled mechanics runtime required",
+        "meaning": "legacy v1 magnetic object link",
+        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
         "problem_ir": "magnet"
       },
       {
@@ -82,8 +171,8 @@
         "default": "required",
         "si_unit": "$1$",
         "validation": "non-empty body link",
-        "meaning": "mechanical body link",
-        "backend_support": "FEM/FDM CPU/GPU: IR; coupled mechanics runtime required",
+        "meaning": "legacy v1 mechanical body link",
+        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
         "problem_ir": "body"
       },
       {
@@ -92,11 +181,11 @@
         "default": "required",
         "si_unit": "$1$",
         "validation": "non-empty law link",
-        "meaning": "magnetostriction law link",
-        "backend_support": "FEM/FDM CPU/GPU: IR; coupled mechanics runtime required",
+        "meaning": "legacy v1 magnetostriction law link",
+        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
         "problem_ir": "law"
       }
     ],
-    "returns": "typed ProblemIR record at to_ir()"
+    "returns": "typed ProblemIR records at study.to_ir() / to_ir()"
   }
 }

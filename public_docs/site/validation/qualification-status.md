@@ -80,6 +80,27 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 | M3 transient spin drift-diffusion (`coupled_imex_ark2.v1`) | `reference_executable` (`validated` M3 ref) | `semantic_only` | `semantic_only` | `semantic_only` | `just verify-fdm-transient-spin-m3-reference` on single-grid FP64 CPU |
 | Oersted fields (legacy cylinder/midpoint & canonical OE-F1 / OE-F2 / OE-T0) | `reference_executable` (legacy) | `production_executable` (legacy) | `production_executable` (legacy) / `semantic_only` (canonical OE-F1/F2) | `production_executable` (legacy) / `semantic_only` (canonical OE-F1/F2) | **PR #567** native Wave 2 A/B PASS: OE-F2 sparse MUMPS/HYPRE (`68×–105×`, up to `68 921` DOFs), OE-F1 CPU `13.53×` 0-ULP & `GpuHybridFarField` `18.93×` (`5.59e-17`), OE-T0 2-rank MPI bit-exact. Normal-runtime canonical stage admission remains open |
 
+### Magnetoelasticity and pure-phonon elastodynamics
+
+Executed FP64 verification across `G1`–`G8` (91/91 individual checks), 4-rank MPI `G8`, and
+zero-magnet `elastic_only` (6/6 benchmark groups) on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`)
+with single-OpenMP `libgomp.so.1` linkage:
+
+| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & evidence |
+|---|---|---|---|---|---|
+| Mode 1 prescribed strain (`B1`, `B2`) | `validated` | `validated` | `validated` | `validated` | Exact `B1`/`B2` field, engineering-shear halving, and Mode 1 vs. Mode 2 hydrostatic offset (`2.27e-16`) verified in `G1` |
+| Bidirectional quasistatic & elastodynamics (`G1`–`G8`) | `validated` | `validated` | `validated` | `validated` | All 7 crystal symmetries, Bond $SO(3)$, hexagonal `B1..B4`, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping models, `ABL` / `Lysmer–Kuhlemeyer` / `ADE-CFS-PML`, Langevin FDT (`< 3%`), CPU$\leftrightarrow$GPU parity `< 1e-14`, FDM$\leftrightarrow$FEM `3.69e-5` |
+| Coupled magnon–polaron spectrum (`G5` native probes) | `validated` | `validated` | `validated` | `validated` | FDM and FEM spectral probes reproduce the YIG 5 GHz gap within 0.003% |
+| Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Not measured in G6 | Not measured in G6 | The FDM driven sweep reproduced the Mason peak. The separate FEM GPU Sylvester-inertia check found 9/9 modes with `NPIVOTS=0` |
+| 4-rank MPI coupled FEM (`G8`) | `validated` (column halo) | `not_applicable` | `validated` (`ParMETIS` `ncon=3` + `MUMPS`) | `not_applicable` | Identical terminal energy across 4 MPI ranks (`final_E_total=-7.681120e-20 J`); FDM halo `1.79e-16`, FEM MUMPS `2.54e-14` |
+| Pure-phonon `elastic_only` mode (`0` magnets) | `validated` | `validated` | `validated` | `validated` | Bulk LA/TA (`3.63e-14` FEM), Lamb (`0.004%`–`0.434%`), Rayleigh SAW (`0.013%` `YZ-LiNbO3`), Love (`0.022%`–`0.561%`), Sezawa (`0.026%`–`0.819%`); magnetic terms fail closed |
+
+**Fail-closed v2.0 boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid` coupling,
+`include_shape_rotation=True`, `include_barnett_gyromagnetic=True`, incompressible Taylor–Hood
+elements ($\nu_{\mathrm{eff}} \ge 0.499$), piezoelectric Gauss-law PDE solves, and compliant
+Schoenberg interfaces fail closed at planning. See {doc}`../examples/magnetoelastic/index` for
+reproducible scripts.
+
 ### Spectral, frequency-domain, and specialized capabilities
 
 | Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Nov 2026 evidence |

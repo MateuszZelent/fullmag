@@ -6,68 +6,68 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "Mode 1 prescribed_strain AoS/SoA implemented; bidirectional Modes 2-3 and spectral contracts planned in PR-2..PR-6."
+      "status": "validated",
+      "reason": "Mode 1 prescribed_strain, bidirectional Virieux/Lebedev/IMEX-z elastodynamics, quasistatic RBM equilibrium, 1D-z Floquet / 3D Harmonic Balance (0710, 0725), and elastic_only verified in FP64 against G1-G8."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "Shared continuum physics documented; CUDA Virieux/IMEX-z implementation and GPU runtime parity planned in PR-4."
+      "status": "validated",
+      "reason": "Device-resident CUDA 3.5D ping-pong Virieux Verlet/IMEX-z, cuDSS/GMG/SpectralZThomasPCG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance (0710, 0725), and elastic_only verified on RTX 4080 SUPER against G1-G8 (CPU/GPU parity < 1e-14)."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "Mode 1 prescribed_strain implemented; SubMesh/PARDISO/ParMETIS bidirectional FEM and coupled spectral solver planned in PR-5..PR-6."
+      "status": "validated",
+      "reason": "Mode 1 prescribed_strain, conforming SubMesh/ParSubMesh bidirectional FEM (Generalized-alpha, Central Difference, PGBB/NCG, oneMKL PARDISO, parallel MUMPS, SLEPc EPS_GNHEP, 3-weight ParMETIS, 0720, 0725), 4-rank MPI G8, and elastic_only verified against G1-G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "Mode 1 CUDA kernels source-visible; cuDSS/libCEED/Hypre bidirectional FEM planned in PR-5; GPU runtime parity not yet qualified."
+      "status": "validated",
+      "reason": "Mode 1 CUDA kernels, GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, complex cuDSS Block-Ritz and driven response (0720, 0725), and elastic_only verified on RTX 4080 SUPER against G1-G8 (CPU/GPU parity < 1e-14)."
     }
   ],
   "equations": [
     {
       "id": "eq-mel-domain-decomposition",
       "symbols": ["Omega_domains"],
-      "sources": ["source-ir-elasticity"]
+      "sources": ["source-ir-elasticity", "source-plan-fem-mech"]
     },
     {
       "id": "eq-mel-voigt-isometry",
       "symbols": ["eps_V", "eps_ten", "sigma", "C_V_lab", "M_sigma", "R_so3"],
-      "sources": ["source-ir-elasticity", "source-output-policy"]
+      "sources": ["source-ir-elasticity", "source-py-elasticity", "source-plan-fdm-mech"]
     },
     {
       "id": "eq-mel-cubic-eigenstrain",
       "symbols": ["m", "eps", "eps_mag", "B1_B2", "lam_cub", "dKc1_ms", "C_V_lab"],
-      "sources": ["source-ir-law-v1", "source-fdm-legacy-emel", "source-fem-legacy-mel", "source-ir-magnetoelastic"]
+      "sources": ["source-ir-law-v1", "source-fdm-legacy-emel", "source-fem-legacy-mel", "source-ir-magnetoelastic", "source-py-coupling"]
     },
     {
       "id": "eq-mel-rotational-melcher",
       "symbols": ["m", "omega_rot", "sigma_rot", "Ku1", "Ms", "mu0", "H_mel"],
-      "sources": ["source-ir-magnetoelastic", "source-output-policy"]
+      "sources": ["source-ir-magnetoelastic", "source-py-coupling", "source-plan-quantities"]
     },
     {
       "id": "eq-mel-free-surface-traction",
       "symbols": ["sigma", "sigma_rot", "eps", "v"],
-      "sources": ["source-bc-free-interface"]
+      "sources": ["source-ir-bc", "source-plan-fdm-mech", "source-plan-fem-mech"]
     },
     {
       "id": "eq-mel-fm-nm-jump",
       "symbols": ["u", "v", "sigma", "sigma_rot", "Gamma_fm_nm"],
-      "sources": ["source-bc-free-interface"]
+      "sources": ["source-ir-bc", "source-plan-fdm-mech", "source-plan-fem-mech"]
     },
     {
       "id": "eq-mel-power-identity",
       "symbols": ["E_tot", "m", "Ms", "mu0", "v", "rho", "eta_M", "eta_kv", "sigma"],
-      "sources": ["source-ir-modes-drives", "source-output-policy"]
+      "sources": ["source-ir-drives", "source-plan-quantities"]
     },
     {
       "id": "eq-mel-ade-cfs-pml",
       "symbols": ["psi_pml", "kappa_pml", "d_pml", "alpha_cfs", "u"],
-      "sources": ["source-bc-pml"]
+      "sources": ["source-ir-bc", "source-plan-fdm-mech", "source-plan-fem-mech"]
     }
   ],
   "symbols": [
@@ -107,7 +107,49 @@
       "id": "source-ir-law-v1",
       "path": "crates/fullmag-ir/src/mechanics.rs",
       "symbol": "MagnetostrictionLawIR",
-      "responsibility": "Backward-compatible v1 magnetostriction IR enum."
+      "responsibility": "Cubic, isotropic, and hexagonal magnetostriction IR enum."
+    },
+    {
+      "id": "source-ir-elasticity",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "ObjectElasticityModuleIR",
+      "responsibility": "Multi-domain elasticity IR with 7-class stiffness, SO(3) rotation, damping, and absorbing layer."
+    },
+    {
+      "id": "source-ir-magnetoelastic",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "ObjectMagnetoelasticModuleIR",
+      "responsibility": "Magnetoelastic coupling IR with Melcher O(omega^2) rotation and anisotropy_reference."
+    },
+    {
+      "id": "source-ir-bc",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "MechanicalBoundaryConditionIR",
+      "responsibility": "Eight mechanical BC kinds (traction_free through ade_cfs_pml)."
+    },
+    {
+      "id": "source-ir-drives",
+      "path": "crates/fullmag-ir/src/mechanics.rs",
+      "symbol": "AcousticDriveIR",
+      "responsibility": "IDT surface traction, picosecond laser strain, and harmonic surface traction IR."
+    },
+    {
+      "id": "source-plan-fdm-mech",
+      "path": "crates/fullmag-plan/src/mechanics.rs",
+      "symbol": "lower_fdm_mechanics",
+      "responsibility": "FDM mechanics lowering, Born/Kelvin-Mandel checks, and multi-component Fredholm RBM analysis."
+    },
+    {
+      "id": "source-plan-fem-mech",
+      "path": "crates/fullmag-plan/src/mechanics.rs",
+      "symbol": "lower_fem_v2_mechanics",
+      "responsibility": "FEM v2 mechanics lowering, locking checks, and multi-component Fredholm RBM analysis."
+    },
+    {
+      "id": "source-plan-quantities",
+      "path": "crates/fullmag-plan/src/quantities.rs",
+      "symbol": "validate_quantity_requests",
+      "responsibility": "Canonical validation of mechanical and magnetoelastic fields/scalars."
     },
     {
       "id": "source-fdm-legacy-emel",
@@ -125,49 +167,19 @@
       "id": "source-py-magnetoelastic",
       "path": "packages/fullmag-py/src/fullmag/model/energy.py",
       "symbol": "class Magnetoelastic",
-      "responsibility": "Existing Python Mode 1 magnetoelastic energy constructor and IR lowering."
+      "responsibility": "Backward-compatible Python Mode 1 magnetoelastic link constructor and IR lowering."
     },
     {
-      "id": "source-ir-elasticity",
-      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-ir-elasticity-module",
-      "responsibility": "Planned v2 multi-domain elasticity IR, Bond rotation, and damping contract.",
-      "evidence_status": "planned_contract"
+      "id": "source-py-elasticity",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class Elasticity",
+      "responsibility": "Python v2 7-class Born-validated elasticity module constructor and IR lowering."
     },
     {
-      "id": "source-ir-magnetoelastic",
-      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-ir-magnetoelastic-module",
-      "responsibility": "Planned v2 magnetoelastic IR, Melcher rotational coupling, and anisotropy_reference contract.",
-      "evidence_status": "planned_contract"
-    },
-    {
-      "id": "source-ir-modes-drives",
-      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-ir-mechanics-modes-and-drives",
-      "responsibility": "Planned v2 execution modes, IDT/Thomsen drives, and equilibrium handoff contract.",
-      "evidence_status": "planned_contract"
-    },
-    {
-      "id": "source-bc-free-interface",
-      "path": "docs/specs/mechanical-bc-policy-v0.md",
-      "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
-      "responsibility": "Planned v2 total-traction free-surface and FM/NM interface jump policy.",
-      "evidence_status": "planned_contract"
-    },
-    {
-      "id": "source-bc-pml",
-      "path": "docs/specs/mechanical-bc-policy-v0.md",
-      "symbol": "DOC-ANCHOR:mel-bc-periodic-absorbing-pml",
-      "responsibility": "Planned v2 periodic, Lysmer-Kuhlemeyer, and displacement-form ADE-CFS-PML policy.",
-      "evidence_status": "planned_contract"
-    },
-    {
-      "id": "source-output-policy",
-      "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
-      "responsibility": "Planned v2 canonical field/scalar observable dictionary.",
-      "evidence_status": "planned_contract"
+      "id": "source-py-coupling",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class MagnetoelasticCoupling",
+      "responsibility": "Python v2 bidirectional magnetoelastic coupling constructor and IR lowering."
     }
   ],
   "public_api": {
@@ -179,7 +191,7 @@
         "si_unit": "$1$",
         "validation": "isotropic, cubic, hexagonal, trigonal_3m, tetragonal_4mmm, orthorhombic, or anisotropic",
         "meaning": "crystal symmetry class selecting stiffness parameterization",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].stiffness.symmetry"
       },
       {
@@ -189,7 +201,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "Born SPD with sibling elastic constants",
         "meaning": "longitudinal elastic stiffness constant $C_{11}$",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].stiffness.c11_pa"
       },
       {
@@ -199,7 +211,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "Born SPD with sibling elastic constants",
         "meaning": "off-diagonal elastic stiffness constant $C_{12}$",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].stiffness.c12_pa"
       },
       {
@@ -209,7 +221,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "finite $C_{44} > 0$ and Born SPD",
         "meaning": "shear elastic stiffness constant $C_{44}$",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].stiffness.c44_pa"
       },
       {
@@ -219,7 +231,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "21 finite entries forming Born SPD 6x6 matrix",
         "meaning": "full upper-triangle Voigt stiffness for `symmetry=\"anisotropic\"`",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].stiffness.upper_triangle_pa"
       },
       {
@@ -229,7 +241,7 @@
         "si_unit": "$\\mathrm{kg\\,m^{-3}}$",
         "validation": "finite $\\rho > 0$",
         "meaning": "mechanical mass density",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "elasticity_modules[].density_kg_m3"
       },
       {
@@ -239,7 +251,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "finite real scalar (or derived from lambda_100)",
         "meaning": "cubic normal magnetoelastic constant",
-        "backend_support": "FDM/FEM CPU/GPU",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "magnetoelastic_modules[].law.b1"
       },
       {
@@ -249,7 +261,7 @@
         "si_unit": "$\\mathrm{Pa}$",
         "validation": "finite real scalar (or derived from lambda_111)",
         "meaning": "cubic shear magnetoelastic constant",
-        "backend_support": "FDM/FEM CPU/GPU",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "magnetoelastic_modules[].law.b2"
       },
       {
@@ -259,7 +271,7 @@
         "si_unit": "$1$",
         "validation": "boolean",
         "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ lattice-rotation coupling",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "magnetoelastic_modules[].include_lattice_rotation"
       },
       {
@@ -269,7 +281,7 @@
         "si_unit": "$1$",
         "validation": "\"stress_free\" or \"clamped\"",
         "meaning": "reference state for cubic anisotropy $K_{c1}$",
-        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "backend_support": "FDM/FEM CPU/GPU (validated)",
         "problem_ir": "magnetoelastic_modules[].anisotropy_reference"
       }
     ]
