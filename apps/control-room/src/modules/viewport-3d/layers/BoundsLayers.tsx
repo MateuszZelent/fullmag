@@ -120,7 +120,7 @@ export function BoundsVolumeWireframe({
   color,
   opacity,
   policySemantic,
-  divisions = AIRBOX_VOLUME_WIREFRAME_DIVISIONS,
+  divisions,
   tracker,
 }: {
   bounds: Viewport3DBounds | null;
