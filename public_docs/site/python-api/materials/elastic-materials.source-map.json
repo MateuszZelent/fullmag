@@ -1,33 +1,33 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/elastic-materials.md",
-    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
-    "reviewed_at": "2026-12-03"
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity, Bond rotation, damping, and elastic_only verified in FP64 across G1-G8 and 4-rank MPI G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 across G1-G11 and 4-rank MPI G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "7-class Elasticity, Bond rotation, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 cuDSS for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity, Bond rotation, Virieux/Lebedev/IMEX-z, damping, and elastic_only verified in FP64 against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, Virieux/Lebedev/IMEX-z, staggered mixed u-p for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     }
   ],
   "equations": [],
@@ -52,10 +52,22 @@
       "responsibility": "anisotropic viscosity and congruent SPD from_fQ damping model"
     },
     {
+      "id": "source_rayleigh_damping",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class RayleighDamping",
+      "responsibility": "proportional Rayleigh damping (alpha_r_per_s, beta_r_s) and from_Q_window constructor"
+    },
+    {
+      "id": "source_combined_damping",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class CombinedMechanicalDamping",
+      "responsibility": "combined mass-proportional and Kelvin-Voigt viscous damping model"
+    },
+    {
       "id": "source_elastic_material",
       "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
       "symbol": "class ElasticMaterial",
-      "responsibility": "legacy v1 cubic elastic material constructor and IR lowering"
+      "responsibility": "first-class v1+v2 elastic_solid material constructor, catalog round-trip, and IR lowering"
     },
     {
       "id": "source_elastic_body",
@@ -64,20 +76,44 @@
       "responsibility": "legacy v1 elastic body binding geometry and ElasticMaterial"
     },
     {
+      "id": "source_non_magnetic_solid",
+      "path": "packages/fullmag-py/src/fullmag/model/structure.py",
+      "symbol": "class NonMagneticSolid",
+      "responsibility": "non-magnetic elastic solid domain descriptor"
+    },
+    {
+      "id": "source_published_material_version",
+      "path": "packages/fullmag-py/src/fullmag/_material_versions.py",
+      "symbol": "class PublishedMaterialVersion",
+      "responsibility": "read-only catalog material version and built-in 10-material SI library"
+    },
+    {
       "id": "source_solid_handle",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class SolidHandle",
-      "responsibility": "non-magnetic solid handle (study.solid)"
+      "responsibility": "non-magnetic solid handle (study.solid) with role-checked material"
     },
     {
       "id": "source_ir_elasticity",
       "path": "crates/fullmag-ir/src/mechanics.rs",
       "symbol": "ObjectElasticityModuleIR",
       "responsibility": "canonical Rust IR record for per-object elasticity"
+    },
+    {
+      "id": "source_material_class",
+      "path": "crates/fullmag-authoring/src/material_source.rs",
+      "symbol": "MaterialClass",
+      "responsibility": "canonical material-class enum and Born/domain validation across Rust and API v2"
+    },
+    {
+      "id": "source_material_elastic_symmetry",
+      "path": "crates/fullmag-authoring/src/material_source.rs",
+      "symbol": "MaterialElasticSymmetry",
+      "responsibility": "7-symmetry catalog elastic enum with Cholesky Born SPD and IR lowering"
     }
   ],
   "public_api": {
-    "owner": "fm.Elasticity(...), study.solid(...), fm.ElasticMaterial(...), and fm.ElasticBody(...)",
+    "owner": "fm.Elasticity(...), fm.ElasticMaterial(...), study.solid(...), fm.NonMagneticSolid(...), and fm.ElasticBody(...)",
     "parameters": [
       {
         "python": "Elasticity.symmetry",
@@ -195,59 +231,159 @@
         "default": "required",
         "si_unit": "$1$",
         "validation": "non-empty",
-        "meaning": "legacy v1 elastic material identifier",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
+        "meaning": "`elastic_solid` material identifier",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
         "problem_ir": "elastic_materials[].name"
       },
       {
         "python": "ElasticMaterial.C11",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{Pa}$",
-        "validation": "finite and positive",
-        "meaning": "legacy v1 cubic stiffness $C_{11}$",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "elastic_materials[].c11"
+        "validation": "finite positive; Born SPD when applicable",
+        "meaning": "Voigt stiffness $C_{11}$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
+        "problem_ir": "elasticity_modules[].stiffness.c11_pa"
       },
       {
         "python": "ElasticMaterial.C12",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{Pa}$",
-        "validation": "finite and positive",
-        "meaning": "legacy v1 cubic stiffness $C_{12}$",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "elastic_materials[].c12"
+        "validation": "Born SPD with sibling constants",
+        "meaning": "Voigt stiffness $C_{12}$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
+        "problem_ir": "elasticity_modules[].stiffness.c12_pa"
       },
       {
         "python": "ElasticMaterial.C44",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{Pa}$",
-        "validation": "finite and positive",
-        "meaning": "legacy v1 cubic shear stiffness $C_{44}$",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "elastic_materials[].c44"
+        "validation": "finite positive; Born SPD",
+        "meaning": "Voigt shear stiffness $C_{44}$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
+        "problem_ir": "elasticity_modules[].stiffness.c44_pa"
       },
       {
         "python": "ElasticMaterial.rho",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{kg}\\,\\mathrm{m}^{-3}$",
-        "validation": "finite and positive",
-        "meaning": "legacy v1 mass density",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "elastic_materials[].density"
+        "validation": "finite positive (unless `elasticity` supplied)",
+        "meaning": "mass density",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
+        "problem_ir": "elasticity_modules[].density_kg_m3"
       },
       {
         "python": "ElasticMaterial.eta_mech",
         "type": "float | None",
         "default": "None",
-        "si_unit": "$\\mathrm{s^{-1}}$ when lowered to v2",
-        "validation": "finite and non-negative when supplied",
-        "meaning": "legacy damping slot mapped to mass-proportional drag in v2",
-        "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "elastic_materials[].mechanical_damping"
+        "si_unit": "$\\mathrm{s}^{-1}$",
+        "validation": "finite non-negative; mutually exclusive with `damping`",
+        "meaning": "mass-proportional mechanical drag",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64) + legacy v1 IR",
+        "problem_ir": "elasticity_modules[].damping"
+      },
+      {
+        "python": "ElasticMaterial.symmetry",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "one of 7 symmetries or inferred from constants",
+        "meaning": "crystal symmetry class (`elastic_solid`)",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].stiffness.symmetry"
+      },
+      {
+        "python": "ElasticMaterial.E",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "positive when isotropic with `nu`",
+        "meaning": "Young's modulus",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].stiffness"
+      },
+      {
+        "python": "ElasticMaterial.nu",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "$-1 < \\nu < 0.5$ when paired with `E`",
+        "meaning": "Poisson's ratio",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].stiffness"
+      },
+      {
+        "python": "ElasticMaterial.crystal_axes",
+        "type": "CrystalOrientation | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "proper rotation $R \\in SO(3)$",
+        "meaning": "crystal-to-lab rotation matrix",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].crystal_rotation_so3"
+      },
+      {
+        "python": "ElasticMaterial.damping",
+        "type": "MechanicalDampingSpec | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}^{-1},\\,\\mathrm{s},\\,\\mathrm{Pa\\,s},\\,\\mathrm{Hz}$",
+        "validation": "non-negative scalar or PSD viscosity; mutually exclusive with `eta_mech`",
+        "meaning": "v2 mechanical damping model",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].damping"
+      },
+      {
+        "python": "ElasticMaterial.thermal_bath",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean; nonzero damping required when `True`",
+        "meaning": "enable Langevin thermal phonon bath",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].thermal_bath_enabled"
+      },
+      {
+        "python": "ElasticMaterial.elasticity",
+        "type": "Elasticity | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`Elasticity` instance; exclusive with raw kwargs",
+        "meaning": "wrap existing validated `Elasticity` module",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[]"
+      },
+      {
+        "python": "NonMagneticSolid.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "non-empty",
+        "meaning": "non-magnetic solid domain identifier",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "solids[].name"
+      },
+      {
+        "python": "NonMagneticSolid.geometry",
+        "type": "Geometry",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "typed geometry object",
+        "meaning": "solid domain geometry ($\\Omega_{\\mathrm{NM}}$)",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "solids[].geometry"
+      },
+      {
+        "python": "NonMagneticSolid.material",
+        "type": "ElasticMaterial | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`ElasticMaterial` or `None` (rejects magnetic materials)",
+        "meaning": "attached `elastic_solid` material",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[]"
       },
       {
         "python": "ElasticBody.name",

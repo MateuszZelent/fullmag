@@ -1,8 +1,8 @@
 # FEM magnetoelastic small-strain (MFEM CPU & GPU)
 
-- Status: reference contract (`FEM CPU` HPC and `FEM GPU` v2 executable cores implemented)
+- Status: reference contract (`FEM CPU` HPC and `FEM GPU` v2.1 executable cores implemented)
 - Owners: fullmag-core
-- Last updated: 2026-11-28
+- Last updated: 2026-12-04
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0410-fem-exchange-demag-zeeman-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
@@ -192,14 +192,16 @@ each face even when one boundary condition selects several.
      quadrature order is elevated to $4p_m + p_u$ on `Prism`/`Hex` ($4p_m + p_u - 1$ on `Tet`).
 2. **Tetrahedral incompressibility policy ($\nu \to 0.5$):**
    Pure displacement `Tet10` ($P_2/P_1^{\text{disc}}$) does not satisfy the 3D LBB condition on
-   general meshes. Fullmag enforces a strict tiered policy in `v2.0` vs. `v2.1`:
-   - `Tet4`: **blocked fail-closed** for $\nu_{\text{eff}} \ge 0.48$.
-   - `Tet10` (`v2.0`): applies **$\bar{\mathbf{B}}$ cell-averaged dilatation ($P_2/P_0$)** for
-     $0.45 < \nu_{\text{eff}} < 0.499$ (preserving global DOF count and SPD Cholesky structure), and
-     fails closed for $\nu_{\text{eff}} \ge 0.499$ (`tet_extreme_incompressibility_requires_hex_prism_bbar_or_mixed_th`).
-   - **Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ (`v2.1`):** scheduled for $\nu_{\text{eff}} \ge 0.499$
-     on general tetrahedral meshes using continuous pressure $p_h \in H^1(\Omega_{\text{mech}}, P_1^{\text{cont}}) \cap L^2_0$
-     and symmetric indefinite saddle-point solves.
+   general meshes. Fullmag enforces a strict tiered policy in `v2.1`:
+   - `Tet4`: fails closed for $0.48 \le \nu_{\text{eff}} < 0.499$ (requiring `Tet10`/`Hex8`/`Prism6`
+     $\bar{\mathbf{B}}$); for $\nu_{\text{eff}} \ge 0.499$, the planner automatically elevates to
+     mixed Taylor–Hood `P2/P1` (`displacement_order = 2`, magnetic `fe_order = 1`).
+   - `Tet10`: applies **$\bar{\mathbf{B}}$ cell-averaged dilatation ($P_2/P_0$)** for
+     $0.45 < \nu_{\text{eff}} < 0.499$ (preserving global DOF count and SPD Cholesky structure).
+   - **Mixed Taylor–Hood $[H^1(\Omega_{\text{mech}}, P_2)]^3 \times H^1(\Omega_{\text{mech}}, P_1^{\text{cont}})$ (`v2.1`):**
+     automatically activated (`use_taylor_hood_p2_p1 = true`, `use_b_bar_sri = false`) whenever
+     $\nu_{\text{eff}} \ge 0.499$ on tetrahedral meshes, using continuous $P_1$ pressure and
+     scale-balanced symmetric indefinite saddle-point solves (§2.5).
    - The variational force, field and rotational stiffness use the same local anisotropy law
      $-K_{u1}s^2-K_{u2}s^4+K_{c1}\sigma+K_{c2}\pi+K_{c3}\sigma^2$, with $s=m\cdot u$,
      $\sigma=x^2y^2+y^2z^2+z^2x^2$ and $\pi=x^2y^2z^2$ in magnetic crystal coordinates.
@@ -326,6 +328,67 @@ Defect-Correction `RK45`** re-integrates the 6 DP54 stages using cubic Hermite i
 $(\mathbf{U}^n, \mathbf{V}^n) \to (\mathbf{U}^{n+1}, \mathbf{V}^{n+1})$ rather than degrading
 magnetic accuracy to 2nd order.
 
+### 2.5 v2.1 Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$, Barnett/EdH, and Nanson shape rotation
+
+- **Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ for near-incompressible elasticity ($\nu_{\text{eff}} \ge 0.499$):**
+  For $\nu_{\text{eff}} \ge 0.499$, `use_taylor_hood_p2_p1 = true` decouples mechanical displacement
+  order (`displacement_order = 2`, $[H^1(\Omega_{\text{mech}}, P_2)]^3$) from linear magnetic
+  discretization (`fe_order = 1`) and introduces continuous nodal pressure
+  $p_h \in H^1(\Omega_{\text{mech}}, P_1^{\text{cont}})$ (`use_b_bar_sri = false`).
+  Each element's stiffness splits exactly into a well-conditioned reduced tensor plus isotropic bulk
+  modulus, $\mathbf{C}_K = \mathbf{C}_{\text{red},K} + \lambda_{\text{split},K}\mathbf{m}_{\text{tr}}\mathbf{m}_{\text{tr}}^{\mathsf{T}}$
+  with $\mathbf{m}_{\text{tr}} = (1, 1, 1, 0, 0, 0)^{\mathsf{T}}$ and $\mathbf{C}_{\text{red},K} \succ 0$
+  ($\kappa(\mathbf{C}_{\text{red},K}) = \mathcal{O}(1)$).
+  With weak divergence $\mathbf{B}_{a,J} := -\int_{\Omega_{\text{mech}}} q_a(\nabla\cdot\mathbf{N}_J^{(2)})\,dV$,
+  pressure compliance $(\mathbf{C}_{pp})_{ab} := \int_{\Omega_{\text{mech}}} \lambda_{\text{split}}^{-1} q_a q_b\,dV$,
+  and congruence scaling $\alpha_p = \mu_{\text{ref}}/h_{\text{ref}}$ (static) or
+  $\alpha_{p,\text{dyn}}$ (dynamic), the symmetric indefinite saddle-point operators and exact
+  oscillation-free quadrature stress/energy reconstructions are:
+
+```{math}
+:label: eq-fem-taylor-hood-saddle
+\begin{aligned}
+\widehat{\mathcal{K}}_{\text{stat}} &=
+\begin{pmatrix}
+\mathbf{A}_{uu}^{\text{red}} + \mathbf{K}_{\text{rot}} & \alpha_p \mathbf{B}^{\mathsf{T}} \\
+\alpha_p \mathbf{B} & -\alpha_p^2 \mathbf{C}_{pp}
+\end{pmatrix}, \qquad
+\widehat{\mathcal{K}}_{\text{dyn}}(\Delta t) =
+\begin{pmatrix}
+c_M\mathbf{M} + c_D\mathbf{D} + c_K\!\left(\mathbf{A}_{uu}^{\text{red}} + \mathbf{K}_{\text{rot}}\right) & c_K\alpha_{p,\text{dyn}}\mathbf{B}^{\mathsf{T}} \\
+c_K\alpha_{p,\text{dyn}}\mathbf{B} & -c_K\alpha_{p,\text{dyn}}^2 \mathbf{C}_{pp}
+\end{pmatrix}, \\
+\boldsymbol{\sigma}_V^{\text{el}}(q) &= \mathbf{C}_{\text{red},K}\boldsymbol{\varepsilon}_V(q) - p_h(q)\mathbf{m}_{\text{tr}}, \qquad
+e_{\text{el}}(q) = \frac{1}{2}\boldsymbol{\varepsilon}_V(q)^{\mathsf{T}}\mathbf{C}_{\text{red},K}\boldsymbol{\varepsilon}_V(q) + \frac{p_h(q)^2}{2\lambda_{\text{split},K}}.
+\end{aligned}
+```
+
+  Inhomogeneous Dirichlet displacement lifts $\mathbf{U}_D$ enter both blocks
+  ($\mathbf{F}_u \leftarrow \mathbf{F}_u - (\mathbf{A}_{uu}^{\text{red}} + \mathbf{K}_{\text{rot}})\mathbf{U}_D$
+  and $\mathbf{F}_p \leftarrow -\alpha_p\mathbf{B}\mathbf{U}_D$), while free-body RBM pinning acts
+  exclusively on displacement DOFs (never on pressure DOFs). In `Generalized-α` with $\rho_\infty = 1$,
+  the midpoint constraint $\mathbf{B}\mathbf{U}^{n+1} - \mathbf{C}_{pp}\mathbf{P}^{n+1} = \mathbf{0}$
+  preserves total mechanical+magnetic energy to machine precision without numerical dissipation.
+  Taylor–Hood requires a symmetric indefinite direct solver (`oneMKL PARDISO mtype = -2`,
+  `MUMPS SYM = 2`, or `cuDSS CUDSS_MTYPE_SYMMETRIC` with `CUDSS_PIVOT_EPSILON_ALG_SCALED` + 2-step IR;
+  SPD Frozen-Factor PCG is strictly disabled). Explicit `Central Difference`, `HypreBoomerAMG`, and
+  coupled FEM spectral solves fail closed (`taylor_hood_incompatible_with_explicit_central_difference`,
+  `taylor_hood_requires_symmetric_indefinite_direct_solver`, `fem_coupled_spectral_taylor_hood_unsupported`).
+- **Barnett / Einstein–de Haas on FEM (`include_barnett_gyromagnetic = true`):**
+  Quadrature-point lattice angular velocity $\boldsymbol{\Omega}_q = \frac{1}{2}\nabla\times\mathbf{v}_h(q)$
+  projects onto parent FM vertices to evaluate the direct RK torque $\boldsymbol{\tau}_{\text{Barnett}}$
+  (`0700` §2.5, vanishing identically at $\alpha = 0$ and in quasistatics). In elastodynamics, the
+  symmetric PSD rotational Gilbert damping operator
+  $\mathbf{D}_{\text{Barnett}} = \int_{\Omega_{\text{FM}}} \frac{\alpha\mu_0 M_s}{\gamma_0}\mathbf{B}_\theta^{\mathsf{T}}\mathbf{B}_\theta\,dV$
+  is assembled into $\mathbf{D}$ alongside the reciprocal Einstein–de Haas spin-torque RHS, ensuring
+  unconditional stability in `Generalized-α` and exact angular momentum balance.
+- **Nanson shape rotation on FEM (`include_shape_rotation = true`):**
+  Quadrature-point surface tilt $\mathbf{s}_q = -\mathbf{P}_\perp(\mathbf{G}_q^{\mathsf{T}}\hat{\mathbf{n}}_0)$
+  (`0700` §2.6) contributes directly to $\boldsymbol{\Sigma}^{\text{mag}}$ (variational force,
+  adjoint field $\mathbf{H}_{\text{mel}}^{\text{shape}}$, energy, and stress projections) and adds
+  $\mathbf{B}_s^{\mathsf{T}}\mathbf{K}_{ss}^{\text{shape}}(\mathbf{m}_q)\mathbf{B}_s$ into the
+  existing `k_rot_mat_` / `DeviceKrotTable` CSR sparsity pattern with zero extra allocations.
+
 ---
 
 (fem-mel-symbols-and-si-units)=
@@ -345,6 +408,11 @@ magnetic accuracy to 2nd order.
 | $d_{\text{null}}$ | total multi-component rigid-body nullspace dimension | $1$ |
 | $\zeta_{\text{mel}}$ | dimensionless magnetoelastic coupling strength parameter | $1$ |
 | $\tau_{\text{rel}}, \tau_{\text{abs}}$ | explicit Euclidean residual acceptance tolerances | $1, \mathrm{kg\,m}$ |
+| $p_h$ | continuous $P_1$ Taylor–Hood mixed pressure field | $\mathrm{Pa}$ |
+| $\lambda_{\text{split},K}$ | element volumetric bulk split modulus extracted into $p_h$ | $\mathrm{Pa}$ |
+| $\alpha_p, \alpha_{p,\text{dyn}}$ | static and dynamic saddle-point congruence pressure scales | $\mathrm{Pa\,m^{-1}}, \mathrm{Pa\,m^{-1}}$ |
+| $\mathbf{B}, \mathbf{C}_{pp}$ | weak divergence coupling and pressure compliance matrices | $\mathrm{m^2}, \mathrm{m^3\,Pa^{-1}}$ |
+| $\widehat{\mathcal{K}}_{\text{stat}}, \widehat{\mathcal{K}}_{\text{dyn}}$ | scale-balanced symmetric indefinite Taylor–Hood saddle operators | $\mathrm{N\,m^{-1}}, \mathrm{kg}$ |
 
 ---
 
@@ -419,7 +487,9 @@ study.stages.add_run(
 
 Lowers shared `ProblemIR` magnetoelastic modules into `FemPlanIR.mechanical_plan`
 (`FemMechanicalPlanIR`, `docs/specs/problem-ir-magnetoelastic-v1.md`), recording `mech_object_ids`,
-`exclude_air_elements: true`, `use_mitc6_ans_eas`, `use_b_bar_sri`, split quadrature orders,
+`exclude_air_elements: true`, `use_mitc6_ans_eas`, `use_b_bar_sri`, `use_taylor_hood_p2_p1`,
+`displacement_order` (decoupled from magnetic `fe_order`), v2.1 coupling flags
+(`include_barnett_gyromagnetic`, `include_shape_rotation`, `shape_normal`), split quadrature orders,
 `time_scheme`, `requested_linear_solver`, `resolved_linear_solver`, `acoustic_drives`,
 `absorbing_boundaries`, multi-component RBM pinning metadata, and 3-weight `ParMETIS` partitioning
 flags (`ncon = 3`).
@@ -440,13 +510,16 @@ $0,2,4,5$. Both streams use the same compact mechanical node map for displacemen
   whereas `mechanical_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
   records `requested_linear_solver`, `resolved_linear_solver`, and exact operator bits in
   `ExecutionReceipt` provenance.
-- **Validation errors:** Rejects non-positive `elastic_rtol`, `rho_inf` outside `[0, 1]`,
-  `Tet4` with $\nu_{\text{eff}} \ge 0.48$, and `Tet10` with $\nu_{\text{eff}} \ge 0.499$ in `v2.0`.
+- **Validation errors:** Rejects non-positive `elastic_rtol`, `rho_inf` outside `[0, 1]`, and
+  `Tet4` with $0.48 \le \nu_{\text{eff}} < 0.499$ (for $\nu_{\text{eff}} \ge 0.499$, `Tet4`/`Tet10`
+  automatically elevates to mixed Taylor–Hood `P2/P1`).
 - **Unsupported combinations:** Requesting FDM-only `mechanical_scheme` values (`verlet`, `imex_z`,
   `implicit_hht`) on FEM, requesting single-precision `FEM GPU` bidirectional mechanics, requesting
-  `ABM3` / `TangentPlaneImex` on `FEM`, requesting coupled spectral `FEM` (`Eigenmodes` /
-  `FrequencyResponse`) before Task 13, or requesting `v2.1` Taylor–Hood on `v2.0`, returns explicit
-  capability errors without silent CPU fallback.
+  `ABM3` / `TangentPlaneImex` on `FEM`, or combining mixed Taylor–Hood `P2/P1` ($\nu_{\text{eff}} \ge 0.499$)
+  with explicit `CentralDifference` (`taylor_hood_incompatible_with_explicit_central_difference`),
+  `HypreBoomerAMG` (`taylor_hood_requires_symmetric_indefinite_direct_solver`), or coupled FEM
+  spectral mode (`fem_coupled_spectral_taylor_hood_unsupported`) returns explicit capability errors
+  without silent CPU fallback.
 
 ---
 
@@ -454,8 +527,11 @@ $0,2,4,5$. Both streams use the same compact mechanical node map for displacemen
 ## 8. Discrete realization (`cuDSS`, `Hypre 3.1.0`, `oneMKL PARDISO`, 3-weight `ParMETIS`)
 
 - **GPU Direct (`GpuElasticCudssSolver`):** Uses `cuDSS 0.8.0.10` (`CUDSS_MTYPE_SPD`,
-  `CUDSS_MVIEW_LOWER`), `CudssDeviceGraph` H2D$\to$D2D capture rewrite, and **Frozen-Factor PCG**
-  ($\kappa \le \max(\tau^2, \tau^{-2})$, performance target 5–6 iters in $[0.80, 1.25]$ and 11–14
+  `CUDSS_MVIEW_LOWER` for primal elasticity; `CUDSS_MTYPE_SYMMETRIC` with
+  `CUDSS_PIVOT_EPSILON_ALG_SCALED` and 2-step iterative refinement for symmetric indefinite
+  Taylor–Hood `P2/P1`, where SPD Frozen-Factor PCG is disabled), `CudssDeviceGraph` H2D$\to$D2D
+  capture rewrite, and **Frozen-Factor PCG** (primal SPD mode only,
+  $\kappa \le \max(\tau^2, \tau^{-2})$, performance target 5–6 iters in $[0.80, 1.25]$ and 11–14
   iters in $[0.50, 2.00]$). Because Chebyshev bounds control energy error rather than Euclidean
   residual, the **sole acceptance criterion** is explicit Euclidean residual verification
   $\|\widetilde{\mathbf{b}}^n - \widetilde{\mathbf{K}}(\Delta t)\Delta\mathbf{U}_k\|_2 \le \tau_{\text{rel}}\|\widetilde{\mathbf{b}}^n\|_2 + \tau_{\text{abs}}$
@@ -517,9 +593,12 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 - **Multi-component RBM & Frozen-Factor PCG:** Two disjoint floating bodies verify 12 RBM modes
   (and 6 when one body is clamped); Frozen-Factor PCG enforces explicit Euclidean residual
   $\|b - Ax\|_2 \le \tau_{\text{rel}}\|b\|_2 + \tau_{\text{abs}}$ even on skewed scales.
-- **Temporal convergence & `G1`–`G8`:** Damped Central Difference and `Generalized-α` verify
-  2nd-order convergence (error ratio $\approx 4.0$ under halving $\Delta t$), plus full `G1`–`G8`
-  and MPI rank invariance at $N=1,2,4$.
+- **Temporal convergence & `G1`–`G11`:** Damped Central Difference and `Generalized-α` verify
+  2nd-order convergence (error ratio $\approx 4.0$ under halving $\Delta t$), plus full `G1`–`G8`,
+  MPI rank invariance at $N=1,2,4$, and v2.1 qualification gates `G9` (Barnett/EdH), `G10` (Nanson
+  shape rotation), and `G11` (3D `Tet10/P1` Taylor–Hood quadratic patch test, cantilever bending
+  locking immunity across $\nu \in \{0.499, 0.4999, 0.49999\}$, and lossless `Generalized-α`
+  elastomer dynamics) in `examples/validation/magnetoelastic_g{9,10,11}_*.py`.
 - G8 compares the signed clamped MUMPS displacement (m) in global parent-vertex order
   with $x,y,z$ components per P1 vertex. Each component has exactly one true-DOF owner.
   Both $\|u_N-u_1\|_2/\|u_1\|_2$ and the maximum componentwise discrepancy scaled by
@@ -535,12 +614,14 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 (fem-mel-limitations)=
 ## 11. Limitations
 
-- Extreme tetrahedral incompressibility ($\nu_{\text{eff}} \ge 0.499$) is blocked in `v2.0` until
-  mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ lands in `v2.1`.
+- Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ ($\nu_{\text{eff}} \ge 0.499$) requires a symmetric
+  indefinite direct solver (`oneMKL PARDISO mtype=-2`, `MUMPS SYM=2`, or `cuDSS CUDSS_MTYPE_SYMMETRIC`)
+  and implicit `Generalized-α` or quasistatic execution; explicit `CentralDifference`, AMG-only
+  solves, and coupled FEM spectral analysis fail closed on Taylor–Hood.
 - Non-conformal `mechanical_mesh_asset` mortar transfers are restricted to `extended` mode; touching
   non-conforming mechanical solid interfaces fail closed during `SubMesh` validation.
-- Coupled spectral (`Eigenmodes`/`FrequencyResponse`, Task 13), `TangentPlaneImex`, and single-precision / live-preview `FEM` bidirectional mechanics
-  remain strictly fail-closed until their respective tasks land.
+- `TangentPlaneImex` and single-precision / live-preview `FEM` bidirectional mechanics remain
+  strictly fail-closed.
 
 ---
 
@@ -553,6 +634,8 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 4. R. Anderson et al., *MFEM: A modular finite element methods library*, Comput. Math. Appl. **81**, 42–74 (2021).
 5. H. Normington and M. Ruggeri, *A decoupled, convergent and fully linear algorithm for the Landau–Lifshitz–Gilbert equation with magnetoelastic effects* (tangent-plane LLG with **implicit Euler BDF1** for mechanics), Comput. Math. Appl. **187**, 1–29 (2025), `arXiv:2309.00605`.
 6. A. H. Baker, T. V. Kolev, and U. M. Yang, *Improving algebraic multigrid interpolation operators for linear elasticity problems*, Numer. Linear Algebra Appl. **17**, 495–517 (2010).
+7. C. Taylor and P. Hood, *A numerical solution of the Navier–Stokes equations using the finite element technique*, Comput. Fluids **1**, 73–100 (1973).
+8. D. Boffi, F. Brezzi, and M. Fortin, *Mixed Finite Element Methods and Applications*, Springer Series in Computational Mathematics **44** (2013).
 
 ---
 
@@ -567,6 +650,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `crates/fullmag-runner/src/fem/relax/snapshots.rs` | `field_sample_targets` | Selects each relaxation field for the time-based output, the accepted-step autosave, or both. | `implemented` |
 | `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
+| `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_volumetric_deviatoric_split` | Exact v2.1 volumetric–deviatoric stiffness split $\mathbf{C}_K = \mathbf{C}_{\text{red},K} + \lambda_{\text{split},K}\mathbf{m}_{\text{tr}}\mathbf{m}_{\text{tr}}^{\mathsf{T}}$ for Taylor–Hood `P2/P1` mixed $u$–$p$. | `implemented` |
 | `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `FemElasticOperators::coupling_quadrature_order` | Shared CPU/CUDA tetrahedral rule for projected nodal magnetoelastic stress and energy density. | `implemented` |
@@ -587,3 +671,6 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fem-submesh-solver-plan` | Planned v2 MPI HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) contract. | `planned_contract` |
 | `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 MPI natural free-surface and $\Gamma_{\text{FM/NM}}$ variational BC contract. | `planned_contract` |
 | `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 MPI mechanical observable export contract. | `planned_contract` |
+| `examples/validation/magnetoelastic_g9_barnett_edh.py` | `run_g9` | Gate `G9` Barnett/EdH time-domain and frequency-domain validation across FDM and FEM CPU/GPU lanes. | `implemented` |
+| `examples/validation/magnetoelastic_g10_shape_rotation.py` | `run_g10` | Gate `G10` Nanson shape-rotation FD, HBAR null, Goldstone mode, and chiral SAW validation. | `implemented` |
+| `examples/validation/magnetoelastic_g11_taylor_hood.py` | `run_g11` | Gate `G11` 3D `Tet10/P1` Taylor–Hood quadratic patch test, cantilever locking sweep, and lossless elastomer dynamics validation. | `implemented` |

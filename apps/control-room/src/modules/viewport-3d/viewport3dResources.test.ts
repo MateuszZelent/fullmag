@@ -1710,6 +1710,17 @@ describe("viewport3dResources", () => {
     );
   });
 
+  it("pins the live FEM part request to its manifest generation without rebinding a saved snapshot", () => {
+    const requests = resolveViewport3DPartFieldVectorResourceRequests(new Map([
+      ["part-a", { quantityId: "m", query: { component: "full" } }],
+      ["part-b", { quantityId: "m", query: { snapshot_id: "saved-frame" } }],
+    ]), "mesh-generation-8");
+
+    expect(requests.get("part-a")?.query.expected_generation_id).toBe("mesh-generation-8");
+    expect(requests.get("part-a")?.key).toContain("expected_generation_id=mesh-generation-8");
+    expect(requests.get("part-b")?.query.expected_generation_id).toBeUndefined();
+  });
+
   it("preserves scoped magnetic part query scope when the request planner provides it", () => {
     expect(
       resolveViewport3DPartFieldVectorResourceRequests(

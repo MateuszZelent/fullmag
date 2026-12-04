@@ -41,17 +41,20 @@ use self::absorbers_and_drives::{
 use self::boundary_closure::{
     solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, GhostClosureConfig,
 };
-use self::imex_z_hevi::{step_imex_z_hevi_src, ImexZHistory, VerticalImexOperators};
-use self::implicit_hht::{step_implicit_hht_src, ImplicitHhtState};
+use self::imex_z_hevi::{step_imex_z_hevi_v21, ImexZHistory, VerticalImexOperators};
+use self::implicit_hht::{step_implicit_hht_v21, ImplicitHhtState};
 use self::lebedev4::{Lebedev4Grid, Lebedev4State};
-use self::quasistatic::{solve_quasistatic_equilibrium_src, QuasistaticSolveReport};
+use self::quasistatic::{
+    solve_quasistatic_equilibrium_with_pressure_src, QuasistaticSolveReport,
+};
 use self::staggered_grid::{
-    eval_melcher_rotational_o2, CellMagneticAnisotropy, EdgeFamily, MechanicalMagneticSource,
+    eval_barnett_torque, eval_melcher_rotational_o2, eval_shape_rotation_o2,
+    CellMagneticAnisotropy, EdgeFamily, ElasticStiffnessMode, MechanicalMagneticSource,
     MultilayerCellOverlap, MultilayerOverlapTable, StaggeredVirieuxGrid,
 };
 use self::verlet_multirate::{
     compute_explicit_cfl_s, compute_hermite_eta_u, compute_imex_z_cfl_s, eval_cubic_hermite_m,
-    step_verlet_substep_src, ForceEvalScratch,
+    eval_cubic_hermite_m_and_dm_dt, step_verlet_substep_v21, ForceEvalScratch,
 };
 
 /// Mutable staggered mechanical state (`u`, `v`, force cache, ghost history, IMEX/HHT/PML states).
@@ -77,6 +80,12 @@ pub struct StaggeredMechanicalState {
     pub lebedev: Option<Lebedev4State>,
     pub step_counter: u64,
     pub last_elastic_residual_norm: f64,
+    /// Mixed `u-p` cell-centered pressure `p_c` [Pa] for near-incompressible (`nu_eff >= 0.499`) solves.
+    pub cell_pressure: Vec<f64>,
+    /// True once `cell_pressure` holds a certified mixed `u-p` pressure field.
+    pub cell_pressure_valid: bool,
+    /// Optional magnetization time derivative `dm/dt` [s^-1] on `mech_grid` for Barnett/EdH stress.
+    pub dm_dt_mech: Vec<[f64; 3]>,
 }
 
 impl StaggeredMechanicalState {
@@ -100,6 +109,9 @@ impl StaggeredMechanicalState {
             lebedev: None,
             step_counter: 0,
             last_elastic_residual_norm: 0.0,
+            cell_pressure: vec![0.0; grid.cell_count()],
+            cell_pressure_valid: false,
+            dm_dt_mech: Vec::new(),
         }
     }
 
@@ -157,6 +169,12 @@ pub struct ReconstructedCellMechanics {
     pub eden_kin_el: Vec<f64>,
     pub omega_rot: Vec<[f64; 3]>,
     pub sigma_rot: Vec<[f64; 3]>,
+    /// Cell-centered lattice angular velocity `Omega = 0.5 * curl(v)` [rad/s].
+    pub omega_lat_dot: Vec<[f64; 3]>,
+    /// Cell-centered reciprocal Einstein–de Haas antisymmetric stress `[yz, xz, xy]` [Pa].
+    pub sigma_edh: Vec<[f64; 3]>,
+    /// Cell-centered pressure `p_c` [Pa] (mixed `u-p` pressure DOF when incompressible, else `-tr(sigma)/3`).
+    pub pressure: Vec<f64>,
     pub energies: MechanicalEnergySummary,
 }
 
@@ -599,6 +617,195 @@ impl FdmCpuElastodynamicsEngine {
         st
     }
 
+    /// Configure uniform magnetic `(gamma0 [m/(A*s)], alpha_llg)` across all ferromagnetic materials
+    /// for v2.1 Barnett / Einstein–de Haas coupling.
+    pub fn set_barnett_magnetic_params(&mut self, gamma0_m_a_s: f64, alpha_llg: f64) {
+        if !gamma0_m_a_s.is_finite() || gamma0_m_a_s <= 0.0 || !alpha_llg.is_finite() || alpha_llg < 0.0 {
+            return;
+        }
+        for mat in &mut self.grid.materials {
+            if mat.is_ferromagnet {
+                mat.barnett_gamma0 = gamma0_m_a_s;
+                mat.barnett_alpha = alpha_llg;
+            }
+        }
+    }
+
+    /// Configure per-material magnetic `(gamma0, alpha_llg)` slices (indexed by `0..materials.len()`)
+    /// for v2.1 Barnett / Einstein–de Haas coupling.
+    pub fn set_barnett_material_params(&mut self, mat_gamma0: &[f64], mat_alpha: &[f64]) {
+        for (idx, mat) in self.grid.materials.iter_mut().enumerate() {
+            if let Some(&g) = mat_gamma0.get(idx) {
+                if g.is_finite() && g > 0.0 {
+                    mat.barnett_gamma0 = g;
+                }
+            }
+            if let Some(&a) = mat_alpha.get(idx) {
+                if a.is_finite() && a >= 0.0 {
+                    mat.barnett_alpha = a;
+                }
+            }
+        }
+    }
+
+    /// True if any ferromagnetic material has v2.1 Barnett / Einstein–de Haas coupling enabled.
+    #[inline]
+    pub fn has_any_barnett(&self) -> bool {
+        self.grid.has_any_barnett
+    }
+
+    /// True if any ferromagnetic material has v2.1 Nanson surface-tilt shape-rotation coupling enabled.
+    #[inline]
+    pub fn has_any_shape_rotation(&self) -> bool {
+        self.grid.has_any_shape_rotation
+    }
+
+    /// Store (or clear) the current `dm/dt` [s^-1] field on `mech_grid` inside `state` for EdH stress.
+    pub fn set_dm_dt_mech(state: &mut StaggeredMechanicalState, dm_dt_mech: Option<&[[f64; 3]]>) {
+        if let Some(arr) = dm_dt_mech {
+            state.dm_dt_mech.resize(arr.len(), [0.0; 3]);
+            state.dm_dt_mech.copy_from_slice(arr);
+        } else {
+            state.dm_dt_mech.clear();
+        }
+    }
+
+    /// Compute cell-centered local lattice angular velocity `Omega = 0.5 * curl(v)` [rad/s] on `mech_grid`.
+    pub fn compute_cell_omega_lat(&self, state: &StaggeredMechanicalState) -> Vec<[f64; 3]> {
+        let mut out = Vec::new();
+        self.grid
+            .compute_cell_omega_lat(&state.vx, &state.vy, &state.vz, None, &mut out);
+        out
+    }
+
+    /// Add inertial lab-frame explicit LL-form direct Barnett torque `tau_Barnett(m, Omega)` [s^-1]
+    /// onto magnetic-grid RHS `rhs_mag` (zero in Quasistatic/PrescribedStrain or when `alpha == 0`).
+    pub fn add_barnett_direct_torque_mag(
+        &self,
+        state: &StaggeredMechanicalState,
+        mapping: &SingleGridMagneticMapping,
+        m_mag: &[[f64; 3]],
+        alpha_at: impl Fn(usize) -> f64,
+        rhs_mag: &mut [[f64; 3]],
+    ) {
+        if !self.grid.has_any_barnett
+            || matches!(
+                self.mode,
+                FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain
+            )
+        {
+            return;
+        }
+        let omega_mech = self.compute_cell_omega_lat(state);
+        let [mnx, mny, mnz] = mapping.mag_cells;
+        let [ox, oy, oz] = mapping.mag_subgrid_offset;
+        for iz in 0..mnz {
+            for iy in 0..mny {
+                for ix in 0..mnx {
+                    let mag_idx = iz * mny * mnx + iy * mnx + ix;
+                    if mapping
+                        .active_mask
+                        .as_ref()
+                        .is_some_and(|mask| !mask.get(mag_idx).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let gx = ix + ox;
+                    let gy = iy + oy;
+                    let gz = iz + oz;
+                    if gx >= self.grid.nx || gy >= self.grid.ny || gz >= self.grid.nz {
+                        continue;
+                    }
+                    let c = self.grid.cell_idx(gx, gy, gz);
+                    let Some(mat) = self.grid.cell_material(c) else {
+                        continue;
+                    };
+                    if !mat.is_ferromagnet || !mat.include_barnett_gyromagnetic {
+                        continue;
+                    }
+                    let alpha = alpha_at(mag_idx);
+                    if alpha > 0.0 {
+                        let tau = eval_barnett_torque(m_mag[mag_idx], omega_mech[c], alpha);
+                        rhs_mag[mag_idx][0] += tau[0];
+                        rhs_mag[mag_idx][1] += tau[1];
+                        rhs_mag[mag_idx][2] += tau[2];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add inertial lab-frame direct Barnett torque onto native multilayer RHS slices.
+    pub fn add_barnett_direct_torque_multilayer(
+        &self,
+        state: &StaggeredMechanicalState,
+        mapping: &MultilayerMagneticMapping,
+        layer_ms: &[&[[f64; 3]]],
+        layer_alphas: &[f64],
+        layer_rhs: &mut [&mut [[f64; 3]]],
+    ) {
+        if !self.grid.has_any_barnett
+            || matches!(
+                self.mode,
+                FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain
+            )
+        {
+            return;
+        }
+        let omega_mech = self.compute_cell_omega_lat(state);
+        let n_layers = layer_ms.len();
+        let mut omega_acc: Vec<Vec<[f64; 3]>> = (0..n_layers)
+            .map(|l| vec![[0.0; 3]; layer_ms[l].len()])
+            .collect();
+        let mut w_acc: Vec<Vec<f64>> = (0..n_layers)
+            .map(|l| vec![0.0; layer_ms[l].len()])
+            .collect();
+        for c in 0..self.grid.cell_count() {
+            let Some(mat) = self.grid.cell_material(c) else {
+                continue;
+            };
+            if !mat.is_ferromagnet || !mat.include_barnett_gyromagnetic {
+                continue;
+            }
+            let om = omega_mech[c];
+            for ov in &mapping.table.cell_overlaps[c] {
+                let w = ov.overlap_vol;
+                w_acc[ov.layer][ov.native_idx] += w;
+                omega_acc[ov.layer][ov.native_idx][0] += w * om[0];
+                omega_acc[ov.layer][ov.native_idx][1] += w * om[1];
+                omega_acc[ov.layer][ov.native_idx][2] += w * om[2];
+            }
+        }
+        for l in 0..n_layers {
+            let alpha = layer_alphas.get(l).copied().unwrap_or(0.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            for i in 0..layer_ms[l].len() {
+                let w = w_acc[l][i];
+                if w <= 0.0 {
+                    continue;
+                }
+                let om = [
+                    omega_acc[l][i][0] / w,
+                    omega_acc[l][i][1] / w,
+                    omega_acc[l][i][2] / w,
+                ];
+                let tau = eval_barnett_torque(layer_ms[l][i], om, alpha);
+                layer_rhs[l][i][0] += tau[0];
+                layer_rhs[l][i][1] += tau[1];
+                layer_rhs[l][i][2] += tau[2];
+            }
+        }
+    }
+
+    /// Evaluate the explicit LL-form inertial lab-frame direct Barnett torque [s^-1]:
+    /// `tau_Barnett(m, Omega) = (alpha * m x (m x Omega) - alpha^2 * (m x Omega)) / (1 + alpha^2)`.
+    #[inline]
+    pub fn eval_barnett_torque(m: [f64; 3], omega_lat: [f64; 3], alpha: f64) -> [f64; 3] {
+        eval_barnett_torque(m, omega_lat, alpha)
+    }
+
     /// Solve quasistatic mechanical equilibrium `K_FDM u^* = f_mel(m) + f_ext(t)` at time `t_s`.
     pub fn solve_quasistatic(
         &mut self,
@@ -639,7 +846,7 @@ impl FdmCpuElastodynamicsEngine {
                 pin_dofs: Vec::new(),
             });
         }
-        let report = solve_quasistatic_equilibrium_src(
+        let report = solve_quasistatic_equilibrium_with_pressure_src(
             &self.grid,
             &mut state.ux,
             &mut state.uy,
@@ -647,6 +854,8 @@ impl FdmCpuElastodynamicsEngine {
             &mut state.vx,
             &mut state.vy,
             &mut state.vz,
+            &mut state.cell_pressure,
+            &mut state.cell_pressure_valid,
             &mut state.ghost_eps,
             &mut state.bdf2_hist,
             &mut state.pml_state,
@@ -677,7 +886,7 @@ impl FdmCpuElastodynamicsEngine {
                 "Lebedev4Grid is not supported on multilayer grids yet",
             ));
         }
-        let report = solve_quasistatic_equilibrium_src(
+        let report = solve_quasistatic_equilibrium_with_pressure_src(
             &self.grid,
             &mut state.ux,
             &mut state.uy,
@@ -685,6 +894,8 @@ impl FdmCpuElastodynamicsEngine {
             &mut state.vx,
             &mut state.vy,
             &mut state.vz,
+            &mut state.cell_pressure,
+            &mut state.cell_pressure_valid,
             &mut state.ghost_eps,
             &mut state.bdf2_hist,
             &mut state.pml_state,
@@ -833,9 +1044,50 @@ impl FdmCpuElastodynamicsEngine {
             let src0 = MechanicalMagneticSource::from_option(m0_opt, ani_mech);
             let src1 = MechanicalMagneticSource::from_option(m1_opt, ani_mech);
 
+            let nc = self.grid.cell_count();
+            let mut dm_fd0: Vec<[f64; 3]> = Vec::new();
+            let mut dm_fd1: Vec<[f64; 3]> = Vec::new();
+            let (dm0_opt, dm1_opt): (Option<&[[f64; 3]]>, Option<&[[f64; 3]]>) =
+                if self.grid.has_any_barnett {
+                    if state.dm_dt_mech.len() == nc {
+                        (
+                            Some(state.dm_dt_mech.as_slice()),
+                            Some(state.dm_dt_mech.as_slice()),
+                        )
+                    } else if has_m0 && has_m1 && dt_sub > 0.0 && m_buf0.len() == nc {
+                        dm_fd0.resize(nc, [0.0; 3]);
+                        dm_fd1.resize(nc, [0.0; 3]);
+                        let inv_dt = 1.0 / dt_sub;
+                        for c in 0..nc {
+                            let d = [
+                                (m_buf1[c][0] - m_buf0[c][0]) * inv_dt,
+                                (m_buf1[c][1] - m_buf0[c][1]) * inv_dt,
+                                (m_buf1[c][2] - m_buf0[c][2]) * inv_dt,
+                            ];
+                            let d0 = m_buf0[c][0] * d[0] + m_buf0[c][1] * d[1] + m_buf0[c][2] * d[2];
+                            let d1 = m_buf1[c][0] * d[0] + m_buf1[c][1] * d[1] + m_buf1[c][2] * d[2];
+                            dm_fd0[c] = [
+                                d[0] - d0 * m_buf0[c][0],
+                                d[1] - d0 * m_buf0[c][1],
+                                d[2] - d0 * m_buf0[c][2],
+                            ];
+                            dm_fd1[c] = [
+                                d[0] - d1 * m_buf1[c][0],
+                                d[1] - d1 * m_buf1[c][1],
+                                d[2] - d1 * m_buf1[c][2],
+                            ];
+                        }
+                        (Some(dm_fd0.as_slice()), Some(dm_fd1.as_slice()))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+
             match self.mode {
                 FdmMechanicalModeIR::VerletSubcycled => {
-                    step_verlet_substep_src(
+                    step_verlet_substep_v21(
                         &self.grid,
                         &mut state.ux,
                         &mut state.uy,
@@ -853,6 +1105,8 @@ impl FdmCpuElastodynamicsEngine {
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm0_opt,
+                        dm1_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -863,7 +1117,7 @@ impl FdmCpuElastodynamicsEngine {
                     )?;
                 }
                 FdmMechanicalModeIR::ImexZHevi => {
-                    step_imex_z_hevi_src(
+                    step_imex_z_hevi_v21(
                         &self.grid,
                         &self.vert_ops,
                         &mut state.ux,
@@ -879,6 +1133,8 @@ impl FdmCpuElastodynamicsEngine {
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm0_opt,
+                        dm1_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -890,7 +1146,7 @@ impl FdmCpuElastodynamicsEngine {
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::ImplicitHht => {
-                    step_implicit_hht_src(
+                    step_implicit_hht_v21(
                         &self.grid,
                         self.hht_alpha,
                         &mut state.ux,
@@ -900,12 +1156,16 @@ impl FdmCpuElastodynamicsEngine {
                         &mut state.vy,
                         &mut state.vz,
                         &mut state.hht_state,
+                        &mut state.cell_pressure,
+                        &mut state.cell_pressure_valid,
                         &mut state.ghost_eps,
                         &mut state.bdf2_hist,
                         &mut state.pml_state,
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm0_opt,
+                        dm1_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -1005,10 +1265,13 @@ impl FdmCpuElastodynamicsEngine {
             };
             let t_sub = t_start + (k as f64) * dt_sub;
             let step_id = state.step_counter;
+            let dm_opt = (self.grid.has_any_barnett
+                && state.dm_dt_mech.len() == self.grid.cell_count())
+                .then_some(state.dm_dt_mech.as_slice());
 
             match self.mode {
                 FdmMechanicalModeIR::VerletSubcycled => {
-                    step_verlet_substep_src(
+                    step_verlet_substep_v21(
                         &self.grid,
                         &mut state.ux,
                         &mut state.uy,
@@ -1026,6 +1289,8 @@ impl FdmCpuElastodynamicsEngine {
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm_opt,
+                        dm_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -1036,7 +1301,7 @@ impl FdmCpuElastodynamicsEngine {
                     )?;
                 }
                 FdmMechanicalModeIR::ImexZHevi => {
-                    step_imex_z_hevi_src(
+                    step_imex_z_hevi_v21(
                         &self.grid,
                         &self.vert_ops,
                         &mut state.ux,
@@ -1052,6 +1317,8 @@ impl FdmCpuElastodynamicsEngine {
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm_opt,
+                        dm_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -1063,7 +1330,7 @@ impl FdmCpuElastodynamicsEngine {
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::ImplicitHht => {
-                    step_implicit_hht_src(
+                    step_implicit_hht_v21(
                         &self.grid,
                         self.hht_alpha,
                         &mut state.ux,
@@ -1073,12 +1340,16 @@ impl FdmCpuElastodynamicsEngine {
                         &mut state.vy,
                         &mut state.vz,
                         &mut state.hht_state,
+                        &mut state.cell_pressure,
+                        &mut state.cell_pressure_valid,
                         &mut state.ghost_eps,
                         &mut state.bdf2_hist,
                         &mut state.pml_state,
                         &mut self.scratch,
                         src0,
                         src1,
+                        dm_opt,
+                        dm_opt,
                         &self.abl,
                         &self.pml,
                         &self.drives,
@@ -1167,6 +1438,16 @@ impl FdmCpuElastodynamicsEngine {
         let dt_cap = self.effective_substep_dt();
         let mut m_buf0 = vec![[0.0; 3]; m_n.len()];
         let mut m_buf1 = vec![[0.0; 3]; m_n.len()];
+        let mut dm_buf0 = if self.grid.has_any_barnett {
+            vec![[0.0; 3]; m_n.len()]
+        } else {
+            Vec::new()
+        };
+        let mut dm_buf1 = if self.grid.has_any_barnett {
+            vec![[0.0; 3]; m_n.len()]
+        } else {
+            Vec::new()
+        };
 
         for w in stage_nodes.windows(2) {
             let c0 = w[0];
@@ -1185,8 +1466,31 @@ impl FdmCpuElastodynamicsEngine {
             for k in 0..n_sub {
                 let th0 = c0 + (c1 - c0) * (k as f64 / n_sub as f64);
                 let th1 = c0 + (c1 - c0) * ((k + 1) as f64 / n_sub as f64);
-                eval_cubic_hermite_m(m_n, h_dm_n, m_end, h_dm_end, th0, &mut m_buf0);
-                eval_cubic_hermite_m(m_n, h_dm_n, m_end, h_dm_end, th1, &mut m_buf1);
+                if self.grid.has_any_barnett {
+                    eval_cubic_hermite_m_and_dm_dt(
+                        m_n,
+                        h_dm_n,
+                        m_end,
+                        h_dm_end,
+                        th0,
+                        h_n,
+                        &mut m_buf0,
+                        &mut dm_buf0,
+                    );
+                    eval_cubic_hermite_m_and_dm_dt(
+                        m_n,
+                        h_dm_n,
+                        m_end,
+                        h_dm_end,
+                        th1,
+                        h_n,
+                        &mut m_buf1,
+                        &mut dm_buf1,
+                    );
+                } else {
+                    eval_cubic_hermite_m(m_n, h_dm_n, m_end, h_dm_end, th0, &mut m_buf0);
+                    eval_cubic_hermite_m(m_n, h_dm_n, m_end, h_dm_end, th1, &mut m_buf1);
+                }
                 let t_sub = t_start + th0 * h_n;
                 let step_id = state_corr.step_counter;
 
@@ -1227,10 +1531,12 @@ impl FdmCpuElastodynamicsEngine {
 
                 let src0 = MechanicalMagneticSource::from_option(Some(&m_buf0), ani_mech);
                 let src1 = MechanicalMagneticSource::from_option(Some(&m_buf1), ani_mech);
+                let dm0_opt = self.grid.has_any_barnett.then_some(dm_buf0.as_slice());
+                let dm1_opt = self.grid.has_any_barnett.then_some(dm_buf1.as_slice());
 
                 match self.mode {
                     FdmMechanicalModeIR::VerletSubcycled => {
-                        step_verlet_substep_src(
+                        step_verlet_substep_v21(
                             &self.grid,
                             &mut state_corr.ux,
                             &mut state_corr.uy,
@@ -1248,6 +1554,8 @@ impl FdmCpuElastodynamicsEngine {
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1258,7 +1566,7 @@ impl FdmCpuElastodynamicsEngine {
                         )?;
                     }
                     FdmMechanicalModeIR::ImexZHevi => {
-                        step_imex_z_hevi_src(
+                        step_imex_z_hevi_v21(
                             &self.grid,
                             &self.vert_ops,
                             &mut state_corr.ux,
@@ -1274,6 +1582,8 @@ impl FdmCpuElastodynamicsEngine {
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1285,7 +1595,7 @@ impl FdmCpuElastodynamicsEngine {
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::ImplicitHht => {
-                        step_implicit_hht_src(
+                        step_implicit_hht_v21(
                             &self.grid,
                             self.hht_alpha,
                             &mut state_corr.ux,
@@ -1295,12 +1605,16 @@ impl FdmCpuElastodynamicsEngine {
                             &mut state_corr.vy,
                             &mut state_corr.vz,
                             &mut state_corr.hht_state,
+                            &mut state_corr.cell_pressure,
+                            &mut state_corr.cell_pressure_valid,
                             &mut state_corr.ghost_eps,
                             &mut state_corr.bdf2_hist,
                             &mut state_corr.pml_state,
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1406,12 +1720,37 @@ impl FdmCpuElastodynamicsEngine {
 
         let dt_cap = self.effective_substep_dt();
         let n_layers = layer_m_n.len();
+        let nc = self.grid.cell_count();
         let mut buf0: Vec<Vec<[f64; 3]>> = (0..n_layers)
             .map(|l| vec![[0.0; 3]; layer_m_n[l].len()])
             .collect();
         let mut buf1: Vec<Vec<[f64; 3]>> = (0..n_layers)
             .map(|l| vec![[0.0; 3]; layer_m_n[l].len()])
             .collect();
+        let mut dm_layer0: Vec<Vec<[f64; 3]>> = if self.grid.has_any_barnett {
+            (0..n_layers)
+                .map(|l| vec![[0.0; 3]; layer_m_n[l].len()])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut dm_layer1: Vec<Vec<[f64; 3]>> = if self.grid.has_any_barnett {
+            (0..n_layers)
+                .map(|l| vec![[0.0; 3]; layer_m_n[l].len()])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut dm_mech0 = if self.grid.has_any_barnett {
+            vec![[0.0; 3]; nc]
+        } else {
+            Vec::new()
+        };
+        let mut dm_mech1 = if self.grid.has_any_barnett {
+            vec![[0.0; 3]; nc]
+        } else {
+            Vec::new()
+        };
 
         for w in stage_nodes.windows(2) {
             let c0 = w[0];
@@ -1430,23 +1769,69 @@ impl FdmCpuElastodynamicsEngine {
             for k in 0..n_sub {
                 let th0 = c0 + (c1 - c0) * (k as f64 / n_sub as f64);
                 let th1 = c0 + (c1 - c0) * ((k + 1) as f64 / n_sub as f64);
-                for l in 0..n_layers {
-                    eval_cubic_hermite_m(
-                        layer_m_n[l],
-                        layer_h_dm_n[l],
-                        layer_m_end[l],
-                        layer_h_dm_end[l],
-                        th0,
-                        &mut buf0[l],
-                    );
-                    eval_cubic_hermite_m(
-                        layer_m_n[l],
-                        layer_h_dm_n[l],
-                        layer_m_end[l],
-                        layer_h_dm_end[l],
-                        th1,
-                        &mut buf1[l],
-                    );
+                if self.grid.has_any_barnett {
+                    for l in 0..n_layers {
+                        eval_cubic_hermite_m_and_dm_dt(
+                            layer_m_n[l],
+                            layer_h_dm_n[l],
+                            layer_m_end[l],
+                            layer_h_dm_end[l],
+                            th0,
+                            h_n,
+                            &mut buf0[l],
+                            &mut dm_layer0[l],
+                        );
+                        eval_cubic_hermite_m_and_dm_dt(
+                            layer_m_n[l],
+                            layer_h_dm_n[l],
+                            layer_m_end[l],
+                            layer_h_dm_end[l],
+                            th1,
+                            h_n,
+                            &mut buf1[l],
+                            &mut dm_layer1[l],
+                        );
+                    }
+                    for c in 0..nc {
+                        let mut w_sum = 0.0_f64;
+                        let mut a0 = [0.0_f64; 3];
+                        let mut a1 = [0.0_f64; 3];
+                        for ov in &mapping.table.cell_overlaps[c] {
+                            let v0 = dm_layer0[ov.layer][ov.native_idx];
+                            let v1 = dm_layer1[ov.layer][ov.native_idx];
+                            w_sum += ov.overlap_vol;
+                            for j in 0..3 {
+                                a0[j] += ov.overlap_vol * v0[j];
+                                a1[j] += ov.overlap_vol * v1[j];
+                            }
+                        }
+                        if w_sum > 0.0 {
+                            dm_mech0[c] = [a0[0] / w_sum, a0[1] / w_sum, a0[2] / w_sum];
+                            dm_mech1[c] = [a1[0] / w_sum, a1[1] / w_sum, a1[2] / w_sum];
+                        } else {
+                            dm_mech0[c] = [0.0; 3];
+                            dm_mech1[c] = [0.0; 3];
+                        }
+                    }
+                } else {
+                    for l in 0..n_layers {
+                        eval_cubic_hermite_m(
+                            layer_m_n[l],
+                            layer_h_dm_n[l],
+                            layer_m_end[l],
+                            layer_h_dm_end[l],
+                            th0,
+                            &mut buf0[l],
+                        );
+                        eval_cubic_hermite_m(
+                            layer_m_n[l],
+                            layer_h_dm_n[l],
+                            layer_m_end[l],
+                            layer_h_dm_end[l],
+                            th1,
+                            &mut buf1[l],
+                        );
+                    }
                 }
                 let refs0: Vec<&[[f64; 3]]> = buf0.iter().map(|v| v.as_slice()).collect();
                 let refs1: Vec<&[[f64; 3]]> = buf1.iter().map(|v| v.as_slice()).collect();
@@ -1458,12 +1843,14 @@ impl FdmCpuElastodynamicsEngine {
                     table: &mapping.table,
                     layer_ms: &refs1,
                 };
+                let dm0_opt = self.grid.has_any_barnett.then_some(dm_mech0.as_slice());
+                let dm1_opt = self.grid.has_any_barnett.then_some(dm_mech1.as_slice());
                 let t_sub = t_start + th0 * h_n;
                 let step_id = state_corr.step_counter;
 
                 match self.mode {
                     FdmMechanicalModeIR::VerletSubcycled => {
-                        step_verlet_substep_src(
+                        step_verlet_substep_v21(
                             &self.grid,
                             &mut state_corr.ux,
                             &mut state_corr.uy,
@@ -1481,6 +1868,8 @@ impl FdmCpuElastodynamicsEngine {
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1491,7 +1880,7 @@ impl FdmCpuElastodynamicsEngine {
                         )?;
                     }
                     FdmMechanicalModeIR::ImexZHevi => {
-                        step_imex_z_hevi_src(
+                        step_imex_z_hevi_v21(
                             &self.grid,
                             &self.vert_ops,
                             &mut state_corr.ux,
@@ -1507,6 +1896,8 @@ impl FdmCpuElastodynamicsEngine {
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1518,7 +1909,7 @@ impl FdmCpuElastodynamicsEngine {
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::ImplicitHht => {
-                        step_implicit_hht_src(
+                        step_implicit_hht_v21(
                             &self.grid,
                             self.hht_alpha,
                             &mut state_corr.ux,
@@ -1528,12 +1919,16 @@ impl FdmCpuElastodynamicsEngine {
                             &mut state_corr.vy,
                             &mut state_corr.vz,
                             &mut state_corr.hht_state,
+                            &mut state_corr.cell_pressure,
+                            &mut state_corr.cell_pressure_valid,
                             &mut state_corr.ghost_eps,
                             &mut state_corr.bdf2_hist,
                             &mut state_corr.pml_state,
                             &mut self.scratch,
                             src0,
                             src1,
+                            dm0_opt,
+                            dm1_opt,
                             &self.abl,
                             &self.pml,
                             &self.drives,
@@ -1617,6 +2012,16 @@ impl FdmCpuElastodynamicsEngine {
             .has_ghost_tractions
             .then_some(&self.scratch.ghost_tractions);
 
+        let use_p = self.grid.use_mixed_up_incompressible
+            && self.layout != FdmMechanicalLayoutIR::PlaneStress2D
+            && state.cell_pressure_valid
+            && state.cell_pressure.len() == nc;
+        let ghost_mode = if use_p {
+            ElasticStiffnessMode::Reduced
+        } else {
+            ElasticStiffnessMode::Full
+        };
+
         // Ensure ghost_eps is consistent with current (u, m) without mutating BDF2 history.
         if !self.grid.has_any_viscosity || state.bdf2_hist.step_count == 0 {
             let _ = solve_boundary_ghost_closure_with_source(
@@ -1630,7 +2035,10 @@ impl FdmCpuElastodynamicsEngine {
                 None,
                 true,
                 false,
-                GhostClosureConfig::default(),
+                GhostClosureConfig {
+                    stiffness_mode: ghost_mode,
+                    ..GhostClosureConfig::default()
+                },
                 &mut state.ghost_eps,
             )?;
         }
@@ -1654,14 +2062,26 @@ impl FdmCpuElastodynamicsEngine {
             &mut self.scratch.cell_omega,
         );
 
-        let e_el = self.grid.evaluate_elastic_energy_with_sources(
-            &self.scratch.cell_e_voigt,
-            &self.scratch.edge_eps,
-            Some(m_mech),
-            Some(ani_mech),
-            cell_drv_opt,
-            true,
-        );
+        let e_el = if use_p {
+            self.grid.elastic_energy_and_density_with_pressure(
+                &self.scratch.cell_e_voigt,
+                &self.scratch.edge_eps,
+                MechanicalMagneticSource::SingleGrid { m_mech, ani_mech },
+                cell_drv_opt,
+                true,
+                Some(&state.cell_pressure),
+                None,
+            )
+        } else {
+            self.grid.evaluate_elastic_energy_with_sources(
+                &self.scratch.cell_e_voigt,
+                &self.scratch.edge_eps,
+                Some(m_mech),
+                Some(ani_mech),
+                cell_drv_opt,
+                true,
+            )
+        };
         let e_mel = self.grid.compute_h_mel_on_mech_grid_with_drives(
             m_mech,
             ani_mech,
@@ -1767,6 +2187,15 @@ impl FdmCpuElastodynamicsEngine {
             .has_ghost_tractions
             .then_some(&self.scratch.ghost_tractions);
 
+        let use_p = self.grid.use_mixed_up_incompressible
+            && self.layout != FdmMechanicalLayoutIR::PlaneStress2D
+            && state.cell_pressure_valid
+            && state.cell_pressure.len() == nc;
+        let ghost_mode = if use_p {
+            ElasticStiffnessMode::Reduced
+        } else {
+            ElasticStiffnessMode::Full
+        };
         let mag_src = MechanicalMagneticSource::Multilayer {
             table: &mapping.table,
             layer_ms,
@@ -1783,7 +2212,10 @@ impl FdmCpuElastodynamicsEngine {
                 None,
                 true,
                 false,
-                GhostClosureConfig::default(),
+                GhostClosureConfig {
+                    stiffness_mode: ghost_mode,
+                    ..GhostClosureConfig::default()
+                },
                 &mut state.ghost_eps,
             )?;
         }
@@ -1807,13 +2239,25 @@ impl FdmCpuElastodynamicsEngine {
             &mut self.scratch.cell_omega,
         );
 
-        let e_el = self.grid.evaluate_elastic_energy_with_mag_source(
-            &self.scratch.cell_e_voigt,
-            &self.scratch.edge_eps,
-            mag_src,
-            cell_drv_opt,
-            true,
-        );
+        let e_el = if use_p {
+            self.grid.elastic_energy_and_density_with_pressure(
+                &self.scratch.cell_e_voigt,
+                &self.scratch.edge_eps,
+                mag_src,
+                cell_drv_opt,
+                true,
+                Some(&state.cell_pressure),
+                None,
+            )
+        } else {
+            self.grid.evaluate_elastic_energy_with_mag_source(
+                &self.scratch.cell_e_voigt,
+                &self.scratch.edge_eps,
+                mag_src,
+                cell_drv_opt,
+                true,
+            )
+        };
         let e_mel = self.grid.accumulate_h_mel_multilayer(
             &mapping.table,
             layer_ms,
@@ -1881,6 +2325,9 @@ impl FdmCpuElastodynamicsEngine {
                 eden_kin_el,
                 omega_rot,
                 sigma_rot,
+                omega_lat_dot: vec![[0.0; 3]; nc],
+                sigma_edh: vec![[0.0; 3]; nc],
+                pressure: vec![0.0; nc],
                 energies: MechanicalEnergySummary {
                     e_el,
                     e_mel,
@@ -1955,6 +2402,15 @@ impl FdmCpuElastodynamicsEngine {
             .drives
             .has_ghost_tractions
             .then_some(&self.scratch.ghost_tractions);
+        let use_p = self.grid.use_mixed_up_incompressible
+            && !is_ps2d
+            && state.cell_pressure_valid
+            && state.cell_pressure.len() == nc;
+        let ghost_mode = if use_p {
+            ElasticStiffnessMode::Reduced
+        } else {
+            ElasticStiffnessMode::Full
+        };
 
         if !self.grid.has_any_viscosity || state.bdf2_hist.step_count == 0 {
             let _ = solve_boundary_ghost_closure_with_source(
@@ -1968,7 +2424,10 @@ impl FdmCpuElastodynamicsEngine {
                 None,
                 true,
                 false,
-                GhostClosureConfig::default(),
+                GhostClosureConfig {
+                    stiffness_mode: ghost_mode,
+                    ..GhostClosureConfig::default()
+                },
                 &mut state.ghost_eps,
             )?;
         }
@@ -2044,8 +2503,25 @@ impl FdmCpuElastodynamicsEngine {
                         e_rot = er;
                         self.scratch.cell_mel_rot[c] = s_rot;
                     }
-                    eden_mel[c] = e_sym + e_rot;
-                    e_mel_total += self.grid.vc * (e_sym + e_rot);
+                    let mut e_shape = 0.0;
+                    if mat.include_shape_rotation && self.grid.has_any_shape_rotation {
+                        let (es, ss, sr, _) = eval_shape_rotation_o2(
+                            m_mech[c],
+                            e_v,
+                            self.scratch.cell_omega[c],
+                            mat.shape_normal,
+                            ani_mech[c].ms,
+                        );
+                        e_shape = es;
+                        for j in 0..6 {
+                            self.scratch.cell_mel_sym[c][j] += ss[j];
+                        }
+                        for j in 0..3 {
+                            self.scratch.cell_mel_rot[c][j] += sr[j];
+                        }
+                    }
+                    eden_mel[c] = e_sym + e_rot + e_shape;
+                    e_mel_total += self.grid.vc * (e_sym + e_rot + e_shape);
                 }
             }
             MechanicalMagneticSource::Multilayer { table, layer_ms } => {
@@ -2057,6 +2533,20 @@ impl FdmCpuElastodynamicsEngine {
                         self.scratch.cell_omega[c],
                     );
                     self.scratch.cell_mel_rot[c] = sr;
+                    if self.grid.has_any_shape_rotation {
+                        let (_, ss, srs) = mag_src.cell_shape_rotation(
+                            &self.grid,
+                            c,
+                            self.scratch.cell_e_voigt[c],
+                            self.scratch.cell_omega[c],
+                        );
+                        for j in 0..6 {
+                            self.scratch.cell_mel_sym[c][j] += ss[j];
+                        }
+                        for j in 0..3 {
+                            self.scratch.cell_mel_rot[c][j] += srs[j];
+                        }
+                    }
                 }
                 e_mel_total = self.grid.accumulate_multilayer_mel_outputs(
                     table,
@@ -2107,7 +2597,8 @@ impl FdmCpuElastodynamicsEngine {
             (None, None)
         };
 
-        self.grid.compute_stresses_from_kinematics(
+        let p_opt = use_p.then_some(state.cell_pressure.as_slice());
+        self.grid.compute_stresses_from_kinematics_mode(
             &self.scratch.cell_e_voigt,
             cell_edot_opt,
             &self.scratch.edge_eps,
@@ -2116,10 +2607,27 @@ impl FdmCpuElastodynamicsEngine {
             &self.scratch.cell_mel_rot,
             cell_drv_opt,
             true,
+            ghost_mode,
+            p_opt,
             &mut self.scratch.cell_sigma_norm,
             &mut self.scratch.edge_sigma_sym,
             &mut self.scratch.edge_sigma_rot,
         );
+
+        let mut omega_lat_dot = Vec::new();
+        self.grid
+            .compute_cell_omega_lat(&state.vx, &state.vy, &state.vz, None, &mut omega_lat_dot);
+        let mut sigma_edh = vec![[0.0_f64; 3]; nc];
+        if self.grid.has_any_barnett
+            && self.mode != FdmMechanicalModeIR::Quasistatic
+            && mag_src.is_some()
+        {
+            let dm_dt_opt = (!state.dm_dt_mech.is_empty()).then_some(state.dm_dt_mech.as_slice());
+            for c in 0..nc {
+                sigma_edh[c] =
+                    mag_src.cell_barnett_edh_stress(&self.grid, c, dm_dt_opt, omega_lat_dot[c]);
+            }
+        }
 
         let mut eps_tensor = vec![[0.0_f64; 6]; nc];
         let mut sigma_tensor = vec![[0.0_f64; 6]; nc];
@@ -2196,11 +2704,28 @@ impl FdmCpuElastodynamicsEngine {
             }
         }
 
-        let e_el = self.grid.elastic_energy_and_density(
-            &self.scratch.cell_e_voigt, &self.scratch.edge_eps, mag_src, cell_drv_opt, true,
+        let e_el = self.grid.elastic_energy_and_density_with_pressure(
+            &self.scratch.cell_e_voigt,
+            &self.scratch.edge_eps,
+            mag_src,
+            cell_drv_opt,
+            true,
+            p_opt,
             Some(&mut eden_el),
         );
         let e_kin_el = self.grid.kinetic_energy(&state.vx, &state.vy, &state.vz);
+        let pressure = if use_p {
+            state.cell_pressure.clone()
+        } else {
+            let mut p_out = vec![0.0_f64; nc];
+            for c in 0..nc {
+                if self.grid.material_id_mask[c] != 0 {
+                    let sn = self.scratch.cell_sigma_norm[c];
+                    p_out[c] = -(sn[0] + sn[1] + sn[2]) / 3.0;
+                }
+            }
+            p_out
+        };
 
         Ok(ReconstructedCellMechanics {
             mech_cells: [self.grid.nx, self.grid.ny, self.grid.nz],
@@ -2215,6 +2740,9 @@ impl FdmCpuElastodynamicsEngine {
             eden_kin_el,
             omega_rot,
             sigma_rot,
+            omega_lat_dot,
+            sigma_edh,
+            pressure,
             energies: MechanicalEnergySummary {
                 e_el,
                 e_mel: e_mel_total,
@@ -2309,6 +2837,42 @@ fn split_flat_layers<'a>(flat: &'a [[f64; 3]], offsets: &[usize]) -> Vec<&'a [[f
     (0..offsets.len().saturating_sub(1))
         .map(|l| &flat[offsets[l]..offsets[l + 1]])
         .collect()
+}
+
+fn map_flat_dm_dt_to_mech(
+    grid: &StaggeredVirieuxGrid,
+    target: &CoupledMechanicsTarget<'_>,
+    flat_k: &[[f64; 3]],
+    out: &mut Vec<[f64; 3]>,
+) {
+    match target {
+        CoupledMechanicsTarget::SingleGrid { mapping, .. } => {
+            map_flat_m_to_single_mech(grid, *mapping, flat_k, out);
+        }
+        CoupledMechanicsTarget::Multilayer {
+            mapping,
+            layer_offsets,
+        } => {
+            let layers = split_flat_layers(flat_k, layer_offsets);
+            let nc = grid.cell_count();
+            out.resize(nc, [0.0; 3]);
+            out.fill([0.0; 3]);
+            for c in 0..nc {
+                let mut w_sum = 0.0_f64;
+                let mut acc = [0.0_f64; 3];
+                for ov in &mapping.table.cell_overlaps[c] {
+                    let v = layers[ov.layer][ov.native_idx];
+                    w_sum += ov.overlap_vol;
+                    acc[0] += ov.overlap_vol * v[0];
+                    acc[1] += ov.overlap_vol * v[1];
+                    acc[2] += ov.overlap_vol * v[2];
+                }
+                if w_sum > 0.0 {
+                    out[c] = [acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum];
+                }
+            }
+        }
+    }
 }
 
 fn lin_comb_m(base: &[[f64; 3]], h: f64, terms: &[(&[[f64; 3]], f64)], out: &mut Vec<[f64; 3]>) {
@@ -2458,6 +3022,9 @@ where
      -> Result<(), EngineError> {
         if cfg.freeze_mechanics || eng.mode == FdmMechanicalModeIR::PrescribedStrain {
             return Ok(());
+        }
+        if eng.grid.has_any_barnett {
+            map_flat_dm_dt_to_mech(&eng.grid, target, &k1, &mut st.dm_dt_mech);
         }
         lin_comb_m(m, h, &[(&k1, th0)], ma);
         lin_comb_m(m, h, &[(&k1, th1)], mb);
@@ -2704,6 +3271,9 @@ where
     let accepted = cfg.force_accept || (eta_total.is_finite() && eta_total <= 1.0);
 
     if accepted {
+        if engine.grid.has_any_barnett {
+            map_flat_dm_dt_to_mech(&engine.grid, target, &k7, &mut mech_corr.dm_dt_mech);
+        }
         m.copy_from_slice(&m_next);
         *mech_state = mech_corr;
         *fsal_k1 = Some(k7);
@@ -2783,6 +3353,9 @@ where
      -> Result<(), EngineError> {
         if cfg.freeze_mechanics || eng.mode == FdmMechanicalModeIR::PrescribedStrain {
             return Ok(());
+        }
+        if eng.grid.has_any_barnett {
+            map_flat_dm_dt_to_mech(&eng.grid, target, &k1, &mut st.dm_dt_mech);
         }
         lin_comb_m(m, h, &[(&k1, th0)], ma);
         lin_comb_m(m, h, &[(&k1, th1)], mb);
@@ -2966,6 +3539,9 @@ where
     let accepted = cfg.force_accept || (eta_total.is_finite() && eta_total <= 1.0);
 
     if accepted {
+        if engine.grid.has_any_barnett {
+            map_flat_dm_dt_to_mech(&engine.grid, target, &k4, &mut mech_corr.dm_dt_mech);
+        }
         m.copy_from_slice(&m_next);
         *mech_state = mech_corr;
         *fsal_k1 = Some(k4);

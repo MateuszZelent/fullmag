@@ -64,6 +64,7 @@ import {
   applyUniformScaleChange,
   extractTranslationSIFromSessionDraft,
   normalizeScaleForUniformLock,
+  primitiveKindDisplayLabel,
   vec3ApproxEqual,
   type Array3DDraftConfig,
   type InlineOperandEditPatch,
@@ -356,7 +357,7 @@ function SharedGeometrySpecPanel({
             ? draft.draftName
             : draft.compositeSummary
               ? draft.compositeSummary.displayLabel
-              : `${draft.primitiveKind} Geometry`,
+              : `${primitiveKindDisplayLabel(draft.primitiveKind)} Geometry`,
         renameFieldKey: baseline.mode === "draft-new" ? "draftName" : undefined,
         kindLabel:
           baseline.mode === "draft-new"
@@ -390,7 +391,11 @@ function SharedGeometrySpecPanel({
           ];
         }
         return [
-          { id: "kind", label: "Primitive", value: draft.primitiveKind },
+          {
+            id: "kind",
+            label: "Primitive",
+            value: primitiveKindDisplayLabel(draft.primitiveKind),
+          },
           { id: "span", label: "Bounding span", value: metrics.spanText },
           { id: "volume", label: "Volume", value: metrics.volumeText },
         ];

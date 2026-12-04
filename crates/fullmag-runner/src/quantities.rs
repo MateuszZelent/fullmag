@@ -159,7 +159,10 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::EdenMel
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
-        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
+        | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
         QuantityId::HTherm => plan
             .temperature
             .is_some_and(|temperature| temperature > 0.0),
@@ -269,7 +272,10 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::EdenMel
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
-        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
+        | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
         QuantityId::HOe => plan
             .mtj_transport
             .as_ref()
@@ -439,6 +445,9 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::EdenKinEl
         | QuantityId::OmegaRot
         | QuantityId::SigmaRot
+        | QuantityId::Pressure
+        | QuantityId::OmegaLatDot
+        | QuantityId::SigmaEdh
         | QuantityId::ModeHybridizationIndex
         | QuantityId::MtjResistance
         | QuantityId::MtjConductance

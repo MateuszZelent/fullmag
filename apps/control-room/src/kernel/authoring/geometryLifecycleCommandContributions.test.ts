@@ -425,6 +425,51 @@ describe("geometry lifecycle command contributions", () => {
     expect(layout.setFocusedSlot).toHaveBeenCalledWith("panel-bottom");
   });
 
+  it("refreshes the scoped session status only after terminal shared-domain mesh publication", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const sessionScopeKey = "session=session-1&epoch=1";
+    const scopedStatusKey = `${sessionScopeKey}|${SESSION_STATUS_RESOURCE_KEY}`;
+    const onScopedStatusInvalidated = vi.fn();
+    resources.subscribe(scopedStatusKey, onScopedStatusInvalidated);
+    resources.invalidate(SESSION_STATUS_RESOURCE_KEY, 100);
+    onScopedStatusInvalidated.mockClear();
+    let complete!: (value: unknown) => void;
+    const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-shared" }));
+    const detail = vi.fn(() => new Promise((resolve) => { complete = resolve; }));
+
+    const pending = registry.execute("mesh.build-shared-domain", {
+      api: { commands: { submit, detail } } as never,
+      bus,
+      resources,
+      resourceData: sessionStatus("fem"),
+      sessionScopeKey,
+      source: "test",
+    });
+
+    await vi.waitFor(() => expect(detail).toHaveBeenCalledOnce());
+    expect(resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe(100);
+    expect(resources.getRevision(scopedStatusKey)).toBe(100);
+    expect(onScopedStatusInvalidated).not.toHaveBeenCalled();
+
+    complete({
+      command_id: "cmd-shared",
+      status: "completed",
+      seq: 2,
+      resource_invalidations: [
+        { resource_key: "meshing/shared-domain/manifest", revision: 2 },
+      ],
+    });
+
+    expect(await pending).toEqual({ commandId: "cmd-shared", status: "completed" });
+    const completionStatusToken = "mesh-completion:cmd-shared:2";
+    expect(resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe(completionStatusToken);
+    expect(resources.getRevision(scopedStatusKey)).toBe(completionStatusToken);
+    expect(onScopedStatusInvalidated).toHaveBeenCalledOnce();
+    expect(onScopedStatusInvalidated).toHaveBeenCalledWith(completionStatusToken);
+  });
+
   it("disables object-scoped commands without object selection", () => {
     const registry = registryWithLifecycleCommands();
     const selection = new SelectionController(new EventBus<KernelEventMap>());
@@ -1403,6 +1448,36 @@ describe("geometry lifecycle command contributions", () => {
     expect(selection.get()).toMatchObject({
       kind: "builder.primitive",
       label: "New sphere 2",
+      nodeId: "geometry:draft:sphere",
+    });
+  });
+
+  it("opens a primitive draft in the 3D Model workspace", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const bus = new EventBus<KernelEventMap>();
+    const tabRequested = vi.fn();
+    bus.on("explorer:tab-requested", tabRequested);
+    const layout = {
+      setActiveTab: vi.fn(),
+      setActiveViewportMainModule: vi.fn(),
+      setPanelVisible: vi.fn(),
+    };
+
+    await registry.execute("geometry.add-sphere", {
+      bus,
+      layout,
+      selection,
+      source: "test",
+    });
+
+    expect(layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
+    expect(layout.setActiveTab).toHaveBeenCalledWith("geometry");
+    expect(layout.setPanelVisible).toHaveBeenCalledWith("left", true);
+    expect(layout.setPanelVisible).toHaveBeenCalledWith("right", true);
+    expect(tabRequested).toHaveBeenCalledWith({ source: "explorer", tab: "model" });
+    expect(selection.get()).toMatchObject({
+      kind: "builder.primitive",
       nodeId: "geometry:draft:sphere",
     });
   });

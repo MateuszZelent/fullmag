@@ -3475,7 +3475,99 @@ extern "C" {
         out_json: *mut c_char,
         out_cap: u64,
     ) -> i32;
+    pub fn fullmag_fdm_context_set_elastodynamics_v21_physics_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_elastodynamics_v21_physics_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_set_v21_physics_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        desc: *const fullmag_fdm_elastodynamics_v21_physics_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_set_dm_dt_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        dm_dt_mech_aos: *const f64,
+        len: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_floquet_1d_v21_v1(
+        desc: *const fullmag_fdm_floquet_1d_ext_desc_v1,
+        v21: *const fullmag_fdm_spectral_v21_physics_desc_v1,
+        out: *mut fullmag_fdm_floquet_1d_ext_result_v1,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        v21: *const fullmag_fdm_spectral_v21_physics_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        out_u_cell_re_im: *mut f64,
+        u_double_count: u64,
+        out_strain: *mut f64,
+        out_stress: *mut f64,
+        tensor_double_count: u64,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
 }
+
+pub const FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT: u32 = 11;
+pub const FULLMAG_FDM_MECH_FIELD_SIGMA_EDH: u32 = 12;
+pub const FULLMAG_FDM_MECH_FIELD_PRESSURE: u32 = 13;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_v21_physics_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub material_count: u32,
+    pub use_mixed_up_incompressible: u32,
+    pub mat_include_barnett_gyromagnetic: *const u8,
+    pub mat_include_shape_rotation: *const u8,
+    pub mat_shape_normal_xyz: *const f64,
+    pub mat_gamma0_m_a_s: *const f64,
+    pub mat_alpha_llg: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_spectral_v21_physics_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub entry_count: u32,
+    pub reserved0: u32,
+    pub include_barnett_gyromagnetic: *const u8,
+    pub include_shape_rotation: *const u8,
+    pub shape_normal_xyz: *const f64,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fdm_elastodynamics_v21_physics_desc_v1>() == 56);
+    assert!(std::mem::align_of::<fullmag_fdm_elastodynamics_v21_physics_desc_v1>() == 8);
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_elastodynamics_v21_physics_desc_v1,
+            mat_include_barnett_gyromagnetic
+        ) == 16
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_elastodynamics_v21_physics_desc_v1,
+            mat_alpha_llg
+        ) == 48
+    );
+    assert!(std::mem::size_of::<fullmag_fdm_spectral_v21_physics_desc_v1>() == 40);
+    assert!(std::mem::align_of::<fullmag_fdm_spectral_v21_physics_desc_v1>() == 8);
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_spectral_v21_physics_desc_v1,
+            include_barnett_gyromagnetic
+        ) == 16
+    );
+    assert!(
+        std::mem::offset_of!(fullmag_fdm_spectral_v21_physics_desc_v1, shape_normal_xyz) == 32
+    );
+};
 
 pub const FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1: u32 = 1;

@@ -21,6 +21,7 @@ import {
   axisVectorFromSymmetryAxis,
   buildCompositeGeometrySummary,
   createPolygonVertexRow,
+  hasValidPrimitiveMetricsDimensions,
   normalizePrimitiveKind,
   normalizeZero,
   parseImportedMeshUnitScale,
@@ -843,6 +844,10 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
       volumeText: null,
     };
   }
+  if (!hasValidPrimitiveMetricsDimensions(draft)) {
+    return { spanText: null, volumeText: null };
+  }
+
   switch (draft.primitiveKind) {
     case "Box":
       return {

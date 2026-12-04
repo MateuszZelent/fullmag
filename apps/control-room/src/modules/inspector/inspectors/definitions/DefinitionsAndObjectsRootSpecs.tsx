@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { MODEL_FROZEN_SPINS_PATH } from "@/kernel/api/apiPaths";
+import { authoringWriteOptions } from "@/kernel/authoring/authoringHistoryMutation";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { MaterialLibraryDialog } from "@/kernel/layout/MaterialLibraryDialog";
 import { useKernel } from "@/kernel/KernelContext";
@@ -371,10 +372,18 @@ export function DefinitionsRootInspectorPanel({ selection }: InspectorPanelProps
       `Custom Material ${index}`,
       { Ms: 8.0e5, Aex: 13e-12, alpha: 0.008 },
       [],
-      { baseRevision: scene.data?.revision ?? undefined },
+      authoringWriteOptions(scene.data?.revision, scene.sessionScopeKey),
     );
-    publishCommittedSceneResource(kernel.resources, tx.committed_scene, tx.scene_revision);
-  }, [kernel.api.model, kernel.resources, scene.data?.materials?.length, scene.data?.revision]);
+    publishCommittedSceneResource(
+      kernel.resources,
+      tx.committed_scene,
+      tx.scene_revision,
+      undefined,
+      true,
+      scene.sessionScopeKey,
+      kernel.api.resourceCacheScope,
+    );
+  }, [kernel.api, kernel.resources, scene.data?.materials?.length, scene.data?.revision, scene.sessionScopeKey]);
 
   const handleCreateGlobalFrozenSpins = useCallback(
     async (selectNode: (next: Omit<Selection, "moduleSource">) => void) => {

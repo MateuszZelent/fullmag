@@ -736,13 +736,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         emit_progress(f"Loading Python script {Path(args.script).name}")
         loaded = _load_script(args, lightweight_assets=True)
         scene_document = json.loads(Path(args.scene_json).read_text(encoding="utf-8"))
-        _ = build_builder_from_scene_document(scene_document)
+        source_root = Path(args.script).resolve().parent
+        _ = build_builder_from_scene_document(scene_document, source_root=source_root)
         emit_progress("Rendering canonical Python from SceneDocument")
         print(
             json.dumps(
                 rewrite_loaded_problem_script(
                     loaded,
-                    overrides=builder_overrides_from_scene_document(scene_document),
+                    overrides=builder_overrides_from_scene_document(
+                        scene_document, source_root=source_root
+                    ),
                     write=bool(args.write),
                 )
             )

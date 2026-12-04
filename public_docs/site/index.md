@@ -55,6 +55,7 @@ source_of_truth: readme.md
   <p>Control Room behavior is documented under Frontend; physical equations, numerical realization, and runtime contracts under Backend; and public authoring commands and parameters under Python API. Install the pure-Python DSL from <a href="https://pypi.org/project/fullmag/">PyPI (<code>pip install fullmag</code>)</a> and run solves inside the Docker Compose DEV runtime.</p>
   <div class="fm-home-actions">
     <a class="fm-home-action fm-home-action--primary" href="getting-started/index.html">Getting started</a>
+    <a class="fm-home-action" href="tutorials/index.html">Tutorials</a>
     <a class="fm-home-action" href="getting-started/interactive-python.html">Live Python (REPL)</a>
     <a class="fm-home-action" href="frontend/index.html">Frontend</a>
     <a class="fm-home-action" href="backend/index.html">Backend</a>
@@ -80,6 +81,7 @@ The FullMag Control Room unified workspace for authoring FDM and FEM models, mon
 :maxdepth: 5
 
 getting-started/index
+tutorials/index
 frontend/index
 backend/index
 python-api/index
@@ -99,6 +101,7 @@ acknowledgements/index
 | Where are worked end-to-end physics examples (including isolated phonons)? | {doc}`examples/index` |
 | How was a capability validated? | {doc}`validation/index` |
 | How do I run a first study? | {doc}`getting-started/index` |
+| How do I build and run my first study in the browser? | {doc}`tutorials/index` |
 | Where are EU grant details, institutional credits, and inspired-solver citations? | {doc}`acknowledgements/index` |
 
 A capability can appear in more than one branch, with each branch documenting its own layer. For example,

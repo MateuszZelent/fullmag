@@ -600,13 +600,14 @@ export function resolveNewProblemBlockingReasons(
 
   if (input.mustConfirmReplacement && !input.replaceConfirmed) {
     reasons.push({
-      detail: "Check the replacement confirmation box above before creating a new simulation.",
+      detail:
+        "Use the “Replace the active simulation and its unsaved project changes” checkbox before creating a new simulation.",
       id: "replace-confirmation",
       message: "Confirm replacing the active simulation to continue.",
       quickAction: {
         fieldId: "fm-new-problem-replace",
         kind: "focus-field",
-        label: "Go to confirmation",
+        label: "Go to replacement confirmation",
       },
       severity: "warning",
     });

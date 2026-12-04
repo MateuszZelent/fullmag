@@ -27,6 +27,7 @@ import {
   MODEL_REALIZED_REGIONS_PATH,
   MODEL_REGION_DIAGNOSTICS_PATH,
   MODEL_SCENE_PATH,
+  SESSION_CURRENT_PATH,
   VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
 import {
@@ -1000,6 +1001,70 @@ describe("geometry lifecycle resources", () => {
       ).status,
     ).toBe("loading");
     expect(runtimeStore.stats().entryCount).toBe(runtimeEntryCount + 3);
+    unsubscribe();
+  });
+
+  it("publishes the material revision with a retained prior-session scene prefix", async () => {
+    const resources = new ResourceInvalidationController(
+      new EventBus<KernelEventMap>(),
+    );
+    const runtimeStore = new ResourceRuntimeStore<SceneResource>();
+    const oldSessionScopeKey =
+      "session=session-old&epoch=session-old%401&request_scope_epoch=api%3A1";
+    const newSessionScopeKey =
+      "session=session-new&epoch=session-new%401&request_scope_epoch=api%3A2";
+    const oldSceneResourceKey = `${oldSessionScopeKey}|${MODEL_SCENE_PATH}`;
+    const newSceneResourceKey = `${newSessionScopeKey}|${MODEL_SCENE_PATH}`;
+    const clientScope = "scene-cache-client";
+    const runtimeResourceKey = resourceRuntimeKeyForClientScope(
+      newSceneResourceKey,
+      clientScope,
+    );
+    const unsubscribe = runtimeStore.subscribe(runtimeResourceKey, () => {});
+
+    resources.invalidate(oldSceneResourceKey, 10);
+    resources.invalidatePrefix(MODEL_SCENE_PATH, 10);
+    resources.invalidatePrefix(SESSION_CURRENT_PATH, "session:session-new");
+
+    const geometryScene = committedScene(1, "replacement-session-geometry");
+    const initialLoad = runtimeStore.ensureLoad({
+      externalRevision: resources.getRevision(newSceneResourceKey),
+      load: async () => geometryScene,
+      resourceKey: runtimeResourceKey,
+      resolveRevision: resolveSceneResourceRevision,
+    });
+    await initialLoad;
+    expect(runtimeStore.getSnapshot(runtimeResourceKey).data?.revision).toBe(1);
+
+    publishCommittedSceneResource(
+      resources,
+      geometryScene,
+      1,
+      runtimeStore,
+      true,
+      newSessionScopeKey,
+      clientScope,
+    );
+    expect(runtimeStore.getSnapshot(runtimeResourceKey).data?.revision).toBe(1);
+
+    const materialScene = committedScene(2, "replacement-session-material");
+    publishCommittedSceneResource(
+      resources,
+      materialScene,
+      2,
+      runtimeStore,
+      true,
+      newSessionScopeKey,
+      clientScope,
+    );
+
+    expect(runtimeStore.getSnapshot(runtimeResourceKey)).toMatchObject({
+      data: materialScene,
+      revision: 2,
+      settledExternalRevision: 2,
+      status: "ready",
+    });
+    expect(resources.getRevision(newSceneResourceKey)).toBe(2);
     unsubscribe();
   });
 

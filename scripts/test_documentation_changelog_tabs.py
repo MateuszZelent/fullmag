@@ -26,11 +26,12 @@ def _git(root: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _write_commit(root: Path, path: str, message: str) -> str:
-    target = root / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(message, encoding="utf-8")
-    _git(root, "add", path)
+def _write_commit(root: Path, message: str, *paths: str) -> str:
+    for path in paths:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(message, encoding="utf-8")
+    _git(root, "add", "--", *paths)
     _git(root, "commit", "-m", message)
     return _git(root, "rev-parse", "HEAD")
 
@@ -52,7 +53,8 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
             "documentation-changelog-tabs",
         ):
             self.assertIn(required, extension)
-    def test_all_history_includes_non_docs_merge_markdown_and_empty_commit(self) -> None:
+
+    def test_all_history_and_documentation_scopes(self) -> None:
         sys.path.insert(0, str(EXTENSION.parent))
         try:
             changelog = importlib.import_module("documentation_changelog")
@@ -60,30 +62,34 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
             sys.path.pop(0)
         with TemporaryDirectory() as temporary:
             repo = Path(temporary)
-            _git(repo, "init", "-b", "master")
+            _git(repo, "init", "-b", "master", "--template=")
             _git(repo, "config", "user.name", "Changelog test")
             _git(repo, "config", "user.email", "changelog@example.invalid")
-            docs_sha = _write_commit(repo, "public_docs/site/index.md", "docs: initial")
+            docs_sha = _write_commit(repo, "docs: initial", "public_docs/site/index.md")
             _git(repo, "switch", "-c", "topic")
-            topic_sha = _write_commit(repo, "src/solver.rs", "feat: solver")
+            topic_sha = _write_commit(repo, "feat: solver", "src/solver.rs")
             _git(repo, "switch", "master")
             _git(repo, "merge", "--no-ff", "topic", "-m", "Merge solver PR")
             merge_sha = _git(repo, "rev-parse", "HEAD")
-            notes_sha = _write_commit(repo, "docs/notes.md", "docs: repository notes")
+            code_sha = _write_commit(repo, "fix: solver", "src/solver.rs")
+            mixed_sha = _write_commit(
+                repo, "feat: document solver option", "src/solver.rs", "public_docs/site/index.md"
+            )
+            notes_sha = _write_commit(repo, "docs: repository notes", "docs/notes.md")
             _git(repo, "commit", "--allow-empty", "-m", "chore: release marker")
             head_sha = _git(repo, "rev-parse", "HEAD")
 
             all_entries = changelog._documentation_commits(str(repo), 10, ())
             self.assertEqual(
                 [entry.sha for entry in all_entries],
-                [head_sha, notes_sha, merge_sha, docs_sha],
+                [head_sha, notes_sha, mixed_sha, code_sha, merge_sha, docs_sha],
             )
             self.assertNotIn(topic_sha, [entry.sha for entry in all_entries])
 
             docs_entries = changelog._documentation_commits(
                 str(repo), 10, ("public_docs/site",)
             )
-            self.assertEqual([entry.sha for entry in docs_entries], [docs_sha])
+            self.assertEqual([entry.sha for entry in docs_entries], [mixed_sha, docs_sha])
 
             from sphinx.cmd.build import build_main
 
@@ -111,6 +117,8 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
             self.assertIn(f"/commit/{head_sha}", html)
             self.assertIn(f"/commit/{merge_sha}", html)
             self.assertIn(f"/commit/{notes_sha}", html)
+            self.assertIn(f"/commit/{code_sha}", html)
+            self.assertIn(f"/commit/{mixed_sha}", html)
             self.assertNotIn("docs/notes.md", html)
 
     def test_workflow_builds_after_every_default_branch_push(self) -> None:

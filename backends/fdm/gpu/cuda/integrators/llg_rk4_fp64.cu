@@ -181,6 +181,7 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             ctx, ctx.m, evaluation_time,
             ctx.gpu_transport_active_attempt_id, stage_id)) return false;
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, rhs_out)) return false;
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, rhs_out, nullptr)) return false;
     if (poll_interrupt(ctx)) {
         abort_step_after_interrupt(ctx, false);
         return false;
@@ -236,6 +237,10 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
             if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + 0.5 * dt, false, nullptr)) return;
         } else {
+            if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_cell_dm_dt, nullptr)) return;
+                ws->has_dm_dt = true;
+            }
             if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, step_start_time, 0.5 * dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, nullptr) ||
@@ -282,6 +287,10 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
             if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
         } else {
+            if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k3, ws->d_cell_dm_dt, nullptr)) return;
+                ws->has_dm_dt = true;
+            }
             if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, step_start_time + 0.5 * dt, 0.5 * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, nullptr) ||
@@ -402,6 +411,7 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         ctx.alpha_field, ctx.gamma);
     fullmag_fdm_note_llg_rhs_torque_device_launch(ctx, "RK4 fp64 LLG RHS launch");
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.k1)) return;
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, ctx.k1, nullptr)) return;
     double max_dm_dt = reduce_max_norm_fp64(ctx, ctx.k1.x, ctx.k1.y, ctx.k1.z, ctx.cell_count);
 
     stats->step = ctx.pending_step_count;

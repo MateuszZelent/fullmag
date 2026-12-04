@@ -69,6 +69,38 @@ function formatCellTupleNm(
   return `${dx} × ${dy} × ${dz} nm`;
 }
 
+export function describeFdmCellSizeState(input: {
+  saved: boolean;
+  modified: boolean;
+  canAutoSave: boolean;
+  cellText?: string | null;
+}): { label: "Saved" | "Draft" | "Default" | "Not set"; summary: string } {
+  const value = input.cellText?.trim() || null;
+  if (input.modified) {
+    return {
+      label: "Draft",
+      summary: value
+        ? `${value} · Draft; Build Grid saves and applies this spacing.`
+        : "Draft cell spacing; Build Grid saves and applies it.",
+    };
+  }
+  if (input.saved) {
+    return {
+      label: "Saved",
+      summary: value ? `${value} · Saved in the scene.` : "Cell sizing saved in the scene.",
+    };
+  }
+  if (input.canAutoSave) {
+    return {
+      label: "Default",
+      summary: value
+        ? `${value} · Default; Build Grid saves and applies this spacing.`
+        : "Default cell spacing; Build Grid saves and applies it.",
+    };
+  }
+  return { label: "Not set", summary: "Set voxel spacing (Δx, Δy, Δz) in Mesh." };
+}
+
 function formatStageKindLabel(rawKind: string): string {
   const normalized = rawKind.trim().toLowerCase();
   switch (normalized) {
@@ -111,6 +143,7 @@ export interface FdmWorkflowEvaluation {
   step2CellSize: {
     saved: boolean;
     ready: boolean;
+    statusLabel: "Saved" | "Draft" | "Default" | "Not set";
     summary: string;
   };
   step3StudyStage: {
@@ -273,14 +306,13 @@ export function evaluateFdmMeshWorkflow(input: {
       ? effectiveShape.join(" × ")
       : null;
 
-  const step2Summary = step2Ready
-    ? [cellText, shapePreviewText].filter(Boolean).join(" · ") ||
-      "Cell sizing saved"
-    : input.cellSizeModified && cellText
-      ? `${[cellText, shapePreviewText].filter(Boolean).join(" · ")} (unsaved edit)`
-      : input.canAutoSaveCellSize && cellText
-        ? `${[cellText, shapePreviewText].filter(Boolean).join(" · ")} (saved on build)`
-        : "Set voxel spacing (Δx, Δy, Δz) in Mesh.";
+  const cellSizingState = describeFdmCellSizeState({
+    canAutoSave: input.canAutoSaveCellSize === true,
+    cellText: [cellText, shapePreviewText].filter(Boolean).join(" · ") || null,
+    modified: input.cellSizeModified === true,
+    saved: step2Saved && !input.cellSizeModified,
+  });
+  const step2Summary = cellSizingState.summary;
 
   // Step 3: Study Stage
   const stageSource = readStudyStageSource(studyRec);
@@ -367,6 +399,7 @@ export function evaluateFdmMeshWorkflow(input: {
     step2CellSize: {
       ready: step2Ready,
       saved: step2Saved,
+      statusLabel: cellSizingState.label,
       summary: step2Summary,
     },
     step3StudyStage: {
@@ -785,13 +818,7 @@ export function FdmMeshWorkflowCard({
                           : "warning"
                   }
                 >
-                  {workflow.step2CellSize.ready
-                    ? "Saved"
-                    : cellSizeModified
-                      ? "Edited"
-                      : canAutoSaveCellSize
-                        ? "Auto-saves"
-                        : "Not set"}
+                  {workflow.step2CellSize.statusLabel}
                 </Badge>
               </div>
               <p className="fm-mesh-guide__quest-summary">

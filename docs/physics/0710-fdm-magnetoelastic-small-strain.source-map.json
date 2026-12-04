@@ -73,6 +73,18 @@
         "source-fdm-cpu-hpc-imex-z-avx512",
         "source-fdm-cpu-hpc-workspace"
       ]
+    },
+    {
+      "id": "eq-fdm-mixed-up-saddle",
+      "symbols": ["u_f", "V_c", "lambda_split_c", "alpha_p_fdm", "C_pp_fdm", "Omega_c", "nu_barnett"],
+      "sources": [
+        "source-fdm-quasistatic-rbm",
+        "source-fdm-gpu-cudss",
+        "source-fdm-cpu-hpc-mkl-pardiso",
+        "source-g9-barnett-fdm",
+        "source-g10-shape-fdm",
+        "source-g11-mixed-fdm"
+      ]
     }
   ],
   "symbols": [
@@ -92,7 +104,12 @@
     {"id": "T_z", "latex": "$\\mathbf{T}_z$", "meaning": "column scalar tridiagonal Thomas operator", "si_unit": "$\\mathrm{kg}$"},
     {"id": "dt_imex_hyp", "latex": "$\\Delta t_{\\text{IMEX-}z}^{\\text{hyp}}$", "meaning": "horizontal hyperbolic CFL limit for IMEX-$z$", "si_unit": "$\\mathrm{s}$"},
     {"id": "V_c", "latex": "$V_c$", "meaning": "FDM cell volume $\\Delta x \\Delta y \\Delta z$", "si_unit": "$\\mathrm{m^3}$"},
-    {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"}
+    {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"},
+    {"id": "Omega_c", "latex": "$\\boldsymbol{\\Omega}_c$", "meaning": "cell-averaged lattice angular velocity $\\mathcal{I}_{c\\leftarrow e}(\\frac{1}{2}\\nabla_h\\times\\mathbf{v})$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "nu_barnett", "latex": "$\\nu_{\\text{Barnett},c}$", "meaning": "rotational Gilbert kinematic viscosity $\\frac{\\alpha\\mu_0 M_{s,c}}{4\\rho_c\\gamma_0}$", "si_unit": "$\\mathrm{m^2\\,s^{-1}}$"},
+    {"id": "lambda_split_c", "latex": "$\\lambda_{\\text{split},c}$", "meaning": "volumetric bulk split modulus extracted into mixed pressure", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "alpha_p_fdm", "latex": "$\\alpha_p$", "meaning": "diagonal congruence pressure scaling factor $\\mu_{\\text{ref}}/h_{\\text{ref}}$", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
     {
@@ -310,6 +327,24 @@
       "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
       "symbol": "execute_native_hpc_fdm",
       "responsibility": "Explicit ADR-0032 fdm_cpu_native_hpc runner realization (strictly separate from reference.rs), recording resolved_realization/resolved_linear_solver provenance, enforcing fail-closed capability guards and P0.1 save-list invariance, and executing single-grid/multilayer/MPI workloads (FDM CPU HPC)."
+    },
+    {
+      "id": "source-g9-barnett-fdm",
+      "path": "examples/validation/magnetoelastic_g9_barnett_edh.py",
+      "symbol": "run_g9",
+      "responsibility": "Gate G9 Barnett/EdH validation across FDM and FEM CPU/GPU lanes."
+    },
+    {
+      "id": "source-g10-shape-fdm",
+      "path": "examples/validation/magnetoelastic_g10_shape_rotation.py",
+      "symbol": "run_g10",
+      "responsibility": "Gate G10 Nanson shape-rotation validation across FDM and FEM CPU/GPU lanes."
+    },
+    {
+      "id": "source-g11-mixed-fdm",
+      "path": "examples/validation/magnetoelastic_g11_taylor_hood.py",
+      "symbol": "run_g11",
+      "responsibility": "Gate G11 near-incompressible mixed u-p (FDM) and Taylor-Hood P2/P1 (FEM) validation."
     }
   ],
   "public_api": {
@@ -321,7 +356,7 @@
         "si_unit": "$1$",
         "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
         "meaning": "mechanical execution mode for the FDM run stage",
-        "backend_support": "FDM CPU/GPU (planned v2)",
+        "backend_support": "FDM CPU/GPU (validated)",
         "problem_ir": "FdmPlanIR.elastodynamics.mode"
       },
       {
@@ -331,7 +366,7 @@
         "si_unit": "$1$",
         "validation": "auto, verlet, imex_z, or implicit_hht",
         "meaning": "FDM elastodynamics time-integration scheme",
-        "backend_support": "FDM CPU/GPU (planned v2)",
+        "backend_support": "FDM CPU/GPU (validated)",
         "problem_ir": "FdmPlanIR.elastodynamics.mode"
       },
       {
@@ -341,7 +376,7 @@
         "si_unit": "$1$",
         "validation": "auto, direct, or iterative",
         "meaning": "requested mechanical linear solver policy for quasistatic/implicit FDM",
-        "backend_support": "FDM CPU/GPU (planned v2)",
+        "backend_support": "FDM CPU/GPU (validated)",
         "problem_ir": "FdmPlanIR.elastodynamics.requested_linear_solver"
       },
       {
@@ -351,7 +386,7 @@
         "si_unit": "$1$",
         "validation": "finite elastic_rtol > 0",
         "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
-        "backend_support": "FDM CPU/GPU (planned v2)",
+        "backend_support": "FDM CPU/GPU (validated)",
         "problem_ir": "studies[].relax.elastic_rtol"
       }
     ]

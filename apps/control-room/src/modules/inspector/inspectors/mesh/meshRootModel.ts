@@ -34,6 +34,39 @@ import {
   snapSevenSmooth,
 } from "./meshShared";
 
+function positiveIntegerTuple(value: unknown): [number, number, number] | null {
+  if (!Array.isArray(value) || value.length < 3) return null;
+  const x = asNumber(value[0]);
+  const y = asNumber(value[1]);
+  const z = asNumber(value[2]);
+  const tuple = [x, y, z] as const;
+  if (tuple.some((component) => component === null || component <= 0 || !Number.isInteger(component))) {
+    return null;
+  }
+  return [x!, y!, z!];
+}
+
+function hasFdmObjectGrid(fdm: Record<string, unknown> | null): boolean {
+  return [fdm?.per_object_grid, fdm?.per_magnet].some((value) => {
+    const grids = asRecord(value);
+    return grids !== null && Object.keys(grids).length > 0;
+  });
+}
+
+export function inactiveFdmSizingDraftPatch(
+  nextMode: MeshRootDraft["sizingMode"],
+  baseline: MeshRootDraft,
+): Partial<MeshRootDraft> {
+  return nextMode === "cell_size"
+    ? {
+        fftSmoothSnap: baseline.fftSmoothSnap,
+        gridCountX: baseline.gridCountX,
+        gridCountY: baseline.gridCountY,
+        gridCountZ: baseline.gridCountZ,
+      }
+    : { cellSizeM: baseline.cellSizeM };
+}
+
 export interface MeshRootDraft {
   lane: "fdm" | "fem";
   zStackMode: "single_3d" | "multilayer";
@@ -80,15 +113,22 @@ export function buildMeshRootBaseline(input: {
     : [];
   const spacing = grid?.spacing ?? [4e-9, 4e-9, 2e-9];
   const shape = grid?.shape ?? [128, 64, 1];
-  const commonCells = Array.isArray(demagRec?.common_cells)
-    ? (demagRec.common_cells as unknown[]).map(asNumber)
-    : Array.isArray(demagRec?.common_cells_xy)
-      ? [
-          asNumber((demagRec.common_cells_xy as unknown[])[0]),
-          asNumber((demagRec.common_cells_xy as unknown[])[1]),
-          1,
-        ]
-      : [];
+  const authoredGridShape = positiveIntegerTuple(fdmRec?.grid_shape);
+  const hasAuthoredCell = authoredCell.length >= 3 &&
+    authoredCell.slice(0, 3).every((component) => component !== null && component > 0);
+  const hasObjectGrid = hasFdmObjectGrid(fdmRec);
+  // Legacy UI count requests were stored in demag.common_cells only when no
+  // canonical spacing or per-magnet spacing existed. Preserve real FFT counts.
+  const legacyCommonCells = !hasAuthoredCell && !hasObjectGrid
+    ? positiveIntegerTuple(
+        Array.isArray(demagRec?.common_cells)
+          ? demagRec.common_cells
+          : Array.isArray(demagRec?.common_cells_xy)
+            ? [...demagRec.common_cells_xy.slice(0, 2), 1]
+            : null,
+      )
+    : null;
+  const commonCells = authoredGridShape ?? legacyCommonCells ?? [];
 
   const sharedCfg =
     asRecord(sharedPolicyData?.config) ??
@@ -199,7 +239,10 @@ export function buildMeshRootBaseline(input: {
       2,
     optimizeMethod,
     optimizeQuality,
-    sizingMode: commonCells[0] && !authoredCell[0] ? "cell_count" : "cell_size",
+    sizingMode:
+      authoredGridShape || (legacyCommonCells && !authoredCell[0])
+        ? "cell_count"
+        : "cell_size",
     zStackMode: isMultilayer ? "multilayer" : "single_3d",
   };
 }
@@ -212,10 +255,14 @@ export function hasAuthoredSceneFdmSizing(sceneData: unknown): boolean {
     Array.isArray(fdmRec?.default_cell) &&
     fdmRec.default_cell.length >= 3 &&
     fdmRec.default_cell.every((v) => (asNumber(v) ?? 0) > 0);
-  const hasCount =
-    (Array.isArray(demagRec?.common_cells) && demagRec.common_cells.length >= 3) ||
-    (Array.isArray(demagRec?.common_cells_xy) && demagRec.common_cells_xy.length >= 2);
-  return hasCell || hasCount;
+  const hasObjectGrid = hasFdmObjectGrid(fdmRec);
+  const hasLegacyCount = !hasCell && !hasObjectGrid && (
+    positiveIntegerTuple(demagRec?.common_cells) !== null ||
+    (Array.isArray(demagRec?.common_cells_xy) &&
+      positiveIntegerTuple([...demagRec.common_cells_xy.slice(0, 2), 1]) !== null)
+  );
+  const hasCount = positiveIntegerTuple(fdmRec?.grid_shape) !== null || hasLegacyCount;
+  return hasCell || hasObjectGrid || hasCount;
 }
 
 export function resolveEffectiveFdmGridShape(
@@ -246,17 +293,16 @@ export function isMeshRootFdmDraftModified(
   draft: MeshRootDraft,
   base: MeshRootDraft,
 ): boolean {
-  return (
-    draft.sizingMode !== base.sizingMode ||
-    draft.zStackMode !== base.zStackMode ||
-    draft.fftSmoothSnap !== base.fftSmoothSnap ||
-    draft.gridCountX !== base.gridCountX ||
-    draft.gridCountY !== base.gridCountY ||
-    draft.gridCountZ !== base.gridCountZ ||
-    draft.cellSizeM[0] !== base.cellSizeM[0] ||
-    draft.cellSizeM[1] !== base.cellSizeM[1] ||
-    draft.cellSizeM[2] !== base.cellSizeM[2]
-  );
+  const sizingModified =
+    draft.sizingMode === "cell_count"
+      ? draft.fftSmoothSnap !== base.fftSmoothSnap ||
+        draft.gridCountX !== base.gridCountX ||
+        draft.gridCountY !== base.gridCountY ||
+        draft.gridCountZ !== base.gridCountZ
+      : draft.cellSizeM[0] !== base.cellSizeM[0] ||
+        draft.cellSizeM[1] !== base.cellSizeM[1] ||
+        draft.cellSizeM[2] !== base.cellSizeM[2];
+  return draft.sizingMode !== base.sizingMode || draft.zStackMode !== base.zStackMode || sizingModified;
 }
 
 export async function persistMeshRootFdmPolicy(input: {
@@ -279,6 +325,15 @@ export async function persistMeshRootFdmPolicy(input: {
   const studyRec = asRecord(asRecord(sceneData)?.study);
   const existingFdm = asRecord(studyRec?.fdm) ?? {};
   const existingDemag = asRecord(existingFdm.demag) ?? {};
+  const hasExistingDefaultCell = Array.isArray(existingFdm.default_cell) &&
+    existingFdm.default_cell.length >= 3 &&
+    existingFdm.default_cell.every((value) => (asNumber(value) ?? 0) > 0);
+  const hasExistingObjectGrid = hasFdmObjectGrid(existingFdm);
+  const hasLegacyUiCellCount =
+    existingFdm.grid_shape == null && !hasExistingDefaultCell && !hasExistingObjectGrid &&
+    (positiveIntegerTuple(existingDemag.common_cells) !== null ||
+      (Array.isArray(existingDemag.common_cells_xy) &&
+        positiveIntegerTuple([...existingDemag.common_cells_xy.slice(0, 2), 1]) !== null));
   const demagStrategy =
     draft.zStackMode === "multilayer" ? "multilayer_convolution" : "single_grid";
   const demagMode = draft.zStackMode === "multilayer" ? "two_d_stack" : "three_d";
@@ -286,16 +341,12 @@ export async function persistMeshRootFdmPolicy(input: {
   const fdmPatch: JsonObject = {
     ...(existingFdm as JsonObject),
     default_cell: draft.sizingMode === "cell_size" ? [...draft.cellSizeM] : null,
+    grid_shape: draft.sizingMode === "cell_count" ? [nx, ny, nz] : null,
     demag: {
       ...(existingDemag as JsonObject),
-      common_cells:
-        draft.sizingMode === "cell_count" && draft.zStackMode !== "multilayer"
-          ? [nx, ny, nz]
-          : null,
-      common_cells_xy:
-        draft.sizingMode === "cell_count" && draft.zStackMode === "multilayer"
-          ? [nx, ny]
-          : null,
+      ...(hasLegacyUiCellCount
+        ? { common_cells: null, common_cells_xy: null }
+        : {}),
       explain: draft.fftSmoothSnap,
       mode: demagMode,
       strategy: demagStrategy,

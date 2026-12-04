@@ -80,6 +80,15 @@ struct DeviceMelMaterial {
     double eta21[21]{}; // lab Kelvin-Voigt + stiffness-proportional Rayleigh viscosity, Pa s
     bool viscous_stress = false;
     double rho = 0.0;
+    // v2.1 magnetoelastic pillars:
+    uint32_t include_barnett = 0u;
+    uint32_t include_shape_rotation = 0u;
+    uint32_t use_taylor_hood = 0u;
+    double gamma0 = 0.0;
+    double alpha = 0.0;
+    double shape_normal[3]{0.0, 0.0, 1.0};
+    double lambda_split = 0.0;
+    double C_red21[21]{}; // reduced lab stiffness C_red = C - lambda_split * m_tr m_tr^T for Taylor-Hood
 };
 
 /// Compact POD temporal waveform descriptor on GPU for pre-assembled spatial drive basis vectors.
@@ -134,6 +143,9 @@ struct MelQuadratureView {
     double *d_parent_inv_mu0_ms_w = nullptr;
     DeviceMelMaterial *d_materials = nullptr;
     DeviceMelAnisotropy *d_q_anisotropy = nullptr;
+    // Optional non-owning per-parent-node spatial magnetic fields (nullptr => uniform material value)
+    const double *d_alpha_node = nullptr;
+    const double *d_ms_node = nullptr;
 };
 
 struct MechDeviceCsrTriple : MelQuadratureView {
@@ -232,6 +244,10 @@ struct MechanicalProjectionView {
     double *d_out_eden_kin = nullptr;
     double *d_out_omega3 = nullptr;
     double *d_out_sigma_rot3 = nullptr;
+    // v2.1 snapshot fields (field_kind 9/10/11):
+    double *d_out_pressure = nullptr;
+    double *d_out_omega_lat_dot3 = nullptr;
+    double *d_out_sigma_edh3 = nullptr;
 
 };
 
@@ -303,6 +319,17 @@ struct FemGpuMechanicsRuntime {
     int n_mech_vertices = 0;
     int n_mech_scalar_dofs = 0;
     int n_vdofs = 0;
+    int n_p_dofs = 0;
+
+    // v2.1 physics flags, scaling, and state metadata
+    bool has_barnett = false;
+    bool has_shape_rotation = false;
+    bool use_taylor_hood = false;
+    double alpha_p_scale = 1.0;
+    double rho_ref_kg_m3 = 0.0;
+    double max_pressure_residual_rel = 0.0;
+    bool barnett_t0_initialized = false;
+    bool snap_barnett_t0_initialized = false;
 
     // Host-side bijections & metadata (for airbox export & setup)
     std::vector<uint32_t> mech_vertex_to_parent;
@@ -354,6 +381,28 @@ struct FemGpuMechanicsRuntime {
     double *d_ga_u_trial = nullptr;
     double *d_ga_v_trial = nullptr;
     double *d_ga_f_tot = nullptr;
+
+    // v2.1 pre-allocated Barnett / EdH GPU buffers (ZERO hot-loop malloc!)
+    double *d_parent_omega_lat = nullptr;    // [3 * n_parent_nodes] SoA [ox.., oy.., oz..]
+    double *d_parent_omega_weight = nullptr; // [n_parent_nodes]
+    double *d_dm_dt_parent = nullptr;        // [3 * n_parent_nodes] SoA [dmx.., dmy.., dmz..]
+    double *d_v_stage_override = nullptr;    // [n_vdofs]
+    int *d_barnett_pcg_status = nullptr;     // [2] device status for step-0 consistent-mass PCG
+
+    // v2.1 pre-allocated Taylor-Hood [H1(P2)]^3 x H1(P1^cont) GPU buffers (ZERO hot-loop malloc!)
+    double *d_p = nullptr;                   // [n_p_dofs]
+    double *d_p_prev = nullptr;              // [n_p_dofs]
+    double *d_p_snap = nullptr;              // [n_p_dofs]
+    double *d_p_prev_snap = nullptr;         // [n_p_dofs]
+    double *d_p_trial = nullptr;             // [n_p_dofs]
+    double *d_pd_p0 = nullptr;               // [n_p_dofs]
+    double *d_pd_p_trial = nullptr;          // [n_p_dofs]
+    double *d_pd_rp0 = nullptr;              // [n_p_dofs] reference pressure residual B*u0 - C_pp*p0
+    double *d_p_tmp1 = nullptr;              // [n_p_dofs]
+    double *d_p_tmp2 = nullptr;              // [n_p_dofs]
+    double *d_mixed_rhs = nullptr;           // [n_vdofs + n_p_dofs]
+    double *d_mixed_sol = nullptr;           // [n_vdofs + n_p_dofs]
+    double *d_max_pressure_res_rel = nullptr;// [1] device scalar max relative pressure residual
 
     // Transactional pre-step snapshot buffers on GPU (D2D copy ONLY!)
     double *d_snap_u = nullptr;
@@ -415,6 +464,22 @@ struct FemGpuMechanicsRuntime {
     double *d_zero = nullptr;
     double *d_scalar_tmp = nullptr; // 8 doubles on device
     double *h_scalar_pinned = nullptr; // 8 pinned host doubles for control-scalar readbacks
+
+    // v2.1 Taylor-Hood GPU CSR & cuSPARSE operators for B (N_p x N_u) and C_pp (N_p x N_p)
+    int b_pu_nnz = 0;
+    int *d_B_offsets = nullptr;
+    int *d_B_columns = nullptr;
+    double *d_B_val = nullptr;
+    int c_pp_nnz = 0;
+    int *d_Cpp_offsets = nullptr;
+    int *d_Cpp_columns = nullptr;
+    double *d_Cpp_val = nullptr;
+    cusparseSpMatDescr_t spmv_B = nullptr;
+    cusparseSpMatDescr_t spmv_Cpp = nullptr;
+    cusparseDnVecDescr_t spmv_vec_p_in = nullptr;
+    cusparseDnVecDescr_t spmv_vec_p_out = nullptr;
+    void *d_th_spmv_buf = nullptr;
+    size_t th_spmv_buf_bytes = 0;
 #endif
 
     // Core GPU subsystems
@@ -459,6 +524,7 @@ struct FemGpuMechanicsRuntime {
 
 #if FULLMAG_HAS_CUDA_RUNTIME
 bool gpu_mechanics_is_active(const Context &ctx) noexcept;
+bool gpu_mechanics_has_barnett_direct_torque(const Context &ctx) noexcept;
 uint64_t gpu_mechanics_required_operator_mask(const Context &ctx) noexcept;
 uint64_t gpu_mechanics_config_signature(const Context &ctx) noexcept;
 
@@ -468,6 +534,23 @@ bool configure_gpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext,
+    std::string &error,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr);
+
+bool query_gpu_mechanics_v21_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v21_telemetry_v1 &out,
+    std::string &error);
+
+/// Evaluate inertial lab-frame direct Barnett LLG torque (v2.1 Pillar 1) on GPU:
+///   tau_Barnett = (1/(1+alpha^2)) * [alpha * m x (m x Omega) - alpha^2 * (m x Omega)]
+/// where Omega = 0.5 * curl(v_stage). No-op when Barnett is disabled or in quasistatics.
+bool evaluate_gpu_mechanics_barnett_direct_torque(
+    Context &ctx,
+    const FemGpuComponentField &m_field,
+    FemGpuComponentField &rhs_io,
+    double evaluation_time_s,
+    cudaStream_t stream,
     std::string &error);
 
 /// Evaluate GPU magnetoelastic field H_mel(m, u(evaluation_time_s)) and energy E_mel directly on GPU!
@@ -491,7 +574,10 @@ bool advance_gpu_mechanics_elastodynamics(
     double t_n_s,
     double dt_s,
     bool &out_used_frozen_pcg,
-    std::string &error);
+    std::string &error,
+    const FemGpuComponentField *dm_dt_next_opt = nullptr,
+    const FemGpuComponentField *m_prev_opt = nullptr,
+    const FemGpuComponentField *dm_dt_prev_opt = nullptr);
 
 /// Smooth cubic-Hermite stiffness filter phi_stiff(dt / dt_CFL) from spec 04 line 549.
 double gpu_mechanics_stiffness_filter(double dt_s, double dt_cfl_s) noexcept;
@@ -578,13 +664,22 @@ bool run_fem_gpu_mechanics_probe_json(
     std::string &error);
 #else
 inline bool gpu_mechanics_is_active(const Context &) noexcept { return false; }
+inline bool gpu_mechanics_has_barnett_direct_torque(const Context &) noexcept { return false; }
 inline uint64_t gpu_mechanics_required_operator_mask(const Context &) noexcept { return 0ull; }
 inline uint64_t gpu_mechanics_config_signature(const Context &) noexcept { return 0ull; }
 inline void destroy_gpu_mechanics_runtime(Context &) noexcept {}
 inline bool configure_gpu_mechanics_from_abi(
-    Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *, std::string &error) {
+    Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *,
+    std::string &error, const fullmag_fem_mechanics_v21_ext_v1 * = nullptr) {
     error = "FEM GPU mechanics requires CUDA runtime build";
     return false;
+}
+inline bool query_gpu_mechanics_v21_telemetry(
+    const Context &, fullmag_fem_mechanics_v21_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v21_telemetry_v1));
+    return true;
 }
 inline bool restore_gpu_mechanics_snapshot(Context &, std::string &) { return true; }
 inline bool query_gpu_mechanics_energies(Context &, fullmag_fem_mechanics_energies_v1 &out, std::string &) {
@@ -816,6 +911,17 @@ void launch_hermite_interpolate_u_kernel(
     double *d_u_out,
     cudaStream_t stream);
 
+void launch_hermite_interpolate_v_kernel(
+    int n_vdofs,
+    double s, // normalized [0, 1]
+    double dt_s,
+    const double *d_u0,
+    const double *d_v0,
+    const double *d_u1,
+    const double *d_v1,
+    double *d_v_out,
+    cudaStream_t stream);
+
 void launch_axpy_combine3_kernel(
     int n,
     double a,
@@ -827,6 +933,60 @@ void launch_axpy_combine3_kernel(
     double *d_out,
     cudaStream_t stream);
 
+void launch_eval_barnett_omega_lat_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_v_mech,
+    double *d_parent_omega_soa,
+    double *d_parent_weight,
+    cudaStream_t stream);
+
+void launch_add_barnett_direct_torque_kernel(
+    int n_nodes,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_parent_omega_soa,
+    const double *d_alpha_node,
+    double uniform_alpha,
+    const uint8_t *d_active_mask,
+    const uint8_t *d_frozen_mask,
+    double *d_rhs_x,
+    double *d_rhs_y,
+    double *d_rhs_z,
+    cudaStream_t stream);
+
+void launch_accumulate_barnett_edh_rhs_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_dm_dt_x,
+    const double *d_dm_dt_y,
+    const double *d_dm_dt_z,
+    const double *d_v_opt,
+    bool full_drag_in_lhs_damping,
+    double *d_force_io,
+    cudaStream_t stream);
+
+void launch_compute_dm_dt_fd_perp_kernel(
+    int n_nodes,
+    double inv_dt_s,
+    const double *d_m_prev_x,
+    const double *d_m_prev_y,
+    const double *d_m_prev_z,
+    const double *d_m_next_x,
+    const double *d_m_next_y,
+    const double *d_m_next_z,
+    double *d_dm_dt_soa,
+    cudaStream_t stream);
+
+void launch_update_max_pressure_residual_kernel(
+    const double *d_num_norm,
+    const double *d_bu_norm,
+    const double *d_cp_norm,
+    double *d_max_rel_io,
+    cudaStream_t stream);
+
 void launch_reconstruct_mechanical_fields_kernel(
     const DeviceFieldReconData &recon,
     const MelQuadratureView &quadrature,
@@ -835,7 +995,12 @@ void launch_reconstruct_mechanical_fields_kernel(
     const double *d_mz,
     const double *d_u,
     const double *d_v,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const double *d_p_opt = nullptr,
+    const double *d_dm_dt_x_opt = nullptr,
+    const double *d_dm_dt_y_opt = nullptr,
+    const double *d_dm_dt_z_opt = nullptr,
+    bool allow_barnett_edh = false);
 
 #endif // FULLMAG_HAS_CUDA_RUNTIME
 

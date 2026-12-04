@@ -336,7 +336,9 @@ inline void eval_cell_stress_at(
     bool need_rot,
     double out_sigma_norm[3],
     double out_anis_shear[3],
-    double out_mel_rot[3])
+    double out_mel_rot[3],
+    const double *dm_dt = nullptr,
+    bool eval_barnett = false)
 {
     out_sigma_norm[0] = out_sigma_norm[1] = out_sigma_norm[2] = 0.0;
     out_anis_shear[0] = out_anis_shear[1] = out_anis_shear[2] = 0.0;
@@ -425,6 +427,17 @@ inline void eval_cell_stress_at(
         }
     }
 
+    double sr_shape[3]{};
+    if (mat.include_shape_rotation && m_mech != nullptr) {
+        const double om_loc[3] = {om_yz, om_xz, om_xy};
+        double e_sh_dummy = 0.0, ss_shape[6]{};
+        eval_shape_rotation_cell_cpu(
+            mat, ws.magnetic_quadrature(), c, m_mech, e, om_loc, linear_hom,
+            e_sh_dummy, ss_shape, sr_shape);
+        for (int k = 0; k < 6; ++k) p_src[k] += ss_shape[k];
+        for (int k = 0; k < 3; ++k) out_mel_rot[k] += sr_shape[k];
+    }
+
     if (need_rot && mat.include_rotation && m_mech != nullptr) {
         const double om[3] = {om_yz, om_xz, om_xy};
         double sr[3]{};
@@ -433,10 +446,34 @@ inline void eval_cell_stress_at(
             const double om0[3] = {0.0, 0.0, 0.0};
             double sr0[3]{};
             magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech, om0, sr0);
-            for (int k = 0; k < 3; ++k) out_mel_rot[k] = sr[k] - sr0[k];
+            for (int k = 0; k < 3; ++k) out_mel_rot[k] += sr[k] - sr0[k];
         } else {
-            for (int k = 0; k < 3; ++k) out_mel_rot[k] = sr[k];
+            for (int k = 0; k < 3; ++k) out_mel_rot[k] += sr[k];
         }
+    }
+
+    if (eval_barnett && !linear_hom && mat.include_barnett && m_mech != nullptr && vx != nullptr) {
+        double dot_om_xy = 0.0, dot_om_yz = 0.0, dot_om_xz = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            double ep = 0.0, om = 0.0;
+            eval_edge_kin_at(ws, kEdgeXy, xy_ids[k], vx, vy, vz, nullptr, true, ep, &om);
+            dot_om_xy += 0.25 * om;
+        }
+        if (!ws.plane_stress_2d) {
+            const uint64_t yz_ids[4] = {e_yz(iy, iz), e_yz(iyp, iz), e_yz(iy, izp), e_yz(iyp, izp)};
+            const uint64_t xz_ids[4] = {e_xz(ix, iz), e_xz(ixp, iz), e_xz(ix, izp), e_xz(ixp, izp)};
+            for (int k = 0; k < 4; ++k) {
+                double ep = 0.0, om = 0.0;
+                eval_edge_kin_at(ws, kEdgeYz, yz_ids[k], vx, vy, vz, nullptr, true, ep, &om);
+                dot_om_yz += 0.25 * om;
+                eval_edge_kin_at(ws, kEdgeXz, xz_ids[k], vx, vy, vz, nullptr, true, ep, &om);
+                dot_om_xz += 0.25 * om;
+            }
+        }
+        const double om_lat[3] = {-dot_om_yz, +dot_om_xz, -dot_om_xy};
+        double sig_edh[3]{};
+        eval_barnett_edh_cell_cpu(mat, ws.magnetic_quadrature(), c, m_mech, dm_dt, om_lat, sig_edh);
+        for (int k = 0; k < 3; ++k) out_mel_rot[k] += sig_edh[k];
     }
 
     const double th = ws.theta_cell[c];
@@ -534,7 +571,8 @@ void eval_subdomain_region_forces(
     std::vector<double> &loc_mel_rot,
     std::vector<double> &fx_out,
     std::vector<double> &fy_out,
-    std::vector<double> &fz_out)
+    std::vector<double> &fz_out,
+    const double *dm_dt = nullptr)
 {
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
     const int32_t pad = 1; /* Exact 1-cell neighborhood around target faces */
@@ -563,7 +601,11 @@ void eval_subdomain_region_forces(
     const uint32_t loc_ny = static_cast<uint32_t>(std::max<int32_t>(sy1 - sy0, 0));
     if (loc_nx == 0u || loc_ny == 0u) return;
 
-    const bool need_rot = ws.include_rotation && (m_mech != nullptr);
+    const bool eval_barnett = ws.has_any_barnett &&
+                              (ws.mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) &&
+                              (m_mech != nullptr);
+    const bool need_rot = (ws.include_rotation || ws.has_any_shape_rotation || eval_barnett) &&
+                          (m_mech != nullptr);
     const bool has_cell_drv = !ws.drives.cell_entries.empty();
     const bool has_ghost_drv = !ws.drives.ghost_entries.empty();
     const double *g_edot_ptr = (use_visc && ghost_edot != nullptr && !ghost_edot->empty())
@@ -645,12 +687,12 @@ void eval_subdomain_region_forces(
                 eval_cell_stress_at(
                     ws, c,
                     ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
-                    use_visc ? ws.v.x.data() : nullptr,
-                    use_visc ? ws.v.y.data() : nullptr,
-                    use_visc ? ws.v.z.data() : nullptr,
+                    (use_visc || eval_barnett) ? ws.v.x.data() : nullptr,
+                    (use_visc || eval_barnett) ? ws.v.y.data() : nullptr,
+                    (use_visc || eval_barnett) ? ws.v.z.data() : nullptr,
                     ghost_eps.empty() ? nullptr : ghost_eps.data(),
                     g_edot_ptr, m_mech, use_visc, false, true, has_cell_drv, need_rot,
-                    sn, sh, sr);
+                    sn, sh, sr, dm_dt, eval_barnett);
                 loc_sigma_norm[3u * lc + 0u] = sn[0];
                 loc_sigma_norm[3u * lc + 1u] = sn[1];
                 loc_sigma_norm[3u * lc + 2u] = sn[2];
@@ -867,6 +909,11 @@ CpuHpcWorkspace clone_workspace_for_parity_oracle(const CpuHpcWorkspace &src) {
     dst.has_any_aniso_coupling = src.has_any_aniso_coupling;
     dst.has_omega_air = src.has_omega_air;
     dst.thermal_bath_active = src.thermal_bath_active;
+    dst.use_mixed_up_incompressible = src.use_mixed_up_incompressible;
+    dst.has_any_barnett = src.has_any_barnett;
+    dst.has_any_shape_rotation = src.has_any_shape_rotation;
+    dst.cell_pressure_valid = src.cell_pressure_valid;
+    dst.has_dm_dt_aos = src.has_dm_dt_aos;
     dst.temperature_k = src.temperature_k;
     dst.thermal_seed = src.thermal_seed;
     dst.dt_mech_s = src.dt_mech_s;
@@ -954,6 +1001,13 @@ CpuHpcWorkspace clone_workspace_for_parity_oracle(const CpuHpcWorkspace &src) {
     dst.m_mech_work = src.m_mech_work;
     dst.m_mech_stage_a = src.m_mech_stage_a;
     dst.m_mech_stage_b = src.m_mech_stage_b;
+    dst.cell_omega_lat = src.cell_omega_lat;
+    dst.cell_sigma_edh = src.cell_sigma_edh;
+    dst.cell_pressure = src.cell_pressure;
+    dst.dm_dt_aos = src.dm_dt_aos;
+    dst.dm_dt_stage_a = src.dm_dt_stage_a;
+    dst.dm_dt_stage_b = src.dm_dt_stage_b;
+    for (int f = 0; f < 3; ++f) dst.scratch_edge_v_omega[f] = src.scratch_edge_v_omega[f];
     dst.scratch_zero_x = src.scratch_zero_x;
     dst.scratch_zero_y = src.scratch_zero_y;
     dst.scratch_zero_z = src.scratch_zero_z;
@@ -1605,7 +1659,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
     const bool has_ghost_drv = !ws.drives.ghost_entries.empty();
     const double *cell_drv_ptr = has_cell_drv ? ws.cell_drive_stress.data() : nullptr;
     const double *static_stress = ws.static_cell_stress_voigt.empty() ? nullptr : ws.static_cell_stress_voigt.data();
-    const bool need_rot = ws.include_rotation && (m_mech_global != nullptr);
+    const bool need_rot = (ws.include_rotation || ws.has_any_shape_rotation) && (m_mech_global != nullptr);
     const bool is_coupled_ghost = ws.has_any_aniso_coupling || need_rot;
 
     auto exchange_ghost_slabs = [&](std::vector<double> &g_vec) {
@@ -1770,6 +1824,15 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
 
             if (need_rot) {
                 double sr_out[3] = {0.0, 0.0, 0.0};
+                if (mat.include_shape_rotation && m_mech_global != nullptr) {
+                    const double om[3] = {om_yz, om_xz, om_xy};
+                    double e_sh_dummy = 0.0, ss_sh[6]{}, sr_sh[3]{};
+                    eval_shape_rotation_cell_cpu(
+                        mat, ws.magnetic_quadrature(), c, m_mech_global, ev, om, !include_rhs,
+                        e_sh_dummy, ss_sh, sr_sh);
+                    for (int k = 0; k < 6; ++k) p_src[k] += ss_sh[k];
+                    for (int k = 0; k < 3; ++k) sr_out[k] += sr_sh[k];
+                }
                 if (mat.include_rotation) {
                     const double om[3] = {om_yz, om_xz, om_xy};
                     double sr[3]{};
@@ -1778,9 +1841,9 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
                         const double om0[3] = {0.0, 0.0, 0.0};
                         double sr0[3]{};
                         magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech_global, om0, sr0);
-                        for (int k = 0; k < 3; ++k) sr_out[k] = sr[k] - sr0[k];
+                        for (int k = 0; k < 3; ++k) sr_out[k] += sr[k] - sr0[k];
                     } else {
-                        for (int k = 0; k < 3; ++k) sr_out[k] = sr[k];
+                        for (int k = 0; k < 3; ++k) sr_out[k] += sr[k];
                     }
                 }
                 tc_rot[3u * ti + 0u] = sr_out[0];
@@ -1959,11 +2022,14 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     double t_start,
     double dt_sub,
     uint64_t &out_interior_cells,
-    std::string &err_out)
+    std::string &err_out,
+    const double *dm_dt_start_global,
+    const double *dm_dt_end_global)
 {
     out_interior_cells = 0;
 #if !defined(FULLMAG_FDM_HAS_MPI) || !FULLMAG_FDM_HAS_MPI
     (void)ws; (void)m_start_global; (void)m_end_global; (void)t_start; (void)dt_sub;
+    (void)dm_dt_start_global; (void)dm_dt_end_global;
     err_out = "MpiCartesianColumnHalo: built without OpenMPI support";
     return false;
 #else
@@ -2065,7 +2131,12 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     for (size_t i = 1; i < ws.materials.size(); ++i) {
         if (ws.materials[i].has_aniso_kv) { has_any_aniso_kv = true; break; }
     }
-    const bool has_rot_ghost = ws.include_rotation && (m_end_global != nullptr || m_start_global != nullptr);
+    const bool has_barnett_ghost =
+        ws.has_any_barnett && (ws.mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) &&
+        (m_end_global != nullptr || m_start_global != nullptr);
+    const bool has_rot_ghost =
+        (ws.include_rotation || ws.has_any_shape_rotation || has_barnett_ghost) &&
+        (m_end_global != nullptr || m_start_global != nullptr);
     const bool is_coupled_ghost =
         (ws.n_ghost > 0u) &&
         (ws.has_any_aniso_coupling || (ws.has_any_kv && has_any_aniso_kv) || has_rot_ghost);
@@ -2073,7 +2144,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
 
     /* Helper 3: True distributed ghost closure strictly on owned + 8-neighbor halo slabs!
      * ZERO full-grid Allreduce, ZERO workspace clone, ZERO heap/unordered_map allocations! */
-    auto solve_ghost_distributed = [&](const double *m_cur, double eval_time, bool use_visc_bdf,
+    auto solve_ghost_distributed = [&](const double *m_cur, const double *dm_dt_cur,
+                                       double eval_time, bool use_visc_bdf,
                                        bool commit_bdf2_hist, bool &has_g_edot_out) -> bool {
         has_g_edot_out = false;
         if (ws.n_ghost == 0u) return true;
@@ -2084,7 +2156,14 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
         const double alpha_dt = use_bdf ? ((bdf2 ? 1.5 : 1.0) / dt_sub) : 0.0;
         const bool has_cell_drv = !ws.drives.cell_entries.empty();
         const bool has_ghost_drv = !ws.drives.ghost_entries.empty();
-        const bool need_rot = ws.include_rotation && (m_cur != nullptr);
+        const bool eval_barnett = ws.has_any_barnett &&
+                                  (ws.mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) &&
+                                  (m_cur != nullptr);
+        const bool need_rot = (ws.include_rotation || ws.has_any_shape_rotation || eval_barnett) &&
+                              (m_cur != nullptr);
+        const double *dm_dt_eff = (dm_dt_cur != nullptr)
+            ? dm_dt_cur
+            : ((ws.has_dm_dt_aos && !ws.dm_dt_aos.empty()) ? ws.dm_dt_aos.data() : nullptr);
 
         if (ws.ghost_eps.size() != ws.n_ghost) ws.ghost_eps.assign(ws.n_ghost, 0.0);
 
@@ -2189,10 +2268,12 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     double sn[3]{}, sh[3]{}, sr[3]{};
                     eval_cell_stress_at(
                         ws, c, ux_in, uy_in, uz_in,
-                        use_bdf ? vx_in : nullptr, use_bdf ? vy_in : nullptr, use_bdf ? vz_in : nullptr,
+                        (use_bdf || (include_rhs && eval_barnett)) ? vx_in : nullptr,
+                        (use_bdf || (include_rhs && eval_barnett)) ? vy_in : nullptr,
+                        (use_bdf || (include_rhs && eval_barnett)) ? vz_in : nullptr,
                         gamma_full.data(), edot_ptr, m_cur,
                         use_bdf, !include_rhs, include_rhs, include_rhs && has_cell_drv, need_rot,
-                        sn, sh, sr);
+                        sn, sh, sr, dm_dt_eff, include_rhs && eval_barnett);
                     tc_anis[3u * ti + 0u] = sh[0];
                     tc_anis[3u * ti + 1u] = sh[1];
                     tc_anis[3u * ti + 2u] = sh[2];
@@ -2377,10 +2458,13 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     };
 
     /* Helper 4: Full distributed force evaluation with 100% overlap & collar-only post-wait! */
-    auto eval_forces_overlapped = [&](const double *m_cur, double eval_time,
+    auto eval_forces_overlapped = [&](const double *m_cur, const double *dm_dt_cur, double eval_time,
                                       bool use_visc_bdf, bool commit_bdf2_hist,
                                       uint64_t &out_int_cells) -> bool {
         if (ws.drives.has_any) cpu_hpc_eval_drives_at_time(ws, eval_time);
+        const double *dm_dt_eff = (dm_dt_cur != nullptr)
+            ? dm_dt_cur
+            : ((ws.has_dm_dt_aos && !ws.dm_dt_aos.empty()) ? ws.dm_dt_aos.data() : nullptr);
         bool has_g_edot = false;
         SkipRegion skip{};
 
@@ -2390,7 +2474,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
              * 2) Launch 16 non-blocking MPI_Irecv/MPI_Isend overlapped with FULL interior [x0+2g, x1-2g) x [y0+2g, y1-2g)
              * 3) After MPI_Waitall: evaluate ONLY the collar (owned \ interior)! */
             if (ws.n_ghost > 0u) {
-                if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
+                if (!solve_ghost_distributed(m_cur, dm_dt_eff, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
             }
             const std::vector<double> *g_edot_ptr = has_g_edot ? &g_edot_scratch_ : nullptr;
             out_int_cells = has_interior
@@ -2407,7 +2491,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         my_box.int_y0, my_box.int_fy_y1, my_box.int_x0, my_box.int_x1,
                         my_box.int_x0, my_box.int_x1, my_box.int_y0, my_box.int_y1, 0u, ws.fz_nz,
                         ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
-                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
+                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz,
+                        dm_dt_eff);
                 }
             });
             if (has_interior) {
@@ -2425,7 +2510,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 my_box.y0, my_box.fy_y1, my_box.x0, my_box.x1,
                 my_box.x0, my_box.x1, my_box.y0, my_box.y1, 0u, ws.fz_nz,
                 ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
-                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
+                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz,
+                dm_dt_eff);
         } else {
             /* Coupled anisotropic / rotational surface OR LK tangential impedance (depends on fresh u, v):
              * 1) Launch 16 non-blocking MPI_Irecv/MPI_Isend for (u, v) overlapped strictly with the
@@ -2451,10 +2537,11 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         clean_y0_, clean_fy_y1_, clean_x0_, clean_x1_,
                         clean_x0_, clean_x1_, clean_y0_, clean_y1_, clean_z0_, clean_fz_z1_,
                         ws.ghost_eps, nullptr, use_visc_bdf && ws.has_any_kv,
-                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
+                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz,
+                        dm_dt_eff);
                 }
             });
-            if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
+            if (!solve_ghost_distributed(m_cur, dm_dt_eff, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
             const std::vector<double> *g_edot_ptr = has_g_edot ? &g_edot_scratch_ : nullptr;
             if (have_clean_int) {
                 skip.active = true;
@@ -2470,7 +2557,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 my_box.y0, my_box.fy_y1, my_box.x0, my_box.x1,
                 my_box.x0, my_box.x1, my_box.y0, my_box.y1, 0u, ws.fz_nz,
                 ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
-                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
+                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz,
+                dm_dt_eff);
         }
         return true;
     };
@@ -2478,7 +2566,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     /* Compute initial forces if not valid (e.g. step 0 or after snapshot_restore) */
     if (!ws.forces_valid) {
         uint64_t dummy_int = 0;
-        if (!eval_forces_overlapped(m_start_global, t_start, ws.has_any_kv, false, dummy_int)) {
+        if (!eval_forces_overlapped(m_start_global, dm_dt_start_global, t_start, ws.has_any_kv, false, dummy_int)) {
             return false;
         }
         ws.forces_valid = true;
@@ -2557,7 +2645,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     }
 
     /* 2. Force evaluation at (u^{n+1}, v^{n+1/2}, m_end, t_start + dt_sub) with 100% overlap & collar-only pass! */
-    if (!eval_forces_overlapped(m_end_global, t_start + dt_sub, ws.has_any_kv, true, out_interior_cells)) {
+    if (!eval_forces_overlapped(m_end_global, dm_dt_end_global, t_start + dt_sub, ws.has_any_kv, true, out_interior_cells)) {
         return false;
     }
     last_interior_cells_ = out_interior_cells;

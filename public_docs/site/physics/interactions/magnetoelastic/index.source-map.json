@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
-    "reviewed_at": "2026-12-03",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04",
     "path": "public_docs/site/physics/interactions/magnetoelastic/index.md",
     "title": "Magnetoelastic interaction",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Bidirectional Virieux/IMEX-z elastodynamics, quasistatic equilibrium, 1D-z Floquet/3D Harmonic Balance, and elastic_only pure-phonon benchmarks verified against G1-G8 and analytical dispersion oracles."
+      "reason": "Bidirectional Virieux/IMEX-z elastodynamics, quasistatic equilibrium, staggered mixed u-p (nu_eff >= 0.499), Barnett/EdH (G9), Nanson shape rotation (G10), 1D-z Floquet/3D Harmonic Balance, and elastic_only verified against G1-G11 and analytical dispersion oracles."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "3.5D ping-pong CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G8 with CPU/GPU parity < 1e-14."
+      "reason": "3.5D ping-pong CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (G11), Barnett/EdH (G9), Nanson shape rotation (G10), cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MFEM SubMesh bidirectional elastodynamics (Generalized-alpha, Central Difference), PGBB/NCG quasistatics, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, 4-rank MPI G8, and elastic_only verified against G1-G8."
+      "reason": "MFEM SubMesh bidirectional elastodynamics (Generalized-alpha, Central Difference), Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), PGBB/NCG quasistatics, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, coupled FrequencyResponse, 4-rank MPI G8, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, complex cuDSS Block-Ritz/driven response, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "GpuElasticCudssSolver Frozen-Factor PCG and symmetric indefinite Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), libCEED PA + Hypre 3.1.0 GPU BoomerAMG, complex cuDSS Block-Ritz and coupled FrequencyResponse, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     }
   ],
   "sources": [
@@ -177,6 +177,9 @@
     { "id": "w_densities", "latex": "$w_{\\mathrm{el}}, w_{\\mathrm{mel}}, w_{\\mathrm{rot}}$", "meaning": "elastic, magnetoelastic, and rotational energy densities", "si_unit": "$\\mathrm{J\\,m^{-3}}$" },
     { "id": "H_mel_rot", "latex": "$\\mathbf{H}_{\\mathrm{mel}}, \\mathbf{H}_{\\mathrm{rot}}$", "meaning": "magnetoelastic and magneto-rotational effective fields", "si_unit": "$\\mathrm{A\\,m^{-1}}$" },
     { "id": "sigma_all", "latex": "$\\boldsymbol{\\sigma}^{\\mathrm{el}}, \\boldsymbol{\\sigma}^{\\mathrm{mel}}, \\boldsymbol{\\sigma}^{\\mathrm{rot}}$", "meaning": "elastic, magnetostrictive, and antisymmetric rotational stress tensors", "si_unit": "$\\mathrm{Pa}$" },
+    { "id": "Omega_lat", "latex": "$\\boldsymbol{\\Omega}$", "meaning": "local lattice angular velocity ($\\frac{1}{2}\\nabla\\times\\dot{\\mathbf{u}}$)", "si_unit": "$\\mathrm{rad\\,s^{-1}}$" },
+    { "id": "s_nanson", "latex": "$\\mathbf{s}$", "meaning": "Nanson surface-tilt vector ($-\\mathbf{P}_\\perp(\\mathbf{G}^\\top\\hat{\\mathbf{n}}_0)$)", "si_unit": "$1$" },
+    { "id": "sigma_edh", "latex": "$\\boldsymbol{\\sigma}^{\\mathrm{EdH,diss}}, \\boldsymbol{\\sigma}^{\\mathrm{shape}}$", "meaning": "Einstein–de Haas antisymmetric stress and Nanson shape-tilt stress", "si_unit": "$\\mathrm{Pa}$" },
     { "id": "alpha_M", "latex": "$\\alpha_M$", "meaning": "mass-proportional mechanical damping rate", "si_unit": "$\\mathrm{s^{-1}}$" },
     { "id": "eta_V", "latex": "$\\boldsymbol{\\eta}_V$", "meaning": "$6\\times 6$ Voigt Kelvin–Voigt viscosity matrix", "si_unit": "$\\mathrm{Pa\\,s}$" },
     { "id": "fQ", "latex": "$fQ_L, fQ_T$", "meaning": "longitudinal and transverse acoustic frequency–quality products", "si_unit": "$\\mathrm{Hz}$" },
@@ -209,6 +212,8 @@
     { "id": "eq-mel-rotational-energy-order2", "symbols": ["w_densities", "omega_rot"], "sources": ["fem-bond-rot", "ir-coupling-v2"] },
     { "id": "eq-mel-rotational-field-and-stress", "symbols": ["H_mel_rot", "sigma_all", "omega_rot"], "sources": ["fem-bond-rot", "ir-coupling-v2"] },
     { "id": "eq-mel-angular-momentum-conservation", "symbols": ["sigma_all"], "sources": ["fem-bond-rot"] },
+    { "id": "eq-mel-barnett-edh-v21", "symbols": ["Omega_lat", "sigma_edh"], "sources": ["ir-coupling-v2", "py-coupling-v2"] },
+    { "id": "eq-mel-shape-rotation-v21", "symbols": ["s_nanson", "H_mel_rot", "sigma_edh"], "sources": ["ir-coupling-v2", "py-coupling-v2", "fem-bond-rot"] },
     { "id": "eq-mel-coupled-pde-system", "symbols": ["u", "rho", "alpha_M", "sigma_all"], "sources": ["ir-elasticity-v2", "py-kv-damping"] },
     { "id": "eq-mel-total-field-and-stress", "symbols": ["H_mel_rot", "sigma_all"], "sources": ["ir-elasticity-v2", "fem-bond-rot"] },
     { "id": "eq-mel-energy-power-balance", "symbols": ["u", "rho", "S_mel"], "sources": ["py-kv-damping", "fdm-absorbers-fdt"] },

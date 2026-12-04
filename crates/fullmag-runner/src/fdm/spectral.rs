@@ -935,6 +935,9 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
         let mut layers: Vec<ffi::fullmag_fdm_floquet_1d_layer_v1> =
             Vec::with_capacity(nz_m as usize);
+        let mut layer_include_barnett: Vec<u8> = Vec::with_capacity(nz_m as usize);
+        let mut layer_include_shape: Vec<u8> = Vec::with_capacity(nz_m as usize);
+        let mut layer_shape_normal_xyz: Vec<f64> = Vec::with_capacity(3 * nz_m as usize);
         let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
         let (cub_c1, cub_c2, cub_c3) = resolve_cubic_axes(
             plan.fdm_base.material.cubic_anisotropy_axis1,
@@ -1169,6 +1172,11 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     0u32
                 },
             });
+            layer_include_barnett.push(u8::from(
+                is_fm && mag_damp_include && mat.include_barnett_gyromagnetic,
+            ));
+            layer_include_shape.push(u8::from(is_fm && mat.include_shape_rotation));
+            layer_shape_normal_xyz.extend_from_slice(&mat.shape_normal);
         }
 
         let lk_z_minus = if bc_z_minus == 7 {
@@ -1283,13 +1291,37 @@ pub(crate) fn execute_fdm_coupled_eigen(
         };
 
         let mut err_buf = vec![0u8; 4096];
-        let rc = unsafe {
-            ffi::fullmag_fdm_solve_floquet_1d_ext_v1(
-                &desc,
-                &mut res,
-                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-                err_buf.len() as u64,
-            )
+        let any_floquet_v21 = layer_include_barnett.iter().any(|&v| v != 0)
+            || layer_include_shape.iter().any(|&v| v != 0);
+        let rc = if any_floquet_v21 {
+            let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_spectral_v21_physics_desc_v1>()
+                    as u32,
+                entry_count: nz_m,
+                reserved0: 0,
+                include_barnett_gyromagnetic: layer_include_barnett.as_ptr(),
+                include_shape_rotation: layer_include_shape.as_ptr(),
+                shape_normal_xyz: layer_shape_normal_xyz.as_ptr(),
+            };
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_v21_v1(
+                    &desc,
+                    &v21,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fdm_solve_floquet_1d_ext_v1(
+                    &desc,
+                    &mut res,
+                    err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    err_buf.len() as u64,
+                )
+            }
         };
         if rc != ffi::FULLMAG_FDM_OK {
             let msg = c_error_buf_to_string(&err_buf);
@@ -1922,19 +1954,83 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         out_n_ghost_dof: 0,
                     };
 
+                    let hb_include_barnett: Vec<u8> = elasto_eff
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|m| {
+                            u8::from(
+                                m.is_ferromagnet
+                                    && mag_damp_include
+                                    && m.include_barnett_gyromagnetic,
+                            )
+                        })
+                        .collect();
+                    let hb_include_shape: Vec<u8> = elasto_eff
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|m| u8::from(m.is_ferromagnet && m.include_shape_rotation))
+                        .collect();
+                    let mut hb_shape_normal_xyz =
+                        Vec::with_capacity(3 * elasto_eff.materials_voigt_lab.len());
+                    for m in &elasto_eff.materials_voigt_lab {
+                        hb_shape_normal_xyz.extend_from_slice(&m.shape_normal);
+                    }
+                    let any_hb_v21 = hb_include_barnett.iter().any(|&v| v != 0)
+                        || hb_include_shape.iter().any(|&v| v != 0);
+
                     let mut err_buf = vec![0u8; 4096];
-                    let rc = unsafe {
-                        ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
-                            &extended_desc.base,
-                            &mut hb_res,
-                            out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            out_u.as_ref().map_or(0, |v| v.len() as u64),
-                            out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                            tensor_len as u64,
-                            err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-                            err_buf.len() as u64,
-                        )
+                    let rc = if any_hb_v21 {
+                        let v21 = ffi::fullmag_fdm_spectral_v21_physics_desc_v1 {
+                            abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1,
+                            struct_size: std::mem::size_of::<
+                                ffi::fullmag_fdm_spectral_v21_physics_desc_v1,
+                            >() as u32,
+                            entry_count: elasto_eff.materials_voigt_lab.len() as u32,
+                            reserved0: 0,
+                            include_barnett_gyromagnetic: if hb_include_barnett.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_barnett.as_ptr()
+                            },
+                            include_shape_rotation: if hb_include_shape.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_include_shape.as_ptr()
+                            },
+                            shape_normal_xyz: if hb_shape_normal_xyz.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                hb_shape_normal_xyz.as_ptr()
+                            },
+                        };
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
+                                &extended_desc.base,
+                                &v21,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
+                    } else {
+                        unsafe {
+                            ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+                                &extended_desc.base,
+                                &mut hb_res,
+                                out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_u.as_ref().map_or(0, |v| v.len() as u64),
+                                out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                                tensor_len as u64,
+                                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                                err_buf.len() as u64,
+                            )
+                        }
                     };
                     if rc != ffi::FULLMAG_FDM_OK {
                         let msg = c_error_buf_to_string(&err_buf);

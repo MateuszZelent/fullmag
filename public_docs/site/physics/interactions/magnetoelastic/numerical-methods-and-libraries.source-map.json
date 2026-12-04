@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
-    "reviewed_at": "2026-12-03",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04",
     "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
     "title": "Magnetoelastic numerical methods, HPC optimization, and solver libraries",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G8 and analytical dispersion oracles."
+      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), staggered mixed u-p (G11), Barnett/EdH (G9), Nanson shape rotation (G10), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G11 and analytical dispersion oracles."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (G11), Barnett/EdH (G9), Nanson shape rotation (G10), cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G8."
+      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), oneMKL PARDISO (mtype=2/-2/13), parallel MUMPS inertia, SLEPc EPS_GNHEP, coupled FrequencyResponse, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz/driven response, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "GpuElasticCudssSolver Frozen-Factor PCG and symmetric indefinite Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz and coupled FrequencyResponse, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     }
   ],
   "sources": [
@@ -37,7 +37,7 @@
       "id": "plan-fem-mel",
       "path": "crates/fullmag-plan/src/fem.rs",
       "symbol": "resolve_fem_magnetoelastic_plan",
-      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on deferred v2.1 or unsupported mechanics modes."
+      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on unsupported mechanics modes."
     },
     {
       "id": "fem-cpu-mel",

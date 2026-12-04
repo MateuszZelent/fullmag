@@ -1335,9 +1335,14 @@ def render_loaded_problem_as_script(
     if material_metadata is not None:
         from fullmag.runtime.material_assets import canonical_material_assets
 
-        lines.append(
-            f"fm.runtime_metadata('material_assets', {_py_literal(canonical_material_assets(material_metadata))})"
+        material_assets_literal = format_literal(
+            canonical_material_assets(material_metadata),
+            style=DEFAULT_STYLE,
+            float_mode="roundtrip",
+            allow_none=True,
+            context="canonical rewrite",
         )
+        lines.append(f"fm.runtime_metadata('material_assets', {material_assets_literal})")
 
     base_runtime_meta = _normalize_mapping(base_problem.runtime_metadata)
     base_viz_hint = _normalize_mapping(base_runtime_meta.get("visualization_hint"))
@@ -1405,7 +1410,7 @@ def render_scene_document_as_script(
             pipeline = _flat_pipeline_for_stage_magnetization(study)
             if pipeline is not None:
                 scene["study"] = {**study, "study_pipeline": pipeline}
-    builder = build_builder_from_scene_document(scene)
+    builder = build_builder_from_scene_document(scene, source_root=_source_root)
     if include_authored_stages and _scene_pipeline_contains_macro(
         builder.get("study_pipeline")
     ):
@@ -1432,7 +1437,9 @@ def render_scene_document_as_script(
                 _scene_antenna_stage_sequence(builder)
             )
     _inherit_scene_stage_timestep(scene_for_render, builder)
-    overrides = builder_overrides_from_scene_document(scene_for_render)
+    overrides = builder_overrides_from_scene_document(
+        scene_for_render, source_root=_source_root
+    )
     persisted_mesh = overrides.get("fem_domain_mesh")
     if _source_root is not None and isinstance(persisted_mesh, Mapping):
         resolved_mesh = resolve_pinned_fem_mesh_source(
