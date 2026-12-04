@@ -3,6 +3,7 @@ import {
   analyzeCrystalRotationSo3,
   ELASTIC_SYMMETRY_LABELS,
   formatMechanicalDampingSummary,
+  isNearIncompressiblePoisson,
   resolveMaterialClass,
 } from "@/shared/domain/material/materialLibrary";
 import {
@@ -20,6 +21,7 @@ import type { PhysicsActivationError } from "./materialPhysicsAutoActivation";
 import type { SessionMaterialOption } from "./materialSections";
 import {
   classifyUniaxialAnisotropyRegime,
+  computeEffectivePoissonRatioForDraft,
   computeExchangeLengthMeters,
   computeLongitudinalWaveSpeedMetersPerSec,
   draftToMaterialMechanicalDamping,
@@ -143,11 +145,24 @@ export function buildMaterialHeaderFacts(
         value: formatMechanicalDampingSummary(activeDamping),
       });
     }
+    const nuEff = computeEffectivePoissonRatioForDraft(draft);
+    if (isNearIncompressiblePoisson(nuEff)) {
+      facts.push({
+        id: "taylor-hood",
+        label: "Mixed u–p",
+        value: `Taylor-Hood P2/P1 (ν_eff = ${nuEff!.toFixed(4)})`,
+        tone: "info",
+      });
+    }
     return facts;
   }
 
   const lex =
     draft.msSet && draft.aexSet ? computeExchangeLengthMeters(draft.ms, draft.aex) : null;
+  const nuEffMag =
+    draft.elasticityEnabled || draft.magnetoelasticEnabled
+      ? computeEffectivePoissonRatioForDraft(draft)
+      : null;
   return [
     {
       id: "bsat",
@@ -173,6 +188,16 @@ export function buildMaterialHeaderFacts(
         ? classifyUniaxialAnisotropyRegime(draft.ku1, draft.ku2).label
         : null,
     },
+    ...(isNearIncompressiblePoisson(nuEffMag)
+      ? [
+          {
+            id: "taylor-hood",
+            label: "Mixed u–p",
+            value: `Taylor-Hood P2/P1 (ν_eff = ${nuEffMag!.toFixed(4)})`,
+            tone: "info" as const,
+          },
+        ]
+      : []),
   ];
 }
 

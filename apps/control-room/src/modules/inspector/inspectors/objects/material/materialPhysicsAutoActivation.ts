@@ -433,7 +433,10 @@ export async function commitObjectMaterialDraft({
         draft.b3 !== prev.b3 ||
         draft.b4 !== prev.b4 ||
         draft.anisotropyReference !== prev.anisotropyReference ||
-        draft.includeLatticeRotation !== prev.includeLatticeRotation));
+        draft.includeLatticeRotation !== prev.includeLatticeRotation ||
+        draft.includeBarnettGyromagnetic !== prev.includeBarnettGyromagnetic ||
+        draft.includeShapeRotation !== prev.includeShapeRotation ||
+        JSON.stringify(draft.shapeNormal) !== JSON.stringify(prev.shapeNormal)));
 
   const needsElasticityModuleSync =
     !isExplicitUnassign &&

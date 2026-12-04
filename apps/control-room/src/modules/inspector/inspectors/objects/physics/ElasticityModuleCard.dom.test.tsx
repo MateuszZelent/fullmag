@@ -180,4 +180,32 @@ describe("ElasticityModuleCard CSV interactive editing (Fix Round 2 #2)", () => 
       committedPatches[committedPatches.length - 1]!.kelvinVoigtViscosityPaS?.[0],
     ).toBeCloseTo(0.025, 12);
   });
+
+  it("displays automatic Taylor-Hood P2/P1 / mixed u-p indicator when effective Voigt Poisson ratio nu_eff >= 0.499", async () => {
+    const compressible = makeCardValue({
+      symmetry: "isotropic",
+      lambdaPa: 100e9,
+      muPa: 75e9,
+    });
+    await act(async () => {
+      root.render(<ElasticityModuleCard value={compressible} />);
+    });
+    const compressibleBadge = container.querySelector('[data-testid="incompressible-mechanics-status"]');
+    expect(compressibleBadge?.textContent).toContain("Effective Voigt Poisson ratio");
+    expect(compressibleBadge?.textContent).not.toContain("Taylor-Hood P2/P1");
+
+    // Isotropic elastomer: nu = lambda / (2*(lambda + mu)) = 499.5 / (2*500) = 0.4995 >= 0.499
+    const nearIncompressible = makeCardValue({
+      symmetry: "isotropic",
+      lambdaPa: 499.5e9,
+      muPa: 0.5e9,
+    });
+    await act(async () => {
+      root.render(<ElasticityModuleCard value={nearIncompressible} />);
+    });
+    const thBadge = container.querySelector('[data-testid="incompressible-mechanics-status"]');
+    expect(thBadge?.textContent).toContain("Near-incompressible mixed u–p active");
+    expect(thBadge?.textContent).toContain("Taylor-Hood P2/P1 · order 2");
+    expect(thBadge?.textContent).toContain("0.49950");
+  });
 });

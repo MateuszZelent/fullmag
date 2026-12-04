@@ -959,7 +959,12 @@ describe("Wave 6 Target Visualization & 3D Viewport Parity (#157 / #173)", () =>
     const groups = [...new Set(melOptions.map((opt) => opt.group).filter(Boolean))];
     expect(groups).toEqual(["Magnetic", "Magnetoelastic", "Mechanical"]);
     expect(melOptions.some((opt) => opt.value === "H_mel" && opt.group === "Magnetoelastic")).toBe(true);
+    expect(melOptions.some((opt) => opt.value === "sigma_edh" && opt.group === "Magnetoelastic")).toBe(true);
     expect(melOptions.some((opt) => opt.value === "u" && opt.group === "Mechanical")).toBe(true);
+    expect(melOptions.some((opt) => opt.value === "pressure" && opt.group === "Mechanical")).toBe(true);
+    expect(melOptions.some((opt) => opt.value === "omega_lat_dot" && opt.group === "Mechanical")).toBe(true);
+    expect(solidOptions.some((opt) => opt.value === "pressure" && opt.group === "Mechanical")).toBe(true);
+    expect(solidOptions.some((opt) => opt.value === "omega_lat_dot" && opt.group === "Mechanical")).toBe(true);
 
     // Mount full parity ObjectVisualizationTemplatePanel on a role === 'solid' object
     const dom = installSimulationPreparationTestDom();

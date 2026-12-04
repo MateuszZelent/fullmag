@@ -10,7 +10,9 @@ import {
 import { Button } from "@/shared/ui/Button";
 import {
   CrystalOrientationEditor,
+  IncompressibleMechanicsStatusBadge,
   MechanicalDampingEditor,
+  ShapeNormalVectorEditor,
   Voigt21MatrixEditor,
 } from "@/shared/ui/material";
 
@@ -25,6 +27,7 @@ import type {
   InspectorSectionSpec,
 } from "../../../template";
 import {
+  computeEffectivePoissonRatioForDraft,
   draftToMaterialMechanicalDamping,
   draftToStiffness6x6,
   patchDraftFromMechanicalDamping,
@@ -32,6 +35,7 @@ import {
   validateDraftBornStability,
   validateDraftCrystalOrientation,
   validateDraftMechanicalDamping,
+  validateDraftShapeNormal,
 } from "./materialShared";
 
 function hasActiveElasticity(d: UnifiedObjectMaterialDraft): boolean {
@@ -351,6 +355,20 @@ export function buildElasticAndMagnetoelasticSection(
         format: (d) => validateDraftBornStability(d) ?? "Stable (SPD)",
       },
       {
+        type: "custom",
+        wide: true,
+        label: "Near-incompressible mixed formulation",
+        showWhen: (d) =>
+          hasActiveElasticity(d) &&
+          validateDraftBornStability(d) === null &&
+          computeEffectivePoissonRatioForDraft(d) !== null,
+        render: (ctx) => (
+          <IncompressibleMechanicsStatusBadge
+            nuEff={computeEffectivePoissonRatioForDraft(ctx.draft)}
+          />
+        ),
+      },
+      {
         key: "crystalRotationSo3",
         type: "custom",
         wide: true,
@@ -483,6 +501,34 @@ export function buildElasticAndMagnetoelasticSection(
         type: "switch",
         label: "Include lattice rotation (\u03c9_rot)",
         showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
+      },
+      {
+        key: "includeBarnettGyromagnetic",
+        type: "switch",
+        label: "Barnett gyromagnetic & Einstein-de Haas",
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
+      },
+      {
+        key: "includeShapeRotation",
+        type: "switch",
+        label: "Nanson surface-tilt shape anisotropy",
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
+      },
+      {
+        key: "shapeNormal",
+        type: "custom",
+        wide: true,
+        label: "Surface normal n\u2080",
+        showWhen: (d) =>
+          d.isMagneticBody && d.magnetoelasticEnabled && d.includeShapeRotation,
+        validate: (_v, d) => validateDraftShapeNormal(d),
+        render: (ctx) => (
+          <ShapeNormalVectorEditor
+            active={ctx.draft.includeShapeRotation}
+            value={ctx.draft.shapeNormal}
+            onChange={(next) => ctx.setField("shapeNormal", next)}
+          />
+        ),
       },
     ],
     footer: (ctx) =>

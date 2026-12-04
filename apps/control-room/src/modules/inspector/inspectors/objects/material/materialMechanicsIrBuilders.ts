@@ -1,5 +1,9 @@
 import type { JsonObject, JsonValue, SceneResource } from "@/kernel/api/apiTypes";
-import { resolveKelvinVoigtFromFQ } from "@/shared/domain/material/materialLibrary";
+import {
+  DEFAULT_SHAPE_NORMAL,
+  normalizeShapeNormal,
+  resolveKelvinVoigtFromFQ,
+} from "@/shared/domain/material/materialLibrary";
 
 import type { UnifiedObjectMaterialDraft } from "./materialDraftTypes";
 import { asRecord, draftToStiffness6x6 } from "./materialMechanicsHelpers";
@@ -253,7 +257,13 @@ export function buildCanonicalMagnetoelasticModuleIR(
     | "b4"
     | "anisotropyReference"
     | "includeLatticeRotation"
-  >,
+  > &
+    Partial<
+      Pick<
+        UnifiedObjectMaterialDraft,
+        "includeBarnettGyromagnetic" | "includeShapeRotation" | "shapeNormal"
+      >
+    >,
   existingModule?: Record<string, unknown> | null,
 ): JsonObject {
   const existingLaw = asRecord(existingModule?.law);
@@ -291,6 +301,30 @@ export function buildCanonicalMagnetoelasticModuleIR(
       break;
   }
 
+  const includeShapeRotation =
+    typeof draft.includeShapeRotation === "boolean"
+      ? draft.includeShapeRotation
+      : typeof existingModule?.include_shape_rotation === "boolean"
+        ? existingModule.include_shape_rotation
+        : false;
+  const includeBarnettGyromagnetic =
+    typeof draft.includeBarnettGyromagnetic === "boolean"
+      ? draft.includeBarnettGyromagnetic
+      : typeof existingModule?.include_barnett_gyromagnetic === "boolean"
+        ? existingModule.include_barnett_gyromagnetic
+        : false;
+  const existingNormalRaw =
+    Array.isArray(existingModule?.shape_normal) &&
+    existingModule.shape_normal.length === 3 &&
+    existingModule.shape_normal.every((c) => typeof c === "number" && Number.isFinite(c))
+      ? (existingModule.shape_normal as [number, number, number])
+      : DEFAULT_SHAPE_NORMAL;
+  const candidateNormal = draft.shapeNormal ?? existingNormalRaw;
+  const normalizedNormal = normalizeShapeNormal(candidateNormal);
+  const shapeNormal: [number, number, number] = normalizedNormal.ok
+    ? normalizedNormal.unit
+    : [...DEFAULT_SHAPE_NORMAL];
+
   return {
     id:
       typeof existingModule?.id === "string" && existingModule.id.trim().length > 0
@@ -299,15 +333,10 @@ export function buildCanonicalMagnetoelasticModuleIR(
     object_id: objectId,
     law,
     include_lattice_rotation: draft.includeLatticeRotation,
-    include_shape_rotation:
-      typeof existingModule?.include_shape_rotation === "boolean"
-        ? existingModule.include_shape_rotation
-        : false,
-    include_barnett_gyromagnetic:
-      typeof existingModule?.include_barnett_gyromagnetic === "boolean"
-        ? existingModule.include_barnett_gyromagnetic
-        : false,
+    include_shape_rotation: includeShapeRotation,
+    include_barnett_gyromagnetic: includeBarnettGyromagnetic,
     anisotropy_reference: draft.anisotropyReference,
+    shape_normal: shapeNormal,
   };
 }
 
