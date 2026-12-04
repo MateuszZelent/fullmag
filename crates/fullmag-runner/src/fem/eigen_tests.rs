@@ -8288,6 +8288,90 @@ fn shared_domain_modal_scope_rejects_uncertified_local_tangent_terms() {
 }
 
 #[test]
+fn native_modal_window_completeness_policy_is_best_effort_only_for_cpu_sparse_floquet() {
+    let mut floquet = bounded_floquet_dynamic_demag_execution_plan();
+    floquet.count = 1;
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        0,
+        "the shared-domain sparse CPU Floquet window has no independent count certificate"
+    );
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            false,
+        ),
+        1,
+        "without the shared-domain operator, retain certified-count admission"
+    );
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionGpu,
+            true,
+        ),
+        1,
+        "the CPU sparse policy must not change GPU behavior"
+    );
+
+    let mut zero_k_floquet = floquet.clone();
+    zero_k_floquet.k_sampling = Some(KSamplingIR::Single {
+        k_vector: [0.0, 0.0, 0.0],
+    });
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &zero_k_floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "zero k on the otherwise identical Floquet plan retains certified-count policy"
+    );
+
+    let mut nearest = floquet.clone();
+    nearest.target = fullmag_ir::EigenTargetIR::Nearest {
+        frequency_hz: 2.0e9,
+    };
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &nearest,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "nearest-frequency selection does not request a window count policy"
+    );
+
+    let gamma = bounded_k0_execution_plan();
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &gamma,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "Gamma/K0 retains its existing certified-count policy"
+    );
+
+    let mut single_precision = floquet;
+    single_precision.precision = fullmag_ir::ExecutionPrecision::Single;
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &single_precision,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "the narrow best-effort policy applies only to the FP64 production adapter"
+    );
+}
+
+#[test]
 fn shared_domain_floquet_uniform_ku1_is_limited_to_cpu_nonzero_and_normalized_gamma() {
     const KU1_J_PER_M3: f64 = 161_950.0;
     const MS_A_PER_M: f64 = 521_000.0;
@@ -8343,6 +8427,15 @@ fn shared_domain_floquet_uniform_ku1_is_limited_to_cpu_nonzero_and_normalized_ga
     assert_eq!(gamma_plan.material.uniaxial_anisotropy, Some(KU1_J_PER_M3));
     assert_eq!(gamma_plan.equilibrium, plan.equilibrium);
     assert!(native_shared_domain_cpu_modal_supported(&gamma_plan));
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &gamma_plan,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "the Γ sample normalized from this signed path retains certified-count policy"
+    );
     validate_shared_domain_modal_scope(
         &gamma_plan,
         &topology,
