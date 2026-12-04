@@ -1,6 +1,6 @@
 # Accepted FEM eigenmodes v1 — projekt kontraktu
 
-- **Status:** propozycja do przeglądu, nie działająca capability.
+- **Status:** pierwszy zakres FEM CPU opisano poniżej. Pozostałe rozszerzenia są projektem.
 - **Data:** 2026-11-18.
 - **Bazowy commit weryfikacji kodu:** `origin/master` @ `5d0512a553`.
 - **Decyzja:** [ADR 0084](../adr/0084-accepted-fem-eigenmodes.md).
@@ -9,6 +9,19 @@
 - **Artefakty i projekcja produktu:** [eigenmode-artifacts-v1.md](eigenmode-artifacts-v1.md), `frequency-domain-artifacts-v2.md`, `frequency-domain-results-product-projection-v1.md`.
 
 ---
+
+## Pierwszy kontrakt wykonawczy FEM CPU
+
+| Granica | Wymaganie |
+|---|---|
+| Przygotowanie | FEM CPU FP64 `strict`, H1/P1, `full_2x2`, `floquet_airbox`, okno częstotliwości i niezerowy punkt na ścieżce $k$. Pasywny model wykorzystuje statyczne pole bias, bez prądu, momentów transportowych i czasowych wymuszeń pola. |
+| Przekazanie równowagi | `relax_handoff` ma jawne powiązanie danych i zależność ukończenia od poprzedniego etapu w tym samym runie. Certyfikat i atestacja natywnej relaksacji są związane z tożsamością próby, siatką, operatorem statycznym i końcową magnetyzacją. |
+| Wykonanie | Worker modalny używa istniejącego cyklu zaakceptowanego runu i przypiętego lease CPU. Etap nie ma horyzontu czasowego. Próbki zachowują znak $k$ i kolejność zadanej ścieżki. |
+| Wynik | Jeden port `modal_artifacts`, kodek `fullmag.study.modal_eigen_bundle@v1`, zawiera niezmienną generację ADR 0058. Limit kodera nie przekracza 512 MiB i podlega mniejszemu limitowi z lease. Publikacja po sukcesie obejmuje dyspersję, widmo, ścieżkę i diagnostykę. Zakres przeszukanego okna i jego kompletność pozostają opisane przez diagnostykę solvera. Dla CPU sparse shared-domain Floquet polityka `best_effort` publikuje mody przechodzące dotychczasowe walidacje i bramki pełnego residuum. Diagnostyka zachowuje `window_complete=false` oraz `window_count_certification_pending`, co oznacza możliwość istnienia dodatkowych modów w oknie. Przy wyczerpaniu iteracji EPS w podzakresie publikacja wymaga zweryfikowanego modu w zadanym paśmie z każdego takiego podzakresu i osiągnięcia żądanej liczby różnych zweryfikowanych modów po ich scaleniu. |
+| UI | Istniejące zasoby widma i dyspersji wymagają ukończonego etapu i generacji zgodnej z właścicielem CAS. Końcowe pole `m` pochodzi z relaksacji. |
+
+Poniższe sekcje dokumentują szerszy projekt ADR, w tym przyszły podział wyjść na
+indeks i osobne porty próbek. Dalszy zakres obejmuje ten podział, ścieżki GPU, `Provided`, `Artifact` i skan pola.
 
 ## 1. Cel i zaobserwowany stan na `origin/master`
 

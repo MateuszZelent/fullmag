@@ -2115,8 +2115,23 @@ earlier restart; the resolved value is reported with the subwindow solver
 policy. The experiment retains the same right preconditioning, shifts,
 tolerances, original-block gate and measurement of each completed inner solve.
 
-The shifted Floquet GMRES sets its default restart length to `8` and PETSc's
-restart-breakdown tolerance to `2.0`, reporting both values. At every restart,
+The shifted Floquet solver defaults to right-preconditioned FGMRES when the
+exact augmented MUMPS factorization is active. FGMRES retains each vector
+transformed by the preconditioner to reconstruct the solution. Standard
+right-preconditioned GMRES applies the inverse again during reconstruction,
+so the recursive residual may omit roundoff from that application. The same
+augmented-factorization policy is used on the FEM CPU $k=0$ lane, described
+in [the augmented-shift implementation](0830-fem-poisson-airbox-modal-eigen.md).
+Both methods use the existing relative and absolute inner tolerances and
+check {eq}`eq-floquet-shifted-true-convergence`. The original descriptor
+residual remains the acceptance criterion for each mode. The choice is made
+in `solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context` and
+is recorded in `ksp_type`. Control Room qualification for CoFeB is pending.
+See [PETSc KSPFGMRES](https://petsc.org/release/manualpages/KSP/KSPFGMRES/).
+
+The shifted Floquet solver uses restart length `8` by default. When GMRES
+is selected, it also sets PETSc's restart-breakdown tolerance to `2.0`
+and reports both values. At every restart,
 PETSc compares the explicitly recomputed residual with the recursive residual
 against the residual norm at the beginning of the cycle. The Floquet Schur
 `MatShell` contains a finite-tolerance inner Poisson solve, so the two residual
@@ -2402,7 +2417,7 @@ Repository-owned related contracts:
 | backends/fem/tests/frequency_domain/mode_deduplication_test.cpp | void mode_deduplication_keeps_pairwise_distinct_quality_representatives | Nontransitive overlap with nonuniform positive mass, dense/CSR/legacy parity, all input permutations and original strict output; hosted execution pending. |
 | backends/fem/tests/frequency_domain/modal_eigen_contract_test.cpp | void initialize_native_count_fixture | Native static H/phi owner and actual data/term digests for the physical count fixture; hosted execution pending. |
 | backends/fem/tests/frequency_domain/modal_eigen_contract_test.cpp | void verify_native_count_fixture_composed_operator | Active boundary faces, canonical partitions, static/dynamic P, mass/Zeeman/gyro and demag energy-bound oracle; hosted execution pending. |
-| packages/fullmag-py/src/fullmag/runtime/script_builder.py | _sync_stage_output_snapshot | Reconcile immutable stage output families and preserve ordered autosave; selectors and StudyIR regression pending hosted CI. |
+| packages/fullmag-py/src/fullmag/runtime/script_builder/domains/outputs_monitors.py | _sync_stage_output_snapshot | Reconcile immutable stage output families and preserve ordered autosave; selectors and StudyIR regression pending hosted CI. |
 | backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp | SLEPcTinyGyrotropicModalEigenResult solve_slepc_gyrotropic_modal_eigen_attempt | Configure checked nonzero-diagonal PCLU permutation before EPS setup, preserving operator values, shift policy, original residual gate and graph quarantine; provider proof pending. |
 | backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp | bool create_real_frequency_rotated_pencil | Retain exact zero structural diagonal slots in both real-split AIJ matrices for symbolic LU; preserve the operator and quarantine on hard assembly errors. Actual-provider regression pending. |
 | backends/fem/cpu/frequency_domain/modal/shifted_ksp_true_convergence.hpp | floquet_shifted_true_convergence_test | Preserve the default convergence result and iteration budget; apply the unchanged reconstructed true-residual gate and retain scalar callback observations for a hard-error-only probe. |
@@ -4409,7 +4424,7 @@ spectrum scope. Rendering only the persistent TimeEvolution base loses Eigen
 and FrequencyResponse selectors; unioning later snapshots into that base leaks
 future output choices into earlier stages.
 
-`packages/fullmag-py/src/fullmag/runtime/script_builder.py` +
+`packages/fullmag-py/src/fullmag/runtime/script_builder/domains/outputs_monitors.py` +
 `_sync_stage_output_snapshot` reconciles the families admitted by each study at
 its boundary. It appends a missing suffix or clears/restores replaced selectors,
 retaining other already-known families. The existing ordered autosave action

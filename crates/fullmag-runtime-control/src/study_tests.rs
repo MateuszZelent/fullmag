@@ -335,6 +335,16 @@ fn accepted_frequency_response_preparation_binds_native_evidence_to_exact_run_pr
     assert!(accepted
         .materialize_fem_preparation_receipt("prep-fr-through-time-path", "step:run", &native)
         .is_err(), "the time-domain preparation path must keep rejecting FR");
+    let wrong_eigen_route = accepted
+        .materialize_fem_eigen_preparation_receipt(
+            "prep-fr-through-eigen-path",
+            "step:run",
+            &native,
+        )
+        .expect_err("the FEM eigen preparation route must keep rejecting FR plans");
+    assert!(wrong_eigen_route
+        .to_string()
+        .contains("FEM eigen execution plan"));
     let receipt = accepted
         .materialize_fem_frequency_response_preparation_receipt(
             "prep-fr-bound",

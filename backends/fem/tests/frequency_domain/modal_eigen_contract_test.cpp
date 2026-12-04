@@ -46,6 +46,17 @@
 #include <utility>
 #include <vector>
 
+namespace fullmag::fem::frequency_domain::detail {
+bool native_floquet_best_effort_budget_partials_are_publishable(
+    bool native_floquet_sparse,
+    int completeness_policy,
+    int requested_mode_count,
+    std::size_t unique_accepted_mode_count_before_cap,
+    bool has_hard_failure_or_cancellation,
+    std::size_t partial_count,
+    const char *const *partial_reasons,
+    const std::uint8_t *partial_has_global_window_certified_mode) noexcept;
+}
 
 namespace {
 
@@ -8687,6 +8698,52 @@ enum class FloquetHardKspProbeCase {
     window,
 };
 
+void native_floquet_best_effort_budget_partial_policy_is_narrow()
+{
+    const char *budget_partial_reasons[] = {
+        "floquet_nev_refill_outer_iteration_budget_exhausted",
+        "floquet_nev_refill_outer_iteration_budget_exhausted",
+    };
+    const std::uint8_t partials_with_certified_modes[] = {1u, 1u};
+    const std::uint8_t one_partial_missing_mode[] = {1u, 0u};
+    const char *mixed_partial_reasons[] = {
+        "floquet_nev_refill_outer_iteration_budget_exhausted",
+        "floquet_nev_refill_dimension_limit_reached",
+    };
+
+    check(fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, budget_partial_reasons,
+              partials_with_certified_modes),
+          "best_effort publishes the requested unique mode when every outer-budget partial contributes a certified global-window mode");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 2, 1u, false, 2u, budget_partial_reasons,
+              partials_with_certified_modes),
+          "best_effort still fails when the unique global pool is below the public count");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, budget_partial_reasons,
+              one_partial_missing_mode),
+          "best_effort does not accept a budget partial without its own certified global-window mode");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 1, 1, 1u, false, 2u, budget_partial_reasons,
+              partials_with_certified_modes),
+          "certified_count remains fail-closed after EPS budget exhaustion");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, true, 2u, budget_partial_reasons,
+              partials_with_certified_modes),
+          "a hard subwindow failure or cancellation is never waived by best_effort");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 2u, mixed_partial_reasons,
+              partials_with_certified_modes),
+          "mixed or otherwise unsupported partial reasons remain fail-closed");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              true, 0, 1, 1u, false, 0u, nullptr, nullptr),
+          "a completed pool without an EPS-budget partial does not use this exception");
+    check(!fd::detail::native_floquet_best_effort_budget_partials_are_publishable(
+              false, 0, 1, 1u, false, 2u, budget_partial_reasons,
+              partials_with_certified_modes),
+          "the exception is restricted to native Floquet sparse windows");
+}
+
 void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnostics(
     bool count_certificate_only = false,
     bool fault_quarantine_only = false,
@@ -11506,6 +11563,12 @@ void modal_certified_recovery_controlled_breakdown_contract()
 int main(int argc, char **argv)
 {
     if (argc == 2 &&
+        std::strcmp(argv[1], "--floquet-budget-partial-policy") == 0) {
+        native_floquet_best_effort_budget_partial_policy_is_narrow();
+        std::printf("PASS: native_floquet_best_effort_budget_partial_policy\n");
+        return 0;
+    }
+    if (argc == 2 &&
         std::strcmp(argv[1], "--floquet-certified-recovery-mixed") == 0) {
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
         modal_shared_domain_floquet_mixed_dense_real_split_contract(true);
@@ -11740,6 +11803,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "FAIL: unknown modal eigen contract test argument\n");
         return 2;
     }
+    native_floquet_best_effort_budget_partial_policy_is_narrow();
     modal_poisson_iteration_policy_preserves_lane_defaults();
     textured_tet4_nodal_tangent_lift_reports_interior_normal_component();
     modal_shared_domain_provider_terminal_status_fails_closed();

@@ -3109,6 +3109,10 @@ pub fn materialize_pipeline_eigenmodes(
         .as_ref()
         .map(|current| current.7.clone())
         .unwrap_or_default();
+    let default_operator = current_eigen
+        .as_ref()
+        .map(|current| current.0.kind)
+        .unwrap_or(fullmag_ir::EigenOperatorIR::LinearizedLlg);
     let bias_field_sweep = match &base_ir.study {
         fullmag_ir::StudyIR::Eigenmodes {
             bias_field_sweep, ..
@@ -3210,25 +3214,46 @@ pub fn materialize_pipeline_eigenmodes(
     });
 
     ir.problem_meta.entrypoint_kind = entrypoint_kind.clone();
+    let magnetostatic_bc = payload_eigen_magnetostatic_bc(payload, default_magnetostatic_bc)?;
+    let k_sampling = payload_k_sampling(
+        payload,
+        current_eigen.as_ref().and_then(|current| current.4.clone()),
+    )?;
+    let mut sampling = eigen_sampling_from(&sampling, count);
+    // Scene-authored modal dispersion requests its own result, even when the
+    // workspace IR comes from a Relax stage with no frequency-domain outputs.
+    if payload.get("eigen_calculation_mode").and_then(Value::as_str) == Some("dispersion_modal")
+        && matches!(
+            k_sampling.as_ref(),
+            Some(fullmag_ir::KSamplingIR::Path { points, .. })
+                if points.iter().any(|point| point.k_vector != [0.0; 3])
+        )
+        && !sampling
+            .outputs
+            .iter()
+            .any(|output| matches!(output, fullmag_ir::OutputIR::DispersionCurve { .. }))
+    {
+        sampling.outputs.push(fullmag_ir::OutputIR::DispersionCurve {
+            name: "dispersion".to_string(),
+            include_branch_table: true,
+        });
+    }
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
         dynamics,
         operator: fullmag_ir::EigenOperatorConfigIR {
-            kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
+            kind: payload_eigen_operator(payload, default_operator)?,
             include_demag,
         },
         count,
         target: payload_eigen_target(payload, default_target)?,
         equilibrium: payload_equilibrium_source(payload, default_equilibrium)?,
-        k_sampling: payload_k_sampling(
-            payload,
-            current_eigen.as_ref().and_then(|current| current.4.clone()),
-        )?,
+        k_sampling,
         bias_field_sweep,
         normalization: payload_eigen_normalization(payload)?.unwrap_or(default_normalization),
         damping_policy: payload_eigen_damping_policy(payload)?.unwrap_or(default_damping_policy),
         spin_wave_bc: payload_spin_wave_bc(payload)?.unwrap_or(default_spin_wave_bc),
-        magnetostatic_bc: default_magnetostatic_bc,
-        sampling: eigen_sampling_from(&sampling, count),
+        magnetostatic_bc,
+        sampling,
         mode_tracking: None,
         include_mechanics: false,
         equilibrium_mechanics: None,
@@ -4666,6 +4691,32 @@ fn payload_relax_stop(
     })
 }
 
+fn payload_eigen_operator(
+    payload: &BTreeMap<String, Value>,
+    default: fullmag_ir::EigenOperatorIR,
+) -> Result<fullmag_ir::EigenOperatorIR> {
+    let Some(value) = payload_string_value(payload.get("eigen_operator"), "eigen_operator")? else {
+        return Ok(default);
+    };
+    serde_json::from_value(Value::String(value))
+        .context("invalid eigen_operator in study pipeline payload")
+}
+
+fn payload_eigen_magnetostatic_bc(
+    payload: &BTreeMap<String, Value>,
+    default: fullmag_ir::MagnetostaticBoundaryConditionIR,
+) -> Result<fullmag_ir::MagnetostaticBoundaryConditionIR> {
+    let Some(value) = payload_string_value(
+        payload.get("eigen_magnetostatic_bc"),
+        "eigen_magnetostatic_bc",
+    )?
+    else {
+        return Ok(default);
+    };
+    serde_json::from_value(Value::String(value))
+        .context("invalid eigen_magnetostatic_bc in study pipeline payload")
+}
+
 fn payload_eigen_target(
     payload: &BTreeMap<String, Value>,
     default_target: fullmag_ir::EigenTargetIR,
@@ -4804,6 +4855,9 @@ fn payload_k_sampling(
     payload: &BTreeMap<String, Value>,
     default_sampling: Option<fullmag_ir::KSamplingIR>,
 ) -> Result<Option<fullmag_ir::KSamplingIR>> {
+    let path = payload_string_value(payload.get("eigen_k_path"), "eigen_k_path")?
+        .map(|value| parse_eigen_k_path(&value))
+        .transpose()?;
     let parsed = match payload.get("eigen_k_vector") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => {
@@ -4843,29 +4897,129 @@ fn payload_k_sampling(
         }
         _ => bail!("eigen_k_vector must be a comma-separated string or 3-element array"),
     };
-    Ok(match parsed {
-        Some(k_vector) => Some(fullmag_ir::KSamplingIR::Single { k_vector }),
-        None => default_sampling,
-    })
+    match (parsed, path) {
+        (Some(_), Some(_)) => bail!("eigen_k_vector and eigen_k_path cannot both be set"),
+        (Some(k_vector), None) => Ok(Some(fullmag_ir::KSamplingIR::Single { k_vector })),
+        (None, Some(path)) => Ok(Some(path)),
+        (None, None) => Ok(default_sampling),
+    }
+}
+
+fn parse_eigen_k_path(value: &str) -> Result<fullmag_ir::KSamplingIR> {
+    let (control_points, options) = value.split_once('|').unwrap_or((value, ""));
+    let points = control_points
+        .split(';')
+        .filter(|point| !point.trim().is_empty())
+        .enumerate()
+        .map(|(index, point)| {
+            let entry = point.trim();
+            let (label, vector_text) = match entry.split_once(':') {
+                Some((label, vector_text)) => (label.trim().to_string(), vector_text.trim()),
+                None => (format!("k{index}"), entry),
+            };
+            let label = if label.is_empty() {
+                format!("k{index}")
+            } else {
+                label
+            };
+            let coordinates = vector_text
+                .split(',')
+                .map(|component| {
+                    component
+                        .trim()
+                        .parse::<f64>()
+                        .context("eigen_k_path coordinates must be finite numbers")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if coordinates.len() != 3 || coordinates.iter().any(|value| !value.is_finite()) {
+                bail!("eigen_k_path points must contain exactly three finite coordinates");
+            }
+            Ok(fullmag_ir::KPointIR {
+                label: Some(label),
+                k_vector: [coordinates[0], coordinates[1], coordinates[2]],
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if points.len() < 2 {
+        bail!("eigen_k_path requires at least two control points");
+    }
+
+    let mut samples = None;
+    let mut closed = false;
+    for option in options.split(';').map(str::trim) {
+        let Some((key, raw_value)) = option.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "samples" | "samples_per_segment" => {
+                samples = Some(
+                    raw_value
+                        .split(',')
+                        .filter(|sample| !sample.trim().is_empty())
+                        .map(|sample| {
+                            let parsed = sample
+                                .trim()
+                                .parse::<i128>()
+                                .context("eigen_k_path samples must be integers")?;
+                            let normalized = parsed.max(1);
+                            u32::try_from(normalized)
+                                .context("eigen_k_path samples must fit within u32")
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+            "closed" => {
+                closed = match raw_value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    _ => bail!("eigen_k_path closed option must be 1/0, yes/no, or true/false"),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let segment_count = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    let mut samples_per_segment = samples.unwrap_or_default();
+    if samples_per_segment.is_empty() {
+        samples_per_segment = vec![41; segment_count];
+    } else if samples_per_segment.len() == 1 && segment_count > 1 {
+        samples_per_segment = vec![samples_per_segment[0]; segment_count];
+    } else if samples_per_segment.len() != segment_count {
+        bail!("eigen_k_path samples must match its segment count");
+    }
+
+    let sampling = fullmag_ir::KSamplingIR::Path {
+        points,
+        samples_per_segment,
+        closed,
+    };
+    let errors = sampling.validation_errors("study pipeline eigen_k_path");
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(sampling)
 }
 
 fn payload_spin_wave_bc(
     payload: &BTreeMap<String, Value>,
 ) -> Result<Option<fullmag_ir::SpinWaveBoundaryConditionIR>> {
-    if let Some(config) = payload.get("eigen_spin_wave_bc_config") {
-        if matches!(config, Value::Null) {
-            return Ok(None);
-        }
-        return serde_json::from_value(config.clone())
-            .context("invalid eigen_spin_wave_bc_config in study pipeline payload")
-            .map(Some);
-    }
-    match payload_string(payload, "eigen_spin_wave_bc") {
-        Some(value) => serde_json::from_value(Value::String(value))
-            .context("invalid eigen_spin_wave_bc in study pipeline payload")
-            .map(Some),
-        None => Ok(None),
-    }
+    let value = payload
+        .get("eigen_spin_wave_bc_config")
+        .or_else(|| payload.get("eigen_spin_wave_bc"));
+    let value = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => return Ok(None),
+        Some(Value::String(value)) => Value::String(value.trim().to_string()),
+        Some(value) => value.clone(),
+    };
+    serde_json::from_value(value)
+        .context("invalid spin-wave boundary condition in study pipeline payload")
+        .map(Some)
 }
 
 fn payload_frequency_magnetostatic_bc(
@@ -5584,6 +5738,172 @@ mod pipeline_eigen_solver_policy_tests {
         .expect("eigenmodes pipeline should materialize");
         assert_eq!(stages.len(), 1, "expected exactly one pipeline stage");
         stages.remove(0)
+    }
+
+    #[test]
+    fn authored_fem_floquet_eigen_configuration_survives_pipeline_lowering() {
+        let mut base = time_evolution_base();
+        base.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        let payload = serde_json::from_value::<BTreeMap<String, Value>>(serde_json::json!({
+            "eigen_count": "4",
+            "eigen_calculation_mode": "dispersion_modal",
+            "eigen_target": "frequency_window",
+            "eigen_frequency_min": "9.5e9",
+            "eigen_frequency_max": "1.05e10",
+            "eigen_operator": "full_2x2",
+            "eigen_include_demag": true,
+            "eigen_equilibrium_source": "relax",
+            "eigen_equilibrium_artifact": "",
+            "eigen_normalization": "unit_l2",
+            "eigen_damping_policy": "ignore",
+            "eigen_k_vector": "",
+            "eigen_k_path": "-60:-60000000,0,0; Γ:0,0,0; +60:60000000,0,0 | samples=12,12",
+            "eigen_spin_wave_bc": {
+                "kind": "floquet",
+                "pair_ids": ["x_periodic", "y_periodic"],
+                "phase_convention": "exp_minus_i_k_dot_delta_r"
+            },
+            "eigen_magnetostatic_bc": "floquet_airbox"
+        }))
+        .unwrap();
+        let config = ScriptExecutionConfig {
+            ir: base,
+            antenna_inventory: ScriptAntennaAuthoringInventory::default(),
+            shared_geometry_assets: None,
+            default_until_seconds: None,
+            study_pipeline: Some(StudyPipelineDocument {
+                version: "study_pipeline.v1".to_string(),
+                nodes: vec![StudyPipelineNode::Primitive {
+                    id: "cofeb-floquet-eigenmodes".to_string(),
+                    label: "CoFeB Floquet eigenmodes".to_string(),
+                    enabled: true,
+                    notes: None,
+                    source: Some("script_imported".to_string()),
+                    stage_kind: "eigenmodes".to_string(),
+                    payload,
+                }],
+            }),
+            stages: Vec::new(),
+        };
+
+        let stages = materialize_script_stages_with_output_policy_bounded(
+            config,
+            fullmag_ir::configure_project_autosave_policy,
+            1,
+        )
+        .expect("authored FEM eigenmode stage should materialize through the normal entrypoint");
+        assert_eq!(stages.len(), 1);
+        let stage = &stages[0];
+        assert_eq!(
+            stage.ir.backend_policy.requested_backend,
+            fullmag_ir::BackendTarget::Fem
+        );
+        let fullmag_ir::StudyIR::Eigenmodes {
+            operator,
+            target,
+            equilibrium,
+            k_sampling,
+            spin_wave_bc,
+            magnetostatic_bc,
+            sampling,
+            ..
+        } = &stage.ir.study
+        else {
+            panic!("the pipeline stage should lower to an eigenmodes study");
+        };
+        assert_eq!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2);
+        assert!(operator.include_demag);
+        assert_eq!(
+            target,
+            &fullmag_ir::EigenTargetIR::FrequencyWindow {
+                frequency_min_hz: 9.5e9,
+                frequency_max_hz: 1.05e10,
+            }
+        );
+        assert_eq!(
+            equilibrium,
+            &fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+        );
+        assert_eq!(
+            k_sampling.as_ref(),
+            Some(&fullmag_ir::KSamplingIR::Path {
+                points: vec![
+                    fullmag_ir::KPointIR {
+                        label: Some("-60".to_string()),
+                        k_vector: [-60.0e6, 0.0, 0.0],
+                    },
+                    fullmag_ir::KPointIR {
+                        label: Some("Γ".to_string()),
+                        k_vector: [0.0; 3],
+                    },
+                    fullmag_ir::KPointIR {
+                        label: Some("+60".to_string()),
+                        k_vector: [60.0e6, 0.0, 0.0],
+                    },
+                ],
+                samples_per_segment: vec![12, 12],
+                closed: false,
+            })
+        );
+        assert_eq!(
+            spin_wave_bc.kind(),
+            fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        );
+        assert_eq!(
+            spin_wave_bc.boundary_pair_ids(),
+            vec!["x_periodic", "y_periodic"]
+        );
+        assert_eq!(
+            serde_json::to_value(spin_wave_bc).unwrap()["phase_convention"],
+            serde_json::json!("exp_minus_i_k_dot_delta_r")
+        );
+        assert!(sampling.outputs.contains(&fullmag_ir::OutputIR::DispersionCurve {
+            name: "dispersion".to_string(),
+            include_branch_table: true,
+        }));
+        assert_eq!(
+            magnetostatic_bc,
+            &fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        );
+    }
+
+    #[test]
+    fn eigen_k_path_matches_authoring_default_and_shared_sample_syntax() {
+        let default_path = parse_eigen_k_path("-60000000,0,0; 0,0,0; 60000000,0,0")
+            .expect("an omitted sample option should use the authoring default");
+        let fullmag_ir::KSamplingIR::Path {
+            points,
+            samples_per_segment,
+            closed,
+        } = default_path
+        else {
+            panic!("the authoring path should materialize as path sampling");
+        };
+        assert_eq!(
+            points
+                .iter()
+                .map(|point| point.label.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("k0"), Some("k1"), Some("k2")]
+        );
+        assert_eq!(samples_per_segment, vec![41, 41]);
+        assert!(!closed);
+
+        let shared_samples =
+            parse_eigen_k_path("-1,0,0; 0,0,0; 1,0,0 | samples_per_segment=7; closed=yes")
+                .expect("one sample count should broadcast over a closed path");
+        let fullmag_ir::KSamplingIR::Path {
+            samples_per_segment,
+            closed,
+            ..
+        } = shared_samples
+        else {
+            panic!("the authoring path should materialize as path sampling");
+        };
+        assert_eq!(samples_per_segment, vec![7, 7, 7]);
+        assert!(closed);
+
+        assert!(parse_eigen_k_path("G:NaN,0,0; X:1,0,0 | samples=2").is_err());
     }
 
     #[test]

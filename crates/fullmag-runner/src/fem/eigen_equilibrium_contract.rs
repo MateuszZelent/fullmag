@@ -2879,3 +2879,45 @@ mod producer_provenance_tests {
         assert!(serde_json::from_value::<FemRelaxationProducerProvenance>(value).is_err());
     }
 }
+
+/// Bind an accepted modal plan to the verified equilibrium from its Relax task.
+/// The authored source marker remains intact for the per-sample runner.
+pub fn materialize_accepted_fem_eigen_relax_handoff(
+    target: &fullmag_ir::ExecutionPlanIR,
+    handoff: &AcceptedFemRelaxStageHandoff,
+    source_m0: &[[f64; 3]],
+) -> Result<fullmag_ir::ExecutionPlanIR, RunError> {
+    if handoff.verified_replay().is_none() {
+        return Err(RunError {
+            message: "accepted FEM modal solve requires exact Relax producer evidence".into(),
+        });
+    }
+    if source_m0 != handoff.equilibrium_magnetization.as_slice() {
+        return Err(RunError {
+            message: "accepted modal equilibrium differs from the certified Relax field".into(),
+        });
+    }
+    let mut bound = target.clone();
+    let fullmag_ir::BackendPlanIR::FemEigen(eigen) = &mut bound.backend_plan else {
+        return Err(RunError {
+            message: "accepted Relax handoff requires a FEM modal target".into(),
+        });
+    };
+    if eigen.equilibrium != EquilibriumSourceIR::RelaxedInitialState {
+        return Err(RunError {
+            message: "accepted FEM modal target must request a Relax handoff".into(),
+        });
+    }
+    eigen.equilibrium_magnetization = source_m0.to_vec();
+    if matches!(eigen.k_sampling.as_ref(), Some(KSamplingIR::Path { .. })) {
+        // Validate the certified field for every k on this unchanged static plan.
+        // Native execution revalidates the Provided continuation per sample.
+        eigen.equilibrium = EquilibriumSourceIR::Provided;
+        let validation = handoff.validate_provided_continuation_plan(eigen);
+        eigen.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+        validation?;
+    } else {
+        handoff.validate_target_plan(eigen)?;
+    }
+    Ok(bound)
+}

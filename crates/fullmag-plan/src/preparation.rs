@@ -583,6 +583,125 @@ pub struct PreparationMaterialization {
     pub certificates: Vec<PreparationCertificate>,
 }
 
+/// Return a `FemEigen` plan only when it belongs to the first accepted CPU
+/// Floquet slice. The returned plan is used for mesh/space preparation only;
+/// its equilibrium samples are not a certificate and are never modified here.
+pub fn accepted_fem_eigen_preparation_plan(
+    requested_backend: BackendTarget,
+    execution_plan: &ExecutionPlanIR,
+) -> Result<&fullmag_ir::FemEigenPlanIR, PreparationPlanError> {
+    if requested_backend != BackendTarget::Fem
+        || execution_plan.common.requested_backend != BackendTarget::Fem
+        || execution_plan.common.requested_backend != requested_backend
+    {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation requires an explicit FEM backend request matching the execution plan".into(),
+        ));
+    }
+    if execution_plan.common.resolved_backend != BackendTarget::Fem {
+        return Err(PreparationPlanError::Contract(format!(
+            "FEM eigen preparation requires resolved backend 'fem', got '{}'",
+            execution_plan.common.resolved_backend.as_str()
+        )));
+    }
+    let BackendPlanIR::FemEigen(eigen) = &execution_plan.backend_plan else {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation requires a FEM eigen execution plan".into(),
+        ));
+    };
+    if eigen.fe_order != 1 {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires H1/P1 (FE order 1)".into(),
+        ));
+    }
+    if eigen.precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires FP64 precision in the eigen plan".into(),
+        ));
+    }
+    if !matches!(
+        &eigen.equilibrium,
+        &fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+    ) {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires RelaxedInitialState equilibrium with a declared verified handoff".into(),
+        ));
+    }
+    if execution_plan.common.execution_mode != fullmag_ir::ExecutionMode::Strict {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires strict execution mode".into(),
+        ));
+    }
+    if !eigen.enable_demag
+        || !eigen.operator.include_demag
+        || eigen.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2
+        || eigen.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        || eigen.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        || !eigen.bias_field_samples.is_empty()
+        || eigen.include_mechanics
+        || eigen.mechanical_plan.is_some()
+    {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires passive full-2x2 Floquet-airbox dynamic demag without a bias sweep or mechanics".into(),
+        ));
+    }
+    if eigen.damping_policy != fullmag_ir::EigenDampingPolicyIR::Ignore {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires the passive damping policy".into(),
+        ));
+    }
+    if !matches!(
+        &eigen.target,
+        fullmag_ir::EigenTargetIR::FrequencyWindow { .. }
+    ) {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires a frequency-window target".into(),
+        ));
+    }
+    if !matches!(
+        eigen.k_sampling.as_ref(),
+        Some(fullmag_ir::KSamplingIR::Path { points, .. })
+            if points.len() >= 2
+                && points.iter().any(|point| {
+                    point.k_vector.iter().any(|component| component.is_finite() && *component != 0.0)
+                })
+    ) {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation currently requires a nonzero-k Floquet path".into(),
+        ));
+    }
+
+    let resolution = execution_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .ok_or_else(|| {
+            PreparationPlanError::Contract(
+                "accepted FEM eigen preparation requires typed CPU Floquet execution resolution".into(),
+            )
+        })?;
+    if resolution.requested_device != fullmag_ir::ExecutionDevice::Cpu
+        || resolution.resolved_device != fullmag_ir::ExecutionDevice::Cpu
+        || resolution.requested_precision != fullmag_ir::ExecutionPrecision::Double
+        || resolution.resolved_precision != fullmag_ir::ExecutionPrecision::Double
+    {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation requires requested and resolved CPU FP64 execution".into(),
+        ));
+    }
+    if resolution.resolved_engine != fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation requires the native CPU Floquet-airbox modal engine".into(),
+        ));
+    }
+    if resolution.fallback_used || resolution.fallback_reason.is_some() {
+        return Err(PreparationPlanError::Contract(
+            "accepted FEM eigen preparation rejects execution fallback".into(),
+        ));
+    }
+    Ok(eigen)
+}
+
 impl PreparationMaterialization {
     /// Materialize the FDM preparation producers from an already resolved
     /// execution plan.  The caller supplies fingerprints for the canonical
@@ -899,6 +1018,34 @@ impl PreparationMaterialization {
             &response.mesh,
             response.fe_order,
             response.mesh_build_report.as_ref(),
+            native,
+        )
+    }
+
+    /// Materialize native FEM mesh/space preparation for the first accepted
+    /// passive CPU Floquet eigen slice. Equilibrium handoff bytes and their
+    /// independent certificate are validated downstream by the eigen worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_fem_eigen_execution_plan_for_accepted_run(
+        problem_fingerprint: impl Into<String>,
+        source: PreparationPlanSource,
+        requested_backend: BackendTarget,
+        execution_plan: &ExecutionPlanIR,
+        geometry_fingerprint: impl Into<String>,
+        display_fingerprint: impl Into<String>,
+        native: &NativeFemMeshSpaceEvidence,
+    ) -> Result<Self, PreparationPlanError> {
+        source.validate()?;
+        let eigen = accepted_fem_eigen_preparation_plan(requested_backend, execution_plan)?;
+        Self::from_native_fem_mesh_with_identity(
+            problem_fingerprint,
+            PreparationPlanIdentity::AcceptedRun(source),
+            requested_backend,
+            geometry_fingerprint,
+            display_fingerprint,
+            &eigen.mesh,
+            eigen.fe_order,
+            eigen.mesh_build_report.as_ref(),
             native,
         )
     }
@@ -2835,6 +2982,158 @@ mod tests {
         }
     }
 
+    fn fem_eigen_execution_plan_fixture(mesh: MeshIR, fe_order: u32) -> ExecutionPlanIR {
+        let base = fem_execution_plan_fixture(mesh, fe_order);
+        let BackendPlanIR::Fem(_) = &base.backend_plan else {
+            panic!("expected a FEM fixture plan");
+        };
+        let mut eigen_value = serde_json::to_value(&base.backend_plan)
+            .expect("FEM plan should serialize");
+        let eigen_fields = eigen_value
+            .as_object_mut()
+            .expect("serialized FEM plan is an object");
+        eigen_fields.insert(
+            "equilibrium_magnetization".into(),
+            serde_json::to_value(vec![[1.0, 0.0, 0.0]; 4]).unwrap(),
+        );
+        eigen_fields.insert(
+            "operator".into(),
+            serde_json::to_value(fullmag_ir::EigenOperatorConfigIR {
+                kind: fullmag_ir::EigenOperatorIR::Full2x2,
+                include_demag: true,
+            })
+            .unwrap(),
+        );
+        eigen_fields.insert("count".into(), serde_json::json!(1));
+        eigen_fields.insert(
+            "target".into(),
+            serde_json::to_value(fullmag_ir::EigenTargetIR::FrequencyWindow {
+                frequency_min_hz: 0.0,
+                frequency_max_hz: 10.0e9,
+            })
+            .unwrap(),
+        );
+        eigen_fields.insert(
+            "equilibrium".into(),
+            serde_json::to_value(fullmag_ir::EquilibriumSourceIR::RelaxedInitialState).unwrap(),
+        );
+        eigen_fields.insert(
+            "normalization".into(),
+            serde_json::to_value(fullmag_ir::EigenNormalizationIR::UnitL2).unwrap(),
+        );
+        eigen_fields.insert(
+            "k_sampling".into(),
+            serde_json::to_value(fullmag_ir::KSamplingIR::Path {
+                points: vec![
+                    fullmag_ir::KPointIR {
+                        label: Some("minus_k".into()),
+                        k_vector: [-60.0e6, 0.0, 0.0],
+                    },
+                    fullmag_ir::KPointIR {
+                        label: Some("plus_k".into()),
+                        k_vector: [60.0e6, 0.0, 0.0],
+                    },
+                ],
+                samples_per_segment: vec![1],
+                closed: false,
+            })
+            .unwrap(),
+        );
+        eigen_fields.insert(
+            "damping_policy".into(),
+            serde_json::to_value(fullmag_ir::EigenDampingPolicyIR::Ignore).unwrap(),
+        );
+        eigen_fields.insert("enable_exchange".into(), serde_json::json!(true));
+        eigen_fields.insert("enable_demag".into(), serde_json::json!(true));
+        for field in [
+            "mesh_source",
+            "interfacial_dmi",
+            "dmi_interface_normal",
+            "bulk_dmi",
+            "external_field",
+        ] {
+            eigen_fields.insert(field.into(), serde_json::Value::Null);
+        }
+        eigen_fields.insert(
+            "spin_wave_bc".into(),
+            serde_json::to_value(fullmag_ir::SpinWaveBoundaryConditionIR::Config(
+                fullmag_ir::SpinWaveBoundaryConfigIR {
+                    kind: fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+                    boundary_pair_id: Some("x_faces".into()),
+                    pair_ids: Vec::new(),
+                    phase_convention: fullmag_ir::PhaseConventionIR::default(),
+                    surface_anisotropy_ks: None,
+                    surface_anisotropy_axis: None,
+                },
+            ))
+            .unwrap(),
+        );
+        eigen_fields.insert(
+            "magnetostatic_bc".into(),
+            serde_json::to_value(fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox)
+                .unwrap(),
+        );
+        eigen_fields.insert("include_mechanics".into(), serde_json::json!(false));
+        assert_fem_eigen_required_fields(eigen_fields);
+        let eigen = serde_json::from_value::<fullmag_ir::FemEigenPlanIR>(eigen_value)
+            .expect("FEM plan fields plus eigen scope should deserialize");
+        let mut common = base.common;
+        common.requested_backend = BackendTarget::Fem;
+        let mut plan = ExecutionPlanIR {
+            common,
+            backend_plan: BackendPlanIR::FemEigen(eigen),
+            output_plan: base.output_plan,
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
+        };
+        plan.provenance.fem_eigen_execution_resolution = Some(
+            fullmag_ir::FemEigenExecutionResolutionIR {
+                requested_device: fullmag_ir::ExecutionDevice::Cpu,
+                resolved_device: fullmag_ir::ExecutionDevice::Cpu,
+                requested_precision: fullmag_ir::ExecutionPrecision::Double,
+                resolved_precision: fullmag_ir::ExecutionPrecision::Double,
+                requested_engine: fullmag_ir::FemEigenEngineIR::Auto,
+                resolved_engine: fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc,
+                fallback_used: false,
+                fallback_reason: None,
+                selection_reason: "fem_eigen.floquet_airbox_dynamic_demag.explicit_cpu".into(),
+            },
+        );
+        plan
+    }
+
+    fn assert_fem_eigen_required_fields(fields: &serde_json::Map<String, serde_json::Value>) {
+        const REQUIRED_FIELDS: &[&str] = &[
+            "mesh_name",
+            "mesh_source",
+            "mesh",
+            "fe_order",
+            "hmax",
+            "equilibrium_magnetization",
+            "material",
+            "operator",
+            "count",
+            "target",
+            "equilibrium",
+            "normalization",
+            "damping_policy",
+            "enable_exchange",
+            "enable_demag",
+            "interfacial_dmi",
+            "dmi_interface_normal",
+            "bulk_dmi",
+            "external_field",
+            "gyromagnetic_ratio",
+            "precision",
+            "exchange_bc",
+        ];
+        for field in REQUIRED_FIELDS {
+            assert!(
+                fields.contains_key(*field),
+                "FEM eigen fixture must include required field `{field}`"
+            );
+        }
+    }
+
     fn native_fem_mesh_space_evidence(mesh: &MeshIR, fe_order: u32) -> NativeFemMeshSpaceEvidence {
         NativeFemMeshSpaceEvidence {
             abi_version: NATIVE_FEM_MESH_SPACE_ABI_VERSION,
@@ -3149,5 +3448,120 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("resolved 3D H1 order-1 space"));
+    }
+
+    #[test]
+    fn accepted_fem_eigen_materialization_is_scoped_to_certifiable_cpu_floquet_p1() {
+        let mesh = fem_mesh_fixture();
+        let plan = fem_eigen_execution_plan_fixture(mesh.clone(), 1);
+        let native = native_fem_mesh_space_evidence(&mesh, 1);
+        let source = PreparationPlanSource::accepted_run_step(
+            "run-fem-eigen-preparation",
+            fingerprint('a'),
+            "step:eigen",
+        )
+        .unwrap();
+        let materialized =
+            PreparationMaterialization::from_fem_eigen_execution_plan_for_accepted_run(
+                fingerprint('a'),
+                source,
+                BackendTarget::Fem,
+                &plan,
+                fingerprint('c'),
+                fingerprint('d'),
+                &native,
+            )
+            .expect("the explicit CPU FP64 Floquet P1 plan should materialize native evidence");
+
+        assert_eq!(materialized.plan.resolved_backend, BackendTarget::Fem);
+        assert_eq!(
+            materialized.plan.mesh.output_fingerprint,
+            native.topology_fingerprint
+        );
+        assert_eq!(
+            materialized.plan.space.output_fingerprint,
+            native.space_fingerprint
+        );
+        assert!(materialized
+            .certificates
+            .iter()
+            .all(|certificate| certificate.validate_for(&materialized.plan).is_ok()));
+
+        let reject = |invalid: ExecutionPlanIR| {
+            PreparationMaterialization::from_fem_eigen_execution_plan_for_accepted_run(
+                fingerprint('a'),
+                PreparationPlanSource::accepted_run_step(
+                    "run-fem-eigen-preparation",
+                    fingerprint('a'),
+                    "step:eigen",
+                )
+                .unwrap(),
+                BackendTarget::Fem,
+                &invalid,
+                fingerprint('c'),
+                fingerprint('d'),
+                &native,
+            )
+            .unwrap_err()
+        };
+        let mut provided = plan.clone();
+        if let BackendPlanIR::FemEigen(eigen) = &mut provided.backend_plan {
+            eigen.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+        }
+        assert!(reject(provided).to_string().contains("RelaxedInitialState"));
+
+        let mut higher_order = plan.clone();
+        if let BackendPlanIR::FemEigen(eigen) = &mut higher_order.backend_plan {
+            eigen.fe_order = 2;
+        }
+        assert!(reject(higher_order).to_string().contains("P1"));
+
+        let mut lowest_target = plan.clone();
+        if let BackendPlanIR::FemEigen(eigen) = &mut lowest_target.backend_plan {
+            eigen.target = fullmag_ir::EigenTargetIR::Lowest;
+        }
+        assert!(reject(lowest_target)
+            .to_string()
+            .contains("frequency-window"));
+
+        let mut single_precision = plan.clone();
+        if let BackendPlanIR::FemEigen(eigen) = &mut single_precision.backend_plan {
+            eigen.precision = fullmag_ir::ExecutionPrecision::Single;
+        }
+        assert!(reject(single_precision).to_string().contains("FP64"));
+
+        let mut auto_backend = plan.clone();
+        auto_backend.common.requested_backend = BackendTarget::Auto;
+        assert!(reject(auto_backend)
+            .to_string()
+            .contains("explicit FEM backend"));
+        assert!(accepted_fem_eigen_preparation_plan(BackendTarget::Auto, &plan)
+            .unwrap_err()
+            .to_string()
+            .contains("explicit FEM backend"));
+
+        let mut fallback = plan.clone();
+        let resolution = fallback
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_mut()
+            .unwrap();
+        resolution.fallback_used = true;
+        resolution.fallback_reason = Some("gpu_modal_device_krylov_unavailable".into());
+        assert!(reject(fallback).to_string().contains("fallback"));
+
+        let mut gpu = plan.clone();
+        gpu.provenance
+            .fem_eigen_execution_resolution
+            .as_mut()
+            .unwrap()
+            .requested_device = fullmag_ir::ExecutionDevice::Gpu;
+        assert!(reject(gpu).to_string().contains("CPU"));
+
+        let mut damped = plan;
+        if let BackendPlanIR::FemEigen(eigen) = &mut damped.backend_plan {
+            eigen.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+        }
+        assert!(reject(damped).to_string().contains("passive"));
     }
 }

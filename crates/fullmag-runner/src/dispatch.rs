@@ -2186,7 +2186,7 @@ impl FemStaticPbcDecision {
 /// | exchange + demag + anisotropy        | NativeDemagPoisson       |
 /// | exchange + demag + DMI               | NativeDemagPoisson       |
 /// | thermal / STT / Oersted / MEL        | Unsupported              |
-fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
+pub(crate) fn fem_static_periodic_decision(plan: &FemPlanIR) -> FemStaticPbcDecision {
     if plan.mesh.periodic_node_pairs.is_empty() {
         return FemStaticPbcDecision::native(FemStaticPbcLane::None);
     }
@@ -3044,7 +3044,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     };
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let runtime_outputs = outputs;
-    let executed = match engine {
+    let mut executed = match engine {
         FemEngine::CpuNative => {
             let cpu_plan = fem_plan_for_cpu_native(&normalized_plan);
             execute_native_fem(
@@ -3072,8 +3072,6 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             )
         }
     }?;
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    let mut executed = executed;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if let Some(mut bundle) = transport_bundle {
         if let Some(context) = physics_execution_context {
@@ -3109,6 +3107,35 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             executed.field_snapshots.extend(bundle.field_snapshots);
         }
         executed.auxiliary_artifacts.extend(bundle.artifacts);
+    }
+    if executed.result.status == crate::types::RunStatus::Completed
+        && !normalized_plan.mesh.periodic_node_pairs.is_empty()
+        && normalized_plan.relaxation.is_some()
+        && matches!(
+            pbc_decision.lane,
+            FemStaticPbcLane::NativeExchangeOnly
+                | FemStaticPbcLane::NativeAnisotropy
+                | FemStaticPbcLane::NativeDemagPoisson
+        )
+    {
+        let attestation =
+            crate::fem_static_pbc_attestation::FemStaticPbcLaneAttestationV1::from_completed_native_dispatch(
+                plan,
+                &pbc_decision,
+                &executed.provenance.execution_engine,
+                &executed.provenance.precision,
+            )?
+            .auxiliary_artifact()?;
+        if executed
+            .auxiliary_artifacts
+            .iter()
+            .any(|artifact| artifact.relative_path == attestation.relative_path)
+        {
+            return Err(RunError {
+                message: "duplicate_fem_static_pbc_lane_attestation".into(),
+            });
+        }
+        executed.auxiliary_artifacts.push(attestation);
     }
     Ok(executed)
 }
