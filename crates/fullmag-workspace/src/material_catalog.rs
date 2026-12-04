@@ -1,7 +1,7 @@
 //! Durable per-user material catalog. Scene assets are independent copies.
 pub use fullmag_authoring::{
     validate_material_properties_for_class, validate_material_source, MaterialAnisotropyReference,
-    MaterialClass, MaterialElasticSymmetry, MaterialMagnetoelasticKind,
+    MaterialClass, MaterialElasticSymmetry, MaterialMagnetoelasticKind, MaterialMechanicalDamping,
 };
 use fullmag_authoring::{
     validate_material_source_project, SceneMaterialReference, SceneMaterialSource,
@@ -87,7 +87,21 @@ pub struct MaterialPropertiesResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c14_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c22_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c23_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c55_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c66_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voigt_21_pa: Option<[f64; 21]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_damping_eta_m_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping: Option<MaterialMechanicalDamping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnetoelastic_kind: Option<MaterialMagnetoelasticKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,7 +142,14 @@ impl From<&MaterialPropertiesResource> for SceneMaterialSourceProperties {
             c13_pa: properties.c13_pa,
             c33_pa: properties.c33_pa,
             c14_pa: properties.c14_pa,
+            c22_pa: properties.c22_pa,
+            c23_pa: properties.c23_pa,
+            c55_pa: properties.c55_pa,
+            c66_pa: properties.c66_pa,
+            voigt_21_pa: properties.voigt_21_pa,
+            crystal_rotation_so3: properties.crystal_rotation_so3,
             mechanical_damping_eta_m_per_s: properties.mechanical_damping_eta_m_per_s,
+            mechanical_damping: properties.mechanical_damping.clone(),
             magnetoelastic_kind: properties.magnetoelastic_kind,
             b1_j_m3: properties.b1_j_m3,
             b2_j_m3: properties.b2_j_m3,
@@ -161,7 +182,14 @@ impl From<&SceneMaterialSourceProperties> for MaterialPropertiesResource {
             c13_pa: properties.c13_pa,
             c33_pa: properties.c33_pa,
             c14_pa: properties.c14_pa,
+            c22_pa: properties.c22_pa,
+            c23_pa: properties.c23_pa,
+            c55_pa: properties.c55_pa,
+            c66_pa: properties.c66_pa,
+            voigt_21_pa: properties.voigt_21_pa,
+            crystal_rotation_so3: properties.crystal_rotation_so3,
             mechanical_damping_eta_m_per_s: properties.mechanical_damping_eta_m_per_s,
+            mechanical_damping: properties.mechanical_damping.clone(),
             magnetoelastic_kind: properties.magnetoelastic_kind,
             b1_j_m3: properties.b1_j_m3,
             b2_j_m3: properties.b2_j_m3,

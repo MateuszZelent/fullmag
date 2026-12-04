@@ -4,6 +4,10 @@ import type {
   ObjectInteractionPatchRequest,
   SceneResource,
 } from "@/kernel/api/apiTypes";
+import {
+  fromIrStiffnessSymmetry,
+  toIrStiffnessSymmetry,
+} from "@/shared/domain/material/elasticMath";
 
 export const BACKEND_INTERACTION_IDS = [
   "exchange",
@@ -1061,8 +1065,13 @@ function valuesFromParams(
       params.damping && typeof params.damping === "object" && !Array.isArray(params.damping)
         ? (params.damping as JsonObject)
         : {};
+    const normalizedDraftSymmetry = (() => {
+      const canonical = fromIrStiffnessSymmetry(stiffness.symmetry);
+      if (canonical === "anisotropic") return "anisotropic_voigt_21";
+      return canonical ?? stringValue(stiffness.symmetry, "cubic");
+    })();
     const values: Record<string, string | string[]> = {
-      symmetry: stringValue(stiffness.symmetry, "cubic"),
+      symmetry: normalizedDraftSymmetry,
       density_kg_m3: stringValue(params.density_kg_m3, "5170"),
       lambda_pa: stringValue(stiffness.lambda_pa, "107.7e9"),
       mu_pa: stringValue(stiffness.mu_pa, "76.4e9"),
@@ -1200,10 +1209,11 @@ function objectParamsFromDraft(
     const density = parseNumber(draft.values.density_kg_m3, "Density");
     if ("error" in density) return density;
     if (density.value <= 0) return { error: "Density must be strictly positive." };
-    const symmetry = stringValue(
+    const rawSymmetry = stringValue(
       draft.values.symmetry,
       stringValue(existingStiffness.symmetry, "cubic"),
     );
+    const symmetry = toIrStiffnessSymmetry(rawSymmetry) ?? rawSymmetry;
 
     let stiffness: JsonObject;
     if (symmetry === "isotropic") {
@@ -1256,7 +1266,7 @@ function objectParamsFromDraft(
         c33_pa: c33.value,
         c44_pa: c44.value,
       };
-    } else if (symmetry === "trigonal_3m") {
+    } else if (symmetry === "trigonal3m") {
       const c11 = parseNumber(draft.values.c11_pa, "C11");
       if ("error" in c11) return c11;
       const c12 = parseNumber(draft.values.c12_pa, "C12");
@@ -1282,7 +1292,7 @@ function objectParamsFromDraft(
       const c44 = parseNumber(draft.values.c44_pa, "C44");
       if ("error" in c44) return c44;
       stiffness = {
-        symmetry: "trigonal_3m",
+        symmetry: "trigonal3m",
         c11_pa: c11.value,
         c12_pa: c12.value,
         c13_pa: c13.value,
@@ -1290,7 +1300,7 @@ function objectParamsFromDraft(
         c33_pa: c33.value,
         c44_pa: c44.value,
       };
-    } else if (symmetry === "tetragonal_4mmm") {
+    } else if (symmetry === "tetragonal4mmm") {
       const c11 = parseNumber(draft.values.c11_pa, "C11");
       if ("error" in c11) return c11;
       const c12 = parseNumber(draft.values.c12_pa, "C12");
@@ -1316,7 +1326,7 @@ function objectParamsFromDraft(
       );
       if ("error" in c66) return c66;
       stiffness = {
-        symmetry: "tetragonal_4mmm",
+        symmetry: "tetragonal4mmm",
         c11_pa: c11.value,
         c12_pa: c12.value,
         c13_pa: c13.value,
@@ -1379,7 +1389,7 @@ function objectParamsFromDraft(
         c55_pa: c55.value,
         c66_pa: c66.value,
       };
-    } else if (symmetry === "anisotropic_voigt_21") {
+    } else if (symmetry === "anisotropic_voigt21") {
       const upper = parseVector21WithFallback(
         draft.values.upper_triangle_pa,
         "Voigt upper triangle",
@@ -1387,11 +1397,11 @@ function objectParamsFromDraft(
       );
       if ("error" in upper) return upper;
       stiffness = {
-        symmetry: "anisotropic_voigt_21",
+        symmetry: "anisotropic_voigt21",
         upper_triangle_pa: upper.value,
       };
     } else {
-      return { error: `Unsupported elastic stiffness symmetry '${symmetry}'.` };
+      return { error: `Unsupported elastic stiffness symmetry '${rawSymmetry}'.` };
     }
 
     const dampingKind = stringValue(
