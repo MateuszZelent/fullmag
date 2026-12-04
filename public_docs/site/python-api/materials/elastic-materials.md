@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-12-04
-reviewed_revision: fc0e4e97cd4a7d09a47068096b7ec81972d8bffd
+reviewed_revision: 8611d4a8d2a3dc621d78972768f767e5c9398648
 ---
 
 # Elastic materials
@@ -267,8 +267,16 @@ assert fm.ElasticMaterial.from_catalog_properties(
   indefinite viscosity tensors, incompatible constant sets, negative density, magnetic/coupling
   keys inside `ElasticMaterial.from_catalog_properties(...)`, or assigning magnetic materials to a
   `SolidHandle` / `NonMagneticSolid` before planning.
+- **Near-incompressible elasticity ($\nu_{\mathrm{eff}} \ge 0.499$):** automatically activates
+  mixed displacement–pressure ($u$–$p$) saddle-point formulations across all four lanes—Taylor–Hood
+  $[H^1(P_2)]^3 \times H^1(P_1^{\mathrm{cont}})$ on FEM (`oneMKL PARDISO mtype=-2` / `MUMPS SYM=2`
+  on CPU, `cuDSS` symmetric indefinite + 2-step iterative refinement on GPU) and staggered mixed
+  $u$–$p$ on 3D Virieux FDM (`AL-Uzawa` / `PARDISO mtype=-2` / `cuDSS`), with native `"pressure"`
+  ($\mathrm{Pa}$) snapshot export.
 - **Unsupported combinations** (such as `thermal_bath=True` with zero damping, `Tet4` with
-  $\nu_{\mathrm{eff}} \ge 0.48$, $\nu_{\mathrm{eff}} \ge 0.499$, or `Float32` FEM/spectral
+  $\nu_{\mathrm{eff}} \ge 0.48$, FDM `GeometricMg` or `SpectralZThomasPcg` at
+  $\nu_{\mathrm{eff}} \ge 0.499$, FEM Taylor–Hood `P2/P1` paired with explicit `CentralDifference`,
+  SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral stages, or `Float32` FEM/spectral
   mechanics) fail closed at planning without silent substitution.
 
 (python-api-materials-elastic-materials-discrete-realization)=
@@ -276,10 +284,10 @@ assert fm.ElasticMaterial.from_catalog_properties(
 
 | Solver | Device | Elastic material & solid support | Qualification boundary |
 |---|---|---|---|
-| FDM | CPU | Full 7-class `Elasticity`/`ElasticMaterial`, Bond rotation, Virieux / 4-grid Lebedev / `IMEX-z`, `elastic_only` | Validated in FP64 (`G1`–`G8` + pure-phonon suite) |
-| FDM | GPU | CUDA 3.5D ping-pong Virieux / `IMEX-z`, `cuDSS` / `GMG` / `SpectralZThomasPCG`, `elastic_only` | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
-| FEM | CPU | Conforming `SubMesh`/`ParSubMesh`, `Tet4` / `Prism6` (`MITC6+EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$), `elastic_only` | Validated in FP64 (`G1`–`G8` + 4-rank MPI `G8`) |
-| FEM | GPU | `GpuElasticCudssSolver` Frozen-Factor PCG (with 2-step iterative refinement), `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, `elastic_only` | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
+| FDM | CPU | Full 7-class `Elasticity`/`ElasticMaterial`, Bond rotation, Virieux / 4-grid Lebedev / `IMEX-z`, staggered mixed $u$–$p$ ($\nu_{\mathrm{eff}} \ge 0.499$), `elastic_only` | Validated in FP64 (`G1`–`G11` + pure-phonon suite) |
+| FDM | GPU | CUDA 3.5D ping-pong Virieux / `IMEX-z`, `cuDSS` / `GMG` / `SpectralZThomasPCG`, staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$), `elastic_only` | Validated in FP64 on RTX 4080 SUPER (`G1`–`G11`, parity $< 10^{-14}$) |
+| FEM | CPU | Conforming `SubMesh`/`ParSubMesh`, `Tet4` / `Prism6` (`MITC6+EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$) / Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), `elastic_only` | Validated in FP64 (`G1`–`G11` + 4-rank MPI `G8`) |
+| FEM | GPU | `GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$, 2-step IR), `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, `elastic_only` | Validated in FP64 on RTX 4080 SUPER (`G1`–`G11`, parity $< 10^{-12}$) |
 
 (python-api-materials-elastic-materials-implementation-mapping)=
 ## Implementation mapping
@@ -299,7 +307,8 @@ Python authoring and IR lowering live in `packages/fullmag-py/src/fullmag/model/
 Authoring, material-class enforcement, catalog round-trip, and Born/Bond checks are verified in
 `packages/fullmag-py/tests/` alongside end-to-end physics verification in
 `examples/validation/magnetoelastic_g1_variational_fd.py` through
-`magnetoelastic_g8_four_lane_parity.py` and
+`magnetoelastic_g11_taylor_hood.py` (including near-incompressible $\nu \in [0.499, 0.49999]$
+Taylor–Hood `P2/P1` and staggered FDM mixed $u$–$p$ locking immunity in `G11`, `30/30` PASS) and
 `examples/validation/test_task15b_pure_phonon_elastic_only.py`.
 
 (python-api-materials-elastic-materials-limitations)=

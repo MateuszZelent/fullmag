@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/magnetostriction-laws.md",
-    "reviewed_revision": "bb3c72e2e336f02e1bdc5334c7e4a231dec226ed",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
     "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
@@ -9,25 +9,25 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, Barnett/EdH (G9), Nanson shape rotation (G10), and anisotropy_reference verified in FP64 across G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, Barnett/EdH (G9), Nanson shape rotation (G10), and anisotropy_reference verified in FP64 on RTX 4080 SUPER across G1-G11."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, Barnett/EdH (G9), Nanson shape rotation (G10), and anisotropy_reference verified in FP64 across G1-G11."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, Barnett/EdH (G9), Nanson shape rotation (G10), and anisotropy_reference verified in FP64 on RTX 4080 SUPER across G1-G11."
     }
   ],
   "equations": [],
@@ -230,6 +230,46 @@
         "problem_ir": "magnetoelastic_modules[].include_lattice_rotation"
       },
       {
+        "python": "MagnetoelasticMaterial.include_shape_rotation",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean (defaults `False`)",
+        "meaning": "enable Nanson $\\mathcal{O}(\\lVert\\mathbf{s}\\rVert^2)$ surface-tilt shape-anisotropy coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_shape_rotation"
+      },
+      {
+        "python": "MagnetoelasticMaterial.include_barnett_field",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean alias for `include_barnett_gyromagnetic` (defaults `False`)",
+        "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic"
+      },
+      {
+        "python": "MagnetoelasticMaterial.include_barnett_gyromagnetic",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean alias for `include_barnett_field` (defaults `False`)",
+        "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic"
+      },
+      {
+        "python": "MagnetoelasticMaterial.shape_normal",
+        "type": "Sequence[float] | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "finite non-zero 3-vector ($\\lVert\\mathbf{n}_0\\rVert_2 > 10^{-12}$, unit-normalized)",
+        "meaning": "reference thin-film surface normal $\\hat{\\mathbf{n}}_0$ for Nanson shape rotation",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].shape_normal"
+      },
+      {
         "python": "MagnetoelasticCoupling.kind",
         "type": "str",
         "default": "\"cubic\"",
@@ -318,6 +358,46 @@
         "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ rotational coupling",
         "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
         "problem_ir": "magnetoelastic_modules[].include_lattice_rotation"
+      },
+      {
+        "python": "MagnetoelasticCoupling.include_shape_rotation",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean",
+        "meaning": "enable Nanson $\\mathcal{O}(\\lVert\\mathbf{s}\\rVert^2)$ surface-tilt shape-anisotropy coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_shape_rotation"
+      },
+      {
+        "python": "MagnetoelasticCoupling.include_barnett_field",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean alias for `include_barnett_gyromagnetic` (defaults `False`)",
+        "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic"
+      },
+      {
+        "python": "MagnetoelasticCoupling.include_barnett_gyromagnetic",
+        "type": "bool | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "boolean alias for `include_barnett_field` (defaults `False`)",
+        "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic"
+      },
+      {
+        "python": "MagnetoelasticCoupling.shape_normal",
+        "type": "Sequence[float]",
+        "default": "(0.0, 0.0, 1.0)",
+        "si_unit": "$1$",
+        "validation": "finite non-zero 3-vector ($\\lVert\\mathbf{n}_0\\rVert_2 > 10^{-12}$, unit-normalized)",
+        "meaning": "reference thin-film surface normal $\\hat{\\mathbf{n}}_0$ for Nanson shape rotation",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].shape_normal"
       },
       {
         "python": "MagnetoelasticCoupling.anisotropy_reference",

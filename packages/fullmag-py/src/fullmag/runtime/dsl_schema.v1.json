@@ -6924,22 +6924,34 @@
           "default": false,
           "default_repr": "False",
           "kind": "keyword_only",
+          "meaning": "enable Nanson $\\mathcal{O}(\\lVert\\mathbf{s}\\rVert^2)$ surface-tilt shape-anisotropy coupling",
           "name": "include_shape_rotation",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_shape_rotation",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean"
         },
         {
           "annotation": "bool | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
           "name": "include_barnett_field",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean alias for `include_barnett_gyromagnetic` (defaults `False`)"
         },
         {
           "annotation": "bool | None",
           "default_repr": "None",
           "kind": "keyword_only",
+          "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
           "name": "include_barnett_gyromagnetic",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean alias for `include_barnett_field` (defaults `False`)"
         },
         {
           "annotation": "Sequence[float]",
@@ -6950,8 +6962,12 @@
           ],
           "default_repr": "(0.0, 0.0, 1.0)",
           "kind": "keyword_only",
+          "meaning": "reference thin-film surface normal $\\hat{\\mathbf{n}}_0$ for Nanson shape rotation",
           "name": "shape_normal",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].shape_normal",
+          "required": false,
+          "unit": "1",
+          "validation": "finite non-zero 3-vector ($\\lVert\\mathbf{n}_0\\rVert_2 > 10^{-12}$, unit-normalized)"
         },
         {
           "annotation": "AnisotropyReference",
@@ -23714,6 +23730,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "d75d60eb052596fffc9b64ffd3d75c3b53dc6dab5ff974d80af12583f34ac7ba",
+  "schema_sha256": "03845acd6069f9a2fa0758bfec939f998b66263c1f98758a1b7566f91b06d3a3",
   "schema_version": "dsl_schema.v1"
 }
