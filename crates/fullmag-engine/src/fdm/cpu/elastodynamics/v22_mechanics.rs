@@ -3066,7 +3066,7 @@ pub fn solve_v22_quasistatic(
     let mut dyn_fy = vec![0.0_f64; grid.n_fy];
     let mut dyn_fz = vec![0.0_f64; grid.n_fz];
     if drives.has_face_forces {
-        drives.add_face_forces(t_s, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
+        drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
     }
 
     let is_nl = grid.v22.has_green_lagrange;
@@ -3085,7 +3085,7 @@ pub fn solve_v22_quasistatic(
     } else {
         picard_tol.min(1.0e-12)
     };
-    let area_min = if grid.plane_stress_2d {
+    let area_min = if grid.layout == FdmMechanicalLayoutIR::PlaneStress2D {
         grid.cell_m[0] * grid.cell_m[1]
     } else {
         (grid.cell_m[0] * grid.cell_m[1])
@@ -3648,7 +3648,7 @@ fn eval_v22_dynamic_forces(
     }
 
     if drives.has_face_forces {
-        drives.add_face_forces(t_s, fx_out, fy_out, fz_out)?;
+        drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, fx_out, fy_out, fz_out)?;
     }
     Ok(eval)
 }
@@ -3866,7 +3866,7 @@ pub fn step_v22_implicit_hht(
         &mut f0x, &mut f0y, &mut f0z, &mut f0sp, &mut rg0, &mut rw0,
     )?;
     if drives.has_face_forces {
-        drives.add_face_forces(t_start, &mut f0x, &mut f0y, &mut f0z)?;
+        drives.add_face_forces(grid, &scratch.ghost_tractions, t_start, &mut f0x, &mut f0y, &mut f0z)?;
     }
 
     // Initialize acceleration a^0 = M^{-1} (F^0 - D v^0) if needed.
@@ -3964,7 +3964,7 @@ pub fn step_v22_implicit_hht(
     let mut dyn_fy = vec![0.0_f64; grid.n_fy];
     let mut dyn_fz = vec![0.0_f64; grid.n_fz];
     if drives.has_face_forces {
-        drives.add_face_forces(t_start + dt_sub, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
+        drives.add_face_forces(grid, &scratch.ghost_tractions, t_start + dt_sub, &mut dyn_fx, &mut dyn_fy, &mut dyn_fz)?;
     }
 
     let mut diag = V22PackedVec::zeros(grid);
@@ -4015,7 +4015,7 @@ pub fn step_v22_implicit_hht(
     } else {
         1.0e-11
     };
-    let area_min = if grid.plane_stress_2d {
+    let area_min = if grid.layout == FdmMechanicalLayoutIR::PlaneStress2D {
         grid.cell_m[0] * grid.cell_m[1]
     } else {
         (grid.cell_m[0] * grid.cell_m[1])
