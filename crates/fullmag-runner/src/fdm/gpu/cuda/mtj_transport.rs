@@ -3,12 +3,6 @@
 //! Bridges resolved [`fullmag_ir::FdmMultilayerPlanIR`] transport/circuit descriptors to the
 //! additive Slice M1.2 C ABI (`backends/fdm/include/mtj_abi_v1.h`, `fullmag-fdm-sys`).
 
-use std::f64::consts::PI;
-
-use fullmag_ir::TimeEnvelopeIR;
-
-use crate::types::RunError;
-
 #[cfg(feature = "cuda")]
 use std::ffi::CStr;
 
@@ -30,225 +24,13 @@ use crate::fdm::cpu::multilayer_mtj_driver::{
 };
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::NativeFdmBackend;
+#[cfg(feature = "cuda")]
+use crate::time_envelope::compile_time_envelope_to_program;
+#[cfg(feature = "cuda")]
+use crate::types::RunError;
 
-const _: () = assert!(fullmag_expr::TIME_PROGRAM_VERSION == 1);
 #[cfg(feature = "cuda")]
 const _: () = assert!(fullmag_expr::TIME_PROGRAM_VERSION == ffi::FULLMAG_TIME_EXPRESSION_VERSION);
-
-const OP_RETURN: f64 = 0.0;
-const OP_PUSH: f64 = 1.0;
-const OP_LOAD_T: f64 = 2.0;
-const OP_ADD: f64 = 3.0;
-const OP_SUB: f64 = 4.0;
-const OP_MUL: f64 = 5.0;
-const OP_DIV: f64 = 6.0;
-const OP_SIN: f64 = 9.0;
-const OP_ABS: f64 = 22.0;
-const OP_MIN: f64 = 23.0;
-const OP_MAX: f64 = 24.0;
-const OP_HEAVISIDE: f64 = 25.0;
-
-#[inline]
-fn emit_push(code: &mut Vec<f64>, value: f64) {
-    code.push(OP_PUSH);
-    code.push(value);
-}
-
-#[inline]
-fn emit_sinc_clamped_arg(code: &mut Vec<f64>, pi_bw: f64, center_s: f64, eps: f64) {
-    emit_push(code, pi_bw);
-    code.push(OP_LOAD_T);
-    emit_push(code, center_s);
-    code.push(OP_SUB);
-    code.push(OP_MUL);
-    code.push(OP_ABS);
-    emit_push(code, eps);
-    code.push(OP_MAX);
-}
-
-/// Compile a runtime [`TimeEnvelopeIR`] into `fullmag_time_expr.v1` bytecode so the CUDA
-/// backend evaluates the exact same envelope as CPU [`crate::time_envelope::evaluate_time_envelope`].
-pub(crate) fn compile_time_envelope_to_program(
-    envelope: &TimeEnvelopeIR,
-) -> Result<Vec<f64>, RunError> {
-    let mut code = Vec::new();
-    match envelope {
-        TimeEnvelopeIR::Constant { value } => {
-            if !value.is_finite() {
-                return Err(RunError {
-                    message: "MTJ constant time envelope value must be finite".to_string(),
-                });
-            }
-            emit_push(&mut code, *value);
-            code.push(OP_RETURN);
-        }
-        TimeEnvelopeIR::Sinusoidal {
-            amplitude,
-            frequency_hz,
-            phase_rad,
-            offset,
-        } => {
-            if ![*amplitude, *frequency_hz, *phase_rad, *offset]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return Err(RunError {
-                    message: "MTJ sinusoidal time envelope parameters must be finite".to_string(),
-                });
-            }
-            emit_push(&mut code, *offset);
-            emit_push(&mut code, *amplitude);
-            emit_push(&mut code, 2.0 * PI * frequency_hz);
-            code.push(OP_LOAD_T);
-            code.push(OP_MUL);
-            emit_push(&mut code, *phase_rad);
-            code.push(OP_ADD);
-            code.push(OP_SIN);
-            code.push(OP_MUL);
-            code.push(OP_ADD);
-            code.push(OP_RETURN);
-        }
-        TimeEnvelopeIR::Pulse {
-            amplitude,
-            t_on_s,
-            t_off_s,
-        } => {
-            if ![*amplitude, *t_on_s, *t_off_s]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return Err(RunError {
-                    message: "MTJ pulse time envelope parameters must be finite".to_string(),
-                });
-            }
-            // Exact [t_on_s, t_off_s) indicator using OP_HEAVISIDE (where H(0) = 0.5):
-            //   1_{t >= t_on} = min(1.0, 2.0 * H(t - t_on))
-            //   1_{t < t_off} = 1.0 - min(1.0, 2.0 * H(t - t_off))
-            emit_push(&mut code, *amplitude);
-            emit_push(&mut code, 1.0);
-            emit_push(&mut code, 2.0);
-            code.push(OP_LOAD_T);
-            emit_push(&mut code, *t_on_s);
-            code.push(OP_SUB);
-            code.push(OP_HEAVISIDE);
-            code.push(OP_MUL);
-            code.push(OP_MIN);
-            code.push(OP_MUL);
-
-            emit_push(&mut code, 1.0);
-            emit_push(&mut code, 1.0);
-            emit_push(&mut code, 2.0);
-            code.push(OP_LOAD_T);
-            emit_push(&mut code, *t_off_s);
-            code.push(OP_SUB);
-            code.push(OP_HEAVISIDE);
-            code.push(OP_MUL);
-            code.push(OP_MIN);
-            code.push(OP_SUB);
-            code.push(OP_MUL);
-            code.push(OP_RETURN);
-        }
-        TimeEnvelopeIR::PiecewiseLinear { points } => {
-            if points.is_empty() {
-                emit_push(&mut code, 0.0);
-                code.push(OP_RETURN);
-            } else {
-                if !points[0].time_s.is_finite() || !points[0].value.is_finite() {
-                    return Err(RunError {
-                        message: "MTJ piecewise-linear envelope contains non-finite knot"
-                            .to_string(),
-                    });
-                }
-                emit_push(&mut code, points[0].value);
-                for window in points.windows(2) {
-                    let p0 = &window[0];
-                    let p1 = &window[1];
-                    if ![p0.time_s, p0.value, p1.time_s, p1.value]
-                        .into_iter()
-                        .all(f64::is_finite)
-                    {
-                        return Err(RunError {
-                            message: "MTJ piecewise-linear envelope contains non-finite knot"
-                                .to_string(),
-                        });
-                    }
-                    let dt = p1.time_s - p0.time_s;
-                    if dt <= 0.0 {
-                        return Err(RunError {
-                            message: "MTJ piecewise-linear envelope knots must be strictly increasing"
-                                .to_string(),
-                        });
-                    }
-                    let slope = (p1.value - p0.value) / dt;
-                    emit_push(&mut code, slope);
-                    code.push(OP_LOAD_T);
-                    emit_push(&mut code, p0.time_s);
-                    code.push(OP_MAX);
-                    emit_push(&mut code, p1.time_s);
-                    code.push(OP_MIN);
-                    emit_push(&mut code, p0.time_s);
-                    code.push(OP_SUB);
-                    code.push(OP_MUL);
-                    code.push(OP_ADD);
-                }
-                code.push(OP_RETURN);
-            }
-        }
-        TimeEnvelopeIR::Sinc {
-            amplitude,
-            center_s,
-            bandwidth_hz,
-            offset,
-        } => {
-            if ![*amplitude, *center_s, *bandwidth_hz, *offset]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return Err(RunError {
-                    message: "MTJ sinc time envelope parameters must be finite".to_string(),
-                });
-            }
-            if *bandwidth_hz == 0.0 {
-                emit_push(&mut code, offset + amplitude);
-                code.push(OP_RETURN);
-            } else {
-                let pi_bw = PI * bandwidth_hz;
-                let eps = 1.0e-12 * PI;
-                emit_push(&mut code, *offset);
-                emit_push(&mut code, *amplitude);
-                emit_sinc_clamped_arg(&mut code, pi_bw, *center_s, eps);
-                code.push(OP_SIN);
-                emit_sinc_clamped_arg(&mut code, pi_bw, *center_s, eps);
-                code.push(OP_DIV);
-                code.push(OP_MUL);
-                code.push(OP_ADD);
-                code.push(OP_RETURN);
-            }
-        }
-        TimeEnvelopeIR::Tabulated { artifact_ref, .. } => {
-            return Err(RunError {
-                message: format!(
-                    "MTJ CUDA time envelope requires materialized artifact '{artifact_ref}'"
-                ),
-            });
-        }
-    }
-
-    if code.len() > fullmag_expr::MAX_TIME_PROGRAM_WORDS {
-        return Err(RunError {
-            message: format!(
-                "MTJ compiled time envelope exceeds max {} bytecode words",
-                fullmag_expr::MAX_TIME_PROGRAM_WORDS
-            ),
-        });
-    }
-    if !fullmag_expr::eval_time_program(&code, 0.0).is_finite() {
-        return Err(RunError {
-            message: "MTJ compiled time envelope failed self-check at t = 0".to_string(),
-        });
-    }
-    Ok(code)
-}
 
 #[cfg(feature = "cuda")]
 fn prefix_v1(struct_size: usize, required_features: u64) -> ffi::fullmag_abi_prefix_v1 {
@@ -1256,11 +1038,11 @@ impl NativeFdmBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
     use crate::time_envelope::evaluate_time_envelope;
-    use fullmag_ir::TimeEnvelopePointIR;
+    use fullmag_ir::{TimeEnvelopeIR, TimeEnvelopePointIR};
 
     #[test]
     fn compiled_time_envelope_bytecode_matches_cpu_evaluator_across_all_variants() {

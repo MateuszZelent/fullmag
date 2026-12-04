@@ -1084,6 +1084,15 @@ pub(crate) fn finalize_native_fem_relaxation(
             })?,
         });
     }
+    if let Some(artifact) = backend.mtj_electrical_final_artifact()? {
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path:
+                crate::fdm::cpu::multilayer_mtj_driver::MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH.into(),
+            bytes: serde_json::to_vec_pretty(&artifact).map_err(|error| RunError {
+                message: format!("failed to encode FEM MTJ final electrical artifact: {error}"),
+            })?,
+        });
+    }
     field_snapshots.extend(diagnostic_field_snapshots);
     let finalization_wall_time_ns = elapsed_ns(finalization_start);
     final_stats.finalization_wall_time_ns = finalization_wall_time_ns;

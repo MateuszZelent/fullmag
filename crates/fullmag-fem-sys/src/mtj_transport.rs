@@ -12,11 +12,26 @@ pub const FULLMAG_MTJ_REFRESH_MAG_THRESHOLD: u32 = 2;
 pub const FULLMAG_MTJ_BREAKDOWN_ABORT_STAGE: u32 = 0;
 pub const FULLMAG_MTJ_BREAKDOWN_WARN_AND_RECORD: u32 = 1;
 
+pub const FULLMAG_MTJ_CIRCUIT_FOUR_TERMINAL: u32 = 0;
+pub const FULLMAG_MTJ_CIRCUIT_TWO_TERMINAL_WITH_FL: u32 = 1;
+pub const FULLMAG_MTJ_CIRCUIT_SERIES_RECTENNA: u32 = 2;
+
+pub const FULLMAG_MTJ_DC_SOURCE_NONE: u32 = 0;
+pub const FULLMAG_MTJ_DC_SOURCE_CURRENT: u32 = 1;
+pub const FULLMAG_MTJ_DC_SOURCE_VOLTAGE: u32 = 2;
+
+pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE: u32 = 0;
+pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z: u32 = 1;
+
 pub const FULLMAG_MTJ_TUNNEL_BARRIER_DESC_V1_MIN_SIZE_V1: u32 = 184;
 pub const FULLMAG_FEM_TUNNEL_ROBIN_PROBLEM_V1_MIN_SIZE_V1: u32 = 176;
 pub const FULLMAG_FEM_TUNNEL_ROBIN_RESULT_V1_MIN_SIZE_V1: u32 = 176;
 pub const FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1: u32 = 168;
 pub const FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_STATE_V1_MIN_SIZE_V1: u32 = 224;
+pub const FULLMAG_MTJ_CIRCUIT_DESC_V1_MIN_SIZE_V1: u32 = 144;
+pub const FULLMAG_MTJ_CIRCUIT_STAGE_STATE_V1_MIN_SIZE_V1: u32 = 152;
+pub const FULLMAG_MTJ_ELECTRICAL_OBSERVABLES_V1_MIN_SIZE_V1: u32 = 128;
+pub const FULLMAG_FEM_MTJ_CIRCUIT_CONFIG_V1_MIN_SIZE_V1: u32 = 288;
 
 #[repr(C, align(8))]
 #[derive(Debug, Copy, Clone)]
@@ -140,12 +155,101 @@ pub struct fullmag_fem_mtj_tunnel_transport_state_v1 {
     pub resolved_solver: [c_char; 64],
 }
 
+#[repr(C, align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct fullmag_mtj_circuit_desc_v1 {
+    pub prefix: FullmagAbiPrefixV1,
+    pub topology: u32,
+    pub dc_source_kind: u32,
+    pub rf_enabled: u32,
+    pub has_r_load: u32,
+    pub z0_ohm: f64,
+    pub r_series_ohm: f64,
+    pub r_shunt_ohm: f64,
+    pub c_pad_f: f64,
+    pub l_field_line_h: f64,
+    pub bias_tee_c_f: f64,
+    pub bias_tee_l_h: f64,
+    pub r_load_ohm: f64,
+    pub dc_bias_si: f64,
+    pub rf_v_th_peak_v: f64,
+    pub rf_frequency_hz: f64,
+    pub rf_phase_rad: f64,
+}
+
+#[repr(C, align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct fullmag_mtj_circuit_stage_state_v1 {
+    pub prefix: FullmagAbiPrefixV1,
+    pub time_s: f64,
+    pub v_c_pad_v: f64,
+    pub v_c_bias_tee_v: f64,
+    pub i_l_bias_tee_a: f64,
+    pub i_l_field_line_a: f64,
+    pub v_mtj_v: f64,
+    pub i_mtj_a: f64,
+    pub i_field_line_a: f64,
+    pub r_mtj_ohm: f64,
+    pub g_mtj_s: f64,
+    pub max_barrier_voltage_v: f64,
+    pub lockin_v_dc_acc: f64,
+    pub lockin_in_phase_acc: f64,
+    pub lockin_quad_acc: f64,
+    pub lockin_weight_s: f64,
+}
+
+#[repr(C, align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct fullmag_mtj_electrical_observables_v1 {
+    pub prefix: FullmagAbiPrefixV1,
+    pub time_s: f64,
+    pub mtj_resistance_ohm: f64,
+    pub mtj_conductance_s: f64,
+    pub mtj_voltage_v: f64,
+    pub mtj_current_a: f64,
+    pub mtj_tmr_ratio: f64,
+    pub mtj_joule_power_w: f64,
+    pub mtj_breakdown_ratio: f64,
+    pub spin_diode_rectified_voltage_v: f64,
+    pub spin_diode_in_phase_v: f64,
+    pub spin_diode_quadrature_v: f64,
+    pub spin_diode_sensitivity_v_per_w: f64,
+}
+
+#[repr(C, align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct fullmag_fem_mtj_circuit_config_v1 {
+    pub prefix: FullmagAbiPrefixV1,
+    pub base: fullmag_mtj_circuit_desc_v1,
+    pub ideal_bias_tee: u32,
+    pub lockin_enabled: u32,
+    pub newton_max_iters: u32,
+    pub oersted_enabled: u32,
+    pub oersted_lead_closure: u32,
+    pub refresh_effective_fields: u32,
+    pub newton_tol_v: f64,
+    pub lockin_window_start_s: f64,
+    pub lockin_window_end_s: f64,
+    pub fl_ext_current_a: f64,
+    pub v_dc_baseline_v: f64,
+    pub dc_envelope_program: *const f64,
+    pub dc_envelope_program_len: u64,
+    pub fl_ext_program: *const f64,
+    pub fl_ext_program_len: u64,
+    pub field_line_h_basis_xyz: *const f64,
+    pub field_line_h_basis_len: u64,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<fullmag_mtj_tunnel_barrier_desc_v1>() == 184);
     assert!(std::mem::size_of::<fullmag_fem_tunnel_robin_problem_v1>() == 176);
     assert!(std::mem::size_of::<fullmag_fem_tunnel_robin_result_v1>() == 176);
     assert!(std::mem::size_of::<fullmag_fem_mtj_tunnel_transport_config_v1>() == 168);
     assert!(std::mem::size_of::<fullmag_fem_mtj_tunnel_transport_state_v1>() == 224);
+    assert!(std::mem::size_of::<fullmag_mtj_circuit_desc_v1>() == 144);
+    assert!(std::mem::size_of::<fullmag_mtj_circuit_stage_state_v1>() == 152);
+    assert!(std::mem::size_of::<fullmag_mtj_electrical_observables_v1>() == 128);
+    assert!(std::mem::size_of::<fullmag_fem_mtj_circuit_config_v1>() == 288);
 };
 
 extern "C" {
@@ -172,6 +276,18 @@ extern "C" {
         potential_len: u64,
         out_delta_phi_per_facet: *mut f64,
         facet_len: u64,
+    ) -> c_int;
+
+    pub fn fullmag_fem_mtj_configure_circuit_v1(
+        handle: *mut fullmag_fem_backend,
+        config: *const fullmag_fem_mtj_circuit_config_v1,
+    ) -> c_int;
+
+    pub fn fullmag_fem_mtj_query_electrical_observables_v1(
+        handle: *mut fullmag_fem_backend,
+        out_stage_state: *mut fullmag_mtj_circuit_stage_state_v1,
+        out_observables: *mut fullmag_mtj_electrical_observables_v1,
+        out_r_p_ref_ohm: *mut f64,
     ) -> c_int;
 }
 
@@ -293,6 +409,95 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_mtj_tunnel_transport_state_v1, resolved_solver),
             160
+        );
+
+        assert_eq!(std::mem::size_of::<fullmag_mtj_circuit_desc_v1>(), 144);
+        assert_eq!(std::mem::align_of::<fullmag_mtj_circuit_desc_v1>(), 8);
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_circuit_desc_v1, topology),
+            32
+        );
+        assert_eq!(std::mem::offset_of!(fullmag_mtj_circuit_desc_v1, z0_ohm), 48);
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_circuit_desc_v1, rf_phase_rad),
+            136
+        );
+
+        assert_eq!(
+            std::mem::size_of::<fullmag_mtj_circuit_stage_state_v1>(),
+            152
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_mtj_circuit_stage_state_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_circuit_stage_state_v1, time_s),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_circuit_stage_state_v1, v_mtj_v),
+            72
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_circuit_stage_state_v1, lockin_weight_s),
+            144
+        );
+
+        assert_eq!(
+            std::mem::size_of::<fullmag_mtj_electrical_observables_v1>(),
+            128
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_mtj_electrical_observables_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_mtj_electrical_observables_v1, time_s),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_mtj_electrical_observables_v1,
+                mtj_breakdown_ratio
+            ),
+            88
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_mtj_electrical_observables_v1,
+                spin_diode_sensitivity_v_per_w
+            ),
+            120
+        );
+
+        assert_eq!(
+            std::mem::size_of::<fullmag_fem_mtj_circuit_config_v1>(),
+            288
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_fem_mtj_circuit_config_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_mtj_circuit_config_v1, base),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_mtj_circuit_config_v1, ideal_bias_tee),
+            176
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_mtj_circuit_config_v1, newton_tol_v),
+            200
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_mtj_circuit_config_v1, dc_envelope_program),
+            240
+        );
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_mtj_circuit_config_v1, field_line_h_basis_xyz),
+            272
         );
     }
 }

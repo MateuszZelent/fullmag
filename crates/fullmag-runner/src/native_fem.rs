@@ -1317,7 +1317,7 @@ fn resolve_fem_object_element_marker(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn non_magnetic_solid_markers_and_objects(
+pub(super) fn non_magnetic_solid_markers_and_objects(
     plan: &fullmag_ir::FemPlanIR,
 ) -> (Vec<u32>, BTreeSet<String>) {
     let Some(mech) = plan.mechanics.as_ref() else {
@@ -1572,6 +1572,7 @@ pub(crate) struct NativeFemBackend {
     backend_create_wall_time_ns: Option<u64>,
     rotated_dmi_only: bool,
     has_mtj_interfaces: bool,
+    mtj_transport_info: Option<mtj_transport::MtjTransportRuntimeInfo>,
     is_gpu_device: bool,
     has_cpu_mechanics: bool,
     /// (core periodic map revision, local node count, map SHA-256); the map is
@@ -4917,12 +4918,13 @@ impl NativeFemBackend {
                 && plan.dind_field.is_none()
                 && plan.dbulk_field.is_none(),
             has_mtj_interfaces,
+            mtj_transport_info: None,
             is_gpu_device,
             has_cpu_mechanics: false,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
-        mtj_transport::configure_from_plan(backend.handle, plan)?;
+        backend.mtj_transport_info = mtj_transport::configure_from_plan(backend.handle, plan)?;
         backend.configure_cpu_mechanics_if_needed(plan)?;
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
@@ -7240,6 +7242,7 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(Some(step_stats))
     }
@@ -7704,6 +7707,7 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(Some(step_stats))
     }
@@ -8103,8 +8107,27 @@ impl NativeFemBackend {
                 weighted_object_scalars(&step_stats, &self.object_weights)
             };
         self.attach_native_object_average_m(&mut step_stats)?;
+        self.attach_mtj_electrical_observables(&mut step_stats)?;
         self.attach_transfer_audit(&mut step_stats)?;
         Ok(step_stats)
+    }
+
+    fn attach_mtj_electrical_observables(&self, stats: &mut StepStats) -> Result<(), RunError> {
+        if self.mtj_transport_info.is_some() {
+            stats.mtj_electrical =
+                Some(mtj_transport::query_electrical_observables_row(self.handle)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mtj_electrical_final_artifact(
+        &self,
+    ) -> Result<Option<crate::fdm::cpu::multilayer_mtj_driver::MtjElectricalFinalArtifactV1>, RunError>
+    {
+        let Some(info) = self.mtj_transport_info else {
+            return Ok(None);
+        };
+        mtj_transport::build_final_electrical_artifact(self.handle, info).map(Some)
     }
 
     pub fn copy_h_ex(&self, node_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
