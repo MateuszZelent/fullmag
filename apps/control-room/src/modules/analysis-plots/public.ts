@@ -91,3 +91,13 @@ export {
 
 export { AnalysisPlotsView, type AnalysisPlotsViewProps } from "./AnalysisPlotsView";
 export { analysisPlotsManifest } from "./manifest";
+export {
+  buildSpatialMode3DExportResult,
+  buildSpatialMode3DExportTargets,
+  exportSpatialMode3DModelFile,
+  suggestedSpatialModeFilenameStem,
+  summarizeSpatialMode3DExport,
+  type SpatialMode3DExportInput,
+  type SpatialMode3DExportRequest,
+  type SpatialMode3DExportSummary,
+} from "./components/spatialModeExport";
