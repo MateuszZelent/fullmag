@@ -41,18 +41,26 @@ from docker_backend_volume_cache import _safe_project_id as cache_project_id_for
 from bootstrap_docker_toolchain import CONTROL_ROOT, CONTROL_VOLUME_SCHEMA
 
 
-PLAYWRIGHT_VERSION = "1.62.1"
+PLAYWRIGHT_VERSION = "1.65.1"
 DEFAULT_BROWSER_IMAGE = (
-    "mcr.microsoft.com/playwright:v1.62.1-noble@"
-    "sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e"
+    "mcr.microsoft.com/playwright:v1.65.1-noble@"
+    "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
 )
 # The index pin is the default. Child manifest pins are accepted only for the
 # same official immutable image when the selected Docker platform requires one.
-BROWSER_IMAGE_DIGESTS = frozenset({
-    "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
-    "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac",
-    "941cc91e5022880ac1d14ae90b476b624deb6399dbbc28d612d5d5bd7928fcbd",
-})
+BROWSER_IMAGE_DIGESTS_BY_VERSION = {
+    PLAYWRIGHT_VERSION: frozenset({
+        "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579",
+        "766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9",
+        "56be08aca06bf736a928da2e3235a3b63ef71ee97313beb18c6019fea791aba4",
+    }),
+    # Previous pins are needed only to authenticate retained QA attempts.
+    "1.62.1": frozenset({
+        "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
+        "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac",
+        "941cc91e5022880ac1d14ae90b476b624deb6399dbbc28d612d5d5bd7928fcbd",
+    }),
+}
 RESULT_SCHEMA = "fullmag.docker-dev-browser-qa-result.v1"
 AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
 INSPECTOR_ACK_RESULT_SCHEMA = "fullmag.docker-dev-inspector-ack-result.v1"
@@ -109,7 +117,7 @@ STUDY_STAGE_TEXTURE_SOURCES = {
 SAVED_PLAYBACK_RESULT_SCHEMA = "fullmag.docker-dev-saved-playback-result.v1"
 OPERATION_SCHEMA = "fullmag.docker-dev-browser-qa.v1"
 BROWSER_IMAGE_RE = re.compile(
-    r"^mcr\.microsoft\.com/playwright:v1\.62\.1-noble@sha256:([0-9a-f]{64})$"
+    r"^mcr\.microsoft\.com/playwright:v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)-noble@sha256:(?P<digest>[0-9a-f]{64})$"
 )
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -1029,10 +1037,16 @@ def _validate_frontend(
             raise BuildControlError("Frontend has an unexpected named volume")
 
 
-def _validate_browser_image_reference(image: str) -> None:
+def _validate_browser_image_reference(image: str, *, allow_retained: bool = False) -> str:
     match = BROWSER_IMAGE_RE.fullmatch(image)
-    if match is None or match.group(1) not in BROWSER_IMAGE_DIGESTS:
-        raise BuildControlError("Browser QA requires the official immutable Playwright v1.62.1 Noble pin")
+    if match is not None:
+        version = match["version"]
+        if ((version == PLAYWRIGHT_VERSION or allow_retained)
+                and match["digest"] in BROWSER_IMAGE_DIGESTS_BY_VERSION.get(version, ())):
+            return version
+    raise BuildControlError(
+        f"Browser QA requires an official immutable Playwright Noble pin (current v{PLAYWRIGHT_VERSION})"
+    )
 
 
 def _inspect_image(identifier: str) -> dict[str, object] | None:
@@ -1057,7 +1071,10 @@ def _canonical_repo_digest(image: str) -> str:
     return f"{repository}@{digest}"
 
 
-def _validate_browser_image_document(document: Mapping[str, object], image: str) -> tuple[str, str]:
+def _validate_browser_image_document(
+    document: Mapping[str, object], image: str, *, allow_retained: bool = False,
+) -> tuple[str, str]:
+    version = _validate_browser_image_reference(image, allow_retained=allow_retained)
     image_id = document.get("Id")
     if not isinstance(image_id, str) or IMAGE_ID_RE.fullmatch(image_id) is None:
         raise BuildControlError("Pinned browser image did not resolve to one immutable image ID")
@@ -1068,7 +1085,7 @@ def _validate_browser_image_document(document: Mapping[str, object], image: str)
     repository = expected_repo_digest.split("@", 1)[0]
     accepted = {
         f"{repository}@sha256:{digest}"
-        for digest in BROWSER_IMAGE_DIGESTS
+        for digest in BROWSER_IMAGE_DIGESTS_BY_VERSION[version]
     }
     observed = [digest for digest in repo_digests if isinstance(digest, str) and digest in accepted]
     if not observed:
@@ -1308,6 +1325,7 @@ def _compose_document(
     study_stage_rerun_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun_resume_evidence: Mapping[str, object] | None = None,
     expect_fdm_cell_physics: bool = False,
+    playwright_version: str = PLAYWRIGHT_VERSION,
 ) -> dict[str, object]:
     if type(inspector_ack) is not bool:
         raise BuildControlError("Inspector ACK scenario marker must be boolean")
@@ -1470,7 +1488,7 @@ def _compose_document(
     labels = {
         **source_labels(identity),
         "org.fullmag.browser-qa.schema": OPERATION_SCHEMA,
-        "org.fullmag.browser-qa.playwright-version": PLAYWRIGHT_VERSION,
+        "org.fullmag.browser-qa.playwright-version": playwright_version,
     }
     environment = {
         "HOME": "/tmp",
@@ -1481,7 +1499,7 @@ def _compose_document(
         # host wrapper separately probes the published loopback URL.
         "CONTROL_ROOM_URL": "http://frontend:8080",
         "CONTROL_ROOM_PUBLIC_URL": f"http://127.0.0.1:{port}",
-        "CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION": PLAYWRIGHT_VERSION,
+        "CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION": playwright_version,
         "CONTROL_ROOM_BROWSER_GPU_MODE": "swiftshader-webgl-requested",
         "CONTROL_ROOM_BROWSER_QA_TIMEOUT_MS": str(timeout * 1000),
         "NVIDIA_VISIBLE_DEVICES": "void",
@@ -6729,7 +6747,9 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         raise BuildControlError("QA reconciliation Planar Airbox scenario differs from canvas-only m scope")
     if canvas_only_input and prepare_viewport_fixture:
         raise BuildControlError("Canvas-only browser QA receipt cannot prepare a viewport fixture")
-    expected_document = _compose_document(selected, identity, inputs["browser_image"],
+    browser_image = inputs["browser_image"]
+    playwright_version = _validate_browser_image_reference(browser_image, allow_retained=True)
+    expected_document = _compose_document(selected, identity, browser_image,
         inputs["frontend_volume"], args.port, inputs["browser_runtime_timeout"],
         prepare_viewport_fixture=prepare_viewport_fixture,
         canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack
@@ -6756,7 +6776,8 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         saved_playback_item_id=saved_playback_item_id,
         source_script_sha256=source_script_sha256,
         control=control,
-        private_group_storage=private_group_storage)
+        private_group_storage=private_group_storage,
+        playwright_version=playwright_version)
     if canonical(document) != canonical(expected_document):
         raise BuildControlError("QA reconciliation Compose recipe differs")
     helper_name = "fullmag-control-" + attempt
@@ -6800,11 +6821,10 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
             or not state.get("FinishedAt")
             or observed.get("RestartCount") != 0):
         raise BuildControlError("QA reconciliation requires an exact stopped browser")
-    _validate_browser_image_reference(inputs["browser_image"])
-    image = _inspect_image(inputs["browser_image"])
+    image = _inspect_image(browser_image)
     if image is None:
         raise BuildControlError("QA reconciliation browser image is absent")
-    image_id, _ = _validate_browser_image_document(image, inputs["browser_image"])
+    image_id, _ = _validate_browser_image_document(image, browser_image, allow_retained=True)
     if receipt.get("browser_image_id") != image_id:
         raise BuildControlError("QA reconciliation browser image pin differs")
     _validate_browser_helper(observed, control, identity, inputs["frontend_volume"],
@@ -7119,7 +7139,7 @@ def main(argv: list[str] | None = None) -> int:
             raise BuildControlError("Saved Playback reconciliation uses the item id retained in its receipt")
     if not isinstance(args.browser_image, str) or not args.browser_image:
         raise BuildControlError("Browser QA requires a pinned Playwright image reference")
-    _validate_browser_image_reference(args.browser_image)
+    _validate_browser_image_reference(args.browser_image, allow_retained=bool(args.reconcile_attempt))
     selected, layout, identity = _resolve_selected(args)
     configured = toolchain_configuration(selected, identity)
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
@@ -7232,7 +7252,7 @@ def main(argv: list[str] | None = None) -> int:
         "public_loopback_url": public_url,
         "browser_url": browser_url,
         "browser_image": args.browser_image,
-        "browser_image_digest": BROWSER_IMAGE_RE.fullmatch(args.browser_image).group(1),
+        "browser_image_digest": BROWSER_IMAGE_RE.fullmatch(args.browser_image)["digest"],
         "playwright_version": PLAYWRIGHT_VERSION,
         "browser_runtime_timeout": args.timeout,
         "browser_image_pull_timeout": args.pull_timeout,
