@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1), M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, FEM vs FDM parity gates), and M2.2d-1 stage-coupled ExternalCircuit DAE (exact broken-H1 tangent conductance, MtjCircuitBridge, dynamic 3D pillar Biot-Savart + AnalyticStrip Oersted superposition, electrical/spin-diode observables, and mtj/electrical_final.v1.json) are implemented and verified. Split-interface demag & FEM sweeps (M2.2d-2), SolvedAntennaDrive field-line basis, Tier-2 drift-diffusion, and FEM GPU (M2.2e) remain fail-closed."
+      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1), M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, FEM vs FDM parity gates), M2.2d-1 stage-coupled ExternalCircuit DAE (exact broken-H1 tangent conductance, MtjCircuitBridge, dynamic 3D pillar Biot-Savart + AnalyticStrip Oersted superposition, mtj/electrical_final.v1.json), and M2.2d-2 tie-reduced airbox Poisson demag (fullmag_fem_backend_create_v6_with_mtj_ties_v1, PoissonRobin/PoissonDirichlet on touching_split_interface v3 meshes), matched_facet_pair physical-gap Oersted closure, and persistent FEM CPU Hysteresis/IvSweep/BiasCurrentSweep/RfFrequencySweep are implemented and verified. SolvedAntennaDrive field-line basis, FredkinKoehler on split interfaces, Tier-2 drift-diffusion, and FEM GPU (M2.2e) remain fail-closed."
     },
     {
       "solver": "FEM",
@@ -258,6 +258,20 @@
       "evidence_status": "contract_test"
     },
     {
+      "id": "fem-cpu-tie-demag",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_create_v6_with_mtj_ties_v1",
+      "responsibility": "M2.2d-2 C ABI backend creation passing scalar_potential_tie_pairs for split-interface airbox Poisson demag.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22d2-demag-sweeps",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2d2_fem_demag_sweeps.rs",
+      "symbol": "fem_m22d2_split_interface_airbox_demag_continuity_and_conformal_parity",
+      "responsibility": "M2.2d-2 split-interface airbox PoissonRobin/PoissonDirichlet continuity and conformal parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "contract-m2-2c-interface-stt",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-m2-2c-interface-stt",
@@ -318,7 +332,7 @@
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "fem-cpu-configure-circuit-api", "fem-cpu-circuit-bridge", "contract-m2-2c-interface-stt"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "fem-cpu-configure-circuit-api", "fem-cpu-circuit-bridge", "fem-cpu-tie-demag", "test-fem-m22d2-demag-sweeps", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
@@ -328,7 +342,7 @@
     {
       "id": "eq-1020-dynamic-oersted",
       "symbols": ["H_oe", "J_c", "Omega_c", "dSdV", "V_bd", "Gamma_mgo", "dPhi"],
-      "sources": ["fem-cpu-rt0-oersted", "fem-cpu-pillar-oersted", "test-fem-m22d1-oersted", "contract-pillar-oersted"]
+      "sources": ["fem-cpu-rt0-oersted", "fem-cpu-pillar-oersted", "test-fem-m22d1-oersted", "test-fem-m22d2-demag-sweeps", "contract-pillar-oersted"]
     }
   ],
   "public_api": {

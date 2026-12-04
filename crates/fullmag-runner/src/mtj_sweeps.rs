@@ -10,9 +10,9 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use fullmag_ir::mtj::{
-    MtjDcSourceKindIR, MtjOerstedLeadClosureIR, ResolvedFdmExternalCircuitIR,
-};
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+use fullmag_ir::mtj::MtjOerstedLeadClosureIR;
+use fullmag_ir::mtj::{MtjDcSourceKindIR, ResolvedFdmExternalCircuitIR};
 use fullmag_ir::{
     BackendPlanIR, ExecutionPlanIR, FdmMultilayerPlanIR, FemPlanIR, IntegratorChoice,
     IvSweepModeIR, ProblemIR, RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR,
@@ -178,6 +178,7 @@ pub(crate) struct PersistentFemCpuMtjSession {
     step_count: u64,
     oersted_enabled: bool,
     oersted_lead_closure: MtjOerstedLeadClosureIR,
+    field_line_h_basis_xyz: Option<Vec<f64>>,
     fl_object_id: String,
     fl_nodes: Vec<usize>,
     fl_node_weights: Vec<f64>,
@@ -222,7 +223,7 @@ impl PersistentFemCpuMtjSession {
             session_plan.integrator,
             Some(IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23)
         ) {
-            session_plan.integrator = Some(IntegratorChoice::Heun);
+            session_plan.integrator = Some(IntegratorChoice::Rk4);
         }
         session_plan.adaptive_timestep = None;
         let resolved_dt = resolve_fem_sweep_dt(problem, &session_plan, 5.0e-13);
@@ -269,6 +270,21 @@ impl PersistentFemCpuMtjSession {
             })?;
         let oersted_enabled = transport.oersted.enabled;
         let oersted_lead_closure = transport.oersted.lead_closure;
+        let field_line_h_basis_xyz = if oersted_enabled {
+            transport
+                .oersted
+                .field_line_basis
+                .as_ref()
+                .map(|basis| {
+                    crate::native_fem::mtj_transport::build_fem_field_line_basis(
+                        &session_plan,
+                        basis,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let barrier_plus_object = transport
             .tunnel_barriers
             .first()
@@ -319,6 +335,7 @@ impl PersistentFemCpuMtjSession {
             step_count: 0,
             oersted_enabled,
             oersted_lead_closure,
+            field_line_h_basis_xyz,
             fl_object_id,
             fl_nodes,
             fl_node_weights,
@@ -358,6 +375,7 @@ impl PersistentFemCpuMtjSession {
             circ,
             self.oersted_enabled,
             self.oersted_lead_closure,
+            self.field_line_h_basis_xyz.as_deref(),
             lockin_window_start_s,
             lockin_window_end_s,
             v_dc_baseline_v,
@@ -2103,6 +2121,70 @@ pub(crate) fn resolve_sweep_dt(
     compute_cfl_safe_heun_dt(plan, dt_cap_s)
 }
 
+fn compute_fem_cfl_safe_rk4_dt(plan: &FemPlanIR, dt_cap_s: f64) -> f64 {
+    if !plan.enable_exchange {
+        return dt_cap_s;
+    }
+    let mut h_min_sq = f64::INFINITY;
+    for elem_idx in 0..plan.mesh.cell_count() {
+        let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+        if marker == 0 {
+            continue;
+        }
+        let elem_ms = plan
+            .ms_element_field
+            .as_ref()
+            .and_then(|ms| ms.get(elem_idx).copied())
+            .unwrap_or(plan.material.saturation_magnetisation);
+        if !(elem_ms > 0.0 && elem_ms.is_finite()) {
+            continue;
+        }
+        let Some(nodes) = plan.mesh.cells.item_nodes(elem_idx) else {
+            continue;
+        };
+        for a in 0..nodes.len() {
+            let Some(&pa) = plan.mesh.nodes.get(nodes[a] as usize) else {
+                continue;
+            };
+            for &nb in &nodes[(a + 1)..] {
+                let Some(&pb) = plan.mesh.nodes.get(nb as usize) else {
+                    continue;
+                };
+                let dx = pa[0] - pb[0];
+                let dy = pa[1] - pb[1];
+                let dz = pa[2] - pb[2];
+                let d_sq = dx * dx + dy * dy + dz * dz;
+                if d_sq > 0.0 && d_sq.is_finite() {
+                    h_min_sq = h_min_sq.min(d_sq);
+                }
+            }
+        }
+    }
+    let h_min = h_min_sq.sqrt();
+    let mut max_a_over_mu0_ms = 0.0_f64;
+    if plan.material.saturation_magnetisation > 0.0 && plan.material.exchange_stiffness > 0.0 {
+        max_a_over_mu0_ms = max_a_over_mu0_ms.max(
+            plan.material.exchange_stiffness
+                / (crate::MU0 * plan.material.saturation_magnetisation),
+        );
+    }
+    for rm in &plan.region_materials {
+        if rm.material.saturation_magnetisation > 0.0 && rm.material.exchange_stiffness > 0.0 {
+            max_a_over_mu0_ms = max_a_over_mu0_ms.max(
+                rm.material.exchange_stiffness
+                    / (crate::MU0 * rm.material.saturation_magnetisation),
+            );
+        }
+    }
+    if h_min.is_finite() && h_min > 0.0 && max_a_over_mu0_ms > 0.0 {
+        let omega_est = plan.gyromagnetic_ratio * 12.0 * max_a_over_mu0_ms / (h_min * h_min);
+        if omega_est.is_finite() && omega_est > 0.0 {
+            return (1.4 / omega_est).clamp(1.0e-16, dt_cap_s);
+        }
+    }
+    dt_cap_s
+}
+
 pub(crate) fn resolve_fem_sweep_dt(
     problem: &ProblemIR,
     plan: &FemPlanIR,
@@ -2120,15 +2202,16 @@ pub(crate) fn resolve_fem_sweep_dt(
     if let Some(dt) = plan.fixed_timestep.filter(|v| v.is_finite() && *v > 0.0) {
         return dt;
     }
+    let dt_cfl = compute_fem_cfl_safe_rk4_dt(plan, dt_cap_s);
     if let Some(dt) = plan
         .adaptive_timestep
         .as_ref()
         .and_then(|a| a.dt_initial)
         .filter(|v| v.is_finite() && *v > 0.0)
     {
-        return dt.min(dt_cap_s);
+        return dt.min(dt_cfl);
     }
-    dt_cap_s
+    dt_cfl
 }
 
 fn resolve_fem_base_circuit(

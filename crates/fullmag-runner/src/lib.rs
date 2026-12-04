@@ -3097,6 +3097,32 @@ fn validate_and_check_mixed_v3_runtime_scope(
                         failed_predicates.push("study_hysteresis_integrator_unsupported");
                     }
                 }
+                fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
+                    if requested_device == "gpu" {
+                        failed_predicates.push("mtj_sweep_gpu_not_supported_for_mixed_v3");
+                    }
+                    if !fem
+                        .mtj_interfaces
+                        .as_ref()
+                        .and_then(|m| m.tunnel_transport.as_ref())
+                        .is_some_and(|t| !t.tunnel_barriers.is_empty())
+                    {
+                        failed_predicates.push("mtj_sweep_tunnel_transport_missing");
+                    }
+                    if !matches!(
+                        fem.integrator,
+                        Some(
+                            fullmag_ir::IntegratorChoice::Heun
+                                | fullmag_ir::IntegratorChoice::Rk4
+                                | fullmag_ir::IntegratorChoice::Rk23
+                                | fullmag_ir::IntegratorChoice::Rk45
+                        )
+                    ) {
+                        failed_predicates.push("study_mtj_sweep_integrator_unsupported");
+                    }
+                }
                 _ => failed_predicates.push("study_not_supported_for_mixed_v3"),
             }
         }

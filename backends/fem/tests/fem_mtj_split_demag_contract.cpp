@@ -433,7 +433,7 @@ fullmag_fem_backend *create_demag_backend(
     plan.demag_solver = {
         FULLMAG_FEM_LINEAR_SOLVER_CG,
         FULLMAG_FEM_PRECONDITIONER_JACOBI,
-        1.0e-12,
+        1.0e-13,
         0u,
         0.0,
         500u,
@@ -719,7 +719,8 @@ void test_discontinuity_and_variational_fd()
         analytic_dE += -kMu0 * w_i[i] * dot_h;
     }
 
-    const double eps = 1.0e-6;
+    // Balance O(eps^2) truncation error against float64 cancellation in E(+eps) - E(-eps).
+    const double eps = 2.0e-5;
     std::vector<double> m_plus(n_nodes * 3u);
     std::vector<double> m_minus(n_nodes * 3u);
     set_state(m_plus, +eps, &dm);

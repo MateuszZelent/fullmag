@@ -815,13 +815,22 @@ fn pack_native_mixed_body_certificate(
                     .collect(),
             )
         } else if let Some(v3) = report.mixed_layer_topology_certificate_v3.as_ref() {
+            let split_demag_admitted = !plan.enable_demag
+                || (!v3.scalar_potential_tie_pairs.is_empty()
+                    && matches!(
+                        plan.demag_realization,
+                        Some(
+                            fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                                | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                        )
+                    ));
             if !v3.body_separation_pairs.iter().all(|pair| {
                 (matches!(
                     pair.contact_state.as_str(),
                     "separated" | "spacer_coupled"
                 ) && pair.shared_node_count == 0
                     && pair.min_gap_m > 0.0)
-                    || (!plan.enable_demag
+                    || (split_demag_admitted
                         && pair.contact_state == "touching_split_interface"
                         && pair.shared_node_count == 0
                         && pair.min_gap_m == 0.0)
@@ -4825,37 +4834,44 @@ impl NativeFemBackend {
                     .collect()
             })
             .unwrap_or_default();
-        let handle = if !tie_pairs_flat.is_empty() {
-            if is_gpu_device {
-                return Err(RunError {
-                    message: "mtj_forced_gpu_fallback_forbidden: FEM scalar_potential_tie_pairs airbox demag requires CPU FP64 in M2.2d-2 (fallback=none)".to_string(),
-                });
-            }
-            let nm_ptr = if nm_solid_markers.is_empty() {
-                std::ptr::null()
+        if !tie_pairs_flat.is_empty() && is_gpu_device {
+            return Err(RunError {
+                message: "mtj_forced_gpu_fallback_forbidden: FEM scalar_potential_tie_pairs airbox demag requires CPU FP64 in M2.2d-2 (fallback=none)".to_string(),
+            });
+        }
+        // mfem::Device::Setup in C++ backend creation is not mutex-guarded; serialize creation so parallel test threads cannot race.
+        static NATIVE_FEM_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let handle = {
+            let _create_guard = NATIVE_FEM_CREATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !tie_pairs_flat.is_empty() {
+                let nm_ptr = if nm_solid_markers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    nm_solid_markers.as_ptr()
+                };
+                unsafe {
+                    ffi::fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+                        &plan_desc_v5,
+                        adaptive_ptr,
+                        nm_ptr,
+                        nm_solid_markers.len() as u64,
+                        tie_pairs_flat.as_ptr(),
+                        (tie_pairs_flat.len() / 2) as u64,
+                    )
+                }
+            } else if nm_solid_markers.is_empty() {
+                unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
             } else {
-                nm_solid_markers.as_ptr()
-            };
-            unsafe {
-                ffi::fullmag_fem_backend_create_v6_with_mtj_ties_v1(
-                    &plan_desc_v5,
-                    adaptive_ptr,
-                    nm_ptr,
-                    nm_solid_markers.len() as u64,
-                    tie_pairs_flat.as_ptr(),
-                    (tie_pairs_flat.len() / 2) as u64,
-                )
-            }
-        } else if nm_solid_markers.is_empty() {
-            unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
-        } else {
-            unsafe {
-                ffi::fullmag_fem_backend_create_v6_with_nm_markers_v1(
-                    &plan_desc_v5,
-                    adaptive_ptr,
-                    nm_solid_markers.as_ptr(),
-                    nm_solid_markers.len() as u64,
-                )
+                unsafe {
+                    ffi::fullmag_fem_backend_create_v6_with_nm_markers_v1(
+                        &plan_desc_v5,
+                        adaptive_ptr,
+                        nm_solid_markers.as_ptr(),
+                        nm_solid_markers.len() as u64,
+                    )
+                }
             }
         };
         if handle.is_null() {
@@ -8260,6 +8276,7 @@ impl NativeFemBackend {
         circ: &fullmag_ir::mtj::ResolvedFdmExternalCircuitIR,
         oersted_enabled: bool,
         oersted_lead_closure: fullmag_ir::mtj::MtjOerstedLeadClosureIR,
+        field_line_h_basis_xyz: Option<&[f64]>,
         lockin_window_start_s: f64,
         lockin_window_end_s: Option<f64>,
         v_dc_baseline_v: f64,
@@ -8274,6 +8291,7 @@ impl NativeFemBackend {
             circ,
             oersted_enabled,
             oersted_lead_closure,
+            field_line_h_basis_xyz,
             lockin_window_start_s,
             lockin_window_end_s,
             v_dc_baseline_v,

@@ -117,7 +117,7 @@ fn build_circuit_desc(
     }
 }
 
-fn build_fem_field_line_basis(
+pub(crate) fn build_fem_field_line_basis(
     plan: &FemPlanIR,
     basis: &ResolvedFdmMtjFieldLineBasisIR,
 ) -> Result<Vec<f64>, RunError> {
@@ -805,6 +805,7 @@ pub(super) fn reconfigure_circuit_for_sweep(
     circ: &ResolvedFdmExternalCircuitIR,
     oersted_enabled: bool,
     oersted_lead_closure: MtjOerstedLeadClosureIR,
+    field_line_h_basis_xyz: Option<&[f64]>,
     lockin_window_start_s: f64,
     lockin_window_end_s: Option<f64>,
     v_dc_baseline_v: f64,
@@ -818,6 +819,10 @@ pub(super) fn reconfigure_circuit_for_sweep(
         MtjOerstedLeadClosureIR::SemiInfiniteZ => {
             ffi::mtj_transport::FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z
         }
+    };
+    let (basis_ptr, basis_len) = match field_line_h_basis_xyz {
+        Some(vec) if oersted_enabled && !vec.is_empty() => (vec.as_ptr(), vec.len() as u64),
+        _ => (std::ptr::null(), 0),
     };
     let circuit_cfg = ffi::mtj_transport::fullmag_fem_mtj_circuit_config_v1 {
         prefix: zeroed_abi_prefix(
@@ -840,8 +845,8 @@ pub(super) fn reconfigure_circuit_for_sweep(
         dc_envelope_program_len: 0,
         fl_ext_program: std::ptr::null(),
         fl_ext_program_len: 0,
-        field_line_h_basis_xyz: std::ptr::null(),
-        field_line_h_basis_len: 0,
+        field_line_h_basis_xyz: basis_ptr,
+        field_line_h_basis_len: basis_len,
     };
     let rc =
         unsafe { ffi::mtj_transport::fullmag_fem_mtj_configure_circuit_v1(handle, &circuit_cfg) };

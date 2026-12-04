@@ -19,7 +19,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "M2.2d-1 FEM CPU FP64 TimeEvolution stage-coupled ExternalCircuit DAE (FourTerminal, TwoTerminalWithFieldLine, SeriesRectenna), broken-H1 tangent conductance, dynamic 3D pillar + AnalyticStrip Oersted superposition, RF lock-in observables, scalars.csv electrical columns, and mtj/electrical_final.v1.json are implemented and verified against FDM M1.2 CPU; SolvedAntennaDrive basis, split-interface demag, FEM sweeps (M2.2d-2), and conservative Relaxation remain fail-closed."
+      "reason": "M2.2d-1 FEM CPU FP64 TimeEvolution stage-coupled ExternalCircuit DAE (FourTerminal, TwoTerminalWithFieldLine, SeriesRectenna), broken-H1 tangent conductance, dynamic 3D pillar + AnalyticStrip Oersted superposition, RF lock-in observables, and mtj/electrical_final.v1.json, plus M2.2d-2 persistent FEM CPU sweep/hysteresis circuit reconfiguration (reconfigure_circuit_for_sweep, implicit 4T probe Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep), matched_facet_pair Oersted gap closure, and tie-reduced split-interface demag are implemented and verified against FDM M1.2 CPU; SolvedAntennaDrive basis, conservative Relaxation, and FEM GPU (M2.2e) remain fail-closed."
     },
     {
       "solver": "FEM",
@@ -87,7 +87,7 @@
     {
       "id": "eq-1030-stage-implicit-update",
       "symbols": ["M_ckt", "y_state", "delta_t_s", "F_ckt", "m", "t_n", "t_ns"],
-      "sources": ["plan-circuit-stage-step", "src-oersted-cylinder", "fem-cpu-circuit-bridge", "fem-cpu-configure-circuit-api", "fem-cpu-query-electrical-api", "fem-sys-circuit-config", "test-fem-m22d1-parity"]
+      "sources": ["plan-circuit-stage-step", "src-oersted-cylinder", "fem-cpu-circuit-bridge", "fem-cpu-configure-circuit-api", "fem-cpu-query-electrical-api", "fem-sys-circuit-config", "runner-fem-sweep-reconfigure", "test-fem-m22d1-parity", "test-fem-m22d2-rf-sweep"]
     }
   ],
   "symbols": [
@@ -401,6 +401,20 @@
       "path": "crates/fullmag-runner/tests/mtj_m2_2d_fem_circuit_oersted.rs",
       "symbol": "fem_m22d1_external_circuit_topologies_match_fdm_m12_cpu_parity",
       "responsibility": "FEM CPU vs FDM M1.2 CPU parity gate across 4T, 2T+FL, and SeriesRectenna topologies.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "runner-fem-sweep-reconfigure",
+      "path": "crates/fullmag-runner/src/native_fem/mtj_transport.rs",
+      "symbol": "reconfigure_circuit_for_sweep",
+      "responsibility": "M2.2d-2 in-place FEM CPU circuit reconfiguration across sweep and hysteresis points preserving AnalyticStrip basis.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22d2-rf-sweep",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2d2_fem_demag_sweeps.rs",
+      "symbol": "fem_m22d2_rf_frequency_sweep_series_rectenna_snapshots_and_fdm_parity",
+      "responsibility": "M2.2d-2 FEM CPU vs FDM M1.2 SeriesRectenna RfFrequencySweep, lock-in, and Zarr snapshot parity gate.",
       "evidence_status": "contract_test"
     },
     {
