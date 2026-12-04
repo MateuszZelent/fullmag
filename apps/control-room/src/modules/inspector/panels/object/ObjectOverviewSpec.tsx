@@ -369,7 +369,7 @@ function resolveMeshPill(tags: unknown): { tone: InspectorTone; label: string } 
     return { tone: "live", label: "Meshing" };
   }
   if (list.includes("mesh:dirty")) {
-    return { tone: "stale", label: "Mesh stale" };
+    return { tone: "stale", label: "Mesh build required" };
   }
   if (list.includes("mesh:ready")) {
     return { tone: "ok", label: "Mesh ready" };
