@@ -340,4 +340,59 @@ describe("ScriptConflictBanners & R3 Execute Consent (ADR 0091)", () => {
     });
     expect(onApprove).toHaveBeenCalledWith(tuple);
   });
+
+  it("distinguishes unmapped GUI edits from Option-A constructs and prevents blind stale-script apply", () => {
+    const onReview = vi.fn();
+    const onSync = vi.fn();
+
+    // 1. Unmapped GUI fields on a generated script with untouched buffer -> accurate copy & Sync Script from Scene
+    const generatedHost = mountElement(
+      createElement(ScriptUnpatchedDriftBanner, {
+        unpatchedCount: 2,
+        unpatchedItems: [
+          {
+            op_index: 0,
+            scope: "base",
+            field_path: "study.grid",
+            reason: "Not covered by CST patcher",
+            editability: { kind: "unmapped" },
+            line: null,
+          },
+        ],
+        canRegenerateFromScene: true,
+        hasBufferEdits: false,
+        onReviewInScript: onReview,
+        onSyncScript: onSync,
+      }),
+    );
+    expect(generatedHost.textContent).toContain("could not be patched automatically");
+    expect(generatedHost.textContent).not.toContain("Option-A-protected");
+    expect(
+      generatedHost.querySelector('button[data-unpatched-action="sync"]')?.textContent,
+    ).toContain("Sync Script from Scene");
+
+    // 2. Option-A protected construct on an untouched user_file -> Option-A copy & no destructive sync button
+    const userFileHost = mountElement(
+      createElement(ScriptUnpatchedDriftBanner, {
+        unpatchedCount: 1,
+        unpatchedItems: [
+          {
+            op_index: 0,
+            scope: "object",
+            entity_id: "film",
+            field_path: "material.Ms",
+            reason: "Loop generated",
+            editability: { kind: "loop_generated" },
+            line: 7,
+          },
+        ],
+        canRegenerateFromScene: false,
+        hasBufferEdits: false,
+        onReviewInScript: onReview,
+        onSyncScript: onSync,
+      }),
+    );
+    expect(userFileHost.textContent).toContain("Option-A-protected");
+    expect(userFileHost.querySelector('button[data-unpatched-action="sync"]')).toBeNull();
+  });
 });

@@ -26,17 +26,25 @@ export function resolveViewport3DCameraDepthRange(
   const referenceDepth = Math.min(distance, depth > radius ? depth : radius);
   const frontDepth = depth - radius;
   // A scene/universe bounding sphere may contain the eye while every visible
-  // surface is far ahead. Its intersection with the eye plane is not evidence
-  // of a surface at 1 pm. Reserve 0.1% of the viewing distance for near clipping;
-  // a positive conservative front depth still caps this for close geometry.
+  // surface is far ahead. Outside the sphere with clear margin, pull `near`
+  // up to a conservative fraction of `frontDepth` so thin wide bilayers keep
+  // ~100x finer 24-bit depth resolution. Right outside the sphere boundary,
+  // cap `near` below `frontDepth` without letting it collapse toward zero.
   // All floors scale with the view, so nanometres and metres behave alike.
-  const near = Math.max(
-    Number.MIN_VALUE,
-    Math.min(referenceDepth / 1_000, frontDepth > 0 ? frontDepth / 2 : Infinity),
-  );
+  const insideNear = referenceDepth / 1_000;
+  const closeApproachFloor = referenceDepth / 100_000;
+  let rawNear: number;
+  if (frontDepth > referenceDepth / 100) {
+    rawNear = Math.min(frontDepth * 0.5, Math.max(insideNear, frontDepth * 0.02));
+  } else if (frontDepth >= closeApproachFloor) {
+    rawNear = Math.min(insideNear, frontDepth / 2);
+  } else {
+    rawNear = insideNear;
+  }
+  const near = Math.max(Number.MIN_VALUE, rawNear);
   // Four radii also include the bounds frame, ticks and nearby glyphs. Do not
   // retain a 1 mm floor in a nanometre scene, or use the camera target as far:
   // both waste the linear depth precision of the orthographic projection.
-  const far = Math.max(depth + radius * 4, radius * 4, near * 100);
+  const far = Math.max(depth + radius * 4, radius * 4, near * 2);
   return { near, far };
 }

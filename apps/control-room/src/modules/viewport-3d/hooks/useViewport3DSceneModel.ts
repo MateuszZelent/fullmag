@@ -4924,10 +4924,17 @@ export function useViewport3DSceneModel({
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
+      const trimActiveForFdm =
+        commandState.widgets.trim.mode !== "off" ||
+        commandState.widgets.dynamicCameraPeel.enabled;
+      const effectiveSettings =
+        trimActiveForFdm && settings.geometryScope === "surface"
+          ? { ...settings, geometryScope: "full" as const }
+          : settings;
       const objectMatches = preparedObjectId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId);
       settingsById.set(definition.target.id,
-        objectMatches && !preparedRegionId ? showPreparedMagnetizationOnTarget(settings) : settings);
+        objectMatches && !preparedRegionId ? showPreparedMagnetizationOnTarget(effectiveSettings) : effectiveSettings);
     }
     for (const definition of fdmTargetDefinitionsResult.definitions) {
       if (definition.target.kind !== "region") continue;
@@ -4941,13 +4948,22 @@ export function useViewport3DSceneModel({
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
+      const trimActiveForFdm =
+        commandState.widgets.trim.mode !== "off" ||
+        commandState.widgets.dynamicCameraPeel.enabled;
+      const effectiveSettings =
+        trimActiveForFdm && settings.geometryScope === "surface"
+          ? { ...settings, geometryScope: "full" as const }
+          : settings;
       const regionMatches = preparedObjectId && preparedRegionId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId, preparedRegionId);
       settingsById.set(definition.target.id,
-        regionMatches ? showPreparedMagnetizationOnTarget(settings) : settings);
+        regionMatches ? showPreparedMagnetizationOnTarget(effectiveSettings) : effectiveSettings);
     }
     return settingsById;
   }, [
+    commandState.widgets.dynamicCameraPeel.enabled,
+    commandState.widgets.trim.mode,
     preparedObjectId,
     preparedRegionId,
     fdmConductorTargets,

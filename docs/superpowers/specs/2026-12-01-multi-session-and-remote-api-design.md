@@ -1,6 +1,6 @@
 # Multi-Session Live Backend & Secure Remote API Connections (ADR 0069 Variant 2)
 
-**Date:** 2026-12-01  
+**Date:** 2026-12-01
 **Status:** Draft — awaiting approval
 
 ## 1. Intent & Why

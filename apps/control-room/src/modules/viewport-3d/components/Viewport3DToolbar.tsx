@@ -16,6 +16,7 @@ import {
   Plane,
   RotateCw,
   Scaling,
+  Scissors,
   Settings,
   Sparkles,
 } from "lucide-react";
@@ -53,6 +54,7 @@ import { selectViewport3DRenderMode, useViewport3DCommandState, viewport3dStore 
 
 import { VIEW_DIRECTION_COMMANDS } from "../viewport3dViewDirections";
 import type { Viewport3DVisualProfileId } from "../viewport3dVisualProfile";
+import { Viewport3DTrimPopover } from "./Viewport3DTrimPopover";
 
 const ICON_SIZE = 16;
 
@@ -125,12 +127,13 @@ export interface Viewport3DToolbarProps {
   inspectEnabled: boolean;
   layersContent: ReactNode;
   fitDisabledReason?: string | null;
+  hasSelectedObject?: boolean;
 }
 
 /**
  * Controls for the active 3D view, in five groups: tools (orbit and the
  * texture gizmo, one segmented switch, Q/W/E/R), navigation (fit, camera
- * menu, projection), inspection (values, layers),
+ * menu, projection), inspection (values, trim/peel, layers),
  * appearance (render mode and quality in one menu) and output (export,
  * settings). Container queries on the viewport drop labels first and then
  * fold the output group into the trailing "More" menu, so the pill stays
@@ -144,6 +147,7 @@ export function Viewport3DToolbar({
   inspectEnabled,
   layersContent,
   fitDisabledReason,
+  hasSelectedObject = false,
 }: Viewport3DToolbarProps) {
   const { appearance, widgets } = useViewport3DCommandState();
   const textureBridge = useSyncExternalStore(
@@ -164,6 +168,12 @@ export function Viewport3DToolbar({
   const CameraModeIcon = cameraMode.icon;
   const RenderModeIcon = renderMode.icon;
   const appearanceLabel = `Appearance: ${renderMode.label}, quality ${qualityLabel}`;
+  const trimActive = widgets.trim.mode !== "off";
+  const peelActive = widgets.dynamicCameraPeel.enabled;
+  const trimOrPeelActive = trimActive || peelActive;
+  const trimTooltip = trimOrPeelActive
+    ? "3D Trim and Dynamic Camera Peel (active)"
+    : "3D cutaway trim and dynamic camera proximity peel";
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -265,6 +275,17 @@ export function Viewport3DToolbar({
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Proximity lens</DropdownMenuLabel>
+              <DropdownMenuCheckboxItem
+                checked={peelActive}
+                data-command-id="viewport-3d.dynamic-camera-peel-toggle"
+                onCheckedChange={(checked) =>
+                  viewport3dStore.setDynamicCameraPeel({ enabled: Boolean(checked) })
+                }
+              >
+                Dynamic proximity peel
+              </DropdownMenuCheckboxItem>
             </DropdownMenuContent>
           </DropdownMenu>
 
@@ -308,6 +329,33 @@ export function Viewport3DToolbar({
               <span className="fm-viewport-3d-toolbar__label">Inspect</span>
             </Button>
           </ToolbarTooltip>
+
+          <Popover modal={false}>
+            <ToolbarTooltip content={trimTooltip}>
+              <PopoverTrigger asChild>
+                <Button
+                  aria-label="3D Trim and Camera Peel"
+                  className="fm-viewport-3d-toolbar__button"
+                  data-active={trimOrPeelActive ? "true" : "false"}
+                  data-testid="viewport-trim-trigger"
+                  size="icon"
+                  type="button"
+                  variant="ghost"
+                >
+                  <Scissors aria-hidden="true" size={ICON_SIZE} />
+                  <span className="fm-viewport-3d-toolbar__label">Trim</span>
+                </Button>
+              </PopoverTrigger>
+            </ToolbarTooltip>
+            <PopoverContent
+              align="center"
+              aria-label="3D Trim and Dynamic Camera Peel"
+              className="fm-viewport-3d-toolbar__trim-content"
+              side="bottom"
+            >
+              <Viewport3DTrimPopover hasSelectedObject={hasSelectedObject} />
+            </PopoverContent>
+          </Popover>
 
           <Popover modal={false}>
             <ToolbarTooltip content="Show or hide view layers">

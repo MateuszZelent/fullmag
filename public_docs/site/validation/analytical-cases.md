@@ -208,6 +208,28 @@ public antenna stages, or any GPU lane; independent full-wave CPW comparison aga
 mesh-refinement closure remain deferred. Separate quasistatic antenna source $k$-spectrum
 postprocessing (`antenna_source_k_spectrum`) is currently `reference_executable` on FEM CPU only.
 
+## Magnetoelastic and pure-phonon analytical benchmarks (`G1`–`G8` and `elastic_only`)
+
+FullMag checks its bidirectional magnetoelastic solver and zero-magnet pure-phonon (`elastic_only`)
+mode against closed-form continuum oracles across all four FP64 execution lanes (`FDM CPU`,
+`FDM GPU`, `FEM CPU`, `FEM GPU`, RTX 4080 SUPER `sm_89`):
+
+| Benchmark | Closed-form analytical oracle | Worst measured error across verified lanes |
+|---|---|---|
+| **G1** Variational FD & free cube | Exact derivatives across cubic, hexagonal ($B_4$), trigonal $3m$, Bond $SO(3)$, Melcher $\mathcal{O}(\omega^2)$; free cube $\varepsilon_{xx} = +\lambda_{100}$ | FD `5.91e-10` ($< 10^{-9}$); cube excess $\le 8.92\times 10^{-30}$ |
+| **G2** Flauger $\mathrm{Ni}/\mathrm{Al}$ bilayer & cantilever | $\partial_x u_x = -4.48228\times 10^{-6}$, $\boldsymbol{\sigma}^{\mathrm{tot}}_{\mathrm{Ni}} = (0, +0.443746, -2.971754)\,\mathrm{MPa}$; $L/t = 33$ bimorph cantilever | Ni/Al $< 9.10\times 10^{-14}$ on all 4 lanes; `Prism6` rank `12`, deflection `0.850%` |
+| **G3** Rayleigh SAW, Thomsen pulse & oblique PML/ABL | $\mathrm{SiO}_2$ $v_R = 3410.84\,\mathrm{m\,s^{-1}}$, trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$ $v_R = 3389.88\,\mathrm{m\,s^{-1}}$; bipolar inversion; $R < 10^{-3}$ at $0^\circ, 30^\circ, 60^\circ$ | SAW `0.131%` / `0.013%` (IDT TD `0.466%`); PML `1.62e-5` (FDM), `2.41e-4`–`5.45e-4` (FEM) |
+| **G4** YIG Turov–Shavrov gap | `stress_free`: $36.040 / 17.704\,\mathrm{A\,m^{-1}}$ ($[001]$/$[111]$); `clamped`: $8.535 / 36.040\,\mathrm{A\,m^{-1}}$ | Static $< 2.27\times 10^{-8}$; TD FMR `1.99e-6`; 5-lane $1\times \Delta K_{c1}^{\mathrm{ms}}$ $< 1.14\times 10^{-12}$ |
+| **G5** YIG $5\,\mathrm{GHz}$ magnon–polaron anticrossing | 1-TA $\Delta f = 79.6312\,\mathrm{MHz}$, 3D doublet $112.6155\,\mathrm{MHz}$ + dark $\mathrm{TA}_-$ $5.000\,\mathrm{GHz}$; LA $\sin(2\varphi)$, SH $\cos(2\varphi)$ | Eigen `0.003%`; TD FFT `0.251%`; $\lvert\chi_{\mathrm{ph}} - 0.5\rvert = 1.41\times 10^{-3}$ |
+| **G6** $\mathrm{YIG}/\mathrm{GGG}$ Fresnel & HBAR resonator | $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, $T_P = 0.9857$; Mason overtones; GPU Sylvester `9/9`, `NPIVOTS=0` | Fresnel `0.028%`; Mason `0.043%`–`0.161%`; Sylvester `4.45e-15`; FR `f_peak` `0.000%` |
+| **G7** Melcher birefringence & angular momentum | Matrix ratio `0.500000`, 3D ratio `0.707107`; exact $B_2=K_{u1}$ cancellation; $\mathcal{O}(\Delta t^2)$ power balance; $\mathbf{L}_{\mathrm{lat}}+\mathbf{S}_{\mathrm{spin}}$ | 3D `1.55e-6`; cancellation $k_z = 0.00978\,\mathrm{MHz}$; $\lvert\Delta J\rvert/\lvert\Delta S\rvert = 3.29\times 10^{-4}$ |
+| **G8** Langevin FDT & 4-lane / MPI parity | $\langle E_{\mathrm{tot},n}\rangle = k_B T$ ($< 3\%$); FDM/FEM CPU$\leftrightarrow$GPU & FDM$\leftrightarrow$FEM parity | FDT `1.0156 k_B T`; FDM `5.51e-16`; FEM `4.04e-15`; FDM$\leftrightarrow$FEM `3.69e-5`; MPI 4-rank PASS |
+| **`elastic_only`** Bulk, Lamb, Rayleigh, Love, Sezawa | Exact Rayleigh–Lamb, Stroh, Love, and $6\times 6$ Farnell–Adler secular equations (0 magnets) | Bulk FEM `3.63e-14`; Lamb `0.004%`–`0.434%`; Love `0.022%`–`0.561%`; Sezawa `0.026%`–`0.819%` |
+
+Worked scripts and per-mode tables are documented in
+{doc}`../examples/magnetoelastic/isolated-phonons/index` and
+{doc}`../examples/magnetoelastic/coupled-magnon-polarons/index`.
+
 ## Four-lane analytical validation coverage
 
 | Analytical case | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Notes |
@@ -218,6 +240,7 @@ postprocessing (`antenna_source_k_spectrum`) is currently `reference_executable`
 | **Osborn ellipsoid factors** | staircase-limited | staircase-limited | scripted (`<= 10%` per axis) | scripted | `tests/fem_demag_validation/ellipsoid_validation.py` |
 | **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain runtime-open |
 | **Modal Kittel & Kalinikos–Slavin** | unsupported (`semantic_only`) | unsupported (`semantic_only`) | source-visible / bounded fixtures | bounded open-airbox `cuDSS` (PR #539) / source-visible Floquet (PR #558) | see {doc}`../numerical-methods/eigensolvers/modal-validation` |
+| **Magnetoelastic (`G1`–`G8`) & pure-phonon (`elastic_only`)** | executed PASS (FP64) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | executed PASS (FP64 + 4-rank MPI `G8`) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | see {doc}`../examples/magnetoelastic/index` and {doc}`qualification-status` |
 | **Full-wave FIT surface gap-port TEM** | research-only CPU script | unsupported | research-only (Palace external reference) | unsupported | not promoted to public `ProblemIR` or GPU |
 
 ## Symbols and SI units
@@ -256,10 +279,14 @@ provenance; see {doc}`qualification-status` for the authoritative release-readin
 - [`tests/fem_demag_validation/ellipsoid_validation.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/fem_demag_validation/ellipsoid_validation.py) — Osborn ellipsoid demagnetizing-factor gate.
 - [`scripts/rf_fit_surface_gap_port.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/rf_fit_surface_gap_port.py#L40) (`assemble_gap_ports`, [`solve_gap_ports`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/rf_fit_surface_gap_port.py#L94)) — research CPU double FIT surface gap-port reference.
 - [`scripts/rf_fit_reference.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/rf_fit_reference.py#L212) (`assemble`) and [`scripts/test_rf_fit_surface_gap_port.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/test_rf_fit_surface_gap_port.py) — FIT volume assembly and analytical TEM guide fixtures.
+- `examples/validation/magnetoelastic_g1_variational_fd.py` through `magnetoelastic_g8_four_lane_parity.py` and `examples/validation/test_task15b_pure_phonon_elastic_only.py` — bidirectional magnetoelastic (`G1`–`G8`, 4-rank MPI) and pure-phonon (`elastic_only`) verification suite.
 
 ## Bibliography
 
 - Aharoni, A. “Demagnetizing factors for rectangular ferromagnetic prisms,” *Journal of Applied Physics* **83**, 3432–3434 (1998), [doi:10.1063/1.367113](https://doi.org/10.1063/1.367113).
 - Osborn, J. A. “Demagnetizing factors of the general ellipsoid,” *Physical Review* **67**, 351–357 (1945), [doi:10.1103/PhysRev.67.351](https://doi.org/10.1103/PhysRev.67.351).
-- Kittel, C. “On the theory of ferromagnetic resonance absorption,” *Physical Review* **73**, 155–161 (1948).
+- Kittel, C. “On the theory of ferromagnetic resonance absorption,” *Physical Review* **73**, 155–161 (1948); “Interaction of spin waves and ultrasonic waves in ferromagnetic crystals,” *Physical Review* **110**, 836–841 (1958), [doi:10.1103/PhysRev.110.836](https://doi.org/10.1103/PhysRev.110.836).
 - Kalinikos, B. A., and Slavin, A. N. “Theory of dipole-exchange spin wave spectrum for ferromagnetic films with mixed exchange boundary conditions,” *Journal of Physics C: Solid State Physics* **19**, 7013–7033 (1986).
+- Melcher, R. L. “Rotationally invariant theory of spin–phonon interactions in paramagnets,” *Physical Review Letters* **28**, 165–168 (1972), [doi:10.1103/PhysRevLett.28.165](https://doi.org/10.1103/PhysRevLett.28.165).
+- Turov, E. A., and Shavrov, V. G. “Broken symmetry and magnetoacoustic effects in ferro- and antiferromagnetics,” *Soviet Physics Uspekhi* **26**, 593–611 (1983), [doi:10.1070/PU1983v026n07ABEH004449](https://doi.org/10.1070/PU1983v026n07ABEH004449).
+- Flauger, P., *et al.* “Modeling magnetoelastic wave interactions in magnetic films and heterostructures: A finite-difference approach,” *Physical Review Applied* **25**, 034050 (2026), [doi:10.1103/9txq-sc8f](https://doi.org/10.1103/9txq-sc8f).

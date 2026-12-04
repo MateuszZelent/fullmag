@@ -1955,6 +1955,14 @@ fn resolve_applied_script_execution(
 
     let revision_mismatch = applied.scene_revision != scene.revision;
     if applied.unpatched_scene_drift || revision_mismatch {
+        if applied.generated_canonical {
+            // Untouched Fullmag-generated starter/canonical script fell behind
+            // GUI authoring (e.g. while physics was incomplete or before the
+            // frontend auto-sync finished). Because the user never applied custom
+            // Python, Compute uses the canonical SceneDocument directly instead
+            // of raising a spurious 409 script_scene_unpatched_conflict.
+            return Ok(AppliedScriptResolution::None);
+        }
         let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
             (true, true) => format!(
                 "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
@@ -5868,6 +5876,7 @@ mod applied_script_compute {
             runtime_trace,
             unpatched_scene_drift: false,
             dependency_fingerprints,
+            generated_canonical: false,
         };
         (scene, snapshot)
     }
@@ -6281,6 +6290,24 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         .expect_err("applied.scene_revision != scene.revision must fail closed");
         assert_eq!(rev_err.status, StatusCode::CONFLICT);
         assert_eq!(rev_err.code.as_deref(), Some("script_scene_unpatched_conflict"));
+
+        // Case 2b: untouched Fullmag-generated scratch script (`generated_canonical=true`)
+        // never blocks Compute with a spurious 409 — Compute falls through to SceneDocument directly.
+        let mut generated_behind = applied_drifted.clone();
+        generated_behind.generated_canonical = true;
+        let gen_res = resolve_applied_script_execution(
+            Some(&generated_behind),
+            &scene_v2,
+            Some(&logical_script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("untouched generated_canonical script behind scene must not fail with 409");
+        assert!(
+            matches!(gen_res, AppliedScriptResolution::None),
+            "expected AppliedScriptResolution::None for untouched generated_canonical script"
+        );
 
         // Case 3: StructuredCommandRequest wire JSON -> command_from_structured ->
         // submit_live_command_with_transition enforces 409 without flag,

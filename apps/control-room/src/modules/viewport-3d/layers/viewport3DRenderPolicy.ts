@@ -135,15 +135,32 @@ export const RENDER_POLICIES: Record<RenderSemantic, RenderPolicy> = {
   },
 };
 
+export interface SurfacePolicyOptions {
+  /** Closed outward-wound solid can use FrontSide when opaque and uncut to eliminate coplanar bilayer interface fighting. */
+  readonly closedSolid?: boolean;
+  /** Active clip/trim/peel opens the solid interior and requires DoubleSide. */
+  readonly cutOpen?: boolean;
+}
+
 /**
  * Resolves the effective surface policy based on opacity.
  * Opaque surfaces use `solidSurface` (no transparency sorting).
  * Semi-transparent surfaces fall back to `contextSurface`.
  */
-export function resolveSurfacePolicy(opacity: number): RenderPolicy {
-  return opacity >= 1.0
-    ? RENDER_POLICIES.solidSurface
-    : RENDER_POLICIES.contextSurface;
+export function resolveSurfacePolicy(
+  opacity: number,
+  options?: SurfacePolicyOptions,
+): RenderPolicy {
+  if (opacity < 1.0) {
+    return RENDER_POLICIES.contextSurface;
+  }
+  if (options?.closedSolid && !options?.cutOpen) {
+    return {
+      ...RENDER_POLICIES.solidSurface,
+      side: FrontSide,
+    };
+  }
+  return RENDER_POLICIES.solidSurface;
 }
 
 /**
@@ -174,7 +191,10 @@ export function materialPolicyProps(semantic: RenderSemantic): {
 /**
  * Returns material props for a surface pass that adapts to opacity.
  */
-export function surfaceMaterialPolicyProps(opacity: number): {
+export function surfaceMaterialPolicyProps(
+  opacity: number,
+  options?: SurfacePolicyOptions,
+): {
   transparent: boolean;
   depthWrite: boolean;
   depthTest: boolean;
@@ -183,7 +203,7 @@ export function surfaceMaterialPolicyProps(opacity: number): {
   polygonOffsetFactor: number;
   polygonOffsetUnits: number;
 } {
-  const policy = resolveSurfacePolicy(opacity);
+  const policy = resolveSurfacePolicy(opacity, options);
   return {
     transparent: policy.transparent,
     depthWrite: policy.depthWrite,

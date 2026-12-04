@@ -10,12 +10,15 @@ import {
 } from "./ScriptConflictBanners";
 import type {
   DiskWritePolicy,
+  ScriptOrigin,
   ScriptSyncState,
   UnpatchableItem,
 } from "./scriptEditorStore";
 
 export interface ScriptEditorBannerStackProps {
   readonly scriptPath: string;
+  readonly origin?: ScriptOrigin;
+  readonly hasBufferEdits?: boolean;
   readonly syncState: ScriptSyncState;
   readonly diskConflict: boolean;
   readonly diskSha256: string | null;
@@ -43,6 +46,8 @@ export interface ScriptEditorBannerStackProps {
  */
 export function ScriptEditorBannerStack({
   scriptPath,
+  origin,
+  hasBufferEdits,
   syncState,
   diskConflict,
   diskSha256,
@@ -82,6 +87,11 @@ export function ScriptEditorBannerStack({
       {syncState === "SCENE_AHEAD_UNPATCHED" ? (
         <ScriptUnpatchedDriftBanner
           unpatchedCount={Math.max(1, unpatchedItems.length)}
+          unpatchedItems={unpatchedItems}
+          canRegenerateFromScene={
+            origin !== undefined ? origin !== "user_file" && !hasBufferEdits : undefined
+          }
+          hasBufferEdits={hasBufferEdits}
           onReviewInScript={onReviewUnpatched}
           onSyncScript={onSyncUnpatched}
         />
