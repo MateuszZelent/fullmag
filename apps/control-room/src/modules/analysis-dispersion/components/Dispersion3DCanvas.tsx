@@ -276,10 +276,21 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     }
   };
 
+  const onPointerCancel = (event: PointerEvent<HTMLCanvasElement>) => {
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const onPointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!dragRef.current.active) return;
     const wasMoved = dragRef.current.moved;
     dragRef.current.active = false;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
     if (wasMoved) return;
 
     const rect = event.currentTarget.getBoundingClientRect();
@@ -399,6 +410,8 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
+              onPointerCancel={onPointerCancel}
+              onLostPointerCapture={onPointerCancel}
               onKeyDown={(event: KeyboardEvent<HTMLCanvasElement>) => {
                 const state = dispersionModuleStore.get();
                 const stepAz = event.shiftKey ? 20 : 8;
