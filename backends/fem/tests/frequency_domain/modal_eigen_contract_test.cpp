@@ -46,6 +46,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
+
 namespace fullmag::fem::frequency_domain::detail {
 bool native_floquet_best_effort_budget_partials_are_publishable(
     bool native_floquet_sparse,
@@ -730,6 +734,171 @@ CsrOwned dense_to_csr(
         csr.row_offsets.push_back(static_cast<std::uint32_t>(csr.values.size()));
     }
     return csr;
+}
+
+fd::CsrMatrixView native_csr_view(const CsrOwned &csr)
+{
+    return fd::CsrMatrixView{
+        csr.rows,
+        csr.columns,
+        csr.row_offsets.data(),
+        static_cast<std::uint64_t>(csr.row_offsets.size()),
+        csr.column_indices.data(),
+        static_cast<std::uint64_t>(csr.column_indices.size()),
+        csr.values.data(),
+        static_cast<std::uint64_t>(csr.values.size())};
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+struct BoundedStackModalValidationObservation {
+    bool valid_evaluation = false;
+    bool valid_shift_action = false;
+    bool invalid_evaluation = false;
+    bool invalid_shift_action = false;
+    bool exception = false;
+};
+
+void *run_bounded_stack_modal_validation(void *opaque)
+{
+    auto *observation =
+        static_cast<BoundedStackModalValidationObservation *>(opaque);
+    try {
+        constexpr double omega0 =
+            6.283185307179586476925286766559 * 2.0e9;
+        const double a_qq_values[4] = {0.0, -omega0, omega0, 0.0};
+        const double a_qphi_values[4] = {-1.5e8, 1.5e8, 0.0, 0.0};
+        const double a_phiq_values[4] = {0.0, -1.0, 0.0, 1.0};
+        const double a_phiphi_values[4] = {1.0, -1.0, -1.0, 1.0};
+        const double b_qq_values[4] = {1.0, 0.0, 0.0, 1.0};
+        const CsrOwned a_qq = dense_to_csr(2, 2, a_qq_values);
+        const CsrOwned a_qphi = dense_to_csr(2, 2, a_qphi_values);
+        const CsrOwned a_phiq = dense_to_csr(2, 2, a_phiq_values);
+        const CsrOwned a_phiphi = dense_to_csr(2, 2, a_phiphi_values);
+        const CsrOwned b_qq = dense_to_csr(2, 2, b_qq_values);
+        const double phi_mean_weights[2] = {0.5, 0.5};
+
+        fd::PoissonAirboxEigenBlockProblem problem{};
+        problem.q_dof_count = 2;
+        problem.phi_dof_count = 2;
+        problem.A_qq = native_csr_view(a_qq);
+        problem.A_qphi = native_csr_view(a_qphi);
+        problem.A_phiq = native_csr_view(a_phiq);
+        problem.A_phiphi = native_csr_view(a_phiphi);
+        problem.B_qq = native_csr_view(b_qq);
+        problem.phi_mean_weights = phi_mean_weights;
+        problem.phi_mean_weights_count = 2;
+        // Match the native sparse fixture's admissible shift placement.
+        problem.target_frequency_hz = 1.5e9;
+        problem.outer_boundary_kind = "pure_neumann";
+        problem.gauge_policy = "mean_zero_augmented";
+        problem.gauge_reason = "pure_neumann_nullspace";
+        problem.assembly_kind = "synthetic_algebraic_oracle";
+        problem.magnetic_pair_count = 1;
+        problem.airbox_pair_count = 1;
+        const double zero_full_vector[5]{};
+
+        fd::PoissonAirboxModalResidualMetrics residual_metrics{};
+        observation->valid_evaluation =
+            fd::evaluate_poisson_airbox_modal_residuals(
+                problem,
+                zero_full_vector,
+                nullptr,
+                5,
+                0.0,
+                0.0,
+                0.0,
+                &residual_metrics) == fd::FrequencyDomainStatus::ok &&
+            residual_metrics.reconstructed_full_descriptor_backward_error == 0.0;
+
+        const double vector_real[2] = {1.0, -0.5};
+        const double vector_imag[2] = {0.25, 0.75};
+        double output_real[2]{};
+        double output_imag[2]{};
+        fd::PoissonAirboxModalShiftInvertActionResult action_result{};
+        observation->valid_shift_action =
+            fd::apply_poisson_airbox_modal_shift_invert_action_cpu_reference(
+                problem,
+                0.0,
+                6.283185307179586476925286766559 * 1.25e9,
+                vector_real,
+                vector_imag,
+                2,
+                output_real,
+                output_imag,
+                2,
+                &action_result) == fd::FrequencyDomainStatus::ok &&
+            std::isfinite(output_real[0]) &&
+            std::isfinite(output_imag[0]);
+
+        problem.requested_mode_count = 0;
+        residual_metrics = fd::PoissonAirboxModalResidualMetrics{};
+        observation->invalid_evaluation =
+            fd::evaluate_poisson_airbox_modal_residuals(
+                problem,
+                zero_full_vector,
+                nullptr,
+                5,
+                0.0,
+                0.0,
+                0.0,
+                &residual_metrics) ==
+            fd::FrequencyDomainStatus::validation_error;
+
+        action_result = fd::PoissonAirboxModalShiftInvertActionResult{};
+        observation->invalid_shift_action =
+            fd::apply_poisson_airbox_modal_shift_invert_action_cpu_reference(
+                problem,
+                0.0,
+                1.0,
+                vector_real,
+                vector_imag,
+                2,
+                output_real,
+                output_imag,
+                2,
+                &action_result) ==
+            fd::FrequencyDomainStatus::validation_error;
+    } catch (...) {
+        observation->exception = true;
+    }
+    return nullptr;
+}
+#endif
+
+void modal_poisson_airbox_validation_fits_bounded_thread_stack()
+{
+#if defined(__unix__) || defined(__APPLE__)
+    constexpr std::size_t kBoundedThreadStackBytes = 512u * 1024u;
+    pthread_attr_t attributes{};
+    check(pthread_attr_init(&attributes) == 0,
+          "bounded modal validation thread attributes must initialize");
+    check(pthread_attr_setstacksize(&attributes, kBoundedThreadStackBytes) == 0,
+          "bounded modal validation thread must accept a 512 KiB stack");
+    BoundedStackModalValidationObservation observation{};
+    pthread_t thread{};
+    const int create_status = pthread_create(
+        &thread,
+        &attributes,
+        run_bounded_stack_modal_validation,
+        &observation);
+    check(pthread_attr_destroy(&attributes) == 0,
+          "bounded modal validation thread attributes must be released");
+    check(create_status == 0,
+          "bounded modal validation thread must start");
+    check(pthread_join(thread, nullptr) == 0,
+          "bounded modal validation thread must join");
+    check(!observation.exception &&
+              observation.valid_evaluation &&
+              observation.valid_shift_action &&
+              observation.invalid_evaluation &&
+              observation.invalid_shift_action,
+          "valid and invalid modal validation must fit a 512 KiB native thread stack");
+    std::printf(
+        "PASS: modal_poisson_airbox_validation_fits_bounded_thread_stack\n");
+#else
+    std::printf(
+        "SKIP: bounded modal validation pthread stack regression is POSIX-only\n");
+#endif
 }
 
 double extract_json_number(
@@ -11563,6 +11732,11 @@ void modal_certified_recovery_controlled_breakdown_contract()
 int main(int argc, char **argv)
 {
     if (argc == 2 &&
+        std::strcmp(argv[1], "--poisson-validation-bounded-stack") == 0) {
+        modal_poisson_airbox_validation_fits_bounded_thread_stack();
+        return 0;
+    }
+    if (argc == 2 &&
         std::strcmp(argv[1], "--floquet-budget-partial-policy") == 0) {
         native_floquet_best_effort_budget_partial_policy_is_narrow();
         std::printf("PASS: native_floquet_best_effort_budget_partial_policy\n");
@@ -11804,6 +11978,7 @@ int main(int argc, char **argv)
         return 2;
     }
     native_floquet_best_effort_budget_partial_policy_is_narrow();
+    modal_poisson_airbox_validation_fits_bounded_thread_stack();
     modal_poisson_iteration_policy_preserves_lane_defaults();
     textured_tet4_nodal_tangent_lift_reports_interior_normal_component();
     modal_shared_domain_provider_terminal_status_fails_closed();
