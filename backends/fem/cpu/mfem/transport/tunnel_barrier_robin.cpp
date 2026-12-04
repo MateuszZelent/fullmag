@@ -626,6 +626,8 @@ struct TunnelBarrierRobinSession {
 
     void compute_pillar_oersted(
         const std::vector<double> &potential_v,
+        const std::vector<double> &m_xyz,
+        const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
         const std::vector<uint8_t> &magnetic_node_mask,
         uint32_t lead_closure,
         std::vector<double> &out_h_xyz) const
@@ -646,7 +648,7 @@ struct TunnelBarrierRobinSession {
         for (const auto &el : oersted_elements) {
             total_qpts += el.qpts.size();
         }
-        vol_sources.reserve(total_qpts);
+        vol_sources.reserve(total_qpts + minus_facets.size());
         std::vector<double> elem_center_jz(oersted_elements.size(), 0.0);
 
         for (size_t ei = 0u; ei < oersted_elements.size(); ++ei) {
@@ -673,6 +675,84 @@ struct TunnelBarrierRobinSession {
                 src.pos = qp.pos;
                 src.j_weighted = {scale * gx, scale * gy, scale * gz};
                 vol_sources.push_back(src);
+            }
+        }
+
+        // Physical-spacer matched_facet_pair gap closure: add I_f * gap Biot-Savart segment
+        // connecting each barrier minus/plus facet centroid when |gap| > 1e-14 m.
+        if (m_xyz.size() == target_len && !minus_facets.empty() &&
+            minus_facets.size() == plus_facets.size() &&
+            minus_facets.size() == facet_areas.size()) {
+            const auto node_pt = [this](uint32_t nid) -> std::array<double, 3> {
+                const size_t b = static_cast<size_t>(nid) * 3u;
+                return {node_coords_xyz[b + 0u], node_coords_xyz[b + 1u], node_coords_xyz[b + 2u]};
+            };
+            const auto tri_centroid = [&node_pt](const std::array<uint32_t, 3> &tri) {
+                const auto p0 = node_pt(tri[0]);
+                const auto p1 = node_pt(tri[1]);
+                const auto p2 = node_pt(tri[2]);
+                return std::array<double, 3>{
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0};
+            };
+            for (size_t f = 0u; f < minus_facets.size(); ++f) {
+                const auto c_m = tri_centroid(minus_facets[f]);
+                const auto c_p = tri_centroid(plus_facets[f]);
+                const double gx = c_p[0] - c_m[0];
+                const double gy = c_p[1] - c_m[1];
+                const double gz = c_p[2] - c_m[2];
+                const double gap_sq = gx * gx + gy * gy + gz * gz;
+                if (!(gap_sq > 1.0e-28)) {
+                    continue;
+                }
+                const auto &m_tri = minus_facets[f];
+                const auto &p_tri = plus_facets[f];
+                const double area = facet_areas[f];
+                double i_facet = 0.0;
+                for (size_t q_idx = 0u; q_idx < 7u; ++q_idx) {
+                    const auto &lam = quad.bary[q_idx];
+                    const double wq_area = quad.weights[q_idx] * area;
+                    std::array<double, 3> mm{{0.0, 0.0, 0.0}};
+                    std::array<double, 3> mp{{0.0, 0.0, 0.0}};
+                    double phi_m = 0.0;
+                    double phi_p = 0.0;
+                    for (size_t a = 0u; a < 3u; ++a) {
+                        const size_t mb = static_cast<size_t>(m_tri[a]) * 3u;
+                        const size_t pb = static_cast<size_t>(p_tri[a]) * 3u;
+                        for (size_t c = 0u; c < 3u; ++c) {
+                            mm[c] += lam[a] * m_xyz[mb + c];
+                            mp[c] += lam[a] * m_xyz[pb + c];
+                        }
+                        phi_m += lam[a] * potential_v[static_cast<size_t>(m_tri[a])];
+                        phi_p += lam[a] * potential_v[static_cast<size_t>(p_tri[a])];
+                    }
+                    const double nm = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+                    const double np = std::sqrt(mp[0] * mp[0] + mp[1] * mp[1] + mp[2] * mp[2]);
+                    double cos_theta = 1.0;
+                    if (nm > 1.0e-15 && np > 1.0e-15) {
+                        cos_theta = (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (nm * np);
+                    }
+                    const double delta_phi = phi_m - phi_p;
+                    const BdrConductanceEval bdr = eval_bdr_conductance(
+                        barrier.g_p_s_per_m2,
+                        barrier.g_ap_s_per_m2,
+                        barrier.v_half_v,
+                        barrier.bdr_c1_p_per_v,
+                        barrier.bdr_c2_p_per_v2,
+                        barrier.bdr_c1_ap_per_v,
+                        barrier.bdr_c2_ap_per_v2,
+                        cos_theta,
+                        delta_phi);
+                    i_facet += wq_area * bdr.g_chord * delta_phi;
+                }
+                SrcVolumeCurrent gap_src{};
+                gap_src.pos = {
+                    0.5 * (c_m[0] + c_p[0]),
+                    0.5 * (c_m[1] + c_p[1]),
+                    0.5 * (c_m[2] + c_p[2])};
+                gap_src.j_weighted = {i_facet * gx, i_facet * gy, i_facet * gz};
+                vol_sources.push_back(gap_src);
             }
         }
 
@@ -2030,15 +2110,14 @@ bool configure_tunnel_circuit(
     }
 
     auto &tt = ctx.tunnel_transport;
-    tt.circuit_enabled = false;
-    tt.oersted_enabled = false;
-    tt.oersted_lead_closure = FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z;
-    tt.circuit.reset();
-    tt.field_line_h_basis_xyz.clear();
-    tt.oersted_h_xyz.clear();
-    ctx.stepper.workspace.fsal_valid = false;
-
     if (config == nullptr) {
+        tt.circuit_enabled = false;
+        tt.oersted_enabled = false;
+        tt.oersted_lead_closure = FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z;
+        tt.circuit.reset();
+        tt.field_line_h_basis_xyz.clear();
+        tt.oersted_h_xyz.clear();
+        ctx.stepper.workspace.fsal_valid = false;
         return true;
     }
 
@@ -2173,6 +2252,13 @@ bool configure_tunnel_circuit(
         }
     }
 
+    const auto prev_circuit = tt.circuit;
+    const bool prev_circuit_enabled = tt.circuit_enabled;
+    const bool prev_oersted_enabled = tt.oersted_enabled;
+    const uint32_t prev_closure = tt.oersted_lead_closure;
+    auto prev_basis = tt.field_line_h_basis_xyz;
+    auto prev_oersted_h = tt.oersted_h_xyz;
+
     tt.circuit = std::move(bridge);
     tt.circuit_enabled = enable_circuit;
     tt.oersted_enabled = enable_oersted;
@@ -2181,20 +2267,28 @@ bool configure_tunnel_circuit(
         tt.field_line_h_basis_xyz.assign(
             config->field_line_h_basis_xyz,
             config->field_line_h_basis_xyz + config->field_line_h_basis_len);
+    } else if (!enable_oersted ||
+               (enable_circuit &&
+                config->base.topology == FULLMAG_MTJ_CIRCUIT_FOUR_TERMINAL)) {
+        tt.field_line_h_basis_xyz.clear();
     }
     if (tt.oersted_enabled) {
         tt.oersted_h_xyz.assign(static_cast<size_t>(expected_field_len), 0.0);
+    } else {
+        tt.oersted_h_xyz.clear();
     }
     tt.has_valid_solution = false;
     tt.unit_potential_valid = false;
     tt.breakdown_triggered = false;
+    ctx.stepper.workspace.fsal_valid = false;
 
     if (!evaluate_tunnel_transport_stage(ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
-        tt.circuit_enabled = false;
-        tt.oersted_enabled = false;
-        tt.circuit.reset();
-        tt.field_line_h_basis_xyz.clear();
-        tt.oersted_h_xyz.clear();
+        tt.circuit_enabled = prev_circuit_enabled;
+        tt.oersted_enabled = prev_oersted_enabled;
+        tt.oersted_lead_closure = prev_closure;
+        tt.circuit = prev_circuit;
+        tt.field_line_h_basis_xyz = std::move(prev_basis);
+        tt.oersted_h_xyz = std::move(prev_oersted_h);
         if (error_code_out != nullptr) {
             *error_code_out = FULLMAG_FEM_ERR_INTERNAL;
         }
@@ -2635,6 +2729,8 @@ bool evaluate_tunnel_transport_stage(
     if (tt.oersted_enabled) {
         tt.session->compute_pillar_oersted(
             tt.potential_v,
+            m_xyz,
+            tt.barrier,
             ctx.mesh.magnetic_node_mask,
             tt.oersted_lead_closure,
             tt.oersted_h_xyz);

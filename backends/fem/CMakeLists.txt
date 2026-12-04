@@ -116,6 +116,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/demag_poisson_hypre.cpp
     cpu/mfem/interactions/demag_poisson_lifecycle.cpp
     cpu/mfem/interactions/demag_poisson_periodic.cpp
+    cpu/mfem/interactions/demag_poisson_tie.cpp
     cpu/mfem/interactions/demag_poisson_ready.cpp
     cpu/mfem/interactions/demag_poisson_recovery.cpp
     cpu/mfem/interactions/demag_poisson_rhs.cpp
@@ -2584,6 +2585,27 @@ target_include_directories(fem_mtj_circuit_oersted_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 add_test(NAME fem_mtj_circuit_oersted_contract COMMAND fem_mtj_circuit_oersted_contract)
+
+add_executable(fem_mtj_split_demag_contract tests/fem_mtj_split_demag_contract.cpp)
+target_link_libraries(fem_mtj_split_demag_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_split_demag_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_split_demag_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_split_demag_contract COMMAND fem_mtj_split_demag_contract)
 
 add_executable(fem_mtj_gpu_zero_warm_transfer_test tests/fem_mtj_gpu_zero_warm_transfer_test.cpp)
 target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE fullmag_fem)

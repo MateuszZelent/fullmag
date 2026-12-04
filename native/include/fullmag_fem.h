@@ -5160,6 +5160,15 @@ FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_marke
     uint64_t non_magnetic_solid_marker_count
 );
 
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count
+);
+
 /*
  * Persistent steady-transport session ABI (v1).
  *

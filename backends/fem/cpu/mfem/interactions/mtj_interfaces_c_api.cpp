@@ -98,7 +98,7 @@ fullmag_fem_mesh_desc mesh_desc_from_context(const Context &ctx)
     return desc;
 }
 
-bool validate_no_split_interface_with_demag(
+bool validate_split_interface_demag_tie_contract(
     const Context &ctx,
     const fullmag_fem_mixed_body_certificate_v3 *cert,
     std::string &error)
@@ -106,12 +106,48 @@ bool validate_no_split_interface_with_demag(
     if (!ctx.demag.enabled || cert == nullptr || cert->pair_contact_state == nullptr) {
         return true;
     }
+    bool has_split_pair = false;
     for (uint64_t p_idx = 0; p_idx < cert->pair_count; ++p_idx) {
         if (cert->pair_contact_state[p_idx] ==
             FULLMAG_FEM_MIXED_BODY_V3_CONTACT_TOUCHING_SPLIT_INTERFACE) {
+            has_split_pair = true;
+            break;
+        }
+    }
+    if (!has_split_pair) {
+        return true;
+    }
+    if (gpu_lane_requested(ctx)) {
+        error =
+            "touching_split_interface scalar-potential tie demag is unsupported on FEM GPU until M2.2e; fallback=none";
+        return false;
+    }
+    if (ctx.demag.realization == FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER) {
+        error =
+            "touching_split_interface with Fredkin-Koehler FEM/BEM demag is unsupported; use Airbox Poisson";
+        return false;
+    }
+    if (!ctx.poisson_demag.tie_reduced_ready ||
+        ctx.mesh.scalar_potential_tie_reduced_node.size() !=
+            static_cast<size_t>(ctx.mesh.n_nodes)) {
+        error =
+            "touching_split_interface with magnetostatic demag requires scalar-potential tie "
+            "reduction initialized via fullmag_fem_backend_create_v6_with_mtj_ties_v1";
+        return false;
+    }
+    if (cert->tie_pair_count == 0u || cert->tie_pairs == nullptr) {
+        error = "touching_split_interface certificate is missing scalar_potential_tie_pairs";
+        return false;
+    }
+    for (uint64_t t = 0u; t < cert->tie_pair_count; ++t) {
+        const uint32_t u = cert->tie_pairs[2u * t + 0u];
+        const uint32_t v = cert->tie_pairs[2u * t + 1u];
+        if (u >= ctx.mesh.n_nodes || v >= ctx.mesh.n_nodes ||
+            ctx.mesh.scalar_potential_tie_reduced_node[u] !=
+                ctx.mesh.scalar_potential_tie_reduced_node[v]) {
             error =
-                "touching_split_interface with magnetostatic demag is unsupported in M2.1 "
-                "(Poisson scalar-potential tie continuity across split faces is not reduced; fail-closed)";
+                "touching_split_interface certificate tie_pairs do not match initialized "
+                "scalar-potential tie reduction classes";
             return false;
         }
     }
@@ -411,7 +447,7 @@ int fullmag_fem_mtj_configure_interfaces_v1(
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_INVALID;
         }
-        if (!fullmag::fem::validate_no_split_interface_with_demag(
+        if (!fullmag::fem::validate_split_interface_demag_tie_contract(
                 ctx, config->mixed_certificate_v3, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_INVALID;

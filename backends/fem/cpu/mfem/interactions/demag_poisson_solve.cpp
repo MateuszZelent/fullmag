@@ -12,6 +12,7 @@
 #include "cpu/mfem/interactions/demag_poisson_field.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 #include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
 #include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
 #include "cpu/mfem/interactions/demag_poisson_telemetry.hpp"
@@ -156,6 +157,79 @@ bool context_compute_demag_poisson(
             ctx.poisson_demag.last_solver_setup_reused,
             recover_wall_time_ns_pbc,
             energy_wall_time_ns_pbc);
+        ctx.poisson_demag.solves_current_step += 1;
+        note_successful_demag_linear_iterations(ctx.poisson_demag,
+            static_cast<uint64_t>(std::max(0, ctx.poisson_demag.last_iterations)));
+        return true;
+    }
+
+    if (demag_scalar_potential_tie_reduction_requested(ctx) &&
+        ctx.poisson_demag.tie_reduced_ready) {
+        mfem::Vector *full_solution = nullptr;
+        uint64_t solve_wall_time_ns_tie = 0;
+        if (!solve_demag_tie_poisson_reduced(
+                ctx,
+                *rhs,
+                full_solution,
+                solve_wall_time_ns_tie,
+                error)) {
+            return false;
+        }
+        if (full_solution == nullptr) {
+            error = "Scalar-potential tie Poisson reduced solve returned a null lifted solution";
+            return false;
+        }
+
+        debug_checkpoint("context_compute_demag_poisson:tie_solve_done");
+        if (allow_interrupt && poll_interrupt(ctx)) {
+            return false;
+        }
+
+        uint64_t energy_wall_time_ns_tie = 0;
+        const auto recover_wall_start_tie = FemSteadyClock::now();
+        debug_checkpoint("context_compute_demag_poisson:tie_recover_enter");
+        if (!recover_demag_poisson_field(
+                ctx,
+                *full_solution,
+                h_demag_xyz,
+                demag_energy,
+                m_xyz,
+                &energy_wall_time_ns_tie,
+                error,
+                rhs)) {
+            return false;
+        }
+        const uint64_t recover_total_wall_time_ns_tie = elapsed_ns(recover_wall_start_tie);
+        const uint64_t recover_wall_time_ns_tie =
+            recover_total_wall_time_ns_tie > energy_wall_time_ns_tie
+                ? recover_total_wall_time_ns_tie - energy_wall_time_ns_tie
+                : 0;
+        debug_checkpoint("context_compute_demag_poisson:tie_recover_done");
+
+        if (allow_interrupt && poll_interrupt(ctx)) {
+            return false;
+        }
+
+        auto *gf_potential_tie =
+            static_cast<mfem::GridFunction *>(ctx.poisson_demag.gf_potential);
+        gf_potential_tie->SetFromTrueDofs(*full_solution);
+
+        log_demag_poisson_call_profile(
+            ctx,
+            demag_call_index,
+            assemble_wall_time_ns,
+            solve_wall_time_ns_tie,
+            recover_wall_time_ns_tie,
+            energy_wall_time_ns_tie);
+        accumulate_demag_poisson_phase_timings(
+            timings != nullptr ? &timings->demag : nullptr,
+            assemble_wall_time_ns,
+            solve_wall_time_ns_tie,
+            ctx.poisson_demag.last_setup_wall_time_ns,
+            ctx.poisson_demag.last_solver_apply_wall_time_ns,
+            ctx.poisson_demag.last_solver_setup_reused,
+            recover_wall_time_ns_tie,
+            energy_wall_time_ns_tie);
         ctx.poisson_demag.solves_current_step += 1;
         note_successful_demag_linear_iterations(ctx.poisson_demag,
             static_cast<uint64_t>(std::max(0, ctx.poisson_demag.last_iterations)));

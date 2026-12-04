@@ -161,6 +161,13 @@ bool build_context_from_plan(
     initialize_thermal_brown_plan_fields(ctx, plan);
 
     context_populate_device_info(ctx);
+    if (!ctx.mesh.scalar_potential_tie_pairs.empty() && ctx.demag.enabled &&
+        (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
+         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE)) {
+        error =
+            "touching_split_interface scalar-potential tie demag is unsupported on FEM GPU until M2.2e; fallback=none";
+        return false;
+    }
 
     initialize_magnetoelastic_plan_fields(ctx, plan);
 
@@ -198,6 +205,13 @@ bool build_context_from_plan(
         }
     }
     context_populate_device_info(ctx);
+    if (!ctx.mesh.scalar_potential_tie_pairs.empty() && ctx.demag.enabled &&
+        (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
+         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE)) {
+        error =
+            "touching_split_interface scalar-potential tie demag is unsupported on FEM GPU until M2.2e; fallback=none";
+        return false;
+    }
 #else
     if (!project_regional_field_drive_bases(ctx, error)) {
         return false;

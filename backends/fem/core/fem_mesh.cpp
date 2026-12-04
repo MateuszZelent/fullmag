@@ -522,7 +522,8 @@ bool validate_mixed_body_certificate_v2(
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
     std::string &error,
     const std::unordered_set<uint32_t> *non_magnetic_solid_markers,
-    bool rotated_dmi)
+    bool rotated_dmi,
+    bool has_scalar_potential_ties)
 {
     error.clear();
     if (certificate == nullptr && is_elastic_only_plan(plan, rotated_dmi)) {
@@ -754,10 +755,19 @@ bool validate_mixed_body_certificate_v2(
         const double certified_gap = certificate->pair_min_gap_m[pair];
         if (contact_state == FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE) {
             if (plan.enable_demag != 0) {
-                error =
-                    "mixed-body certificate touching_split_interface requires "
-                    "enable_demag == 0 without scalar-potential tie reduction";
-                return false;
+                if (!has_scalar_potential_ties) {
+                    error =
+                        "mixed-body certificate touching_split_interface requires "
+                        "enable_demag == 0 without scalar-potential tie reduction";
+                    return false;
+                }
+                if (plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET &&
+                    plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN) {
+                    error =
+                        "touching_split_interface with Fredkin-Koehler FEM/BEM demag "
+                        "is unsupported; use Airbox Poisson";
+                    return false;
+                }
             }
             if (!std::isfinite(certified_gap) || certified_gap != 0.0) {
                 error = "mixed-body certificate touching_split_interface requires min_gap_m == 0";
@@ -1176,12 +1186,18 @@ bool initialize_mesh_plan_fields(
     std::string &error)
 {
     auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
+    auto saved_tie_pairs = std::move(ctx.mesh.scalar_potential_tie_pairs);
     if (!import_mesh_descriptor(mesh, ctx.mesh, error)) {
         ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
+        ctx.mesh.scalar_potential_tie_pairs = std::move(saved_tie_pairs);
         return false;
     }
     ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
+    ctx.mesh.scalar_potential_tie_pairs = std::move(saved_tie_pairs);
     if (!build_static_periodic_reduction(ctx, error)) {
+        return false;
+    }
+    if (!build_static_scalar_potential_tie_reduction(ctx, error)) {
         return false;
     }
 
@@ -1666,6 +1682,96 @@ bool build_static_periodic_reduction(Context &ctx, std::string &error) {
         ctx.mesh.n_nodes,
         ctx.mesh.periodic_reduced_node,
         ctx.mesh.periodic_representative_nodes);
+    return true;
+}
+
+bool build_static_scalar_potential_tie_reduction(Context &ctx, std::string &error) {
+    ctx.mesh.scalar_potential_tie_reduced_node.clear();
+    ctx.mesh.scalar_potential_tie_representative_nodes.clear();
+    ctx.mesh.scalar_potential_tie_reduced_node_count = 0;
+    ctx.mesh.scalar_potential_tie_revision = 0;
+    if (ctx.mesh.scalar_potential_tie_pairs.empty()) {
+        return true;
+    }
+    if (ctx.mesh.scalar_potential_tie_pairs.size() % 2u != 0u) {
+        error = "FEM scalar_potential_tie_pairs length must be even";
+        return false;
+    }
+    if (!ctx.mesh.periodic_node_pairs.empty()) {
+        error = "scalar_potential_tie_pairs cannot be combined with periodic_node_pairs in M2.2d-2";
+        return false;
+    }
+
+    std::vector<uint32_t> parent(static_cast<size_t>(ctx.mesh.n_nodes), 0u);
+    for (uint32_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+        parent[static_cast<size_t>(i)] = i;
+    }
+
+    auto find_root = [&](uint32_t node) {
+        uint32_t root = node;
+        while (parent[static_cast<size_t>(root)] != root) {
+            root = parent[static_cast<size_t>(root)];
+        }
+        while (parent[static_cast<size_t>(node)] != node) {
+            const uint32_t next = parent[static_cast<size_t>(node)];
+            parent[static_cast<size_t>(node)] = root;
+            node = next;
+        }
+        return root;
+    };
+
+    auto unite = [&](uint32_t a, uint32_t b) {
+        const uint32_t root_a = find_root(a);
+        const uint32_t root_b = find_root(b);
+        if (root_a == root_b) {
+            return;
+        }
+        const uint32_t representative = std::min(root_a, root_b);
+        const uint32_t dependent = std::max(root_a, root_b);
+        parent[static_cast<size_t>(dependent)] = representative;
+    };
+
+    const size_t n_pairs = ctx.mesh.scalar_potential_tie_pairs.size() / 2u;
+    for (size_t pair_index = 0; pair_index < n_pairs; ++pair_index) {
+        const uint32_t node_a = ctx.mesh.scalar_potential_tie_pairs[pair_index * 2u];
+        const uint32_t node_b = ctx.mesh.scalar_potential_tie_pairs[pair_index * 2u + 1u];
+        if (node_a >= ctx.mesh.n_nodes || node_b >= ctx.mesh.n_nodes || node_a == node_b) {
+            error = "FEM scalar_potential_tie_pairs references invalid or self-paired node";
+            return false;
+        }
+        const double dx =
+            ctx.mesh.nodes_xyz[3u * node_a + 0u] - ctx.mesh.nodes_xyz[3u * node_b + 0u];
+        const double dy =
+            ctx.mesh.nodes_xyz[3u * node_a + 1u] - ctx.mesh.nodes_xyz[3u * node_b + 1u];
+        const double dz =
+            ctx.mesh.nodes_xyz[3u * node_a + 2u] - ctx.mesh.nodes_xyz[3u * node_b + 2u];
+        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+            std::sqrt(dx * dx + dy * dy + dz * dz) > 1.0e-12) {
+            error = "FEM scalar_potential_tie_pairs nodes are not coincident";
+            return false;
+        }
+        unite(node_a, node_b);
+    }
+
+    const uint32_t unset_reduced = static_cast<uint32_t>(-1);
+    std::vector<uint32_t> root_to_reduced(static_cast<size_t>(ctx.mesh.n_nodes), unset_reduced);
+    ctx.mesh.scalar_potential_tie_reduced_node.assign(static_cast<size_t>(ctx.mesh.n_nodes), 0u);
+    for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
+        const uint32_t root = find_root(node);
+        uint32_t reduced = root_to_reduced[static_cast<size_t>(root)];
+        if (reduced == unset_reduced) {
+            reduced = static_cast<uint32_t>(ctx.mesh.scalar_potential_tie_representative_nodes.size());
+            root_to_reduced[static_cast<size_t>(root)] = reduced;
+            ctx.mesh.scalar_potential_tie_representative_nodes.push_back(root);
+        }
+        ctx.mesh.scalar_potential_tie_reduced_node[static_cast<size_t>(node)] = reduced;
+    }
+    ctx.mesh.scalar_potential_tie_reduced_node_count =
+        static_cast<uint32_t>(ctx.mesh.scalar_potential_tie_representative_nodes.size());
+    ctx.mesh.scalar_potential_tie_revision = periodic_map_revision(
+        ctx.mesh.n_nodes,
+        ctx.mesh.scalar_potential_tie_reduced_node,
+        ctx.mesh.scalar_potential_tie_representative_nodes);
     return true;
 }
 
