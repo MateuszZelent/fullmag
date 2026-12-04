@@ -1030,6 +1030,7 @@ pub struct fullmag_fem_plan_desc_v2 {
 
 pub const FULLMAG_FEM_MIXED_BODY_CERTIFICATE_V2_ABI_VERSION: u32 = 2;
 pub const FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED: u32 = 1;
+pub const FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

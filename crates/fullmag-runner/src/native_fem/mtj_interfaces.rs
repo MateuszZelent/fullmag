@@ -20,6 +20,7 @@ pub(super) fn plan_has_mtj_interfaces(plan: &FemPlanIR) -> bool {
         !mtj.interlayer_couplings.is_empty()
             || !mtj.exchange_bias_interfaces.is_empty()
             || !mtj.interfacial_anisotropies.is_empty()
+            || mtj.tunnel_transport.is_some()
     })
 }
 
@@ -834,6 +835,25 @@ pub(super) fn session_key_signature(plan: &FemPlanIR) -> u64 {
                 mix(&mut h, u64::from(n2));
             }
         }
+        if let Some(tr) = mtj.tunnel_transport.as_ref() {
+            mix(&mut h, 5);
+            mix(&mut h, tr.minus_terminal_potential_v.to_bits());
+            mix(&mut h, tr.plus_terminal_potential_v.to_bits());
+            mix(&mut h, u64::from(tr.enable_interface_stt));
+            mix(&mut h, u64::from(tr.bind_vcma_voltage_view));
+            mix(&mut h, tr.tunnel_barriers.len() as u64);
+            for tb in &tr.tunnel_barriers {
+                mix(&mut h, tb.g_p_s_per_m2.to_bits());
+                mix(&mut h, tb.g_ap_s_per_m2.to_bits());
+                mix(&mut h, tb.torkance_dl_a1.to_bits());
+                mix(&mut h, tb.torkance_dl_a2.to_bits());
+                mix(&mut h, tb.torkance_fl_b0.to_bits());
+                mix(&mut h, tb.torkance_fl_b1.to_bits());
+                mix(&mut h, tb.torkance_fl_b2.to_bits());
+                mix(&mut h, tb.v_breakdown_v.to_bits());
+                mix(&mut h, u64::from(tb.reaction_on_reference));
+            }
+        }
     }
     if let Some(ms_dg0) = effective_ms_element_field(plan) {
         mix(&mut h, 3);
@@ -974,7 +994,9 @@ pub(super) fn configure_from_plan(
                     dphi_ref.as_ptr()
                 },
                 static_delta_phi_len: dphi_ref.len() as u64,
-                m_dependent_nonvariational: 0,
+                m_dependent_nonvariational: i32::from(
+                    ipma.tunnel_barrier_id.is_some() && ipma.vcma_xi_j_per_v_m != 0.0,
+                ),
                 reserved: 0,
             });
         }
@@ -1018,7 +1040,15 @@ pub(super) fn configure_from_plan(
             .as_ref()
             .map_or(std::ptr::null(), |d| d as *const _),
         barrier_voltage_view: std::ptr::null(),
-        refresh_effective_fields: 1,
+        refresh_effective_fields: if plan
+            .mtj_interfaces
+            .as_ref()
+            .is_some_and(|m| m.tunnel_transport.is_some())
+        {
+            0
+        } else {
+            1
+        },
         reserved: 0,
     };
 

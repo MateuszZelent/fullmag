@@ -816,11 +816,15 @@ fn pack_native_mixed_body_certificate(
             )
         } else if let Some(v3) = report.mixed_layer_topology_certificate_v3.as_ref() {
             if !v3.body_separation_pairs.iter().all(|pair| {
-                matches!(
+                (matches!(
                     pair.contact_state.as_str(),
                     "separated" | "spacer_coupled"
                 ) && pair.shared_node_count == 0
-                    && pair.min_gap_m > 0.0
+                    && pair.min_gap_m > 0.0)
+                    || (!plan.enable_demag
+                        && pair.contact_state == "touching_split_interface"
+                        && pair.shared_node_count == 0
+                        && pair.min_gap_m == 0.0)
             }) {
                 return Ok(None);
             }
@@ -832,10 +836,15 @@ fn pack_native_mixed_body_certificate(
                 v3.body_separation_pairs
                     .iter()
                     .map(|p| {
+                        let mapped_state = if p.contact_state == "touching_split_interface" {
+                            "touching_split_interface"
+                        } else {
+                            "separated"
+                        };
                         (
                             p.body_a.as_str(),
                             p.body_b.as_str(),
-                            "separated",
+                            mapped_state,
                             p.min_gap_m,
                         )
                     })
@@ -920,6 +929,8 @@ fn pack_native_mixed_body_certificate(
         pair_min_gap_m.push(min_gap_m);
         pair_contact_state.push(if contact_state == "separated" {
             ffi::FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED
+        } else if contact_state == "touching_split_interface" {
+            ffi::FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE
         } else {
             0
         });
@@ -4911,6 +4922,7 @@ impl NativeFemBackend {
             local_node_map_identity: std::sync::Mutex::new(None),
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
+        mtj_transport::configure_from_plan(backend.handle, plan)?;
         backend.configure_cpu_mechanics_if_needed(plan)?;
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
@@ -9607,6 +9619,7 @@ impl PersistentNativeFemSession {
             && plan.frozen_spins.is_none()
             && !plan_requests_stage_oersted_callback(plan)
             && !plan_requests_stage_transport_callback(plan)
+            && !mtj_transport::plan_has_tunnel_transport(plan)
             && plan.mesh.periodic_node_pairs.is_empty()
             && plan.mesh.periodic_boundary_pairs.is_empty()
             && plan.field_drives.is_empty()

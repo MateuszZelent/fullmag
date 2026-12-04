@@ -6,8 +6,8 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Public coupled BrokenH1Robin LLG/STT execution remains fail-closed (ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) until Milestone 2.2c runtime integration and parity gates land; SteadyTransportOracle admits TransparentConformingH1 only, while M2.2a specifies the standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1) and M2.2c specifies coupled TunnelBarrierRobinSession, dynamic BarrierVoltageView, and Dunavant-6 / DG0-W_i interface_stt stage transport."
+      "status": "implemented_partial",
+      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1) and M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, and FEM vs FDM parity gates) are implemented and verified. ExternalCircuit DAE (M2.3), dynamic pillar Oersted, Tier-2 drift-diffusion, and FEM GPU remain fail-closed."
     },
     {
       "solver": "FEM",
@@ -209,6 +209,27 @@
       "evidence_status": "contract_test"
     },
     {
+      "id": "fem-cpu-tunnel-transport-config",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp",
+      "symbol": "fullmag_fem_mtj_configure_tunnel_transport_v1",
+      "responsibility": "M2.2c persistent coupled broken-H1 Robin tunnel transport configuration C ABI.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-interface-stt",
+      "path": "backends/fem/cpu/mfem/interactions/interface_stt.cpp",
+      "symbol": "assemble_interface_stt_gilbert_source",
+      "responsibility": "M2.2c Dunavant-6 / DG0-W_i interfacial spin-transfer torque and reaction torque assembly.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "runner-fem-tunnel-transport",
+      "path": "crates/fullmag-runner/src/native_fem/mtj_transport.rs",
+      "symbol": "configure_from_plan",
+      "responsibility": "M2.2c Rust runner lowering for coupled FEM CPU broken-H1 tunnel transport.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "contract-m2-2c-interface-stt",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-m2-2c-interface-stt",
@@ -264,12 +285,12 @@
     {
       "id": "eq-1020-interface-flux-llg",
       "symbols": ["test_v", "T_sl", "dSdV", "Gamma_mgo", "gamma_e", "Ms_alpha", "tau_surf", "m_vecs"],
-      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "contract-torkance-stt", "contract-m2-2c-interface-stt"]
+      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "fem-cpu-interface-stt", "contract-torkance-stt", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "contract-m2-2c-interface-stt"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
