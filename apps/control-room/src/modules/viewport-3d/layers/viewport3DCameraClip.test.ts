@@ -82,4 +82,36 @@ describe("viewport camera depth range", () => {
       expect(clip.far).toBeGreaterThan(distance + universe.radius);
     }
   });
+
+  it("tightens near outside the bounding sphere so thin wide bilayers keep 24-bit depth separation", () => {
+    const bilayer = {
+      center: [0, 0, 1e-9] as [number, number, number],
+      radius: 7.071e-7, // 1000nm x 1000nm x 2nm bilayer
+      size: [1e-6, 1e-6, 2e-9] as [number, number, number],
+    };
+    const distance = bilayer.radius * 3;
+    const clip = resolveViewport3DCameraDepthRange(
+      bilayer,
+      { x: 0, y: -distance * 0.6, z: distance * 0.8 },
+      { x: 0, y: 0.6, z: -0.8 },
+      distance,
+    );
+    expect(clip.far / clip.near).toBeLessThan(250);
+    expect(
+      depthCode(distance + 1e-9, clip.near, clip.far) - depthCode(distance, clip.near, clip.far),
+    ).toBeGreaterThan(80);
+  });
+
+  it("prevents near-plane depth collapse when crossing the bounding sphere boundary", () => {
+    const radius = 5e-7;
+    const eps = radius * 1e-12;
+    const clip = resolveViewport3DCameraDepthRange(
+      { center: [0, 0, 0], radius, size: [1e-6, 1e-6, 2e-9] },
+      { x: 0, y: 0, z: radius + eps },
+      { x: 0, y: 0, z: -1 },
+      radius + eps,
+    );
+    expect(clip.near).toBeGreaterThanOrEqual(radius / 1_000);
+    expect(clip.far / clip.near).toBeLessThan(10_000);
+  });
 });

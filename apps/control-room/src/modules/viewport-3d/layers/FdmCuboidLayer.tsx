@@ -21,15 +21,20 @@ import {
   memo,
   type RefObject,
 } from "react";
-import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
+import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, type Material, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import { useViewport3DCommandState } from "../viewport3dStore";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialTrimGate,
+} from "../viewport3dTrimShader";
 
 import {
   RENDER_POLICIES,
   materialPolicyProps,
   resolveSurfacePolicy,
   surfaceMaterialPolicyProps,
+  surfaceMaterialPolicyPropsFront,
 } from "./viewport3DRenderPolicy";
 
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
@@ -342,7 +347,10 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   adoptionRegistry,
   carrierId,
   colors,
+  cutOpen = false,
   materialProfile,
+  peelAlphaActive = false,
+  peelApply = true,
   preparedInstances,
   fieldBufferId,
   onPointerMove,
@@ -354,12 +362,16 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   surfaceColors,
   surfaceRef,
   tracker,
+  trimApply = true,
   wireframeRef,
 }: {
   adoptionRegistry?: Viewport3DRenderAdoptionRegistry;
   carrierId: string;
   colors: Viewport3DColors;
+  cutOpen?: boolean;
   materialProfile: Viewport3DMaterialProfile;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
   preparedInstances: FdmCuboidPreparedInstances;
   fieldBufferId: string | null;
   onPointerMove: (event: ThreeEvent<PointerEvent>) => void;
@@ -371,6 +383,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   surfaceColors: ScalarColorBuffer | null;
   surfaceRef: RefObject<InstancedMesh | null>;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
   wireframeRef: RefObject<InstancedMesh | null>;
 }) {
   const invalidate = useBatchedInvalidate();
@@ -388,7 +401,16 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     [tracker],
   );
   const surfaceOpacity = renderPlan.surface.opacity;
-  const surfacePolicy = resolveSurfacePolicy(surfaceOpacity);
+  const effectivePolicyOpacity = peelAlphaActive
+    ? Math.min(surfaceOpacity, 0.999)
+    : surfaceOpacity;
+  const surfacePolicy = resolveSurfacePolicy(effectivePolicyOpacity, {
+    closedSolid: true,
+    cutOpen,
+  });
+  const surfacePolicyFront = peelAlphaActive
+    ? surfaceMaterialPolicyPropsFront(effectivePolicyOpacity)
+    : surfaceMaterialPolicyPropsFront(surfaceOpacity);
   const renderCount = preparedInstances.count;
   const usesInstanceColors = fdmCuboidUsesInstanceColors(
     renderSettings,
@@ -483,7 +505,15 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   // opacity and PBR scalars are applied in place below, so dragging an
   // opacity slider no longer disposes the material and recompiles the
   // program on every tick (audit 2026-11-19).
-  const surfacePolicyKey = JSON.stringify(surfaceMaterialPolicyProps(surfaceOpacity));
+  const surfacePolicyKey = JSON.stringify(
+    surfaceMaterialPolicyProps(effectivePolicyOpacity, {
+      closedSolid: true,
+      cutOpen,
+    }),
+  );
+  const surfacePolicyFrontKey = surfacePolicyFront
+    ? JSON.stringify(surfacePolicyFront)
+    : null;
   // The layout effect below writes colour, opacity and PBR scalars before
   // the first frame of a new material is drawn.
   const surfaceMaterial = useMemo(
@@ -495,19 +525,16 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
           typeof surfaceMaterialPolicyProps
         >),
       };
+      let next: MeshBasicMaterial | MeshLambertMaterial | MeshStandardMaterial;
       if (surfaceMaterialPlan.kind === "standard") {
-        return tracker.track(
-          "material",
-          new MeshStandardMaterial(materialParameters),
-        );
+        next = new MeshStandardMaterial(materialParameters);
+      } else if (surfaceMaterialPlan.kind === "lambert") {
+        next = new MeshLambertMaterial(materialParameters);
+      } else {
+        next = new MeshBasicMaterial(materialParameters);
       }
-      if (surfaceMaterialPlan.kind === "lambert") {
-        return tracker.track(
-          "material",
-          new MeshLambertMaterial(materialParameters),
-        );
-      }
-      return tracker.track("material", new MeshBasicMaterial(materialParameters));
+      applyViewport3DTrimShaderPatch(next);
+      return tracker.track("material", next);
     },
     [
       surfaceMaterialPlan.kind,
@@ -517,47 +544,89 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
       tracker,
     ],
   );
+  const surfaceMaterialFront = useMemo(
+    () => {
+      if (!surfacePolicyFrontKey) return null;
+      const materialParameters = {
+        toneMapped: surfaceMaterialPlan.toneMapped,
+        vertexColors: surfaceMaterialPlan.vertexColors,
+        ...(JSON.parse(surfacePolicyFrontKey) as ReturnType<
+          typeof surfaceMaterialPolicyProps
+        >),
+      };
+      let next: MeshBasicMaterial | MeshLambertMaterial | MeshStandardMaterial;
+      if (surfaceMaterialPlan.kind === "standard") {
+        next = new MeshStandardMaterial(materialParameters);
+      } else if (surfaceMaterialPlan.kind === "lambert") {
+        next = new MeshLambertMaterial(materialParameters);
+      } else {
+        next = new MeshBasicMaterial(materialParameters);
+      }
+      applyViewport3DTrimShaderPatch(next);
+      return tracker.track("material", next);
+    },
+    [
+      surfaceMaterialPlan.kind,
+      surfaceMaterialPlan.toneMapped,
+      surfaceMaterialPlan.vertexColors,
+      surfacePolicyFrontKey,
+      tracker,
+    ],
+  );
+  const surfaceFrontRef = useRef<InstancedMesh>(null);
   const surfaceMaterialRef = useRef<
+    MeshBasicMaterial | MeshLambertMaterial | MeshStandardMaterial
+  >(null);
+  const surfaceMaterialFrontRef = useRef<
     MeshBasicMaterial | MeshLambertMaterial | MeshStandardMaterial
   >(null);
   // Runs after the <primitive> ref is attached and before the frame is drawn.
   useLayoutEffect(() => {
-    const material = surfaceMaterialRef.current;
-    if (!material) return;
-    material.color.set(surfaceMaterialColor);
-    material.opacity = surfaceOpacity;
-    if (material instanceof MeshStandardMaterial) {
-      if (materialMetalness !== undefined) material.metalness = materialMetalness;
-      if (materialRoughness !== undefined) material.roughness = materialRoughness;
-    }
+    const syncMaterial = (
+      material: MeshBasicMaterial | MeshLambertMaterial | MeshStandardMaterial | null,
+    ) => {
+      if (!material) return;
+      material.color.set(surfaceMaterialColor);
+      material.opacity = surfaceOpacity;
+      if (material instanceof MeshStandardMaterial) {
+        if (materialMetalness !== undefined) material.metalness = materialMetalness;
+        if (materialRoughness !== undefined) material.roughness = materialRoughness;
+      }
+      syncViewport3DMaterialTrimGate(material, { peelApply, trimApply });
+    };
+    syncMaterial(surfaceMaterialRef.current);
+    syncMaterial(surfaceMaterialFrontRef.current);
     invalidate();
   }, [
     invalidate,
     materialMetalness,
     materialRoughness,
+    peelApply,
     renderPlan.surface.visible,
     surfaceMaterial,
+    surfaceMaterialFront,
     surfaceMaterialColor,
     surfaceOpacity,
+    trimApply,
   ]);
   const wireframePolicy = RENDER_POLICIES.featureEdges;
   const wireframeColor = wireframeColorFromSettings(renderSettings, colors.wire);
   const wireframeOpacity = renderPlan.wireframe.opacity;
   const wireframeMaterial = useMemo(
-    () =>
-      tracker.track(
-        "material",
-        new MeshBasicMaterial({
-          transparent: wireframePolicy.transparent,
-          depthWrite: wireframePolicy.depthWrite,
-          depthTest: wireframePolicy.depthTest,
-          polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2,
-          side: wireframePolicy.side,
-          wireframe: true,
-        }),
-      ),
+    () => {
+      const next = new MeshBasicMaterial({
+        transparent: wireframePolicy.transparent,
+        depthWrite: wireframePolicy.depthWrite,
+        depthTest: wireframePolicy.depthTest,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: wireframePolicy.side,
+        wireframe: true,
+      });
+      applyViewport3DTrimShaderPatch(next);
+      return tracker.track("material", next);
+    },
     [tracker, wireframePolicy],
   );
   const wireframeMaterialRef = useRef<MeshBasicMaterial>(null);
@@ -566,10 +635,13 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     if (!material) return;
     material.color.set(wireframeColor);
     material.opacity = wireframeOpacity;
+    syncViewport3DMaterialTrimGate(material, { peelApply, trimApply });
     invalidate();
   }, [
     invalidate,
+    peelApply,
     renderPlan.wireframe.visible,
+    trimApply,
     wireframeColor,
     wireframeMaterial,
     wireframeOpacity,
@@ -580,17 +652,25 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     [surfaceMaterial, tracker],
   );
   useEffect(
+    () => () => tracker.release("material", surfaceMaterialFront),
+    [surfaceMaterialFront, tracker],
+  );
+  useEffect(
     () => () => tracker.release("material", wireframeMaterial),
     [wireframeMaterial, tracker],
   );
 
   const uploadedSurfaceMeshRef = useRef<InstancedMesh | null>(null);
+  const uploadedSurfaceFrontMeshRef = useRef<InstancedMesh | null>(null);
   const uploadedWireframeMeshRef = useRef<InstancedMesh | null>(null);
   const surfaceMatrixRevisionRef = useRef<string | null>(null);
+  const surfaceFrontMatrixRevisionRef = useRef<string | null>(null);
   const wireframeMatrixRevisionRef = useRef<string | null>(null);
   const colorRevisionRef = useRef<string | null>(null);
+  const frontColorRevisionRef = useRef<string | null>(null);
   const uploadPreparedCarriers = useCallback(() => {
     const surface = surfaceRef.current;
+    const surfaceFront = surfaceFrontRef.current;
     const wireframe = wireframeRef.current;
     if (!surface || !wireframe) return;
     if (uploadedSurfaceMeshRef.current !== surface) {
@@ -598,12 +678,19 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
       surfaceMatrixRevisionRef.current = null;
       colorRevisionRef.current = null;
     }
+    if (uploadedSurfaceFrontMeshRef.current !== surfaceFront) {
+      uploadedSurfaceFrontMeshRef.current = surfaceFront;
+      surfaceFrontMatrixRevisionRef.current = null;
+      frontColorRevisionRef.current = null;
+    }
     if (uploadedWireframeMeshRef.current !== wireframe) {
       uploadedWireframeMeshRef.current = wireframe;
       wireframeMatrixRevisionRef.current = null;
     }
     const matrixChanged =
       surfaceMatrixRevisionRef.current !== preparedInstances.contentRevision ||
+      (surfaceFront !== null &&
+        surfaceFrontMatrixRevisionRef.current !== preparedInstances.contentRevision) ||
       wireframeMatrixRevisionRef.current !== preparedInstances.contentRevision;
     const startMark = matrixChanged
       ? markFdmCuboidUpload("fullmag.viewport3d.uploadFdmCuboidMatrices")
@@ -614,6 +701,15 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
       preparedInstances.contentRevision,
       surfaceMatrixRevisionRef.current,
     );
+    if (surfaceFront) {
+      surfaceFrontMatrixRevisionRef.current = uploadFdmCuboidAttribute(
+        surfaceFront.instanceMatrix,
+        preparedInstances.matrices,
+        preparedInstances.contentRevision,
+        surfaceFrontMatrixRevisionRef.current,
+      );
+      surfaceFront.count = preparedInstances.count;
+    }
     wireframeMatrixRevisionRef.current = uploadFdmCuboidAttribute(
       wireframe.instanceMatrix,
       preparedInstances.matrices,
@@ -647,6 +743,21 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
       }
       colorChanged = true;
     }
+    if (!usesInstanceColors && surfaceFront && surfaceFront.instanceColor !== null) {
+      disposeFdmCuboidInstanceColorBeforeReplace(surfaceFront, null);
+      surfaceFront.instanceColor = null;
+      frontColorRevisionRef.current = null;
+      const mountedFrontMaterial = surfaceFront.material;
+      if (
+        mountedFrontMaterial === surfaceMaterialFront &&
+        (mountedFrontMaterial instanceof MeshBasicMaterial ||
+          mountedFrontMaterial instanceof MeshLambertMaterial ||
+          mountedFrontMaterial instanceof MeshStandardMaterial)
+      ) {
+        mountedFrontMaterial.needsUpdate = true;
+      }
+      colorChanged = true;
+    }
     if (usesInstanceColors && surfaceColors) {
       const colorRevision = resolveFdmCuboidColorUploadRevision(
         preparedInstances,
@@ -677,6 +788,29 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
         colorRevision,
         colorRevisionRef.current,
       );
+      if (surfaceFront) {
+        if (
+          !surfaceFront.instanceColor ||
+          surfaceFront.instanceColor.array.length !== surfaceColors.colors.length
+        ) {
+          const nextFrontColor = new InstancedBufferAttribute(
+            new Float32Array(surfaceColors.colors.length),
+            3,
+          );
+          disposeFdmCuboidInstanceColorBeforeReplace(
+            surfaceFront,
+            nextFrontColor,
+          );
+          surfaceFront.instanceColor = nextFrontColor;
+          frontColorRevisionRef.current = null;
+        }
+        frontColorRevisionRef.current = uploadFdmCuboidAttribute(
+          surfaceFront.instanceColor,
+          surfaceColors.colors,
+          colorRevision,
+          frontColorRevisionRef.current,
+        );
+      }
       if (colorChanged) {
         measureFdmCuboidUpload(
           "fullmag.viewport3d.uploadFdmCuboidColors",
@@ -705,6 +839,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     preparedInstances,
     recordSurfaceAdoption,
     surfaceMaterial,
+    surfaceMaterialFront,
     fieldBufferId,
     sessionIdentity,
     surfaceColors,
@@ -723,16 +858,20 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     const canvas = gl.domElement;
     const invalidateUploadedRevisions = () => {
       surfaceMatrixRevisionRef.current = null;
+      surfaceFrontMatrixRevisionRef.current = null;
       wireframeMatrixRevisionRef.current = null;
       colorRevisionRef.current = null;
+      frontColorRevisionRef.current = null;
     };
     const handleContextLost = (event: Event) => {
       handleFdmCuboidContextLost(event, invalidateUploadedRevisions);
     };
     const restore = () => {
       surfaceMatrixRevisionRef.current = null;
+      surfaceFrontMatrixRevisionRef.current = null;
       wireframeMatrixRevisionRef.current = null;
       colorRevisionRef.current = null;
+      frontColorRevisionRef.current = null;
       uploadPreparedCarriersAfterContextRestore();
     };
     canvas.addEventListener("webglcontextlost", handleContextLost);
@@ -762,6 +901,23 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
           object={surfaceMaterial}
         />
       </instancedMesh>
+      {surfaceMaterialFront ? (
+        <instancedMesh
+          args={[geometry, undefined, renderCount]}
+          castShadow={surfaceMaterialPlan.castShadow}
+          frustumCulled={false}
+          receiveShadow={surfaceMaterialPlan.receiveShadow}
+          ref={surfaceFrontRef}
+          renderOrder={RENDER_POLICIES.contextSurfaceFront.renderOrder}
+          visible={renderPlan.surface.visible}
+        >
+          <primitive
+            ref={surfaceMaterialFrontRef}
+            attach="material"
+            object={surfaceMaterialFront}
+          />
+        </instancedMesh>
+      ) : null}
       <instancedMesh
         args={[geometry, undefined, renderCount]}
         frustumCulled={false}
@@ -787,19 +943,30 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
   mechanicalDisplacementField,
   mechanicalWarpScale = 0,
   model,
+  peelApply = true,
   renderSettings,
   opacity,
   tracker,
+  trimApply = true,
 }: {
   colors: Viewport3DColors;
   instanceOrdinals?: Uint32Array | null;
   mechanicalDisplacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
   mechanicalWarpScale?: number;
   model: FdmCuboidInstanceModel;
+  peelApply?: boolean;
   renderSettings: VisualizationTargetSettings;
   opacity: number;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
 }) {
+  const attachPointsTrimMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, { peelApply, trimApply });
+    },
+    [peelApply, trimApply],
+  );
   const displacementRevision =
     mechanicalWarpScale > 0 && mechanicalDisplacementField
       ? resolveMechanicalDisplacementRevisionToken(mechanicalDisplacementField)
@@ -841,6 +1008,7 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
       renderOrder={RENDER_POLICIES.points.renderOrder}
     >
       <pointsMaterial
+        ref={attachPointsTrimMaterial}
         color={pointColorFromSettings(renderSettings, colors.wire)}
         opacity={opacity}
         sizeAttenuation={false}
@@ -855,7 +1023,10 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   adoptionRegistry,
   carrierId = "fdm-domain",
   colors,
+  cutOpen = false,
   materialProfile,
+  peelAlphaActive = false,
+  peelApply = true,
   onSelectDomain,
   onSelectTarget,
   onSelectFdmCell,
@@ -880,11 +1051,16 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   inspectQuantityId,
   onInspectClear,
   onInspectSample,
+  trimApply = true,
   vectorSegments,
 }: {
   adoptionRegistry?: Viewport3DRenderAdoptionRegistry;
   carrierId?: string;
   colors: Viewport3DColors;
+  cutOpen?: boolean;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
+  trimApply?: boolean;
   fieldVector: DecodedFieldVector | null | undefined;
   mechanicalDisplacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
   geometryScopeInstanceOrdinals?: Uint32Array | null;
@@ -1229,6 +1405,8 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         glyphColorsOverride={vectorGlyphColors}
         materialProfile={materialProfile.glyphs}
         opacity={targetRenderPlan.vectors.opacity}
+        peelAlphaActive={peelAlphaActive}
+        peelApply={peelApply}
         sessionIdentity={sessionIdentity}
         renderOnTop={false}
         fieldBufferId={
@@ -1239,6 +1417,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         segments={vectorSegments}
         style={vectorStyleFromSettings(renderSettings, vectorStyle)}
         tracker={tracker}
+        trimApply={trimApply}
       />
     ) : null;
 
@@ -1285,7 +1464,10 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           adoptionRegistry={adoptionRegistry}
           carrierId={carrierId}
           colors={colors}
+          cutOpen={cutOpen}
           materialProfile={materialProfile}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={peelApply}
           fieldBufferId={
             fieldVector
               ? `decoded:${fieldVector.quantityId}:${fieldVector.pointCount}:${fieldVector.values.byteLength}`
@@ -1301,6 +1483,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           surfaceColors={surfaceColors}
           surfaceRef={surfaceRef}
           tracker={tracker}
+          trimApply={trimApply}
           wireframeRef={wireframeRef}
         />
       ) : null}
@@ -1312,8 +1495,10 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           mechanicalWarpScale={mechanicalWarpScale}
           model={model}
           opacity={targetRenderPlan.points.opacity}
+          peelApply={peelApply}
           renderSettings={renderSettings}
           tracker={tracker}
+          trimApply={trimApply}
         />
       ) : null}
       {vectorPass}

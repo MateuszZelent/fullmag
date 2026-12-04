@@ -605,6 +605,7 @@ body.alpha = 0.01
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
 
@@ -1237,6 +1238,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                     runtime_trace: historical_trace.clone(),
                     unpatched_scene_drift: false,
                     dependency_fingerprints: historical_deps.clone(),
+                    generated_canonical: false,
                 },
                 script_binding_id: binding_id,
                 binding_revision: binding_rev,
@@ -1252,6 +1254,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: current_deps,
+                generated_canonical: false,
             });
             snapshot.mesh_revision
         };
@@ -1637,6 +1640,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
         let managed_resp = app
@@ -1802,6 +1806,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
 
@@ -1863,6 +1868,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
 
@@ -2104,6 +2110,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
         let empty_id_scene_map: BTreeMap<String, Value> = serde_json::to_value(&empty_id_scene)
@@ -2204,6 +2211,7 @@ body.alpha = 0.01
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
 
@@ -2623,6 +2631,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: trace_v1,
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3115,6 +3124,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3297,6 +3307,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
         }
 
@@ -3716,6 +3727,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -4321,8 +4333,347 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             assert_eq!(applied.source_sha256, inc_starter_sha);
             assert_eq!(applied.scene_revision, 0);
             assert_eq!(snapshot.script_revision, 1);
+            assert!(
+                applied.generated_canonical,
+                "LazyScratch starter must remain tagged generated_canonical=true"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_genuinely_empty_scene(name: &str, revision: u64) -> SceneDocument {
+        let mut scene = crate::router_v2::tests::sample_scene_document();
+        scene.revision = revision;
+        scene.scene.name = name.to_string();
+        scene.objects.clear();
+        scene.couplings.clear();
+        scene.materials.clear();
+        scene.magnetization_assets.clear();
+        scene.selections.clear();
+        scene.magnetization_constraints.clear();
+        scene.current_transports.clear();
+        scene.spin_transports.clear();
+        scene.spin_torques.clear();
+        scene.oersted_fields.clear();
+        scene.antenna_port_modes.clear();
+        scene.antenna_field_solve_stages.clear();
+        scene.antenna_target_projections.clear();
+        scene.solved_antenna_drives.clear();
+        scene.antenna_spectrum_requests.clear();
+        scene.elasticity_modules.clear();
+        scene.magnetoelastic_modules.clear();
+        scene.acoustic_drives.clear();
+        scene.mechanical_bcs.clear();
+        scene.field_drives.drives.clear();
+        scene.field_drives.mask_drives.clear();
+        scene.monitors.planar.clear();
+        assert!(crate::script::scene_is_genuinely_empty(&scene));
+        scene
+    }
+
+    #[tokio::test]
+    async fn starter_script_uses_valid_engine_and_device_calls_and_executes_in_apply() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-starter-script-apply");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&ws_dir).unwrap();
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path.clear();
+            snapshot.session.problem_name = "starter_apply_smoke".to_string();
+            snapshot.session.requested_backend = "fdm".to_string();
+            snapshot.session.requested_device = "auto".to_string();
+            snapshot.session.requested_precision = "double".to_string();
+            let mut empty = build_genuinely_empty_scene("starter_apply_smoke", 1);
+            empty.study.requested_backend = "fdm".to_string();
+            empty.study.requested_device = "auto".to_string();
+            empty.study.requested_precision = "double".to_string();
+            snapshot.record_scene_history(empty.clone());
+            snapshot.scene_document = Some(empty);
+            snapshot.applied_script = None;
+            snapshot.script_revision = 0;
+        }
+        let app = build_v2_router().with_state(state.clone());
+
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_json = json_body(get_resp).await;
+        let starter_source = get_json["source"].as_str().unwrap().to_string();
+        assert!(
+            starter_source.contains("study.engine(\"fdm\")\nstudy.device(\"auto\", precision=\"double\")"),
+            "starter script must emit separate study.engine() and study.device() calls, got:\n{starter_source}"
+        );
+        assert!(
+            !starter_source.contains("study.engine(\"fdm\", device="),
+            "starter script must never pass device= to StudyBuilder.engine()"
+        );
+
+        let scope_hdr = {
+            let guard = state.current_live_state.read().await;
+            crate::current_live_publisher_scope_header(&state, guard.as_ref().unwrap())
+        };
+        let completed_from_starter = format!(
+            "{starter_source}film = study.geometry(fm.Box(100e-9, 50e-9, 10e-9), name=\"film\")\nfilm.Ms = 800e3\nfilm.Aex = 13e-12\nfilm.alpha = 0.01\n"
+        );
+        let completed_sha = crate::script::sha256_hex(completed_from_starter.as_bytes());
+        let apply_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr)
+                    .body(Body::from(
+                        json!({
+                            "source": completed_from_starter,
+                            "base_scene_revision": 1,
+                            "expected_script_revision": 1,
+                            "consent": {
+                                "executed_by_user": true,
+                                "script_sha256": completed_sha,
+                                "script_binding_id": get_json["script_binding_id"],
+                                "binding_revision": get_json["binding_revision"],
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = apply_resp.status();
+        let body = json_body(apply_resp).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "applying starter script with an authored magnet must succeed without TypeError: {body:?}"
+        );
+        {
+            let guard = state.current_live_state.read().await;
+            let applied = guard.as_ref().unwrap().applied_script.as_ref().unwrap();
+            assert!(
+                !applied.generated_canonical,
+                "explicit user /apply must transition applied_script to user-owned (generated_canonical=false)"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn generated_scratch_patch_recovers_via_canonical_rerender_and_syncs_clears_drift() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-scratch-canonical-rerender");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&ws_dir).unwrap();
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        let empty = build_genuinely_empty_scene("scratch_gui_flow", 1);
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path.clear();
+            snapshot.session.problem_name = "scratch_gui_flow".to_string();
+            snapshot.record_scene_history(empty.clone());
+            snapshot.scene_document = Some(empty.clone());
+            snapshot.applied_script = None;
+            snapshot.script_revision = 0;
+        }
+        let app = build_v2_router().with_state(state.clone());
+
+        // 1. Hydrate empty starter script (`generated_canonical = true`, rev = 1).
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let starter_json = json_body(get_resp).await;
+        let starter_source = starter_json["source"].as_str().unwrap().to_string();
+
+        // 2. Advance GUI scene with non-patchable study/physics fields (full valid scene rev=2).
+        let mut complete_scene = crate::router_v2::tests::sample_scene_document();
+        complete_scene.revision = 2;
+        complete_scene.scene.name = "scratch_gui_flow".to_string();
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.record_scene_history(complete_scene.clone());
+            snapshot.scene_document = Some(complete_scene.clone());
+        }
+        let scope_hdr = {
+            let guard = state.current_live_state.read().await;
+            crate::current_live_publisher_scope_header(&state, guard.as_ref().unwrap())
+        };
+
+        // 3. Auto-sync `/patch` (`commit: true`) detects unmapped GUI fields on an untouched
+        //    generated scratch script and recovers automatically via canonical re-render!
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "mode": "preview",
+                            "source": starter_source,
+                            "base_scene_revision": 1,
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_json = json_body(patch_resp).await;
+        assert_eq!(patch_json["committed"], true, "generated scratch must recover cleanly: {patch_json:?}");
+        assert_eq!(patch_json["unpatched_scene_drift"], false);
+        assert!(
+            patch_json["result"]["unpatchable"]
+                .as_array()
+                .is_none_or(|arr| arr.is_empty()),
+            "canonical re-render must clear unpatchable items: {patch_json:?}"
+        );
+        let rerendered = patch_json["result"]["patched_source"].as_str().unwrap();
+        assert!(
+            rerendered.contains(".geometry("),
+            "re-rendered script must reflect authored geometry: {rerendered}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_dir.join("scene_document.py")).unwrap(),
+            rerendered,
+            "managed scene_document.py must stay synchronized on disk"
+        );
+
+        // 4. Even if drift is forced on a generated_canonical script, `POST /model/syncs`
+        //    regenerates `scene_document.py`, updates `applied_script`, clears drift, and emits WS!
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            let applied = snapshot.applied_script.as_mut().unwrap();
+            applied.unpatched_scene_drift = true;
+            applied.scene_revision = 1;
+        }
+        let mut ws_rx = state.current_live_realtime_events.subscribe();
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/syncs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(json!({ "expected_scene_revision": 2 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+        {
+            let guard = state.current_live_state.read().await;
+            let applied = guard.as_ref().unwrap().applied_script.as_ref().unwrap();
+            assert!(!applied.unpatched_scene_drift, "/model/syncs must clear drift");
+            assert_eq!(applied.scene_revision, 2, "/model/syncs must advance applied scene_revision");
+            assert!(applied.generated_canonical);
+        }
+        let ws_record = ws_rx
+            .try_recv()
+            .expect("/model/syncs must emit thin WS Script invalidation");
+        let ws_event: LiveRealtimeServerEvent = serde_json::from_str(&ws_record.json).unwrap();
+        match ws_event {
+            LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } => {
+                assert!(payload
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c.resource, RealtimeResourceName::Script)));
+            }
+            other => panic!("expected ResourceBatchChanged, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_physics_lowering_returns_clean_error_without_python_traceback() {
+        let root = crate::script::repo_root();
+        let temp = unique_temp_dir("fullmag-incomplete-physics-err");
+        fs::create_dir_all(&temp).unwrap();
+        let mut scene_val = serde_json::to_value(crate::router_v2::tests::sample_scene_document())
+            .expect("serialize sample scene");
+        if let Some(objects) = scene_val["objects"].as_array_mut() {
+            for obj in objects {
+                obj["physics_stack"] = json!([]);
+            }
+        }
+        if let Some(materials) = scene_val["materials"].as_array_mut() {
+            for mat in materials {
+                if let Some(props) = mat["properties"].as_object_mut() {
+                    for key in ["Ku1", "Ku2", "ku1", "ku2", "Kc1", "Kc2", "kc1", "kc2"] {
+                        props.remove(key);
+                    }
+                }
+            }
+        }
+        scene_val["couplings"] = json!([]);
+        scene_val["study"]["exchange_enabled"] = json!(false);
+        scene_val["study"]["demag_enabled"] = json!(false);
+        scene_val["study"]["external_field"] = Value::Null;
+        scene_val["study"]["rotated_interfacial_dmi"] = Value::Null;
+        let scene: SceneDocument = serde_json::from_value(scene_val).expect("deserialize scene");
+        let requested = fullmag_application::RequestedExecution {
+            backend: "fdm".to_string(),
+            device: "cpu".to_string(),
+            precision: "double".to_string(),
+            mode: "strict".to_string(),
+            minimum_resources: None,
+        };
+        let err = crate::script::scene_document_to_authored_script_config_with_asset_root(
+            &root,
+            &temp,
+            None,
+            &scene,
+            &requested,
+        )
+        .expect_err("incomplete physics must fail lowering");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code.as_deref(), Some("scene_incomplete_physics"));
+        assert!(
+            !err.message.contains("Traceback (most recent call last)"),
+            "UI error must not dump raw Python traceback: {}",
+            err.message
+        );
+        let _ = fs::remove_dir_all(&temp);
     }
 }

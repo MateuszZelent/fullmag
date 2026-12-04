@@ -290,16 +290,17 @@ pub(crate) fn resolve_disk_write_policy(
     DiskWritePolicy::ExplicitSaveOnly
 }
 
-/// Render a clean, valid StudyBuilder starter script for an empty scratch
-/// session (`origin: "none"`) when canonical `script_builder/` cannot render
-/// an empty/incomplete scene.
-pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> String {
-    let raw_name = snapshot
-        .scene_document
-        .as_ref()
+pub(crate) fn render_starter_script_for_scene(
+    fallback_name: &str,
+    scene: Option<&SceneDocument>,
+    fallback_backend: &str,
+    fallback_device: &str,
+    fallback_precision: &str,
+) -> String {
+    let raw_name = scene
         .map(|scene| scene.scene.name.trim())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| snapshot.session.problem_name.trim());
+        .unwrap_or_else(|| fallback_name.trim());
     let name = if raw_name.is_empty() {
         "untitled_study"
     } else {
@@ -307,9 +308,7 @@ pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> S
     };
     let name_lit = serde_json::to_string(name).unwrap_or_else(|_| "\"untitled_study\"".to_string());
 
-    let (backend, device, precision) = snapshot
-        .scene_document
-        .as_ref()
+    let (backend, device, precision) = scene
         .map(|scene| {
             (
                 scene.study.requested_backend.as_str(),
@@ -317,11 +316,7 @@ pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> S
                 scene.study.requested_precision.as_str(),
             )
         })
-        .unwrap_or((
-            snapshot.session.requested_backend.as_str(),
-            snapshot.session.requested_device.as_str(),
-            snapshot.session.requested_precision.as_str(),
-        ));
+        .unwrap_or((fallback_backend, fallback_device, fallback_precision));
     let backend_lit = serde_json::to_string(if backend.trim().is_empty() { "auto" } else { backend })
         .unwrap_or_else(|_| "\"auto\"".to_string());
     let device_lit = serde_json::to_string(if device.trim().is_empty() { "auto" } else { device })
@@ -331,7 +326,20 @@ pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> S
             .unwrap_or_else(|_| "\"double\"".to_string());
 
     format!(
-        "import fullmag as fm\n\n# %% Study\nstudy = fm.study({name_lit})\nstudy.engine({backend_lit}, device={device_lit}, precision={precision_lit})\n\n# %% Geometry & Material\n# Add objects and material properties below, or author them in the Inspector.\n"
+        "import fullmag as fm\n\n# %% Study\nstudy = fm.study({name_lit})\nstudy.engine({backend_lit})\nstudy.device({device_lit}, precision={precision_lit})\n\n# %% Geometry & Material\n# Add objects and material properties below, or author them in the Inspector.\n"
+    )
+}
+
+/// Render a clean, valid StudyBuilder starter script for an empty scratch
+/// session (`origin: "none"`) when canonical `script_builder/` cannot render
+/// an empty/incomplete scene.
+pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> String {
+    render_starter_script_for_scene(
+        snapshot.session.problem_name.as_str(),
+        snapshot.scene_document.as_ref(),
+        snapshot.session.requested_backend.as_str(),
+        snapshot.session.requested_device.as_str(),
+        snapshot.session.requested_precision.as_str(),
     )
 }
 
@@ -562,11 +570,89 @@ pub(crate) async fn sync_current_live_script_with_request(
         })
         .await?,
     };
+    let source_for_applied = source.clone();
     response.source = Some(source);
     response.scene_revision = scene_revision;
     // No round-trip comparison runs on this path; never claim one.
     response.fidelity = SCRIPT_SYNC_FIDELITY_NOT_CHECKED.to_string();
-    if !has_input_script {
+    let ws_invalidation = if managed_copy.is_none() {
+        let source_sha256 = sha256_hex(source_for_applied.as_bytes());
+        let bindings = crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()
+            .ok()
+            .map(|cached| {
+                fullmag_script_cst::analyze_script_with_path(
+                    &source_for_applied,
+                    Some(&response.script_path),
+                    None,
+                    &cached.schema,
+                    None,
+                )
+                .bindings
+            })
+            .unwrap_or_default();
+        let mut current = state.current_live_state.write().await;
+        if let Some(snapshot) = current.as_mut() {
+            let current_rev = snapshot
+                .scene_document
+                .as_ref()
+                .map(|document| document.revision);
+            if current_rev != scene_revision {
+                return Err(ApiError::conflict_with_code(
+                    "scene_revision_mismatch",
+                    format!(
+                        "scene changed while the canonical script was rendered (revision {:?} -> {:?}); export again",
+                        scene_revision, current_rev
+                    ),
+                ));
+            }
+            if !has_input_script && snapshot.session.script_path.trim().is_empty() {
+                snapshot.session.script_path = response.script_path.clone();
+            }
+            let (script_binding_id, binding_revision) =
+                snapshot.ensure_script_binding_identity(&workspace_root);
+            let should_refresh_applied = snapshot
+                .applied_script
+                .as_ref()
+                .is_none_or(|applied| applied.generated_canonical || applied.unpatched_scene_drift);
+            if should_refresh_applied {
+                snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+                let next_script_rev = snapshot.script_revision;
+                let s_rev = current_rev.unwrap_or(0);
+                let applied = AppliedScriptSnapshot {
+                    source: source_for_applied,
+                    source_sha256: source_sha256.clone(),
+                    disk_sha256_at_apply: Some(source_sha256),
+                    scene_revision: s_rev,
+                    bindings,
+                    runtime_trace: Vec::new(),
+                    unpatched_scene_drift: false,
+                    dependency_fingerprints: std::collections::BTreeMap::new(),
+                    generated_canonical: true,
+                };
+                snapshot.applied_script = Some(applied.clone());
+                if let Some(hist_scene) = snapshot.scene_document.clone() {
+                    snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                        scene_revision: s_rev,
+                        script_revision: next_script_rev,
+                        scene_document: hist_scene,
+                        applied_script: applied,
+                        script_binding_id,
+                        binding_revision,
+                    });
+                }
+                snapshot.state_version = snapshot.state_version.wrapping_add(1);
+                Some((
+                    snapshot.session.session_id.clone(),
+                    snapshot.run.as_ref().map(|run| run.run_id.clone()),
+                    next_script_rev,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if !has_input_script {
         let mut current = state.current_live_state.write().await;
         if let Some(snapshot) = current.as_mut() {
             if snapshot.session.script_path.trim().is_empty() {
@@ -574,6 +660,18 @@ pub(crate) async fn sync_current_live_script_with_request(
                 snapshot.ensure_script_binding_identity(&workspace_root);
             }
         }
+        None
+    } else {
+        None
+    };
+    if let Some((session_id, run_id, next_script_rev)) = ws_invalidation {
+        let _ = crate::publish_current_live_script_invalidation(
+            state,
+            session_id,
+            run_id,
+            next_script_rev,
+        )
+        .await;
     }
     eprintln!(
         "[fullmag-api] TX -> frontend script sync ok {}",
@@ -956,6 +1054,7 @@ fn get_current_live_script_source_inner(
                         runtime_trace: Vec::new(),
                         unpatched_scene_drift: false,
                         dependency_fingerprints: std::collections::BTreeMap::new(),
+                        generated_canonical: true,
                     };
                     snapshot.applied_script = Some(applied.clone());
                     let hist_scene = snapshot
@@ -2690,6 +2789,25 @@ fn capture_authored_scene_with_asset_root_and_progress<T: serde::de::Deserialize
     let output = output?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("IncompletePhysicsError:") {
+            let summary = stderr
+                .lines()
+                .rev()
+                .find(|line| line.contains("IncompletePhysicsError:"))
+                .and_then(|line| {
+                    line.split_once("IncompletePhysicsError:")
+                        .map(|(_, msg)| msg.trim())
+                })
+                .filter(|msg| !msg.is_empty())
+                .unwrap_or("Problem requires at least one interaction or material anisotropy");
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "scene_incomplete_physics",
+                format!(
+                    "scene_incomplete_physics: {summary}. Enable at least one interaction (for example Exchange or Demag) or material anisotropy before preparing this model."
+                ),
+            ));
+        }
         // Preparation summaries are bounded. Put the Python exception before
         // the traceback so the UI retains the cause rather than only frames.
         let details = if stderr.contains("Traceback (most recent call last)") {
