@@ -629,7 +629,7 @@ export interface PhysicsModuleDraft {
   temperatureK: number;
   thermalSeed: string;
   pbcAxes: readonly string[];
-  pbcDemag: "truncated_images" | "open";
+  pbcDemag: "truncated_images" | "periodic_airbox_k0" | "open";
   pbcImagesX: number;
   pbcImagesY: number;
   pbcImagesZ: number;

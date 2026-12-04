@@ -13,6 +13,7 @@ import {
 import {
   buildInsertKwargEdit,
   buildRemoveKwargEdit,
+  buildScriptCursorSelection,
   formatPythonValuePreservingStyle,
   scriptEditorStore,
   utf16OffsetToUtf8ByteOffset,
@@ -875,5 +876,445 @@ describe("5-Context Dynamic Command Inspector (ADR 0091)", () => {
       removeEdit!.replacement +
       src.slice(removeEdit!.byte_end);
     expect(next).toBe("s.geometry(a=1)");
+  });
+
+  it("renders interactive controls for handle attributes, quantity_or_auto, string_list, nested call jump, >8 optional params, and Material Library patching", () => {
+    const richScript = [
+      "import fullmag as fm",
+      "MS_PY = 800e3",
+      'study = fm.study("demo")',
+      'film = study.geometry(fm.Box(size=(100e-9, 50e-9, 10e-9)), name="film")',
+      "film.Ms = MS_PY",
+      "film.Aex = 13e-12",
+      'study.stages.add_run(duration=2e-9, dt="auto", quantities=("mx", "my"))',
+      "",
+    ].join("\n");
+
+    const richSchema: DslSchema = {
+      schema_version: "dsl_schema.v1",
+      schema_sha256: "c".repeat(64),
+      commands: {
+        "study.geometry": {
+          id: "study.geometry",
+          name: "geometry",
+          owner: "study",
+          domain: "geometry",
+          summary: "Register a magnetic body in the study.",
+          params: [
+            { name: "shape", required: true, meaning: "Geometry primitive or CSG shape." },
+            { name: "name", control: "text", meaning: "Canonical object name." },
+            ...Array.from({ length: 10 }, (_, idx) => ({
+              name: `opt_param_${idx + 1}`,
+              control: "number",
+              meaning: `Optional parameter ${idx + 1}`,
+            })),
+          ],
+        },
+        "fm.Box": {
+          id: "fm.Box",
+          name: "Box",
+          owner: "fm",
+          domain: "geometry",
+          summary: "Axis-aligned rectangular box.",
+          params: [
+            { name: "size", unit: "m", control: "vec3", meaning: "Box dimensions (Lx, Ly, Lz)." },
+          ],
+        },
+        "study.stages.add_run": {
+          id: "study.stages.add_run",
+          name: "add_run",
+          owner: "study.stages",
+          domain: "stages",
+          summary: "Append a time-domain LLG stage.",
+          params: [
+            { name: "duration", unit: "s", control: "quantity", required: true, meaning: "Run duration." },
+            { name: "dt", unit: "s", control: "quantity_or_auto", meaning: "Timestep or auto." },
+            {
+              name: "quantities",
+              control: "string_list",
+              choices_ref: "TABLE_QTYS",
+              meaning: "Scalar quantities to record.",
+            },
+          ],
+        },
+      },
+      attributes: {
+        "MagnetHandle.Aex": {
+          id: "MagnetHandle.Aex",
+          name: "Aex",
+          owner: "MagnetHandle",
+          domain: "material",
+          unit: "J/m",
+          quantity_id: "mat_aex",
+          control: "quantity",
+          summary: "Exchange stiffness constant.",
+        },
+        "MagnetHandle.Ms": {
+          id: "MagnetHandle.Ms",
+          name: "Ms",
+          owner: "MagnetHandle",
+          domain: "material",
+          unit: "A/m",
+          quantity_id: "mat_ms",
+          control: "quantity",
+          summary: "Saturation magnetization.",
+        },
+      },
+      enums: {
+        TABLE_QTYS: {
+          id: "TABLE_QTYS",
+          values: ["mx", "my", "mz", "e_total"],
+          labels: {
+            mx: "Mean mx",
+            my: "Mean my",
+            mz: "Mean mz",
+            e_total: "Total energy",
+          },
+        },
+      },
+      param_groups: {},
+      quantities: [
+        {
+          id: "mat_aex",
+          label: "Exchange stiffness",
+          description: "Heisenberg continuum exchange stiffness.",
+          shape: "scalar",
+          unit: "J/m",
+          location: "cell",
+          domain: "material",
+          n_comp: 1,
+          ui_exposed: true,
+          supports_history: false,
+          supports_export: true,
+        },
+      ],
+    };
+
+    const geomSpan = byteSpanOf(
+      richScript,
+      'film = study.geometry(fm.Box(size=(100e-9, 50e-9, 10e-9)), name="film")',
+    );
+    const boxSpan = byteSpanOf(richScript, "fm.Box(size=(100e-9, 50e-9, 10e-9))");
+    const msSpan = byteSpanOf(richScript, "film.Ms = MS_PY");
+    const msValSpan = { start: msSpan.end - "MS_PY".length, end: msSpan.end };
+    const msDefSpan = byteSpanOf(richScript, "MS_PY = 800e3");
+    const aexSpan = byteSpanOf(richScript, "film.Aex = 13e-12");
+    const aexValSpan = byteSpanOf(richScript, "13e-12");
+    const runSpan = byteSpanOf(
+      richScript,
+      'study.stages.add_run(duration=2e-9, dt="auto", quantities=("mx", "my"))',
+    );
+    const dtArgSpan = byteSpanOf(richScript, 'dt="auto"');
+    const dtValSpan = byteSpanOf(richScript, '"auto"');
+    const qtyArgSpan = byteSpanOf(richScript, 'quantities=("mx", "my")');
+    const qtyValSpan = byteSpanOf(richScript, '("mx", "my")');
+    const durArgSpan = byteSpanOf(richScript, "duration=2e-9");
+    const durValSpan = byteSpanOf(richScript, "2e-9");
+
+    const richAnalysis: ScriptAnalysis = {
+      surface: "study_builder",
+      style: {
+        line_ending: "lf",
+        quote_style: "double",
+        indent_width: 4,
+        uses_tabs: false,
+        trailing_comma: false,
+        fm_alias: "fm",
+        study_var: "study",
+        has_bom: false,
+      },
+      cells: [],
+      constants: [],
+      commands: [
+        {
+          callee: "study.geometry",
+          command_id: "study.geometry",
+          domain: "geometry",
+          entity_id: "film",
+          handle_var: "film",
+          span: geomSpan,
+          start: { line: 4, column: 1 },
+          end: { line: 4, column: 71 },
+          func_end_line: 4,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+          args: [
+            {
+              positional_index: 0,
+              span: boxSpan,
+              value_span: boxSpan,
+              value_text: "fm.Box(size=(100e-9, 50e-9, 10e-9))",
+              is_kwargs_splat: false,
+              editability: { kind: "complex_expr" },
+            },
+          ],
+        },
+        {
+          callee: "fm.Box",
+          command_id: "fm.Box",
+          domain: "geometry",
+          span: boxSpan,
+          start: { line: 4, column: 23 },
+          end: { line: 4, column: 58 },
+          func_end_line: 4,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+          args: [],
+        },
+        {
+          callee: "film.Ms",
+          command_id: "MagnetHandle.Ms",
+          domain: "material",
+          entity_id: "film",
+          handle_var: "film",
+          attribute_name: "Ms",
+          span: msSpan,
+          start: { line: 5, column: 1 },
+          end: { line: 5, column: 16 },
+          func_end_line: 5,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: {
+            kind: "single_const_ref",
+            symbol: "MS_PY",
+            def_span: msDefSpan,
+            usage_count: 1,
+          },
+          args: [
+            {
+              name: "Ms",
+              span: msValSpan,
+              value_span: msValSpan,
+              value_text: "MS_PY",
+              is_kwargs_splat: false,
+              editability: {
+                kind: "single_const_ref",
+                symbol: "MS_PY",
+                def_span: msDefSpan,
+                usage_count: 1,
+              },
+              evaluated_value: 800_000,
+            },
+          ],
+        },
+        {
+          callee: "film.Aex",
+          command_id: "MagnetHandle.Aex",
+          domain: "material",
+          entity_id: "film",
+          handle_var: "film",
+          attribute_name: "Aex",
+          span: aexSpan,
+          start: { line: 6, column: 1 },
+          end: { line: 6, column: 18 },
+          func_end_line: 6,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+          args: [
+            {
+              name: "Aex",
+              span: aexValSpan,
+              value_span: aexValSpan,
+              value_text: "13e-12",
+              is_kwargs_splat: false,
+              editability: { kind: "literal" },
+              evaluated_value: 13e-12,
+            },
+          ],
+        },
+        {
+          callee: "study.stages.add_run",
+          command_id: "study.stages.add_run",
+          domain: "stages",
+          span: runSpan,
+          start: { line: 7, column: 1 },
+          end: { line: 7, column: 72 },
+          func_end_line: 7,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+          args: [
+            {
+              name: "duration",
+              span: durArgSpan,
+              value_span: durValSpan,
+              value_text: "2e-9",
+              is_kwargs_splat: false,
+              editability: { kind: "literal" },
+              evaluated_value: 2e-9,
+            },
+            {
+              name: "dt",
+              span: dtArgSpan,
+              value_span: dtValSpan,
+              value_text: '"auto"',
+              is_kwargs_splat: false,
+              editability: { kind: "literal" },
+              evaluated_value: "auto",
+            },
+            {
+              name: "quantities",
+              span: qtyArgSpan,
+              value_span: qtyValSpan,
+              value_text: '("mx", "my")',
+              is_kwargs_splat: false,
+              editability: { kind: "literal" },
+              evaluated_value: ["mx", "my"],
+            },
+          ],
+        },
+      ],
+      diagnostics: [],
+      bindings: [],
+      cursor_context: {
+        kind: "command",
+        cursor_byte: geomSpan.start,
+        position: { line: 4, column: 1 },
+        span: geomSpan,
+        callee: "study.geometry",
+        command_id: "study.geometry",
+        domain: "geometry",
+      },
+      has_syntax_errors: false,
+      line_count: 8,
+    };
+
+    scriptEditorStore.hydrateFromServer({
+      sessionId: "sess-rich-1",
+      script_path: "/state/sessions/sess-rich-1/rich.py",
+      source: richScript,
+      origin: "user_file",
+      canonical: true,
+      script_revision: 1,
+      scene_revision: 1,
+      live_scene_revision: 1,
+      script_binding_id: "bind-rich-1",
+      binding_revision: 1,
+      source_sha256: "d".repeat(64),
+      disk_sha256: "d".repeat(64),
+      disk_write_policy: "direct",
+      unsaved_to_disk: false,
+      disk_drift: false,
+      bindings: [],
+      unpatched_scene_drift: false,
+    });
+    scriptEditorStore.setDslSchema(richSchema);
+    scriptEditorStore.setAnalysis(richAnalysis);
+    scriptEditorStore.setMaterialLibraryEntries([
+      {
+        id: "builtin:permalloy",
+        name: "Permalloy (Ni80Fe20)",
+        summary: "Standard soft ferromagnet",
+        kind: "builtin",
+        materialClass: "ferromagnet",
+        family: "permalloy",
+        version: "v1",
+        pythonRef: "fm.materials.builtins.permalloy",
+        properties: { Ms: 800_000, Aex: 13e-12, alpha: 0.01 },
+      },
+      {
+        id: "builtin:yig",
+        name: "YIG",
+        summary: "Low-damping ferrimagnet",
+        kind: "builtin",
+        materialClass: "ferromagnet",
+        family: "yig",
+        version: "v1",
+        pythonRef: "fm.materials.builtins.yig",
+        properties: { Ms: 140_000, Aex: 3.7e-12, alpha: 0.0001 },
+      },
+    ]);
+
+    // 1. Stale cursor_context (cursor_byte=geomSpan.start) must NOT leak when clicking on film.Aex!
+    const aexSelection = buildScriptCursorSelection(
+      scriptEditorStore.getSnapshot(),
+      aexSpan.start + 5,
+    );
+    expect(aexSelection.kind).toBe("script.command");
+    expect(aexSelection.label).toBe("film.Aex");
+
+    // 2. Geometry call shows NestedCommandJumpControl (`Inspect fm.Box`) and ALL 11 optional params (not capped at 8).
+    const geomRef = makeScriptRef("script.command", {
+      byteStart: geomSpan.start,
+      byteEnd: geomSpan.end,
+      line: 4,
+      column: 1,
+      callee: "study.geometry",
+      commandId: "study.geometry",
+      domain: "geometry",
+      entityId: "film",
+    });
+    const geomPanel = mountPanel(
+      makeScriptSelection("script.command", "study.geometry", geomRef),
+    );
+    expect(geomPanel.host.textContent).toContain("Inspect fm.Box");
+    expect(geomPanel.host.textContent).toContain("opt_param_10");
+
+    // 3. `add_run` renders quantity_or_auto (`dt`) and string_list (`quantities`) and toggling `mz` patches Python tuple!
+    const runRef = makeScriptRef("script.command", {
+      byteStart: runSpan.start,
+      byteEnd: runSpan.end,
+      line: 7,
+      column: 1,
+      callee: "study.stages.add_run",
+      commandId: "study.stages.add_run",
+      domain: "stages",
+    });
+    const runPanel = mountPanel(
+      makeScriptSelection("script.command", "study.stages.add_run", runRef),
+    );
+    expect(
+      runPanel.host.querySelector('[data-control="quantity-or-auto"][data-param-name="dt"]'),
+    ).not.toBeNull();
+    const mzBtn = Array.from(
+      runPanel.host.querySelectorAll('[data-control="string-list"] button'),
+    ).find((b) => b.textContent?.trim() === "mz");
+    expect(mzBtn).toBeDefined();
+    act(() => {
+      mzBtn!.click();
+    });
+    expect(scriptEditorStore.getSnapshot().bufferSource).toContain(
+      'quantities=("mx", "my", "mz")',
+    );
+
+    // 4. Attribute assignment `film.Aex = 13e-12` resolves schema.attributes, shows Material Library, and applies YIG values while preserving Option-A `film.Ms = MS_PY`!
+    const snapAfterQty = scriptEditorStore.getSnapshot();
+    const aexCmdCurrent = snapAfterQty.analysis!.commands.find(
+      (c) => c.attribute_name === "Aex",
+    )!;
+    const aexRef = makeScriptRef("script.command", {
+      byteStart: aexCmdCurrent.span.start,
+      byteEnd: aexCmdCurrent.span.end,
+      line: 6,
+      column: 1,
+      callee: "film.Aex",
+      commandId: "MagnetHandle.Aex",
+      domain: "material",
+      entityId: "film",
+      handleVar: "film",
+      attributeName: "Aex",
+    });
+    const aexPanel = mountPanel(
+      makeScriptSelection("script.command", "film.Aex", aexRef),
+    );
+    expect(
+      aexPanel.host.querySelector('[data-testid="script-material-library-picker"]'),
+    ).not.toBeNull();
+    const yigCard = aexPanel.host.querySelector('[data-material-id="builtin:yig"]');
+    expect(yigCard).not.toBeNull();
+    const applyYigBtn = Array.from(yigCard!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Apply values"),
+    );
+    expect(applyYigBtn).toBeDefined();
+    act(() => {
+      applyYigBtn!.click();
+    });
+    const patchedSrc = scriptEditorStore.getSnapshot().bufferSource;
+    expect(patchedSrc).toContain("film.Ms = MS_PY");
+    expect(patchedSrc).toContain("film.Aex = 3.7e-12");
+    expect(patchedSrc).toContain("film.alpha = 1e-4");
   });
 });
