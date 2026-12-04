@@ -50,9 +50,12 @@ export function canonicalScriptSyncPendingReason(
       )
     : null;
 
-  for (const object of objects) {
+  const magneticObjects = objects.filter((object) => {
     const role = String(object?.role ?? "magnet").trim().toLowerCase();
-    if (role !== "magnet" && role !== "ferromagnet" && role !== "magnetic") continue;
+    return role === "magnet" || role === "ferromagnet" || role === "magnetic";
+  });
+
+  for (const object of magneticObjects) {
     const objectRec = object as unknown as Record<string, unknown>;
     const reference = objectRec.magnetization_ref;
     if (
@@ -101,11 +104,8 @@ export function canonicalScriptSyncPendingReason(
     return null;
   }
 
-  for (const object of objects) {
-    const role = String(object?.role ?? "magnet").trim().toLowerCase();
-    if (role !== "magnet" && role !== "ferromagnet" && role !== "magnetic") {
-      return null;
-    }
+  if (magneticObjects.length === 0) return null;
+  for (const object of magneticObjects) {
     const stack = object?.physics_stack;
     if (!Array.isArray(stack)) continue;
     if (

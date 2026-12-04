@@ -28,12 +28,17 @@ describe("ObjectMagneticTexturePanel", () => {
   it.each([
     { serializedStack: "an explicit empty stack", fields: { physics_stack: [] } },
     { serializedStack: "an omitted empty stack", fields: {} },
-  ])("skips best-effort /model/syncs with $serializedStack and no interactions", async ({ fields }) => {
+    {
+      serializedStack: "an omitted empty stack next to a non-magnetic object",
+      fields: {},
+      extraObjects: [{ id: "spacer-1", role: "dielectric" }],
+    },
+  ])("skips best-effort /model/syncs with $serializedStack and no interactions", async ({ fields, extraObjects = [] }) => {
     const syncAuthoringScript = vi.fn(async () => ({}));
     const api = { model: { syncAuthoringScript } };
     const incompleteScene = {
       revision: 3,
-      objects: [{
+      objects: [...extraObjects, {
         id: "sphere-1",
         name: "Sphere",
         role: "magnet",
@@ -52,6 +57,7 @@ describe("ObjectMagneticTexturePanel", () => {
     const completeScene = {
       ...incompleteScene,
       objects: [
+        ...extraObjects,
         {
           id: "sphere-1",
           name: "Sphere",
