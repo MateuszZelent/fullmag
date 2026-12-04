@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
+import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectralStageShared";
+import { createFallbackEigenmodesBaseline } from "../inspectors/study/stages/spectralStageModels";
 
 import {
   buildStudyStagesMergePatch,
@@ -1630,6 +1632,26 @@ describe("StudyStageAuthoringModel", () => {
       eigen_k_path: kPath,
       eigen_operator: "full_2x2",
       eigen_target: "frequency_window",
+    });
+  });
+
+  it.each([
+    ["samples=12,12", "samples=12,12"],
+    ["samples=24; closed=false", "samples=12; closed=false"],
+    ["closed=false", "closed=false; samples=12"],
+  ])("preserves eigenmode K-path options when saving %s", (options, expected) => {
+    const points = "Left:-60000000,0,0; Γ:0,0,0; Right:60000000,0,0";
+    const draft = toEigenmodesStudyStageDraft({
+      ...createFallbackEigenmodesBaseline("dispersion-1"),
+      calculationMode: "dispersion_modal",
+      kPathHighSymmetry: `${points} | ${options}`,
+      kSamplesPerSegment: 12,
+      magnetostaticBc: "floquet_airbox",
+    });
+
+    expect(studyStageDraftToSceneStage(draft)).toMatchObject({
+      eigen_k_path: `${points} | ${expected}`,
+      eigen_magnetostatic_bc: "floquet_airbox",
     });
   });
 
