@@ -3065,6 +3065,10 @@ fn accepted_compute_handoff_matches(
                 && live.get("session_epoch").and_then(Value::as_u64) == Some(context.session_epoch)
                 && live.get("command_id").and_then(Value::as_str) == Some(command_id)
                 && live.pointer("/command/command_id").and_then(Value::as_str) == Some(command_id)
+                && matches!(
+                    live.pointer("/command/kind").and_then(Value::as_str),
+                    Some("run" | "relax" | "solve")
+                )
         })
 }
 
@@ -3341,7 +3345,27 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
                 }
                 _ => false,
             };
-            if !accepts_compute_handoff {
+            // Compute replaced the display marker, but any prior in-memory
+            // receipt still needs its own durable proof. The command journal
+            // may lag the RunIntent if the HTTP response was interrupted.
+            let previous_receipt_verified = if accepts_compute_handoff {
+                match previous_live_receipt.as_ref() {
+                    None => true,
+                    Some(previous) if previous.run_id == durable_receipt.run_id => {
+                        previous.same_immutable_payload(&durable_receipt)
+                    }
+                    Some(previous) => prove_stale_accepted_replacement(
+                        live_store.as_ref(),
+                        accepted_store,
+                        previous,
+                        Some(previous.preparation_id.as_str()),
+                        snapshot_accepted_run_id.as_deref(),
+                    )?,
+                }
+            } else {
+                false
+            };
+            if !previous_receipt_verified {
                 return Err(ApiError::conflict(
                     "current_live_preparation_receipt_id_mismatch",
                 ));
@@ -4143,7 +4167,14 @@ mod tests {
         for (field, wrong_value) in [
             ("session_id", json!("other-session")),
             ("session_epoch", json!(8)),
-            ("command", json!({"command_id": "other-compute"})),
+            (
+                "command",
+                json!({"command_id": "other-compute", "kind": "solve"}),
+            ),
+            (
+                "command",
+                json!({"command_id": "compute", "kind": "remesh"}),
+            ),
         ] {
             let mut foreign = intent.clone();
             foreign.specification["parameters"]["live_workspace"][field] = wrong_value;
