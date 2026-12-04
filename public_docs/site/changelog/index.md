@@ -11,7 +11,7 @@ orphan: true
 (public-docs-documentation-changelog)=
 # Documentation changelog
 
-The **Last changes** date above refers to this page’s own source file. The **Latest documentation change** below is generated from the current repository history each time the site is published.
+The **Last changes** date above refers to this page’s own source file. Check **Latest repository change** in the GitHub tab for the latest commit included in this published build.
 
 ```{versionadded} development
 This public page and the accompanying Sphinx version-change index were added to make documentation evolution directly inspectable.
@@ -47,7 +47,7 @@ release notes for solver binaries or scientific qualification receipts.
 
 ## Two change histories
 
-The tabs use separate Git scopes. **Documentation** covers commits that change the public Sphinx source and its documentation contract. **GitHub / code** covers the remaining repository code history and links every entry to its commit on GitHub.
+**Documentation** shows commits that affect the public Sphinx sources and documentation checks. **GitHub / all changes** shows the latest 40 entries from the repository’s first-parent history, including merge commits, documentation-only and code-only changes, without filtering by path. Open **Full history on GitHub** for older entries or individual commits inside a merged pull request.
 
 ```{documentation-changelog-tabs}
 :documentation-limit: 80
