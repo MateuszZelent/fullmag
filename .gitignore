@@ -178,3 +178,9 @@ task-storage/
 target-tracking-fix/
 *.jsonl
 examples/bimeron-cylinder-relax/
+scripts/docker_volume_resume_finalization_interrupted.py
+.gitignore
+scripts/test_docker_volume_resume_finalization_interrupted.py
+scripts/test_docker_volume_stop_failed_resume_diagnostic.py
+scripts/docker_volume_stop_failed_resume_diagnostic.py
+external_solvers/3
