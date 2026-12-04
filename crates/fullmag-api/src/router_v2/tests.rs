@@ -3699,7 +3699,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
 
 /// Read the response body into bytes.
 pub(crate) async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
-    axum::body::to_bytes(response.into_body(), 1024 * 1024)
+    axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("failed to read response body")
         .to_vec()
