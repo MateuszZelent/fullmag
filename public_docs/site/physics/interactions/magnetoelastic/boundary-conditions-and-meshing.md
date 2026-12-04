@@ -817,13 +817,16 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
 
 | Repository path | Stable symbol / area | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/mechanics.py`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/packages/fullmag-py/src/fullmag/model/mechanics.py#L135) | `class MechanicalBoundaryCondition` | Python authoring and validation of mechanical boundary conditions |
-| [`crates/fullmag-ir/src/mechanics.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-ir/src/mechanics.rs#L66) | `MechanicalBoundaryConditionIR` | Canonical Rust IR serialization for mechanical boundary conditions |
-| [`crates/fullmag-ir/src/mechanics.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-ir/src/mechanics.rs#L37) | `ElasticBodyIR` | Elastic body geometry-to-material IR record |
-| [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-plan/src/fem.rs#L2900) | `resolve_fem_magnetoelastic_plan` | FEM mechanics capability boundary and fail-closed planner checks |
-| Specification contract (v2) | {ref}`Eight mechanical BCs <magnetoelastic-v2-bc-catalog-contract>` | Planned v2 contract for all 8 mechanical boundary conditions and acoustic ABL |
-| Specification contract (v2) | {ref}`Rayleigh ABL and ADE CFS-PML <magnetoelastic-v2-absorbing-boundaries-contract>` | Planned v2 contract for Rayleigh sponge ABL, Lysmer–Kuhlemeyer impedance, and ADE CFS-PML |
-| Specification contract (v2) | {ref}`Multilayer interfaces <magnetoelastic-v2-interfaces-contract>` | Planned v2 contract for multilayer interface jumps and conditional FDM stabilizer |
-| Specification contract (v2) | {ref}`Fredholm RBM well-posedness <magnetoelastic-v2-fredholm-rbm-contract>` | Planned v2 contract for multi-component Fredholm well-posedness and RBM nullspace |
-| Specification contract (v2) | {ref}`FDM staggered and Lebedev grids <magnetoelastic-v2-fdm-meshing-contract>` | Planned v2 contract for Virieux, 4-grid Lebedev, and 2D plane-stress Schur condensation |
-| Specification contract (v2) | {ref}`FEM SubMesh and locking policy <magnetoelastic-v2-fem-meshing-contract>` | Planned v2 contract for FEM SubMesh, `FaceKey`, `Tet10` B-bar, and `Prism6` `MITC6+EAS-1` |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class MechanicalBoundaryCondition` | Python authoring and validation of all 8 mechanical boundary condition kinds |
+| `packages/fullmag-py/src/fullmag/world.py` | `class MechanicalBoundaryHandle` | Object-scoped `body.mechanical_bc.*` facade for ferromagnetic and non-magnetic solids |
+| `crates/fullmag-ir/src/mechanics.rs` | `MechanicalBoundaryConditionIR` | Canonical Rust IR serialization for mechanical boundary conditions |
+| `crates/fullmag-ir/src/mechanics.rs` | `ElasticBodyIR` | Elastic body geometry-to-material IR record |
+| `crates/fullmag-plan/src/fem.rs` | `resolve_fem_magnetoelastic_plan` | FEM mechanics capability boundary and fail-closed planner checks |
+| `crates/fullmag-plan/src/mechanics.rs` | `lower_fdm_mechanics` | FDM mechanics lowering, Fredholm RBM analysis, and anisotropic PML slowness checks |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `StaggeredVirieuxGrid` | 3D staggered Virieux grid, interface stabilizer $\theta_c$, and 2D plane-stress Schur condensation |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs` | `Lebedev4Grid` | 4-subgrid Lisitsa–Vishnevskiy Lebedev staggered scheme for general 21-constant anisotropy |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs` | `solve_boundary_ghost_closure` | Schur and viscoelastic BDF2 free-surface ghost elimination on faces and edges |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form ADE-CFS-PML, sponge ABL, and Lysmer–Kuhlemeyer impedance |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs` | `solve_quasistatic_equilibrium` | Multi-component Fredholm RBM projection and quasistatic PCG equilibrium |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` BC tags, and RBM builder |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | Anti-locking `Prism6` (`MITC6/ANS + EAS-1`), `Tet10` $\bar{\mathbf{B}}$, and 12-pt quadrature |

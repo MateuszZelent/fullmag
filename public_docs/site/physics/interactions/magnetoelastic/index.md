@@ -560,13 +560,13 @@ $C_{12}=1.077\times 10^{11}\,\mathrm{Pa}$, $C_{44}=7.64\times 10^{10}\,\mathrm{P
 $B_1 = 3.48\times 10^5\,\mathrm{Pa}$, $B_2 = 6.96\times 10^5\,\mathrm{Pa}$), the exact analytical
 static-strain Turov–Shavrov effective gap fields are:
 
-| Crystallographic easy/bias axis | `anisotropy_convention="stress_free"` ($K_{c1}^{\mathrm{clamped}}$ adjusted) | `anisotropy_convention="clamped"` (fixed lattice $K_{c1}$) |
+| Crystallographic easy/bias axis | `anisotropy_reference="stress_free"` ($K_{c1}^{\mathrm{clamped}}$ adjusted) | `anisotropy_reference="clamped"` (fixed lattice $K_{c1}$) |
 |---|---:|---:|
 | $\mathbf{m}_0 \parallel [001]$ | $36.040\,\mathrm{A\,m^{-1}}$ | $8.535\,\mathrm{A\,m^{-1}}$ |
 | $\mathbf{m}_0 \parallel [111]$ | $17.704\,\mathrm{A\,m^{-1}}$ | $36.040\,\mathrm{A\,m^{-1}}$ |
 
-FullMag v2 therefore requires an explicit `anisotropy_convention` (`"stress_free"` or `"clamped"`)
-whenever bidirectional magnetoelasticity coexists with magnetocrystalline anisotropy.
+FullMag v2 therefore provides an explicit `anisotropy_reference` (`"stress_free"`, default, or `"clamped"`)
+on `fm.MagnetoelasticCoupling` so $\Delta K_{c1}^{\mathrm{ms}}$ is never omitted or double-counted.
 
 (magnetoelastic-v2-rotational-coupling-contract)=
 ### Rotational invariance and Melcher magneto-rotational coupling
@@ -764,8 +764,8 @@ viscous strain-rate damping are never accidentally double-counted:
 1. **`NoMechanicalDamping` (strict default):** $\alpha_M = 0$, $\boldsymbol{\eta}_V = \mathbf{0}$,
    $\mathcal{D}_{\mathrm{mech}} \equiv 0$. Preserves exact conservative energy exchange in
    undamped benchmarks.
-2. **`MassProportionalDamping(alpha_m)`:** body drag $-\alpha_M \rho \dot{\mathbf{u}}$ with
-   $\alpha_M \ge 0$ ($\mathrm{s}^{-1}$). Yields frequency-independent modal decay rate
+2. **`MassProportionalDamping(eta_m_per_s)`:** body drag $-\alpha_M \rho \dot{\mathbf{u}}$ with
+   $\alpha_M = \text{eta\_m\_per\_s} \ge 0$ ($\mathrm{s}^{-1}$). Yields frequency-independent modal decay rate
    $\Gamma = \alpha_M / 2$ (equivalently quality factor $Q(\omega) = \omega / \alpha_M$).
 3. **`KelvinVoigtDamping`:** anisotropic viscous stress
    $\boldsymbol{\sigma}_V^{\mathrm{visc}} = \boldsymbol{\eta}_V \dot{\boldsymbol{\varepsilon}}^{\mathrm{eng}}$
@@ -792,9 +792,11 @@ d_T = \frac{1}{\sqrt{2\pi\,fQ_T}}.
    inertia guarantees $\boldsymbol{\eta}_V \succ 0$ across **all seven crystal symmetry classes**
    (avoiding indefinite off-diagonal coupling matrices that break naive componentwise scaling)
    while exactly reproducing $\eta_{11} = C_{11}/(2\pi fQ_L)$ and $\eta_{44} = C_{44}/(2\pi fQ_T)$.
-4. **`RayleighDamping(alpha_m, beta_k)`:** classical proportional damping
+4. **`RayleighDamping(alpha_r_per_s, beta_r_s)`:** classical proportional damping
    $\mathbf{D} = \alpha_M \mathbf{M} + \beta_K \mathbf{K}$ (i.e., $\boldsymbol{\eta}_V = \beta_K \mathbf{C}_V$),
-   optionally calibrated from a two-frequency damping-ratio window $(\omega_1, \zeta_1), (\omega_2, \zeta_2)$ via
+   optionally calibrated for a target quality factor $Q$ over $[f_1, f_2]$ via
+   `RayleighDamping.from_Q_window(f1_hz=..., f2_hz=..., Q=...)` or from a two-frequency
+   damping-ratio window $(\omega_1, \zeta_1), (\omega_2, \zeta_2)$ via
 
 ```{math}
 :label: eq-mel-rayleigh-two-freq
@@ -804,8 +806,8 @@ d_T = \frac{1}{\sqrt{2\pi\,fQ_T}}.
 ```
 
    validated to ensure $\alpha_M \ge 0$ and $\beta_K \ge 0$.
-5. **`CombinedMechanicalDamping(mass, kelvin_voigt)`:** explicit sum of `MassProportionalDamping`
-   and full anisotropic `KelvinVoigtDamping`.
+5. **`CombinedMechanicalDamping(eta_m_per_s, viscosity_voigt_pa_s)`:** explicit sum of
+   `MassProportionalDamping` and full anisotropic `KelvinVoigtDamping`.
 
 (magnetoelastic-v2-thermal-drives-contract)=
 ### Thermal acoustic Langevin bath and external acoustic/optical drives
@@ -851,15 +853,17 @@ fails closed at the planner boundary (`thermal_acoustic_bath_requires_damping`).
 
 #### External acoustic and ultrafast optical drives
 
-FullMag v2 separates three typed mechanical excitation sources:
+FullMag v2 separates three typed mechanical excitation sources registered through
+`study.acoustic_drives`:
 
-- **`InterdigitalTransducerDrive` (IDT):** models SAW generation on piezoelectric substrates
-  ($\mathrm{LiNbO}_3$, $\mathrm{ZnO}$) via spatially periodic surface traction or effective
-  piezoelectric stress $\sigma_{ij}^{\mathrm{drive}}(\mathbf{r},t) = -e_{kij} E_k^{\mathrm{IDT}}(\mathbf{r},t)$
-  under finger electrodes with pitch $\Lambda_{\mathrm{SAW}} = c_{\mathrm{SAW}} / f_0$, apodization
-  envelope, and chirp/pulsed waveform.
-- **`UltrafastLaserStressDrive` (Thomsen 1986):** models picosecond thermoelastic strain pulses
-  excited by femtosecond optical absorption with penetration depth $\zeta$:
+- **`fm.IdtSurfaceTraction`** (`study.acoustic_drives.add_idt(...)`): models SAW generation on
+  substrates ($\mathrm{LiNbO}_3$, $\mathrm{ZnO}$, $\mathrm{SiO}_2$) via spatially periodic
+  surface traction under finger electrodes with pitch `pitch_m`, `finger_pairs`, `aperture_m`,
+  `frequency_hz`, and optional `TimeEnvelope`.
+- **`fm.PicosecondLaserStrain`** (`study.acoustic_drives.add_picosecond_strain(...)`, Thomsen 1986):
+  models picosecond thermoelastic strain pulses excited by optical absorption with peak stress
+  `sigma_peak_pa`, absorption depth $\zeta$ (`absorption_depth_m`), and rise/cooling times
+  (`tau_rise_s`, `tau_cool_s`):
 
 ```{math}
 :label: eq-mel-thomsen-laser-stress
@@ -875,9 +879,9 @@ FullMag v2 separates three typed mechanical excitation sources:
   where $\alpha_{kl}^{\mathrm{th}}$ is the linear thermal expansion tensor ($\mathrm{K}^{-1}$),
   $F_{\mathrm{abs}}$ is absorbed optical fluence ($\mathrm{J\,m^{-2}}$), $C_v$ is volumetric heat
   capacity ($\mathrm{J\,m^{-3}\,K^{-1}}$), and $g(t)$ is the temporal pulse envelope.
-- **`HarmonicAcousticDrive`:** monochromatic, multi-tone, or sinc-broadband volumetric body force
-  $\mathbf{f}_{\mathrm{ext}}(\mathbf{r},t)$ or boundary traction $\bar{\mathbf{t}}(\mathbf{r},t)$
-  for dispersion mapping and resonant acoustic spectroscopy.
+- **`fm.HarmonicSurfaceTraction`** (`study.acoustic_drives.add_harmonic_traction(...)`):
+  complex surface traction phasor `traction_phasor_pa` ($\mathrm{Pa}$) for frequency-domain driven
+  acoustic and coupled magnon–polaron spectroscopy.
 
 ### Analytical magnon–phonon dispersion and anticrossing
 
@@ -971,13 +975,13 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
      `Hybrid` coupling, self-consistent piezoelectric Gauss-law PDE solves, and `Float32` spectral/FEM
      mechanics.
 4. **Anisotropy renormalization consistency:** combining bidirectional magnetoelasticity with
-   magnetocrystalline anisotropy requires declaring `anisotropy_convention` (`"stress_free"` vs.
+   magnetocrystalline anisotropy requires declaring `anisotropy_reference` (`"stress_free"` vs.
    `"clamped"`) so $\Delta K_{c1}^{\mathrm{ms}}$ is neither omitted nor double-counted.
 5. **Piezoelectric electro-elastic coupling:** direct coupled piezoelectric Gauss-law PDE solves
    ($\nabla\cdot(\mathbf{e}:\boldsymbol{\varepsilon} - \boldsymbol{\epsilon}\nabla\phi)=0$) are
-   modeled in v2 through effective stiffened elastic constants $\mathbf{C}_V^{\mathrm{eff}}$ plus
-   prescribed `InterdigitalTransducerDrive` traction/stress sources; full self-consistent
-   piezoelectric electrostatics is deferred to v2.1.
+   approximated in v2.0 through short-circuit elastic constants $C_{ijkl}^E$ plus prescribed
+   `IdtSurfaceTraction` surface loads; full self-consistent piezoelectric electrostatics is
+   deferred to v2.1.
 
 (physics-magnetoelastic-discrete-realization)=
 ## Backend capability matrix
@@ -1081,12 +1085,11 @@ for zero-magnet `elastic_only` examples):
 
 | Bidirectional v2 Python symbol | Role | Key fields / invariants |
 |---|---|---|
-| `ElasticMaterial.isotropic / cubic / hexagonal / trigonal_3m / tetragonal_4mmm / orthorhombic / voigt21` | 7-class Born-validated stiffness constructors | Cholesky $\mathbf{C}_V \succ 0$, optional `orientation: CrystalOrientation` ($SO(3)$ Bond transform) |
-| `MagnetostrictionLaw.cubic / cubic_from_lambda / isotropic / hexagonal` | Traceless bidirectional magnetoelastic laws | `B1, B2`, `(lambda_100, lambda_111)`, `lambda_s`, or `(B1_hex, B2_hex, B3_hex, B4_hex)` |
-| `RotationalCouplingConfig` | Melcher $\mathcal{O}(\omega^2)$ rotational invariance | `enabled`, `include_second_order=True`, fail-closed `include_barnett_gyromagnetic=False`, `include_shape_rotation=False` |
-| `NoMechanicalDamping / MassProportionalDamping / KelvinVoigtDamping / RayleighDamping / CombinedMechanicalDamping` | Five disjoint damping models | `KelvinVoigtDamping.from_fQ(fQ_L, fQ_T)` constructs congruent SPD $\boldsymbol{\eta}_V = \mathbf{D}\mathbf{C}_V\mathbf{D}$ |
-| `ThermalAcousticBath(temperature_k, seed)` | FDT stochastic stress & body force | Requires nonzero mechanical damping; fails closed under `NoMechanicalDamping` |
-| `InterdigitalTransducerDrive / UltrafastLaserStressDrive / HarmonicAcousticDrive` | Typed acoustic and picosecond optical drives | Surface traction/stress, Thomsen $\Delta T(z,t)$ optical stress, monochromatic/sinc drives |
+| `fm.Elasticity(symmetry=..., rho=..., ...)` | 7-class Born-validated elasticity module (`isotropic`, `cubic`, `hexagonal`, `trigonal_3m`, `tetragonal_4mmm`, `orthorhombic`, `anisotropic`) | Cholesky $\mathbf{C}_V \succ 0$, `crystal_axes: fm.CrystalOrientation`, `damping`, `thermal_bath`, `.absorbing_boundary(...)` |
+| `study.solid(shape, name=...)` | Non-magnetic elastic solid handle (`SolidHandle`, $\Omega_{\mathrm{sub}}$) | Accepts `.elasticity`, `.mechanical_bc`, `.mesh`; rejects magnetic/magnetoelastic attributes |
+| `fm.MagnetoelasticCoupling(kind=..., ...)` | Traceless bidirectional magnetoelastic coupling on a ferromagnet | `cubic` `(B1, B2)` or `(lambda_100, lambda_111)`, `isotropic` `lambda_s`, `hexagonal` `(B1..B4)`, `include_rotation=True`, `anisotropy_reference="stress_free"` |
+| `fm.NoMechanicalDamping / fm.MassProportionalDamping / fm.KelvinVoigtDamping / fm.RayleighDamping / fm.CombinedMechanicalDamping` | Five disjoint mechanical damping models | `KelvinVoigtDamping.from_fQ(fQ_longitudinal=..., fQ_transverse=...)` builds congruent SPD $\boldsymbol{\eta}_V = \mathbf{D}\mathbf{C}_V\mathbf{D}$ |
+| `fm.IdtSurfaceTraction / fm.PicosecondLaserStrain / fm.HarmonicSurfaceTraction` | Typed acoustic and picosecond optical drives (`study.acoustic_drives.add_*`) | IDT surface traction, Thomsen $\Delta T(z,t)$ laser stress, frequency-domain traction phasor |
 
 (physics-magnetoelastic-problem-ir)=
 ## ProblemIR semantics
@@ -1121,12 +1124,14 @@ records inside `MechanicsIR` (`crates/fullmag-ir/src/mechanics.rs`):
 }
 ```
 
-In FullMag v2, `MechanicsIR` extends additively with explicit `coupling_mode`
-(`"prescribed_strain" | "quasistatic" | "elastodynamics"`), `anisotropy_convention`
-(`"stress_free" | "clamped"`), `ElasticMaterialV2IR` (`symmetry`, 21-entry upper-triangle Voigt
-storage, $SO(3)$ `orientation_matrix`, `damping`), `RotationalCouplingIR`, `ThermalAcousticBathIR`,
-typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Every legacy
-Mode 1 `MechanicsIR` document remains strictly deserializable without silent semantic mutation.
+In FullMag v2, `ProblemIR` adds object-scoped mechanics modules alongside legacy Mode 1 records:
+`elasticity_modules` (`ObjectElasticityModuleIR` with 7-class `StiffnessTensorIR`,
+`crystal_rotation_so3`, disjoint `MechanicalDampingIR`, `absorbing_boundary`, and
+`thermal_bath_enabled`), `magnetoelastic_modules` (`ObjectMagnetoelasticModuleIR` with
+`MagnetostrictionLawIR`, `include_lattice_rotation`, and `anisotropy_reference` set to
+`"stress_free"` or `"clamped"`), `mechanical_bcs` (`MechanicalBoundaryConditionIR`, 8 kinds),
+and `acoustic_drives` (`AcousticDriveIR`). Legacy Mode 1 `MechanicsIR` documents remain
+deserializable without semantic changes.
 
 (physics-magnetoelastic-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -1193,28 +1198,39 @@ Mode 1 `MechanicsIR` document remains strictly deserializable without silent sem
 Full bidirectional elastodynamics qualification is governed by eight analytical and coupled
 verification gates (detailed quantitatively in {doc}`numerical-methods-and-libraries`):
 
-- **G1 (Free-crystal magnetostrictive equilibrium):** static spontaneous strain
-  $\varepsilon_{ii}^{\mathrm{eq}} = -\frac{B_1}{C_{11}-C_{12}}(m_i^2 - \frac{1}{3})$,
-  $\gamma_{ij}^{\mathrm{eq}} = -\frac{B_2}{C_{44}}m_i m_j$ under `traction_free` with RBM projection.
-- **G2 (Multilayer $\mathrm{Ni}/\mathrm{Al}$ bilayer continuity):** exact interface jump
-  $\llbracket\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}\rrbracket = \mathbf{0}$
-  with $\partial_x u_x = -4.48228\times 10^{-6}$ and
+- **G1 (Variational FD, RBM nullspace & free cube):** central finite-difference check of
+  $\mathbf{H}_{\mathrm{mel}}$ and $\boldsymbol{\sigma}$ to $< 10^{-9}$ across cubic, hexagonal
+  ($B_4^{\mathrm{hex}}$), trigonal $3m$, Bond $SO(3)$, and Melcher $\mathcal{O}(\omega^2)$
+  models; two-body RBM nullspace (`12`/`6`); Mode 1 vs. Mode 2 hydrostatic offset; and free cube
+  spontaneous strain $\varepsilon_{xx} = +\lambda_{100}$ (excess $< 10^{-26}$).
+- **G2 (Flauger $\mathrm{Ni}/\mathrm{Al}$ bilayer & $\mathrm{CoFeB}/\mathrm{SiO}_2$ cantilever):**
+  interface traction continuity with $\partial_x u_x = -4.48228\times 10^{-6}$ and
   $(\sigma_{xx}^{\mathrm{tot}}, \sigma_{yy}^{\mathrm{tot}}, \sigma_{zz}^{\mathrm{tot}}) = (0, +0.443746, -2.971754)\,\mathrm{MPa}$
-  in Ni (demonstrating nonzero in-plane total stress despite $\sigma_{xx}^{\mathrm{tot}} = 0$).
-- **G3 (Conservative magnon–phonon energy exchange):** $\lvert\Delta E_{\mathrm{tot}}\rvert / E_{\mathrm{exch}} < 10^{-6}$
-  at $\alpha = 0$, `NoMechanicalDamping`.
-- **G4 (Turov–Shavrov gap and `stress_free` vs. `clamped` check):** exact YIG gap fields
-  ($36.040\,\mathrm{A\,m^{-1}}$ vs. $17.704\,\mathrm{A\,m^{-1}}$ under `stress_free`;
-  $8.535\,\mathrm{A\,m^{-1}}$ vs. $36.040\,\mathrm{A\,m^{-1}}$ under `clamped`).
-- **G5 (Magnon–polaron anticrossing in YIG at $5\,\mathrm{GHz}$):** $\Delta f_{\mathrm{1D}} = 79.6312\,\mathrm{MHz}$
-  vs. $\Delta f_{\mathrm{3D}} = 112.6155\,\mathrm{MHz}$ with dark $\mathrm{TA}_-$ mode at $5.000\,\mathrm{GHz}$.
-- **G6 (Acoustic impedance transmission across $\mathrm{YIG}/\mathrm{GGG}$):** passive normal-incidence
-  amplitude and power transmission $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, $T_P = 0.9857$.
-- **G7 (Melcher rotational coupling and SAW nonreciprocity):** angular-momentum conservation
-  $\boldsymbol{\tau}_{\mathrm{mag}} + \boldsymbol{\tau}_{\mathrm{mech}} = \mathbf{0}$, Goldstone
-  zero mode to $\mathcal{O}(\omega^2)$, and asymmetric $\pm k$ Rayleigh-wave attenuation.
-- **G8 (Thermal acoustic FDT equipartition):** $\langle E_{\mathrm{kin},n}\rangle = \langle E_{\mathrm{pot},n}\rangle = \frac{1}{2}k_B T$
-  and $\langle E_{\mathrm{tot},n}\rangle = k_B T$ per harmonic mode.
+  in Ni (error $< 10^{-13}$ on all 4 lanes), plus $L/t=33$ bimorph cantilever deflection
+  (`Prism6 MITC6+EAS-1` rank `12`, error `0.850%`).
+- **G3 (Rayleigh SAW, Thomsen laser pulse & oblique `ABL`/`ADE-CFS-PML` reflection):**
+  isotropic $\mathrm{SiO}_2$ (`3410.84 m/s`) and trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$
+  (`3389.88 m/s`) Rayleigh SAW velocities ($< 0.5\%$), Thomsen bipolar pulse phase inversion, and
+  amplitude reflection $R(\omega) < 10^{-3}$ across $0^\circ, 30^\circ, 60^\circ$.
+- **G4 (Turov–Shavrov gap & `stress_free` vs. `clamped` check):** exact YIG gap fields
+  ($36.040\,\mathrm{A\,m^{-1}}$ and $17.704\,\mathrm{A\,m^{-1}}$ under `stress_free`;
+  $8.535\,\mathrm{A\,m^{-1}}$ and $36.040\,\mathrm{A\,m^{-1}}$ under `clamped`), plus live
+  5-lane bidirectional $1\times \Delta K_{c1}^{\mathrm{ms}}$ verification.
+- **G5 (YIG magnon–polaron anticrossing at $5.0\,\mathrm{GHz}$ & selection rules):**
+  $\Delta f_{\mathrm{1D}} = 79.6312\,\mathrm{MHz}$ and $\Delta f_{\mathrm{3D}} = 112.6155\,\mathrm{MHz}$
+  with dark $\mathrm{TA}_-$ mode at $5.000\,\mathrm{GHz}$, $|\chi_{\mathrm{ph}} - 0.5| \le 5\times 10^{-3}$,
+  and LA $\sin(2\varphi)$ / SH $\cos(2\varphi)$ angular selection rules.
+- **G6 (YIG/GGG Fresnel transmission, active pumping & HBAR resonator):** passive transmission
+  $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, $T_P = 0.9857$, directional wave decomposition
+  $u_\pm(z)$, Mason HBAR overtones, FEM GPU Sylvester inertia (`9/9`, `NPIVOTS=0`), and coupled
+  `FrequencyResponse`.
+- **G7 (Melcher rotational birefringence, Theorem 5.1 power balance & angular momentum):**
+  coupling ratio $|B_2-K_{u1}|/|B_2+K_{u1}|$, exact cancellation at $B_2=K_{u1}$, $\mathcal{O}(\Delta t^2)$
+  semi-discrete power identity with active drive and Gilbert damping, and total angular momentum
+  conservation $\mathbf{L}_{\mathrm{lat}} + \mathbf{S}_{\mathrm{spin}}$.
+- **G8 (Thermal acoustic FDT equipartition, 4-lane parity & 4-rank MPI):**
+  $\langle E_{\mathrm{tot},n}\rangle = k_B T$ within $3\%$ across all 4 lanes, cuboid YIG/GGG
+  CPU/GPU parity ($< 10^{-14}$), FDM$\leftrightarrow$FEM agreement (`3.69e-5`), and 4-rank MPI execution.
 
 (physics-magnetoelastic-limitations)=
 ## Limitations
@@ -1313,8 +1329,11 @@ verification gates (detailed quantitatively in {doc}`numerical-methods-and-libra
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_upload.cpp` | `gpu_magnetoelastic_upload_strain` | FEM GPU engineering-Voigt strain upload |
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | FEM GPU CUDA prescribed-strain field and energy reduction kernel |
 | `backends/fdm/gpu/cuda/runtime/reductions_fp64.cu` | `reduce_magnetoelastic_energy_fp64` | FDM GPU FP64 magnetoelastic energy reduction kernel |
-| Specification contract (v2) | {ref}`Anisotropic 7-class elasticity <magnetoelastic-v2-anisotropic-elasticity-contract>` | Planned v2 contract for 7-class anisotropic elasticity, Born stability, and Bond rotations |
-| Specification contract (v2) | {ref}`Hexagonal 4-constant law <magnetoelastic-v2-hexagonal-contract>` | Planned v2 contract for four-constant hexagonal magnetostriction |
-| Specification contract (v2) | {ref}`Melcher rotational coupling <magnetoelastic-v2-rotational-coupling-contract>` | Planned v2 contract for Melcher $\mathcal{O}(\omega^2)$ magneto-rotational coupling |
-| Specification contract (v2) | {ref}`Mechanical damping models <magnetoelastic-v2-damping-contract>` | Planned v2 contract for five disjoint mechanical damping models and congruent SPD Kelvin–Voigt |
-| Specification contract (v2) | {ref}`Thermal bath and acoustic drives <magnetoelastic-v2-thermal-drives-contract>` | Planned v2 contract for Langevin acoustic FDT bath and IDT/Thomsen/harmonic drives |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class Elasticity` | 7-class Born-validated elasticity module, crystal orientation, damping, and absorbing layer |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class MagnetoelasticCoupling` | Cubic, isotropic, and hexagonal magnetoelastic coupling with Melcher rotation and `anisotropy_reference` |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class KelvinVoigtDamping` | Anisotropic Kelvin–Voigt viscosity and congruent SPD `from_fQ` construction |
+| `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | Canonical v2 multi-domain elasticity IR record |
+| `crates/fullmag-ir/src/mechanics.rs` | `ObjectMagnetoelasticModuleIR` | Canonical v2 magnetoelastic and rotational coupling IR record |
+| `crates/fullmag-ir/src/mechanics.rs` | `AcousticDriveIR` | IDT surface traction, picosecond laser strain, and harmonic surface traction IR |
+| `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Bond $SO(3)$ rotation, traceless v2 magnetoelastic stress, and Melcher $\mathcal{O}(\omega^2)$ rotational stiffness |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form ADE-CFS-PML, sponge ABL, acoustic drives, and Langevin FDT bath |

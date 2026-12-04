@@ -1,0 +1,109 @@
+{
+  "document": {
+    "path": "docs/physics/fem_magnetoelastic.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "validated",
+      "reason": "Mode 1 prescribed-strain cubic B1/B2 field and lumped-mass energy verified by fem_magnetoelastic_contract and G1."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "validated",
+      "reason": "CUDA FP64 Mode 1 kernel fullmag_cuda_magnetoelastic_field_energy_blocks verified with non-contracted FP64 parity."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-mode1-field-energy",
+      "symbols": ["m", "B1_B2", "eps", "Ms", "mu0", "H_mel", "e_mel", "w_i", "E_mel"],
+      "sources": ["source-fem-mode1-compute", "source-fem-mode1-add", "source-fem-mode1-gpu"]
+    }
+  ],
+  "symbols": [
+    {"id": "m", "latex": "$\\mathbf{m}$", "meaning": "reduced unit magnetization $(m_1, m_2, m_3)$", "si_unit": "$1$"},
+    {"id": "B1_B2", "latex": "$B_1, B_2$", "meaning": "cubic magnetoelastic coupling constants", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eps", "latex": "$\\varepsilon_{ij}$", "meaning": "symmetric tensor strain components", "si_unit": "$1$"},
+    {"id": "Ms", "latex": "$M_s$", "meaning": "saturation magnetization", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "mu0", "latex": "$\\mu_0$", "meaning": "vacuum permeability", "si_unit": "$\\mathrm{T\\,m\\,A^{-1}}$"},
+    {"id": "H_mel", "latex": "$\\mathbf{H}_{\\mathrm{mel}}$", "meaning": "magnetoelastic effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "e_mel", "latex": "$e_{\\mathrm{mel}}$", "meaning": "local magnetoelastic energy density", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "w_i", "latex": "$w_i$", "meaning": "nodal lumped integration volume weight", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "E_mel", "latex": "$E_{\\mathrm{mel}}$", "meaning": "integrated magnetoelastic energy", "si_unit": "$\\mathrm{J}$"}
+  ],
+  "sources": [
+    {
+      "id": "source-fem-mode1-compute",
+      "path": "backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp",
+      "symbol": "compute_magnetoelastic_field",
+      "responsibility": "FEM CPU Mode 1 B1/B2 prescribed-strain field and lumped-mass energy evaluation."
+    },
+    {
+      "id": "source-fem-mode1-add",
+      "path": "backends/fem/cpu/mfem/interactions/magnetoelastic_field.cpp",
+      "symbol": "add_magnetoelastic_field",
+      "responsibility": "Additive composition of h_mel_xyz into H_eff."
+    },
+    {
+      "id": "source-fem-mode1-gpu",
+      "path": "backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu",
+      "symbol": "fullmag_cuda_magnetoelastic_field_energy_blocks",
+      "responsibility": "FEM GPU CUDA FP64 Mode 1 field and energy kernel."
+    },
+    {
+      "id": "source-fem-mode1-plan",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "resolve_fem_magnetoelastic_plan",
+      "responsibility": "FEM Mode 1 prescribed-strain planning and capability check."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "MagnetostrictionLaw.B1",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "required finite scalar for `\"cubic\"`",
+        "meaning": "first cubic magnetoelastic coupling constant",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU",
+        "problem_ir": "mechanics.laws[].b1"
+      },
+      {
+        "python": "MagnetostrictionLaw.B2",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "required finite scalar for `\"cubic\"`",
+        "meaning": "second cubic magnetoelastic coupling constant",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU",
+        "problem_ir": "mechanics.laws[].b2"
+      },
+      {
+        "python": "MechanicalLoad.strain",
+        "type": "tuple[float, ...] | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "6 finite engineering-Voigt components",
+        "meaning": "prescribed strain $(\\varepsilon_{11},\\varepsilon_{22},\\varepsilon_{33},\\gamma_{23},\\gamma_{13},\\gamma_{12})$",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU",
+        "problem_ir": "mechanics.loads[].strain"
+      }
+    ]
+  }
+}
