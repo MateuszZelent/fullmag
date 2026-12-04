@@ -714,9 +714,15 @@ function invalidateObjectMeshResources(
 function invalidateSharedDomainMeshResources(
   context: CommandContext,
   revision: string | number,
+  commandId: string,
 ): void {
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
+  // Compute pins its mesh revision from the session status resource.
+  context.resources?.invalidate(
+    SESSION_STATUS_RESOURCE_KEY,
+    `mesh-completion:${commandId}:${revision}`,
+  );
   context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
   context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
   context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
@@ -904,7 +910,7 @@ async function observeMeshBuildOperation(
   if (terminal.status === "completed") {
     meshRevision = authoritativeMeshCommandRevision(terminal.detail);
     if (objectId) invalidateObjectMeshResources(context, objectId, meshRevision);
-    else invalidateSharedDomainMeshResources(context, meshRevision);
+    else invalidateSharedDomainMeshResources(context, meshRevision, commandId);
   } else if (terminal.detail) {
     invalidateMeshBuildStatus(context, terminal.detail.seq);
   }
