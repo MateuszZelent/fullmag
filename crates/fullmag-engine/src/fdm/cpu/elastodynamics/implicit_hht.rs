@@ -237,9 +237,95 @@ pub fn apply_linear_stiffness_viscous_action_mode(
         &mut scratch.cell_omega,
     );
 
+    // Homogeneous piezoelectric Schur action K_{u,phi} K_{phi,phi}^{-1} K_{u,phi}^T p
+    // (including coupled free-surface ghost shear closure when piezo shear is non-zero!).
+    let mut piezo_lin_active = false;
+    if c_k.abs() > 0.0 {
+        if let Some(piezo) = &grid.piezo {
+            piezo_lin_active = true;
+            piezo.solve_for_strain(grid, &scratch.cell_e_voigt, 0.0, true, &mut scratch.piezo_state)?;
+            let ng = grid.ghost_edges.len();
+            let mut has_piezo_shear = false;
+            if ng > 0 {
+                for cd in &piezo.cells {
+                    let sp = scratch.piezo_state.sigma_piezo[cd.cell_idx];
+                    if sp[3] != 0.0 || sp[4] != 0.0 || sp[5] != 0.0 {
+                        has_piezo_shear = true;
+                        break;
+                    }
+                }
+            }
+            if ng > 0 && has_piezo_shear {
+                let mut prev_ghost = vec![0.0_f64; ng];
+                for _iter in 0..16 {
+                    prev_ghost.copy_from_slice(ghost_buf);
+                    let _ = solve_boundary_ghost_closure_v21(
+                        grid,
+                        px,
+                        py,
+                        pz,
+                        mag_src,
+                        None,
+                        Some(scratch.piezo_state.sigma_piezo.as_slice()),
+                        None,
+                        None,
+                        false,
+                        true,
+                        GhostClosureConfig {
+                            linear_homogeneous_only: true,
+                            linear_viscous_ratio: lin_visc_ratio,
+                            stiffness_mode,
+                            ..GhostClosureConfig::default()
+                        },
+                        ghost_buf,
+                    )?;
+                    let mut max_dg = 0.0_f64;
+                    let mut max_g = 0.0_f64;
+                    for g in 0..ng {
+                        max_dg = max_dg.max((ghost_buf[g] - prev_ghost[g]).abs());
+                        max_g = max_g.max(ghost_buf[g].abs());
+                    }
+                    grid.compute_edge_kinematics(
+                        px,
+                        py,
+                        pz,
+                        ghost_buf,
+                        true,
+                        &mut scratch.edge_eps,
+                        &mut scratch.edge_omega,
+                    );
+                    grid.compute_cell_strains_and_rotations(
+                        px,
+                        py,
+                        pz,
+                        &scratch.edge_eps,
+                        &scratch.edge_omega,
+                        &mut scratch.cell_e_voigt,
+                        &mut scratch.cell_omega,
+                    );
+                    piezo.solve_for_strain(
+                        grid,
+                        &scratch.cell_e_voigt,
+                        0.0,
+                        true,
+                        &mut scratch.piezo_state,
+                    )?;
+                    if max_dg <= 1.0e-14 * (max_g + 1.0e-15) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Build linearized Melcher rotational stress K_rot(m) * omega(p) and Nanson shape stiffness K_ss(m) * s(p).
     scratch.cell_mel_sym.fill([0.0; 6]);
     scratch.cell_mel_rot.fill([0.0; 3]);
+    if piezo_lin_active {
+        for c in 0..nc {
+            scratch.cell_mel_sym[c] = scratch.piezo_state.sigma_piezo[c];
+        }
+    }
     if (grid.include_lattice_rotation || grid.has_any_shape_rotation) && mag_src.is_some() {
         for c in 0..nc {
             let Some(mat) = grid.cell_material(c) else {

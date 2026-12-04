@@ -134,6 +134,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp
     cpu/mfem/mechanics/absorbers_drives_fdt.cpp
     cpu/mfem/mechanics/elastic_operators.cpp
+    cpu/mfem/mechanics/piezo_operators.cpp
     cpu/mfem/mechanics/generalized_alpha_stepper.cpp
     cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp
     cpu/mfem/mechanics/mechanics_runtime.cpp

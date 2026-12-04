@@ -2675,6 +2675,7 @@ fn execute_pure_elastic_native_fem(
     };
     let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     let initial_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let initial_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     let mut provenance = ExecutionProvenance {
         execution_engine: if use_gpu {
             "fem_native_gpu".to_string()
@@ -2688,6 +2689,7 @@ fn execute_pure_elastic_native_fem(
         resolved_linear_solver: initial_resolved_solver,
         fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
         fem_mechanics_v21_telemetry: initial_v21_telemetry,
+        piezoelectric_telemetry: initial_piezo_telemetry,
         ..ExecutionProvenance::default()
     };
     let mut artifacts = match artifact_writer {
@@ -2720,7 +2722,7 @@ fn execute_pure_elastic_native_fem(
             ..StepStats::default()
         };
         backend.populate_mechanics_step_stats(&mut s)?;
-        s.e_total = s.e_el + s.e_kin_el;
+        s.e_total = s.e_el + s.e_kin_el + s.e_elec;
         Ok(s)
     };
 
@@ -2833,6 +2835,7 @@ fn execute_pure_elastic_native_fem(
 
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     let final_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let final_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     let mut provenance_changed = false;
     if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
         provenance.resolved_linear_solver = resolved_solver;
@@ -2840,6 +2843,10 @@ fn execute_pure_elastic_native_fem(
     }
     if final_v21_telemetry != provenance.fem_mechanics_v21_telemetry {
         provenance.fem_mechanics_v21_telemetry = final_v21_telemetry;
+        provenance_changed = true;
+    }
+    if final_piezo_telemetry != provenance.piezoelectric_telemetry {
+        provenance.piezoelectric_telemetry = final_piezo_telemetry;
         provenance_changed = true;
     }
     if provenance_changed {
@@ -4297,6 +4304,7 @@ fn execute_native_fem(
         provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
         provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
         provenance.fem_mechanics_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+        provenance.piezoelectric_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)

@@ -297,6 +297,13 @@ fn build_resident_step_stats(
             stats.e_mel = e_mel;
             stats.elastic_residual_norm = res;
         }
+        if let Ok(pz) = backend.get_piezo_scalars() {
+            if pz.piezo_active != 0 {
+                stats.e_elec = pz.e_elec_j;
+                stats.h_piezo = pz.h_piezo_j;
+                stats.gauss_residual_norm = pz.gauss_residual_norm;
+            }
+        }
     }
     ensure_single_object_scalars(&mut stats, "free");
     let evaluation_counts = snapshot_trial_evaluation_counts(energy_evaluations);

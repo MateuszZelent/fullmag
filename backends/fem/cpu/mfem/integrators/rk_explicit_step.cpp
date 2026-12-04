@@ -253,6 +253,7 @@ bool context_step_explicit_rk_mfem(
         mfem::Vector prev_u_curr;
         mfem::Vector prev_v_curr;
         mfem::Vector prev_p_curr;
+        mfem::Vector prev_phi_curr;
         std::vector<double> prev_dm_dt_curr_soa;
         bool prev_barnett_synced = false;
         double prev_max_p_res = 0.0;
@@ -260,6 +261,10 @@ bool context_step_explicit_rk_mfem(
         double prev_e_kin = 0.0;
         double prev_e_mel = 0.0;
         double prev_res = 0.0;
+        double prev_e_elec = 0.0;
+        double prev_h_piezo = 0.0;
+        double prev_gauss_res = 0.0;
+        double prev_max_phi = 0.0;
 
         void init(FemCpuMechanicsRuntime *runtime_ptr, bool is_active) {
             rt = runtime_ptr;
@@ -269,6 +274,7 @@ bool context_step_explicit_rk_mfem(
                 prev_u_curr = rt->u_curr;
                 prev_v_curr = rt->v_curr;
                 prev_p_curr = rt->p_curr;
+                prev_phi_curr = rt->phi_curr;
                 prev_dm_dt_curr_soa = rt->dm_dt_curr_soa;
                 prev_barnett_synced = rt->barnett_initial_accel_synced;
                 prev_max_p_res = rt->max_pressure_residual_rel;
@@ -276,6 +282,10 @@ bool context_step_explicit_rk_mfem(
                 prev_e_kin = rt->e_kin_el_j;
                 prev_e_mel = rt->e_mel_j;
                 prev_res = rt->elastic_residual_norm;
+                prev_e_elec = rt->e_elec_j;
+                prev_h_piezo = rt->h_piezo_j;
+                prev_gauss_res = rt->gauss_residual_norm;
+                prev_max_phi = rt->max_abs_phi_e_v;
             }
         }
         void restore() {
@@ -286,6 +296,7 @@ bool context_step_explicit_rk_mfem(
                 rt->u_curr = prev_u_curr;
                 rt->v_curr = prev_v_curr;
                 rt->p_curr = prev_p_curr;
+                rt->phi_curr = prev_phi_curr;
                 rt->dm_dt_curr_soa = prev_dm_dt_curr_soa;
                 rt->barnett_initial_accel_synced = prev_barnett_synced;
                 rt->max_pressure_residual_rel = prev_max_p_res;
@@ -293,6 +304,10 @@ bool context_step_explicit_rk_mfem(
                 rt->e_kin_el_j = prev_e_kin;
                 rt->e_mel_j = prev_e_mel;
                 rt->elastic_residual_norm = prev_res;
+                rt->e_elec_j = prev_e_elec;
+                rt->h_piezo_j = prev_h_piezo;
+                rt->gauss_residual_norm = prev_gauss_res;
+                rt->max_abs_phi_e_v = prev_max_phi;
             }
         }
         void commit() { committed = true; }
@@ -1025,6 +1040,13 @@ bool context_step_explicit_rk_mfem(
             rt.v_curr = rt.dynamic_stepper.v();
             if (rt.taylor_hood_active) {
                 rt.p_curr = rt.dynamic_stepper.p();
+            }
+            if (rt.piezo_active) {
+                rt.phi_curr = rt.dynamic_stepper.phi();
+                rt.e_elec_j = mech_diag.e_elec_j;
+                rt.h_piezo_j = mech_diag.h_piezo_j;
+                rt.gauss_residual_norm = mech_diag.gauss_residual_norm;
+                rt.max_abs_phi_e_v = mech_diag.max_abs_phi_e_v;
             }
             if (barnett_active) {
                 rt.dm_dt_curr_soa = dm_dt_cand_soa;

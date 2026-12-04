@@ -21,6 +21,7 @@ pub mod boundary_closure;
 pub mod imex_z_hevi;
 pub mod implicit_hht;
 pub mod lebedev4;
+pub mod piezo;
 pub mod probes;
 pub mod quasistatic;
 pub mod prescribed;
@@ -86,10 +87,37 @@ pub struct StaggeredMechanicalState {
     pub cell_pressure_valid: bool,
     /// Optional magnetization time derivative `dm/dt` [s^-1] on `mech_grid` for Barnett/EdH stress.
     pub dm_dt_mech: Vec<[f64; 3]>,
+    /// Cell-centered electric potential `phi_e` [V] on `mech_grid` (empty when piezo inactive).
+    pub phi_e: Vec<f64>,
+    /// Cell-centered electric field `E = -grad(phi_e)` [V/m] on `mech_grid`.
+    pub e_field: Vec<[f64; 3]>,
+    /// Cell-centered electric displacement `D = e:eps + eps^S E` [C/m^2] on `mech_grid`.
+    pub d_field: Vec<[f64; 3]>,
+    /// Condensed floating electrode potentials `V_elec` [V].
+    pub floating_voltages: Vec<f64>,
+    /// Cached electrostatic energy `0.5 * int E . eps^S . E dV` [J].
+    pub last_e_elec: f64,
+    /// Cached total electric enthalpy `H_piezo` [J].
+    pub last_h_piezo: f64,
+    /// Cached relative Gauss-law residual `||K_{phi,phi} Phi - rhs||_2 / max(||rhs||_2, 1e-30)`.
+    pub last_gauss_residual_norm: f64,
+    /// Cached `max |phi_e|` [V].
+    pub last_max_abs_phi_e_v: f64,
 }
 
 impl StaggeredMechanicalState {
     pub fn zeros(grid: &StaggeredVirieuxGrid, pml_enabled: bool) -> Self {
+        let nc = grid.cell_count();
+        let (phi_e, e_field, d_field, floating_voltages) = if let Some(pz) = &grid.piezo {
+            (
+                vec![0.0; nc],
+                vec![[0.0; 3]; nc],
+                vec![[0.0; 3]; nc],
+                vec![0.0; pz.n_float],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         Self {
             ux: vec![0.0; grid.n_fx],
             uy: vec![0.0; grid.n_fy],
@@ -109,10 +137,37 @@ impl StaggeredMechanicalState {
             lebedev: None,
             step_counter: 0,
             last_elastic_residual_norm: 0.0,
-            cell_pressure: vec![0.0; grid.cell_count()],
+            cell_pressure: vec![0.0; nc],
             cell_pressure_valid: false,
             dm_dt_mech: Vec::new(),
+            phi_e,
+            e_field,
+            d_field,
+            floating_voltages,
+            last_e_elec: 0.0,
+            last_h_piezo: 0.0,
+            last_gauss_residual_norm: 0.0,
+            last_max_abs_phi_e_v: 0.0,
         }
+    }
+
+    /// Synchronize solved piezoelectric fields and scalars from `ForceEvalScratch` into state.
+    pub fn sync_piezo_from_scratch(&mut self, scratch: &ForceEvalScratch) {
+        if !scratch.piezo_state.valid {
+            return;
+        }
+        let ps = &scratch.piezo_state;
+        self.phi_e.resize(ps.phi_e.len(), 0.0);
+        self.phi_e.copy_from_slice(&ps.phi_e);
+        self.e_field.resize(ps.e_field.len(), [0.0; 3]);
+        self.e_field.copy_from_slice(&ps.e_field);
+        self.d_field.resize(ps.d_field.len(), [0.0; 3]);
+        self.d_field.copy_from_slice(&ps.d_field);
+        self.floating_voltages.resize(ps.floating_voltages.len(), 0.0);
+        self.floating_voltages.copy_from_slice(&ps.floating_voltages);
+        self.last_e_elec = ps.e_elec_j;
+        self.last_gauss_residual_norm = ps.gauss_residual_norm;
+        self.last_max_abs_phi_e_v = ps.max_abs_phi_e_v;
     }
 
     /// Enforce prescribed Dirichlet face values on `u` (and zero velocity on Dirichlet faces).
@@ -150,6 +205,10 @@ pub struct MechanicalEnergySummary {
     pub e_mel: f64,
     pub e_kin_el: f64,
     pub elastic_residual_norm: f64,
+    pub e_elec: f64,
+    pub h_piezo: f64,
+    pub gauss_residual_norm: f64,
+    pub max_abs_phi_e_v: f64,
 }
 
 /// Cell-centered mechanical observables reconstructed on `mech_grid` for snapshot export.
@@ -175,6 +234,12 @@ pub struct ReconstructedCellMechanics {
     pub sigma_edh: Vec<[f64; 3]>,
     /// Cell-centered pressure `p_c` [Pa] (mixed `u-p` pressure DOF when incompressible, else `-tr(sigma)/3`).
     pub pressure: Vec<f64>,
+    /// Cell-centered quasi-electrostatic potential `phi_e` [V] (Track B1 / Gate G12).
+    pub phi_e: Vec<f64>,
+    /// Cell-centered electric field `E = -grad(phi_e)` [V/m].
+    pub e_field: Vec<[f64; 3]>,
+    /// Cell-centered electric displacement `D = e:eps + eps^S E` [C/m^2].
+    pub d_field: Vec<[f64; 3]>,
     pub energies: MechanicalEnergySummary,
 }
 
@@ -567,6 +632,11 @@ impl FdmCpuElastodynamicsEngine {
                     "Lebedev4Grid does not yet support surface-traction acoustic drives",
                 ));
             }
+            if grid.piezo.is_some() {
+                return Err(EngineError::new(
+                    "Lebedev4Grid does not yet support coupled piezoelectricity",
+                ));
+            }
             Some(Lebedev4Grid::build(plan, &grid)?)
         } else {
             None
@@ -658,6 +728,24 @@ impl FdmCpuElastodynamicsEngine {
     #[inline]
     pub fn has_any_shape_rotation(&self) -> bool {
         self.grid.has_any_shape_rotation
+    }
+
+    /// True if coupled piezoelectricity (Track B1 / Gate G12) is active on this mechanical grid.
+    #[inline]
+    pub fn has_piezoelectricity(&self) -> bool {
+        self.grid.piezo.is_some()
+    }
+
+    /// Total electric potential DOFs (active piezoelectric cells + floating electrode DOFs).
+    #[inline]
+    pub fn piezo_potential_dofs(&self) -> u64 {
+        self.grid.piezo.as_ref().map_or(0, |p| p.n_dof as u64)
+    }
+
+    /// Number of condensed floating electrode DOFs.
+    #[inline]
+    pub fn piezo_floating_electrode_dofs(&self) -> u64 {
+        self.grid.piezo.as_ref().map_or(0, |p| p.n_float as u64)
     }
 
     /// Store (or clear) the current `dm/dt` [s^-1] field on `mech_grid` inside `state` for EdH stress.
@@ -870,6 +958,7 @@ impl FdmCpuElastodynamicsEngine {
         )?;
         state.forces_valid = false;
         state.last_elastic_residual_norm = report.rel_residual;
+        state.sync_piezo_from_scratch(&self.scratch);
         Ok(report)
     }
 
@@ -913,6 +1002,7 @@ impl FdmCpuElastodynamicsEngine {
         )?;
         state.forces_valid = false;
         state.last_elastic_residual_norm = report.rel_residual;
+        state.sync_piezo_from_scratch(&self.scratch);
         Ok(report)
     }
 
@@ -1183,6 +1273,7 @@ impl FdmCpuElastodynamicsEngine {
             state.step_counter = state.step_counter.saturating_add(1);
         }
 
+        state.sync_piezo_from_scratch(&self.scratch);
         Ok(())
     }
 
@@ -1366,6 +1457,7 @@ impl FdmCpuElastodynamicsEngine {
             }
             state.step_counter = state.step_counter.saturating_add(1);
         }
+        state.sync_piezo_from_scratch(&self.scratch);
         Ok(())
     }
 
@@ -1654,6 +1746,7 @@ impl FdmCpuElastodynamicsEngine {
                 rtol_u,
             )
         };
+        state_corr.sync_piezo_from_scratch(&self.scratch);
         Ok(eta_u)
     }
 
@@ -1947,6 +2040,7 @@ impl FdmCpuElastodynamicsEngine {
             }
         }
 
+        state_corr.sync_piezo_from_scratch(&self.scratch);
         Ok(compute_hermite_eta_u(
             &state_pre.ux,
             &state_pre.uy,
@@ -1959,6 +2053,129 @@ impl FdmCpuElastodynamicsEngine {
             &state_corr.uz,
             atol_u,
             rtol_u,
+        ))
+    }
+
+    /// Solve coupled quasi-electrostatic piezoelectric Gauss equation on current kinematics and
+    /// converge free-surface ghost closure when piezo shear stress is non-zero.
+    /// Populates `self.scratch.piezo_state` and `self.scratch.cell_drv_piezo`, syncs `state`,
+    /// and returns `(e_elec_j, e_coup_j, gauss_residual_norm, max_abs_phi_e_v)`.
+    fn eval_piezo_coupled_on_current_kinematics(
+        &mut self,
+        state: &mut StaggeredMechanicalState,
+        mag_src: MechanicalMagneticSource<'_>,
+        ghost_mode: ElasticStiffnessMode,
+        t_s: f64,
+    ) -> Result<(f64, f64, f64, f64), EngineError> {
+        let Some(piezo) = &self.grid.piezo else {
+            return Ok((0.0, 0.0, 0.0, 0.0));
+        };
+        let nc = self.grid.cell_count();
+        let ng = self.grid.ghost_edges.len();
+        piezo.solve_for_strain(
+            &self.grid,
+            &self.scratch.cell_e_voigt,
+            t_s,
+            false,
+            &mut self.scratch.piezo_state,
+        )?;
+        let merge_drv_piezo = |drv: &[[f64; 6]], sig_p: &[[f64; 6]], out: &mut [[f64; 6]]| {
+            let has_drv = !drv.is_empty();
+            for c in 0..nc {
+                for a in 0..6 {
+                    out[c][a] = (if has_drv { drv[c][a] } else { 0.0 }) + sig_p[c][a];
+                }
+            }
+        };
+        merge_drv_piezo(
+            &self.scratch.cell_drive_stress,
+            &self.scratch.piezo_state.sigma_piezo,
+            &mut self.scratch.cell_drv_piezo,
+        );
+
+        let can_reclose_ghost = !self.grid.has_any_viscosity || state.bdf2_hist.step_count == 0;
+        let mut has_piezo_shear = false;
+        if can_reclose_ghost && ng > 0 {
+            for cd in &piezo.cells {
+                let sp = self.scratch.piezo_state.sigma_piezo[cd.cell_idx];
+                if sp[3] != 0.0 || sp[4] != 0.0 || sp[5] != 0.0 {
+                    has_piezo_shear = true;
+                    break;
+                }
+            }
+        }
+        if can_reclose_ghost && ng > 0 && has_piezo_shear {
+            let dyn_tr_opt = self
+                .drives
+                .has_ghost_tractions
+                .then_some(&self.scratch.ghost_tractions);
+            let mut prev_ghost = vec![0.0_f64; ng];
+            for _iter in 0..16 {
+                prev_ghost.copy_from_slice(&state.ghost_eps);
+                let _ = solve_boundary_ghost_closure_with_source(
+                    &self.grid,
+                    &state.ux,
+                    &state.uy,
+                    &state.uz,
+                    mag_src,
+                    Some(self.scratch.cell_drv_piezo.as_slice()),
+                    dyn_tr_opt,
+                    None,
+                    true,
+                    false,
+                    GhostClosureConfig {
+                        stiffness_mode: ghost_mode,
+                        ..GhostClosureConfig::default()
+                    },
+                    &mut state.ghost_eps,
+                )?;
+                let mut max_dg = 0.0_f64;
+                let mut max_g = 0.0_f64;
+                for g in 0..ng {
+                    max_dg = max_dg.max((state.ghost_eps[g] - prev_ghost[g]).abs());
+                    max_g = max_g.max(state.ghost_eps[g].abs());
+                }
+                self.grid.compute_edge_kinematics(
+                    &state.ux,
+                    &state.uy,
+                    &state.uz,
+                    &state.ghost_eps,
+                    false,
+                    &mut self.scratch.edge_eps,
+                    &mut self.scratch.edge_omega,
+                );
+                self.grid.compute_cell_strains_and_rotations(
+                    &state.ux,
+                    &state.uy,
+                    &state.uz,
+                    &self.scratch.edge_eps,
+                    &self.scratch.edge_omega,
+                    &mut self.scratch.cell_e_voigt,
+                    &mut self.scratch.cell_omega,
+                );
+                piezo.solve_for_strain(
+                    &self.grid,
+                    &self.scratch.cell_e_voigt,
+                    t_s,
+                    false,
+                    &mut self.scratch.piezo_state,
+                )?;
+                merge_drv_piezo(
+                    &self.scratch.cell_drive_stress,
+                    &self.scratch.piezo_state.sigma_piezo,
+                    &mut self.scratch.cell_drv_piezo,
+                );
+                if max_dg <= 1.0e-14 * (max_g + 1.0e-15) {
+                    break;
+                }
+            }
+        }
+        state.sync_piezo_from_scratch(&self.scratch);
+        Ok((
+            self.scratch.piezo_state.e_elec_j,
+            self.scratch.piezo_state.e_coup_j,
+            self.scratch.piezo_state.gauss_residual_norm,
+            self.scratch.piezo_state.max_abs_phi_e_v,
         ))
     }
 
@@ -2004,6 +2221,10 @@ impl FdmCpuElastodynamicsEngine {
                 e_mel,
                 e_kin_el,
                 elastic_residual_norm: state.last_elastic_residual_norm,
+                e_elec: 0.0,
+                h_piezo: 0.0,
+                gauss_residual_norm: 0.0,
+                max_abs_phi_e_v: 0.0,
             });
         }
 
@@ -2062,6 +2283,16 @@ impl FdmCpuElastodynamicsEngine {
             &mut self.scratch.cell_omega,
         );
 
+        let (e_elec, e_coup, gauss_residual_norm, max_abs_phi_e_v) = self
+            .eval_piezo_coupled_on_current_kinematics(
+                state,
+                MechanicalMagneticSource::SingleGrid { m_mech, ani_mech },
+                ghost_mode,
+                t_s,
+            )?;
+        let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
+            .then_some(self.scratch.cell_drive_stress.as_slice());
+
         let e_el = if use_p {
             self.grid.elastic_energy_and_density_with_pressure(
                 &self.scratch.cell_e_voigt,
@@ -2092,12 +2323,22 @@ impl FdmCpuElastodynamicsEngine {
             h_mel_mech_out,
         );
         let e_kin_el = self.grid.kinetic_energy(&state.vx, &state.vy, &state.vz);
+        let h_piezo = if self.grid.piezo.is_some() {
+            e_el + e_coup - e_elec
+        } else {
+            0.0
+        };
+        state.last_h_piezo = h_piezo;
 
         Ok(MechanicalEnergySummary {
             e_el,
             e_mel,
             e_kin_el,
             elastic_residual_norm: state.last_elastic_residual_norm,
+            e_elec,
+            h_piezo,
+            gauss_residual_norm,
+            max_abs_phi_e_v,
         })
     }
 
@@ -2239,6 +2480,11 @@ impl FdmCpuElastodynamicsEngine {
             &mut self.scratch.cell_omega,
         );
 
+        let (e_elec, e_coup, gauss_residual_norm, max_abs_phi_e_v) =
+            self.eval_piezo_coupled_on_current_kinematics(state, mag_src, ghost_mode, t_s)?;
+        let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
+            .then_some(self.scratch.cell_drive_stress.as_slice());
+
         let e_el = if use_p {
             self.grid.elastic_energy_and_density_with_pressure(
                 &self.scratch.cell_e_voigt,
@@ -2269,12 +2515,22 @@ impl FdmCpuElastodynamicsEngine {
             None,
         );
         let e_kin_el = self.grid.kinetic_energy(&state.vx, &state.vy, &state.vz);
+        let h_piezo = if self.grid.piezo.is_some() {
+            e_el + e_coup - e_elec
+        } else {
+            0.0
+        };
+        state.last_h_piezo = h_piezo;
 
         Ok(MechanicalEnergySummary {
             e_el,
             e_mel,
             e_kin_el,
             elastic_residual_norm: state.last_elastic_residual_norm,
+            e_elec,
+            h_piezo,
+            gauss_residual_norm,
+            max_abs_phi_e_v,
         })
     }
 
@@ -2328,11 +2584,18 @@ impl FdmCpuElastodynamicsEngine {
                 omega_lat_dot: vec![[0.0; 3]; nc],
                 sigma_edh: vec![[0.0; 3]; nc],
                 pressure: vec![0.0; nc],
+                phi_e: vec![0.0; nc],
+                e_field: vec![[0.0; 3]; nc],
+                d_field: vec![[0.0; 3]; nc],
                 energies: MechanicalEnergySummary {
                     e_el,
                     e_mel,
                     e_kin_el,
                     elastic_residual_norm: state.last_elastic_residual_norm,
+                    e_elec: 0.0,
+                    h_piezo: 0.0,
+                    gauss_residual_norm: 0.0,
+                    max_abs_phi_e_v: 0.0,
                 },
             });
         }
@@ -2450,6 +2713,16 @@ impl FdmCpuElastodynamicsEngine {
             &mut self.scratch.cell_e_voigt,
             &mut self.scratch.cell_omega,
         );
+
+        let (e_elec, e_coup, gauss_residual_norm, max_abs_phi_e_v) =
+            self.eval_piezo_coupled_on_current_kinematics(state, mag_src, ghost_mode, t_s)?;
+        let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
+            .then_some(self.scratch.cell_drive_stress.as_slice());
+        let cell_drv_total_opt = if self.grid.piezo.is_some() {
+            Some(self.scratch.cell_drv_piezo.as_slice())
+        } else {
+            cell_drv_opt
+        };
 
         let u = self
             .grid
@@ -2605,7 +2878,7 @@ impl FdmCpuElastodynamicsEngine {
             edge_edot_opt,
             &self.scratch.cell_mel_sym,
             &self.scratch.cell_mel_rot,
-            cell_drv_opt,
+            cell_drv_total_opt,
             true,
             ghost_mode,
             p_opt,
@@ -2648,7 +2921,7 @@ impl FdmCpuElastodynamicsEngine {
                         if let Some(ps) = &mat.plane_stress {
                             let ea = [e_v[0], e_v[1], e_v[5]];
                             let p_mel = self.scratch.cell_mel_sym[c];
-                            let p_drv = cell_drv_opt.map_or([0.0; 6], |d| d[c]);
+                            let p_drv = cell_drv_total_opt.map_or([0.0; 6], |d| d[c]);
                             let pb = [
                                 p_mel[2] + p_drv[2] - self.grid.prescribed_stress_load[2],
                                 p_mel[3] + p_drv[3] - self.grid.prescribed_stress_load[3],
@@ -2727,6 +3000,22 @@ impl FdmCpuElastodynamicsEngine {
             p_out
         };
 
+        let h_piezo = if self.grid.piezo.is_some() {
+            e_el + e_coup - e_elec
+        } else {
+            0.0
+        };
+        state.last_h_piezo = h_piezo;
+        let (phi_e, e_field, d_field) = if self.grid.piezo.is_some() {
+            (
+                self.scratch.piezo_state.phi_e.clone(),
+                self.scratch.piezo_state.e_field.clone(),
+                self.scratch.piezo_state.d_field.clone(),
+            )
+        } else {
+            (vec![0.0; nc], vec![[0.0; 3]; nc], vec![[0.0; 3]; nc])
+        };
+
         Ok(ReconstructedCellMechanics {
             mech_cells: [self.grid.nx, self.grid.ny, self.grid.nz],
             mech_cell_m: self.grid.cell_m,
@@ -2743,11 +3032,18 @@ impl FdmCpuElastodynamicsEngine {
             omega_lat_dot,
             sigma_edh,
             pressure,
+            phi_e,
+            e_field,
+            d_field,
             energies: MechanicalEnergySummary {
                 e_el,
                 e_mel: e_mel_total,
                 e_kin_el,
                 elastic_residual_norm: state.last_elastic_residual_norm,
+                e_elec,
+                h_piezo,
+                gauss_residual_norm,
+                max_abs_phi_e_v,
             },
         })
     }

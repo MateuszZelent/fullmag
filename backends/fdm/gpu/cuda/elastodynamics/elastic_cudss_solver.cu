@@ -1115,13 +1115,18 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
     elasto_cudss_free(ctx);
     auto &cs = ws->cudss;
     const bool use_mixed = ws->use_mixed_up_incompressible && !ws->plane_stress_2d;
+    const bool use_piezo = ws->piezo.active && !ws->plane_stress_2d && !use_mixed;
+    const bool is_indefinite = use_mixed || use_piezo;
     cs.is_mixed_up = use_mixed;
+    cs.is_piezo_coupled = use_piezo;
     cs.n_dof = ws->n_dof;
 
     std::vector<int32_t> h_p_idx_to_cell;
     std::vector<int32_t> h_cell_to_p_idx;
     uint32_t n_p = 0u;
+    uint32_t n_phi = 0u;
     double alpha_p = 1.0;
+    double alpha_phi = 1.0;
     if (use_mixed) {
         h_cell_to_p_idx.assign(ws->n_cells, -1);
         double mu_sum = 0.0;
@@ -1136,8 +1141,24 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
         const double mu_ref = (n_p > 0u) ? (mu_sum / static_cast<double>(n_p)) : 1.0;
         const double h_ref = std::cbrt(std::max(ws->vc, 1.0e-90));
         alpha_p = mu_ref / std::max(h_ref, 1.0e-30);
+    } else if (use_piezo) {
+        n_phi = ws->piezo.n_dof;
+        double mu_sum = 0.0, eps_sum = 0.0;
+        uint64_t pcnt = 0u;
+        for (const auto &cd : ws->piezo.h_cells) {
+            const uint16_t mid = ws->h_material_id_mask[cd.cell_idx];
+            if (mid == 0u) continue;
+            mu_sum += ws->h_materials[mid].mu_eff;
+            const auto &pm = ws->piezo.h_materials[mid];
+            eps_sum += (pm.eps_s[0][0] + pm.eps_s[1][1] + pm.eps_s[2][2]) / 3.0;
+            pcnt += 1u;
+        }
+        const double mu_ref = (pcnt > 0u) ? (mu_sum / static_cast<double>(pcnt)) : 1.0e10;
+        const double eps_ref = (pcnt > 0u) ? (eps_sum / static_cast<double>(pcnt)) : 8.8541878128e-12;
+        alpha_phi = std::sqrt(std::max(mu_ref, 1.0) / std::max(eps_ref, 1.0e-30));
     }
-    const uint64_t n_tot64 = static_cast<uint64_t>(ws->n_dof) + static_cast<uint64_t>(n_p);
+    const uint32_t extra_dofs = use_mixed ? n_p : n_phi;
+    const uint64_t n_tot64 = static_cast<uint64_t>(ws->n_dof) + static_cast<uint64_t>(extra_dofs);
     if (n_tot64 > static_cast<uint64_t>(INT32_MAX)) {
         resource_limited = true;
         ctx.last_error = "fdm_mech_cudss: row count exceeds the 32-bit CSR index range";
@@ -1145,11 +1166,157 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
     }
     const uint32_t n_tot = static_cast<uint32_t>(n_tot64);
     cs.n_p_dof = n_p;
+    cs.n_phi_dof = n_phi;
     cs.n_tot_dof = n_tot;
     cs.alpha_p = alpha_p;
+    cs.alpha_phi = alpha_phi;
 
-    /* 1. Assemble exact host stiffness matrix K_h (or mixed saddle point [A_uu_red, aB^T; aB, -a^2 C_pp]) */
-    HostSymMatrix k_host = assemble_host_stiffness_matrix(*ws, use_mixed, n_p);
+    /* 1. Assemble exact host stiffness matrix K_h (or mixed u-p / coupled piezo saddle point) */
+    HostSymMatrix k_host = assemble_host_stiffness_matrix(*ws, use_mixed, extra_dofs);
+    if (use_piezo && n_phi > 0u) {
+        const uint32_t nx = ws->nx, ny = ws->ny, nz = ws->nz;
+        auto fx_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws->h_faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws->fx_nx + ix].dof_idx;
+        };
+        auto fy_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws->h_faces_y[(static_cast<uint64_t>(iz) * ws->fy_ny + iy) * nx + ix].dof_idx;
+        };
+        auto fz_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return ws->h_faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix].dof_idx;
+        };
+        auto face_dof_of = [&](uint8_t ax, int32_t f) -> int32_t {
+            if (f < 0) return -1;
+            if (ax == 0u) return ws->h_faces_x[static_cast<size_t>(f)].dof_idx;
+            if (ax == 1u) return ws->h_faces_y[static_cast<size_t>(f)].dof_idx;
+            return ws->h_faces_z[static_cast<size_t>(f)].dof_idx;
+        };
+        const double inv_h[3] = {ws->inv_dx, ws->inv_dy, ws->inv_dz};
+
+        auto collect_strain_u = [&](uint64_t c, int comp, int32_t dofs_out[16], double w_out[16]) -> int {
+            const uint32_t ix = static_cast<uint32_t>(c % nx);
+            const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+            const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
+            const uint32_t ixp = ws->periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+            const uint32_t iyp = ws->periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+            const uint32_t izp = ws->periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+            int cnt = 0;
+            auto push_term = [&](int32_t d, double w) {
+                if (d < 0 || w == 0.0) return;
+                for (int k = 0; k < cnt; ++k) {
+                    if (dofs_out[k] == d) { w_out[k] += w; return; }
+                }
+                if (cnt < 16) { dofs_out[cnt] = d; w_out[cnt] = w; ++cnt; }
+            };
+            if (comp == 0) {
+                push_term(fx_dof(ix, iy, iz), -ws->inv_dx);
+                push_term(fx_dof(ixp, iy, iz), +ws->inv_dx);
+            } else if (comp == 1) {
+                push_term(fy_dof(ix, iy, iz), -ws->inv_dy);
+                push_term(fy_dof(ix, iyp, iz), +ws->inv_dy);
+            } else if (comp == 2) {
+                push_term(fz_dof(ix, iy, iz), -ws->inv_dz);
+                push_term(fz_dof(ix, iy, izp), +ws->inv_dz);
+            } else {
+                const int fam = comp - 3;
+                const uint8_t p = (fam == kEdgeYz) ? 1u : 0u;
+                const uint8_t q = (fam == kEdgeXy) ? 1u : 2u;
+                uint64_t eids[4];
+                if (fam == kEdgeYz) {
+                    auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t {
+                        return (static_cast<uint64_t>(z_) * ws->fy_ny + y_) * nx + ix;
+                    };
+                    eids[0] = e_yz(iy, iz); eids[1] = e_yz(iyp, iz);
+                    eids[2] = e_yz(iy, izp); eids[3] = e_yz(iyp, izp);
+                } else if (fam == kEdgeXz) {
+                    auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t {
+                        return (static_cast<uint64_t>(z_) * ny + iy) * ws->fx_nx + x_;
+                    };
+                    eids[0] = e_xz(ix, iz); eids[1] = e_xz(ixp, iz);
+                    eids[2] = e_xz(ix, izp); eids[3] = e_xz(ixp, izp);
+                } else {
+                    auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t {
+                        return (static_cast<uint64_t>(iz) * ws->fy_ny + y_) * ws->fx_nx + x_;
+                    };
+                    eids[0] = e_xy(ix, iy); eids[1] = e_xy(ixp, iy);
+                    eids[2] = e_xy(ix, iyp); eids[3] = e_xy(ixp, iyp);
+                }
+                const double scale = 0.25;
+                for (int k = 0; k < 4; ++k) {
+                    const auto &e = ws->h_edges[fam][eids[k]];
+                    if (e.kind == kEdgeAir || e.kind == kEdgeGhostQ || e.kind == kEdgeGhostP ||
+                        e.kind == kEdgeCornerBothFree) continue;
+                    if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletP) {
+                        if (e.f_p_m >= 0 && e.f_p_p >= 0) {
+                            push_term(face_dof_of(p, e.f_p_m), -scale * inv_h[q]);
+                            push_term(face_dof_of(p, e.f_p_p), +scale * inv_h[q]);
+                        }
+                    } else if (e.kind == kEdgeDirichletQ || e.kind == kEdgeCornerBothDirichlet) {
+                        if (e.f_p_m >= 0) push_term(face_dof_of(p, e.f_p_m), -2.0 * scale * inv_h[q]);
+                        else if (e.f_p_p >= 0) push_term(face_dof_of(p, e.f_p_p), +2.0 * scale * inv_h[q]);
+                    }
+                    if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletQ) {
+                        if (e.f_q_m >= 0 && e.f_q_p >= 0) {
+                            push_term(face_dof_of(q, e.f_q_m), -scale * inv_h[p]);
+                            push_term(face_dof_of(q, e.f_q_p), +scale * inv_h[p]);
+                        }
+                    } else if (e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet) {
+                        if (e.f_q_m >= 0) push_term(face_dof_of(q, e.f_q_m), -2.0 * scale * inv_h[p]);
+                        else if (e.f_q_p >= 0) push_term(face_dof_of(q, e.f_q_p), +2.0 * scale * inv_h[p]);
+                    }
+                }
+            }
+            return cnt;
+        };
+
+        const double vc = ws->vc;
+        const double ap = alpha_phi;
+        const double ap2 = ap * ap;
+        for (const auto &cd : ws->piezo.h_cells) {
+            int32_t s_dofs[6][16]{};
+            double s_w[6][16]{};
+            int s_cnt[6]{};
+            for (int I = 0; I < 6; ++I) {
+                s_cnt[I] = collect_strain_u(cd.cell_idx, I, s_dofs[I], s_w[I]);
+            }
+            for (int I = 0; I < 6; ++I) {
+                if (s_cnt[I] == 0) continue;
+                for (int J = 0; J < 6; ++J) {
+                    if (s_cnt[J] == 0 || cd.c_oc[I][J] == 0.0) continue;
+                    k_host.add_bilinear(vc * cd.c_oc[I][J], s_dofs[I], s_w[I], s_cnt[I],
+                                        s_dofs[J], s_w[J], s_cnt[J]);
+                }
+            }
+            for (uint8_t a = 0; a < cd.k_count; ++a) {
+                const uint8_t sa = cd.k_slots[a];
+                const int32_t p_dofs[2] = {cd.slot_d0[sa], cd.slot_d1[sa]};
+                const double p_w[2] = {cd.slot_w0[sa], cd.slot_w1[sa]};
+                for (int I = 0; I < 6; ++I) {
+                    if (s_cnt[I] == 0 || cd.p_tilde[sa][I] == 0.0) continue;
+                    const double coeff = ap * vc * cd.p_tilde[sa][I];
+                    for (int ku = 0; ku < s_cnt[I]; ++ku) {
+                        const uint32_t du = static_cast<uint32_t>(s_dofs[I][ku]);
+                        const double wu = s_w[I][ku];
+                        for (int kp = 0; kp < 2; ++kp) {
+                            const int32_t dp = p_dofs[kp];
+                            if (dp < 0 || ws->piezo.h_is_gauge_pinned[static_cast<size_t>(dp)] != 0u) continue;
+                            const uint32_t pr = ws->n_dof + static_cast<uint32_t>(dp);
+                            const double val = coeff * wu * p_w[kp];
+                            k_host.add(du, pr, val);
+                            k_host.add(pr, du, val);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint32_t r = 0; r < n_phi; ++r) {
+            const int32_t beg = ws->piezo.h_full_row_ptr[r];
+            const int32_t end = ws->piezo.h_full_row_ptr[r + 1u];
+            for (int32_t p = beg; p < end; ++p) {
+                const uint32_t col = static_cast<uint32_t>(ws->piezo.h_full_col_idx[static_cast<size_t>(p)]);
+                k_host.add(ws->n_dof + r, ws->n_dof + col, -ap2 * ws->piezo.h_full_vals[static_cast<size_t>(p)]);
+            }
+        }
+    }
     if (use_mixed && n_p > 0u) {
         const uint32_t nx = ws->nx, ny = ws->ny, nz = ws->nz;
         auto fx_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
@@ -1242,6 +1409,19 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
         const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(ws->nx) * ws->ny));
         keys[ws->n_dof + p] = {morton3d_key(ix, iy, iz, 3u), ws->n_dof + p};
     }
+    if (use_piezo) {
+        for (uint32_t p = 0; p < ws->piezo.n_pcell; ++p) {
+            const uint64_t c = ws->piezo.h_cells[p].cell_idx;
+            const uint32_t ix = static_cast<uint32_t>(c % ws->nx);
+            const uint32_t iy = static_cast<uint32_t>((c / ws->nx) % ws->ny);
+            const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(ws->nx) * ws->ny));
+            keys[ws->n_dof + p] = {morton3d_key(ix, iy, iz, 3u), ws->n_dof + p};
+        }
+        for (uint32_t e = 0; e < ws->piezo.n_float; ++e) {
+            const uint32_t idx = ws->n_dof + ws->piezo.n_pcell + e;
+            keys[idx] = {UINT64_MAX - static_cast<uint64_t>(ws->piezo.n_float) + e, idx};
+        }
+    }
     std::sort(keys.begin(), keys.end());
     std::vector<int32_t> h_perm(n_tot), h_inv_perm(n_tot);
     for (uint32_t pd = 0; pd < n_tot; ++pd) {
@@ -1321,8 +1501,13 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
     const uint32_t gmres_m = cs.gmres_restart;
     if (use_mixed) {
         if (!alloc_i32(cs.d_p_idx_to_cell, n_p, "p_idx_to_cell") ||
-            !alloc_i32(cs.d_cell_to_p_idx, ws->n_cells, "cell_to_p_idx") ||
-            !alloc_f64(cs.d_mixed_b, n_tot, "mixed_b") ||
+            !alloc_i32(cs.d_cell_to_p_idx, ws->n_cells, "cell_to_p_idx")) {
+            elasto_cudss_free(ctx);
+            return false;
+        }
+    }
+    if (is_indefinite) {
+        if (!alloc_f64(cs.d_mixed_b, n_tot, "mixed_b") ||
             !alloc_f64(cs.d_mixed_x, n_tot, "mixed_x") ||
             !alloc_f64(cs.d_mixed_r, n_tot, "mixed_r") ||
             !alloc_f64(cs.d_mixed_ax, n_tot, "mixed_ax") ||
@@ -1374,14 +1559,14 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
      *    with scaled pivot epsilon + iterative refinement! */
     const int64_t n64 = static_cast<int64_t>(n_tot);
     const int64_t nnz64 = static_cast<int64_t>(cs.nnz_lower);
-    const auto mtype = use_mixed ? CUDSS_MTYPE_SYMMETRIC : CUDSS_MTYPE_SPD;
+    const auto mtype = is_indefinite ? CUDSS_MTYPE_SYMMETRIC : CUDSS_MTYPE_SPD;
     if (!setup_status("create", cudssCreate(&cs.handle)) ||
         !setup_status("config_create", cudssConfigCreate(&cs.config)) ||
         !setup_status("data_create", cudssDataCreate(cs.handle, &cs.data))) {
         elasto_cudss_free(ctx);
         return false;
     }
-    if (use_mixed) {
+    if (is_indefinite) {
         const auto pivot_eps_alg = CUDSS_PIVOT_EPSILON_ALG_SCALED;
         const int ir_n_steps = 2;
         const double ir_tol = 1.0e-12;
@@ -1441,10 +1626,9 @@ bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
     const uint64_t peak = static_cast<uint64_t>(mem_est[1]);
     const uint64_t n = n_tot;
     const uint64_t csr_bytes = (n + 1) * sizeof(int32_t) + cs.nnz_lower * (sizeof(int32_t) + sizeof(double));
-    const uint64_t mixed_extra = use_mixed
-        ? ((static_cast<uint64_t>(n_p) + ws->n_cells) * sizeof(int32_t) +
-           static_cast<uint64_t>(2u * gmres_m + 6u) * n * sizeof(double))
-        : 0u;
+    const uint64_t mixed_extra =
+        (use_mixed ? ((static_cast<uint64_t>(n_p) + ws->n_cells) * sizeof(int32_t)) : 0u) +
+        (is_indefinite ? (static_cast<uint64_t>(2u * gmres_m + 6u) * n * sizeof(double)) : 0u);
     const uint64_t resident = csr_bytes + 3 * n * sizeof(int32_t) +
         (2 * n + 6 * static_cast<uint64_t>(ws->n_dof) + 8) * sizeof(double) + mixed_extra;
     cs.estimated_vram_bytes = resident + peak;
@@ -1548,8 +1732,11 @@ void elasto_cudss_free(Context &ctx) {
     freep(cs.d_gmres_v); freep(cs.d_gmres_z); freep(cs.d_gmres_w);
     cs.initialized = false;
     cs.is_mixed_up = false;
+    cs.is_piezo_coupled = false;
     cs.n_p_dof = 0u;
+    cs.n_phi_dof = 0u;
     cs.n_tot_dof = 0u;
+    cs.alpha_phi = 1.0;
 }
 
 bool elasto_cudss_solve(
@@ -1559,7 +1746,13 @@ bool elasto_cudss_solve(
     cudaStream_t stream)
 {
     auto *ws = ctx.elasto_ws;
-    if (ws == nullptr || ws->n_dof == 0u) return true;
+    if (ws == nullptr) return true;
+    if (ws->n_dof == 0u) {
+        if (ws->piezo.active) {
+            fullmag_fdm_mark_device_operator(ctx, FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE);
+        }
+        return true;
+    }
 #if !defined(FULLMAG_FDM_CUDSS_ENABLED) || !FULLMAG_FDM_CUDSS_ENABLED
     (void)d_m_mech; (void)time_s; (void)stream;
     ctx.last_error = "fdm_mech_cudss_unavailable: cuDSS not compiled";
@@ -1840,6 +2033,248 @@ bool elasto_cudss_solve(
         fullmag_fdm_mark_device_operator(ctx, FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "mixed_solve", err); return false; }
+        return true;
+    }
+
+    /* ============================================================================
+     * Track B1: Coupled Piezoelectric Saddle-Point Direct Solve (CUDSS_MTYPE_SYMMETRIC)
+     * + Right-Preconditioned Restarted GMRES Refinement (exact mirror of CPU mtype=-2!)
+     * ============================================================================ */
+    if (cs.is_piezo_coupled) {
+        const uint32_t threads = 256u;
+        const uint32_t n_u = cs.n_dof;
+        const uint32_t n_phi = cs.n_phi_dof;
+        const uint32_t n_tot = cs.n_tot_dof;
+        const uint32_t blocks_tot = (n_tot + threads - 1u) / threads;
+        const int32_t *d_pinned_flags = cs.d_inv_perm + n_tot;
+        double *d_red = cs.d_res_scratch + 4u * n_u;
+
+        /* 1. Assemble F_u(u_D, Phi=0, t) (which also fills ws->d_cell_eps_voigt = eps(u_D))
+         *    and F_phi = -alpha_phi * (K_{phi,u} eps(u_D) + q_ext - r_Dir(t)). */
+        if (!elasto_assemble_quasistatic_rhs(
+                ctx, d_m_mech, time_s, cs.d_mixed_b, stream, kStiffFull, /*freeze_zero_phi=*/true)) {
+            return false;
+        }
+        if (!elasto_piezo_eval_given_phi_fp64(
+                ctx, ws->d_cell_eps_voigt, nullptr, 1.0, time_s, false,
+                nullptr, cs.d_mixed_b + n_u, -cs.alpha_phi, stream)) {
+            return false;
+        }
+
+        auto apply_piezo_precond = [&](const double *in_vec, double *out_vec, const char *lbl) -> bool {
+            permute_vec_and_zero_pins_kernel<<<blocks_tot, threads, 0, stream>>>(
+                in_vec, cs.d_perm, d_pinned_flags, n_tot, cs.d_b_perm);
+            if (!run_cudss_phase_solve_ordered(lbl)) return false;
+            unpermute_vec_kernel<<<blocks_tot, threads, 0, stream>>>(
+                cs.d_x_perm, cs.d_inv_perm, n_tot, out_vec);
+            return elasto_rbm_finish_preconditioner(ctx, in_vec, out_vec, stream);
+        };
+
+        auto apply_piezo_matvec = [&](const double *in_vec, double *out_vec) -> bool {
+            if (!elasto_piezo_eval_given_phi_fp64(
+                    ctx, nullptr, in_vec + n_u, cs.alpha_phi, 0.0, true,
+                    ws->piezo.d_cell_sigma_piezo, nullptr, cs.alpha_phi, stream)) {
+                return false;
+            }
+            if (!elasto_apply_stiffness_matvec_ex(
+                    ctx, in_vec, out_vec, 0.0, stream, true, kStiffFull,
+                    ws->piezo.d_cell_sigma_piezo, /*skip_internal_piezo=*/true)) {
+                return false;
+            }
+            for (int iter = 0; iter < 8; ++iter) {
+                const cudaError_t ce = cudaMemcpyAsync(
+                    ws->piezo.d_cell_sigma_prev, ws->piezo.d_cell_sigma_piezo,
+                    6u * ws->n_cells * sizeof(double), cudaMemcpyDeviceToDevice, stream);
+                if (ce != cudaSuccess) { set_cudss_cuda_error(ctx, "piezo_mv.sig_prev", ce); return false; }
+                if (!elasto_piezo_eval_given_phi_fp64(
+                        ctx, ws->d_cell_eps_voigt, in_vec + n_u, cs.alpha_phi, 0.0, true,
+                        ws->piezo.d_cell_sigma_piezo, out_vec + n_u, cs.alpha_phi, stream)) {
+                    return false;
+                }
+                double max_ds = 0.0, max_s = 0.0;
+                if (!elasto_piezo_check_vec_diff_fp64(
+                        ctx, 6u * ws->n_cells, ws->piezo.d_cell_sigma_piezo, ws->piezo.d_cell_sigma_prev,
+                        stream, max_ds, max_s)) {
+                    return false;
+                }
+                if (max_ds <= 1.0e-14 * (max_s + 1.0e-15)) break;
+                if (!elasto_apply_stiffness_matvec_ex(
+                        ctx, in_vec, out_vec, 0.0, stream, true, kStiffFull,
+                        ws->piezo.d_cell_sigma_piezo, /*skip_internal_piezo=*/true)) {
+                    return false;
+                }
+            }
+            return cudaGetLastError() == cudaSuccess;
+        };
+
+        auto dot_tot = [&](const double *a, const double *b, double &out_val, const char *lbl) -> bool {
+            cudaMemsetAsync(&d_red[0], 0, sizeof(double), stream);
+            cudss_dot_kernel<<<blocks_tot, threads, 0, stream>>>(a, b, n_tot, &d_red[0]);
+            cudaError_t ce = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, &out_val, &d_red[0], sizeof(double), cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) { set_cudss_cuda_error(ctx, lbl, ce); return false; }
+            if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+            return true;
+        };
+
+        /* 2. Direct cached indefinite cuDSS solve for initial (U_0, Phi_tilde_0) */
+        if (!apply_piezo_precond(cs.d_mixed_b, cs.d_mixed_x, "piezo_solve")) return false;
+
+        /* 3. Verify true saddle-point relative residual ||A_true * x - b|| / ||b|| */
+        if (!apply_piezo_matvec(cs.d_mixed_x, cs.d_mixed_ax)) return false;
+        cudss_residual_vec_kernel<<<blocks_tot, threads, 0, stream>>>(
+            cs.d_mixed_b, cs.d_mixed_ax, n_tot, cs.d_mixed_r);
+        cudaMemsetAsync(d_red, 0, 2u * sizeof(double), stream);
+        cudss_dot_kernel<<<blocks_tot, threads, 0, stream>>>(cs.d_mixed_r, cs.d_mixed_r, n_tot, &d_red[0]);
+        cudss_dot_kernel<<<blocks_tot, threads, 0, stream>>>(cs.d_mixed_b, cs.d_mixed_b, n_tot, &d_red[1]);
+        double init_norms[2] = {0.0, 0.0};
+        cudaError_t derr = fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, init_norms, d_red, 2u * sizeof(double), cudaMemcpyDeviceToHost, stream);
+        if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "piezo.res0.d2h", derr); return false; }
+        if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+        fullmag_fdm_record_control_scalar_d2h(ctx, 2u * sizeof(double));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+        const double rhs_norm = std::sqrt(std::max(init_norms[1], 0.0));
+        double res_norm = std::sqrt(std::max(init_norms[0], 0.0));
+        double rel_res = (rhs_norm > 0.0) ? (res_norm / rhs_norm) : res_norm;
+        if (!std::isfinite(rhs_norm) || !std::isfinite(rel_res)) {
+            ctx.last_error = "fdm_gpu_cuda.elastic_cudss: non-finite coupled piezoelectric equilibrium residual";
+            return false;
+        }
+        const double rtol = ws->elastic_rtol;
+
+        /* 4. Right-preconditioned restarted GMRES(m) refinement whenever ghost/anisotropy/K_rot perturb A */
+        if (rhs_norm > 0.0 && rel_res > rtol) {
+            const uint32_t m = cs.gmres_restart;
+            const uint32_t max_cycles = 12u;
+            std::vector<double> H((m + 1u) * m, 0.0);
+            std::vector<double> cs_rot(m, 0.0), sn_rot(m, 0.0), g(m + 1u, 0.0), y_sol(m, 0.0);
+
+            for (uint32_t cyc = 0u; cyc < max_cycles && rel_res > rtol; ++cyc) {
+                if (cyc > 0u) {
+                    if (!apply_piezo_matvec(cs.d_mixed_x, cs.d_mixed_ax)) return false;
+                    cudss_residual_vec_kernel<<<blocks_tot, threads, 0, stream>>>(
+                        cs.d_mixed_b, cs.d_mixed_ax, n_tot, cs.d_mixed_r);
+                    double r2 = 0.0;
+                    if (!dot_tot(cs.d_mixed_r, cs.d_mixed_r, r2, "piezo_gmres.r2")) return false;
+                    res_norm = std::sqrt(std::max(r2, 0.0));
+                    rel_res = res_norm / rhs_norm;
+                    if (rel_res <= rtol) break;
+                }
+                if (res_norm <= 1.0e-300) break;
+
+                std::fill(H.begin(), H.end(), 0.0);
+                std::fill(g.begin(), g.end(), 0.0);
+                g[0] = res_norm;
+                gmres_scale_copy_kernel<<<blocks_tot, threads, 0, stream>>>(
+                    cs.d_mixed_r, 1.0 / res_norm, n_tot, cs.d_gmres_v);
+
+                uint32_t k_used = 0u;
+                for (uint32_t j = 0u; j < m; ++j) {
+                    k_used = j + 1u;
+                    double *v_j = cs.d_gmres_v + static_cast<size_t>(j) * n_tot;
+                    double *z_j = cs.d_gmres_z + static_cast<size_t>(j) * n_tot;
+                    if (!apply_piezo_precond(v_j, z_j, "piezo_gmres_z") ||
+                        !apply_piezo_matvec(z_j, cs.d_gmres_w)) {
+                        return false;
+                    }
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (uint32_t i = 0u; i <= j; ++i) {
+                            const double *v_i = cs.d_gmres_v + static_cast<size_t>(i) * n_tot;
+                            double hij = 0.0;
+                            if (!dot_tot(cs.d_gmres_w, v_i, hij, "piezo_gmres.mgs")) return false;
+                            H[i * m + j] += hij;
+                            gmres_axpy_kernel<<<blocks_tot, threads, 0, stream>>>(v_i, -hij, n_tot, cs.d_gmres_w);
+                        }
+                    }
+                    double w2 = 0.0;
+                    if (!dot_tot(cs.d_gmres_w, cs.d_gmres_w, w2, "piezo_gmres.wnorm")) return false;
+                    const double h_next = std::sqrt(std::max(w2, 0.0));
+                    H[(j + 1u) * m + j] = h_next;
+                    if (h_next > 1.0e-300) {
+                        gmres_scale_copy_kernel<<<blocks_tot, threads, 0, stream>>>(
+                            cs.d_gmres_w, 1.0 / h_next, n_tot,
+                            cs.d_gmres_v + static_cast<size_t>(j + 1u) * n_tot);
+                    }
+                    for (uint32_t i = 0u; i < j; ++i) {
+                        const double tmp = cs_rot[i] * H[i * m + j] + sn_rot[i] * H[(i + 1u) * m + j];
+                        H[(i + 1u) * m + j] = -sn_rot[i] * H[i * m + j] + cs_rot[i] * H[(i + 1u) * m + j];
+                        H[i * m + j] = tmp;
+                    }
+                    const double a_g = H[j * m + j];
+                    const double b_g = H[(j + 1u) * m + j];
+                    const double r_g = std::hypot(a_g, b_g);
+                    if (r_g > 1.0e-300) {
+                        cs_rot[j] = a_g / r_g;
+                        sn_rot[j] = b_g / r_g;
+                    } else {
+                        cs_rot[j] = 1.0;
+                        sn_rot[j] = 0.0;
+                    }
+                    H[j * m + j] = cs_rot[j] * a_g + sn_rot[j] * b_g;
+                    H[(j + 1u) * m + j] = 0.0;
+                    const double gj = g[j];
+                    g[j] = cs_rot[j] * gj;
+                    g[j + 1u] = -sn_rot[j] * gj;
+
+                    rel_res = std::fabs(g[j + 1u]) / rhs_norm;
+                    if (!std::isfinite(rel_res)) {
+                        ctx.last_error = "fdm_gpu_cuda.elastic_cudss: non-finite piezo GMRES residual";
+                        return false;
+                    }
+                    if (rel_res <= rtol || h_next <= 1.0e-300) break;
+                }
+
+                for (int i = static_cast<int>(k_used) - 1; i >= 0; --i) {
+                    double s = g[static_cast<size_t>(i)];
+                    for (uint32_t j = static_cast<uint32_t>(i) + 1u; j < k_used; ++j) {
+                        s -= H[static_cast<size_t>(i) * m + j] * y_sol[j];
+                    }
+                    const double diag = H[static_cast<size_t>(i) * m + static_cast<size_t>(i)];
+                    y_sol[static_cast<size_t>(i)] = (std::fabs(diag) > 1.0e-300) ? (s / diag) : 0.0;
+                }
+                for (uint32_t j = 0u; j < k_used; ++j) {
+                    if (y_sol[j] != 0.0) {
+                        gmres_axpy_kernel<<<blocks_tot, threads, 0, stream>>>(
+                            cs.d_gmres_z + static_cast<size_t>(j) * n_tot, y_sol[j], n_tot, cs.d_mixed_x);
+                    }
+                }
+                if (!elasto_rbm_project_dof_vector(ctx, cs.d_mixed_x, stream)) return false;
+            }
+
+            if (!apply_piezo_matvec(cs.d_mixed_x, cs.d_mixed_ax)) return false;
+            cudss_residual_vec_kernel<<<blocks_tot, threads, 0, stream>>>(
+                cs.d_mixed_b, cs.d_mixed_ax, n_tot, cs.d_mixed_r);
+            double r2_fin = 0.0;
+            if (!dot_tot(cs.d_mixed_r, cs.d_mixed_r, r2_fin, "piezo_gmres.res_fin")) return false;
+            rel_res = std::sqrt(std::max(r2_fin, 0.0)) / rhs_norm;
+            if (!std::isfinite(rel_res) || rel_res > rtol) {
+                ctx.last_error = "fdm_gpu_cuda.elastic_cudss: coupled piezo GMRES failed to converge (rel_res=" +
+                                 std::to_string(rel_res) + ", rtol=" + std::to_string(rtol) + ")";
+                return false;
+            }
+        }
+
+        /* 5. Unscale phi_dofs = alpha_phi * x_phi_tilde and scatter equilibrium u_dof -> ws->u */
+        if (n_phi > 0u && ws->piezo.d_phi_dofs != nullptr) {
+            const uint32_t blocks_phi = (n_phi + threads - 1u) / threads;
+            gmres_scale_copy_kernel<<<blocks_phi, threads, 0, stream>>>(
+                cs.d_mixed_x + n_u, cs.alpha_phi, n_phi, ws->piezo.d_phi_dofs);
+        }
+        if (!elasto_scatter_dof_to_padded_u(ctx, cs.d_mixed_x, stream)) return false;
+
+        cudaMemsetAsync(ws->v.x, 0, ws->padded_fx_count * sizeof(double), stream);
+        cudaMemsetAsync(ws->v.y, 0, ws->padded_fy_count * sizeof(double), stream);
+        cudaMemsetAsync(ws->v.z, 0, ws->padded_fz_count * sizeof(double), stream);
+
+        ws->last_residual_norm = rel_res;
+        fullmag_fdm_mark_device_operator(ctx, FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE);
+        fullmag_fdm_mark_device_operator(ctx, FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "piezo_solve", err); return false; }
         return true;
     }
 

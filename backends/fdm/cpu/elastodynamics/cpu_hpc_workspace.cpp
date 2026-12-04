@@ -1160,7 +1160,8 @@ void compute_cell_stresses_cpu(
     double *out_cell_anis_shear,
     double *out_cell_mel_rot,
     bool use_c_red = false,
-    const double *cell_sigma_edh = nullptr)
+    const double *cell_sigma_edh = nullptr,
+    const double *extra_cell_stress = nullptr)
 {
     const uint64_t nc = ws.n_cells;
     const double *static_stress = ws.static_cell_stress_voigt.empty()
@@ -1218,6 +1219,9 @@ void compute_cell_stresses_cpu(
                 for (int k = 0; k < 6; ++k) p_src[k] += static_stress[6u * c + k];
             }
         }
+        if (!viscous_only && extra_cell_stress != nullptr) {
+            for (int k = 0; k < 6; ++k) p_src[k] += extra_cell_stress[6u * c + k];
+        }
 
         double sr_shape[3] = {0.0, 0.0, 0.0};
         if (!viscous_only && mat.include_shape_rotation && m_mech != nullptr) {
@@ -1263,13 +1267,13 @@ void compute_cell_stresses_cpu(
             double sa[3] = {p_src[0], p_src[1], p_src[5]};
             if (!viscous_only) {
                 double inv_soo[3]{};
-                if (!linear_homogeneous_only) {
+                if (!linear_homogeneous_only || extra_cell_stress != nullptr) {
                     const double s_oo[3] = {p_src[2], p_src[3], p_src[4]};
                     for (int i = 0; i < 3; ++i)
                         for (int j = 0; j < 3; ++j) inv_soo[i] += mat.ps2d_c_oo_inv[i][j] * s_oo[j];
                 }
                 for (int i = 0; i < 3; ++i) {
-                    if (!linear_homogeneous_only) {
+                    if (!linear_homogeneous_only || extra_cell_stress != nullptr) {
                         for (int j = 0; j < 3; ++j) sa[i] -= mat.ps2d_c_io[i][j] * inv_soo[j];
                     }
                     for (int j = 0; j < 3; ++j) {
@@ -1489,7 +1493,8 @@ bool solve_boundary_ghost_closure_cpu(
     bool has_dyn_traction,
     bool has_cell_drive,
     std::vector<double> &ghost_eps_out,
-    const double *cell_sigma_edh = nullptr)
+    const double *cell_sigma_edh = nullptr,
+    const double *extra_cell_stress = nullptr)
 {
     const uint32_t ng = ws.n_ghost;
     ghost_eps_out.assign(ng, 0.0);
@@ -1521,7 +1526,7 @@ bool solve_boundary_ghost_closure_cpu(
 
     /* Fast path: exact uncoupled closed-form closure */
     if (!has_aniso_on_ghost && !has_rot_on_ghost) {
-        if (viscous_only || linear_homogeneous_only) return true;
+        if (viscous_only || (linear_homogeneous_only && extra_cell_stress == nullptr)) return true;
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
@@ -1537,14 +1542,19 @@ bool solve_boundary_ghost_closure_cpu(
                 if (mid == 0u) continue;
                 const auto &mat = ws.materials[mid];
                 double p_src[6]{};
-                if (m_mech != nullptr) {
-                    magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, p_src);
+                if (!linear_homogeneous_only) {
+                    if (m_mech != nullptr) {
+                        magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, p_src);
+                    }
+                    if (cell_drv_ptr != nullptr) {
+                        for (int j = 0; j < 6; ++j) p_src[j] += cell_drv_ptr[6u * c + j];
+                    }
+                    if (include_static_loads && static_stress != nullptr) {
+                        for (int j = 0; j < 6; ++j) p_src[j] += static_stress[6u * c + j];
+                    }
                 }
-                if (cell_drv_ptr != nullptr) {
-                    for (int j = 0; j < 6; ++j) p_src[j] += cell_drv_ptr[6u * c + j];
-                }
-                if (include_static_loads && static_stress != nullptr) {
-                    for (int j = 0; j < 6; ++j) p_src[j] += static_stress[6u * c + j];
+                if (extra_cell_stress != nullptr) {
+                    for (int j = 0; j < 6; ++j) p_src[j] += extra_cell_stress[6u * c + j];
                 }
                 if (ws.plane_stress_2d && gref.family == kEdgeXy) {
                     const double s_oo[3] = {p_src[2], p_src[3], p_src[4]};
@@ -1561,17 +1571,19 @@ bool solve_boundary_ghost_closure_cpu(
             const double inv_n = (e.n_mech > 0u) ? (1.0 / static_cast<double>(e.n_mech)) : 1.0;
             sig_mel_in *= inv_n;
 
-            double tp_lk = 0.0, tq_lk = 0.0;
-            lk_tangential_tractions_cpu(e, ws.dims, vx, vy, vz, tp_lk, tq_lk);
-            const double dtp = has_dyn_traction ? ws.dyn_ghost_traction[2u * gi + 0u] : 0.0;
-            const double dtq = has_dyn_traction ? ws.dyn_ghost_traction[2u * gi + 1u] : 0.0;
-            const double tp = (include_static_loads ? gref.static_t_p_on_q : 0.0) + dtp + tp_lk;
-            const double tq = (include_static_loads ? gref.static_t_q_on_p : 0.0) + dtq + tq_lk;
-
             double t_target = 0.0;
-            if (e.kind == kEdgeGhostQ) t_target = static_cast<double>(e.sign_q) * tp;
-            else if (e.kind == kEdgeGhostP) t_target = static_cast<double>(e.sign_p) * tq;
-            else t_target = 0.5 * (static_cast<double>(e.sign_q) * tp + static_cast<double>(e.sign_p) * tq);
+            if (!linear_homogeneous_only) {
+                double tp_lk = 0.0, tq_lk = 0.0;
+                lk_tangential_tractions_cpu(e, ws.dims, vx, vy, vz, tp_lk, tq_lk);
+                const double dtp = has_dyn_traction ? ws.dyn_ghost_traction[2u * gi + 0u] : 0.0;
+                const double dtq = has_dyn_traction ? ws.dyn_ghost_traction[2u * gi + 1u] : 0.0;
+                const double tp = (include_static_loads ? gref.static_t_p_on_q : 0.0) + dtp + tp_lk;
+                const double tq = (include_static_loads ? gref.static_t_q_on_p : 0.0) + dtq + tq_lk;
+
+                if (e.kind == kEdgeGhostQ) t_target = static_cast<double>(e.sign_q) * tp;
+                else if (e.kind == kEdgeGhostP) t_target = static_cast<double>(e.sign_p) * tq;
+                else t_target = 0.5 * (static_cast<double>(e.sign_q) * tp + static_cast<double>(e.sign_p) * tq);
+            }
 
             const double r_np1 = t_target - sig_mel_in;
             if (use_bdf_visc && e.eta_eff > 0.0 && dt_step > 0.0) {
@@ -1579,7 +1591,8 @@ bool solve_boundary_ghost_closure_cpu(
                     e.c_eff, e.eta_eff, r_np1,
                     ws.bdf2_hist[2u * gi + 0u], ws.bdf2_hist[2u * gi + 1u], dt_step, bdf_use_2);
             } else {
-                ghost_eps_out[gi] = (e.c_eff > 0.0) ? (r_np1 / (2.0 * e.c_eff)) : 0.0;
+                const double denom = 2.0 * e.c_eff + (use_linear_visc ? (2.0 * linear_viscous_ratio * e.eta_eff) : 0.0);
+                ghost_eps_out[gi] = (denom > 0.0) ? (r_np1 / denom) : 0.0;
             }
         }
         return true;
@@ -1684,12 +1697,13 @@ bool solve_boundary_ghost_closure_cpu(
         const bool inc_stat = include_static_loads && include_rhs && !viscous_only && !linear_homogeneous_only;
         const double *drv_eff = (include_rhs && !viscous_only && !linear_homogeneous_only) ? cell_drv_ptr : nullptr;
         const double *edh_eff = (include_rhs && !viscous_only && !linear_homogeneous_only) ? cell_sigma_edh : nullptr;
+        const double *extra_eff = (include_rhs && !viscous_only) ? extra_cell_stress : nullptr;
         compute_cell_stresses_cpu(
             ws, c_eps.data(), cell_edot_ptr, has_rot_on_ghost ? c_omg.data() : nullptr,
             m_mech, drv_eff, use_any_visc, viscous_only, lin_hom,
             use_linear_visc ? linear_viscous_ratio : 0.0, inc_stat,
             nullptr, c_anis.data(), has_rot_on_ghost ? c_rot.data() : nullptr,
-            /*use_c_red=*/false, edh_eff);
+            /*use_c_red=*/false, edh_eff, extra_eff);
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
         #pragma omp parallel for schedule(static)
@@ -3701,13 +3715,16 @@ void cpu_hpc_eval_drives_at_time(CpuHpcWorkspace &ws, double time_s) {
     eval_drives_at_time_cpu(ws, time_s);
 }
 
-/* Assemble exact quasistatic RHS f_qs = F(u_free=0, u_dir=u_D, m, t) so K_h * u_free = f_qs */
-bool cpu_hpc_assemble_quasistatic_rhs_ex(
+/* Assemble exact quasistatic RHS f_qs = F(u_free=0, u_dir=u_D, m, t) so K_h * u_free = f_qs.
+ * When `freeze_zero_phi == true`, piezoelectric potential DOFs are held at Phi = 0 (for explicit
+ * coupled symmetric indefinite saddle-point solves where Phi is solved simultaneously with u!). */
+bool cpu_hpc_assemble_quasistatic_rhs_with_piezo_mode(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
     std::vector<double> &rhs_dof,
-    bool use_c_red)
+    bool use_c_red,
+    bool freeze_zero_phi)
 {
     rhs_dof.assign(ws.n_dof, 0.0);
     if (ws.n_dof == 0u) return true;
@@ -3756,12 +3773,63 @@ bool cpu_hpc_assemble_quasistatic_rhs_ex(
         ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
         ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data(),
         ws.cell_eps_voigt.data(), ws.cell_omega.data());
+
+    const double *piezo_sig_ptr = nullptr;
+    if (ws.piezo.active) {
+        std::string pz_err;
+        if (freeze_zero_phi) {
+            cpu_hpc_piezo_eval_given_phi(
+                ws, ws.cell_eps_voigt.data(), nullptr, time_s, false,
+                ws.piezo.cell_sigma_piezo.data(), nullptr);
+        } else {
+            if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+                ws.last_error = pz_err;
+                return false;
+            }
+        }
+        if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
+            std::vector<double> prev_g(ws.n_ghost, 0.0);
+            for (int iter = 0; iter < 16; ++iter) {
+                prev_g = ws.matvec_g_lin;
+                if (!solve_boundary_ghost_closure_cpu(
+                        ws, ux0.data(), uy0.data(), uz0.data(),
+                        nullptr, nullptr, nullptr, m_mech, 0.0,
+                        false, false, false, 0.0, false, true,
+                        !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(),
+                        ws.matvec_g_lin, nullptr, ws.piezo.cell_sigma_piezo.data())) {
+                    return false;
+                }
+                double max_dg = 0.0, max_g = 0.0;
+                for (uint32_t g = 0; g < ws.n_ghost; ++g) {
+                    max_dg = std::max(max_dg, std::fabs(ws.matvec_g_lin[g] - prev_g[g]));
+                    max_g = std::max(max_g, std::fabs(ws.matvec_g_lin[g]));
+                }
+                compute_edge_kinematics_cpu(ws, ux0.data(), uy0.data(), uz0.data(), ws.matvec_g_lin.data(), false, ep_ptrs, om_ptrs);
+                compute_cell_strains_and_rotations_cpu(
+                    ws, ux0.data(), uy0.data(), uz0.data(),
+                    ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
+                    ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data(),
+                    ws.cell_eps_voigt.data(), ws.cell_omega.data());
+                if (freeze_zero_phi) {
+                    cpu_hpc_piezo_eval_given_phi(
+                        ws, ws.cell_eps_voigt.data(), nullptr, time_s, false,
+                        ws.piezo.cell_sigma_piezo.data(), nullptr);
+                } else if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+                    ws.last_error = pz_err;
+                    return false;
+                }
+                if (max_dg <= 1.0e-14 * (max_g + 1.0e-15)) break;
+            }
+        }
+        piezo_sig_ptr = ws.piezo.cell_sigma_piezo.data();
+    }
+
     compute_cell_stresses_cpu(
         ws, ws.cell_eps_voigt.data(), nullptr, ws.cell_omega.data(), m_mech,
         ws.drives.cell_entries.empty() ? nullptr : ws.cell_drive_stress.data(),
         false, false, false, 0.0, true,
         ws.cell_sigma_norm.data(), ws.cell_anis_shear.data(), ws.cell_mel_rot.data(),
-        use_c_red, nullptr);
+        use_c_red, nullptr, piezo_sig_ptr);
 
     const double *ep_c[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
     double *osym[3] = {ws.edge_sigma_sym[0].data(), ws.edge_sigma_sym[1].data(), ws.edge_sigma_sym[2].data()};
@@ -3785,6 +3853,16 @@ bool cpu_hpc_assemble_quasistatic_rhs_ex(
     return true;
 }
 
+bool cpu_hpc_assemble_quasistatic_rhs_ex(
+    CpuHpcWorkspace &ws,
+    const double *m_mech,
+    double time_s,
+    std::vector<double> &rhs_dof,
+    bool use_c_red)
+{
+    return cpu_hpc_assemble_quasistatic_rhs_with_piezo_mode(ws, m_mech, time_s, rhs_dof, use_c_red, false);
+}
+
 bool cpu_hpc_assemble_quasistatic_rhs(
     CpuHpcWorkspace &ws,
     const double *m_mech,
@@ -3794,16 +3872,18 @@ bool cpu_hpc_assemble_quasistatic_rhs(
     return cpu_hpc_assemble_quasistatic_rhs_ex(ws, m_mech, time_s, rhs_dof, false);
 }
 
-/* Exact homogeneous linear stiffness matvec y = (K_h + K_rot(m) + K_shape(m) + ratio * C_KV) * x
+/* Exact homogeneous linear stiffness matvec y = (K_h + K_rot(m) + K_shape(m) + K_piezo + ratio * C_KV) * x
  * including localized theta_c, PlaneStress2D, O(omega^2) rotational stiffness K_rot(m),
- * Nanson O(||s||^2) shape stiffness K_shape(m), and coupled anisotropic/rotational ghost elimination! */
-bool cpu_hpc_apply_stiffness_matvec_ex(
+ * Nanson O(||s||^2) shape stiffness K_shape(m), piezoelectric Schur stiffening, and coupled ghost elimination! */
+bool cpu_hpc_apply_stiffness_matvec_with_extra_stress(
     CpuHpcWorkspace &ws,
     const std::vector<double> &x_dof,
+    const double *extra_cell_stress_6,
     std::vector<double> &y_dof,
     const double *m_mech,
     double linear_viscous_ratio,
-    bool use_c_red)
+    bool use_c_red,
+    bool skip_internal_piezo)
 {
     y_dof.assign(ws.n_dof, 0.0);
     if (ws.n_dof == 0u) return true;
@@ -3833,7 +3913,8 @@ bool cpu_hpc_apply_stiffness_matvec_ex(
     if (!solve_boundary_ghost_closure_cpu(
             ws, ux.data(), uy.data(), uz.data(),
             nullptr, nullptr, nullptr, use_rot ? m_mech : nullptr, 0.0,
-            false, false, true, linear_viscous_ratio, true, false, false, false, ws.matvec_g_lin)) {
+            false, false, true, linear_viscous_ratio, true, false, false, false,
+            ws.matvec_g_lin, nullptr, extra_cell_stress_6)) {
         return false;
     }
 
@@ -3850,6 +3931,47 @@ bool cpu_hpc_apply_stiffness_matvec_ex(
         ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
         om_ptrs[0], om_ptrs[1], om_ptrs[2],
         ws.cell_eps_voigt.data(), use_rot ? ws.cell_omega.data() : nullptr);
+
+    const double *eff_extra_stress = extra_cell_stress_6;
+    if (ws.piezo.active && !skip_internal_piezo) {
+        std::string pz_err;
+        if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), 0.0, true, pz_err)) {
+            ws.last_error = pz_err;
+            return false;
+        }
+        if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
+            std::vector<double> prev_g(ws.n_ghost, 0.0);
+            for (int iter = 0; iter < 16; ++iter) {
+                prev_g = ws.matvec_g_lin;
+                if (!solve_boundary_ghost_closure_cpu(
+                        ws, ux.data(), uy.data(), uz.data(),
+                        nullptr, nullptr, nullptr, use_rot ? m_mech : nullptr, 0.0,
+                        false, false, true, linear_viscous_ratio, true, false, false, false,
+                        ws.matvec_g_lin, nullptr, ws.piezo.cell_sigma_piezo.data())) {
+                    return false;
+                }
+                double max_dg = 0.0, max_g = 0.0;
+                for (uint32_t g = 0; g < ws.n_ghost; ++g) {
+                    max_dg = std::max(max_dg, std::fabs(ws.matvec_g_lin[g] - prev_g[g]));
+                    max_g = std::max(max_g, std::fabs(ws.matvec_g_lin[g]));
+                }
+                compute_edge_kinematics_cpu(ws, ux.data(), uy.data(), uz.data(), ws.matvec_g_lin.data(), true,
+                                            ep_ptrs, use_rot ? om_ptrs : nullptr);
+                compute_cell_strains_and_rotations_cpu(
+                    ws, ux.data(), uy.data(), uz.data(),
+                    ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
+                    om_ptrs[0], om_ptrs[1], om_ptrs[2],
+                    ws.cell_eps_voigt.data(), use_rot ? ws.cell_omega.data() : nullptr);
+                if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), 0.0, true, pz_err)) {
+                    ws.last_error = pz_err;
+                    return false;
+                }
+                if (max_dg <= 1.0e-14 * (max_g + 1.0e-15)) break;
+            }
+        }
+        eff_extra_stress = ws.piezo.cell_sigma_piezo.data();
+    }
+
     compute_cell_stresses_cpu(
         ws, ws.cell_eps_voigt.data(), nullptr,
         use_rot ? ws.cell_omega.data() : nullptr,
@@ -3857,7 +3979,7 @@ bool cpu_hpc_apply_stiffness_matvec_ex(
         linear_viscous_ratio > 0.0, false, true, linear_viscous_ratio, false,
         ws.cell_sigma_norm.data(), ws.cell_anis_shear.data(),
         use_rot ? ws.cell_mel_rot.data() : nullptr,
-        use_c_red, nullptr);
+        use_c_red, nullptr, eff_extra_stress);
 
     const double *ep_c[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
     double *osym[3] = {ws.edge_sigma_sym[0].data(), ws.edge_sigma_sym[1].data(), ws.edge_sigma_sym[2].data()};
@@ -3875,7 +3997,7 @@ bool cpu_hpc_apply_stiffness_matvec_ex(
         ws, ws.cell_sigma_norm.data(), osym_c, orot_c,
         nullptr, false, false, ws.matvec_fx.data(), ws.matvec_fy.data(), ws.matvec_fz.data());
 
-    /* Force is -(K_h + K_rot + K_shape) * x, so (K_h + K_rot + K_shape) * x = -F */
+    /* Force is -(K_h + K_rot + K_shape + K_piezo) * x, so K_eff * x = -F */
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
@@ -3885,6 +4007,18 @@ bool cpu_hpc_apply_stiffness_matvec_ex(
         y_dof[d] = -((ax == 0u) ? ws.matvec_fx[f] : ((ax == 1u) ? ws.matvec_fy[f] : ws.matvec_fz[f]));
     }
     return true;
+}
+
+bool cpu_hpc_apply_stiffness_matvec_ex(
+    CpuHpcWorkspace &ws,
+    const std::vector<double> &x_dof,
+    std::vector<double> &y_dof,
+    const double *m_mech,
+    double linear_viscous_ratio,
+    bool use_c_red)
+{
+    return cpu_hpc_apply_stiffness_matvec_with_extra_stress(
+        ws, x_dof, nullptr, y_dof, m_mech, linear_viscous_ratio, use_c_red, false);
 }
 
 bool cpu_hpc_apply_stiffness_matvec(
@@ -4056,6 +4190,48 @@ bool cpu_hpc_evaluate_forces(
         }
     }
 
+    /* 5b. Track B1: Coupled quasi-electrostatic piezoelectric Gauss solve + exact free-surface ghost closure */
+    const double *piezo_sig_ptr = nullptr;
+    if (ws.piezo.active) {
+        std::string pz_err;
+        if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+            ws.last_error = pz_err;
+            return false;
+        }
+        if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
+            std::vector<double> prev_g(ws.n_ghost, 0.0);
+            for (int iter = 0; iter < 16; ++iter) {
+                prev_g = ws.ghost_eps;
+                if (!solve_boundary_ghost_closure_cpu(
+                        ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                        ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+                        m_mech, dt_step, use_bdf_visc, false, false, 0.0, false, true,
+                        !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(),
+                        ws.ghost_eps, edh_ptr, ws.piezo.cell_sigma_piezo.data())) {
+                    return false;
+                }
+                double max_dg = 0.0, max_g = 0.0;
+                for (uint32_t g = 0; g < ws.n_ghost; ++g) {
+                    max_dg = std::max(max_dg, std::fabs(ws.ghost_eps[g] - prev_g[g]));
+                    max_g = std::max(max_g, std::fabs(ws.ghost_eps[g]));
+                }
+                compute_edge_kinematics_cpu(ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                                            ws.ghost_eps.data(), false, ep_ptrs, om_ptrs);
+                compute_cell_strains_and_rotations_cpu(
+                    ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                    ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
+                    ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data(),
+                    ws.cell_eps_voigt.data(), ws.cell_omega.data());
+                if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+                    ws.last_error = pz_err;
+                    return false;
+                }
+                if (max_dg <= 1.0e-14 * (max_g + 1.0e-15)) break;
+            }
+        }
+        piezo_sig_ptr = ws.piezo.cell_sigma_piezo.data();
+    }
+
     /* 6. Velocity kinematics for Kelvin-Voigt (reading PRE-UPDATE bdf2_hist, zero heap alloc!) */
     if (ws.has_any_kv) {
         if (ws.ghost_g_edot.size() != ws.n_ghost) ws.ghost_g_edot.resize(ws.n_ghost);
@@ -4096,7 +4272,7 @@ bool cpu_hpc_evaluate_forces(
         ws.drives.cell_entries.empty() ? nullptr : ws.cell_drive_stress.data(),
         ws.has_any_kv, false, false, 0.0, true,
         ws.cell_sigma_norm.data(), ws.cell_anis_shear.data(), ws.cell_mel_rot.data(),
-        /*use_c_red=*/false, edh_ptr);
+        /*use_c_red=*/false, edh_ptr, piezo_sig_ptr);
 
     const double *ep_c[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
     const double *ed_c[3] = {
@@ -4485,7 +4661,13 @@ void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws) {
                     const uint16_t mid = ws.material_id_mask[c];
                     if (mid == 0u) continue;
                     const auto &m = ws.materials[mid];
-                    const double wk = ws.vc * inv_dz2 * m.alpha_z * m.c_voigt[2][2];
+                    double c33_eff = m.c_voigt[2][2];
+                    if (ws.piezo.active && mid < ws.piezo.materials.size() && ws.piezo.materials[mid].active != 0u) {
+                        const double eps33 = ws.piezo.materials[mid].eps_s[2][2];
+                        const double e33 = ws.piezo.materials[mid].e_voigt[2 * 6 + 2];
+                        if (eps33 > 0.0) c33_eff += (e33 * e33) / eps33;
+                    }
+                    const double wk = ws.vc * inv_dz2 * m.alpha_z * c33_eff;
                     const double wc = ws.vc * inv_dz2 * m.alpha_kv_z * m.eta_voigt[2][2];
                     const uint32_t z0 = iz;
                     const uint32_t z1 = per_z ? ((iz + 1u) % nz) : (iz + 1u);
@@ -5195,6 +5377,52 @@ bool cpu_hpc_eval_h_mel_and_energies(
     double *om_ptrs[3] = {ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data()};
     compute_edge_kinematics_cpu(ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
                                 local_ghost.data(), false, ep_ptrs, om_ptrs);
+
+    /* Track B1: Coupled quasi-electrostatic piezoelectric solve + ghost re-closure */
+    if (ws.piezo.active) {
+        compute_cell_strains_and_rotations_cpu(
+            ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+            ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
+            ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data(),
+            ws.cell_eps_voigt.data(), ws.cell_omega.data());
+        std::string pz_err;
+        if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+            ws.last_error = pz_err;
+            return false;
+        }
+        if (!mpi_active && solve_ghost_if_needed && ws.n_ghost > 0u &&
+            (!ws.has_any_kv || ws.bdf2_valid_steps == 0u) && cpu_hpc_piezo_has_nonzero_shear(ws)) {
+            std::vector<double> prev_g(ws.n_ghost, 0.0);
+            for (int iter = 0; iter < 16; ++iter) {
+                prev_g = local_ghost;
+                if (!solve_boundary_ghost_closure_cpu(
+                        ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                        nullptr, nullptr, nullptr,
+                        m_mech, 0.0, false, false, false, 0.0, false, true,
+                        !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(),
+                        local_ghost, nullptr, ws.piezo.cell_sigma_piezo.data())) {
+                    return false;
+                }
+                double max_dg = 0.0, max_g = 0.0;
+                for (uint32_t g = 0; g < ws.n_ghost; ++g) {
+                    max_dg = std::max(max_dg, std::fabs(local_ghost[g] - prev_g[g]));
+                    max_g = std::max(max_g, std::fabs(local_ghost[g]));
+                }
+                compute_edge_kinematics_cpu(ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                                            local_ghost.data(), false, ep_ptrs, om_ptrs);
+                compute_cell_strains_and_rotations_cpu(
+                    ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                    ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
+                    ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data(),
+                    ws.cell_eps_voigt.data(), ws.cell_omega.data());
+                if (!cpu_hpc_piezo_solve_for_strain(ws, ws.cell_eps_voigt.data(), time_s, false, pz_err)) {
+                    ws.last_error = pz_err;
+                    return false;
+                }
+                if (max_dg <= 1.0e-14 * (max_g + 1.0e-15)) break;
+            }
+        }
+    }
     if (ws.has_any_kv) {
         for (uint32_t g = 0; g < ws.n_ghost; ++g) {
             ws.ghost_g_edot[g] = ws.bdf2_valid_steps && ws.bdf2_last_dt > 0.0
@@ -5333,6 +5561,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
             if (mat.has_kv) viscous_edge_shear[2] += 0.5 * ws.edges[kEdgeXy][xy_ids[k]].eta_eff * ws.edge_edot[kEdgeXy][xy_ids[k]];
         }
 
+        const double *piezo_sig_ptr = ws.piezo.active ? ws.piezo.cell_sigma_piezo.data() : nullptr;
         double e_v[6] = {exx, eyy, ezz, 2.0 * eps_yz, 2.0 * eps_xz, 2.0 * eps_xy};
         if (ws.plane_stress_2d) {
             double sig_mel_tmp[6]{};
@@ -5343,6 +5572,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
             for (int i = 0; i < 3; ++i) {
                 double s = -sig_mel_tmp[oo_idx[i]];
                 if (cell_drv_ptr) s -= cell_drv_ptr[6u * c + oo_idx[i]];
+                if (piezo_sig_ptr) s -= piezo_sig_ptr[6u * c + oo_idx[i]];
                 if (static_stress) s -= static_stress[6u * c + oo_idx[i]];
                 for (int j = 0; j < 3; ++j) s -= mat.ps2d_c_io[j][i] * e_in[j];
                 rhs[i] = s;
@@ -5393,6 +5623,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
         for (int i = 0; i < 6; ++i) {
             double s = sig_mel[i] +
                        (cell_drv_ptr ? cell_drv_ptr[6u * c + i] : 0.0) +
+                       (piezo_sig_ptr ? piezo_sig_ptr[6u * c + i] : 0.0) +
                        (static_stress ? static_stress[6u * c + i] : 0.0);
             if (use_mixed_recon && i < 3) {
                 for (int j = 0; j < 3; ++j) s += mat.c_red_voigt[i][j] * e_v[j];
@@ -5514,6 +5745,10 @@ bool cpu_hpc_eval_h_mel_and_energies(
         ws.last_max_strain = loc_max_e;
     }
 
+    if (ws.piezo.active) {
+        ws.piezo.last_h_piezo_j = ws.last_e_el + ws.piezo.last_e_coup_j - ws.piezo.last_e_elec_j;
+    }
+
     /* Keep ws.edge_sigma_rot synchronized with ws.cell_mel_rot for both 1-rank and MPI SIGMA_ROT readback! */
     if (has_any_rot_stress) {
         for (uint8_t fam = 0; fam < 3u; ++fam) {
@@ -5584,7 +5819,9 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
         field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT || field_id == FULLMAG_FDM_MECH_FIELD_SIGMA_ROT ||
         field_id == FULLMAG_FDM_MECH_FIELD_H_MEL ||
         field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT ||
-        field_id == FULLMAG_FDM_MECH_FIELD_SIGMA_EDH) comps = 3u;
+        field_id == FULLMAG_FDM_MECH_FIELD_SIGMA_EDH ||
+        field_id == FULLMAG_FDM_MECH_FIELD_E_FIELD ||
+        field_id == FULLMAG_FDM_MECH_FIELD_D_FIELD) comps = 3u;
     else if (field_id == FULLMAG_FDM_MECH_FIELD_EPS || field_id == FULLMAG_FDM_MECH_FIELD_SIGMA) comps = 6u;
     if (out_len != static_cast<uint64_t>(comps) * nc) return false;
 
@@ -5700,6 +5937,24 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
                            ws.cell_sigma_voigt[6u * c + 1u] +
                            ws.cell_sigma_voigt[6u * c + 2u]) / 3.0;
             }
+        } else if (field_id == FULLMAG_FDM_MECH_FIELD_PHI_E) {
+            dst[c] = (ws.piezo.active && ws.piezo.cell_phi_e.size() == nc) ? ws.piezo.cell_phi_e[c] : 0.0;
+        } else if (field_id == FULLMAG_FDM_MECH_FIELD_E_FIELD) {
+            if (ws.piezo.active && ws.piezo.cell_e_field.size() == 3u * nc) {
+                dst[3u * c + 0u] = ws.piezo.cell_e_field[3u * c + 0u];
+                dst[3u * c + 1u] = ws.piezo.cell_e_field[3u * c + 1u];
+                dst[3u * c + 2u] = ws.piezo.cell_e_field[3u * c + 2u];
+            } else {
+                dst[3u * c + 0u] = dst[3u * c + 1u] = dst[3u * c + 2u] = 0.0;
+            }
+        } else if (field_id == FULLMAG_FDM_MECH_FIELD_D_FIELD) {
+            if (ws.piezo.active && ws.piezo.cell_d_field.size() == 3u * nc) {
+                dst[3u * c + 0u] = ws.piezo.cell_d_field[3u * c + 0u];
+                dst[3u * c + 1u] = ws.piezo.cell_d_field[3u * c + 1u];
+                dst[3u * c + 2u] = ws.piezo.cell_d_field[3u * c + 2u];
+            } else {
+                dst[3u * c + 0u] = dst[3u * c + 1u] = dst[3u * c + 2u] = 0.0;
+            }
         }
     }
 
@@ -5733,6 +5988,18 @@ void cpu_hpc_snapshot_save(const CpuHpcWorkspace &ws, CpuMechanicalSnapshot &sna
     snap.cell_sigma_edh = ws.cell_sigma_edh;
     snap.cell_pressure = ws.cell_pressure;
     snap.cell_pressure_valid = ws.cell_pressure_valid;
+    if (ws.piezo.active) {
+        snap.piezo_phi_dofs = ws.piezo.phi_dofs;
+        snap.piezo_cell_phi_e = ws.piezo.cell_phi_e;
+        snap.piezo_cell_e_field = ws.piezo.cell_e_field;
+        snap.piezo_cell_d_field = ws.piezo.cell_d_field;
+        snap.piezo_cell_sigma = ws.piezo.cell_sigma_piezo;
+        snap.piezo_last_e_elec_j = ws.piezo.last_e_elec_j;
+        snap.piezo_last_e_coup_j = ws.piezo.last_e_coup_j;
+        snap.piezo_last_h_piezo_j = ws.piezo.last_h_piezo_j;
+        snap.piezo_last_gauss_res = ws.piezo.last_gauss_residual_norm;
+        snap.piezo_last_max_abs_phi_e_v = ws.piezo.last_max_abs_phi_e_v;
+    }
 }
 
 void cpu_hpc_snapshot_restore(CpuHpcWorkspace &ws, const CpuMechanicalSnapshot &snap) {
@@ -5757,6 +6024,18 @@ void cpu_hpc_snapshot_restore(CpuHpcWorkspace &ws, const CpuMechanicalSnapshot &
     ws.cell_sigma_edh = snap.cell_sigma_edh;
     ws.cell_pressure = snap.cell_pressure;
     ws.cell_pressure_valid = snap.cell_pressure_valid;
+    if (ws.piezo.active && !snap.piezo_phi_dofs.empty()) {
+        ws.piezo.phi_dofs = snap.piezo_phi_dofs;
+        ws.piezo.cell_phi_e = snap.piezo_cell_phi_e;
+        ws.piezo.cell_e_field = snap.piezo_cell_e_field;
+        ws.piezo.cell_d_field = snap.piezo_cell_d_field;
+        ws.piezo.cell_sigma_piezo = snap.piezo_cell_sigma;
+        ws.piezo.last_e_elec_j = snap.piezo_last_e_elec_j;
+        ws.piezo.last_e_coup_j = snap.piezo_last_e_coup_j;
+        ws.piezo.last_h_piezo_j = snap.piezo_last_h_piezo_j;
+        ws.piezo.last_gauss_residual_norm = snap.piezo_last_gauss_res;
+        ws.piezo.last_max_abs_phi_e_v = snap.piezo_last_max_abs_phi_e_v;
+    }
 }
 
 std::string cpu_hpc_format_runtime_info_json(const CpuHpcWorkspace &ws) {
