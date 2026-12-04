@@ -1496,7 +1496,9 @@ fn pack_piezo_time_envelope(
     let Some(env) = env_ir else {
         return Ok((0, 0, 0, 0, [0.0; 4]));
     };
-    use crate::time_envelope::{compile_time_envelope, CompiledTimeEnvelope};
+    use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
+        compile_time_envelope, CompiledTimeEnvelope,
+    };
     let compiled = compile_time_envelope(env).map_err(|err| RunError {
         message: format!("FEM piezoelectric electric BC time envelope compile failed: {err}"),
     })?;
