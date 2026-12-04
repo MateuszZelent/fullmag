@@ -398,7 +398,7 @@ function compositeAnnotations(
   width: number,
   height: number,
 ): void {
-  const root = canvas.closest<HTMLElement>(".fm-viewport-3d");
+  const root = canvas.closest<HTMLElement>(".fm-viewport-3d, [data-live-viewport3d-engine='true']");
   const view = canvas.ownerDocument.defaultView;
   if (!root || !view) throw fail("the viewport DOM is unavailable for annotation export.");
   const rootRect = root.getBoundingClientRect();
@@ -474,6 +474,31 @@ function compositeAnnotations(
       }
     }
     context.restore();
+  }
+
+  const standaloneHud = root.querySelector<HTMLElement>("[data-standalone-viewport-3d-hud]");
+  if (standaloneHud && isVisible(standaloneHud, view)) {
+    for (const badge of standaloneHud.querySelectorAll<HTMLElement>("[data-standalone-viewport-3d-badge]")) {
+      if (!isVisible(badge, view) || !elementText(badge)) continue;
+      const rect = canvasRectForElement(badge, canvasRect, scaleX, scaleY);
+      drawSurface(context, badge, rect, view.getComputedStyle(badge));
+      drawText(context, badge, canvasRect, scaleX, scaleY);
+    }
+    const standaloneLegend = standaloneHud.querySelector<HTMLElement>("[data-standalone-viewport-3d-legend]");
+    if (standaloneLegend && isVisible(standaloneLegend, view)) {
+      const legendRect = canvasRectForElement(standaloneLegend, canvasRect, scaleX, scaleY);
+      drawSurface(context, standaloneLegend, legendRect, view.getComputedStyle(standaloneLegend));
+      for (const child of standaloneLegend.querySelectorAll<HTMLElement>(
+        ":scope > [data-export-annotation-text], :scope > [data-export-annotation-ramp]",
+      )) {
+        if (!isVisible(child, view)) continue;
+        if (child.hasAttribute("data-export-annotation-ramp")) {
+          drawRamp(context, child, canvasRect, scaleX, scaleY);
+        } else {
+          drawText(context, child, canvasRect, scaleX, scaleY);
+        }
+      }
+    }
   }
 }
 

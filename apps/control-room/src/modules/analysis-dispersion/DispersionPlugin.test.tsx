@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
+import { dispersionAnalysisPlugin } from "./dispersionAnalysisPlugin";
+
 import {
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
@@ -362,5 +364,20 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       expect(pyF0).toBeCloseTo(tsF0, 3);
       expect(pyFEnd).toBeCloseTo(tsFEnd, 2);
     }
+  });
+
+  it("exposes 3D and PNG export commands and store dialog state", () => {
+    const modStore = createDispersionModuleStore();
+    expect(modStore.get().exportDialog).toBeNull();
+    modStore.openExportDialog("3d", "3d");
+    expect(modStore.get().exportDialog).toEqual({ target: "3d", mode: "3d" });
+    modStore.openExportDialog("ifc-2d", "png");
+    expect(modStore.get().exportDialog).toEqual({ target: "ifc-2d", mode: "png" });
+    modStore.closeExportDialog();
+    expect(modStore.get().exportDialog).toBeNull();
+
+    const commandIds = (dispersionAnalysisPlugin.commands ?? []).map((c) => c.id);
+    expect(commandIds).toContain("analysis.dispersion.export-png");
+    expect(commandIds).toContain("analysis.dispersion.export-3d");
   });
 });
