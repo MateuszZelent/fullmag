@@ -19,6 +19,7 @@ import {
   MODEL_SCRIPT_RESTORE_PATH,
   MODEL_SCRIPT_SAVE_PATH,
   MODEL_STUDY_PATH,
+  MODEL_SYNCS_PATH,
   MODEL_TRANSACTIONS_PATH,
   PLATFORM_DSL_SCHEMA_PATH,
   SESSIONS_PATH,
@@ -48,6 +49,7 @@ import {
   invokeScriptKeepBuffer,
   invokeScriptReloadFromDisk,
   invokeScriptSaveToDisk,
+  invokeScriptSyncUnpatched,
 } from "./scriptEditorHostActions";
 import {
   resolveSyncedAppliedScriptSource,
@@ -275,6 +277,22 @@ function createBridgeHarness(options?: {
         revision: currentSceneRev,
         scene_revision: currentSceneRev,
         objects: [{ id: "mag_1", name: "Free Layer" }],
+      });
+    }
+
+    if (url.pathname === MODEL_SYNCS_PATH && method === "POST") {
+      currentScriptSource =
+        'import fullmag as fm\nstudy = fm.study("synced")\nstudy.engine("fdm")\nstudy.device("auto", precision="double")\n';
+      currentScriptRev += 1;
+      return jsonResponse({
+        script_path: currentScriptPath,
+        written: true,
+        bytes_written: currentScriptSource.length,
+        written_to: "script",
+        source_script_modified: true,
+        source: currentScriptSource,
+        scene_revision: currentSceneRev,
+        fidelity: "not_checked",
       });
     }
 
@@ -1772,5 +1790,65 @@ describe("ScriptAuthoringSessionBridge live wiring (Plan D)", () => {
     expect(undoRes.message).toContain("Re-apply");
     expect(authoringHistory.getSnapshot().pending).toBe(false);
     expect(authoringHistory.canUndo()).toBe(true);
+  });
+
+  it("regenerates generated scratch scripts via POST /model/syncs on Sync instead of blindly applying a stale rev-1 buffer, and refuses stale apply on untouched user_file", async () => {
+    // 1. Generated scratch session in SCENE_AHEAD_UNPATCHED with untouched buffer:
+    //    `invokeScriptSyncUnpatched()` must call POST /model/syncs (NOT POST /model/script/apply!)
+    const gen = createBridgeHarness({
+      origin: "generated",
+      initialSource: 'import fullmag as fm\nstudy = fm.study("empty")\n',
+      patchCommitMode: "unpatchable",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "generated scratch hydration",
+    );
+    act(() => {
+      gen.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().syncState === "SCENE_AHEAD_UNPATCHED",
+      "generated scratch SCENE_AHEAD_UNPATCHED",
+    );
+
+    const syncRes = await act(async () => invokeScriptSyncUnpatched());
+    expect(syncRes.status).toBe("completed");
+    expect(gen.calls.filter((c) => c.path === MODEL_SYNCS_PATH)).toHaveLength(1);
+    expect(gen.calls.filter((c) => c.path === MODEL_SCRIPT_APPLY_PATH)).toHaveLength(0);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("IN_SYNC");
+    expect(scriptEditorStore.getSnapshot().bufferSource).toContain('study.device("auto", precision="double")');
+
+    // Clean unmount before testing user_file
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+
+    // 2. Untouched user_file in SCENE_AHEAD_UNPATCHED:
+    //    `invokeScriptSyncUnpatched()` must NOT call POST /model/script/apply (would wipe UI edits!)
+    const user = createBridgeHarness({
+      origin: "user_file",
+      patchCommitMode: "unpatchable",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "user_file hydration",
+    );
+    act(() => {
+      user.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().syncState === "SCENE_AHEAD_UNPATCHED",
+      "user_file SCENE_AHEAD_UNPATCHED",
+    );
+
+    const userSyncRes = await act(async () => invokeScriptSyncUnpatched());
+    expect(userSyncRes.status).toBe("cancelled");
+    expect(user.calls.filter((c) => c.path === MODEL_SCRIPT_APPLY_PATH)).toHaveLength(0);
+    expect(user.calls.filter((c) => c.path === MODEL_SYNCS_PATH)).toHaveLength(0);
   });
 });
