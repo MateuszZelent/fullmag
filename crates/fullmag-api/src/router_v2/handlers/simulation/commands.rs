@@ -100,9 +100,18 @@ async fn submit_structured_command_impl_with_context(
     } else {
         headers
     };
-    let result = submit_new_structured_command(
-        Arc::clone(&state), command_headers, req, context, request_key, durable_request.as_ref(),
-    ).await;
+    // Dispatch can suspend in several large preparation paths. Keep its
+    // future out of the submission task's inline state so their polling
+    // frames do not exhaust the Tokio worker stack.
+    let result = Box::pin(submit_new_structured_command(
+        Arc::clone(&state),
+        command_headers,
+        req,
+        context,
+        request_key,
+        durable_request.as_ref(),
+    ))
+    .await;
     if let (Err(error), Some(request), Some(context)) = (&result, &durable_request, context) {
         // The durable commit or release can succeed before the journal or
         // realtime publication fails. Read the exact receipt under the same
@@ -278,14 +287,15 @@ async fn submit_new_structured_command(
             // hold the session transition across that bounded wait; the
             // preparation helper fences each receipt attempt independently.
             drop(transition_guard);
-            let preparation_result =
+            let preparation_result = Box::pin(
                 crate::live_scene_preparation::publish_accepted_frontier_preparation(
                     &state,
                     &accepted_context,
                     &command_kind,
                     Some(&command.command_id),
-                )
-                .await;
+                ),
+            )
+            .await;
             if let Err(error) = preparation_result {
                 let _transition = state.current_live_session_transition.lock().await;
                 let completion = if error.code.as_deref()
@@ -388,7 +398,7 @@ async fn submit_new_structured_command(
         if matches!(command.kind.as_str(), "run" | "relax" | "solve" | "resume") {
             let receipt = durable_request.map(|request| request.receipt(command.command_id.clone()));
             let request_key = receipt.as_ref().map(|receipt| receipt.key_sha256.clone()).or(request_key);
-            let (accepted_result, _transition_guard, has_preparation_reservation) =
+            let (accepted_result, _transition_guard, has_preparation_reservation) = Box::pin(
                 crate::live_accepted_execution::submit_live_command_with_owned_transition(
                     &state,
                     &command,
@@ -397,8 +407,9 @@ async fn submit_new_structured_command(
                     receipt,
                     headers,
                     transition_guard,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             if let Some((accepted, admission_snapshot)) = accepted_result {
                 command.execution_binding = Some(CommandExecutionBinding {
                     requested_target: command.target.take(),
@@ -4755,6 +4766,26 @@ mod tests {
     use crate::schemas::diagnostics::SolverProfileCommandConfig;
     use crate::session::default_current_live_state;
     use crate::types::CurrentLiveSnapshotRequest;
+
+    #[test]
+    fn live_command_submission_does_not_embed_mesh_preparation_future() {
+        let headers = HeaderMap::new();
+        let request = StructuredCommandRequest::FdmGridRefresh {
+            intent: RuntimeCommandIntent::default(),
+            mesh_options: None,
+        };
+        let submission = submit_structured_command_impl_with_context(
+            crate::router_v2::tests::test_app_state(),
+            &headers,
+            request,
+            None,
+        );
+        let size = std::mem::size_of_val(&submission);
+        assert!(
+            size <= 64 * 1024,
+            "inline live command future is {size} bytes"
+        );
+    }
 
     #[test]
     fn identity_geometry_transform_preserves_region_target_name() {

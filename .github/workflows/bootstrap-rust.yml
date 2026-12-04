@@ -608,6 +608,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::resolved_spatial_field::tests::fdm_legacy_aliases_resolve_to_one_canonical_magnetic_object -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::patch_object_insert_emits_custom_region_name -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::tests::accepted_compute_preparation_releases_transition_and_rejects_competing_scene_edit -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::simulation::commands::tests::live_command_submission_does_not_embed_mesh_preparation_future -- --exact
 
       - name: Run typed compute resource authoring bridge regressions
         env:
