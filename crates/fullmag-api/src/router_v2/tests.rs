@@ -198,6 +198,8 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         antenna_spectrum_requests: Vec::new(),
         elasticity_modules: Vec::new(),
         magnetoelastic_modules: Vec::new(),
+        piezoelectric_modules: Vec::new(),
+        electric_bcs: Vec::new(),
         excitation_analysis: None,
     };
     fullmag_authoring::scene_document_from_script_builder(&builder)

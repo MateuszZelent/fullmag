@@ -141,6 +141,7 @@ from fullmag.model.mechanics import (
     CrystalOrientation,
     ElasticMaterial,
     Elasticity,
+    ElectricBoundary,
     EquilibriumMechanicalState,
     HarmonicSurfaceTraction,
     IdtSurfaceTraction,
@@ -151,7 +152,10 @@ from fullmag.model.mechanics import (
     MechanicalBoundaryCondition,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
+    ObjectPiezoelectricModule,
     PicosecondLaserStrain,
+    PiezoelectricMaterial,
+    Piezoelectricity,
     RayleighDamping,
     coupling_to_catalog_properties,
     elasticity_to_catalog_properties,
@@ -749,6 +753,149 @@ class MechanicalBoundaryHandle:
         return bc
 
 
+class ElectricBoundaryHandle:
+    """Object-scoped quasi-electrostatic / piezoelectric boundary authoring facade."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "MagnetHandle | SolidHandle") -> None:
+        self._owner = owner
+
+    def _owner_object_id(self) -> str:
+        oid = getattr(self._owner, "_object_id", None)
+        return oid if oid is not None else self._owner._name
+
+    def _qualify_surface(self, face: str) -> str:
+        cleaned = require_non_empty(str(face), "face").strip()
+        if ":" in cleaned:
+            return cleaned
+        return f"{self._owner_object_id()}:{cleaned}"
+
+    def _normalize_faces(self, faces: Sequence[str] | str) -> tuple[str, ...]:
+        raw = (faces,) if isinstance(faces, str) else tuple(faces)
+        if not raw:
+            raise ValueError("faces must contain at least one boundary surface name")
+        return tuple(self._qualify_surface(face) for face in raw)
+
+    def _append(self, bcs: Sequence[ElectricBoundary]) -> list[ElectricBoundary]:
+        self._owner._assert_active_context()
+        result = list(bcs)
+        _state._electric_bcs.extend(result)
+        return result
+
+    def grounded(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Ground one or more faces (short-circuit ``phi_e = 0``)."""
+        return self._append(
+            [ElectricBoundary.grounded(surface) for surface in self._normalize_faces(faces)]
+        )
+
+    def short_circuit(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Alias for ``grounded(faces)`` (short-circuit ``phi_e = 0``)."""
+        return self.grounded(faces)
+
+    def open_circuit(self, faces: Sequence[str] | str) -> list[ElectricBoundary]:
+        """Set electrically open-circuit insulating boundary (``D · n = 0``)."""
+        return self._append(
+            [ElectricBoundary.open_circuit(surface) for surface in self._normalize_faces(faces)]
+        )
+
+    def dirichlet(
+        self,
+        faces: Sequence[str] | str,
+        *,
+        voltage_v: float | None = None,
+        voltage: float | None = None,
+        phi_e: float | None = None,
+        voltage_phasor_v: Sequence[float] | None = None,
+        envelope: TimeEnvelope | None = None,
+    ) -> list[ElectricBoundary]:
+        """Apply a prescribed Dirichlet potential ``phi_e = V(t)`` on one or more faces."""
+        return self._append(
+            [
+                ElectricBoundary.dirichlet(
+                    surface,
+                    voltage_v=voltage_v,
+                    voltage=voltage,
+                    phi_e=phi_e,
+                    voltage_phasor_v=voltage_phasor_v,
+                    envelope=envelope,
+                )
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def voltage(
+        self,
+        faces: Sequence[str] | str,
+        voltage_v: float,
+        *,
+        voltage_phasor_v: Sequence[float] | None = None,
+        envelope: TimeEnvelope | None = None,
+    ) -> list[ElectricBoundary]:
+        """Shorthand for ``dirichlet(faces, voltage_v=...)``."""
+        return self.dirichlet(
+            faces,
+            voltage_v=voltage_v,
+            voltage_phasor_v=voltage_phasor_v,
+            envelope=envelope,
+        )
+
+    def floating_electrode(
+        self,
+        face: str,
+        *,
+        electrode_id: str,
+        total_charge_c: float = 0.0,
+    ) -> ElectricBoundary:
+        """Attach a floating equipotential electrode with prescribed free charge ``Q_0`` [C]."""
+        bc = ElectricBoundary.floating_electrode(
+            self._qualify_surface(face),
+            electrode_id=electrode_id,
+            total_charge_c=total_charge_c,
+        )
+        self._append([bc])
+        return bc
+
+    def idt_voltage(
+        self,
+        *,
+        drive_id: str,
+        surface: str,
+        center_m: Sequence[float],
+        direction: Sequence[float],
+        pitch_m: float,
+        finger_pairs: int,
+        aperture_m: float,
+        voltage_amplitude_v: float,
+        frequency_hz: float,
+        metallization_ratio: float = 0.5,
+        voltage_phasor_v: Sequence[float] | None = None,
+        phase_rad: float = 0.0,
+        bipolar: bool = True,
+        envelope: TimeEnvelope | None = None,
+    ) -> ElectricBoundary:
+        """Attach an alternating-finger IDT electrode voltage drive to this object."""
+        bc = ElectricBoundary.idt_voltage(
+            drive_id=drive_id,
+            object_id=self._owner_object_id(),
+            surface=self._qualify_surface(surface),
+            center_m=center_m,
+            direction=direction,
+            pitch_m=pitch_m,
+            finger_pairs=finger_pairs,
+            metallization_ratio=metallization_ratio,
+            aperture_m=aperture_m,
+            voltage_amplitude_v=voltage_amplitude_v,
+            voltage_phasor_v=voltage_phasor_v,
+            frequency_hz=frequency_hz,
+            phase_rad=phase_rad,
+            bipolar=bipolar,
+            envelope=envelope,
+        )
+        self._append([bc])
+        return bc
+
+
 class SolidHandle:
     """Handle for a non-magnetic elastic solid domain (``Omega_NM``).
 
@@ -756,7 +903,7 @@ class SolidHandle:
     and ``.mesh``, and strictly rejects magnetic and magnetoelastic assignments.
     """
 
-    _PUBLIC_ATTRIBUTES = frozenset({"mesh", "mechanical_bc"})
+    _PUBLIC_ATTRIBUTES = frozenset({"mesh", "mechanical_bc", "electric_bc"})
     _FORBIDDEN_MAGNETIC_ATTRIBUTES = frozenset({
         "magnetoelastic",
         "Ms",
@@ -792,10 +939,12 @@ class SolidHandle:
         object.__setattr__(self, "_geometry_name", geometry_name)
         object.__setattr__(self, "_mesh_owner", mesh_owner)
         object.__setattr__(self, "_elasticity", None)
+        object.__setattr__(self, "_piezoelectricity", None)
         object.__setattr__(self, "_material", None)
         object.__setattr__(self, "_material_version", None)
         object.__setattr__(self, "mesh", mesh_owner.mesh)
         object.__setattr__(self, "mechanical_bc", MechanicalBoundaryHandle(self))
+        object.__setattr__(self, "electric_bc", ElectricBoundaryHandle(self))
 
     def _assert_active_context(self) -> None:
         if _state.current() is not self._owner_state:
@@ -849,19 +998,41 @@ class SolidHandle:
         object.__setattr__(self, "_elasticity", value)
 
     @property
-    def material(self) -> ElasticMaterial | PublishedMaterialVersion | None:
-        """Return the elastic material or published elastic_solid version assigned to this solid."""
+    def piezoelectricity(self) -> Piezoelectricity | None:
+        """Return the piezoelectric constitutive specification attached to this solid."""
+        self._assert_active_context()
+        return self._piezoelectricity
+
+    @piezoelectricity.setter
+    def piezoelectricity(self, value: Piezoelectricity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Piezoelectricity):
+            raise TypeError("solid.piezoelectricity must be a Piezoelectricity instance or None")
+        object.__setattr__(self, "_piezoelectricity", value)
+
+    @property
+    def material(self) -> ElasticMaterial | PiezoelectricMaterial | PublishedMaterialVersion | None:
+        """Return the elastic/piezoelectric material or published elastic_solid version assigned to this solid."""
         self._assert_active_context()
         if self._material_version is not None:
             return self._material_version
         return self._material
 
     @material.setter
-    def material(self, value: ElasticMaterial | PublishedMaterialVersion | None) -> None:
+    def material(
+        self,
+        value: ElasticMaterial | PiezoelectricMaterial | PublishedMaterialVersion | None,
+    ) -> None:
         self._assert_active_context()
         if value is None:
             object.__setattr__(self, "_material", None)
             object.__setattr__(self, "_material_version", None)
+            return
+        if isinstance(value, PiezoelectricMaterial):
+            object.__setattr__(self, "_material", value)
+            object.__setattr__(self, "_material_version", None)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            object.__setattr__(self, "_piezoelectricity", value.to_piezoelectricity())
             return
         if isinstance(value, ElasticMaterial):
             object.__setattr__(self, "_material", value)
@@ -881,10 +1052,10 @@ class SolidHandle:
         if isinstance(value, (Material, MagnetoelasticMaterial)):
             raise TypeError(
                 f"Cannot assign {type(value).__name__} to SolidHandle '{self._name}'; "
-                "only ElasticMaterial or an elastic_solid PublishedMaterialVersion is allowed on a solid"
+                "only ElasticMaterial, PiezoelectricMaterial, or an elastic_solid PublishedMaterialVersion is allowed on a solid"
             )
         raise TypeError(
-            "solid.material must be an ElasticMaterial, an elastic_solid PublishedMaterialVersion, or None"
+            "solid.material must be an ElasticMaterial, PiezoelectricMaterial, an elastic_solid PublishedMaterialVersion, or None"
         )
 
     def __repr__(self) -> str:
@@ -1057,7 +1228,7 @@ class MagnetHandle:
         "region_name", "Ms", "Aex", "Ku1", "Ku2", "anisU",
         "Kc1", "Kc2", "Kc3", "anisC1", "anisC2",
         "dmi_interface_normal",
-        "mesh", "regions", "mechanical_bc",
+        "mesh", "regions", "mechanical_bc", "electric_bc",
     })
 
     def __init__(
@@ -1111,7 +1282,9 @@ class MagnetHandle:
         self.regions = RegionRegistry(self)
         self._elasticity: Elasticity | None = None
         self._magnetoelastic: MagnetoelasticCoupling | None = None
+        self._piezoelectricity: Piezoelectricity | None = None
         self.mechanical_bc = MechanicalBoundaryHandle(self)
+        self.electric_bc = ElectricBoundaryHandle(self)
 
     def __setattr__(self, name: str, value: object) -> None:
         """Fence public mutations to the context that created this handle."""
@@ -1167,6 +1340,19 @@ class MagnetHandle:
                 "magnet.magnetoelastic must be a MagnetoelasticCoupling instance or None"
             )
         self._magnetoelastic = value
+
+    @property
+    def piezoelectricity(self) -> Piezoelectricity | None:
+        """Return the piezoelectric constitutive specification attached to this magnet."""
+        self._assert_active_context()
+        return self._piezoelectricity
+
+    @piezoelectricity.setter
+    def piezoelectricity(self, value: Piezoelectricity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Piezoelectricity):
+            raise TypeError("magnet.piezoelectricity must be a Piezoelectricity instance or None")
+        self._piezoelectricity = value
 
     @property
     def add_simpleantenna(self) -> "ScopedSimpleAntennaFactory":
@@ -3323,6 +3509,7 @@ class _WorldState:
     _auxiliary_geometry_object_ids: dict[str, str] = field(default_factory=dict)
     _acoustic_drives: list[AcousticDrive] = field(default_factory=list)
     _mechanical_bcs: list[MechanicalBoundaryCondition] = field(default_factory=list)
+    _electric_bcs: list[ElectricBoundary] = field(default_factory=list)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
     _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
     _interfacial_anisotropies: list[InterfacialAnisotropy] = field(default_factory=list)
@@ -5093,15 +5280,23 @@ def _attach_stage_autosave(
             "omega_rot",
             "pressure",
             "omega_lat_dot",
+            "phi_e",
+            "e_field",
+            "d_field",
         }
         _allowed_scalars = {
             "E_el",
             "E_kin_el",
+            "E_elec",
+            "H_piezo",
             "E_total",
             "e_el",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
             "elastic_residual_norm",
+            "gauss_residual_norm",
             "time",
             "t",
             "step",
@@ -8177,6 +8372,13 @@ class StudyBuilder:
         if not isinstance(bc, MechanicalBoundaryCondition):
             raise TypeError("bc must be a MechanicalBoundaryCondition instance")
         _state._mechanical_bcs.append(bc)
+        return bc
+
+    def add_electric_bc(self, bc: ElectricBoundary) -> ElectricBoundary:
+        """Append a pre-built ElectricBoundary (e.g., electrode, grounded, open_circuit, IDT voltage)."""
+        if not isinstance(bc, ElectricBoundary):
+            raise TypeError("bc must be an ElectricBoundary instance")
+        _state._electric_bcs.append(bc)
         return bc
 
     def to_problem(self, *, stage_index: int | None = None) -> Problem:
@@ -12006,6 +12208,28 @@ def _build_problem(
                 )
             )
 
+    piezoelectric_modules: list[ObjectPiezoelectricModule] = []
+    for handle in s._magnets:
+        if handle._piezoelectricity is not None:
+            oid = handle._object_id if handle._object_id is not None else handle._name
+            piezoelectric_modules.append(
+                ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=handle._piezoelectricity,
+                )
+            )
+    for solid_handle in s._solids:
+        if solid_handle._piezoelectricity is not None:
+            oid = solid_handle._object_id
+            piezoelectric_modules.append(
+                ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=solid_handle._piezoelectricity,
+                )
+            )
+
     problem = Problem(
         name=s._name,
         magnets=magnets,
@@ -12041,6 +12265,8 @@ def _build_problem(
         mechanical_bcs=tuple(s._mechanical_bcs),
         elasticity_modules=tuple(elasticity_modules),
         magnetoelastic_modules=tuple(magnetoelastic_modules),
+        piezoelectric_modules=tuple(piezoelectric_modules),
+        electric_bcs=tuple(s._electric_bcs),
         acoustic_drives=tuple(s._acoustic_drives),
         magnetization_constraints=tuple(s._magnetization_constraints),
         pbc=s._pbc,

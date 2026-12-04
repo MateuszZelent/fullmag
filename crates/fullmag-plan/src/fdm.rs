@@ -2656,7 +2656,11 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        crate::validate::MechanicalOutputMode::Bidirectional,
+        if !problem.piezoelectric_modules.is_empty() {
+            crate::validate::MechanicalOutputMode::BidirectionalPiezoelectric
+        } else {
+            crate::validate::MechanicalOutputMode::Bidirectional
+        },
         false,
         false,
         false,
@@ -6475,6 +6479,8 @@ fn build_base_fdm_for_coupled_spectral(
     if !is_elastic_only {
         proxy.elasticity_modules.clear();
         proxy.magnetoelastic_modules.clear();
+        proxy.piezoelectric_modules.clear();
+        proxy.electric_bcs.clear();
         proxy.acoustic_drives.clear();
     }
     proxy.physics_graph = None;

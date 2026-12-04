@@ -2986,7 +2986,7 @@ inline void fullmag_fdm_commit_operator_residency(Context &ctx) {
     std::lock_guard<std::mutex> lock(state.accounting_mutex);
     const uint64_t required = fullmag_fdm_required_operator_mask(ctx);
     state.required_operator_mask |= required;
-    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE; bit <<= 1) {
+    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE; bit <<= 1) {
         if ((required & bit) != 0) {
             state.device_operator_mask |= bit;
             state.host_operator_mask &= ~bit;

@@ -111,6 +111,7 @@ fn make_material_plan(
         include_shape_rotation: false,
         shape_normal: [0.0, 0.0, 1.0],
         include_barnett_gyromagnetic: false,
+        piezoelectric: None,
     }
 }
 
@@ -155,6 +156,10 @@ fn make_base_plan(
         mechanical_dt: None,
         absorbing_layers: Vec::new(),
         use_mixed_up_incompressible: false,
+        has_piezoelectricity: false,
+        electric_bcs: Vec::new(),
+        floating_electrode_count: 0,
+        unpinned_piezo_component_count: 0,
     }
 }
 

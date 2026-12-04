@@ -9340,4 +9340,123 @@ int fullmag_fem_backend_step_mech_only_v1(
     return FULLMAG_FEM_ERR_INVALID;
 }
 
+int fullmag_fem_backend_configure_mechanics_piezo_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo
+) {
+    (void)ext;
+    if (handle == nullptr || desc == nullptr || piezo == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 received null arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+        piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) ||
+        (piezo->electric_bc_count > 0u && piezo->electric_bcs == nullptr) ||
+        (piezo->env_table_len > 0u &&
+         (piezo->env_times_s == nullptr || piezo->env_values == nullptr))) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 null pointer with nonzero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_configure_mechanics_piezo_v1 native FEM piezoelectric solver not yet linked");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_backend_get_mechanics_piezo_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_piezo_telemetry_v1 *out_telemetry
+) {
+    if (handle == nullptr || out_telemetry == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1 received null arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_telemetry->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION ||
+        out_telemetry->struct_size != sizeof(fullmag_fem_mechanics_piezo_telemetry_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    out_telemetry->piezo_active = 0u;
+    out_telemetry->potential_order = 0u;
+    out_telemetry->potential_dofs = 0u;
+    out_telemetry->floating_electrode_dofs = 0u;
+    out_telemetry->e_elec_j = 0.0;
+    out_telemetry->h_piezo_j = 0.0;
+    out_telemetry->gauss_residual_norm = 0.0;
+    out_telemetry->max_abs_phi_e_v = 0.0;
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_capacity,
+    double *out_strain,
+    double *out_stress,
+    uint64_t tensor_capacity
+) {
+    (void)ext;
+    (void)out_max_cudss_pivots;
+    (void)out_branch_ids;
+    (void)branch_id_capacity;
+    (void)out_tracking_omega_ref_rad_s;
+    (void)out_phi_e_re_im;
+    (void)phi_e_capacity;
+    (void)out_strain;
+    (void)out_stress;
+    (void)tensor_capacity;
+    if (desc == nullptr || piezo == nullptr || out == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 received null arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1) ||
+        piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+        piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->backend_handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 missing backend handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) ||
+        (piezo->electric_bc_count > 0u && piezo->electric_bcs == nullptr) ||
+        (piezo->env_table_len > 0u &&
+         (piezo->env_times_s == nullptr || piezo->env_values == nullptr))) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 null pointer with nonzero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    fullmag_fem_set_handle_error(
+        desc->backend_handle,
+        "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 native FEM piezoelectric solver not yet linked");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
 } // extern "C"

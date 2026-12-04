@@ -716,9 +716,15 @@ pub struct StepStats {
     pub e_el: f64,
     #[serde(default, alias = "E_kin_el")]
     pub e_kin_el: f64,
+    #[serde(default, alias = "E_elec")]
+    pub e_elec: f64,
+    #[serde(default, alias = "H_piezo")]
+    pub h_piezo: f64,
     pub e_total: f64,
     #[serde(default)]
     pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub gauss_residual_norm: f64,
     #[serde(default)]
     pub mech_amg_coarse_relax_type: i32,
     #[serde(default)]
@@ -1144,8 +1150,11 @@ impl Default for StepStats {
             e_mel: 0.0,
             e_el: 0.0,
             e_kin_el: 0.0,
+            e_elec: 0.0,
+            h_piezo: 0.0,
             e_total: 0.0,
             elastic_residual_norm: 0.0,
+            gauss_residual_norm: 0.0,
             mech_amg_coarse_relax_type: 0,
             mech_max_pcg_iters: 0,
             mech_dt_refactor_count: 0,
@@ -1971,8 +1980,11 @@ impl StepStats {
             e_mel: self.e_mel,
             e_el: self.e_el,
             e_kin_el: self.e_kin_el,
+            e_elec: self.e_elec,
+            h_piezo: self.h_piezo,
             e_total: self.e_total,
             elastic_residual_norm: self.elastic_residual_norm,
+            gauss_residual_norm: self.gauss_residual_norm,
             max_dm_dt: self.max_dm_dt,
             max_h_eff: self.max_h_eff,
             max_h_demag: self.max_h_demag,
@@ -4823,6 +4835,18 @@ pub struct FemMechanicsV21Telemetry {
     pub max_pressure_residual_rel: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PiezoelectricExecutionTelemetry {
+    pub piezo_active: bool,
+    pub potential_order: u32,
+    pub potential_dofs: u64,
+    pub floating_electrode_dofs: u64,
+    pub e_elec_j: f64,
+    pub h_piezo_j: f64,
+    pub gauss_residual_norm: f64,
+    pub max_abs_phi_e_v: f64,
+}
+
 /// Included in artifact metadata for reproducibility.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionProvenance {
@@ -4882,6 +4906,10 @@ pub struct ExecutionProvenance {
     /// Barnett gyromagnetic coupling, Nanson shape-rotation activation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_mechanics_v21_telemetry: Option<FemMechanicsV21Telemetry>,
+    /// Native FDM/FEM coupled piezoelectricity telemetry (potential DOFs, electrostatic energy,
+    /// electric enthalpy, and Gauss residual norm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piezoelectric_telemetry: Option<PiezoelectricExecutionTelemetry>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.

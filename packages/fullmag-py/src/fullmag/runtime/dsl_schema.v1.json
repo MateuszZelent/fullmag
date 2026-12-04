@@ -9038,16 +9038,40 @@
           "validation": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)"
         },
         {
+          "annotation": "Sequence[ObjectPiezoelectricModule]",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)",
+          "name": "piezoelectric_modules",
+          "problem_ir": "piezoelectric_modules",
+          "required": false,
+          "unit": "mixed",
+          "validation": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)"
+        },
+        {
+          "annotation": "Sequence[ElectricBoundary]",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives",
+          "name": "electric_bcs",
+          "problem_ir": "electric_bcs",
+          "required": false,
+          "unit": "mixed",
+          "validation": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives"
+        },
+        {
           "annotation": "Sequence[NonMagneticSolid]",
           "default": [],
           "default_repr": "()",
           "kind": "positional_or_keyword",
-          "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+          "meaning": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule",
           "name": "solids",
           "problem_ir": "physics_objects",
           "required": false,
           "unit": "mixed",
-          "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule"
+          "validation": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule"
         },
         {
           "annotation": "Sequence[AcousticDrive]",
@@ -16399,6 +16423,28 @@
         "build_fn"
       ]
     },
+    "study.add_electric_bc": {
+      "aliases": [
+        "StudyBuilder.add_electric_bc"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.add_electric_bc",
+      "name": "add_electric_bc",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "ElectricBoundary",
+          "kind": "positional_or_keyword",
+          "name": "bc",
+          "required": true
+        }
+      ],
+      "summary": "Append a pre-built ElectricBoundary (e.g., electrode, grounded, open_circuit, IDT voltage).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.add_mechanical_bc": {
       "aliases": [
         "StudyBuilder.add_mechanical_bc"
@@ -22856,7 +22902,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1732",
+      "description": "Enum choices from fullmag/model/problem.py:1735",
       "id": "BackendTarget",
       "values": [
         "auto",
@@ -22889,7 +22935,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1926",
+      "description": "Enum choices from fullmag/model/problem.py:1929",
       "id": "DeviceTarget",
       "values": [
         "auto",
@@ -22908,7 +22954,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1726",
+      "description": "Enum choices from fullmag/model/problem.py:1729",
       "id": "ExecutionMode",
       "values": [
         "strict",
@@ -22917,7 +22963,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1739",
+      "description": "Enum choices from fullmag/model/problem.py:1742",
       "id": "ExecutionPrecision",
       "values": [
         "single",
@@ -22925,7 +22971,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:247",
+      "description": "Promoted choices from fullmag/world.py:251",
       "id": "FIELD_COMPONENT",
       "values": [
         "x",
@@ -22935,7 +22981,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1744",
+      "description": "Enum choices from fullmag/model/problem.py:1747",
       "id": "FdmPrecisionPolicy",
       "values": [
         "full_double",
@@ -22953,7 +22999,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:244",
+      "description": "Promoted choices from fullmag/world.py:248",
       "id": "GEOMETRY_SCOPE",
       "values": [
         "surface",
@@ -22973,7 +23019,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:424",
+      "description": "Promoted choices from fullmag/model/study.py:430",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "values": [
         "hdf5",
@@ -22982,7 +23028,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:423",
+      "description": "Promoted choices from fullmag/model/study.py:429",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "values": [
         "continuous",
@@ -23366,7 +23412,11 @@
         "e_el",
         "e_mel",
         "e_kin_el",
+        "e_elec",
+        "h_piezo",
         "e_total",
+        "elastic_residual_norm",
+        "gauss_residual_norm",
         "max_dm_dt",
         "max_h_eff",
         "max_h_demag",
@@ -23397,7 +23447,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:235",
+      "description": "Promoted choices from fullmag/world.py:239",
       "id": "SURFACE_COLOR_SOURCE",
       "values": [
         "solid",
@@ -23410,7 +23460,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:246",
+      "description": "Promoted choices from fullmag/world.py:250",
       "id": "VECTOR_COLOR_MODE",
       "values": [
         "orientation",
@@ -23422,7 +23472,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:245",
+      "description": "Promoted choices from fullmag/world.py:249",
       "id": "VECTOR_DOMAIN",
       "values": [
         "auto",
@@ -23432,7 +23482,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:234",
+      "description": "Promoted choices from fullmag/world.py:238",
       "id": "VISUALIZATION_MODE",
       "values": [
         "surface",
@@ -23730,6 +23780,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "03845acd6069f9a2fa0758bfec939f998b66263c1f98758a1b7566f91b06d3a3",
+  "schema_sha256": "acd269eb1219081946acf24af9dd57f3002ad7fc8e4609625f9c250d9dd58545",
   "schema_version": "dsl_schema.v1"
 }

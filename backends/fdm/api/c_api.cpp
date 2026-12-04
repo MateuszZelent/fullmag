@@ -6557,3 +6557,191 @@ int fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
     }
     return FULLMAG_FDM_OK;
 }
+
+namespace {
+
+int validate_piezo_desc_v1(const fullmag_fdm_piezo_desc_v1 *desc) {
+    if (desc == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_piezo_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if (desc->material_count > 0u && desc->materials == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->electric_bc_count > 0u && desc->electric_bcs == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->env_table_len > 0u &&
+        (desc->env_times_s == nullptr || desc->env_values == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int validate_floquet_1d_piezo_desc_v1(
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo)
+{
+    if (piezo == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (piezo->abi_version != FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 ||
+        piezo->struct_size != sizeof(fullmag_fdm_floquet_1d_piezo_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if (piezo->layer_count > 0u && piezo->layers == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+void write_fdm_piezo_err(char *err_buf, uint64_t err_cap, const char *msg) {
+    if (err_buf != nullptr && err_cap > 0u && msg != nullptr) {
+        const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+        std::memcpy(err_buf, msg, n);
+        err_buf[n] = '\0';
+    }
+}
+
+} // namespace
+
+int fullmag_fdm_context_set_piezo_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_piezo_desc_v1 *desc)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_piezo_desc_v1(desc);
+    if (status != FULLMAG_FDM_OK) {
+        return status;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_set_piezo_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const fullmag_fdm_piezo_desc_v1 *desc)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_piezo_desc_v1(desc);
+    if (status != FULLMAG_FDM_OK) {
+        return status;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_backend_get_piezo_scalars_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_piezo_scalars_v1 *out_scalars)
+{
+    if (handle == nullptr || out_scalars == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_scalars->abi_version != FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 ||
+        out_scalars->struct_size != sizeof(fullmag_fdm_piezo_scalars_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    out_scalars->piezo_active = 0u;
+    out_scalars->reserved0 = 0u;
+    out_scalars->e_elec_j = 0.0;
+    out_scalars->h_piezo_j = 0.0;
+    out_scalars->gauss_residual_norm = 0.0;
+    out_scalars->max_abs_phi_e_v = 0.0;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_get_piezo_scalars_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    fullmag_fdm_piezo_scalars_v1 *out_scalars)
+{
+    if (handle == nullptr || out_scalars == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_scalars->abi_version != FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 ||
+        out_scalars->struct_size != sizeof(fullmag_fdm_piezo_scalars_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    out_scalars->piezo_active = 0u;
+    out_scalars->reserved0 = 0u;
+    out_scalars->e_elec_j = 0.0;
+    out_scalars->h_piezo_j = 0.0;
+    out_scalars->gauss_residual_norm = 0.0;
+    out_scalars->max_abs_phi_e_v = 0.0;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_solve_floquet_1d_piezo_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        write_fdm_piezo_err(err_buf, err_cap, "fullmag_fdm_solve_floquet_1d_piezo_v1 null desc/out");
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_floquet_1d_piezo_desc_v1(piezo);
+    if (status != FULLMAG_FDM_OK) {
+        write_fdm_piezo_err(
+            err_buf,
+            err_cap,
+            status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_floquet_1d_piezo_v1 ABI version/size mismatch"
+                : "fullmag_fdm_solve_floquet_1d_piezo_v1 invalid piezo descriptor");
+        return status;
+    }
+    write_fdm_piezo_err(
+        err_buf,
+        err_cap,
+        "fullmag_fdm_solve_floquet_1d_piezo_v1 native FDM piezoelectric solver not yet linked");
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_piezo_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    const fullmag_fdm_piezo_desc_v1 *piezo,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_double_count,
+    double *out_strain,
+    double *out_stress,
+    uint64_t tensor_double_count,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    (void)out_u_cell_re_im;
+    (void)u_double_count;
+    (void)out_phi_e_re_im;
+    (void)phi_e_double_count;
+    (void)out_strain;
+    (void)out_stress;
+    (void)tensor_double_count;
+    if (desc == nullptr || out == nullptr) {
+        write_fdm_piezo_err(
+            err_buf, err_cap, "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1 null desc/out");
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_piezo_desc_v1(piezo);
+    if (status != FULLMAG_FDM_OK) {
+        write_fdm_piezo_err(
+            err_buf,
+            err_cap,
+            status == FULLMAG_FDM_ERR_ABI
+                ? "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1 ABI version/size mismatch"
+                : "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1 invalid piezo descriptor");
+        return status;
+    }
+    write_fdm_piezo_err(
+        err_buf,
+        err_cap,
+        "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1 native FDM piezoelectric solver not yet linked");
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}

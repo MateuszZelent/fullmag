@@ -386,7 +386,11 @@ SUPPORTED_TABLE_AUTOSAVE_QUANTITIES = frozenset(
         "e_el",
         "e_mel",
         "e_kin_el",
+        "e_elec",
+        "h_piezo",
         "e_total",
+        "elastic_residual_norm",
+        "gauss_residual_norm",
         "max_dm_dt",
         "max_h_eff",
         "max_h_demag",
@@ -417,6 +421,8 @@ TABLE_AUTOSAVE_QUANTITY_ALIASES = {
     "E_el": "e_el",
     "E_mel": "e_mel",
     "E_kin_el": "e_kin_el",
+    "E_elec": "e_elec",
+    "H_piezo": "h_piezo",
     "max_torque_Apm": "max_torque",
 }
 

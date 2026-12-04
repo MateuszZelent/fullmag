@@ -164,6 +164,12 @@ pub enum MaterializedDatasetQuantityResource {
     OmegaLatDot,
     #[serde(rename = "sigma_edh")]
     SigmaEdh,
+    #[serde(rename = "phi_e")]
+    PhiE,
+    #[serde(rename = "e_field")]
+    EField,
+    #[serde(rename = "d_field")]
+    DField,
     #[serde(rename = "mode_hybridization_index")]
     ModeHybridizationIndex,
     #[serde(rename = "mtj_resistance")]
@@ -263,6 +269,9 @@ impl From<QuantityId> for MaterializedDatasetQuantityResource {
             QuantityId::Pressure => Self::Pressure,
             QuantityId::OmegaLatDot => Self::OmegaLatDot,
             QuantityId::SigmaEdh => Self::SigmaEdh,
+            QuantityId::PhiE => Self::PhiE,
+            QuantityId::EField => Self::EField,
+            QuantityId::DField => Self::DField,
             QuantityId::ModeHybridizationIndex => Self::ModeHybridizationIndex,
             QuantityId::MtjResistance => Self::MtjResistance,
             QuantityId::MtjConductance => Self::MtjConductance,
