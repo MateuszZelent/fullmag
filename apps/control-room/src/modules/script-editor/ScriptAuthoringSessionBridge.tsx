@@ -78,7 +78,6 @@ import { buildScriptCursorSelection } from "./scriptCursorBridge";
 import {
   scriptEditorStore,
   useScriptEditorState,
-  type ScriptMaterialCatalogItem,
 } from "./scriptEditorStore";
 
 const ANALYZE_DEBOUNCE_MS = 100;
@@ -227,73 +226,6 @@ export function ScriptAuthoringSessionBridge() {
   const liveScene = useSceneResource({ enabled: Boolean(sessionId) && hasSceneApi });
   const liveSceneData = liveScene.data;
   const liveSceneRevision = sceneRevisionOf(liveSceneData);
-
-  // Quietly hydrate Material Library for `fm.materials.*` autocomplete and
-  // Script Command Inspector without emitting user-facing resource errors on
-  // fixture servers that do not expose `/v2/workspace/material-library`.
-  useEffect(() => {
-    if (
-      !sessionId ||
-      typeof kernel.api?.workspace?.listMaterials !== "function"
-    ) {
-      return;
-    }
-    const controller = new AbortController();
-    void kernel.api.workspace
-      .listMaterials({ signal: controller.signal })
-      .then((data) => {
-        if (controller.signal.aborted || !data || typeof data !== "object") {
-          return;
-        }
-        const projected: ScriptMaterialCatalogItem[] = [];
-        for (const entry of data.entries ?? []) {
-          const builtinFamily = entry.id.startsWith("builtin:")
-            ? entry.id.slice("builtin:".length)
-            : null;
-          projected.push({
-            id: entry.id,
-            name: entry.name,
-            summary: entry.summary ?? null,
-            kind: entry.kind,
-            materialClass: entry.material_class ?? null,
-            family: builtinFamily,
-            version: builtinFamily ? "v1" : null,
-            pythonRef: builtinFamily
-              ? `fm.materials.builtins.${builtinFamily}`
-              : null,
-            properties: (entry.properties ?? {}) as Record<string, unknown>,
-          });
-        }
-        for (const published of data.versions ?? []) {
-          if (published.archived) continue;
-          const ver = published.source?.version;
-          const family = ver?.family ?? null;
-          const version = ver?.version ?? null;
-          projected.push({
-            id: published.source.catalog_id,
-            name: published.display_name || published.source.name,
-            summary: null,
-            kind: "published",
-            materialClass: published.source.material_class ?? null,
-            family,
-            version,
-            pythonRef:
-              family && version ? `fm.materials.${family}.${version}` : null,
-            properties: (published.source.properties ?? {}) as Record<
-              string,
-              unknown
-            >,
-          });
-        }
-        scriptEditorStore.setMaterialLibraryEntries(projected);
-      })
-      .catch(() => {
-        // Non-fatal: script editor continues cleanly if catalog is unavailable.
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [kernel.api, sessionId]);
 
   useEffect(() => {
     liveSceneRef.current = liveSceneData ?? null;
