@@ -22,6 +22,8 @@ mod eigen;
 mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod mtj_interfaces;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod mtj_transport;
 mod plan;
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
@@ -37,6 +39,8 @@ mod stage_oersted;
 mod stage_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod steady_transport;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub use mtj_transport::{solve_fem_mtj_tunnel_transport_cpu, FemTunnelOracleResult};
 #[allow(unused_imports)]
 pub(crate) use availability::{
     is_cpu_available, is_gpu_available, native_availability, native_frequency_domain_availability,

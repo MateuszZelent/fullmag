@@ -195,6 +195,20 @@
       "evidence_status": "planned_contract"
     },
     {
+      "id": "plan-fem-tunnel-transport",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_fem_mtj_tunnel_transport",
+      "responsibility": "M2.2a FEM broken-H1 Robin tunnel transport descriptor and split-DOF/terminal resolution.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-tunnel-robin-c-api",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp",
+      "symbol": "fullmag_fem_mtj_tunnel_robin_solve_cpu_v1",
+      "responsibility": "M2.2a standalone MFEM CPU broken-H1 Robin steady charge oracle C ABI (fem_charge_tunnel_robin_hypre_cpu_v1).",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "contract-tier2-dd",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-drift-diffusion-tier2-contract",
@@ -248,7 +262,7 @@
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",

@@ -9,6 +9,7 @@ pub mod node_map;
 pub mod cuda_trace;
 pub mod mtj_interfaces;
 pub mod mtj_eigen;
+pub mod mtj_transport;
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
