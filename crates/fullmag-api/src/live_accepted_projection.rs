@@ -6363,12 +6363,11 @@ mod tests {
     fn accepted_modal_stage_keeps_its_owner_kind_after_terminal_projection() {
         use crate::types::StageLifecycleState;
         use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
-        use fullmag_session::FmsTaskLifecycle;
 
-        let (_directory, store, context, mut catalog) = preclaim_cancelled_fixture();
+        let (_directory, store, context, catalog) = succeeded_projection_fixture();
         let mut accepted = fullmag_runtime_control::load_accepted_study_snapshot(
             &store,
-            &fullmag_application::RunId::parse(context.run_id).unwrap(),
+            &fullmag_application::RunId::parse(context.run_id.as_str()).unwrap(),
             &fullmag_application::ProjectId::parse("project-cancel").unwrap(),
         )
         .unwrap();
@@ -6381,13 +6380,6 @@ mod tests {
             data_kind: StudyPortDataKind::Artifact,
         }];
         let step_id = step.step_id.clone();
-        let task_id = fullmag_session::task_id_for_study_step(&context.run_id, &step_id).unwrap();
-        let task = catalog
-            .tasks
-            .iter_mut()
-            .find(|task| task.task_id == task_id)
-            .unwrap();
-        task.lifecycle = FmsTaskLifecycle::Succeeded;
 
         let execution = build_stage_execution(
             &accepted,
