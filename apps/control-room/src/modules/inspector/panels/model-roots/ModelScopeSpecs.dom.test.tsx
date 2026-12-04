@@ -144,14 +144,19 @@ const mocks = vi.hoisted(() => ({
   replaceFieldDrive: vi.fn().mockResolvedValue({ committed_scene: {}, scene_revision: 8 }),
   replaceMaskFieldDrive: vi.fn().mockResolvedValue({ committed_scene: {}, scene_revision: 8 }),
   commitTransaction: vi.fn().mockResolvedValue({ committed_scene: { revision: 8 }, scene_revision: 8 }),
+  createMaterial: vi.fn().mockResolvedValue({ committed_scene: { revision: 8 }, scene_revision: 8 }),
+  sceneSessionScopeKey: null as string | null,
+  publishCommittedSceneResource: vi.fn(),
 }));
 
 vi.mock("@/kernel/KernelContext", () => ({
   useKernel: () => ({
     api: {
+      resourceCacheScope: "model-scope-client",
       model: {
         patchStudy: mocks.patchStudy,
         commitTransaction: mocks.commitTransaction,
+        createMaterial: mocks.createMaterial,
         patchObject: vi.fn().mockResolvedValue({ revision: 8 }),
         createCoupling: vi.fn().mockResolvedValue({ committed_scene: {}, scene_revision: 8 }),
         patchCoupling: mocks.patchCoupling,
@@ -200,8 +205,13 @@ vi.mock("../airbox/airboxInspectorRuntimeStatus", () => ({
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   MESH_SUMMARY_RESOURCE_KEY: "mesh-summary",
-  publishCommittedSceneResource: vi.fn(),
-  useSceneResource: () => ({ data: mocks.sceneData, status: "ready", error: null }),
+  publishCommittedSceneResource: mocks.publishCommittedSceneResource,
+  useSceneResource: () => ({
+    data: mocks.sceneData,
+    status: "ready",
+    error: null,
+    ...(mocks.sceneSessionScopeKey ? { sessionScopeKey: mocks.sceneSessionScopeKey } : {}),
+  }),
   useMeshSummaryResource: () => ({ data: null, status: "ready", error: null }),
   useModelCouplingsResource: () => ({ data: { items: mocks.sceneData.couplings }, status: "ready" }),
 }));
@@ -298,6 +308,9 @@ describe("ModelScopeSpecs (Task 13)", () => {
     mounted = null;
     mocks.setSelection.mockClear();
     mocks.commitTransaction.mockClear();
+    mocks.createMaterial.mockClear();
+    mocks.sceneSessionScopeKey = null;
+    mocks.publishCommittedSceneResource.mockClear();
   });
 
   it("renders SessionRootInspectorPanel on InspectorTemplate without 'unknown' facts and jumps to child branches", () => {
@@ -415,6 +428,40 @@ describe("ModelScopeSpecs (Task 13)", () => {
     }
 
     expect(mounted.host.textContent).toContain("deleted-obj");
+  });
+
+  it("publishes a newly created session material to the client-scoped scene cache", async () => {
+    mocks.sceneSessionScopeKey = "session-1";
+    mounted = mountWave4TestElement(
+      <DefinitionsRootInspectorPanel
+        selection={makeSelection("definitions.root", "model:definitions", "Definitions")}
+      />,
+    );
+
+    const createMaterial = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && el.textContent?.includes("New Custom Material"),
+    );
+    await act(async () => {
+      createMaterial?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.createMaterial).toHaveBeenCalledWith(
+      expect.stringMatching(/^custom-material-/),
+      "Custom Material 2",
+      { Ms: 8.0e5, Aex: 13e-12, alpha: 0.008 },
+      [],
+      { baseRevision: 7, sessionScopeKey: "session-1" },
+    );
+    expect(mocks.publishCommittedSceneResource).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ revision: 8 }),
+      8,
+      undefined,
+      true,
+      "session-1",
+      "model-scope-client",
+    );
   });
 
   it("restores Universe method availability actions, canonical global study keys, coupling_kind, starter waveform hints, and clean unresolved rebind", async () => {

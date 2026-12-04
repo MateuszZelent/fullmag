@@ -37,10 +37,7 @@ import { useKernel } from "../KernelContext";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
-import {
-  cancelDomainSetupNavigation,
-  requestDomainSetupNavigation,
-} from "./domainSetupNavigation";
+import { requestDomainSetupNavigation } from "./domainSetupNavigation";
 import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults";
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
 import { createProjectAuthoringSessionBinding } from "../persistence/ProjectAuthoringSessionBinding";
@@ -459,11 +456,10 @@ export function NewProblemDialog({
       const response = outcome.response;
       // Recorded before the session readback can confirm the new session;
       // the session connectors apply it once the identity is confirmed.
-      if (domainSetupChoice === "now") {
-        requestDomainSetupNavigation(response.session_id);
-      } else {
-        cancelDomainSetupNavigation();
-      }
+      requestDomainSetupNavigation(
+        response.session_id,
+        domainSetupChoice === "now" ? "universe" : "model",
+      );
       const revision = `session:${response.session_id}`;
       kernel.resources.invalidate(SESSIONS_PATH, revision);
       kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
@@ -638,7 +634,12 @@ export function NewProblemDialog({
                       { label: "FEM", value: "fem" },
                     ]}
                     value={backend}
-                    onValueChange={setBackend}
+                    onValueChange={(nextBackend) => {
+                      setBackend(nextBackend);
+                      if (nextBackend === "fem" && precision === "single") {
+                        setPrecision("double");
+                      }
+                    }}
                   />
                   <p className="fm-new-problem__hint">
                     {backend === "fdm"
@@ -653,7 +654,15 @@ export function NewProblemDialog({
                     disabled={disabled}
                     options={[
                       { label: "Double (f64)", value: "double" },
-                      { label: "Single (f32)", value: "single" },
+                      {
+                        accessibleLabel:
+                          backend === "fem"
+                            ? "Single (f32), unavailable for FEM"
+                            : undefined,
+                        disabled: backend === "fem",
+                        label: "Single (f32)",
+                        value: "single",
+                      },
                     ]}
                     value={precision}
                     onValueChange={(nextPrecision) => {
@@ -663,6 +672,11 @@ export function NewProblemDialog({
                       }
                     }}
                   />
+                  {backend === "fem" ? (
+                    <p className="fm-new-problem__hint">
+                      Single precision (f32) is not available for FEM yet.
+                    </p>
+                  ) : null}
                   <div
                     className="fm-new-problem__precision-overview"
                     aria-label={`${backend.toUpperCase()} precision support overview`}

@@ -713,7 +713,11 @@ const FIELD_VECTOR_RETRY_POLICY: ResourceRetryPolicy = {
   maxAttempts: 5,
   maxConflictAttempts: 3,
   retryAfterMs: 250,
-  retryableConflictReasonCodes: ["field_domain_changed"],
+  retryableConflictReasonCodes: [
+    "field_domain_changed",
+    "field_observation_frame_changed",
+    "stale_generation_id",
+  ],
   retryableReasonCodes: [
     "field_materialization_pending",
     "field_pending",
@@ -1475,6 +1479,7 @@ export function resolveViewport3DPartFieldVectorResourceRequests(
     string,
     { quantityId: string; query: FieldVectorQuery } | Viewport3DFieldResourceRequest
   >,
+  liveGenerationId?: string | null,
 ): Map<string, Viewport3DPartFieldVectorRequest> {
   return new Map(
     Array.from(partQueries)
@@ -1486,8 +1491,11 @@ export function resolveViewport3DPartFieldVectorResourceRequests(
         );
         const requestMetadata = viewport3DFieldResourceRequestMetadata(request);
         const scopeId = request.query.scope_id ?? partId;
+        const expectedGenerationId = request.query.expected_generation_id ??
+          (request.query.carrier_id || request.query.snapshot_id ? null : liveGenerationId);
         const query: FieldVectorQuery = {
           ...request.query,
+          ...(expectedGenerationId ? { expected_generation_id: expectedGenerationId } : {}),
           component: request.query.component ?? "full",
           scope_id: scopeId,
           scope_kind: request.query.scope_id
@@ -2366,6 +2374,7 @@ export function useViewport3DPartFieldVectors(
   >,
   enabled = true,
   options: {
+    liveGenerationId?: string | null;
     pauseLoad?: boolean;
     preparedSource?: PreparedInitialStateResource | null;
     selectedTargetId?: string | null;
@@ -2375,8 +2384,8 @@ export function useViewport3DPartFieldVectors(
   const { api, resources } = useKernel();
   const sessionIdentity = useViewport3DSessionIdentity();
   const unscopedRequestKeys = useMemo(
-    () => resolveViewport3DPartFieldVectorResourceRequests(partQueries),
-    [partQueries],
+    () => resolveViewport3DPartFieldVectorResourceRequests(partQueries, options.liveGenerationId),
+    [options.liveGenerationId, partQueries],
   );
   const requestKeys = useMemo(
     () => scopeViewport3DFieldVectorRequests(unscopedRequestKeys, sessionIdentity, options.preparedSource),

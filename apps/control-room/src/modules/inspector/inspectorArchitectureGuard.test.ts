@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { preProcessFile } from "typescript";
 import { describe, expect, it } from "vitest";
 
 const appRoot = join(import.meta.dirname, "../../..");
@@ -126,9 +127,6 @@ const FORBIDDEN_LEGACY_SHELL_SYMBOLS = [
   "PhysicsInspectorOverview",
 ] as const;
 
-const IMPORT_SPECIFIER_PATTERN =
-  /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
-
 let cachedProductionImportGraph: {
   readonly allProductionFiles: ReadonlySet<string>;
   readonly inspectorProductionFiles: readonly string[];
@@ -194,12 +192,11 @@ function buildProductionImportGraph(): {
 
   const edges = new Map<string, readonly string[]>();
   for (const filePath of allProductionFiles) {
-    const cleaned = stripComments(readFileSync(filePath, "utf8"));
+    const source = readFileSync(filePath, "utf8");
+    const { importedFiles } = preProcessFile(source, true, false);
     const targets = new Set<string>();
-    for (const match of cleaned.matchAll(IMPORT_SPECIFIER_PATTERN)) {
-      const specifier = match[1] ?? match[2];
-      if (!specifier) continue;
-      const resolved = resolveImportSpecifier(filePath, specifier);
+    for (const { fileName } of importedFiles) {
+      const resolved = resolveImportSpecifier(filePath, fileName);
       if (resolved) {
         targets.add(resolved);
       }
@@ -411,14 +408,14 @@ describe("Inspector permanent CI architecture guard", () => {
     );
     const indirectPanelRouteImports: string[] = [];
     for (const relPath of domainRouteFiles) {
-      const cleaned = stripComments(readFileSync(join(appRoot, relPath), "utf8"));
-      for (const match of cleaned.matchAll(IMPORT_SPECIFIER_PATTERN)) {
-        const specifier = match[1] ?? match[2] ?? "";
+      const source = readFileSync(join(appRoot, relPath), "utf8");
+      const { importedFiles } = preProcessFile(source, true, false);
+      for (const { fileName: specifier, pos } of importedFiles) {
         if (
           specifier.startsWith("../panels/") ||
           specifier.startsWith("@/modules/inspector/panels/")
         ) {
-          const line = lineNumberAt(cleaned, match.index ?? 0);
+          const line = lineNumberAt(source, pos);
           indirectPanelRouteImports.push(
             `${relPath}:${line} imports legacy panels/ path "${specifier}" instead of ../inspectors/*`,
           );

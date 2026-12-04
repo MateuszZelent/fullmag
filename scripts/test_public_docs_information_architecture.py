@@ -29,6 +29,7 @@ class PublicDocumentationInformationArchitectureTests(unittest.TestCase):
             root.children,
             (
                 "getting-started/index.md",
+                "tutorials/index.md",
                 "frontend/index.md",
                 "backend/index.md",
                 "python-api/index.md",

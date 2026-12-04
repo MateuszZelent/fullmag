@@ -3,7 +3,17 @@ import { describe, expect, it } from "vitest";
 import {
   UNKNOWN_MESH_COMMAND_LANE_REASON,
 } from "@/kernel/authoring/geometryLifecycleCommandContributions";
-import { fdmGridPreflightState, meshBuildDialogUnavailableMessage, resolveMeshBuildDialogLane, shouldLoadMeshBuildDialogFemResources } from "./MeshBuildDialog.model";
+import {
+  fdmGridExtentMismatch,
+  fdmGridPreflightState,
+  femMeshAirboxBlockReason,
+  meshBuildDialogUnavailableMessage,
+  resolveFdmCellSpacingFromShape,
+  resolveMeshBuildDialogLane,
+  resolveMeshBuildSceneRevision,
+  shouldLoadMeshBuildDialogFemResources,
+  unionFdmMagneticObjectBounds,
+} from "./MeshBuildDialog.model";
 import {
   meshBuildDialogRuntimeStatusEquals,
   selectMeshBuildDialogRuntimeStatus,
@@ -16,6 +26,48 @@ describe("MeshBuildDialog", () => {
     expect(fdmGridPreflightState(3, 3, 2)).toBe("pending");
     expect(fdmGridPreflightState(3, 2, 3)).toBe("pending");
     expect(fdmGridPreflightState(3, 3, 3)).toBe("current");
+  });
+
+  it("requires the Scene resource and session status to report the same FEM revision", () => {
+    expect(resolveMeshBuildSceneRevision(10, 10)).toBe(10);
+    expect(resolveMeshBuildSceneRevision(9, 10)).toBeNull();
+    expect(resolveMeshBuildSceneRevision(10, null)).toBeNull();
+  });
+
+  it("blocks FEM demag without a positive Auto padding or Manual Airbox box", () => {
+    const scene = { study: { demag_enabled: true } };
+    expect(femMeshAirboxBlockReason(scene, { config: { mode: "auto", padding: [0, 0, 0] } }))
+      .toContain("positive Auto padding");
+    expect(femMeshAirboxBlockReason(scene, { config: { mode: "auto", padding: [1e-9, 0, 0] } }))
+      .toBeNull();
+    expect(femMeshAirboxBlockReason(scene, { config: { mode: "manual", size: [10e-9, 10e-9, 10e-9] } }))
+      .toBeNull();
+    expect(femMeshAirboxBlockReason({ study: { demag_enabled: false } }, null)).toBeNull();
+  });
+
+  it("unions magnetic object bounds for FDM sizing preflight", () => {
+    expect(unionFdmMagneticObjectBounds([
+      { min: [0, 0, 0], max: [600e-9, 320e-9, 12e-9] },
+      { min: [100e-9, 100e-9, 0], max: [200e-9, 200e-9, 12e-9] },
+      null,
+    ])).toEqual({
+      min: [0, 0, 0],
+      max: [600e-9, 320e-9, 12e-9],
+    });
+  });
+
+  it("preflights FDM cell spacing against the magnetic bounding extent", () => {
+    const bounds = { min: [0, 0, 0], max: [600e-9, 320e-9, 12e-9] };
+    const spacing = resolveFdmCellSpacingFromShape(bounds, [300, 160, 6]);
+    spacing?.forEach((value) => expect(value).toBeCloseTo(2e-9, 22));
+    expect(fdmGridExtentMismatch(bounds, [3e-9, 3e-9, 3e-9])).toMatchObject({
+      axis: "Y",
+      cellCount: 107,
+      extentM: 320e-9,
+      cellSizeM: 3e-9,
+      realizedExtentM: 321e-9,
+    });
+    expect(fdmGridExtentMismatch(bounds, spacing)).toBeNull();
   });
 
   it("requires a new FDM confirmation when another edit supersedes the requested revision", () => {

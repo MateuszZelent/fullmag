@@ -570,6 +570,79 @@ describe("PropertyRow scientific quantity, scrub, table, and accessibility contr
     ).toBeCloseTo(0.015, 10);
   });
 
+  it("preserves fractional input in integer fields and describes the visible validation error", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const baseline: MaterialDraft = { ms: 8e5, alpha: 20, rows: [] };
+    const setFieldSpy = vi.fn();
+    const priorityRow: InspectorRowSpec<MaterialDraft> = {
+      integer: true,
+      key: "alpha",
+      label: "Precedence priority",
+      type: "number",
+    };
+
+    function Harness() {
+      const [draft, setDraft] = useState<MaterialDraft>(baseline);
+      const [touched, setTouched] = useState(false);
+      const handleSetField: InspectorActionContext<MaterialDraft>["setField"] = (
+        key,
+        value,
+      ) => {
+        setFieldSpy(key, value);
+        setDraft((prev) => ({ ...prev, [key]: value }));
+      };
+
+      return (
+        <PropertyRow
+          ctx={createMockActionContext(
+            draft,
+            baseline,
+            handleSetField,
+            () => undefined,
+          )}
+          liveRow={false}
+          row={priorityRow}
+          touched={touched}
+          onTouchField={() => setTouched(true)}
+        />
+      );
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      const input = findElement(
+        container,
+        (el) => el.tagName === "INPUT" && el.getAttribute("data-slot") === "input-group-control",
+        "precedence priority input",
+      );
+
+      await act(async () => {
+        focusInput(input);
+        setInputValue(input, "20.5");
+      });
+      expect(setFieldSpy).toHaveBeenLastCalledWith("alpha", 20.5);
+
+      await act(async () => blurInput(input));
+
+      expect(input.value).toBe("20.5");
+      expect(input.getAttribute("inputmode")).toBe("decimal");
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      const error = findElement(
+        container,
+        (el) => el.getAttribute("data-slot") === "field-error",
+        "integer validation message",
+      );
+      expect(error.textContent).toBe("Precedence priority must be a whole number.");
+      expect(input.getAttribute("aria-describedby")?.split(" ")).toContain(error.getAttribute("id"));
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it("enforces_stable_rowKey_on_table_and_announces_errors_only_after_touch", async () => {
     vi.useFakeTimers();
     const dom = installSimulationPreparationTestDom({

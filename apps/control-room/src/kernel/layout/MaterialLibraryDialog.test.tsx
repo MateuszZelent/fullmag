@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   library: {} as Record<string, unknown>,
   scene: { data: { revision: 7, scene_revision: 7, materials: [], objects: [] } },
   historyMutation: vi.fn(),
+  publishCommittedSceneResource: vi.fn(),
 }));
 
 vi.mock("@/kernel/KernelContext", () => ({ useKernel: () => mocks.kernel }));
@@ -29,6 +30,7 @@ vi.mock("@/kernel/resources/useSessionStatus", () => ({ SESSION_STATUS_RESOURCE_
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useSceneResource: () => mocks.scene,
   resolveMaterialResourceKey: (id: string) => `material:${id}`,
+  publishCommittedSceneResource: mocks.publishCommittedSceneResource,
 }));
 vi.mock("@/kernel/authoring/authoringHistoryMutation", () => ({
   authoringWriteOptions: (baseRevision: number, sessionScopeKey: string) => ({ baseRevision, sessionScopeKey }),
@@ -73,6 +75,7 @@ beforeEach(() => {
   mocks.library = { data: { revision: 8, entries: [builtin, custom], versions: [] }, status: "ready", error: null, refetch: vi.fn() };
   mocks.kernel = {
     api: {
+      resourceCacheScope: "material-library-client",
       workspace: {
         createMaterial: vi.fn(async (request) => ({ ...request, catalog_revision: 9, id: "custom:new", kind: request.source ? "modified" : "custom", revision: 1 })),
         updateMaterial: vi.fn(async (id, request) => ({ ...custom, ...request, catalog_revision: 9, id, revision: 4 })),
@@ -80,11 +83,11 @@ beforeEach(() => {
         publishMaterialVersion: vi.fn(async () => ({ catalog_revision: 10, published })),
         updateMaterialVersion: vi.fn(async (_family, _version, request) => ({ catalog_revision: 9, published: { ...archived, ...request } })),
       },
-      model: { createMaterial: vi.fn(async () => ({ scene_revision: 8 })) },
+      model: { createMaterial: vi.fn(async () => ({ committed_scene: { ...mocks.scene.data, revision: 8 }, scene_revision: 8 })) },
     },
     authoringHistory: { record: vi.fn() },
     commands: { getSessionScopeKey: () => `session=${mocks.identity.sessionId}&epoch=${mocks.identity.sessionEpoch}&request_scope_epoch=${mocks.identity.requestScopeEpoch}` },
-    resources: { invalidate: vi.fn() },
+    resources: { getRevision: () => null, invalidate: vi.fn() },
   };
   mocks.historyMutation.mockReset();
   mocks.historyMutation.mockImplementation(async (_context, _label, mutation) => mutation({ baseRevision: 7 }));
@@ -367,6 +370,15 @@ describe("MaterialLibraryDialog mounted catalog", () => {
         expect.stringMatching(/^mat:[0-9a-f-]{36}$/), builtin.name, builtin.properties, builtin.references,
         expect.objectContaining({ baseRevision: 7 }),
         { source: expect.objectContaining({ catalog_id: builtin.id, catalog_revision: builtin.revision, properties: builtin.properties, references: builtin.references }) },
+      );
+      expect(mocks.publishCommittedSceneResource).toHaveBeenCalledWith(
+        mocks.kernel.resources,
+        expect.objectContaining({ revision: 8 }),
+        8,
+        undefined,
+        true,
+        "session=A&epoch=1&request_scope_epoch=1",
+        "material-library-client",
       );
       expect(workspace().createMaterial).not.toHaveBeenCalled();
     } finally { await mounted.dispose(); }

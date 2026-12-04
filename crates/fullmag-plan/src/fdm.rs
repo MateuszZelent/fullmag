@@ -3882,9 +3882,13 @@ pub(crate) fn plan_fdm(
         grid_cells[1] as f64 * cell_size[1],
         grid_cells[2] as f64 * cell_size[2],
     ];
-    let grid_legend = build_fdm_region_legend(problem, &owner_names, &region_index_by_id);
+    let mut grid_legend = build_fdm_region_legend(problem, &owner_names, &region_index_by_id);
     let grid_object_ids = if transport_object_masks.is_empty() {
-        owner_names.iter().map(|name| (*name).to_string()).collect()
+        let object_id = magnet.object_id.as_deref().unwrap_or(&magnet.name);
+        for entry in &mut grid_legend {
+            entry.object_id = object_id.to_string();
+        }
+        vec![object_id.to_string()]
     } else {
         transport_object_masks.keys().cloned().collect()
     };
