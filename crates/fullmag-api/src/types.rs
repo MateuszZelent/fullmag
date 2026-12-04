@@ -1073,6 +1073,11 @@ pub(crate) struct AppliedScriptSnapshot {
     pub unpatched_scene_drift: bool,
     #[serde(default)]
     pub dependency_fingerprints: BTreeMap<String, String>,
+    /// `true` when this snapshot was synthesized purely by Fullmag from the
+    /// canonical `SceneDocument` (starter template, canonical re-render, or
+    /// canonical sync) rather than explicitly edited/applied by the user.
+    #[serde(default)]
+    pub generated_canonical: bool,
 }
 
 /// Complete server-owned historical snapshot for atomic non-executing

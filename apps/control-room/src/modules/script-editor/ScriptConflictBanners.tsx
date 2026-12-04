@@ -297,17 +297,63 @@ export function ScriptRunLockedBanner({ reason }: ScriptRunLockedBannerProps) {
 // 3. SCENE_AHEAD_UNPATCHED Banner + 409 Compute Conflict Dialog
 // ============================================================================
 
+const OPTION_A_PROTECTED_EDITABILITY_KINDS = new Set([
+  "complex_expr",
+  "env_read",
+  "dict_lookup",
+  "loop_generated",
+  "unpacked_kwargs",
+  "branch_bound",
+  "helper_indirected",
+]);
+
+/**
+ * Returns `true` when at least one unpatchable diff item was blocked by an
+ * Option-A-protected Python construct (loops, complex expressions, dict/env
+ * lookups, `**kwargs`, helper indirection) rather than an unmapped UI field.
+ */
+export function hasOptionAProtectedConstructs(
+  items: readonly UnpatchableItem[],
+): boolean {
+  return items.some((item) =>
+    OPTION_A_PROTECTED_EDITABILITY_KINDS.has(item.editability.kind),
+  );
+}
+
 export interface ScriptUnpatchedDriftBannerProps {
   readonly unpatchedCount: number;
+  readonly unpatchedItems?: readonly UnpatchableItem[];
+  readonly canRegenerateFromScene?: boolean;
+  readonly hasBufferEdits?: boolean;
   readonly onReviewInScript: () => void;
   readonly onSyncScript: () => void;
 }
 
 export function ScriptUnpatchedDriftBanner({
   unpatchedCount,
+  unpatchedItems,
+  canRegenerateFromScene,
+  hasBufferEdits,
   onReviewInScript,
   onSyncScript,
 }: ScriptUnpatchedDriftBannerProps) {
+  const isOptionA = unpatchedItems
+    ? hasOptionAProtectedConstructs(unpatchedItems)
+    : false;
+  const editNoun = unpatchedCount === 1 ? "1 UI edit" : `${unpatchedCount} UI edits`;
+  const driftReason = isOptionA
+    ? `${editNoun} touched Option-A-protected script constructs.`
+    : `${editNoun} could not be patched automatically into the script.`;
+  const showSyncButton =
+    hasBufferEdits !== undefined || canRegenerateFromScene !== undefined
+      ? Boolean(hasBufferEdits || canRegenerateFromScene)
+      : true;
+  const syncButtonLabel = hasBufferEdits
+    ? "Apply Script Edits"
+    : canRegenerateFromScene
+      ? "Sync Script from Scene"
+      : "Apply / Sync Script";
+
   return (
     <div
       role="status"
@@ -332,31 +378,33 @@ export function ScriptUnpatchedDriftBanner({
         />
         <span>
           <strong>Unpatched scene drift (SCENE_AHEAD_UNPATCHED):</strong>{" "}
-          {unpatchedCount === 1
-            ? "1 UI edit touched an Option-A-protected script construct."
-            : `${unpatchedCount} UI edits touched Option-A-protected script constructs.`}{" "}
-          Sync the script before Compute or choose canonical scene fallback explicitly.
+          {driftReason}{" "}
+          {canRegenerateFromScene && !hasBufferEdits
+            ? "Sync the script from the current scene before Compute, or choose canonical scene fallback explicitly."
+            : "Update and apply the script before Compute, or choose canonical scene fallback explicitly."}
         </span>
       </div>
       <div style={{ display: "flex", gap: "var(--fm-space-1-5)" }}>
         <Button
           type="button"
-          variant="secondary"
+          variant={showSyncButton ? "secondary" : "primary"}
           size="sm"
           data-unpatched-action="review"
           onClick={onReviewInScript}
         >
           Review in Script
         </Button>
-        <Button
-          type="button"
-          variant="primary"
-          size="sm"
-          data-unpatched-action="sync"
-          onClick={onSyncScript}
-        >
-          Apply / Sync Script
-        </Button>
+        {showSyncButton ? (
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            data-unpatched-action="sync"
+            onClick={onSyncScript}
+          >
+            {syncButtonLabel}
+          </Button>
+        ) : null}
       </div>
     </div>
   );
@@ -365,6 +413,8 @@ export function ScriptUnpatchedDriftBanner({
 export interface ScriptUnpatchedComputeDialogProps {
   readonly open: boolean;
   readonly unpatchedItems: readonly UnpatchableItem[];
+  readonly canRegenerateFromScene?: boolean;
+  readonly hasBufferEdits?: boolean;
   readonly busyAction?: "sync" | "fallback" | null;
   readonly errorMessage?: string | null;
   readonly onSyncScript: () => void | Promise<void>;
@@ -382,6 +432,8 @@ export interface ScriptUnpatchedComputeDialogProps {
 export function ScriptUnpatchedComputeDialog({
   open,
   unpatchedItems,
+  canRegenerateFromScene,
+  hasBufferEdits,
   busyAction = null,
   errorMessage = null,
   onSyncScript,
@@ -389,6 +441,14 @@ export function ScriptUnpatchedComputeDialog({
   onCancel,
 }: ScriptUnpatchedComputeDialogProps) {
   const isBusy = busyAction !== null;
+  const isOptionA = hasOptionAProtectedConstructs(unpatchedItems);
+  const syncLabel = hasBufferEdits
+    ? "Apply Script Edits"
+    : canRegenerateFromScene
+      ? "Sync Script from Scene"
+      : canRegenerateFromScene === false
+        ? "Review in Script"
+        : "Apply / Sync Script";
 
   return (
     <AlertDialog
@@ -426,10 +486,9 @@ export function ScriptUnpatchedComputeDialog({
             <Badge variant="warning">409 script_scene_unpatched_conflict</Badge>
           </div>
           <AlertDialogDescription>
-            Compute was halted because recent UI edits could not be patched into
-            Option-A-protected Python expressions. Apply/sync your script to
-            execute your custom Python code, or explicitly compute from the
-            canonical SceneDocument fallback.
+            {isOptionA
+              ? "Compute was halted because recent UI edits could not be patched into Option-A-protected Python expressions. Update and apply your script to execute your custom Python code, or explicitly compute from the canonical SceneDocument fallback."
+              : "Compute was halted because recent UI edits could not be patched automatically into the active script. Sync the script from the current scene, edit and apply your script, or explicitly compute from the canonical SceneDocument fallback."}
           </AlertDialogDescription>
         </AlertDialogHeader>
 
@@ -518,7 +577,7 @@ export function ScriptUnpatchedComputeDialog({
             onClick={() => void onSyncScript()}
           >
             <span>
-              {busyAction === "sync" ? "Syncing..." : "Apply / Sync Script"}
+              {busyAction === "sync" ? "Syncing..." : syncLabel}
             </span>
           </Button>
         </AlertDialogFooter>

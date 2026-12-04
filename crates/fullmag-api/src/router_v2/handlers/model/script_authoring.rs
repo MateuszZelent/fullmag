@@ -507,6 +507,11 @@ pub async fn patch_authoring_script(
         script_revision,
         applied_bindings,
         applied_sha,
+        applied_is_generated_canonical,
+        session_problem_name,
+        session_backend,
+        session_device,
+        session_precision,
         base_scene_opt,
         target_scene_opt,
         resolved_base_rev,
@@ -571,6 +576,12 @@ pub async fn patch_authoring_script(
             .applied_script
             .as_ref()
             .map(|a| a.source_sha256.clone());
+        let applied_is_generated_canonical = snapshot
+            .applied_script
+            .as_ref()
+            .is_some_and(|a| a.generated_canonical)
+            && crate::script::script_origin(&state.current_workspace_root, path_str)
+                != crate::script::SCRIPT_ORIGIN_USER_FILE;
         let applied_bindings = snapshot
             .applied_script
             .as_ref()
@@ -617,26 +628,31 @@ pub async fn patch_authoring_script(
             };
 
             let base_scene = match requested_base_rev {
-                Some(rev) => snapshot
-                    .scene_revision_in_history(rev)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ApiError::not_found_with_code(
+                Some(rev) => match snapshot.scene_revision_in_history(rev).cloned() {
+                    Some(scene) => Some(scene),
+                    None if req.commit && applied_is_generated_canonical => None,
+                    None => {
+                        return Err(ApiError::not_found_with_code(
                             "scene_revision_not_in_history",
                             format!(
                                 "base_scene_revision {rev} is not in the active 32-revision ring buffer"
                             ),
-                        )
-                    })?,
+                        ));
+                    }
+                },
+                None if req.commit && applied_is_generated_canonical => None,
                 None => {
                     return Err(ApiError::bad_request(
                         "no base SceneDocument available to compute surgical diff",
                     ));
                 }
             };
-            let b_rev = Some(base_scene.revision);
+            let b_rev = base_scene
+                .as_ref()
+                .map(|s| s.revision)
+                .or(requested_base_rev);
             let t_rev = Some(target_scene.revision);
-            (Some(base_scene), Some(target_scene), b_rev, t_rev)
+            (base_scene, Some(target_scene), b_rev, t_rev)
         } else {
             (
                 None,
@@ -654,6 +670,11 @@ pub async fn patch_authoring_script(
             snapshot.script_revision,
             applied_bindings,
             applied_sha,
+            applied_is_generated_canonical,
+            snapshot.session.problem_name.clone(),
+            snapshot.session.requested_backend.clone(),
+            snapshot.session.requested_device.clone(),
+            snapshot.session.requested_precision.clone(),
             base_scene,
             target_scene,
             base_rev,
@@ -798,21 +819,137 @@ pub async fn patch_authoring_script(
                 "commit requires a valid target_scene_revision matching the live SceneDocument",
             )
         })?;
-        if base_scene_opt.is_none() || target_scene_opt.is_none() {
+        if target_scene_opt.is_none()
+            || (!applied_is_generated_canonical && base_scene_opt.is_none())
+        {
             return Err(ApiError::with_status_and_code(
                 StatusCode::BAD_REQUEST,
                 "script_patch_commit_requires_scene_diff",
                 "commit=true requires a full server-computed scene diff",
             ));
         }
-        let can_commit_clean = result.unpatchable.is_empty()
+        let can_commit_clean = base_scene_opt.is_some()
+            && result.unpatchable.is_empty()
             && (result.patched_source.is_some() || result.edits.is_empty());
-        let committed_source_opt = can_commit_clean.then(|| {
+        let mut committed_source_opt = can_commit_clean.then(|| {
             result
                 .patched_source
                 .clone()
                 .unwrap_or_else(|| source.clone())
         });
+        let mut canonical_rerender_committed = false;
+        let mut staged_canonical_path: Option<PathBuf> = None;
+
+        // When the active script is an untouched Fullmag-generated scratch/canonical
+        // script (`generated_canonical == true`) and surgical CST patching cannot
+        // express a GUI edit (e.g., `physics_stack`, `study.*`, `magnetization_ref`,
+        // or a >32-rev evicted base), fall back to canonical SceneDocument rendering
+        // instead of stranding the user in `SCENE_AHEAD_UNPATCHED`.
+        if committed_source_opt.is_none() && applied_is_generated_canonical {
+            if let Some(target_scene) = target_scene_opt.as_ref() {
+                let rerendered: Option<(String, Option<PathBuf>)> =
+                    if crate::script::scene_is_genuinely_empty(target_scene) {
+                        Some((
+                            crate::script::render_starter_script_for_scene(
+                                &session_problem_name,
+                                Some(target_scene),
+                                &session_backend,
+                                &session_device,
+                                &session_precision,
+                            ),
+                            None,
+                        ))
+                    } else {
+                        let repo_root = state.repo_root.clone();
+                        let ws_root = state.current_workspace_root.clone();
+                        let staging_path = ws_root.join(format!(
+                            "scene-patch-render-{}.py",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        let staging_for_task = staging_path.clone();
+                        let scene_for_task = target_scene.clone();
+                        let render_outcome = tokio::task::spawn_blocking(move || {
+                            let res = crate::script::try_render_scene_document_for_persistence(
+                                &repo_root,
+                                &ws_root,
+                                &staging_for_task,
+                                &scene_for_task,
+                            );
+                            match res {
+                                Ok(Some(rendered)) => {
+                                    let src = rendered
+                                        .source
+                                        .or_else(|| fs::read_to_string(&staging_for_task).ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if let Some(src) = src {
+                                        Ok(Some((src, staging_for_task)))
+                                    } else {
+                                        let _ = fs::remove_file(&staging_for_task);
+                                        Ok(None)
+                                    }
+                                }
+                                Ok(None) => {
+                                    let _ = fs::remove_file(&staging_for_task);
+                                    Ok(None)
+                                }
+                                Err(err) => {
+                                    let _ = fs::remove_file(&staging_for_task);
+                                    Err(err)
+                                }
+                            }
+                        })
+                        .await
+                        .map_err(|error| {
+                            ApiError::internal(format!("canonical rerender task failed: {error}"))
+                        })?;
+                        match render_outcome {
+                            Ok(Some((src, path))) => Some((src, Some(path))),
+                            Ok(None) | Err(_) => None,
+                        }
+                    };
+
+                if let Some((rendered_src, staging_opt)) = rerendered {
+                    result.unpatchable.clear();
+                    result.rebase_safe = true;
+                    result.edits = if rendered_src == source {
+                        Vec::new()
+                    } else {
+                        vec![fullmag_script_cst::TextEdit {
+                            byte_start: 0,
+                            byte_end: source.len(),
+                            replacement: rendered_src.clone(),
+                        }]
+                    };
+                    result.patched_source = Some(rendered_src.clone());
+                    committed_source_opt = Some(rendered_src);
+                    canonical_rerender_committed = true;
+                    staged_canonical_path = staging_opt;
+                } else if result.unpatchable.is_empty() {
+                    result.unpatchable.push(fullmag_script_cst::UnpatchableItem {
+                        op_index: ops.len(),
+                        scope: "base".to_string(),
+                        entity_id: None,
+                        field_path: "scene".to_string(),
+                        reason: "Canonical script sync is pending until the scene has at least one interaction or material anisotropy.".to_string(),
+                        editability: fullmag_script_cst::EditabilityClass::Unmapped,
+                        span: None,
+                        line: None,
+                    });
+                    result.rebase_safe = false;
+                }
+            }
+        }
+
+        struct StagedFileCleanup(Option<PathBuf>);
+        impl Drop for StagedFileCleanup {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let mut staged_cleanup = StagedFileCleanup(staged_canonical_path);
+
         let recomputed_bindings_opt = committed_source_opt.as_ref().map(|committed_src| {
             analyze_script_with_path(
                 committed_src,
@@ -889,12 +1026,45 @@ pub async fn patch_authoring_script(
             ) = (committed_source_opt, recomputed_bindings_opt)
             {
                 let next_sha = crate::script::sha256_hex(committed_src.as_bytes());
+                let mut persisted_disk_sha: Option<String> = None;
+                if canonical_rerender_committed {
+                    let trimmed = snapshot.session.script_path.trim();
+                    let managed_target = if trimmed.is_empty() {
+                        state.current_workspace_root.join("scene_document.py")
+                    } else {
+                        PathBuf::from(trimmed)
+                    };
+                    if crate::script::script_origin(
+                        &state.current_workspace_root,
+                        &managed_target.display().to_string(),
+                    ) == crate::script::SCRIPT_ORIGIN_GENERATED
+                    {
+                        let wrote_ok = if let Some(staged_path) = staged_cleanup.0.take() {
+                            if fs::rename(&staged_path, &managed_target).is_ok() {
+                                true
+                            } else {
+                                let _ = fs::remove_file(&staged_path);
+                                fs::write(&managed_target, committed_src.as_bytes()).is_ok()
+                            }
+                        } else {
+                            fs::create_dir_all(&state.current_workspace_root)
+                                .and_then(|()| fs::write(&managed_target, committed_src.as_bytes()))
+                                .is_ok()
+                        };
+                        if wrote_ok {
+                            persisted_disk_sha = Some(next_sha.clone());
+                        }
+                    }
+                }
                 let applied = snapshot
                     .applied_script
                     .as_mut()
                     .expect("applied_script checked above");
                 applied.source = committed_src;
                 applied.source_sha256 = next_sha.clone();
+                if let Some(disk_sha) = persisted_disk_sha {
+                    applied.disk_sha256_at_apply = Some(disk_sha);
+                }
                 applied.scene_revision = target_rev;
                 applied.bindings = new_bindings;
                 applied.runtime_trace.clear();
@@ -1201,6 +1371,7 @@ pub async fn apply_authoring_script(
                     runtime_trace,
                     unpatched_scene_drift: false,
                     dependency_fingerprints: deps_for_commit,
+                    generated_canonical: false,
                 };
                 snapshot.applied_script = Some(applied.clone());
                 snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
