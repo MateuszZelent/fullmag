@@ -148,7 +148,11 @@ function resourceKeyMatchesPrefix(
   if (!identity.startsWith("session=") || !identity.includes("&epoch=")) {
     return false;
   }
-  return resourceKey.slice(separator + 1).startsWith(resourcePrefix);
+  const sessionResourceKey = resourceKey.slice(separator + 1);
+  return (
+    sessionResourceKey !== resourcePrefix &&
+    sessionResourceKey.startsWith(resourcePrefix)
+  );
 }
 
 function isSessionScopedExactResourceKey(

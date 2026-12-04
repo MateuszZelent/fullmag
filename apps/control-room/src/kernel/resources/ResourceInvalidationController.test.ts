@@ -144,6 +144,48 @@ describe("ResourceInvalidationController", () => {
     expect(controller.getRevision(resourceKey)).toBe("session:session-a:8");
   });
 
+  it("keeps exact session-scoped resources out of canonical path prefixes", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const controller = new ResourceInvalidationController(bus);
+    const sessionScopeKey = sessionScopedResourceKey(
+      { sessionId: "session-a", sessionEpoch: "session-a@7", requestScopeEpoch: "test-api:7" },
+      MODEL_SCENE_PATH,
+    );
+    const sceneListener = vi.fn();
+    const descendantKey = `${sessionScopeKey}/diagnostics`;
+    const descendantListener = vi.fn();
+
+    controller.subscribe(sessionScopeKey, sceneListener);
+    controller.subscribe(descendantKey, descendantListener);
+    controller.invalidatePrefix(MODEL_SCENE_PATH, 10);
+
+    expect(sceneListener).not.toHaveBeenCalled();
+    expect(controller.getRevision(sessionScopeKey)).toBeNull();
+    expect(descendantListener).toHaveBeenCalledWith(10);
+    expect(controller.getRevision(descendantKey)).toBe(10);
+  });
+
+  it("does not carry an old scene-path prefix revision into a replacement session", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const controller = new ResourceInvalidationController(bus);
+    const oldSceneKey = sessionScopedResourceKey(
+      { sessionId: "session-old", sessionEpoch: "session-old@1", requestScopeEpoch: "api:1" },
+      MODEL_SCENE_PATH,
+    );
+    const newSceneKey = sessionScopedResourceKey(
+      { sessionId: "session-new", sessionEpoch: "session-new@1", requestScopeEpoch: "api:2" },
+      MODEL_SCENE_PATH,
+    );
+
+    controller.invalidate(oldSceneKey, 10);
+    controller.invalidatePrefix(MODEL_SCENE_PATH, 10);
+    controller.invalidatePrefix(SESSION_CURRENT_PATH, "session:session-new");
+    controller.invalidate(newSceneKey, 1);
+    controller.invalidate(newSceneKey, 2);
+
+    expect(controller.getRevision(newSceneKey)).toBe(2);
+  });
+
   it("propagates exact canonical invalidation to an active session-scoped key", () => {
     const bus = new EventBus<KernelEventMap>();
     const controller = new ResourceInvalidationController(bus);
