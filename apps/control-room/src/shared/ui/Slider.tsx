@@ -5,6 +5,8 @@ import type { ComponentPropsWithRef } from "react";
 
 import { cn } from "@/shared/utils/className";
 
+const DEFAULT_THUMB_KEYS = ["start", "end", "third", "fourth"] as const;
+
 function Slider({
   "aria-label": ariaLabel,
   "aria-labelledby": ariaLabelledBy,
@@ -30,13 +32,14 @@ function Slider({
       </SliderPrimitive.Track>
       {(props.value ?? props.defaultValue ?? [0]).map((thumbValue, i) => {
         const thumbLabel = thumbLabels?.[i];
+        const thumbKey = thumbLabel ?? DEFAULT_THUMB_KEYS[i] ?? `thumb-${thumbValue}`;
         return (
           <SliderPrimitive.Thumb
             aria-label={thumbLabel ?? ariaLabel}
             aria-labelledby={thumbLabel ? undefined : ariaLabelledBy}
             aria-valuetext={valueText?.(thumbValue)}
             className="fm-slider__thumb"
-            key={i}
+            key={thumbKey}
           />
         );
       })}

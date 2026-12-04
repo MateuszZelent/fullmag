@@ -45,7 +45,6 @@ import type {
 import {
   applyScalarSurfaceMaterialPolicy,
   createScalarSurfaceShaderMaterial,
-  scalarSurfaceShaderVariantKey,
   updateScalarSurfaceShaderMaterial,
   VIEWPORT_3D_COMPLEX_IMAG_VALUE_ATTRIBUTE,
   VIEWPORT_3D_COMPLEX_REAL_VALUE_ATTRIBUTE,
@@ -111,6 +110,10 @@ export interface TrimCutawayLayerProps {
   readonly topologyModel: Viewport3DTopologyRenderModel<Viewport3DMeshPart> | null;
   readonly tracker: Viewport3DResourceTracker;
 }
+
+const EMPTY_FLOAT32_ARRAY = new Float32Array(0);
+const EMPTY_PRIMITIVE_OBJECTS: readonly Viewport3DPrimitiveObject[] = [];
+const FORWARD_SCRATCH = new Vector3(0, 0, -1);
 
 function resolveSelectedObjectBounds(
   selectedObjectId: string | null,
@@ -437,7 +440,7 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     if (!hasFieldCap || !scalarBuffer || !sliced) return null;
     return {
       ...scalarBuffer,
-      colors: new Float32Array(0),
+      colors: EMPTY_FLOAT32_ARRAY,
       // Strip tensorRows so createScalarSurfaceShaderMaterial never binds
       // missing fmTensorRow0/1/2 attributes on interpolated cut-cap geometry.
       tensorRows: undefined,
@@ -458,18 +461,26 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     colors,
   );
 
-  // Key shader material creation strictly on shader program variant shape so
-  // interactive slider/handle drags reuse the compiled GPU program in place.
-  const capShaderVariantKey = capBuffer
-    ? scalarSurfaceShaderVariantKey(capBuffer)
-    : null;
-  const latestCapBufferRef = useRef<ScalarColorBuffer | null>(capBuffer);
-  latestCapBufferRef.current = capBuffer;
+  // Derive a slider-stable template buffer from scalarBuffer so interactive
+  // trim drags reuse the compiled GPU shader program in place without churn.
+  const materialTemplateBuffer = useMemo<ScalarColorBuffer | null>(() => {
+    if (!scalarBuffer) return null;
+    const hasNodalField =
+      scalarBuffer.scalarValues?.length === topology.nodeCount ||
+      scalarBuffer.vectorValues?.length === topology.nodeCount * 3 ||
+      (scalarBuffer.complexRealValues?.length === topology.nodeCount * 3 &&
+        scalarBuffer.complexImagValues?.length === topology.nodeCount * 3);
+    if (!hasNodalField) return null;
+    return {
+      ...scalarBuffer,
+      colors: EMPTY_FLOAT32_ARRAY,
+      tensorRows: undefined,
+    };
+  }, [scalarBuffer, topology.nodeCount]);
 
   const material = useMemo(() => {
-    const initialCapBuffer = latestCapBufferRef.current;
-    if (capShaderVariantKey && initialCapBuffer) {
-      const mat = createScalarSurfaceShaderMaterial(initialCapBuffer, {
+    if (materialTemplateBuffer) {
+      const mat = createScalarSurfaceShaderMaterial(materialTemplateBuffer, {
         depthTest: true,
         depthWrite: true,
         opacity: 1,
@@ -521,7 +532,7 @@ const FemPartTrimCutCap = memo(function FemPartTrimCutCap({
     });
     return tracker.track("material", next);
   }, [
-    capShaderVariantKey,
+    materialTemplateBuffer,
     materialProfile.magneticSurface.presentation,
     materialProfile.magneticSurface.shadeStrength,
     materialProfile.magneticSurface.toneMapped,
@@ -617,7 +628,10 @@ const TrimGuideOverlay = memo(function TrimGuideOverlay({
   const draggingRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const onGestureActiveChangeRef = useRef(onGestureActiveChange);
-  onGestureActiveChangeRef.current = onGestureActiveChange;
+
+  useLayoutEffect(() => {
+    onGestureActiveChangeRef.current = onGestureActiveChange;
+  }, [onGestureActiveChange]);
 
   useEffect(() => {
     return () => {
@@ -886,16 +900,13 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
     [bounds, peel.scope, selectedBounds],
   );
 
-  const forwardScratchRef = useRef(new Vector3(0, 0, -1));
-
   // Sync shared uniforms synchronously whenever trim/peel state or bounds change,
   // and schedule exactly one demand-driven redraw.
   useLayoutEffect(() => {
-    camera.getWorldDirection(forwardScratchRef.current);
-    const fwd = forwardScratchRef.current;
+    camera.getWorldDirection(FORWARD_SCRATCH);
     syncViewport3DSharedTrimUniforms({
       bounds: trimBounds,
-      cameraForward: [fwd.x, fwd.y, fwd.z],
+      cameraForward: [FORWARD_SCRATCH.x, FORWARD_SCRATCH.y, FORWARD_SCRATCH.z],
       cameraPosition: [camera.position.x, camera.position.y, camera.position.z],
       peel,
       peelBounds,
@@ -918,11 +929,10 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
   // without triggering React renders or scheduling extra idle redraws.
   useFrame(() => {
     if (!peel.enabled || !peelBounds) return;
-    camera.getWorldDirection(forwardScratchRef.current);
-    const fwd = forwardScratchRef.current;
+    camera.getWorldDirection(FORWARD_SCRATCH);
     syncViewport3DSharedTrimUniforms({
       bounds: trimBounds,
-      cameraForward: [fwd.x, fwd.y, fwd.z],
+      cameraForward: [FORWARD_SCRATCH.x, FORWARD_SCRATCH.y, FORWARD_SCRATCH.z],
       cameraPosition: [camera.position.x, camera.position.y, camera.position.z],
       peel,
       peelBounds,
@@ -1094,7 +1104,7 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
                 partModel={partModel}
                 peel={peel}
                 peelApplies={target.peelActive}
-                primitiveObjects={primitiveModel?.objects ?? []}
+                primitiveObjects={primitiveModel?.objects ?? EMPTY_PRIMITIVE_OBJECTS}
                 settings={getPartSettings(partModel.part)}
                 topology={topology}
                 topologyPositions={effectiveTopologyPositions}
