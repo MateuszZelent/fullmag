@@ -197,6 +197,8 @@ fn make_transport_ir(
         plus_terminal_potential_v: 0.0,
         enable_interface_stt: false,
         bind_vcma_voltage_view: false,
+        external_circuit: None,
+        oersted: Default::default(),
         provenance_identifiers: vec![
             "operator:fem_charge_tunnel_broken_h1_robin.v1".to_string(),
             "engine:fem_charge_tunnel_robin_hypre_cpu_v1".to_string(),

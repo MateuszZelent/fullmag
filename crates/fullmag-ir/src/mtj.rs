@@ -746,6 +746,10 @@ pub struct ResolvedFemMtjTransportIR {
     pub enable_interface_stt: bool,
     #[serde(default)]
     pub bind_vcma_voltage_view: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_circuit: Option<ResolvedFdmExternalCircuitIR>,
+    #[serde(default)]
+    pub oersted: ResolvedFdmMtjOerstedIR,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provenance_identifiers: Vec<String>,
 }

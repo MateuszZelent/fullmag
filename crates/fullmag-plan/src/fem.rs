@@ -35,7 +35,7 @@ use crate::util::{
     shared_domain_mesh_requested, MU0,
 };
 use crate::validate::{
-    planned_study_controls, validate_eigen_outputs, validate_executable_outputs,
+    planned_study_controls, validate_eigen_outputs,
     validate_frequency_response_outputs,
 };
 
@@ -4908,18 +4908,43 @@ pub(crate) fn plan_fem(
         );
     }
 
-    validate_executable_outputs(
+    let has_fem_mtj_tunnel_transport = resolved_backend == BackendTarget::Fem
+        && problem.tunnel_barriers.iter().any(|tb| {
+            tb.enabled && tb.barrier_formulation == fullmag_ir::TunnelBarrierFormulationIR::BrokenH1Robin
+        });
+    let has_fem_mtj_circuit_rf = has_fem_mtj_tunnel_transport
+        && problem
+            .external_circuits
+            .iter()
+            .any(|circ| circ.enabled && circ.rf_power_dbm.is_some());
+    let has_fem_mtj_oersted = has_fem_mtj_tunnel_transport
+        && (problem.energy_terms.iter().any(|term| {
+            matches!(
+                term,
+                fullmag_ir::EnergyTermIR::OerstedField {
+                    model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
+                    ..
+                }
+            )
+        }) || problem.external_circuits.iter().any(|circ| {
+            circ.enabled
+                && (circ.topology == fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna
+                    || circ.field_line_drive.is_some())
+        }));
+
+    crate::validate::validate_executable_outputs_with_mtj(
         &problem.study.sampling().outputs,
         enable_exchange,
         enable_demag,
         external_field.is_some(),
-        problem.energy_terms.iter().any(|term| {
-            matches!(
-                term,
-                fullmag_ir::EnergyTermIR::OerstedCylinder { .. }
-                    | fullmag_ir::EnergyTermIR::OerstedField { .. }
-            )
-        }),
+        has_fem_mtj_oersted
+            || problem.energy_terms.iter().any(|term| {
+                matches!(
+                    term,
+                    fullmag_ir::EnergyTermIR::OerstedCylinder { .. }
+                        | fullmag_ir::EnergyTermIR::OerstedField { .. }
+                )
+            }),
         interfacial_dmi.is_some() || has_material_interfacial_dmi,
         bulk_dmi.is_some() || has_material_bulk_dmi,
         false,
@@ -4940,6 +4965,9 @@ pub(crate) fn plan_fem(
                     && crate::util::drive_activation_is_active(&drive.activation, problem)
             }),
         !problem.spin_transport_modules.is_empty(),
+        has_fem_mtj_tunnel_transport,
+        has_fem_mtj_circuit_rf,
+        false,
         &mut errors,
     );
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
@@ -5750,6 +5778,21 @@ pub(crate) fn plan_fem(
 
     // ── Extract Oersted realizations from energy terms ──
     for (term_index, term) in problem.energy_terms.iter().enumerate() {
+        if fem_plan
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|mtj| mtj.tunnel_transport.as_ref())
+            .is_some()
+            && matches!(
+                term,
+                fullmag_ir::EnergyTermIR::OerstedField {
+                    model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
         if let Some(oersted) = resolve_fem_oersted_term(
             problem,
             term_index,
@@ -5951,6 +5994,15 @@ pub(crate) fn plan_fem(
             "tangent_plane_implicit resolved to the CPU/MFEM development lane; this fallback is not production-qualified"
                 .to_string(),
         );
+    }
+    if let Some(ref tt) = fem_plan
+        .mtj_interfaces
+        .as_ref()
+        .and_then(|mtj| mtj.tunnel_transport.as_ref())
+    {
+        for id in &tt.provenance_identifiers {
+            provenance_notes.push(format!("mtj:{id}"));
+        }
     }
     if let Some(note) = direct_minimizer_demag_policy_note {
         provenance_notes.push(note);

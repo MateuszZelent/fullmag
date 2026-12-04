@@ -167,6 +167,135 @@ fn prescribed_fem_vcma_voltage_v(problem: &ProblemIR, ipma_id: &str) -> Option<f
         .filter(|value| value.is_finite())
 }
 
+fn build_resolved_external_circuit_and_field_line(
+    problem: &ProblemIR,
+    circ: &fullmag_ir::ExternalCircuitIR,
+    tunnel_barrier_index: u32,
+    reject_solved_antenna_drive: bool,
+) -> Result<(fullmag_ir::mtj::ResolvedFdmExternalCircuitIR, Option<fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR>), String> {
+    let dc_envelope = circ
+        .dc_envelope
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value::<TimeEnvelopeIR>(v.clone()))
+        .transpose()
+        .map_err(|err| {
+            format!(
+                "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuit '{}' invalid dc_envelope: {err}",
+                circ.id
+            )
+        })?;
+    let parsed_fl = circ.parse_field_line_drive().map_err(|reason| {
+        format!(
+            "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuit '{}' {reason}",
+            circ.id
+        )
+    })?;
+
+    let mut field_line_basis = None;
+    if let Some(ref fl) = parsed_fl {
+        if let Some(ref strip) = fl.analytic_strip {
+            field_line_basis = Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::AnalyticStrip(
+                strip.clone(),
+            ));
+        } else if let Some(ref drive_id) = fl.drive_id {
+            if reject_solved_antenna_drive {
+                return Err(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuit '{}' SolvedAntennaDrive '{drive_id}' is unsupported on FEM M2.2d-1 (use analytic_strip)",
+                    circ.id
+                ));
+            }
+            if let Some(drive) = problem
+                .solved_antenna_drives
+                .iter()
+                .find(|d| d.id == *drive_id)
+            {
+                field_line_basis =
+                    Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+                        drive_id: drive.id.clone(),
+                        projection_ref: drive.projection_ref.clone(),
+                        port_mode_id: drive.port_mode_id.clone(),
+                    });
+            }
+        }
+    } else if circ.topology == ExternalCircuitTopologyIR::SeriesRectenna {
+        if let Some(drive) = problem.solved_antenna_drives.first() {
+            if reject_solved_antenna_drive {
+                return Err(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuit '{}' SeriesRectenna SolvedAntennaDrive '{}' is unsupported on FEM M2.2d-1 (use analytic_strip)",
+                    circ.id, drive.id
+                ));
+            }
+            field_line_basis = Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+                drive_id: drive.id.clone(),
+                projection_ref: drive.projection_ref.clone(),
+                port_mode_id: drive.port_mode_id.clone(),
+            });
+        }
+    }
+
+    let (dc_source_kind, dc_bias_si) = if let Some(v) = circ.dc_bias_voltage {
+        (fullmag_ir::mtj::MtjDcSourceKindIR::Voltage, v)
+    } else if circ.dc_bias_current != 0.0 || dc_envelope.is_some() {
+        (fullmag_ir::mtj::MtjDcSourceKindIR::Current, circ.dc_bias_current)
+    } else {
+        (fullmag_ir::mtj::MtjDcSourceKindIR::None, 0.0)
+    };
+    let rf_enabled = circ.rf_power_dbm.is_some();
+    let rf_v_th_peak_v = circ.rf_power_dbm.map_or(0.0, |p_dbm| {
+        let p_inc = 10.0_f64.powf((p_dbm - 30.0) / 10.0);
+        (8.0 * circ.z0 * p_inc).sqrt()
+    });
+    let ideal_bias_tee = circ.bias_tee_c.is_none() && circ.bias_tee_l.is_none();
+    let field_line_ext_current_a = if circ.topology
+        == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
+    {
+        parsed_fl.as_ref().and_then(|fl| fl.peak_current_a)
+    } else {
+        None
+    };
+    let field_line_ext_envelope = if circ.topology
+        == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
+    {
+        parsed_fl.and_then(|fl| fl.envelope)
+    } else {
+        None
+    };
+
+    Ok((
+        fullmag_ir::mtj::ResolvedFdmExternalCircuitIR {
+            id: circ.id.clone(),
+            topology: circ.topology,
+            tunnel_barrier_index,
+            tunnel_barrier_id: circ.tunnel_barrier_id.clone(),
+            top_terminal_id: circ.top_terminal_id.clone(),
+            bottom_terminal_id: circ.bottom_terminal_id.clone(),
+            dc_source_kind,
+            dc_bias_si,
+            dc_envelope,
+            rf_enabled,
+            z0_ohm: circ.z0,
+            rf_power_dbm: circ.rf_power_dbm,
+            rf_v_th_peak_v,
+            rf_frequency_hz: circ.rf_frequency_hz.unwrap_or(0.0),
+            rf_phase_rad: circ.rf_phase_rad,
+            r_series_ohm: circ.r_series,
+            r_shunt_ohm: circ.r_shunt,
+            c_pad_f: circ.c_pad,
+            l_field_line_h: circ.l_field_line,
+            bias_tee_c_f: circ.bias_tee_c,
+            bias_tee_l_h: circ.bias_tee_l,
+            ideal_bias_tee,
+            r_load_ohm: circ.r_load,
+            field_line_ext_current_a,
+            field_line_ext_envelope,
+            newton_tol_v: 1.0e-12,
+            newton_max_iters: 24,
+        },
+        field_line_basis,
+    ))
+}
+
 fn prescribed_fem_tunnel_terminal_potentials_v(problem: &ProblemIR) -> Result<(f64, f64), String> {
     let Some(raw) = problem
         .problem_meta
@@ -529,8 +658,10 @@ pub fn validate_mtj_problem_legality(
                             tb.id
                         ));
                     }
-                    if let Err(reason) = prescribed_fem_tunnel_terminal_potentials_v(problem) {
-                        errors.push(reason);
+                    if !problem.external_circuits.iter().any(|c| c.enabled) {
+                        if let Err(reason) = prescribed_fem_tunnel_terminal_potentials_v(problem) {
+                            errors.push(reason);
+                        }
                     }
                     match &tb.surface_selector {
                         SurfaceSelectorIR::MultilayerFacePair {
@@ -800,7 +931,49 @@ pub fn validate_mtj_problem_legality(
                     circ.id, circ.tunnel_barrier_id
                 ));
             }
-            if !is_multilayer_fdm_fp64 {
+            if resolved_backend == BackendTarget::Fem {
+                let is_fem_cpu_fp64_te = !forced_gpu
+                    && is_fem_m2_1_fp64
+                    && enabled_fem_broken_h1_count == 1
+                    && matches!(problem.study, StudyIR::TimeEvolution { .. });
+                let has_broken_h1_target = enabled_barrier_ids
+                    .get(circ.tunnel_barrier_id.as_str())
+                    .is_some_and(|tb| {
+                        tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
+                    });
+                if problem
+                    .problem_meta
+                    .runtime_metadata
+                    .contains_key("mtj_terminal_potentials_v")
+                {
+                    errors.push(format!(
+                        "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuits[{idx}] ('{}') duplicates runtime_metadata.mtj_terminal_potentials_v on FEM",
+                        circ.id
+                    ));
+                }
+                let uses_solved_antenna = parsed_fl.as_ref().is_some_and(|fl| {
+                    fl.drive_id.is_some() && fl.analytic_strip.is_none()
+                }) || (circ.topology == ExternalCircuitTopologyIR::SeriesRectenna
+                    && parsed_fl.as_ref().is_none_or(|fl| fl.analytic_strip.is_none())
+                    && !problem.solved_antenna_drives.is_empty());
+                if uses_solved_antenna {
+                    errors.push(format!(
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM in M2.2d-1 (use analytic_strip)",
+                        circ.id
+                    ));
+                }
+                if !is_fem_cpu_fp64_te || !has_broken_h1_target {
+                    errors.push(format!(
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 CPU TimeEvolution with a single broken_h1_robin barrier in M2.2d-1",
+                        circ.id
+                    ));
+                    if forced_gpu {
+                        errors.push(format!(
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM ExternalCircuit without GPU lane support",
+                        ));
+                    }
+                }
+            } else if !is_multilayer_fdm_fp64 {
                 errors.push(format!(
                     "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') requires multilayer FDM FP64 in Milestone 1.2",
                     circ.id
@@ -3366,10 +3539,47 @@ pub fn resolve_fem_mtj_tunnel_transport(
         interface_topology_digest: marker.interface_topology_digest.clone(),
     };
 
-    let (minus_terminal_potential_v, plus_terminal_potential_v) =
+    let active_circuits: Vec<&fullmag_ir::ExternalCircuitIR> = problem
+        .external_circuits
+        .iter()
+        .filter(|c| c.enabled && c.tunnel_barrier_id == tb.id)
+        .collect();
+    if active_circuits.len() > 1 {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_CIRCUIT_DUPLICATE_TERMINAL_DRIVE}: at most one enabled ExternalCircuit may bind to '{}'",
+                tb.id
+            )],
+        });
+    }
+    let (external_circuit, field_line_basis) = if let Some(circ) = active_circuits.first() {
+        let (rc, fl) = build_resolved_external_circuit_and_field_line(problem, circ, 0, true)
+            .map_err(|reason| PlanError {
+                reasons: vec![reason],
+            })?;
+        (Some(rc), fl)
+    } else {
+        (None, None)
+    };
+
+    let (minus_terminal_potential_v, plus_terminal_potential_v) = if external_circuit.is_some() {
+        if problem
+            .problem_meta
+            .runtime_metadata
+            .contains_key("mtj_terminal_potentials_v")
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: ExternalCircuit duplicates runtime_metadata.mtj_terminal_potentials_v"
+                )],
+            });
+        }
+        (0.0, 0.0)
+    } else {
         prescribed_fem_tunnel_terminal_potentials_v(problem).map_err(|reason| PlanError {
             reasons: vec![reason],
-        })?;
+        })?
+    };
     let has_nonzero_torkance = tb.torkance_dl_a1 != 0.0
         || tb.torkance_dl_a2 != 0.0
         || tb.torkance_fl_b0 != 0.0
@@ -3384,6 +3594,25 @@ pub fn resolve_fem_mtj_tunnel_transport(
             && ipma.tunnel_barrier_id.as_deref() == Some(tb.id.as_str())
     });
 
+    let explicit_oersted_term = problem.energy_terms.iter().any(|term| {
+        matches!(
+            term,
+            EnergyTermIR::OerstedField {
+                model: OerstedFieldModelIR::FromCurrentSolution,
+                ..
+            }
+        )
+    });
+    let circuit_needs_oersted = external_circuit.as_ref().is_some_and(|c| {
+        c.topology == ExternalCircuitTopologyIR::SeriesRectenna || field_line_basis.is_some()
+    });
+    let oersted_enabled = explicit_oersted_term || circuit_needs_oersted;
+    let oersted = fullmag_ir::mtj::ResolvedFdmMtjOerstedIR {
+        enabled: oersted_enabled,
+        lead_closure: fullmag_ir::mtj::MtjOerstedLeadClosureIR::SemiInfiniteZ,
+        field_line_basis,
+    };
+
     let operator_version = "fem_charge_tunnel_broken_h1_robin.v1".to_string();
     let engine = "fem_charge_tunnel_robin_hypre_cpu_v1".to_string();
     let mut provenance_identifiers = vec![
@@ -3396,6 +3625,26 @@ pub fn resolve_fem_mtj_tunnel_transport(
     }
     if bind_vcma_voltage_view {
         provenance_identifiers.push("vcma:dynamic_barrier_voltage_view.v1".to_string());
+    }
+    if oersted_enabled {
+        provenance_identifiers.push("operator:mtj_multi_source_oersted_superposition.v1".to_string());
+    }
+    if let Some(ref circ) = external_circuit {
+        provenance_identifiers.push("formula:mtj_circuit_lumped_dae.fullmag.v1".to_string());
+        provenance_identifiers.push("residual:circuit_kcl_kvl_residual.v1".to_string());
+        let topo_id = match circ.topology {
+            ExternalCircuitTopologyIR::FourTerminal => "realization:mtj_circuit_4t_kelvin.v1",
+            ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
+                "realization:mtj_circuit_2t_independent_fl.v1"
+            }
+            ExternalCircuitTopologyIR::SeriesRectenna => "realization:mtj_circuit_series_rectenna.v1",
+        };
+        provenance_identifiers.push(topo_id.to_string());
+        if circ.rf_enabled {
+            provenance_identifiers.push("formula:mtj_spin_diode_lockin.fullmag.v1".to_string());
+            provenance_identifiers.push("operator:mtj_lockin_cycle_demodulator.v1".to_string());
+        }
+        provenance_identifiers.push("engine:mtj_circuit_stage_dae_cpu_v1".to_string());
     }
 
     Ok(Some(ResolvedFemMtjTransportIR {
@@ -3414,6 +3663,8 @@ pub fn resolve_fem_mtj_tunnel_transport(
         plus_terminal_potential_v,
         enable_interface_stt,
         bind_vcma_voltage_view,
+        external_circuit,
+        oersted,
         provenance_identifiers,
     }))
 }
@@ -5526,7 +5777,7 @@ mod tests {
     }
 
     #[test]
-    fn mtj_m22c_rejects_invalid_terminal_potentials_and_fem_external_circuit() {
+    fn mtj_m22d1_admits_fem_external_circuit_and_oersted_and_fails_closed() {
         let mut bad_v = fem_m22c_split_pair_problem();
         bad_v.problem_meta.runtime_metadata.insert(
             "mtj_terminal_potentials_v".to_string(),
@@ -5541,39 +5792,194 @@ mod tests {
             err.reasons
         );
 
-        let mut with_circuit = fem_m22c_split_pair_problem();
-        with_circuit.external_circuits.push(ExternalCircuitIR {
-            id: "circ_4t".to_string(),
+        let base_circuit = |topo: ExternalCircuitTopologyIR| ExternalCircuitIR {
+            id: "circ_fem".to_string(),
             schema_version: "mtj_external_circuit.v1".to_string(),
-            topology: ExternalCircuitTopologyIR::FourTerminal,
+            topology: topo,
             tunnel_barrier_id: "mgo".to_string(),
             top_terminal_id: "rl".to_string(),
             bottom_terminal_id: "pl".to_string(),
             dc_bias_current: 0.0,
             dc_bias_voltage: Some(0.2),
             dc_envelope: None,
-            rf_power_dbm: None,
-            rf_frequency_hz: None,
+            rf_power_dbm: Some(-20.0),
+            rf_frequency_hz: Some(2.0e9),
             rf_phase_rad: 0.0,
             z0: 50.0,
-            r_series: 0.0,
+            r_series: if topo == ExternalCircuitTopologyIR::FourTerminal {
+                0.0
+            } else {
+                5.0
+            },
             r_shunt: None,
-            c_pad: 0.0,
-            l_field_line: 0.0,
-            bias_tee_c: None,
-            bias_tee_l: None,
+            c_pad: 5.0e-15,
+            l_field_line: if topo == ExternalCircuitTopologyIR::SeriesRectenna {
+                0.5e-9
+            } else {
+                0.0
+            },
+            bias_tee_c: Some(1.0e-12),
+            bias_tee_l: Some(1.0e-9),
             r_load: None,
-            field_line_drive: None,
+            field_line_drive: if topo == ExternalCircuitTopologyIR::FourTerminal {
+                None
+            } else {
+                Some(serde_json::json!({
+                    "kind": "analytic_strip",
+                    "width_m": 200.0e-9,
+                    "height_m": 80.0e-9,
+                    "direction": [1.0, 0.0, 0.0],
+                    "current_a": if topo == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine { 1.0e-3 } else { 0.0 }
+                }))
+            },
             enabled: true,
+        };
+
+        let circuit_base_problem = || {
+            let mut p = fem_m22c_split_pair_problem();
+            p.problem_meta.runtime_metadata.remove("mtj_terminal_potentials_v");
+            p
+        };
+
+        // 1. Admits FourTerminal + OerstedField + electrical & spin_diode scalar outputs.
+        let mut ir_4t = circuit_base_problem();
+        ir_4t.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
+        ir_4t.energy_terms.push(EnergyTermIR::OerstedField {
+            id: Some("mtj_oersted".to_string()),
+            model: OerstedFieldModelIR::FromCurrentSolution,
+            source: "mtj_charge".to_string(),
         });
-        let err = plan(&with_circuit)
-            .expect_err("ExternalCircuit on FEM must stay fail-closed until M2.3");
+        if let StudyIR::TimeEvolution { sampling, .. } = &mut ir_4t.study {
+            sampling.outputs.push(OutputIR::Scalar {
+                name: "mtj_resistance".to_string(),
+                every_seconds: 1.0e-12,
+            });
+            sampling.outputs.push(OutputIR::Scalar {
+                name: "spin_diode_rectified_voltage".to_string(),
+                every_seconds: 1.0e-12,
+            });
+        }
+        let exec_4t = plan(&ir_4t).expect("FEM M2.2d-1 4T + Oersted should plan");
+        assert!(exec_4t
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:engine:mtj_circuit_stage_dae_cpu_v1"));
+        assert!(exec_4t
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:operator:mtj_multi_source_oersted_superposition.v1"));
+        let fullmag_ir::BackendPlanIR::Fem(fem_4t) = exec_4t.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_4t = fem_4t
+            .mtj_interfaces
+            .expect("mtj_interfaces")
+            .tunnel_transport
+            .expect("tunnel_transport");
+        assert!(tr_4t.external_circuit.is_some());
+        assert!(tr_4t.oersted.enabled);
+
+        // 2. Admits TwoTerminalWithFieldLine (AnalyticStrip) & SeriesRectenna.
+        for topo in [
+            ExternalCircuitTopologyIR::TwoTerminalWithFieldLine,
+            ExternalCircuitTopologyIR::SeriesRectenna,
+        ] {
+            let mut ir_t = circuit_base_problem();
+            let mut c = base_circuit(topo);
+            if topo == ExternalCircuitTopologyIR::SeriesRectenna {
+                // SeriesRectenna forbids independent current_a on field_line_drive.
+                c.field_line_drive = Some(serde_json::json!({
+                    "kind": "analytic_strip",
+                    "width_m": 200.0e-9,
+                    "height_m": 80.0e-9,
+                    "direction": [1.0, 0.0, 0.0]
+                }));
+            }
+            ir_t.external_circuits.push(c);
+            let exec_t = plan(&ir_t).expect("FEM 2T+FL / SeriesRectenna should plan");
+            let fullmag_ir::BackendPlanIR::Fem(fem_t) = exec_t.backend_plan else {
+                panic!("expected FEM plan");
+            };
+            let tr_t = fem_t.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+            assert!(tr_t.oersted.enabled);
+            assert!(tr_t.oersted.field_line_basis.is_some());
+        }
+
+        // 3. Rejects duplicate drive (ExternalCircuit + runtime_metadata.mtj_terminal_potentials_v).
+        let mut dup = circuit_base_problem();
+        dup.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
+        dup.problem_meta.runtime_metadata.insert(
+            "mtj_terminal_potentials_v".to_string(),
+            serde_json::json!(0.15),
+        );
+        let err_dup = plan(&dup).expect_err("duplicate terminal drive on FEM must fail closed");
         assert!(
-            err.reasons
+            err_dup
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)),
+            "expected {ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}, got {:?}",
+            err_dup.reasons
+        );
+
+        // 4. Rejects forced GPU with ExternalCircuit without silent CPU fallback.
+        let mut gpu = circuit_base_problem();
+        gpu.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
+        gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+        gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let err_gpu = plan(&gpu).expect_err("FEM GPU ExternalCircuit must fail closed");
+        assert!(
+            err_gpu
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+            "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
+            err_gpu.reasons
+        );
+
+        // 5. Rejects SolvedAntennaDrive field_line_drive on FEM in M2.2d-1.
+        let mut ant = circuit_base_problem();
+        let mut c_ant = base_circuit(ExternalCircuitTopologyIR::TwoTerminalWithFieldLine);
+        c_ant.r_series = 5.0;
+        c_ant.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
+        ant.external_circuits.push(c_ant);
+        let err_ant = plan(&ant).expect_err("SolvedAntennaDrive on FEM must fail closed in M2.2d-1");
+        assert!(
+            err_ant
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)
+                    && r.contains("SolvedAntennaDrive")),
+            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE} SolvedAntennaDrive, got {:?}",
+            err_ant.reasons
+        );
+
+        // 6. Rejects FEM IvSweep with ExternalCircuit.
+        let mut iv = circuit_base_problem();
+        iv.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
+        iv.study = StudyIR::IvSweep {
+            schema_version: "mtj_iv_sweep_stage.v1".to_string(),
+            mode: IvSweepModeIR::Voltage,
+            schedule: vec![0.1],
+            circuit_id: Some("circ_fem".to_string()),
+            settle_policy: "damped_llg_steady_state".to_string(),
+            stop_on_breakdown_ratio: 0.9,
+            record_per_layer_magnetization: false,
+            sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
+        };
+        let err_iv = plan(&iv).expect_err("FEM IvSweep must fail closed in M2.2d-1");
+        assert!(
+            err_iv
+                .reasons
                 .iter()
                 .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
             "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
-            err.reasons
+            err_iv.reasons
         );
     }
 }
