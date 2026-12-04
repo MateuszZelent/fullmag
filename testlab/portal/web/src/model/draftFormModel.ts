@@ -1,0 +1,403 @@
+import type {
+  AssertionKind,
+  EnvironmentRecord,
+  ScenarioAssertion,
+  ScenarioDraftInput,
+  ScenarioMode,
+  ScenarioRecord,
+  ScenarioStep,
+  ScenarioVersionRecord,
+  UiScope,
+} from "@testlab/contracts";
+
+export interface DraftAssertionFormRow {
+  assertion_id: string;
+  step_id: string;
+  kind: AssertionKind;
+  locatorType: "test_id" | "role";
+  locatorValue: string;
+  locatorName: string;
+  expectedText: string;
+  expectedBool: boolean;
+  expectedProfile: string;
+  actualArtifact: string;
+  actualField: string;
+  referenceField: string;
+  referenceSource: string;
+  referenceSha256: string;
+  unit: string;
+  atol: string;
+  rtol: string;
+  description: string;
+}
+
+export interface DraftFormState {
+  scenario_id: string;
+  title: string;
+  goal: string;
+  author: string;
+  mode: ScenarioMode;
+  ui_scope: UiScope;
+  target: string;
+  profile: string;
+  timeout_s: string;
+  steps: ScenarioStep[];
+  assertions: DraftAssertionFormRow[];
+}
+
+export function createDefaultAssertionRow(
+  kind: AssertionKind,
+  index: number,
+  stepId = "s1",
+): DraftAssertionFormRow {
+  return {
+    assertion_id: `a${index}`,
+    step_id: stepId,
+    kind,
+    locatorType: "test_id",
+    locatorValue: "observed-result",
+    locatorName: "",
+    expectedText: "gotowy",
+    expectedBool: true,
+    expectedProfile: "solver-cpu-default",
+    actualArtifact: "result_summary.json",
+    actualField: "scalar_value",
+    referenceField: "scalar_value",
+    referenceSource: "neutral-reference-v1",
+    referenceSha256: "",
+    unit: "1",
+    atol: "1e-6",
+    rtol: "1e-4",
+    description: "",
+  };
+}
+
+export function createNeutralDraftState(
+  mode: ScenarioMode,
+  uiScope: UiScope = "interface_only",
+): DraftFormState {
+  if (mode === "solver_headless") {
+    return {
+      scenario_id: "solver-neutral-check",
+      title: "Kontrola bazowa solvera bez UI",
+      goal: "Zweryfikować uruchomienie neutralnego skryptu obliczeniowego przez adapter oraz porównanie wyniku liczbowego ze wzorcem.",
+      author: "operator",
+      mode: "solver_headless",
+      ui_scope: "interface_only",
+      target: "solver-runtime-cpu",
+      profile: "solver-cpu-default",
+      timeout_s: "120",
+      steps: [
+        {
+          step_id: "s1",
+          action: "Przekaż neutralny skrypt scenario.py do adaptera i zapisz podsumowanie obliczeń.",
+        },
+      ],
+      assertions: [
+        createDefaultAssertionRow("solver.completed", 1, "s1"),
+        createDefaultAssertionRow("numeric.close", 2, "s1"),
+      ],
+    };
+  }
+
+  if (uiScope === "interface_and_solver") {
+    return {
+      scenario_id: "ui-solver-e2e-check",
+      title: "Ścieżka UI uruchamiająca solver",
+      goal: "Potwierdzić akcję użytkownika w interfejsie oraz powiązanie jej z zakończonym wykonaniem solvera.",
+      author: "operator",
+      mode: "ui",
+      ui_scope: "interface_and_solver",
+      target: "application-ui",
+      profile: "chromium-headless",
+      timeout_s: "120",
+      steps: [
+        {
+          step_id: "s1",
+          action: "Otwórz widok główny aplikacji i zainicjuj zadanie obliczeniowe z poziomu UI.",
+        },
+      ],
+      assertions: [
+        createDefaultAssertionRow("ui.visible", 1, "s1"),
+        createDefaultAssertionRow("solver.completed", 2, "s1"),
+      ],
+    };
+  }
+
+  return {
+    scenario_id: "ui-interface-check",
+    title: "Kontrola widoku interfejsu użytkownika",
+    goal: "Zweryfikować poprawność interakcji i widoczności elementów interfejsu w izolowanej sesji Playwright.",
+    author: "operator",
+    mode: "ui",
+    ui_scope: "interface_only",
+    target: "application-ui",
+    profile: "chromium-headless",
+    timeout_s: "60",
+    steps: [
+      {
+        step_id: "s1",
+        action: "Otwórz główny ekran aplikacji, wykonaj akcję testową i potwierdź wynik w DOM.",
+      },
+    ],
+    assertions: [createDefaultAssertionRow("ui.visible", 1, "s1")],
+  };
+}
+
+export function formStateFromVersion(version: ScenarioVersionRecord, author: string): DraftFormState {
+  const assertions: DraftAssertionFormRow[] = version.manifest.assertions.map((a, idx) => {
+    const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id);
+    base.assertion_id = a.assertion_id;
+    base.description = a.description ?? "";
+
+    if (a.kind === "ui.visible") {
+      base.expectedBool = a.expected;
+      if ("test_id" in a.locator) {
+        base.locatorType = "test_id";
+        base.locatorValue = a.locator.test_id;
+      } else {
+        base.locatorType = "role";
+        base.locatorValue = a.locator.role;
+        base.locatorName = a.locator.name ?? "";
+      }
+    } else if (a.kind === "ui.text") {
+      base.expectedText = a.expected;
+      if ("test_id" in a.locator) {
+        base.locatorType = "test_id";
+        base.locatorValue = a.locator.test_id;
+      } else {
+        base.locatorType = "role";
+        base.locatorValue = a.locator.role;
+        base.locatorName = a.locator.name ?? "";
+      }
+    } else if (a.kind === "ui.value") {
+      base.expectedText = String(a.expected);
+      if ("test_id" in a.locator) {
+        base.locatorType = "test_id";
+        base.locatorValue = a.locator.test_id;
+      } else {
+        base.locatorType = "role";
+        base.locatorValue = a.locator.role;
+        base.locatorName = a.locator.name ?? "";
+      }
+    } else if (a.kind === "solver.completed") {
+      base.expectedProfile = a.expected_profile ?? version.profile;
+    } else if (a.kind === "numeric.close") {
+      base.actualArtifact = a.actual.artifact;
+      base.actualField = a.actual.field;
+      base.referenceField = a.reference.field;
+      base.referenceSource = a.reference.source ?? "";
+      base.referenceSha256 = a.reference.sha256 ?? "";
+      base.unit = a.unit;
+      base.atol = String(a.atol);
+      base.rtol = String(a.rtol);
+    }
+    return base;
+  });
+
+  return {
+    scenario_id: version.scenario_id,
+    title: version.manifest.title,
+    goal: version.goal,
+    author,
+    mode: version.mode,
+    ui_scope: version.ui_scope ?? "interface_only",
+    target: version.target,
+    profile: version.profile,
+    timeout_s: String(version.timeout_s),
+    steps: version.manifest.steps.map((s) => ({ ...s })),
+    assertions,
+  };
+}
+
+export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftInput {
+  const assertions: ScenarioAssertion[] = state.assertions.map((row) => {
+    const desc = row.description.trim() ? { description: row.description.trim() } : {};
+    const locator =
+      row.locatorType === "test_id"
+        ? { test_id: row.locatorValue.trim() }
+        : row.locatorName.trim()
+          ? { role: row.locatorValue.trim(), name: row.locatorName.trim() }
+          : { role: row.locatorValue.trim() };
+
+    switch (row.kind) {
+      case "ui.visible":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "ui.visible",
+          locator,
+          expected: row.expectedBool,
+          ...desc,
+        };
+      case "ui.text":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "ui.text",
+          locator,
+          expected: row.expectedText,
+          ...desc,
+        };
+      case "ui.value":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "ui.value",
+          locator,
+          expected: row.expectedText,
+          ...desc,
+        };
+      case "solver.completed":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "solver.completed",
+          ...(row.expectedProfile.trim() ? { expected_profile: row.expectedProfile.trim() } : {}),
+          ...desc,
+        };
+      case "numeric.close":
+        return {
+          assertion_id: row.assertion_id.trim(),
+          step_id: row.step_id.trim(),
+          kind: "numeric.close",
+          actual: {
+            artifact: row.actualArtifact.trim(),
+            field: row.actualField.trim(),
+          },
+          reference: {
+            ...(row.referenceSha256.trim() ? { sha256: row.referenceSha256.trim() } : {}),
+            field: row.referenceField.trim(),
+            ...(row.referenceSource.trim() ? { source: row.referenceSource.trim() } : {}),
+          },
+          unit: row.unit.trim(),
+          atol: Number(row.atol),
+          rtol: Number(row.rtol),
+          ...desc,
+        };
+    }
+  });
+
+  return {
+    scenario_id: state.scenario_id.trim(),
+    title: state.title.trim(),
+    goal: state.goal.trim(),
+    author: state.author.trim() || "operator",
+    mode: state.mode,
+    // Omit ui_scope completely for solver_headless as mandated by testlab/v1.
+    ...(state.mode === "ui" ? { ui_scope: state.ui_scope } : {}),
+    target: state.target.trim(),
+    profile: state.profile.trim(),
+    timeout_s: Number.parseInt(state.timeout_s, 10),
+    steps: state.steps.map((s) => ({
+      step_id: s.step_id.trim(),
+      action: s.action.trim(),
+    })),
+    assertions,
+  };
+}
+
+export function updateDraftStep(
+  state: DraftFormState,
+  stepIndex: number,
+  patch: { step_id?: string; action?: string },
+): DraftFormState {
+  const previousStep = state.steps[stepIndex];
+  if (!previousStep) return state;
+
+  const nextSteps = state.steps.map((step, i) =>
+    i === stepIndex ? { ...step, ...patch } : step,
+  );
+
+  if (patch.step_id === undefined || patch.step_id === previousStep.step_id) {
+    return { ...state, steps: nextSteps };
+  }
+
+  const prevId = previousStep.step_id;
+  const nextId = patch.step_id;
+  const prevTrimmed = prevId.trim();
+  const otherStepHasPrevId = nextSteps.some(
+    (step, i) =>
+      i !== stepIndex &&
+      (step.step_id === prevId ||
+        (prevTrimmed !== "" && step.step_id.trim() === prevTrimmed)),
+  );
+  if (otherStepHasPrevId) {
+    return { ...state, steps: nextSteps };
+  }
+
+  const nextAssertions = state.assertions.map((row) =>
+    row.step_id === prevId ||
+    (prevTrimmed !== "" && row.step_id.trim() === prevTrimmed)
+      ? { ...row, step_id: nextId }
+      : row,
+  );
+
+  return {
+    ...state,
+    steps: nextSteps,
+    assertions: nextAssertions,
+  };
+}
+
+export function removeDraftStep(
+  state: DraftFormState,
+  stepIndex: number,
+): DraftFormState {
+  if (state.steps.length <= 1 || stepIndex < 0 || stepIndex >= state.steps.length) {
+    return state;
+  }
+
+  const nextSteps = state.steps.filter((_, i) => i !== stepIndex);
+  const fallbackStepId = nextSteps[0]?.step_id ?? "s1";
+  const remainingExact = new Set(nextSteps.map((step) => step.step_id));
+  const remainingTrimmed = new Set(
+    nextSteps.map((step) => step.step_id.trim()).filter((id) => id !== ""),
+  );
+
+  const nextAssertions = state.assertions.map((row) => {
+    const trimmed = row.step_id.trim();
+    const stillValid =
+      remainingExact.has(row.step_id) ||
+      (trimmed !== "" && remainingTrimmed.has(trimmed));
+    return stillValid ? row : { ...row, step_id: fallbackStepId };
+  });
+
+  return {
+    ...state,
+    steps: nextSteps,
+    assertions: nextAssertions,
+  };
+}
+
+export function upsertScenarioRecord(
+  scenarios: readonly ScenarioRecord[],
+  saved: ScenarioRecord,
+): ScenarioRecord[] {
+  return [saved, ...scenarios.filter((item) => item.scenario_id !== saved.scenario_id)];
+}
+
+export function resolvePreferredEnvironmentId(
+  environments: readonly EnvironmentRecord[],
+  mode: ScenarioMode,
+  currentEnvId: string,
+): string {
+  if (currentEnvId && environments.some((env) => env.environment_id === currentEnvId)) {
+    return currentEnvId;
+  }
+  const matchingMode = environments.find((env) => env.supported_modes.includes(mode));
+  return matchingMode?.environment_id ?? environments[0]?.environment_id ?? "";
+}
+
+export function allowedAssertionKindsForMode(
+  mode: ScenarioMode,
+  uiScope: UiScope,
+): readonly AssertionKind[] {
+  if (mode === "solver_headless") {
+    return ["solver.completed", "numeric.close"];
+  }
+  if (uiScope === "interface_and_solver") {
+    return ["ui.visible", "ui.text", "ui.value", "solver.completed", "numeric.close"];
+  }
+  return ["ui.visible", "ui.text", "ui.value"];
+}

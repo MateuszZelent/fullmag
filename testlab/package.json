@@ -1,0 +1,34 @@
+{
+  "name": "testlab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TestLab — standalone internal test management portal and orchestration skeleton",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "workspaces": [
+    "contracts",
+    "portal/orchestration",
+    "portal/verification",
+    "portal/api",
+    "portal/web",
+    "workers/common",
+    "workers/solver",
+    "workers/ui"
+  ],
+  "scripts": {
+    "build": "npm run build -w @testlab/contracts && npm run build -w @testlab/verification && npm run build -w @testlab/orchestration && npm run build -w @testlab/worker-common && npm run build -w @testlab/worker-solver && npm run build -w @testlab/worker-ui && npm run build -w @testlab/api && npm run build -w @testlab/web",
+    "typecheck": "npm run typecheck -w @testlab/contracts && npm run typecheck -w @testlab/verification && npm run typecheck -w @testlab/orchestration && npm run typecheck -w @testlab/worker-common && npm run typecheck -w @testlab/worker-solver && npm run typecheck -w @testlab/worker-ui && npm run typecheck -w @testlab/api && npm run typecheck -w @testlab/web",
+    "test:contracts": "npm test -w @testlab/contracts",
+    "test:verification": "npm test -w @testlab/verification",
+    "test:orchestration": "npm test -w @testlab/orchestration",
+    "test:api": "npm test -w @testlab/api",
+    "test:web": "npm test -w @testlab/web",
+    "test": "npm run test:contracts && npm run test:verification && npm run test:orchestration && npm run test:api && npm run test:web"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}

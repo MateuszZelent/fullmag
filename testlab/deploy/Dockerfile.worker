@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:24-slim AS builder
+WORKDIR /app
+
+COPY package.json tsconfig.base.json ./
+COPY contracts/package.json ./contracts/
+COPY portal/orchestration/package.json ./portal/orchestration/
+COPY portal/verification/package.json ./portal/verification/
+COPY portal/api/package.json ./portal/api/
+COPY portal/web/package.json ./portal/web/
+COPY workers/common/package.json ./workers/common/
+COPY workers/solver/package.json ./workers/solver/
+COPY workers/ui/package.json ./workers/ui/
+
+RUN npm install --no-audit --no-fund
+
+COPY contracts ./contracts
+COPY workers ./workers
+
+RUN npm run build -w @testlab/contracts \
+    && npm run build -w @testlab/worker-common \
+    && npm run build -w @testlab/worker-solver \
+    && npm run build -w @testlab/worker-ui
+
+FROM node:24-slim AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    TESTLAB_PORTAL_URL=http://portal:8080
+
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/contracts/package.json ./contracts/package.json
+COPY --from=builder /app/contracts/dist ./contracts/dist
+COPY --from=builder /app/workers/common/package.json ./workers/common/package.json
+COPY --from=builder /app/workers/common/dist ./workers/common/dist
+COPY --from=builder /app/workers/solver/package.json ./workers/solver/package.json
+COPY --from=builder /app/workers/solver/dist ./workers/solver/dist
+COPY --from=builder /app/workers/ui/package.json ./workers/ui/package.json
+COPY --from=builder /app/workers/ui/dist ./workers/ui/dist
+
+USER node
+CMD ["node", "workers/common/dist/standby.js"]

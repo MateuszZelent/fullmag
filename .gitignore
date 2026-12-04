@@ -16,6 +16,7 @@ apps/desktop/src-tauri/gen/
 !/readme.md
 !.agents/**/*.md
 !.github/**/*.md
+!testlab/**/*.md
 *.zip
 *.patch
 !patches/**/*.patch
