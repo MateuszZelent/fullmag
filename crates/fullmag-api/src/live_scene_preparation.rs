@@ -428,7 +428,7 @@ fn canonical_completed_preparation_stages(
 ) -> Vec<SimulationPreparationStageSnapshot> {
     const SOLVER_INITIALIZATION_DETAIL: &str =
         "Native solver initialization is deferred until Compute; no solver was invoked during preparation";
-    const READY_DETAIL: &str = "Authored model preparation is ready; Compute has not run";
+    const READY_DETAIL: &str = "Authored model preparation is ready";
 
     CANONICAL_PREPARATION_STAGE_IDS
         .into_iter()
@@ -4237,7 +4237,7 @@ mod tests {
         assert_eq!(ready.completed_at_unix_ms, Some(now));
         assert_eq!(ready.duration_ms, Some(0));
         assert_eq!(ready.status, "completed");
-        assert_eq!(ready.detail, "Authored model preparation is ready; Compute has not run");
+        assert_eq!(ready.detail, "Authored model preparation is ready");
         assert_eq!(ready.progress_label.as_deref(), Some("ready"));
 
         let log = canonical_ready_preparation_log(now, "preparation completed");

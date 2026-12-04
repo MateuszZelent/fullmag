@@ -433,7 +433,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     airboxPreflightReady && !airboxBlockReason && !fdmGridSizingMismatch;
   const isRebuild = isFdmGridBuildRequest
     ? (fdmMembership.data?.region_membership_revision ?? 0) > 0
-    : (currentSnapshot?.meshRevision ?? 0) > 0;
+    : Boolean(currentSnapshot?.stats.manifest);
 
   const headerStatusBadge: {
     label: string;
