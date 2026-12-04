@@ -5,7 +5,9 @@
 //! runner call and final-state proof; it has no scheduler or fallback path.
 
 use anyhow::{bail, Context, Result};
-use fullmag_application::{DecodedStudyArtifact, PreparationBinding};
+use fullmag_application::{
+    DecodedStudyArtifact, PreparationBinding, FEM_RELAX_STAGE_HANDOFF_PORT_ID,
+};
 use fullmag_authoring::{StudyAcceptancePolicy, StudyOutputPort, StudyPortDataKind};
 use fullmag_ir::{
     BackendPlanIR, BackendTarget, ExecutionMode, ExecutionPrecision, RelaxationAlgorithmIR,
@@ -83,6 +85,7 @@ pub(crate) fn prepare_accepted_fem_execution(
         bail!("accepted FEM producer has no evaluator for the study acceptance policy");
     }
     validate_declared_outputs(&study_step.outputs)?;
+    let produces_relax_handoff = study_step.outputs.iter().any(is_relax_handoff_output);
 
     // Receipts are keyed by the durable task id, not the study step id.
     let preparation = accepted
@@ -132,7 +135,27 @@ pub(crate) fn prepare_accepted_fem_execution(
             "source": "managed_launcher"
         }),
     );
-    validate_native_fem_preflight(&problem, &execution_plan, runtime)?;
+    if produces_relax_handoff {
+        for (key, value) in [
+            ("producer_run_id", accepted_step.claim.run_id.as_str()),
+            ("producer_stage_id", accepted_step.step_id.as_str()),
+            ("producer_stage_kind", "relaxation"),
+        ] {
+            if problem
+                .problem_meta
+                .runtime_metadata
+                .get(key)
+                .is_some_and(|existing| existing.as_str() != Some(value))
+            {
+                bail!("FEM Relax producer metadata differs from the accepted worker identity");
+            }
+            problem
+                .problem_meta
+                .runtime_metadata
+                .insert(key.into(), serde_json::json!(value));
+        }
+    }
+    validate_native_fem_preflight(&problem, &execution_plan, runtime, produces_relax_handoff)?;
     let stage_mesh = StageFemMeshAsset::build_from_backend_plan(&execution_plan.backend_plan)
         .context("accepted FEM plan has no stage mesh identity")?;
     let until_seconds = crate::accepted_study_worker::accepted_runner_horizon(accepted_step)
@@ -227,14 +250,41 @@ pub(crate) fn execute_accepted_fem_attempt(
     // The shared output collector performs the metadata-size preflight before
     // allocating each explicit artifact. Reuse its owned state bytes instead
     // of reading m_final.json a second time.
-    let outputs = crate::accepted_study_worker::collect_runner_study_outputs(
-        &prepared.output_ports,
+    let state_and_scalar_ports: Vec<_> = prepared
+        .output_ports
+        .iter()
+        .filter(|port| !is_relax_handoff_output(port))
+        .cloned()
+        .collect();
+    let mut outputs = crate::accepted_study_worker::collect_runner_study_outputs(
+        &state_and_scalar_ports,
         &prepared.case_id,
         &result,
-        &attempt_output_dir,
+        attempt_output_dir,
         prepared.output_storage_budget,
     )
     .context("collect bounded typed outputs from accepted FEM attempt")?;
+    if prepared.output_ports.iter().any(is_relax_handoff_output) {
+        let published_bytes = outputs.iter().try_fold(0_u64, |total, output| {
+            total
+                .checked_add(u64::try_from(output.bytes.len())?)
+                .context("accepted FEM output storage accounting overflow")
+        })?;
+        let remaining_bytes = prepared
+            .output_storage_budget
+            .checked_sub(published_bytes)
+            .context("state and scalar outputs exceed the accepted FEM storage budget")?;
+        outputs.push(
+            crate::accepted_relax_equilibrium::collect_handoff(
+                accepted_step,
+                prepared,
+                &result,
+                attempt_output_dir,
+                remaining_bytes,
+            )
+            .context("collect exact native FEM Relax equilibrium for the modal stage")?,
+        );
+    }
     let state_output = outputs
         .iter()
         .find(|output| output.port_id == "final_state")
@@ -562,6 +612,7 @@ fn validate_native_fem_preflight(
     problem: &fullmag_ir::ProblemIR,
     execution_plan: &fullmag_ir::ExecutionPlanIR,
     accepted_runtime: &crate::accepted_study_worker::AcceptedFemRuntime,
+    produces_relax_handoff: bool,
 ) -> Result<()> {
     let runtime = fullmag_runner::resolve_session_runtime_for_plan_and_preview(
         problem,
@@ -595,15 +646,19 @@ fn validate_native_fem_preflight(
     let BackendPlanIR::Fem(fem_plan) = &execution_plan.backend_plan else {
         bail!("accepted FEM preflight requires a time-domain FEM plan");
     };
-    if !fem_plan.mesh.periodic_node_pairs.is_empty() {
-        // The runner's FemStaticPbcLane is crate-private and its reference
-        // reduction is not an accepted native producer contract. Refuse every
-        // periodic lane here until the runner exports an immutable native-lane
-        // attestation; this keeps ReferenceReduction and hidden fallback out of
-        // the accepted attempt before any solver side effect.
-        bail!(
-            "accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation; ReferenceReduction and fallback are forbidden"
-        );
+    if produces_relax_handoff {
+        if accepted_runtime.resolved_device != "cpu"
+            || !matches!(&problem.study, StudyIR::Relaxation { .. })
+            || fem_plan.relaxation.is_none()
+        {
+            bail!("accepted equilibrium handoff requires a native FEM CPU Relax stage");
+        }
+        fullmag_runner::validate_fem_relaxation_producer_source_scope(fem_plan)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    } else if !fem_plan.mesh.periodic_node_pairs.is_empty() {
+        bail!("accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation for a certified Relax handoff");
     }
     Ok(())
 }
@@ -630,6 +685,10 @@ fn validate_fem_preparation(preparation: &fullmag_application::PreparationReceip
     Ok(())
 }
 
+fn is_relax_handoff_output(port: &StudyOutputPort) -> bool {
+    port.data_kind == StudyPortDataKind::Artifact && port.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID
+}
+
 pub(crate) fn validate_declared_outputs(outputs: &[StudyOutputPort]) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut final_state = false;
@@ -647,8 +706,9 @@ pub(crate) fn validate_declared_outputs(outputs: &[StudyOutputPort]) -> Result<(
                 // Aliased post-stage SaveState checkpoint port (e.g. MuMax3 `add_save_state`).
             }
             StudyPortDataKind::Scalar if output.port_id == "total_energy" => {}
+            StudyPortDataKind::Artifact if is_relax_handoff_output(output) => {}
             _ => bail!(
-                "accepted FEM CPU study output `{}` is outside final_state/total_energy contract",
+                "accepted FEM CPU study output `{}` is outside its state, energy and Relax handoff contract",
                 output.port_id
             ),
         }
@@ -822,6 +882,30 @@ mod source_contract_tests {
             port("states/m0.ovf", StudyPortDataKind::State),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn fem_outputs_admit_only_the_declared_equilibrium_artifact_port() {
+        use super::{validate_declared_outputs, FEM_RELAX_STAGE_HANDOFF_PORT_ID};
+        use fullmag_authoring::{StudyOutputPort, StudyPortDataKind};
+
+        let state = StudyOutputPort {
+            port_id: "final_state".into(),
+            data_kind: StudyPortDataKind::State,
+        };
+        let handoff = StudyOutputPort {
+            port_id: FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+            data_kind: StudyPortDataKind::Artifact,
+        };
+        assert!(validate_declared_outputs(&[state.clone(), handoff.clone()]).is_ok());
+        assert!(validate_declared_outputs(&[handoff]).is_err());
+        assert!(validate_declared_outputs(&[
+            state,
+            StudyOutputPort {
+                port_id: "artifact".into(),
+                data_kind: StudyPortDataKind::Artifact,
+            },
+        ]).is_err());
     }
 
     #[test]

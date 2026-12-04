@@ -2482,6 +2482,70 @@ fn frequency_publication_owner(
     }
 }
 
+pub(crate) fn validate_modal_publication_owner(
+    problem: &fullmag_ir::ProblemIR,
+    identity: &crate::eigen::FrequencyDomainArtifactIdentity,
+) -> std::io::Result<()> {
+    let owner = frequency_publication_owner(problem)?;
+    if owner.as_ref().is_none_or(|owner| {
+        owner.run_id != identity.run_id
+            || owner.stage_id != identity.stage_id
+            || owner.stage_kind != "eigenmodes"
+    }) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "modal arithmetic and publication must use the exact accepted run and eigenmodes stage",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_exact_modal_manifest(
+    executed: &mut ExecutedRun,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    eigen: &fullmag_ir::FemEigenPlanIR,
+    identity: &crate::eigen::FrequencyDomainArtifactIdentity,
+) -> std::io::Result<()> {
+    let manifest = executed
+        .auxiliary_artifacts
+        .iter_mut()
+        .find(|artifact| artifact.relative_path == "frequency_domain/manifest.v1.json");
+    let Some(manifest) = manifest else {
+        return if executed.result.status == crate::RunStatus::Cancelled {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::InvalidData, "native modal result is missing its manifest"))
+        };
+    };
+    let mut payload: serde_json::Value = serde_json::from_slice(&manifest.bytes)?;
+    if payload["schema_version"] != "frequency_domain_manifest.v1"
+        || payload["study_product"] != "modal_eigen"
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "wrong native modal manifest schema"));
+    }
+    let body = payload
+        .as_object_mut()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "native modal manifest is not an object"))?;
+    for (key, value) in [
+        ("session_id", identity.session_id.as_str()),
+        ("run_id", identity.run_id.as_str()),
+        ("stage_id", identity.stage_id.as_str()),
+        ("runtime_id", identity.runtime_id.as_str()),
+        ("stage_kind", "eigenmodes"),
+        ("scope_id", "scope:modal-eigen"),
+    ] {
+        body.insert(key.to_string(), serde_json::json!(value));
+    }
+    let requested = body
+        .get_mut("requested_execution")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "modal manifest has no requested execution"))?;
+    requested.insert("execution_mode".to_string(), serde_json::to_value(plan.common.execution_mode)?);
+    requested.insert("operator".to_string(), serde_json::to_value(eigen.operator.kind)?);
+    manifest.bytes = serde_json::to_vec_pretty(&payload)?;
+    Ok(())
+}
+
 fn validate_immutable_generation_references(
     member_bytes: &[(String, Vec<u8>)],
 ) -> std::io::Result<()> {

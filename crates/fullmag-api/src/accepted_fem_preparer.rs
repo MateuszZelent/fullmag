@@ -12,6 +12,8 @@ use fullmag_session::{
     PreparationReceiptCommitDisposition, SessionStore,
 };
 
+const FEM_RELAX_STAGE_HANDOFF_PORT_ID: &str = "relax_handoff";
+
 #[derive(Debug)]
 pub(crate) struct AcceptedFemPreparationResult {
     pub(crate) run_id: String,
@@ -133,6 +135,14 @@ pub(crate) fn prepare_accepted_fem_task(
     }
     let entry = accepted.catalog.entries().iter().find(|entry| entry.step_id() == step.step_id)
         .context("native preparation has no captured ProblemIR")?;
+    if matches!(&execution_plan.backend_plan, BackendPlanIR::FemEigen(_)) {
+        fullmag_plan::accepted_fem_eigen_preparation_plan(
+            entry.problem().backend_policy.requested_backend,
+            execution_plan,
+        )
+        .context("validate accepted FEM eigen preparation scope")?;
+        validate_fem_eigen_relax_handoff_dependency(step, &accepted.lowered.steps)?;
+    }
     if matches!(&execution_plan.backend_plan, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)) {
         return prepare_retained_current_task(store, &accepted, task, &preparation_lease, step, entry.problem());
     }
@@ -209,10 +219,15 @@ pub(crate) fn prepare_accepted_fem_task(
                     &step.step_id,
                     &native,
                 ),
+            BackendPlanIR::FemEigen(_) => accepted.materialize_fem_eigen_preparation_receipt(
+                preparation_id,
+                &step.step_id,
+                &native,
+            ),
             BackendPlanIR::AntennaExternalLeadInspection(_) => accepted
                 .materialize_antenna_external_lead_inspection_preparation_receipt(
                     preparation_id, &step.step_id, &native),
-            _ => bail!("accepted FEM preparer requires a FEM or typed inspection plan"),
+            _ => bail!("accepted FEM preparer requires a FEM, FEM eigen, or typed inspection plan"),
         }.with_context(|| format!("materialize accepted preparation for `{}`", step.step_id))?;
         AcceptedPreparationReceipt::Solver(solver)
     };
@@ -549,14 +564,96 @@ fn store_prepared_bundle(
 fn accepted_preparation_mesh(plan: &BackendPlanIR) -> Result<(&fullmag_ir::MeshIR, u32)> {
     match plan {
         BackendPlanIR::Fem(fem) => Ok((&fem.mesh, fem.fe_order)),
+        BackendPlanIR::FemEigen(eigen) => Ok((&eigen.mesh, eigen.fe_order)),
         BackendPlanIR::FemFrequencyResponse(response) => {
             Ok((&response.mesh, response.fe_order))
         }
         BackendPlanIR::AntennaExternalLeadInspection(antenna) => {
             Ok((&antenna.input.combined_mesh, 1))
         }
-        _ => bail!("accepted FEM preparer requires a FEM, frequency-response, or antenna inspection plan"),
+        _ => bail!("accepted FEM preparer requires a FEM, FEM eigen, frequency-response, or antenna inspection plan"),
     }
+}
+
+/// Require the declared equilibrium input to be the immutable output of one
+/// earlier accepted FEM Relax step, with a matching completion dependency.
+/// The handoff bytes and their convergence/signature evidence remain the
+/// downstream eigen worker's responsibility.
+fn validate_fem_eigen_relax_handoff_dependency(
+    eigen_step: &fullmag_plan::StudyStepExecutionPlan,
+    accepted_steps: &[fullmag_plan::StudyStepExecutionPlan],
+) -> Result<()> {
+    let handoff_inputs = eigen_step
+        .inputs
+        .iter()
+        .filter(|input| input.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID)
+        .collect::<Vec<_>>();
+    if handoff_inputs.len() != 1 {
+        bail!("accepted FEM eigen preparation requires exactly one declared `{FEM_RELAX_STAGE_HANDOFF_PORT_ID}` input");
+    }
+    let handoff = handoff_inputs[0];
+    if !handoff.required || handoff.data_kind != fullmag_authoring::StudyPortDataKind::Artifact {
+        bail!("accepted FEM eigen `{FEM_RELAX_STAGE_HANDOFF_PORT_ID}` input must be a required Artifact port");
+    }
+    let fullmag_authoring::StudyInputSource::StepOutput {
+        step_id: predecessor_id,
+        port,
+        case_id,
+    } = &handoff.source
+    else {
+        bail!("accepted FEM eigen `{FEM_RELAX_STAGE_HANDOFF_PORT_ID}` input must reference a recorded Relax step output");
+    };
+    if port != FEM_RELAX_STAGE_HANDOFF_PORT_ID || case_id != "default" {
+        bail!("accepted FEM eigen handoff must reference the default `{FEM_RELAX_STAGE_HANDOFF_PORT_ID}` output");
+    }
+    if !eigen_step
+        .completion_dependencies
+        .iter()
+        .any(|dependency| dependency == predecessor_id)
+    {
+        bail!("accepted FEM eigen handoff requires a completion dependency on its Relax predecessor");
+    }
+    let predecessor = accepted_steps
+        .iter()
+        .find(|candidate| candidate.step_id == *predecessor_id)
+        .context("accepted FEM eigen handoff predecessor is absent from the immutable study")?;
+    if !predecessor.enabled
+        || !matches!(
+            &predecessor.status,
+            StudyStepLoweringStatus::Planned
+        )
+        || !matches!(
+            &predecessor.kind,
+            fullmag_authoring::StudyStepKind::Primitive {
+                stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Relax
+            }
+        )
+    {
+        bail!("accepted FEM eigen handoff predecessor must be an enabled, planned Relax step");
+    }
+    if predecessor
+        .outputs
+        .iter()
+        .filter(|output| output.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID)
+        .count()
+        != 1
+        || !predecessor.outputs.iter().any(|output| {
+            output.port_id == FEM_RELAX_STAGE_HANDOFF_PORT_ID
+                && output.data_kind == fullmag_authoring::StudyPortDataKind::Artifact
+        })
+    {
+        bail!("accepted FEM Relax predecessor does not declare one typed `{FEM_RELAX_STAGE_HANDOFF_PORT_ID}` Artifact output");
+    }
+    let predecessor_plan = predecessor
+        .execution_plan
+        .as_ref()
+        .context("accepted FEM Relax predecessor has no pinned execution plan")?;
+    if predecessor_plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem
+        || !matches!(&predecessor_plan.backend_plan, BackendPlanIR::Fem(_))
+    {
+        bail!("accepted FEM eigen handoff predecessor must be a FEM Relax execution plan");
+    }
+    Ok(())
 }
 
 /// Retry only one idempotent store/host-writer operation. Native FEM evidence
@@ -734,6 +831,216 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("frequency-response"));
+
+        let eigen_backend = fem_eigen_backend_plan_for_mesh(fullmag_ir::MeshIR::default(), 1);
+        let BackendPlanIR::FemEigen(eigen) = &eigen_backend else {
+            panic!("test fixture must be FEM eigen");
+        };
+        let (selected_mesh, selected_order) = accepted_preparation_mesh(&eigen_backend).unwrap();
+        assert!(std::ptr::eq(selected_mesh, &eigen.mesh));
+        assert_eq!(selected_order, 1);
+    }
+
+    fn fem_eigen_backend_plan_for_mesh(mesh: fullmag_ir::MeshIR, fe_order: u32) -> BackendPlanIR {
+        let mut fem = fullmag_ir::FemPlanIR::default();
+        fem.mesh_name = mesh.mesh_name.clone();
+        fem.mesh = mesh;
+        fem.fe_order = fe_order;
+        let mut value = serde_json::to_value(fem).expect("FEM fixture should serialize");
+        let fields = value
+            .as_object_mut()
+            .expect("serialized FEM fixture should be an object");
+        fields.insert("equilibrium_magnetization".into(), serde_json::json!([]));
+        fields.insert(
+            "operator".into(),
+            serde_json::to_value(fullmag_ir::EigenOperatorConfigIR {
+                kind: fullmag_ir::EigenOperatorIR::Full2x2,
+                include_demag: true,
+            })
+            .unwrap(),
+        );
+        fields.insert("count".into(), serde_json::json!(1));
+        fields.insert(
+            "target".into(),
+            serde_json::to_value(fullmag_ir::EigenTargetIR::Lowest).unwrap(),
+        );
+        fields.insert(
+            "equilibrium".into(),
+            serde_json::to_value(fullmag_ir::EquilibriumSourceIR::RelaxedInitialState).unwrap(),
+        );
+        fields.insert(
+            "normalization".into(),
+            serde_json::to_value(fullmag_ir::EigenNormalizationIR::UnitL2).unwrap(),
+        );
+        fields.insert(
+            "damping_policy".into(),
+            serde_json::to_value(fullmag_ir::EigenDampingPolicyIR::Ignore).unwrap(),
+        );
+        fields.insert("enable_exchange".into(), serde_json::json!(true));
+        fields.insert("enable_demag".into(), serde_json::json!(true));
+        for field in [
+            "mesh_source",
+            "interfacial_dmi",
+            "dmi_interface_normal",
+            "bulk_dmi",
+            "external_field",
+        ] {
+            fields.insert(field.into(), serde_json::Value::Null);
+        }
+        assert_fem_eigen_required_fields(fields);
+        BackendPlanIR::FemEigen(
+            serde_json::from_value::<fullmag_ir::FemEigenPlanIR>(value)
+                .expect("FEM fields plus eigen scope should deserialize"),
+        )
+    }
+
+    fn assert_fem_eigen_required_fields(fields: &serde_json::Map<String, serde_json::Value>) {
+        const REQUIRED_FIELDS: &[&str] = &[
+            "mesh_name",
+            "mesh_source",
+            "mesh",
+            "fe_order",
+            "hmax",
+            "equilibrium_magnetization",
+            "material",
+            "operator",
+            "count",
+            "target",
+            "equilibrium",
+            "normalization",
+            "damping_policy",
+            "enable_exchange",
+            "enable_demag",
+            "interfacial_dmi",
+            "dmi_interface_normal",
+            "bulk_dmi",
+            "external_field",
+            "gyromagnetic_ratio",
+            "precision",
+            "exchange_bc",
+        ];
+        for field in REQUIRED_FIELDS {
+            assert!(
+                fields.contains_key(*field),
+                "FEM eigen fixture must include required field `{field}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fem_eigen_preparation_requires_declared_typed_relax_handoff_dependency() {
+        use fullmag_authoring::{
+            StudyAcquisitionPolicy, StudyInputPort, StudyInputSource, StudyOutputPort,
+            StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind,
+        };
+
+        let fem_execution_plan = || fullmag_ir::ExecutionPlanIR {
+            common: fullmag_ir::CommonPlanMeta {
+                ir_version: fullmag_ir::IR_VERSION.into(),
+                requested_backend: fullmag_ir::BackendTarget::Fem,
+                resolved_backend: fullmag_ir::BackendTarget::Fem,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                material_field_plans: Vec::new(),
+            },
+            backend_plan: BackendPlanIR::Fem(fullmag_ir::FemPlanIR::default()),
+            output_plan: fullmag_ir::OutputPlanIR {
+                outputs: Vec::new(),
+            },
+            provenance: fullmag_ir::ProvenancePlanIR::default(),
+        };
+        let study_step = |step_id: &str,
+                          kind: StudyStepKind,
+                          inputs: Vec<fullmag_authoring::StudyInputPort>,
+                          completion_dependencies: Vec<String>,
+                          outputs: Vec<StudyOutputPort>,
+                          execution_plan: Option<fullmag_ir::ExecutionPlanIR>| {
+            fullmag_plan::StudyStepExecutionPlan {
+                step_id: step_id.into(),
+                label: step_id.into(),
+                enabled: true,
+                status: StudyStepLoweringStatus::Planned,
+                kind,
+                model: fullmag_authoring::StudyModelReference {
+                    model_id: "model:test".into(),
+                    version: "v1".into(),
+                },
+                solver_config: fullmag_authoring::StudySolverConfigReference {
+                    preset_id: "solver:test".into(),
+                    version: "v1".into(),
+                },
+                discretization: fullmag_authoring::StudyDiscretizationReference {
+                    recipe_id: "mesh:test".into(),
+                    version: "v1".into(),
+                },
+                execution_profile: fullmag_authoring::StudyExecutionProfileReference {
+                    profile_id: "exec:test".into(),
+                    version: "v1".into(),
+                },
+                until_seconds: Some(1.0e-9),
+                inputs,
+                completion_dependencies,
+                outputs,
+                acceptance: fullmag_authoring::StudyAcceptancePolicy::Converged,
+                acquisition: StudyAcquisitionPolicy::Exclusive,
+                execution_plan,
+            }
+        };
+        let relax_id = "step:relax";
+        let relax = study_step(
+            relax_id,
+            StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::Relax,
+            },
+            Vec::new(),
+            Vec::new(),
+            vec![StudyOutputPort {
+                port_id: FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                data_kind: StudyPortDataKind::Artifact,
+            }],
+            Some(fem_execution_plan()),
+        );
+        let eigen = study_step(
+            "step:eigen",
+            StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::Eigenmodes,
+            },
+            vec![StudyInputPort {
+                port_id: FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                data_kind: StudyPortDataKind::Artifact,
+                required: true,
+                source: StudyInputSource::StepOutput {
+                    step_id: relax_id.into(),
+                    port: FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
+                    case_id: "default".into(),
+                },
+            }],
+            vec![relax_id.into()],
+            Vec::new(),
+            None,
+        );
+        assert!(validate_fem_eigen_relax_handoff_dependency(&eigen, &[relax.clone(), eigen.clone()]).is_ok());
+
+        let mut missing_completion = eigen.clone();
+        missing_completion.completion_dependencies.clear();
+        assert!(validate_fem_eigen_relax_handoff_dependency(
+            &missing_completion,
+            &[relax.clone(), missing_completion.clone()]
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("completion dependency"));
+
+        let mut wrong_predecessor = relax;
+        wrong_predecessor.kind = StudyStepKind::Primitive {
+            stage_kind: StudyPrimitiveStageKind::Run,
+        };
+        assert!(validate_fem_eigen_relax_handoff_dependency(
+            &eigen,
+            &[wrong_predecessor, eigen]
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Relax step"));
     }
 
     #[test]

@@ -619,6 +619,50 @@ fn exact_producer_handoff_replays_imported_v1_and_declared_ku_zero_v2() {
 }
 
 #[test]
+fn accepted_modal_path_carries_verified_m0_and_authored_relax_source() {
+    let mut eigen = minimal_native_modal_plan();
+    eigen.material.uniaxial_anisotropy = Some(0.0);
+    eigen.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    eigen.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    eigen.k_sampling = Some(KSamplingIR::Path {
+        points: vec![
+            KPointIR::gamma(),
+            KPointIR { label: None, k_vector: [1.0e7, 0.0, 0.0] },
+        ],
+        samples_per_segment: vec![1],
+        closed: false,
+    });
+    let fixture = exact_producer_fixture_for_plan(eigen.clone());
+    let handoff = verified_exact_handoff_from_fixture(
+        &fixture,
+        fixture.producer_provenance.clone(),
+        fixture.exact_artifacts.clone(),
+    )
+    .expect("verified Relax source");
+    let (_, mut target) = materialized_k0_execution_plan(fullmag_ir::ExecutionDevice::Cpu);
+    eigen.equilibrium_magnetization.fill([0.0, 1.0, 0.0]);
+    target.backend_plan = fullmag_ir::BackendPlanIR::FemEigen(eigen.clone());
+    let bound = crate::materialize_accepted_fem_eigen_relax_handoff(
+        &target,
+        &handoff,
+        &fixture.equilibrium_magnetization,
+    )
+    .expect("accepted modal path must bind the exact converged equilibrium");
+    let fullmag_ir::BackendPlanIR::FemEigen(bound) = bound.backend_plan else {
+        panic!("expected a FEM modal plan");
+    };
+    assert_eq!(bound.equilibrium, EquilibriumSourceIR::RelaxedInitialState);
+    assert_eq!(bound.equilibrium_magnetization, fixture.equilibrium_magnetization);
+    assert_eq!(target.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(eigen.clone()));
+    assert!(crate::materialize_accepted_fem_eigen_relax_handoff(
+        &target,
+        &handoff,
+        &eigen.equilibrium_magnetization,
+    )
+    .is_err());
+}
+
+#[test]
 fn exact_producer_handoff_preserves_imported_sidecar_bytes() {
     let fixture = exact_producer_fixture(false);
     let canonical = serde_json::to_vec_pretty(&fixture.producer_provenance)
