@@ -9340,4 +9340,153 @@ int fullmag_fem_backend_step_mech_only_v1(
     return FULLMAG_FEM_ERR_INVALID;
 }
 
+/* ── Track B2 (v2.2) Append-Only FEM Mechanics C ABI Entrypoints (ABI-validating stubs;
+ *    replaced by abc-b2-fem native CPU/GPU/spectral solvers) ── */
+
+static bool validate_fem_mechanics_v22_ext_v1(
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    std::string &error)
+{
+    if (v22 == nullptr) {
+        return true;
+    }
+    if (v22->abi_version != FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION ||
+        v22->struct_size != sizeof(fullmag_fem_mechanics_v22_ext_v1)) {
+        error = "unsupported fullmag_fem_mechanics_v22_ext_v1 abi_version or struct_size";
+        return false;
+    }
+    if (v22->kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
+        v22->enable_taylor_hood_spectral > 1u) {
+        error = "invalid fullmag_fem_mechanics_v22_ext_v1 kinematics or enable_taylor_hood_spectral";
+        return false;
+    }
+    if (v22->kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE) {
+        if (v22->newton_max_iterations == 0u || v22->load_steps == 0u ||
+            !std::isfinite(v22->newton_rtol) || !(v22->newton_rtol > 0.0) ||
+            !std::isfinite(v22->newton_atol) || v22->newton_atol < 0.0) {
+            error = "invalid fullmag_fem_mechanics_v22_ext_v1 Newton-Raphson parameters";
+            return false;
+        }
+    }
+    if (v22->region_kinematics_count > 0u && v22->region_kinematics == nullptr) {
+        error = "fullmag_fem_mechanics_v22_ext_v1 received null region_kinematics with non-zero count";
+        return false;
+    }
+    for (uint64_t i = 0; i < v22->region_kinematics_count; ++i) {
+        const auto &rk = v22->region_kinematics[i];
+        if (rk.kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
+            rk.constitutive_model > FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN) {
+            error = "invalid fullmag_fem_region_v22_kinematics_v1 entry";
+            return false;
+        }
+    }
+    if (v22->interface_count > 0u && v22->interfaces == nullptr) {
+        error = "fullmag_fem_mechanics_v22_ext_v1 received null interfaces with non-zero count";
+        return false;
+    }
+    for (uint64_t i = 0; i < v22->interface_count; ++i) {
+        const auto &iface = v22->interfaces[i];
+        if (iface.cell_marker_a == 0u || iface.cell_marker_b == 0u ||
+            iface.cell_marker_a == iface.cell_marker_b) {
+            error = "invalid fullmag_fem_schoenberg_interface_v1 region markers";
+            return false;
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(iface.k_principal_pa_per_m[c]) ||
+                !(iface.k_principal_pa_per_m[c] > 0.0) ||
+                !std::isfinite(iface.d_principal_pa_s_per_m[c]) ||
+                iface.d_principal_pa_s_per_m[c] < 0.0) {
+                error = "invalid fullmag_fem_schoenberg_interface_v1 stiffness/damping";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int fullmag_fem_backend_configure_mechanics_v22_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_configure_mechanics_v22_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    if (!validate_fem_mechanics_v22_ext_v1(v22, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const bool needs_v22 = v22 != nullptr &&
+        (v22->kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE || v22->interface_count > 0u);
+    if (!needs_v22) {
+        return fullmag_fem_backend_configure_mechanics_v21_v1(handle, desc, ext, v21);
+    }
+    fullmag_fem_set_handle_error(
+        handle,
+        "fem_mechanics_v22_pending_abc_b2_fem: native FEM v2.2 Schoenberg/Green-Lagrange runtime pending abc-b2-fem");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_backend_get_mechanics_v22_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v22_telemetry_v1 *out_telemetry
+) {
+    if (handle == nullptr || out_telemetry == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_v22_telemetry_v1 received null pointer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_telemetry->abi_version != FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION ||
+        out_telemetry->struct_size != sizeof(fullmag_fem_mechanics_v22_telemetry_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_mechanics_v22_telemetry_v1 received unsupported abi_version or struct_size");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_telemetry = {};
+    out_telemetry->abi_version = FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION;
+    out_telemetry->struct_size =
+        static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v22_telemetry_v1));
+    out_telemetry->min_deformation_jacobian = 1.0;
+    fullmag_fem_set_handle_error(
+        handle,
+        "fem_mechanics_v22_telemetry_pending_abc_b2_fem");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity
+) {
+    std::string error;
+    if (!validate_fem_mechanics_v22_ext_v1(v22, error)) {
+        fullmag_fem_set_global_error(error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const bool needs_v22 = v22 != nullptr &&
+        (v22->enable_taylor_hood_spectral != 0u ||
+         v22->interface_count > 0u ||
+         v22->kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE);
+    if (!needs_v22) {
+        return fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+            desc, ext, v21, out, out_max_cudss_pivots, out_branch_ids, branch_id_capacity,
+            out_tracking_omega_ref_rad_s, out_strain, out_stress, tensor_capacity);
+    }
+    fullmag_fem_set_global_error(
+        "fem_coupled_magnon_polaron_v22_pending_abc_b2_fem: native FEM v2.2 Taylor-Hood spectral / Schoenberg interface solver pending abc-b2-fem");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
 } // extern "C"

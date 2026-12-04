@@ -1132,6 +1132,96 @@ mod native_impl {
                         });
                     }
                 }
+                let any_v22 = elasto.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+                    || !elasto.mechanical_interfaces.is_empty();
+                if any_v22 {
+                    let mat_kinematics: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        })
+                        .collect();
+                    let mat_constitutive: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.constitutive_model {
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_SVK
+                            }
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN
+                            }
+                        })
+                        .collect();
+                    let iface_descs: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = elasto
+                        .mechanical_interfaces
+                        .iter()
+                        .map(|iface| ffi::fullmag_fdm_schoenberg_interface_v1 {
+                            material_id_a: u32::from(iface.material_id_a),
+                            material_id_b: u32::from(iface.material_id_b),
+                            axis: u32::from(iface.fdm_axis.unwrap_or(2)),
+                            reserved0: 0,
+                            normal_lab: iface.normal_lab,
+                            tangent1_lab: iface.tangent1_lab,
+                            tangent2_lab: iface.tangent2_lab,
+                            k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                            d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                            k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                            d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+                        })
+                        .collect();
+                    let nl = elasto.nonlinear_solver.clone().unwrap_or_default();
+                    let v22_desc = ffi::fullmag_fdm_elastodynamics_v22_desc_v1 {
+                        abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+                        struct_size: std::mem::size_of::<
+                            ffi::fullmag_fdm_elastodynamics_v22_desc_v1,
+                        >() as u32,
+                        kinematics: match elasto.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        },
+                        newton_max_iterations: nl.newton_max_iterations,
+                        load_steps: nl.load_steps,
+                        material_count: elasto.materials_voigt_lab.len() as u32,
+                        newton_rtol: nl.newton_rtol,
+                        newton_atol: nl.newton_atol,
+                        mat_kinematics: if mat_kinematics.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_kinematics.as_ptr()
+                        },
+                        mat_constitutive_model: if mat_constitutive.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_constitutive.as_ptr()
+                        },
+                        interfaces: if iface_descs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            iface_descs.as_ptr()
+                        },
+                        interface_count: iface_descs.len() as u64,
+                    };
+                    let rc_v22 =
+                        unsafe { ffi::fullmag_fdm_cpu_hpc_set_v22_v1(handle.raw, &v22_desc) };
+                    if rc_v22 != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_v22_v1 failed with rc={rc_v22}"
+                            ),
+                        });
+                    }
+                }
                 let info = handle.runtime_info()?;
                 if info.proc_maps_has_libiomp5 {
                     return Err(RunError {

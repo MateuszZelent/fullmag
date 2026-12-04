@@ -6557,3 +6557,234 @@ int fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
     }
     return FULLMAG_FDM_OK;
 }
+
+/* ── Track B2 (v2.2) Append-Only FDM Mechanics C ABI Entrypoints (ABI-validating stubs;
+ *    replaced by abc-b2-fdm native CPU/GPU/spectral solvers) ── */
+
+namespace {
+
+int validate_v22_schoenberg_interfaces_v1(
+    const fullmag_fdm_schoenberg_interface_v1 *interfaces,
+    uint64_t interface_count)
+{
+    if (interface_count > 0u && interfaces == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    for (uint64_t i = 0; i < interface_count; ++i) {
+        const auto &iface = interfaces[i];
+        if (iface.material_id_a == 0u || iface.material_id_b == 0u ||
+            iface.material_id_a == iface.material_id_b) {
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (iface.axis > 2u && iface.axis != UINT32_MAX) {
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(iface.k_principal_pa_per_m[c]) ||
+                !(iface.k_principal_pa_per_m[c] > 0.0) ||
+                !std::isfinite(iface.d_principal_pa_s_per_m[c]) ||
+                iface.d_principal_pa_s_per_m[c] < 0.0 ||
+                !std::isfinite(iface.normal_lab[c]) ||
+                !std::isfinite(iface.tangent1_lab[c]) ||
+                !std::isfinite(iface.tangent2_lab[c])) {
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+        for (int c = 0; c < 6; ++c) {
+            if (!std::isfinite(iface.k_lab_upper6_pa_per_m[c]) ||
+                !std::isfinite(iface.d_lab_upper6_pa_s_per_m[c])) {
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int validate_v22_desc_v1(const fullmag_fdm_elastodynamics_v22_desc_v1 *desc)
+{
+    if (desc == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_elastodynamics_v22_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if (desc->kinematics > FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->kinematics == FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) {
+        if (desc->newton_max_iterations == 0u || desc->load_steps == 0u ||
+            !std::isfinite(desc->newton_rtol) || !(desc->newton_rtol > 0.0) ||
+            !std::isfinite(desc->newton_atol) || desc->newton_atol < 0.0) {
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+    if (desc->material_count > 0u) {
+        if (desc->mat_kinematics != nullptr) {
+            for (uint32_t i = 0; i < desc->material_count; ++i) {
+                if (desc->mat_kinematics[i] > FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) {
+                    return FULLMAG_FDM_ERR_INVALID;
+                }
+            }
+        }
+        if (desc->mat_constitutive_model != nullptr) {
+            for (uint32_t i = 0; i < desc->material_count; ++i) {
+                if (desc->mat_constitutive_model[i] > FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN) {
+                    return FULLMAG_FDM_ERR_INVALID;
+                }
+            }
+        }
+    }
+    return validate_v22_schoenberg_interfaces_v1(desc->interfaces, desc->interface_count);
+}
+
+int validate_spectral_v22_interfaces_desc_v1(
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22)
+{
+    if (v22 == nullptr) {
+        return FULLMAG_FDM_OK;
+    }
+    if (v22->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 ||
+        v22->struct_size != sizeof(fullmag_fdm_spectral_v22_interfaces_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    return validate_v22_schoenberg_interfaces_v1(v22->interfaces, v22->interface_count);
+}
+
+} // namespace
+
+int fullmag_fdm_context_set_elastodynamics_v22_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 *desc)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_v22_desc_v1(desc);
+    if (status != FULLMAG_FDM_OK) {
+        return status;
+    }
+    if (desc->kinematics == FULLMAG_FDM_KINEMATICS_SMALL_STRAIN && desc->interface_count == 0u) {
+        return FULLMAG_FDM_OK;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_context_get_elastodynamics_v22_telemetry_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 *out_telemetry)
+{
+    if (handle == nullptr || out_telemetry == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_telemetry->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 ||
+        out_telemetry->struct_size != sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    *out_telemetry = {};
+    out_telemetry->abi_version = FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1;
+    out_telemetry->struct_size =
+        static_cast<uint32_t>(sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1));
+    out_telemetry->min_deformation_jacobian = 1.0;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_set_v22_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 *desc)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int status = validate_v22_desc_v1(desc);
+    if (status != FULLMAG_FDM_OK) {
+        return status;
+    }
+    if (desc->kinematics == FULLMAG_FDM_KINEMATICS_SMALL_STRAIN && desc->interface_count == 0u) {
+        return FULLMAG_FDM_OK;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_get_v22_telemetry_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 *out_telemetry)
+{
+    if (handle == nullptr || out_telemetry == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_telemetry->abi_version != FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 ||
+        out_telemetry->struct_size != sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    *out_telemetry = {};
+    out_telemetry->abi_version = FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1;
+    out_telemetry->struct_size =
+        static_cast<uint32_t>(sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1));
+    out_telemetry->min_deformation_jacobian = 1.0;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_solve_floquet_1d_v22_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf, uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int v21_status = validate_spectral_v21_desc_v1(v21);
+    if (v21_status != FULLMAG_FDM_OK) {
+        return v21_status;
+    }
+    const int v22_status = validate_spectral_v22_interfaces_desc_v1(v22);
+    if (v22_status != FULLMAG_FDM_OK) {
+        return v22_status;
+    }
+    if (v22 == nullptr || v22->interface_count == 0u) {
+        return fullmag_fdm_solve_floquet_1d_v21_v1(desc, v21, out, err_buf, err_cap);
+    }
+    if (err_buf != nullptr && err_cap > 0u) {
+        const char *msg = "fdm_floquet_1d_schoenberg_v22_pending_abc_b2_fdm";
+        const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+        std::memcpy(err_buf, msg, n);
+        err_buf[n] = '\0';
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int v21_status = validate_spectral_v21_desc_v1(v21);
+    if (v21_status != FULLMAG_FDM_OK) {
+        return v21_status;
+    }
+    const int v22_status = validate_spectral_v22_interfaces_desc_v1(v22);
+    if (v22_status != FULLMAG_FDM_OK) {
+        return v22_status;
+    }
+    if (v22 == nullptr || v22->interface_count == 0u) {
+        return fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
+            desc, v21, out, out_u_cell_re_im, u_double_count,
+            out_strain, out_stress, tensor_double_count, err_buf, err_cap);
+    }
+    if (err_buf != nullptr && err_cap > 0u) {
+        const char *msg = "fdm_harmonic_balance_3d_schoenberg_v22_pending_abc_b2_fdm";
+        const size_t n = std::min<size_t>(std::strlen(msg), static_cast<size_t>(err_cap - 1u));
+        std::memcpy(err_buf, msg, n);
+        err_buf[n] = '\0';
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}

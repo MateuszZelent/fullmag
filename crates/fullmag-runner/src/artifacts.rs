@@ -15021,6 +15021,8 @@ mod tests {
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
                 },
                 fullmag_ir::ResolvedElasticMaterialPlanIR {
                     material_id: 2,
@@ -15049,6 +15051,8 @@ mod tests {
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
                 },
             ],
             acoustic_drives: Vec::new(),
@@ -15065,6 +15069,9 @@ mod tests {
             thermal_temperature_k: 0.0,
             thermal_rng_seed: 0,
             absorbing_boundaries: Vec::new(),
+            mechanical_interfaces: Vec::new(),
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            nonlinear_solver: None,
         };
 
         let plan = ExecutionPlanIR {

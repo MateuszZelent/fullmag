@@ -251,6 +251,11 @@ class LoadedProblem:
                     mechanical_solver=study.mechanical_solver,
                     elastic_rtol=study.elastic_rtol,
                     mechanical_dt=study.mechanical_dt,
+                    kinematics=study.kinematics,
+                    newton_max_iterations=study.newton_max_iterations,
+                    newton_rtol=study.newton_rtol,
+                    newton_atol=study.newton_atol,
+                    load_steps=study.load_steps,
                 )
             if "spin_wave_response" in base_stage_problem.runtime_metadata:
                 runtime_metadata["spin_wave_response"] = (

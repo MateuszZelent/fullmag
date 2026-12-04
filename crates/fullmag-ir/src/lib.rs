@@ -121,7 +121,7 @@ pub use waveguide_frame::{
     WAVEGUIDE_GEOMETRY_TOLERANCE,
 };
 use validation::*;
-pub use validation::validate_v2_mechanics_components;
+pub use validation::{validate_v22_mechanics_extensions, validate_v2_mechanics_components};
 
 pub const IR_VERSION: &str = "0.3.0";
 pub const CURRENT_IR_VERSION: &str = IR_VERSION;
@@ -535,6 +535,9 @@ pub struct ProblemIR {
     /// Mechanical boundary conditions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
+    /// Compliant internal mechanical interfaces (e.g. Schoenberg linear-slip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<MechanicalInterfaceIR>,
     /// External mechanical loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
@@ -677,6 +680,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
             #[serde(default)]
+            mechanical_interfaces: Vec<MechanicalInterfaceIR>,
+            #[serde(default)]
             mechanical_loads: Vec<MechanicalLoadIR>,
             #[serde(default)]
             elasticity_modules: Vec<ObjectElasticityModuleIR>,
@@ -751,6 +756,7 @@ impl<'de> Deserialize<'de> for ProblemIR {
             elastic_bodies: wire.elastic_bodies,
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
+            mechanical_interfaces: wire.mechanical_interfaces,
             mechanical_loads: wire.mechanical_loads,
             elasticity_modules: wire.elasticity_modules,
             magnetoelastic_modules: wire.magnetoelastic_modules,
@@ -921,6 +927,7 @@ impl ProblemIR {
             elastic_bodies: vec![],
             magnetostriction_laws: vec![],
             mechanical_bcs: vec![],
+            mechanical_interfaces: vec![],
             mechanical_loads: vec![],
             elasticity_modules: vec![],
             magnetoelastic_modules: vec![],

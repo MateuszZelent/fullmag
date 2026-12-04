@@ -65,8 +65,49 @@ SUPPORTED_MECHANICAL_SCHEMES = (
     "central_difference",
     "generalized_alpha",
 )
+SUPPORTED_ELASTIC_KINEMATICS = ("small_strain", "green_lagrange")
 DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS = 50
 DEFAULT_ELASTIC_RTOL = 1e-10
+
+
+def _normalize_optional_kinematics(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = require_non_empty(str(value), "kinematics").strip().lower()
+    if normalized not in SUPPORTED_ELASTIC_KINEMATICS:
+        raise ValueError(
+            f"kinematics must be one of {SUPPORTED_ELASTIC_KINEMATICS!r}, got {value!r}"
+        )
+    return normalized
+
+
+def _normalize_optional_positive_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive int, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    return int(value)
+
+
+def _normalize_optional_positive_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive float, got bool")
+    return require_positive(float(value), name)
+
+
+def _normalize_optional_non_negative_float(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a non-negative float, got bool")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return val
 
 
 def _normalize_mechanics_mode(value: str | None, allowed: Sequence[str], context: str) -> str | None:
@@ -864,6 +905,11 @@ class TimeEvolution:
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL
     mechanical_dt: float | None = None
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
     def __init__(
         self,
@@ -883,6 +929,11 @@ class TimeEvolution:
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
         elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
         mechanical_dt: float | None = None,
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> None:
         object.__setattr__(self, "dynamics", dynamics)
         object.__setattr__(self, "outputs", outputs)
@@ -910,6 +961,27 @@ class TimeEvolution:
             require_positive(float(mechanical_dt), "mechanical_dt")
             if mechanical_dt is not None
             else None,
+        )
+        object.__setattr__(self, "kinematics", _normalize_optional_kinematics(kinematics))
+        object.__setattr__(
+            self,
+            "newton_max_iterations",
+            _normalize_optional_positive_int(newton_max_iterations, "newton_max_iterations"),
+        )
+        object.__setattr__(
+            self,
+            "newton_rtol",
+            _normalize_optional_positive_float(newton_rtol, "newton_rtol"),
+        )
+        object.__setattr__(
+            self,
+            "newton_atol",
+            _normalize_optional_non_negative_float(newton_atol, "newton_atol"),
+        )
+        object.__setattr__(
+            self,
+            "load_steps",
+            _normalize_optional_positive_int(load_steps, "load_steps"),
         )
         self.__post_init__()
 
@@ -961,6 +1033,11 @@ class TimeEvolution:
             mechanical_solver=self.mechanical_solver,
             elastic_rtol=self.elastic_rtol,
             mechanical_dt=self.mechanical_dt,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
         )
 
     def tableadd(self, expression: object) -> "TimeEvolution":
@@ -976,6 +1053,11 @@ class TimeEvolution:
             mechanical_solver=self.mechanical_solver,
             elastic_rtol=self.elastic_rtol,
             mechanical_dt=self.mechanical_dt,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
         )
 
     table_add = tableadd
@@ -1103,6 +1185,11 @@ class Relaxation:
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
     torque_tolerance: float | None = field(init=False)
     torque_tolerance_unit: str = field(init=False)
     energy_tolerance: float | None = field(init=False)
@@ -1126,6 +1213,11 @@ class Relaxation:
         mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
         elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> None:
         if torque_tolerance_unit not in {"T", "A/m"}:
             raise ValueError("torque_tolerance_unit must be 'T' or 'A/m'")
@@ -1158,6 +1250,27 @@ class Relaxation:
             self,
             "mechanical_solver",
             _normalize_mechanical_solver(mechanical_solver),
+        )
+        object.__setattr__(self, "kinematics", _normalize_optional_kinematics(kinematics))
+        object.__setattr__(
+            self,
+            "newton_max_iterations",
+            _normalize_optional_positive_int(newton_max_iterations, "newton_max_iterations"),
+        )
+        object.__setattr__(
+            self,
+            "newton_rtol",
+            _normalize_optional_positive_float(newton_rtol, "newton_rtol"),
+        )
+        object.__setattr__(
+            self,
+            "newton_atol",
+            _normalize_optional_non_negative_float(newton_atol, "newton_atol"),
+        )
+        object.__setattr__(
+            self,
+            "load_steps",
+            _normalize_optional_positive_int(load_steps, "load_steps"),
         )
         object.__setattr__(self, "torque_tolerance", self.stop.torque_tolerance_apm)
         object.__setattr__(self, "torque_tolerance_unit", torque_tolerance_unit)
@@ -1230,6 +1343,11 @@ class Relaxation:
             mechanics=self.mechanics,
             elastic_rtol=self.elastic_rtol,
             mechanical_solver=self.mechanical_solver,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
             table_autosave=TableAutosave(
                 every_steps=every_steps,
                 quantities=quantities,
@@ -1251,6 +1369,11 @@ class Relaxation:
             mechanics=self.mechanics,
             elastic_rtol=self.elastic_rtol,
             mechanical_solver=self.mechanical_solver,
+            kinematics=self.kinematics,
+            newton_max_iterations=self.newton_max_iterations,
+            newton_rtol=self.newton_rtol,
+            newton_atol=self.newton_atol,
+            load_steps=self.load_steps,
             table_autosave=self._table_autosave.add_expression(expression),
         )
 

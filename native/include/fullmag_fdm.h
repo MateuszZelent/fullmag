@@ -3609,6 +3609,156 @@ static_assert(offsetof(fullmag_fdm_spectral_v21_physics_desc_v1, shape_normal_xy
               "shape_normal_xyz offset mismatch");
 #endif
 
+/* ============================================================================
+ * Append-only Track B2 (v2.2) Magnetoelastic Mechanics Extensions
+ *   - Compliant Schoenberg Linear-Slip Acoustic Interfaces
+ *   - Finite-Strain Green-Lagrange Total-Lagrangian Nonlinear Elasticity
+ * ============================================================================ */
+
+#define FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_KINEMATICS_SMALL_STRAIN   UINT32_C(0)
+#define FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE UINT32_C(1)
+#define FULLMAG_FDM_CONSTITUTIVE_SVK          UINT32_C(0)
+#define FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN  UINT32_C(1)
+/* Append-only field_id values for fullmag_fdm_backend_copy_mech_field_f64_v1 /
+ * fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1:
+ *   14 = Green-Lagrange strain E [E11,E22,E33,2E23,2E13,2E12] (6 doubles/cell)
+ *   15 = 2nd Piola-Kirchhoff stress S [S11,S22,S33,S23,S13,S12] [Pa] (6 doubles/cell)
+ *   16 = 1st Piola-Kirchhoff stress P (9 row-major doubles/cell) [Pa]. */
+#define FULLMAG_FDM_MECH_FIELD_GL_STRAIN      14u
+#define FULLMAG_FDM_MECH_FIELD_PK2_STRESS     15u
+#define FULLMAG_FDM_MECH_FIELD_PK1_STRESS     16u
+
+typedef struct fullmag_fdm_schoenberg_interface_v1 {
+    uint32_t material_id_a;             /* 1-based elastic material ID on side A */
+    uint32_t material_id_b;             /* 1-based elastic material ID on side B */
+    uint32_t axis;                      /* 0=x, 1=y, 2=z, UINT32_MAX=general */
+    uint32_t reserved0;
+    double   normal_lab[3];             /* unit normal pointing A -> B */
+    double   tangent1_lab[3];           /* orthonormal tangent t1 */
+    double   tangent2_lab[3];           /* orthonormal tangent t2 = n x t1 */
+    double   k_principal_pa_per_m[3];   /* [K_n, K_t1, K_t2] > 0 [N/m^3] */
+    double   d_principal_pa_s_per_m[3]; /* [D_n, D_t1, D_t2] >= 0 [Pa*s/m] */
+    double   k_lab_upper6_pa_per_m[6];  /* SPD K_if upper6 [Kxx,Kxy,Kxz,Kyy,Kyz,Kzz] */
+    double   d_lab_upper6_pa_s_per_m[6];/* PSD D_if upper6 [Dxx,Dxy,Dxz,Dyy,Dyz,Dzz] */
+} fullmag_fdm_schoenberg_interface_v1;
+
+typedef struct fullmag_fdm_elastodynamics_v22_desc_v1 {
+    uint32_t abi_version;               /* FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 */
+    uint32_t struct_size;               /* sizeof(fullmag_fdm_elastodynamics_v22_desc_v1) */
+    uint32_t kinematics;                /* 0=SmallStrain, 1=GreenLagrange */
+    uint32_t newton_max_iterations;     /* default 25 */
+    uint32_t load_steps;                /* default 1 */
+    uint32_t material_count;
+    double   newton_rtol;               /* default 1e-10 */
+    double   newton_atol;               /* default 1e-12 */
+    const uint32_t *mat_kinematics;     /* [material_count], 0=SmallStrain, 1=GreenLagrange */
+    const uint32_t *mat_constitutive_model; /* [material_count], 0=SVK, 1=NeoHookean */
+    const fullmag_fdm_schoenberg_interface_v1 *interfaces;
+    uint64_t interface_count;
+} fullmag_fdm_elastodynamics_v22_desc_v1;
+
+typedef struct fullmag_fdm_elastodynamics_v22_telemetry_v1 {
+    uint32_t abi_version;               /* FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 */
+    uint32_t struct_size;               /* sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1) */
+    uint32_t green_lagrange_active;
+    uint32_t schoenberg_interface_count;
+    uint32_t last_newton_iterations;
+    uint32_t total_newton_iterations;
+    double   last_newton_rel_residual;
+    double   interface_energy_j;
+    double   min_deformation_jacobian;
+    double   max_green_lagrange_strain;
+} fullmag_fdm_elastodynamics_v22_telemetry_v1;
+
+typedef struct fullmag_fdm_spectral_v22_interfaces_desc_v1 {
+    uint32_t abi_version;               /* FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1 */
+    uint32_t struct_size;               /* sizeof(fullmag_fdm_spectral_v22_interfaces_desc_v1) */
+    uint32_t interface_count;
+    uint32_t reserved0;
+    const fullmag_fdm_schoenberg_interface_v1 *interfaces;
+    const uint32_t *floquet_layer_z_index; /* optional [interface_count] z-seam index k between layer k and k+1 */
+} fullmag_fdm_spectral_v22_interfaces_desc_v1;
+
+/* Called after bind_elastodynamics_ext_v1 / cpu_hpc_backend_create_ext_v1, before first step/solve. */
+int fullmag_fdm_context_set_elastodynamics_v22_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 *desc);
+
+int fullmag_fdm_context_get_elastodynamics_v22_telemetry_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 *out_telemetry);
+
+int fullmag_fdm_cpu_hpc_set_v22_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 *desc);
+
+int fullmag_fdm_cpu_hpc_get_v22_telemetry_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 *out_telemetry);
+
+int fullmag_fdm_solve_floquet_1d_v22_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf, uint64_t err_cap);
+
+int fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    const fullmag_fdm_spectral_v22_interfaces_desc_v1 *v22,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fdm_schoenberg_interface_v1) == 232,
+              "fullmag_fdm_schoenberg_interface_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_schoenberg_interface_v1) == 8,
+              "fullmag_fdm_schoenberg_interface_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_schoenberg_interface_v1, normal_lab) == 16,
+              "fullmag_fdm_schoenberg_interface_v1.normal_lab offset mismatch");
+static_assert(offsetof(fullmag_fdm_schoenberg_interface_v1, k_principal_pa_per_m) == 88,
+              "fullmag_fdm_schoenberg_interface_v1.k_principal_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fdm_schoenberg_interface_v1, k_lab_upper6_pa_per_m) == 136,
+              "fullmag_fdm_schoenberg_interface_v1.k_lab_upper6_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fdm_schoenberg_interface_v1, d_lab_upper6_pa_s_per_m) == 184,
+              "fullmag_fdm_schoenberg_interface_v1.d_lab_upper6_pa_s_per_m offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_elastodynamics_v22_desc_v1) == 72,
+              "fullmag_fdm_elastodynamics_v22_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_elastodynamics_v22_desc_v1) == 8,
+              "fullmag_fdm_elastodynamics_v22_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_desc_v1, newton_rtol) == 24,
+              "fullmag_fdm_elastodynamics_v22_desc_v1.newton_rtol offset mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_desc_v1, mat_kinematics) == 40,
+              "fullmag_fdm_elastodynamics_v22_desc_v1.mat_kinematics offset mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_desc_v1, interfaces) == 56,
+              "fullmag_fdm_elastodynamics_v22_desc_v1.interfaces offset mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_desc_v1, interface_count) == 64,
+              "fullmag_fdm_elastodynamics_v22_desc_v1.interface_count offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_elastodynamics_v22_telemetry_v1) == 56,
+              "fullmag_fdm_elastodynamics_v22_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_elastodynamics_v22_telemetry_v1) == 8,
+              "fullmag_fdm_elastodynamics_v22_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_telemetry_v1, last_newton_rel_residual) == 24,
+              "fullmag_fdm_elastodynamics_v22_telemetry_v1.last_newton_rel_residual offset mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v22_telemetry_v1, max_green_lagrange_strain) == 48,
+              "fullmag_fdm_elastodynamics_v22_telemetry_v1.max_green_lagrange_strain offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_spectral_v22_interfaces_desc_v1) == 32,
+              "fullmag_fdm_spectral_v22_interfaces_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_spectral_v22_interfaces_desc_v1) == 8,
+              "fullmag_fdm_spectral_v22_interfaces_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_spectral_v22_interfaces_desc_v1, interfaces) == 16,
+              "fullmag_fdm_spectral_v22_interfaces_desc_v1.interfaces offset mismatch");
+static_assert(offsetof(fullmag_fdm_spectral_v22_interfaces_desc_v1, floquet_layer_z_index) == 24,
+              "fullmag_fdm_spectral_v22_interfaces_desc_v1.floquet_layer_z_index offset mismatch");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

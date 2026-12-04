@@ -14,15 +14,17 @@
 
 use fullmag_ir::{
     parse_canonical_fdm_periodic_axis, parse_mechanical_surface_spec, AbsorbingBoundaryProfileIR,
-    AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
-    EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR, FdmMechanicalLayoutIR,
-    FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR, FemMagnetoelasticPlanIR,
-    FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR, FemMechanicalTimeSchemeIR,
-    FemMeshPartIR, FemObjectSegmentIR, GeometryEntryIR, GridDimensions, InitialMagnetizationIR,
-    InterfaceCellThetaPlanIR, MagnetIR, MagnetostrictionLawIR, MaterialIR,
-    MechanicalBoundaryConditionIR, MechanicalDampingIR, MechanicalLoadIR, MechanicsIR, MeshIR, ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR,
-    ResolvedAbsorbingLayerPlanIR, ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR,
-    ResolvedFdmMechanicalBcPlanIR, StiffnessTensorIR, StudyIR,
+    AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR, ElasticKinematicsIR, ElasticMaterialIR,
+    EnergyTermIR, EquilibriumMechanicalStateIR, ExecutionPrecision, FdmElastodynamicsPlanIR,
+    FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR,
+    FemMagnetoelasticPlanIR, FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR,
+    FemMechanicalTimeSchemeIR, FemMeshPartIR, FemObjectSegmentIR, FiniteStrainConstitutiveModelIR,
+    GeometryEntryIR, GridDimensions, InitialMagnetizationIR, InterfaceCellThetaPlanIR, MagnetIR,
+    MagnetostrictionLawIR, MaterialIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
+    MechanicalInterfaceIR, MechanicalLoadIR, MechanicsIR, MeshIR, NonlinearMechanicsSolverConfigIR,
+    ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAbsorbingLayerPlanIR,
+    ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR, ResolvedFdmMechanicalBcPlanIR,
+    ResolvedMechanicalInterfacePlanIR, StiffnessTensorIR, StudyIR,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -85,6 +87,11 @@ pub(crate) struct MechanicalRuntimePolicy {
     pub mechanical_solver: Option<String>,
     pub mechanical_layout: Option<String>,
     pub rho_inf: Option<f64>,
+    pub kinematics: Option<String>,
+    pub newton_max_iterations: Option<u32>,
+    pub newton_rtol: Option<f64>,
+    pub newton_atol: Option<f64>,
+    pub load_steps: Option<u32>,
 }
 
 pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntimePolicy {
@@ -108,8 +115,34 @@ pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntim
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase());
         policy.rho_inf = obj.get("rho_inf").and_then(|v| v.as_f64());
+        policy.kinematics = obj
+            .get("kinematics")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        policy.newton_max_iterations = obj
+            .get("newton_max_iterations")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        policy.newton_rtol = obj.get("newton_rtol").and_then(|v| v.as_f64());
+        policy.newton_atol = obj.get("newton_atol").and_then(|v| v.as_f64());
+        policy.load_steps = obj
+            .get("load_steps")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
     }
     policy
+}
+
+pub(crate) fn problem_uses_green_lagrange(problem: &ProblemIR) -> bool {
+    problem
+        .elasticity_modules
+        .iter()
+        .any(|m| m.kinematics == ElasticKinematicsIR::GreenLagrange)
+        || extract_mechanical_policy(problem).kinematics.as_deref() == Some("green_lagrange")
+}
+
+pub(crate) fn problem_has_v22_mechanics(problem: &ProblemIR) -> bool {
+    !problem.mechanical_interfaces.is_empty() || problem_uses_green_lagrange(problem)
 }
 
 pub(crate) fn is_cuda_gpu_available(problem: &ProblemIR) -> bool {
@@ -163,6 +196,14 @@ pub(crate) fn validate_deferred_v2_1_flags_and_gpu(problem: &ProblemIR) -> Resul
                 ));
             }
         }
+    }
+    if problem_has_v22_mechanics(problem)
+        && problem.backend_policy.execution_precision != ExecutionPrecision::Double
+    {
+        errors.push(
+            "v22_mechanics_requires_fp64: Track B2 v2.2 mechanics features (Schoenberg interfaces, finite-strain Green-Lagrange kinematics, and Taylor-Hood spectral) require FP64 (execution_precision='double') across all 4 lanes"
+                .to_string(),
+        );
     }
     if problem_has_any_mechanics(problem)
         && runtime_requests_cuda(problem)
@@ -1717,6 +1758,8 @@ fn build_resolved_materials(
                 include_shape_rotation,
                 shape_normal,
                 include_barnett_gyromagnetic,
+                kinematics: module.kinematics,
+                constitutive_model: module.constitutive_model,
             },
             c_lab,
             c_cryst,
@@ -4311,6 +4354,572 @@ fn geometry_world_bounds(entry: &GeometryEntryIR) -> Result<([f64; 3], [f64; 3])
     ))
 }
 
+fn resolve_v22_kinematics_and_nonlinear_solver(
+    problem: &ProblemIR,
+    policy: &MechanicalRuntimePolicy,
+    materials: &mut [ResolvedElasticMaterialPlanIR],
+    force_spectral_quasistatic: bool,
+) -> Result<(ElasticKinematicsIR, Option<NonlinearMechanicsSolverConfigIR>), PlanError> {
+    let mut errors = Vec::new();
+    let policy_kinematics = match policy.kinematics.as_deref() {
+        None => None,
+        Some("small_strain") => Some(ElasticKinematicsIR::SmallStrain),
+        Some("green_lagrange") => Some(ElasticKinematicsIR::GreenLagrange),
+        Some(other) => {
+            errors.push(format!(
+                "invalid_elastic_kinematics: mechanical_policy.kinematics='{other}' must be 'small_strain' or 'green_lagrange'"
+            ));
+            None
+        }
+    };
+
+    if let Some(pk) = policy_kinematics {
+        for mat in materials.iter_mut() {
+            if pk == ElasticKinematicsIR::SmallStrain
+                && mat.kinematics == ElasticKinematicsIR::GreenLagrange
+            {
+                errors.push(format!(
+                    "conflicting_elastic_kinematics: object '{}' specifies kinematics='green_lagrange' which conflicts with stage mechanical_policy.kinematics='small_strain'",
+                    mat.object_id
+                ));
+            } else if pk == ElasticKinematicsIR::GreenLagrange {
+                mat.kinematics = ElasticKinematicsIR::GreenLagrange;
+            }
+        }
+    }
+
+    for (idx, module) in problem.elasticity_modules.iter().enumerate() {
+        let resolved_kin = materials
+            .get(idx)
+            .map(|m| m.kinematics)
+            .unwrap_or(module.kinematics);
+        if module.constitutive_model == FiniteStrainConstitutiveModelIR::NeoHookean {
+            if resolved_kin != ElasticKinematicsIR::GreenLagrange {
+                errors.push(format!(
+                    "neo_hookean_requires_green_lagrange_kinematics: object '{}' specifies constitutive_model='neo_hookean' without kinematics='green_lagrange'",
+                    module.object_id
+                ));
+            }
+            if !matches!(module.stiffness, StiffnessTensorIR::Isotropic { .. }) {
+                errors.push(format!(
+                    "neo_hookean_requires_isotropic_stiffness: object '{}' specifies constitutive_model='neo_hookean' with non-isotropic stiffness",
+                    module.object_id
+                ));
+            }
+        }
+    }
+
+    let effective_kinematics = if materials
+        .iter()
+        .any(|m| m.kinematics == ElasticKinematicsIR::GreenLagrange)
+    {
+        ElasticKinematicsIR::GreenLagrange
+    } else {
+        ElasticKinematicsIR::SmallStrain
+    };
+
+    let mut nonlinear_solver = None;
+    if effective_kinematics == ElasticKinematicsIR::GreenLagrange {
+        if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
+            errors.push(
+                "v22_mechanics_requires_fp64: finite-strain green_lagrange kinematics requires FP64 (execution_precision='double')"
+                    .to_string(),
+            );
+        }
+        if force_spectral_quasistatic {
+            errors.push(
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain green_lagrange kinematics is unsupported in linear spectral Eigenmodes/FrequencyResponse without a certified equilibrium tangent linearization"
+                    .to_string(),
+            );
+        }
+        let defaults = NonlinearMechanicsSolverConfigIR::default();
+        let newton_max_iterations = policy
+            .newton_max_iterations
+            .unwrap_or(defaults.newton_max_iterations);
+        let newton_rtol = policy.newton_rtol.unwrap_or(defaults.newton_rtol);
+        let newton_atol = policy.newton_atol.unwrap_or(defaults.newton_atol);
+        let load_steps = policy.load_steps.unwrap_or(defaults.load_steps);
+        if newton_max_iterations == 0 {
+            errors.push(
+                "invalid_nonlinear_mechanics_solver: newton_max_iterations must be >= 1"
+                    .to_string(),
+            );
+        }
+        if !newton_rtol.is_finite() || newton_rtol <= 0.0 {
+            errors.push(format!(
+                "invalid_nonlinear_mechanics_solver: newton_rtol must be finite and > 0 (got {newton_rtol:e})"
+            ));
+        }
+        if !newton_atol.is_finite() || newton_atol < 0.0 {
+            errors.push(format!(
+                "invalid_nonlinear_mechanics_solver: newton_atol must be finite and >= 0 (got {newton_atol:e})"
+            ));
+        }
+        if load_steps == 0 {
+            errors.push(
+                "invalid_nonlinear_mechanics_solver: load_steps must be >= 1".to_string(),
+            );
+        }
+        nonlinear_solver = Some(NonlinearMechanicsSolverConfigIR {
+            newton_max_iterations,
+            newton_rtol,
+            newton_atol,
+            load_steps,
+        });
+    }
+
+    if errors.is_empty() {
+        Ok((effective_kinematics, nonlinear_solver))
+    } else {
+        Err(PlanError { reasons: errors })
+    }
+}
+
+fn build_orthonormal_interface_triad(
+    raw_normal: [f64; 3],
+    tangent_axis: Option<[f64; 3]>,
+    context: &str,
+) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
+    let n_len = dot3(raw_normal, raw_normal).sqrt();
+    if !raw_normal.iter().all(|v| v.is_finite()) || !n_len.is_finite() || n_len <= 1.0e-12 {
+        return Err(format!(
+            "invalid_schoenberg_interface_normal: {context} has non-finite or zero interface normal"
+        ));
+    }
+    let n = [
+        raw_normal[0] / n_len,
+        raw_normal[1] / n_len,
+        raw_normal[2] / n_len,
+    ];
+    let t1_raw = if let Some(t) = tangent_axis {
+        if !t.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "invalid_schoenberg_interface_tangent: {context}.tangent_axis must be finite"
+            ));
+        }
+        let proj = dot3(t, n);
+        let orth = [t[0] - proj * n[0], t[1] - proj * n[1], t[2] - proj * n[2]];
+        let o_len = dot3(orth, orth).sqrt();
+        if !o_len.is_finite() || o_len <= 1.0e-9 * dot3(t, t).sqrt().max(1.0) {
+            return Err(format!(
+                "invalid_schoenberg_interface_tangent: {context}.tangent_axis is collinear with interface normal"
+            ));
+        }
+        [orth[0] / o_len, orth[1] / o_len, orth[2] / o_len]
+    } else {
+        let ref_vec = if n[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let proj = dot3(ref_vec, n);
+        let orth = [
+            ref_vec[0] - proj * n[0],
+            ref_vec[1] - proj * n[1],
+            ref_vec[2] - proj * n[2],
+        ];
+        let o_len = dot3(orth, orth).sqrt();
+        [orth[0] / o_len, orth[1] / o_len, orth[2] / o_len]
+    };
+    let t2_raw = cross3(n, t1_raw);
+    let t2_len = dot3(t2_raw, t2_raw).sqrt();
+    let t2 = [t2_raw[0] / t2_len, t2_raw[1] / t2_len, t2_raw[2] / t2_len];
+    Ok((n, t1_raw, t2))
+}
+
+fn assemble_interface_tensor_upper6(
+    n: [f64; 3],
+    t1: [f64; 3],
+    t2: [f64; 3],
+    principal: [f64; 3],
+) -> [f64; 6] {
+    let mut m = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = principal[0] * n[r] * n[c]
+                + principal[1] * t1[r] * t1[c]
+                + principal[2] * t2[r] * t2[c];
+        }
+    }
+    [
+        m[0][0],
+        0.5 * (m[0][1] + m[1][0]),
+        0.5 * (m[0][2] + m[2][0]),
+        m[1][1],
+        0.5 * (m[1][2] + m[2][1]),
+        m[2][2],
+    ]
+}
+
+fn match_material_index_by_owner(
+    owner: &str,
+    mat_aliases: &[BTreeSet<String>],
+) -> Option<usize> {
+    mat_aliases
+        .iter()
+        .position(|aliases| aliases.contains(owner))
+}
+
+fn resolve_fdm_mechanical_interfaces(
+    problem: &ProblemIR,
+    materials: &[ResolvedElasticMaterialPlanIR],
+    mat_aliases: &[BTreeSet<String>],
+    dims: [usize; 3],
+    periodic: [bool; 3],
+    material_id_mask: &[u16],
+) -> Result<Vec<ResolvedMechanicalInterfacePlanIR>, PlanError> {
+    if problem.mechanical_interfaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut errors = Vec::new();
+    if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
+        errors.push(
+            "v22_mechanics_requires_fp64: Schoenberg linear-slip mechanical_interfaces require FP64 (execution_precision='double')"
+                .to_string(),
+        );
+    }
+
+    let [nx, ny, nz] = dims;
+    // Accumulate (count_per_axis[3], signed_normal_sum[3], total_faces) for ordered pair (id_a, id_b) with id_a < id_b.
+    let mut pair_contacts: BTreeMap<(u16, u16), ([u64; 3], [f64; 3], u64)> = BTreeMap::new();
+    let dirs: [(isize, isize, isize, usize); 3] = [(1, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 2)];
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let id_here = material_id_mask[(iz * ny + iy) * nx + ix];
+                if id_here == 0 {
+                    continue;
+                }
+                for (dx, dy, dz, axis) in dirs {
+                    let nx_i = ix as isize + dx;
+                    let ny_i = iy as isize + dy;
+                    let nz_i = iz as isize + dz;
+                    let rx = if nx_i < nx as isize {
+                        Some(nx_i as usize)
+                    } else if periodic[0] && nx > 1 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    let ry = if ny_i < ny as isize {
+                        Some(ny_i as usize)
+                    } else if periodic[1] && ny > 1 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    let rz = if nz_i < nz as isize {
+                        Some(nz_i as usize)
+                    } else if periodic[2] && nz > 1 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let (Some(cx), Some(cy), Some(cz)) = (rx, ry, rz) {
+                        let id_nbr = material_id_mask[(cz * ny + cy) * nx + cx];
+                        if id_nbr == 0 || id_nbr == id_here {
+                            continue;
+                        }
+                        let (lo, hi, sign) = if id_here < id_nbr {
+                            (id_here, id_nbr, 1.0_f64)
+                        } else {
+                            (id_nbr, id_here, -1.0_f64)
+                        };
+                        let entry = pair_contacts
+                            .entry((lo, hi))
+                            .or_insert(([0u64; 3], [0.0; 3], 0u64));
+                        entry.0[axis] += 1;
+                        entry.1[axis] += sign;
+                        entry.2 += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(problem.mechanical_interfaces.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_pairs = BTreeSet::new();
+    for (idx, iface) in problem.mechanical_interfaces.iter().enumerate() {
+        let label = format!("mechanical_interfaces[{idx}]");
+        match iface {
+            MechanicalInterfaceIR::SchoenbergLinearSlip {
+                id,
+                object_a,
+                object_b,
+                k_n_pa_per_m,
+                k_t1_pa_per_m,
+                k_t2_pa_per_m,
+                d_n_pa_s_per_m,
+                d_t1_pa_s_per_m,
+                d_t2_pa_s_per_m,
+                normal,
+                tangent_axis,
+            } => {
+                if id.trim().is_empty() || !seen_ids.insert(id.clone()) {
+                    errors.push(format!("{label}.id must be non-empty and unique"));
+                    continue;
+                }
+                let idx_a = match_material_index_by_owner(object_a, mat_aliases);
+                let idx_b = match_material_index_by_owner(object_b, mat_aliases);
+                let (Some(ma), Some(mb)) = (idx_a, idx_b) else {
+                    errors.push(format!(
+                        "unassigned_mechanical_interface_owner: {label} ('{id}') references unresolved elastic object(s) ('{object_a}', '{object_b}')"
+                    ));
+                    continue;
+                };
+                if ma == mb {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_self_pair: {label} ('{id}') requires two distinct elastic objects"
+                    ));
+                    continue;
+                }
+                let mat_id_a = materials[ma].material_id;
+                let mat_id_b = materials[mb].material_id;
+                let canon_pair = if mat_id_a < mat_id_b {
+                    (mat_id_a, mat_id_b)
+                } else {
+                    (mat_id_b, mat_id_a)
+                };
+                if !seen_pairs.insert(canon_pair) {
+                    errors.push(format!(
+                        "duplicate_schoenberg_interface_pair: {label} ('{id}') duplicates interface between '{}' and '{}'",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                }
+                let k_principal = [*k_n_pa_per_m, *k_t1_pa_per_m, *k_t2_pa_per_m];
+                let d_principal = [*d_n_pa_s_per_m, *d_t1_pa_s_per_m, *d_t2_pa_s_per_m];
+                if !k_principal.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_stiffness: {label} ('{id}') requires finite strictly positive K_n, K_t1, K_t2 > 0 [N/m^3] (got {:?})",
+                        k_principal
+                    ));
+                    continue;
+                }
+                if !d_principal.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_damping: {label} ('{id}') requires finite non-negative D_n, D_t1, D_t2 >= 0 [Pa*s/m] (got {:?})",
+                        d_principal
+                    ));
+                    continue;
+                }
+                let Some(&(axis_counts, raw_sum_lo_to_hi, total_faces)) =
+                    pair_contacts.get(&canon_pair)
+                else {
+                    errors.push(format!(
+                        "schoenberg_interface_no_contact_faces: {label} ('{id}') between '{}' and '{}' has 0 adjacent contact faces on mech_grid",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                };
+                if total_faces == 0 {
+                    errors.push(format!(
+                        "schoenberg_interface_no_contact_faces: {label} ('{id}') between '{}' and '{}' has 0 adjacent contact faces on mech_grid",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                }
+                let dir_sign = if mat_id_a < mat_id_b { 1.0 } else { -1.0 };
+                let inferred_normal = [
+                    raw_sum_lo_to_hi[0] * dir_sign,
+                    raw_sum_lo_to_hi[1] * dir_sign,
+                    raw_sum_lo_to_hi[2] * dir_sign,
+                ];
+                let dominant_axis = (0..3)
+                    .max_by_key(|&a| axis_counts[a])
+                    .unwrap_or(2) as u8;
+                let raw_n = if let Some(n_user) = normal {
+                    *n_user
+                } else if dot3(inferred_normal, inferred_normal).sqrt() > 1.0e-12 {
+                    inferred_normal
+                } else {
+                    let mut axis_n = [0.0; 3];
+                    axis_n[dominant_axis as usize] = 1.0;
+                    axis_n
+                };
+                let (n, t1, t2) = match build_orthonormal_interface_triad(
+                    raw_n,
+                    *tangent_axis,
+                    &format!("{label} ('{id}')"),
+                ) {
+                    Ok(triad) => triad,
+                    Err(msg) => {
+                        errors.push(msg);
+                        continue;
+                    }
+                };
+                resolved.push(ResolvedMechanicalInterfacePlanIR {
+                    id: id.clone(),
+                    object_a: materials[ma].object_id.clone(),
+                    object_b: materials[mb].object_id.clone(),
+                    material_id_a: mat_id_a,
+                    material_id_b: mat_id_b,
+                    normal_lab: n,
+                    tangent1_lab: t1,
+                    tangent2_lab: t2,
+                    k_principal_pa_per_m: k_principal,
+                    d_principal_pa_s_per_m: d_principal,
+                    k_lab_upper6_pa_per_m: assemble_interface_tensor_upper6(n, t1, t2, k_principal),
+                    d_lab_upper6_pa_s_per_m: assemble_interface_tensor_upper6(n, t1, t2, d_principal),
+                    fdm_axis: Some(dominant_axis),
+                    contact_face_count: total_faces,
+                });
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(PlanError { reasons: errors })
+    }
+}
+
+fn resolve_fem_mechanical_interfaces(
+    problem: &ProblemIR,
+    materials: &[ResolvedElasticMaterialPlanIR],
+    mat_aliases: &[BTreeSet<String>],
+    inter_mat_contacts: &BTreeMap<(usize, usize), ([f64; 3], u64)>,
+) -> Result<Vec<ResolvedMechanicalInterfacePlanIR>, PlanError> {
+    if problem.mechanical_interfaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut errors = Vec::new();
+    if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
+        errors.push(
+            "v22_mechanics_requires_fp64: Schoenberg linear-slip mechanical_interfaces require FP64 (execution_precision='double')"
+                .to_string(),
+        );
+    }
+
+    let mut resolved = Vec::with_capacity(problem.mechanical_interfaces.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_pairs = BTreeSet::new();
+    for (idx, iface) in problem.mechanical_interfaces.iter().enumerate() {
+        let label = format!("mechanical_interfaces[{idx}]");
+        match iface {
+            MechanicalInterfaceIR::SchoenbergLinearSlip {
+                id,
+                object_a,
+                object_b,
+                k_n_pa_per_m,
+                k_t1_pa_per_m,
+                k_t2_pa_per_m,
+                d_n_pa_s_per_m,
+                d_t1_pa_s_per_m,
+                d_t2_pa_s_per_m,
+                normal,
+                tangent_axis,
+            } => {
+                if id.trim().is_empty() || !seen_ids.insert(id.clone()) {
+                    errors.push(format!("{label}.id must be non-empty and unique"));
+                    continue;
+                }
+                let idx_a = match_material_index_by_owner(object_a, mat_aliases);
+                let idx_b = match_material_index_by_owner(object_b, mat_aliases);
+                let (Some(ma), Some(mb)) = (idx_a, idx_b) else {
+                    errors.push(format!(
+                        "unassigned_mechanical_interface_owner: {label} ('{id}') references unresolved elastic object(s) ('{object_a}', '{object_b}')"
+                    ));
+                    continue;
+                };
+                if ma == mb {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_self_pair: {label} ('{id}') requires two distinct elastic objects"
+                    ));
+                    continue;
+                }
+                let canon_pair = if ma < mb { (ma, mb) } else { (mb, ma) };
+                if !seen_pairs.insert(canon_pair) {
+                    errors.push(format!(
+                        "duplicate_schoenberg_interface_pair: {label} ('{id}') duplicates interface between '{}' and '{}'",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                }
+                let k_principal = [*k_n_pa_per_m, *k_t1_pa_per_m, *k_t2_pa_per_m];
+                let d_principal = [*d_n_pa_s_per_m, *d_t1_pa_s_per_m, *d_t2_pa_s_per_m];
+                if !k_principal.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_stiffness: {label} ('{id}') requires finite strictly positive K_n, K_t1, K_t2 > 0 [N/m^3] (got {:?})",
+                        k_principal
+                    ));
+                    continue;
+                }
+                if !d_principal.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_damping: {label} ('{id}') requires finite non-negative D_n, D_t1, D_t2 >= 0 [Pa*s/m] (got {:?})",
+                        d_principal
+                    ));
+                    continue;
+                }
+                let Some(&(area_normal_lo_to_hi, face_count)) = inter_mat_contacts.get(&canon_pair)
+                else {
+                    errors.push(format!(
+                        "schoenberg_interface_no_contact_faces: {label} ('{id}') between '{}' and '{}' has 0 shared interior facets on the FEM mesh",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                };
+                if face_count == 0 {
+                    errors.push(format!(
+                        "schoenberg_interface_no_contact_faces: {label} ('{id}') between '{}' and '{}' has 0 shared interior facets on the FEM mesh",
+                        materials[ma].object_id, materials[mb].object_id
+                    ));
+                    continue;
+                }
+                let dir_sign = if ma < mb { 1.0 } else { -1.0 };
+                let inferred_normal = [
+                    area_normal_lo_to_hi[0] * dir_sign,
+                    area_normal_lo_to_hi[1] * dir_sign,
+                    area_normal_lo_to_hi[2] * dir_sign,
+                ];
+                let raw_n = if let Some(n_user) = normal {
+                    *n_user
+                } else if dot3(inferred_normal, inferred_normal).sqrt() > 1.0e-12 {
+                    inferred_normal
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let (n, t1, t2) = match build_orthonormal_interface_triad(
+                    raw_n,
+                    *tangent_axis,
+                    &format!("{label} ('{id}')"),
+                ) {
+                    Ok(triad) => triad,
+                    Err(msg) => {
+                        errors.push(msg);
+                        continue;
+                    }
+                };
+                resolved.push(ResolvedMechanicalInterfacePlanIR {
+                    id: id.clone(),
+                    object_a: materials[ma].object_id.clone(),
+                    object_b: materials[mb].object_id.clone(),
+                    material_id_a: materials[ma].material_id,
+                    material_id_b: materials[mb].material_id,
+                    normal_lab: n,
+                    tangent1_lab: t1,
+                    tangent2_lab: t2,
+                    k_principal_pa_per_m: k_principal,
+                    d_principal_pa_s_per_m: d_principal,
+                    k_lab_upper6_pa_per_m: assemble_interface_tensor_upper6(n, t1, t2, k_principal),
+                    d_lab_upper6_pa_s_per_m: assemble_interface_tensor_upper6(n, t1, t2, d_principal),
+                    fdm_axis: None,
+                    contact_face_count: face_count,
+                });
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(PlanError { reasons: errors })
+    }
+}
+
 pub(crate) fn lower_fdm_mechanics(
     problem: &ProblemIR,
     mag_origin_m: [f64; 3],
@@ -4611,7 +5220,7 @@ pub(crate) fn lower_fdm_mechanics(
         &cell_to_comp,
         rows.len(),
     );
-    let materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
+    let mut materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
     let mat_aliases: Vec<BTreeSet<String>> = materials_resolved
         .iter()
@@ -4626,8 +5235,30 @@ pub(crate) fn lower_fdm_mechanics(
 
     // Layout selection: N_z == 1 -> automatic PlaneStress2D!
     let policy = extract_mechanical_policy(problem);
+    let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
+        problem,
+        &policy,
+        &mut materials_resolved,
+        force_spectral_quasistatic,
+    )?;
+    let mechanical_interfaces = resolve_fdm_mechanical_interfaces(
+        problem,
+        &materials_resolved,
+        &mat_aliases,
+        [nx, ny, nz],
+        mech_periodic,
+        &material_id_mask,
+    )?;
     let any_shear_coupling = rows.iter().any(|r| has_shear_coupling_entries(&r.c_lab));
     let layout = if mech_cells[2] == 1 {
+        if kinematics == ElasticKinematicsIR::GreenLagrange {
+            return Err(PlanError {
+                reasons: vec![
+                    "green_lagrange_requires_3d_fdm_grid: finite-strain green_lagrange FDM elasticity requires N_z^mech >= 2 (3D Total-Lagrangian kinematics; PlaneStress2D linear static condensation is unsupported)"
+                        .to_string(),
+                ],
+            });
+        }
         FdmMechanicalLayoutIR::PlaneStress2D
     } else if matches!(
         policy.mechanical_layout.as_deref(),
@@ -4744,7 +5375,8 @@ pub(crate) fn lower_fdm_mechanics(
                     Some("imex_z" | "imex_z_hevi") => FdmMechanicalModeIR::ImexZHevi,
                     Some("hht" | "implicit_hht") => FdmMechanicalModeIR::ImplicitHht,
                     Some("auto") | None => {
-                        if layout != FdmMechanicalLayoutIR::PlaneStress2D
+                        if kinematics != ElasticKinematicsIR::GreenLagrange
+                            && layout != FdmMechanicalLayoutIR::PlaneStress2D
                             && dt_imex_z_cfl_s > 1.5 * dt_explicit_cfl_s
                         {
                             FdmMechanicalModeIR::ImexZHevi
@@ -4765,6 +5397,25 @@ pub(crate) fn lower_fdm_mechanics(
             None => (FdmMechanicalModeIR::Quasistatic, Some(50), Some(1e-10), None),
         }
     };
+
+    if kinematics == ElasticKinematicsIR::GreenLagrange {
+        if mode == FdmMechanicalModeIR::PrescribedStrain {
+            return Err(PlanError {
+                reasons: vec![
+                    "green_lagrange_incompatible_with_prescribed_strain: finite-strain green_lagrange kinematics cannot be paired with prescribed_strain mode"
+                        .to_string(),
+                ],
+            });
+        }
+        if mode == FdmMechanicalModeIR::ImexZHevi {
+            return Err(PlanError {
+                reasons: vec![
+                    "green_lagrange_incompatible_with_fdm_imex_z_hevi: finite-strain green_lagrange FDM elastodynamics requires explicit 'verlet' or nonlinear 'implicit_hht'; linear 'imex_z' is unsupported"
+                        .to_string(),
+                ],
+            });
+        }
+    }
 
     // Fail-closed explicit mechanical_dt CFL check for explicit / IMEX-z modes (P1.2).
     if matches!(
@@ -4809,11 +5460,41 @@ pub(crate) fn lower_fdm_mechanics(
         .fold(0.0_f64, f64::max);
     let use_mixed_up_incompressible =
         layout != FdmMechanicalLayoutIR::PlaneStress2D && max_nu_eff >= 0.499;
+    if kinematics == ElasticKinematicsIR::GreenLagrange && use_mixed_up_incompressible {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "green_lagrange_incompressible_mixed_up_unsupported: finite-strain green_lagrange kinematics cannot be combined with linear near-incompressible mixed u-p (max nu_eff={max_nu_eff:.5} >= 0.499)"
+            )],
+        });
+    }
+    let has_lateral_schoenberg = mechanical_interfaces
+        .iter()
+        .any(|iface| matches!(iface.fdm_axis, Some(0 | 1)));
     let lateral_periodic = mech_periodic[0] && mech_periodic[1];
-    let spectral_eligible = lateral_periodic && !has_air_voids && mech_cells[2] > 1;
+    let spectral_eligible = lateral_periodic
+        && !has_air_voids
+        && mech_cells[2] > 1
+        && kinematics != ElasticKinematicsIR::GreenLagrange
+        && !has_lateral_schoenberg;
     let (requested_linear_solver, resolved_linear_solver) = match policy.mechanical_solver.as_deref()
     {
         Some("spectral_z_thomas_pcg" | "spectral") => {
+            if kinematics == ElasticKinematicsIR::GreenLagrange {
+                return Err(PlanError {
+                    reasons: vec![
+                        "green_lagrange_incompatible_with_spectral_z_thomas_pcg: finite-strain green_lagrange Newton tangent is spatially varying and cannot use spectral_z_thomas_pcg; use 'auto', 'direct_cudss_mkl', or 'geometric_mg'"
+                            .to_string(),
+                    ],
+                });
+            }
+            if has_lateral_schoenberg {
+                return Err(PlanError {
+                    reasons: vec![
+                        "schoenberg_lateral_interface_incompatible_with_spectral_z_thomas_pcg: lateral x/y Schoenberg linear-slip interfaces break lateral translational invariance required by spectral_z_thomas_pcg; use 'auto', 'direct_cudss_mkl', or 'geometric_mg'"
+                            .to_string(),
+                    ],
+                });
+            }
             if use_mixed_up_incompressible {
                 return Err(PlanError {
                     reasons: vec![format!(
@@ -5040,6 +5721,9 @@ pub(crate) fn lower_fdm_mechanics(
             mechanical_dt,
             absorbing_layers,
             use_mixed_up_incompressible,
+            mechanical_interfaces,
+            kinematics,
+            nonlinear_solver,
         }),
         legacy_mel_b1: None,
         legacy_mel_b2: None,
@@ -5256,8 +5940,15 @@ pub(crate) fn lower_fem_v2_mechanics(
     validate_deferred_v2_1_flags_and_gpu(problem)?;
 
     let rows = build_resolved_materials(problem)?;
-    let materials: Vec<ResolvedElasticMaterialPlanIR> =
+    let mut materials: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
+    let policy = extract_mechanical_policy(problem);
+    let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
+        problem,
+        &policy,
+        &mut materials,
+        force_spectral_quasistatic,
+    )?;
     let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
         rows.iter().map(|r| r.propagated_cubic_axes).collect();
     if materials.is_empty() {
@@ -5468,6 +6159,12 @@ pub(crate) fn lower_fem_v2_mechanics(
         }
     }
     let displacement_order: u32 = if use_taylor_hood_p2_p1 {
+        if kinematics == ElasticKinematicsIR::GreenLagrange {
+            errors.push(
+                "green_lagrange_incompressible_mixed_up_unsupported: finite-strain green_lagrange kinematics cannot be combined with linear Taylor-Hood P2/P1 mixed u-p (nu_eff >= 0.499)"
+                    .to_string(),
+            );
+        }
         use_b_bar_sri = false;
         use_mitc6_ans_eas = false;
         2
@@ -5482,18 +6179,20 @@ pub(crate) fn lower_fem_v2_mechanics(
                     "tet4_volumetric_locking_blocked_for_nu_ge_0_48: object '{}' has nu_eff={nu:.5} >= 0.48 on linear tet4 elements; upgrade to order=2 (Tet10 with B-bar/SRI) or Prism6/Hex8",
                     mat.object_id
                 ));
-            } else if mat_has_tet10[idx] && nu > 0.45 && nu < 0.499 {
+            } else if mat_has_tet10[idx]
+                && nu > 0.45
+                && nu < 0.499
+                && kinematics != ElasticKinematicsIR::GreenLagrange
+            {
                 use_b_bar_sri = true;
             }
         }
+        if kinematics == ElasticKinematicsIR::GreenLagrange {
+            use_mitc6_ans_eas = false;
+            use_b_bar_sri = false;
+        }
         fe_order.clamp(1, 2)
     };
-    if use_taylor_hood_p2_p1 && force_spectral_quasistatic {
-        errors.push(
-            "fem_coupled_spectral_taylor_hood_unsupported: near-incompressible Taylor-Hood P2/P1 mixed u-p mechanics is unsupported in coupled FEM frequency-domain Eigenmodes/FrequencyResponse (magnon-polaron pencil is P1-only)"
-                .to_string(),
-        );
-    }
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }
@@ -5526,10 +6225,11 @@ pub(crate) fn lower_fem_v2_mechanics(
 
     let mut cell_dsu = DisjointSet::new(cell_count);
     let mut face_owners: BTreeMap<Vec<[i64; 3]>, (usize, Vec<u32>, usize)> = BTreeMap::new();
+    let mut inter_mat_contacts: BTreeMap<(usize, usize), ([f64; 3], u64)> = BTreeMap::new();
     for ci in 0..cell_count {
-        if cell_to_mat[ci].is_none() {
+        let Some(cur_mat) = cell_to_mat[ci] else {
             continue;
-        }
+        };
         let start = mesh.cells.offsets.get(ci).copied().unwrap_or(0) as usize;
         let end = mesh.cells.offsets.get(ci + 1).copied().unwrap_or(start as u32) as usize;
         let nodes = &mesh.cells.nodes[start..end.min(mesh.cells.nodes.len())];
@@ -5546,9 +6246,28 @@ pub(crate) fn lower_fem_v2_mechanics(
             if qverts.len() < 3 {
                 continue;
             }
-            if let Some((prev_ci, _, count)) = face_owners.get_mut(&qverts) {
+            if let Some((prev_ci, prev_face, count)) = face_owners.get_mut(&qverts) {
                 cell_dsu.union(*prev_ci, ci);
                 *count += 1;
+                if let Some(prev_mat) = cell_to_mat[*prev_ci] {
+                    if prev_mat != cur_mat {
+                        let (lo_mat, hi_mat, lo_cell) = if prev_mat < cur_mat {
+                            (prev_mat, cur_mat, *prev_ci)
+                        } else {
+                            (cur_mat, prev_mat, ci)
+                        };
+                        let (_, lo_centroid) = cell_volume_and_centroid(mesh, lo_cell);
+                        let (area, _, normal_lo_to_hi) =
+                            polygon_face_area_centroid_normal(mesh, prev_face, lo_centroid);
+                        let entry = inter_mat_contacts
+                            .entry((lo_mat, hi_mat))
+                            .or_insert(([0.0; 3], 0u64));
+                        for a in 0..3 {
+                            entry.0[a] += area * normal_lo_to_hi[a];
+                        }
+                        entry.1 += 1;
+                    }
+                }
             } else {
                 face_owners.insert(qverts, (ci, face, 1));
             }
@@ -5753,7 +6472,12 @@ pub(crate) fn lower_fem_v2_mechanics(
     }
 
     // Determine FEM mechanical mode, time scheme, and linear solver.
-    let policy = extract_mechanical_policy(problem);
+    let mechanical_interfaces = resolve_fem_mechanical_interfaces(
+        problem,
+        &materials,
+        &mat_aliases,
+        &inter_mat_contacts,
+    )?;
     if let Some(rho) = policy.rho_inf {
         if !rho.is_finite() || !(0.0..=1.0).contains(&rho) {
             return Err(PlanError {
@@ -5826,6 +6550,16 @@ pub(crate) fn lower_fem_v2_mechanics(
             }
         };
 
+    if kinematics == ElasticKinematicsIR::GreenLagrange
+        && mode == FemMechanicalModeIR::PrescribedStrain
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_incompatible_with_prescribed_strain: finite-strain green_lagrange kinematics cannot be paired with prescribed_strain mode"
+                    .to_string(),
+            ],
+        });
+    }
     if use_taylor_hood_p2_p1 && time_scheme == FemMechanicalTimeSchemeIR::CentralDifference {
         return Err(PlanError {
             reasons: vec![
@@ -6029,6 +6763,9 @@ pub(crate) fn lower_fem_v2_mechanics(
             absorbing_boundaries,
             displacement_order,
             use_taylor_hood_p2_p1,
+            mechanical_interfaces,
+            kinematics,
+            nonlinear_solver,
         }),
         delta_kc1_by_object,
         cubic_axes_by_object,

@@ -293,6 +293,10 @@ def export_builder_draft(
         draft["mechanical_bcs"] = [
             bc.to_ir() for bc in base_problem.mechanical_bcs
         ]
+    if base_problem.mechanical_interfaces:
+        draft["mechanical_interfaces"] = [
+            iface.to_ir() for iface in base_problem.mechanical_interfaces
+        ]
     hidden_object_ids = authored_problem.runtime_metadata.get("hidden_scene_object_ids")
     if hidden_object_ids:
         draft["hidden_scene_object_ids"] = hidden_object_ids

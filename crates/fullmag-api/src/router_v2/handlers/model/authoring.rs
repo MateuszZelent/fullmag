@@ -8523,6 +8523,12 @@ fn validate_mechanics_candidate(
         &object_region_ids,
         &mut errors,
     );
+    fullmag_ir::validate_v22_mechanics_extensions(
+        elasticity_modules,
+        &scene.mechanical_interfaces,
+        &known_object_ids,
+        &mut errors,
+    );
     if !errors.is_empty() {
         return Err(ApiError::unprocessable(errors.join("; ")));
     }

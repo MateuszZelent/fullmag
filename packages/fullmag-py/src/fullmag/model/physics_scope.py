@@ -276,6 +276,44 @@ def build_physics_graph(problem: Any) -> PhysicsGraph:
             deps = ()
         add(_module(drive_id, "acoustic_drive", domain, deps, activation, f"/acoustic_drives/{index}", payload, scopes=(scope,)))
 
+    for index, source in enumerate(getattr(problem, "mechanical_interfaces", ())):
+        payload = _payload(source)
+        iface_id = str(payload.get("id") or f"mechanical_interface:{index}")
+        obj_a = str(payload.get("object_a") or "")
+        obj_b = str(payload.get("object_b") or "")
+        domain = tuple(
+            {"object_id": oid} for oid in (obj_a, obj_b) if oid
+        )
+        scopes = tuple(
+            PhysicsScope("object", object_id=oid) if oid else PhysicsScope("unresolved", reason="missing object_id")
+            for oid in (obj_a, obj_b)
+        )
+        deps_list: list[str] = []
+        activation = PhysicsActivation.ACTIVE
+        for oid in (obj_a, obj_b):
+            el_id = elasticity_by_object.get(oid)
+            if el_id is not None:
+                deps_list.append(el_id)
+                dep_act = _dependency_activation(PhysicsActivation.ACTIVE, el_id, statuses)
+                if dep_act != PhysicsActivation.ACTIVE:
+                    activation = dep_act
+            else:
+                activation = PhysicsActivation.BLOCKED
+        add(
+            _module(
+                iface_id,
+                "mechanical_interface",
+                domain,
+                deps_list,
+                activation,
+                f"/mechanical_interfaces/{index}",
+                payload,
+                scopes=scopes,
+            )
+        )
+        if obj_a and obj_b:
+            edges.append(_edge("mechanical_interface_coupling", obj_a, obj_b, activation))
+
     modules.sort(key=lambda module: (_module_rank(module.kind), module.id))
     edges.sort(key=lambda edge: (edge.kind, edge.source_id, edge.target_id))
     objects = tuple(

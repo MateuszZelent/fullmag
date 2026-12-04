@@ -3507,6 +3507,43 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: u64,
     ) -> i32;
+    pub fn fullmag_fdm_context_set_elastodynamics_v22_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_elastodynamics_v22_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_context_get_elastodynamics_v22_telemetry_v1(
+        handle: *const fullmag_fdm_backend,
+        out_telemetry: *mut fullmag_fdm_elastodynamics_v22_telemetry_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_set_v22_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        desc: *const fullmag_fdm_elastodynamics_v22_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_get_v22_telemetry_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        out_telemetry: *mut fullmag_fdm_elastodynamics_v22_telemetry_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_floquet_1d_v22_v1(
+        desc: *const fullmag_fdm_floquet_1d_ext_desc_v1,
+        v21: *const fullmag_fdm_spectral_v21_physics_desc_v1,
+        v22: *const fullmag_fdm_spectral_v22_interfaces_desc_v1,
+        out: *mut fullmag_fdm_floquet_1d_ext_result_v1,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_v22_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        v21: *const fullmag_fdm_spectral_v21_physics_desc_v1,
+        v22: *const fullmag_fdm_spectral_v22_interfaces_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        out_u_cell_re_im: *mut f64,
+        u_double_count: u64,
+        out_strain: *mut f64,
+        out_stress: *mut f64,
+        tensor_double_count: u64,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
 }
 
 pub const FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1: u32 = 1;
@@ -3566,6 +3603,141 @@ const _: () = {
     );
     assert!(
         std::mem::offset_of!(fullmag_fdm_spectral_v21_physics_desc_v1, shape_normal_xyz) == 32
+    );
+};
+
+pub const FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_KINEMATICS_SMALL_STRAIN: u32 = 0;
+pub const FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE: u32 = 1;
+pub const FULLMAG_FDM_CONSTITUTIVE_SVK: u32 = 0;
+pub const FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN: u32 = 1;
+pub const FULLMAG_FDM_MECH_FIELD_GL_STRAIN: u32 = 14;
+pub const FULLMAG_FDM_MECH_FIELD_PK2_STRESS: u32 = 15;
+pub const FULLMAG_FDM_MECH_FIELD_PK1_STRESS: u32 = 16;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_schoenberg_interface_v1 {
+    pub material_id_a: u32,
+    pub material_id_b: u32,
+    pub axis: u32,
+    pub reserved0: u32,
+    pub normal_lab: [f64; 3],
+    pub tangent1_lab: [f64; 3],
+    pub tangent2_lab: [f64; 3],
+    pub k_principal_pa_per_m: [f64; 3],
+    pub d_principal_pa_s_per_m: [f64; 3],
+    pub k_lab_upper6_pa_per_m: [f64; 6],
+    pub d_lab_upper6_pa_s_per_m: [f64; 6],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_v22_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub kinematics: u32,
+    pub newton_max_iterations: u32,
+    pub load_steps: u32,
+    pub material_count: u32,
+    pub newton_rtol: f64,
+    pub newton_atol: f64,
+    pub mat_kinematics: *const u32,
+    pub mat_constitutive_model: *const u32,
+    pub interfaces: *const fullmag_fdm_schoenberg_interface_v1,
+    pub interface_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_v22_telemetry_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub green_lagrange_active: u32,
+    pub schoenberg_interface_count: u32,
+    pub last_newton_iterations: u32,
+    pub total_newton_iterations: u32,
+    pub last_newton_rel_residual: f64,
+    pub interface_energy_j: f64,
+    pub min_deformation_jacobian: f64,
+    pub max_green_lagrange_strain: f64,
+}
+
+impl Default for fullmag_fdm_elastodynamics_v22_telemetry_v1 {
+    fn default() -> Self {
+        Self {
+            abi_version: FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+            struct_size: std::mem::size_of::<Self>() as u32,
+            green_lagrange_active: 0,
+            schoenberg_interface_count: 0,
+            last_newton_iterations: 0,
+            total_newton_iterations: 0,
+            last_newton_rel_residual: 0.0,
+            interface_energy_j: 0.0,
+            min_deformation_jacobian: 1.0,
+            max_green_lagrange_strain: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_spectral_v22_interfaces_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub interface_count: u32,
+    pub reserved0: u32,
+    pub interfaces: *const fullmag_fdm_schoenberg_interface_v1,
+    pub floquet_layer_z_index: *const u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fdm_schoenberg_interface_v1>() == 232);
+    assert!(std::mem::align_of::<fullmag_fdm_schoenberg_interface_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fdm_schoenberg_interface_v1, normal_lab) == 16);
+    assert!(
+        std::mem::offset_of!(fullmag_fdm_schoenberg_interface_v1, k_principal_pa_per_m) == 88
+    );
+    assert!(
+        std::mem::offset_of!(fullmag_fdm_schoenberg_interface_v1, k_lab_upper6_pa_per_m) == 136
+    );
+    assert!(
+        std::mem::offset_of!(fullmag_fdm_schoenberg_interface_v1, d_lab_upper6_pa_s_per_m) == 184
+    );
+
+    assert!(std::mem::size_of::<fullmag_fdm_elastodynamics_v22_desc_v1>() == 72);
+    assert!(std::mem::align_of::<fullmag_fdm_elastodynamics_v22_desc_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fdm_elastodynamics_v22_desc_v1, newton_rtol) == 24);
+    assert!(std::mem::offset_of!(fullmag_fdm_elastodynamics_v22_desc_v1, mat_kinematics) == 40);
+    assert!(std::mem::offset_of!(fullmag_fdm_elastodynamics_v22_desc_v1, interfaces) == 56);
+    assert!(std::mem::offset_of!(fullmag_fdm_elastodynamics_v22_desc_v1, interface_count) == 64);
+
+    assert!(std::mem::size_of::<fullmag_fdm_elastodynamics_v22_telemetry_v1>() == 56);
+    assert!(std::mem::align_of::<fullmag_fdm_elastodynamics_v22_telemetry_v1>() == 8);
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_elastodynamics_v22_telemetry_v1,
+            last_newton_rel_residual
+        ) == 24
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_elastodynamics_v22_telemetry_v1,
+            max_green_lagrange_strain
+        ) == 48
+    );
+
+    assert!(std::mem::size_of::<fullmag_fdm_spectral_v22_interfaces_desc_v1>() == 32);
+    assert!(std::mem::align_of::<fullmag_fdm_spectral_v22_interfaces_desc_v1>() == 8);
+    assert!(
+        std::mem::offset_of!(fullmag_fdm_spectral_v22_interfaces_desc_v1, interfaces) == 16
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fdm_spectral_v22_interfaces_desc_v1,
+            floquet_layer_z_index
+        ) == 24
     );
 };
 

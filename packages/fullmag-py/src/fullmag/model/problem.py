@@ -76,6 +76,7 @@ from fullmag.model.mechanics import (
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
     PicosecondLaserStrain,
+    SchoenbergInterface,
 )
 from fullmag.model.physics_scope import build_physics_graph
 from fullmag.model.parameters import ParameterLibrary
@@ -2809,6 +2810,7 @@ class Problem:
     elastic_bodies: Sequence[ElasticBody] = ()
     magnetostriction_laws: Sequence[MagnetostrictionLaw] = ()
     mechanical_bcs: Sequence[MechanicalBoundaryCondition] = ()
+    mechanical_interfaces: Sequence[SchoenbergInterface] = ()
     mechanical_loads: Sequence[MechanicalLoad] = ()
     elasticity_modules: Sequence[ObjectElasticityModule] = ()
     magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
@@ -3401,6 +3403,32 @@ class Problem:
                 raise ValueError(
                     f"acoustic drive {drive.drive_id!r} references unknown object_id {drive.object_id!r}"
                 )
+        if any(not isinstance(iface, SchoenbergInterface) for iface in self.mechanical_interfaces):
+            raise TypeError(
+                "Problem.mechanical_interfaces must contain SchoenbergInterface objects"
+            )
+        ensure_unique_names(
+            (iface.id for iface in self.mechanical_interfaces),
+            "mechanical_interfaces ids",
+        )
+        elasticity_object_ids = {module.object_id for module in self.elasticity_modules}
+        seen_interface_pairs: set[tuple[str, str]] = set()
+        for iface in self.mechanical_interfaces:
+            for endpoint_name, oid in (("object_a", iface.object_a), ("object_b", iface.object_b)):
+                if oid not in known_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references unknown object_id {oid!r}"
+                    )
+                if elasticity_object_ids and oid not in elasticity_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references object {oid!r} without an elasticity module"
+                    )
+            pair = (iface.object_a, iface.object_b) if iface.object_a <= iface.object_b else (iface.object_b, iface.object_a)
+            if pair in seen_interface_pairs:
+                raise ValueError(
+                    f"duplicate mechanical_interface pair ({pair[0]!r}, {pair[1]!r}) for interface {iface.id!r}"
+                )
+            seen_interface_pairs.add(pair)
         if self.equilibrium_mechanical_state is not None and not isinstance(
             self.equilibrium_mechanical_state, EquilibriumMechanicalState
         ):
@@ -3733,13 +3761,34 @@ class Problem:
                 mech_policy["mechanical_scheme"] = self.study.mechanical_scheme
             if self.study.mechanical_solver != "auto":
                 mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
             if mech_policy:
                 runtime_metadata["mechanical_policy"] = mech_policy
         elif isinstance(self.study, Relaxation):
+            mech_policy = {}
             if self.study.mechanical_solver != "auto":
-                runtime_metadata["mechanical_policy"] = {
-                    "mechanical_solver": self.study.mechanical_solver,
-                }
+                mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
+            if mech_policy:
+                runtime_metadata["mechanical_policy"] = mech_policy
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)
         if effective_study_pipeline is None:
             effective_study_pipeline = _normalize_study_pipeline_value(
@@ -4047,6 +4096,11 @@ class Problem:
             "elastic_bodies": [eb.to_ir() for eb in self.elastic_bodies],
             "magnetostriction_laws": [ml.to_ir() for ml in self.magnetostriction_laws],
             "mechanical_bcs": [bc.to_ir() for bc in self.mechanical_bcs],
+            **(
+                {"mechanical_interfaces": [iface.to_ir() for iface in self.mechanical_interfaces]}
+                if self.mechanical_interfaces
+                else {}
+            ),
             "mechanical_loads": [ml.to_ir() for ml in self.mechanical_loads],
             **({"elasticity_modules": elasticity_modules_ir} if elasticity_modules_ir else {}),
             **(

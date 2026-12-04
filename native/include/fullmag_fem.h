@@ -5333,6 +5333,141 @@ static_assert(offsetof(fullmag_fem_mechanics_v21_telemetry_v1, max_pressure_resi
               "max_pressure_residual_rel offset mismatch");
 #endif
 
+/* ── Append-only Track B2 (v2.2) FEM Mechanics Extensions
+ *    (Taylor-Hood P2/P1 Coupled Spectral, Compliant Schoenberg Interfaces,
+ *     Finite-Strain Green-Lagrange Total-Lagrangian Nonlinear Elasticity) ── */
+#define FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION       1u
+#define FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION 1u
+#define FULLMAG_FEM_KINEMATICS_SMALL_STRAIN             0u
+#define FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE           1u
+#define FULLMAG_FEM_CONSTITUTIVE_SVK                    0u
+#define FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN            1u
+/* Append-only field_kind IDs for fullmag_fem_backend_copy_mechanics_field_f64_v1:
+ *   12 = green_lagrange_strain E (6 Voigt doubles/node),
+ *   13 = pk2_stress S (6 Voigt doubles/node) [Pa],
+ *   14 = pk1_stress P (9 row-major doubles/node) [Pa]. */
+#define FULLMAG_FEM_MECH_FIELD_GL_STRAIN                12u
+#define FULLMAG_FEM_MECH_FIELD_PK2_STRESS               13u
+#define FULLMAG_FEM_MECH_FIELD_PK1_STRESS               14u
+
+typedef struct fullmag_fem_region_v22_kinematics_v1 {
+    uint32_t cell_marker;               /* canonical region marker in Omega_mech (> 0) */
+    uint32_t kinematics;                /* 0=SmallStrain, 1=GreenLagrange */
+    uint32_t constitutive_model;        /* 0=SVK, 1=NeoHookean */
+    uint32_t reserved0;
+} fullmag_fem_region_v22_kinematics_v1;
+
+typedef struct fullmag_fem_schoenberg_interface_v1 {
+    uint32_t cell_marker_a;             /* canonical region marker on side A (> 0) */
+    uint32_t cell_marker_b;             /* canonical region marker on side B (> 0) */
+    uint32_t interface_facet_marker;    /* optional mesh facet marker (0 = infer from A/B shared faces) */
+    uint32_t reserved0;
+    double   normal_lab[3];             /* unit normal pointing A -> B */
+    double   tangent1_lab[3];           /* orthonormal tangent t1 */
+    double   tangent2_lab[3];           /* orthonormal tangent t2 = n x t1 */
+    double   k_principal_pa_per_m[3];   /* [K_n, K_t1, K_t2] > 0 [N/m^3] */
+    double   d_principal_pa_s_per_m[3]; /* [D_n, D_t1, D_t2] >= 0 [Pa*s/m] */
+    double   k_lab_upper6_pa_per_m[6];  /* SPD K_if upper6 [Kxx,Kxy,Kxz,Kyy,Kyz,Kzz] */
+    double   d_lab_upper6_pa_s_per_m[6];/* PSD D_if upper6 [Dxx,Dxy,Dxz,Dyy,Dyz,Dzz] */
+} fullmag_fem_schoenberg_interface_v1;
+
+typedef struct fullmag_fem_mechanics_v22_ext_v1 {
+    uint32_t abi_version;               /* FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION */
+    uint32_t struct_size;               /* sizeof(fullmag_fem_mechanics_v22_ext_v1) */
+    uint32_t kinematics;                /* 0=SmallStrain, 1=GreenLagrange */
+    uint32_t newton_max_iterations;     /* default 25 */
+    uint32_t load_steps;                /* default 1 */
+    uint32_t enable_taylor_hood_spectral;/* 0 or 1: mixed u-p spectral saddle-point */
+    double   newton_rtol;               /* default 1e-10 */
+    double   newton_atol;               /* default 1e-12 */
+    const fullmag_fem_region_v22_kinematics_v1 *region_kinematics;
+    uint64_t region_kinematics_count;
+    const fullmag_fem_schoenberg_interface_v1 *interfaces;
+    uint64_t interface_count;
+} fullmag_fem_mechanics_v22_ext_v1;
+
+typedef struct fullmag_fem_mechanics_v22_telemetry_v1 {
+    uint32_t abi_version;               /* FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION */
+    uint32_t struct_size;               /* sizeof(fullmag_fem_mechanics_v22_telemetry_v1) */
+    uint32_t green_lagrange_active;
+    uint32_t schoenberg_interface_count;
+    uint32_t last_newton_iterations;
+    uint32_t total_newton_iterations;
+    uint64_t split_interface_dof_count;
+    double   last_newton_rel_residual;
+    double   interface_energy_j;
+    double   min_deformation_jacobian;
+    double   max_green_lagrange_strain;
+} fullmag_fem_mechanics_v22_telemetry_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_v22_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22);
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_v22_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v22_telemetry_v1 *out_telemetry);
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_region_v22_kinematics_v1) == 16,
+              "fullmag_fem_region_v22_kinematics_v1 size mismatch");
+static_assert(alignof(fullmag_fem_region_v22_kinematics_v1) == 4,
+              "fullmag_fem_region_v22_kinematics_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_region_v22_kinematics_v1, constitutive_model) == 8,
+              "fullmag_fem_region_v22_kinematics_v1.constitutive_model offset mismatch");
+
+static_assert(sizeof(fullmag_fem_schoenberg_interface_v1) == 232,
+              "fullmag_fem_schoenberg_interface_v1 size mismatch");
+static_assert(alignof(fullmag_fem_schoenberg_interface_v1) == 8,
+              "fullmag_fem_schoenberg_interface_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, normal_lab) == 16,
+              "fullmag_fem_schoenberg_interface_v1.normal_lab offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, k_principal_pa_per_m) == 88,
+              "fullmag_fem_schoenberg_interface_v1.k_principal_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, k_lab_upper6_pa_per_m) == 136,
+              "fullmag_fem_schoenberg_interface_v1.k_lab_upper6_pa_per_m offset mismatch");
+static_assert(offsetof(fullmag_fem_schoenberg_interface_v1, d_lab_upper6_pa_s_per_m) == 184,
+              "fullmag_fem_schoenberg_interface_v1.d_lab_upper6_pa_s_per_m offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_v22_ext_v1) == 72,
+              "fullmag_fem_mechanics_v22_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v22_ext_v1) == 8,
+              "fullmag_fem_mechanics_v22_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, newton_rtol) == 24,
+              "fullmag_fem_mechanics_v22_ext_v1.newton_rtol offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, region_kinematics) == 40,
+              "fullmag_fem_mechanics_v22_ext_v1.region_kinematics offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, interfaces) == 56,
+              "fullmag_fem_mechanics_v22_ext_v1.interfaces offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_ext_v1, interface_count) == 64,
+              "fullmag_fem_mechanics_v22_ext_v1.interface_count offset mismatch");
+
+static_assert(sizeof(fullmag_fem_mechanics_v22_telemetry_v1) == 64,
+              "fullmag_fem_mechanics_v22_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v22_telemetry_v1) == 8,
+              "fullmag_fem_mechanics_v22_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, split_interface_dof_count) == 24,
+              "fullmag_fem_mechanics_v22_telemetry_v1.split_interface_dof_count offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, last_newton_rel_residual) == 32,
+              "fullmag_fem_mechanics_v22_telemetry_v1.last_newton_rel_residual offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, max_green_lagrange_strain) == 56,
+              "fullmag_fem_mechanics_v22_telemetry_v1.max_green_lagrange_strain offset mismatch");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

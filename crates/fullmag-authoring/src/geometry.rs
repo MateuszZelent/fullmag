@@ -3568,6 +3568,7 @@ mod tests {
             magnetoelastic_modules: Vec::new(),
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),

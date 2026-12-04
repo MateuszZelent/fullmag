@@ -96,6 +96,7 @@ _SCOPED_PARAM_ENUM_HINTS: tuple[tuple[frozenset[str], str, str], ...] = (
     (_SPECTRAL_HINT_OWNERS, "magnetostatic_bc", "SUPPORTED_MAGNETOSTATIC_BCS"),
     (_MECHANICAL_STAGE_HINT_OWNERS, "mechanical_solver", "SUPPORTED_MECHANICAL_SOLVERS"),
     (_MECHANICAL_STAGE_HINT_OWNERS, "mechanical_scheme", "SUPPORTED_MECHANICAL_SCHEMES"),
+    (_MECHANICAL_STAGE_HINT_OWNERS, "kinematics", "SUPPORTED_ELASTIC_KINEMATICS"),
     (_AUTOSAVE_HINT_OWNERS, "layout", "SUPPORTED_AUTOSAVE_LAYOUTS"),
     (_VIZ_HINT_OWNERS, "surface_color_source", "SURFACE_COLOR_SOURCE"),
     (_VIZ_HINT_OWNERS, "geometry_scope", "GEOMETRY_SCOPE"),

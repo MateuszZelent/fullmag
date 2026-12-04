@@ -409,6 +409,10 @@ fn apply_independent_sector_damping_policies(
         for mat in &mut mech_effective.materials_voigt_lab {
             mat.damping = fullmag_ir::MechanicalDampingIR::None;
         }
+        for iface in &mut mech_effective.mechanical_interfaces {
+            iface.d_principal_pa_s_per_m = [0.0; 3];
+            iface.d_lab_upper6_pa_s_per_m = [0.0; 6];
+        }
     }
     (include_mag_damping || include_mech_damping, mech_effective)
 }
@@ -500,11 +504,12 @@ fn validate_coupled_spectral_feature_support(
     bulk_dmi: Option<f64>,
     mech: &FemMechanicalPlanIR,
 ) -> Result<(), RunError> {
-    if mech.use_taylor_hood_p2_p1 {
+    if mech.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange {
         return Err(RunError {
             message: format!(
-                "fem_coupled_spectral_taylor_hood_unsupported: Coupled FEM magnon-polaron {context} \
-                 does not support mixed Taylor-Hood P2/P1 mechanics (magnon-polaron pencil is P1-only)"
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: Coupled FEM \
+                 magnon-polaron {context} does not support finite-strain Green-Lagrange kinematics \
+                 without a linearized nonlinear equilibrium tangent stiffness"
             ),
         });
     }

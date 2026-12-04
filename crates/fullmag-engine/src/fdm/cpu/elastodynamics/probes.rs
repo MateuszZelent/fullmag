@@ -111,6 +111,8 @@ fn make_material_plan(
         include_shape_rotation: false,
         shape_normal: [0.0, 0.0, 1.0],
         include_barnett_gyromagnetic: false,
+        kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+        constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
     }
 }
 
@@ -155,6 +157,9 @@ fn make_base_plan(
         mechanical_dt: None,
         absorbing_layers: Vec::new(),
         use_mixed_up_incompressible: false,
+        mechanical_interfaces: Vec::new(),
+        kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+        nonlinear_solver: None,
     }
 }
 

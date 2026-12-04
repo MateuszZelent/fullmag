@@ -4,7 +4,8 @@ use crate::{
     CouplingIR, CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
     EquilibriumMechanicalStateIR, ExcitationAnalysisIR, FdmPeriodicityIR, GeometryAssetsIR,
     GeometryIR, InitialMagnetizationIR, MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
-    MaterialIR, MaterialParameterAssignmentIR, MechanicalBoundaryConditionIR, MechanicalLoadIR,
+    MaterialIR, MaterialParameterAssignmentIR, MechanicalBoundaryConditionIR,
+    MechanicalInterfaceIR, MechanicalLoadIR,
     MeshSemanticsIR, ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, ObjectRegionIR,
     PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR, RegionRefIR, RegionalFieldDriveIR,
     SolvedAntennaDriveIR, SpinTorqueModuleIR, SpinTransportModuleIR, StudyIRV04, SurfaceRefIR,
@@ -280,6 +281,8 @@ pub struct ProblemIRV04 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<MechanicalInterfaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elasticity_modules: Vec<ObjectElasticityModuleIR>,
@@ -381,6 +384,8 @@ struct ProblemIRV04Wire {
     #[serde(default)]
     mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
     #[serde(default)]
+    mechanical_interfaces: Vec<MechanicalInterfaceIR>,
+    #[serde(default)]
     mechanical_loads: Vec<MechanicalLoadIR>,
     #[serde(default)]
     elasticity_modules: Vec<ObjectElasticityModuleIR>,
@@ -448,6 +453,7 @@ impl From<ProblemIRV04Wire> for ProblemIRV04 {
             elastic_bodies: wire.elastic_bodies,
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
+            mechanical_interfaces: wire.mechanical_interfaces,
             mechanical_loads: wire.mechanical_loads,
             elasticity_modules: wire.elasticity_modules,
             magnetoelastic_modules: wire.magnetoelastic_modules,
@@ -1456,6 +1462,26 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if let Some(ifaces_value) = root.get_mut("mechanical_interfaces") {
+        let ifaces = ifaces_value
+            .as_array_mut()
+            .ok_or_else(|| "/mechanical_interfaces: expected an array".to_string())?;
+        for (index, iface_value) in ifaces.iter_mut().enumerate() {
+            let iface = iface_value
+                .as_object_mut()
+                .ok_or_else(|| format!("/mechanical_interfaces/{index}: expected an object"))?;
+            for field in ["object_a", "object_b"] {
+                let owner_pointer = format!("/mechanical_interfaces/{index}/{field}");
+                let legacy_owner = required_string(
+                    iface.get(field).unwrap_or(&Value::Null),
+                    &owner_pointer,
+                )?;
+                let object_id = alias_table.resolve(&legacy_owner, &owner_pointer)?;
+                iface.insert(field.to_string(), Value::String(object_id.to_string()));
             }
         }
     }

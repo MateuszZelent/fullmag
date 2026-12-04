@@ -4684,6 +4684,23 @@
           "name": "absorbing_boundary",
           "required": false,
           "unit": "mixed"
+        },
+        {
+          "annotation": "ElasticKinematics",
+          "default": "small_strain",
+          "default_repr": "'small_strain'",
+          "kind": "keyword_only",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "FiniteStrainConstitutiveModel",
+          "default": "saint_venant_kirchhoff",
+          "default_repr": "'saint_venant_kirchhoff'",
+          "kind": "keyword_only",
+          "name": "constitutive_model",
+          "required": false
         }
       ],
       "summary": "Multi-domain linear elasticity specification attached to an FM or solid object.",
@@ -9002,6 +9019,18 @@
           "validation": "mechanical boundary conditions"
         },
         {
+          "annotation": "Sequence[SchoenbergInterface]",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)",
+          "name": "mechanical_interfaces",
+          "problem_ir": "mechanical_interfaces",
+          "required": false,
+          "unit": "mixed",
+          "validation": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)"
+        },
+        {
           "annotation": "Sequence[MechanicalLoad]",
           "default": [],
           "default_repr": "()",
@@ -9484,6 +9513,51 @@
           "default_repr": "'auto'",
           "kind": "positional_or_keyword",
           "name": "mechanical_solver",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "name": "load_steps",
           "required": false,
           "unit": "1"
         }
@@ -11295,6 +11369,66 @@
           "required": false,
           "unit": "s",
           "validation": "strictly positive finite time step when provided"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "stage override selecting small-strain or Total-Lagrangian Green-Lagrange finite strain",
+          "name": "kinematics",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.kinematics`",
+          "required": false,
+          "unit": "1",
+          "validation": "validated elastic kinematics override when provided"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "maximum Newton-Raphson iterations per load step for finite-strain quasistatics",
+          "name": "newton_max_iterations",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive integer when provided"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "relative Newton-Raphson residual convergence tolerance",
+          "name": "newton_rtol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_rtol`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive finite tolerance when provided"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "absolute Newton-Raphson residual convergence floor",
+          "name": "newton_atol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_atol`",
+          "required": false,
+          "unit": "N",
+          "validation": "non-negative finite tolerance when provided"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "number of incremental continuation load steps for finite-strain quasistatics",
+          "name": "load_steps",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.load_steps`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive integer when provided"
         }
       ],
       "summary": "Construct a Fullmag TimeEvolution model object.",
@@ -11907,6 +12041,27 @@
         }
       ],
       "summary": "Configure FEM adaptive mesh policy metadata for the runtime/orchestrator.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.add_mechanical_interface": {
+      "aliases": [
+        "add_mechanical_interface"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.add_mechanical_interface",
+      "name": "add_mechanical_interface",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "SchoenbergInterface",
+          "kind": "positional_or_keyword",
+          "name": "interface",
+          "required": true
+        }
+      ],
+      "summary": "Register a compliant Schoenberg linear-slip interface on the active study world.",
       "surface": [
         "flat"
       ]
@@ -14760,6 +14915,51 @@
           "name": "mechanical_solver",
           "required": false,
           "unit": "1"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Configure or invoke fullmag.relax_stage in the Fullmag Python DSL.",
@@ -14886,6 +15086,51 @@
           "name": "mechanical_dt",
           "required": false,
           "unit": "s"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Configure or invoke fullmag.run_stage in the Fullmag Python DSL.",
@@ -16416,6 +16661,28 @@
         }
       ],
       "summary": "Append a pre-built MechanicalBoundaryCondition (e.g., periodic or unscoped).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.add_mechanical_interface": {
+      "aliases": [
+        "StudyBuilder.add_mechanical_interface"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.add_mechanical_interface",
+      "name": "add_mechanical_interface",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "SchoenbergInterface",
+          "kind": "positional_or_keyword",
+          "name": "interface",
+          "required": true
+        }
+      ],
+      "summary": "Append a compliant SchoenbergInterface between two elastic bodies.",
       "surface": [
         "study",
         "build_fn"
@@ -21691,6 +21958,51 @@
           "name": "mechanical_solver",
           "required": false,
           "unit": "1"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and run a relaxation study.",
@@ -22856,7 +23168,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1732",
+      "description": "Enum choices from fullmag/model/problem.py:1733",
       "id": "BackendTarget",
       "values": [
         "auto",
@@ -22889,7 +23201,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1926",
+      "description": "Enum choices from fullmag/model/problem.py:1927",
       "id": "DeviceTarget",
       "values": [
         "auto",
@@ -22908,7 +23220,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1726",
+      "description": "Enum choices from fullmag/model/problem.py:1727",
       "id": "ExecutionMode",
       "values": [
         "strict",
@@ -22917,7 +23229,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1739",
+      "description": "Enum choices from fullmag/model/problem.py:1740",
       "id": "ExecutionPrecision",
       "values": [
         "single",
@@ -22925,7 +23237,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:247",
+      "description": "Promoted choices from fullmag/world.py:248",
       "id": "FIELD_COMPONENT",
       "values": [
         "x",
@@ -22935,7 +23247,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1744",
+      "description": "Enum choices from fullmag/model/problem.py:1745",
       "id": "FdmPrecisionPolicy",
       "values": [
         "full_double",
@@ -22953,7 +23265,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:244",
+      "description": "Promoted choices from fullmag/world.py:245",
       "id": "GEOMETRY_SCOPE",
       "values": [
         "surface",
@@ -22973,7 +23285,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:424",
+      "description": "Promoted choices from fullmag/model/study.py:465",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "values": [
         "hdf5",
@@ -22982,7 +23294,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:423",
+      "description": "Promoted choices from fullmag/model/study.py:464",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "values": [
         "continuous",
@@ -23069,6 +23381,14 @@
         "nearest"
       ]
     },
+    "SUPPORTED_ELASTIC_KINEMATICS": {
+      "description": "Promoted choices from fullmag/model/study.py:68",
+      "id": "SUPPORTED_ELASTIC_KINEMATICS",
+      "values": [
+        "small_strain",
+        "green_lagrange"
+      ]
+    },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
       "description": "Promoted choices from fullmag/model/study.py:54",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
@@ -23079,7 +23399,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:315",
+      "description": "Promoted choices from fullmag/model/study.py:356",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "values": [
         "in_plane_x",
@@ -23089,7 +23409,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:130",
+      "description": "Promoted choices from fullmag/model/study.py:171",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "values": [
         "include_both",
@@ -23098,7 +23418,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:177",
+      "description": "Promoted choices from fullmag/model/study.py:218",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "values": [
         "auto",
@@ -23109,7 +23429,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:165",
+      "description": "Promoted choices from fullmag/model/study.py:206",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "values": [
         "auto",
@@ -23124,7 +23444,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:333",
+      "description": "Promoted choices from fullmag/model/study.py:374",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "values": [
         "major_loop",
@@ -23134,7 +23454,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:326",
+      "description": "Promoted choices from fullmag/model/study.py:367",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "values": [
         "as_authored",
@@ -23145,7 +23465,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:321",
+      "description": "Promoted choices from fullmag/model/study.py:362",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "values": [
         "easy_axis",
@@ -23154,7 +23474,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:339",
+      "description": "Promoted choices from fullmag/model/study.py:380",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "values": [
         "branch_only",
@@ -23163,7 +23483,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:344",
+      "description": "Promoted choices from fullmag/model/study.py:385",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "values": [
         "every_n",
@@ -23204,7 +23524,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:127",
+      "description": "Promoted choices from fullmag/model/study.py:168",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "values": [
         "floquet_airbox",
@@ -23264,7 +23584,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:161",
+      "description": "Promoted choices from fullmag/model/study.py:202",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "values": [
         "continue_with_warning",
@@ -23272,7 +23592,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:137",
+      "description": "Promoted choices from fullmag/model/study.py:178",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "values": [
         "all_points",
@@ -23287,7 +23607,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:148",
+      "description": "Promoted choices from fullmag/model/study.py:189",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "values": [
         "all_points",
@@ -23304,7 +23624,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:131",
+      "description": "Promoted choices from fullmag/model/study.py:172",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "values": [
         "continue_with_warning",
@@ -23314,7 +23634,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:152",
+      "description": "Promoted choices from fullmag/model/study.py:193",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "values": [
         "energy_delta_below",
@@ -23326,7 +23646,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:160",
+      "description": "Promoted choices from fullmag/model/study.py:201",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "values": [
         "all_of",
@@ -23334,7 +23654,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:126",
+      "description": "Promoted choices from fullmag/model/study.py:167",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "values": [
         "floquet",
@@ -23345,7 +23665,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:369",
+      "description": "Promoted choices from fullmag/model/study.py:410",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "values": [
         "step",
@@ -23397,7 +23717,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:235",
+      "description": "Promoted choices from fullmag/world.py:236",
       "id": "SURFACE_COLOR_SOURCE",
       "values": [
         "solid",
@@ -23410,7 +23730,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:246",
+      "description": "Promoted choices from fullmag/world.py:247",
       "id": "VECTOR_COLOR_MODE",
       "values": [
         "orientation",
@@ -23422,7 +23742,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:245",
+      "description": "Promoted choices from fullmag/world.py:246",
       "id": "VECTOR_DOMAIN",
       "values": [
         "auto",
@@ -23432,7 +23752,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:234",
+      "description": "Promoted choices from fullmag/world.py:235",
       "id": "VISUALIZATION_MODE",
       "values": [
         "surface",
@@ -23730,6 +24050,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "03845acd6069f9a2fa0758bfec939f998b66263c1f98758a1b7566f91b06d3a3",
+  "schema_sha256": "d8a617368eba1505bdb35c8a6adcf98fe6c2e4b89af45d4815464a7323864341",
   "schema_version": "dsl_schema.v1"
 }

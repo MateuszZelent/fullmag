@@ -554,6 +554,12 @@ fn validate_scene_mechanics(
         &object_region_ids,
         &mut errors,
     );
+    fullmag_ir::validate_v22_mechanics_extensions(
+        &scene.elasticity_modules,
+        &scene.mechanical_interfaces,
+        &known_object_ids,
+        &mut errors,
+    );
     if ferromagnet_object_ids.is_empty() && !scene.elasticity_modules.is_empty() {
         // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic state, interactions,
         // antennas, transports, and non-solid elasticity targets.
