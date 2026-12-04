@@ -28,18 +28,18 @@ The six triangles in the STL define the closed pyramid surface.
 
 1. In **Airbox**, enable **Author explicit exterior padding** and enter **20 nm** on X, Y, and Z. Choose **Apply**.
 2. Open **Mesh**. Enter **3 nm** for **Global min element size** and **12 nm** for **Global max element size**. Choose **Apply**.
-3. In Command Search, choose **Build Shared-Domain Mesh**, then **Accept & Build**. Wait for **Mesh Build Complete**. Record the tetrahedron count and close the dialog.
+3. In Command Search, choose **Build Shared-Domain Mesh**, then **Accept & Build**. Wait for **Mesh Build Complete**. Record the number under **Elements**, then close the dialog.
 
 ## 3. Reduce the maximum size and rebuild
 
 1. Change **Global max element size** to **6 nm** and keep the minimum and airbox padding fixed. Choose **Apply**.
-2. Build the shared-domain mesh again. Compare the number of tetrahedra and the mesh quality summary with the first build.
+2. Build the shared-domain mesh again. Compare the **Elements** count and the quality summary with the first build.
 
 | Shared-domain setting | Coarse mesh | Fine mesh |
 | --- | ---: | ---: |
 | Exterior padding on each axis | 20 nm | 20 nm |
 | Global min element size | 3 nm | 3 nm |
 | Global max element size | 12 nm | 6 nm |
-| Tetrahedra in the completed build | Record from first build | Record from rebuild |
+| Elements in the completed build | Record from first build | Record from rebuild |
 
 Use the same element type for both builds and record the element count before rebuilding. This comparison measures the change in discretization. To check convergence, also compare a physical observable across the meshes, such as the relaxed exchange energy for a fixed study. See {doc}`/numerical-methods/meshing/refinement`.
