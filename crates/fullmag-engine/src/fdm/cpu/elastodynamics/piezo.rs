@@ -504,7 +504,7 @@ impl PiezoGaussSolver {
 
     /// Solve `K_{phi,phi} * out = rhs` (zeroing gauge-pinned entries of `rhs`) and return
     /// the exact relative Gauss residual `||K * out - rhs||_2 / (||K * out||_2 + ||rhs||_2 + 1e-30)`.
-    pub fn solve(&self, rhs_in: &[f64], out: &mut [f64]) -> Result<f64, EngineError> {
+    pub fn solve(&self, rhs_in: &[f64], out: &mut Vec<f64>) -> Result<f64, EngineError> {
         let n = self.n_dof;
         out.resize(n, 0.0);
         if n == 0 {
