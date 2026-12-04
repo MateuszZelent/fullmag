@@ -1,8 +1,12 @@
 import type {
+  AttemptArtifactRecord,
   AttemptEventRecord,
+  CertifiedAttemptResult,
   EnvironmentRecord,
   LabRunRecord,
   PortalStatusSnapshot,
+  ReferenceArtifactInput,
+  ReferenceArtifactRecord,
   ScenarioDetailRecord,
   ScenarioDraftInput,
   ScenarioMode,
@@ -149,5 +153,40 @@ export const testlabApi = {
   async listWorkers(): Promise<WorkerRegistrationRecord[]> {
     const res = await apiRequest<{ workers: WorkerRegistrationRecord[] }>("/api/workers");
     return res.workers;
+  },
+
+  async listReferences(): Promise<ReferenceArtifactRecord[]> {
+    const res = await apiRequest<{ references: ReferenceArtifactRecord[] }>("/api/references");
+    return res.references;
+  },
+
+  async registerReference(input: ReferenceArtifactInput): Promise<ReferenceArtifactRecord> {
+    const res = await apiRequest<{ reference: ReferenceArtifactRecord }>("/api/references", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return res.reference;
+  },
+
+  async getAttemptResult(attemptId: string): Promise<CertifiedAttemptResult> {
+    const res = await apiRequest<{ result: CertifiedAttemptResult }>(
+      `/api/attempts/${encodeURIComponent(attemptId)}/result`,
+    );
+    return res.result;
+  },
+
+  async listAttemptArtifacts(attemptId: string): Promise<AttemptArtifactRecord[]> {
+    const res = await apiRequest<{ artifacts: AttemptArtifactRecord[] }>(
+      `/api/attempts/${encodeURIComponent(attemptId)}/artifacts`,
+    );
+    return res.artifacts;
+  },
+
+  artifactDownloadUrl(attemptId: string, relativePath: string): string {
+    const encodedPath = relativePath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return `/api/attempts/${encodeURIComponent(attemptId)}/artifacts/${encodedPath}`;
   },
 };

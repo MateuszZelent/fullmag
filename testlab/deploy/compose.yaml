@@ -22,38 +22,49 @@ services:
       - testlab-internal
 
   runner-solver:
-    profiles: ["workers"]
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.worker
+      dockerfile: deploy/Dockerfile.solver
     depends_on:
       portal:
         condition: service_healthy
     environment:
       TESTLAB_PORTAL_URL: http://portal:8080
-      TESTLAB_WORKER_TYPE: runner-solver
       TESTLAB_WORKER_ID: runner-solver-1
       TESTLAB_WORKER_TOKEN: ${TESTLAB_WORKER_TOKEN:-}
+      TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
+      TESTLAB_DISABLE_GPU_PROBE: ${TESTLAB_DISABLE_GPU_PROBE:-0}
     restart: unless-stopped
     networks:
       - testlab-internal
 
   runner-ui:
-    profiles: ["workers"]
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.worker
+      dockerfile: deploy/Dockerfile.runner-ui
+    ipc: host
     depends_on:
       portal:
         condition: service_healthy
     environment:
       TESTLAB_PORTAL_URL: http://portal:8080
-      TESTLAB_WORKER_TYPE: runner-ui
       TESTLAB_WORKER_ID: runner-ui-1
       TESTLAB_WORKER_TOKEN: ${TESTLAB_WORKER_TOKEN:-}
+      TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
     restart: unless-stopped
     networks:
       - testlab-internal
+
+  target-app:
+    profiles: ["demo-target"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.target-app
+    restart: unless-stopped
+    networks:
+      testlab-internal:
+        aliases:
+          - target-app.internal
 
 volumes:
   testlab_sqlite_data:

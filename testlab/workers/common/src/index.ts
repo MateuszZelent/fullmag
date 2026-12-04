@@ -14,6 +14,22 @@ import type {
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
 
+export {
+  defaultNvidiaGpuProbe,
+  ProcessTelemetryCollector,
+  type CollectedTelemetry,
+  type GpuProbeFn,
+  type GpuSample,
+  type TelemetryCollectorOptions,
+} from "./telemetry.js";
+export {
+  WorkerRunnerLoop,
+  type AttemptExecutionContext,
+  type AttemptExecutionResult,
+  type AttemptExecutor,
+  type WorkerRunnerLoopOptions,
+} from "./runner.js";
+
 export interface WorkerClientOptions {
   readonly baseUrl: string;
   readonly workerToken?: string;

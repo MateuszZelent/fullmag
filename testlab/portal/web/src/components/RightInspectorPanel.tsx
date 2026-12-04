@@ -355,6 +355,14 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
               {focusAttempt?.telemetry ? (
                 <dl style={{ margin: 0 }}>
                   <div className="tl-kv-row">
+                    <dt>Profil telemetrii</dt>
+                    <dd>{focusAttempt.telemetry.telemetry_profile_version}</dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Kompletność</dt>
+                    <dd>{focusAttempt.telemetry.telemetry_complete ? "kompletna" : "niekompletna"}</dd>
+                  </div>
+                  <div className="tl-kv-row">
                     <dt>CPU czas / szczyt</dt>
                     <dd>
                       {focusAttempt.telemetry.cpu_time_s ?? "—"} s /{" "}
@@ -365,10 +373,29 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     <dt>RAM szczyt</dt>
                     <dd>{focusAttempt.telemetry.ram_peak_bytes ?? "—"} B</dd>
                   </div>
+                  {focusAttempt.telemetry.gpu_device_id ||
+                  focusAttempt.telemetry.missing_required_metrics.length > 0 ? (
+                    <>
+                      <div className="tl-kv-row">
+                        <dt>GPU / VRAM</dt>
+                        <dd>
+                          {focusAttempt.telemetry.gpu_avg_util_pct !== null
+                            ? `${focusAttempt.telemetry.gpu_avg_util_pct}% / ${focusAttempt.telemetry.vram_peak_bytes ?? "—"} B`
+                            : "brak odczytu"}
+                        </dd>
+                      </div>
+                      {focusAttempt.telemetry.missing_required_metrics.length > 0 ? (
+                        <div className="tl-kv-row">
+                          <dt>Brakujące metryki</dt>
+                          <dd>{focusAttempt.telemetry.missing_required_metrics.join(", ")}</dd>
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
                 </dl>
               ) : (
                 <p style={{ margin: 0, color: "var(--fm-text-muted)" }}>
-                  Próbki telemetrii i porównanie liczbowe z wzorcem zostaną wypełnione przez wykonawców w Etapie 2.
+                  Wybierz zakończone uruchomienie solvera, aby wyświetlić próbki CPU/RAM/GPU i link do <code>telemetry.jsonl</code>.
                 </p>
               )}
             </div>

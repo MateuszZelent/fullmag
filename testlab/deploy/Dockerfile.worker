@@ -3,6 +3,8 @@
 FROM node:24-slim AS builder
 WORKDIR /app
 
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+
 COPY package.json tsconfig.base.json ./
 COPY contracts/package.json ./contracts/
 COPY portal/orchestration/package.json ./portal/orchestration/
@@ -10,6 +12,7 @@ COPY portal/verification/package.json ./portal/verification/
 COPY portal/api/package.json ./portal/api/
 COPY portal/web/package.json ./portal/web/
 COPY workers/common/package.json ./workers/common/
+COPY workers/playwright/package.json ./workers/playwright/
 COPY workers/solver/package.json ./workers/solver/
 COPY workers/ui/package.json ./workers/ui/
 

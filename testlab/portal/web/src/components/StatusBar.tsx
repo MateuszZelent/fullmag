@@ -73,7 +73,7 @@ export function StatusBar({
         >
           <Cpu size={11} className="fm-status-bar__axis-icon" aria-hidden="true" />
           <span className="fm-status-bar__axis-text">
-            runner-solver: {solverOnline > 0 ? `${solverOnline} online` : "standby (Etap 2)"}
+            runner-solver: {solverOnline > 0 ? `${solverOnline} online` : "offline"}
           </span>
         </span>
 
@@ -84,7 +84,7 @@ export function StatusBar({
         >
           <MonitorPlay size={11} className="fm-status-bar__axis-icon" aria-hidden="true" />
           <span className="fm-status-bar__axis-text">
-            runner-ui: {uiOnline > 0 ? `${uiOnline} online` : "standby (Etap 2)"}
+            runner-ui: {uiOnline > 0 ? `${uiOnline} online` : "offline"}
           </span>
         </span>
 

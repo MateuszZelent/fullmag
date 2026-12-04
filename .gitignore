@@ -131,6 +131,7 @@ target_agent/*
 target_tmp/debug/*
 target_host/*
 targets/
+!testlab/targets/
 apps/control-room/.next-audit/*
 
 # === Agent worktrees ===
