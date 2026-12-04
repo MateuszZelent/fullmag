@@ -17,6 +17,7 @@ use crate::types::{
 use fullmag_authoring::SceneExecutionInputIdentity;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH: &str = "frequency_domain/manifest.v1.json";
 const LIVE_PUBLICATION_FENCE_WAIT: Duration = Duration::from_secs(3);
 /// Ceiling for retrying one unchanged deferral. Each retry reloads the run's
 /// durable outputs, which on a multi-million-cell grid kept a core busy and
@@ -280,12 +281,18 @@ struct VerifiedOutput {
 }
 
 #[derive(Debug, Clone)]
+struct CompletedModalEigenProjection {
+    analysis_root: std::path::PathBuf,
+    step_id: String,
+}
+
+#[derive(Debug, Clone)]
 struct DurableProjection {
     run_catalog_revision: u64,
     artifact_catalog_revision: Option<u64>,
     terminal_without_outputs: bool,
     status: &'static str,
-    modal_eigen_root: Option<std::path::PathBuf>,
+    modal_eigen_root: Option<CompletedModalEigenProjection>,
     frequency_response_root: Option<std::path::PathBuf>,
     transport_fields_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
@@ -1243,7 +1250,7 @@ fn load_durable_projection_with_journal(
                     .and_then(|cursor| cursor.latest_output_identity.clone())
             })
         });
-    let stage_execution = if !durable_changed {
+    let mut stage_execution = if !durable_changed {
         if let Some(cursor) = previous_cursor.filter(|cursor| cursor_matches_context(cursor, context)) {
             let mut stage_execution = cursor.stage_execution.clone();
             refresh_live_stage_progress(&mut stage_execution, live_observation.as_ref());
@@ -1268,6 +1275,13 @@ fn load_durable_projection_with_journal(
             status,
         )?
     };
+    if let Some(modal) = modal_eigen_root.as_ref() {
+        associate_completed_modal_manifest_ref(&mut stage_execution, modal)?;
+    } else if !modal_output_identity_changed {
+        if let Some(cursor) = previous_cursor.filter(|cursor| cursor_matches_context(cursor, context)) {
+            preserve_verified_modal_manifest_refs(&mut stage_execution, &cursor.stage_execution);
+        }
+    }
     let command_id = intent
         .specification
         .pointer("/parameters/live_workspace/command_id")
@@ -1661,6 +1675,59 @@ fn build_stage_execution(
         stages,
         crate::session::accepted_runtime_lifecycle_state(status),
     ))
+}
+
+fn associate_completed_modal_manifest_ref(
+    stage_execution: &mut crate::types::StageExecutionState,
+    modal: &CompletedModalEigenProjection,
+) -> Result<(), ApiError> {
+    let mut matching_stages = stage_execution
+        .stages
+        .iter_mut()
+        .filter(|stage| stage.stage_id.as_deref() == Some(modal.step_id.as_str()));
+    let stage = matching_stages.next().ok_or_else(|| {
+        ApiError::conflict("verified modal generation has no completed stage record")
+    })?;
+    if matching_stages.next().is_some()
+        || stage.kind.as_deref() != Some("eigenmodes")
+        || stage.status != crate::types::StageLifecycleState::Completed
+    {
+        return Err(ApiError::conflict(
+            "verified modal generation differs from its completed eigenmodes stage",
+        ));
+    }
+    if !stage.artifact_refs.iter().any(|reference| {
+        reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
+    }) {
+        stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
+    }
+    Ok(())
+}
+
+fn preserve_verified_modal_manifest_refs(
+    current: &mut crate::types::StageExecutionState,
+    previous: &crate::types::StageExecutionState,
+) {
+    for stage in current.stages.iter_mut().filter(|stage| {
+        stage.kind.as_deref() == Some("eigenmodes")
+            && stage.status == crate::types::StageLifecycleState::Completed
+    }) {
+        let has_verified_ref = previous.stages.iter().any(|prior| {
+            prior.stage_id == stage.stage_id
+                && prior.kind.as_deref() == Some("eigenmodes")
+                && prior.status == crate::types::StageLifecycleState::Completed
+                && prior.artifact_refs.iter().any(|reference| {
+                    reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
+                })
+        });
+        if has_verified_ref
+            && !stage.artifact_refs.iter().any(|reference| {
+                reference == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH
+            })
+        {
+            stage.artifact_refs.push(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned());
+        }
+    }
 }
 
 fn observation_priority(lifecycle: fullmag_session::FmsTaskLifecycle, order: usize) -> (bool, usize) {
@@ -2682,7 +2749,7 @@ fn completed_modal_eigen_root(
     run: &fullmag_session::FmsRunCatalog,
     catalog: &fullmag_session::FmsArtifactCatalog,
     memory_reserve: Option<u64>,
-) -> Result<Option<std::path::PathBuf>, ApiError> {
+) -> Result<Option<CompletedModalEigenProjection>, ApiError> {
     use anyhow::{bail, Context};
     use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
     use fullmag_session::{FmsArtifactStatus, FmsTaskLifecycle};
@@ -2860,7 +2927,7 @@ fn completed_modal_eigen_root(
         let modal_manifest: Value = serde_json::from_slice(
             bundle
                 .payloads
-                .get("frequency_domain/manifest.v1.json")
+                .get(MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH)
                 .context("modal bundle has no frequency-domain manifest")?,
         )?;
         if modal_manifest["session_id"].as_str() != Some(context.session_id.as_str())
@@ -2893,9 +2960,10 @@ fn completed_modal_eigen_root(
             .context("succeeded modal attempt has no restored immutable generation")?;
         let expected: fullmag_runner::artifact_generation::GenerationCommit =
             serde_json::from_slice(&bundle.commit_bytes)?;
+        let stage_id = candidate.step_id;
         let expected_owner = fullmag_runner::artifact_generation::PublicationOwner {
             run_id: context.run_id.clone(),
-            stage_id: candidate.step_id,
+            stage_id: stage_id.clone(),
             stage_kind: "eigenmodes".into(),
         };
         if !capture.is_immutable()
@@ -2906,7 +2974,7 @@ fn completed_modal_eigen_root(
             bail!("restored modal generation differs from its exact accepted CAS owner");
         }
         capture.ensure_current(&analysis_root)?;
-        Ok(Some(analysis_root))
+        Ok(Some(CompletedModalEigenProjection { analysis_root, step_id: stage_id }))
     })();
     result.map_err(|error| {
         ApiError::conflict(format!("invalid accepted FEM modal generation: {error:#}"))
@@ -4215,6 +4283,7 @@ async fn apply_projection(
     let mut scalar_sample_advanced = false;
     if let Some(run) = next.run.as_mut() {
         if let Some(root) = projection.modal_eigen_root.as_ref()
+            .map(|modal| &modal.analysis_root)
             .or(projection.frequency_response_root.as_ref())
             .or(projection.transport_fields_root.as_ref())
         {
@@ -6573,7 +6642,29 @@ mod tests {
         )
         .unwrap()
         .expect("succeeded accepted modal output should expose its attempt generation");
-        assert_eq!(projected, analysis_root);
+        assert_eq!(projected.analysis_root, analysis_root);
+
+        let mut stage_execution = build_stage_execution(
+            &accepted,
+            &run.tasks,
+            None,
+            &[],
+            &StageJournalDetailsCache::new(),
+            "completed",
+        )
+        .unwrap();
+        associate_completed_modal_manifest_ref(&mut stage_execution, &projected).unwrap();
+        let modal_stage = stage_execution
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id.as_deref() == Some(step_id.as_str()))
+            .expect("the verified modal owner must remain in the stage projection");
+        assert_eq!(modal_stage.kind.as_deref(), Some("eigenmodes"));
+        assert_eq!(modal_stage.status, crate::types::StageLifecycleState::Completed);
+        assert_eq!(
+            modal_stage.artifact_refs,
+            vec![MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH.to_owned()]
+        );
     }
 
     #[tokio::test]
