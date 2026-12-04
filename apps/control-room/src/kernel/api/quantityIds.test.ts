@@ -10,6 +10,7 @@ import {
   quantityCatalogEntryHasAdoptableSpatialCarrier,
   quantityCatalogEntrySupportsAirbox,
   quantityCatalogEntrySupportsSpatialVisualization,
+  quantityDisplayName,
   quantityUnitForColorbar,
   resolveCanonicalQuantityId,
   resolveDefaultQuantityForObjectRole,
@@ -280,5 +281,35 @@ describe("quantity catalog visualization selector", () => {
     expect(resolveDefaultQuantityForObjectRole("magnetic", "elastic_solid")).toBe("u");
     expect(resolveDefaultQuantityForObjectRole("magnetic", "magnetoelastic")).toBe("m");
     expect(resolveDefaultQuantityForObjectRole("magnetic", "ferromagnet")).toBe("m");
+  });
+
+  it("registers Magnetoelastic v2.1 quantities (pressure, omega_lat_dot, sigma_edh) with exact units, shapes, labels, and groups", () => {
+    expect(resolveCanonicalQuantityId("pressure")).toBe("pressure");
+    expect(isMechanicalQuantityId("pressure")).toBe(true);
+    expect(isMagnetoelasticQuantityId("pressure")).toBe(false);
+    expect(classifyQuantityPhysicsGroup("pressure")).toBe("mechanical");
+    expect(isScalarSpatialQuantityId("pressure")).toBe(true);
+    expect(quantityUnitForColorbar("pressure")).toBe("Pa");
+    expect(quantityDisplayName("pressure")).toContain("pressure");
+
+    expect(resolveCanonicalQuantityId("omega_lat_dot")).toBe("omega_lat_dot");
+    expect(isMechanicalQuantityId("omega_lat_dot")).toBe(true);
+    expect(isMagnetoelasticQuantityId("omega_lat_dot")).toBe(false);
+    expect(classifyQuantityPhysicsGroup("omega_lat_dot")).toBe("mechanical");
+    expect(isScalarSpatialQuantityId("omega_lat_dot")).toBe(false);
+    expect(quantityUnitForColorbar("omega_lat_dot")).toBe("rad/s");
+    expect(quantityDisplayName("omega_lat_dot")).toContain("Ω_lat");
+
+    expect(resolveCanonicalQuantityId("sigma_edh")).toBe("sigma_edh");
+    expect(isMagnetoelasticQuantityId("sigma_edh")).toBe(true);
+    expect(isMechanicalQuantityId("sigma_edh")).toBe(false);
+    expect(classifyQuantityPhysicsGroup("sigma_edh")).toBe("magnetoelastic");
+    expect(isScalarSpatialQuantityId("sigma_edh")).toBe(false);
+    expect(quantityUnitForColorbar("sigma_edh")).toBe("Pa");
+    expect(quantityDisplayName("sigma_edh")).toContain("σ_EdH");
+
+    expect(resolveDefaultQuantityForObjectRole("solid", "elastic_solid", ["m", "pressure"])).toBe(
+      "pressure",
+    );
   });
 });

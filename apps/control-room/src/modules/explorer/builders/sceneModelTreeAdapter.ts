@@ -1,4 +1,11 @@
 import { isTransportConductorRole } from "@/shared/domain/physics/objectMagneticModel";
+import {
+  ACOUSTIC_DRIVE_SHORT_LABELS,
+  formatMechanicalBcLabel,
+  MECHANICAL_BC_SHORT_LABELS,
+  normalizeAcousticDrive,
+  normalizeMechanicalBoundaryCondition,
+} from "@/shared/domain/physics/mechanicsAuthoring";
 import type {
   CouplingListResource,
   HysteresisExecutionTreeResource,
@@ -25,9 +32,11 @@ import type { ResourceStatus } from "@/kernel/resources/resourceTypes";
 
 import type {
   ExplorerNodeStatus,
+  ModelTreeAcousticDriveSnapshot,
   ModelTreeCouplingSnapshot,
   ModelTreeFieldDriveSnapshot,
   ModelTreeMaterialSnapshot,
+  ModelTreeMechanicalBcSnapshot,
   ModelTreeHysteresisSettleStepSnapshot,
   ModelTreeMaterialFieldSnapshot,
   ModelTreeObjectSnapshot,
@@ -142,6 +151,8 @@ export function modelTreeSnapshotFromScene(
       : {}),
     couplings: couplingSnapshots(resources.couplings, scene),
     fieldDrives: fieldDriveSnapshots(scene?.field_drives),
+    mechanicalBcs: mechanicalBcSnapshots(scene?.mechanical_bcs),
+    acousticDrives: acousticDriveSnapshots(scene?.acoustic_drives),
     materials,
     objects,
     physicsInteractions: scenePhysicsInteractions(objects),
@@ -154,6 +165,39 @@ export function modelTreeSnapshotFromScene(
     study: sceneStudySnapshot(study),
     universe: sceneUniverseSnapshot(scene?.universe),
   };
+}
+
+function mechanicalBcSnapshots(value: unknown): ModelTreeMechanicalBcSnapshot[] {
+  if (!Array.isArray(value)) return [];
+  const items: ModelTreeMechanicalBcSnapshot[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const parsed = normalizeMechanicalBoundaryCondition(value[index]);
+    if (!parsed) continue;
+    items.push({
+      index,
+      kind: parsed.kind,
+      label: formatMechanicalBcLabel(parsed, index),
+      badge: MECHANICAL_BC_SHORT_LABELS[parsed.kind],
+    });
+  }
+  return items;
+}
+
+function acousticDriveSnapshots(value: unknown): ModelTreeAcousticDriveSnapshot[] {
+  if (!Array.isArray(value)) return [];
+  const items: ModelTreeAcousticDriveSnapshot[] = [];
+  for (const candidate of value) {
+    const parsed = normalizeAcousticDrive(candidate);
+    if (!parsed || !parsed.drive_id) continue;
+    items.push({
+      driveId: parsed.drive_id,
+      kind: parsed.kind,
+      label: parsed.drive_id,
+      objectId: parsed.object_id,
+      badge: ACOUSTIC_DRIVE_SHORT_LABELS[parsed.kind],
+    });
+  }
+  return items;
 }
 
 function fieldDriveSnapshots(value: unknown): ModelTreeFieldDriveSnapshot[] {

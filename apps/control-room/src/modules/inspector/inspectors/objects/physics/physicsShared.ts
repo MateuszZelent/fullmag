@@ -581,6 +581,9 @@ export interface PhysicsModuleDraft {
   melLawKind: "cubic" | "isotropic" | "hexagonal";
   melLambdaS: number;
   melIncludeLatticeRotation: boolean;
+  melIncludeBarnettGyromagnetic: boolean;
+  melIncludeShapeRotation: boolean;
+  melShapeNormal: readonly [number, number, number];
   melAnisotropyReference: "stress_free" | "clamped";
   rawMagnetoelasticParams: JsonObject | null;
   elasticSymmetry:

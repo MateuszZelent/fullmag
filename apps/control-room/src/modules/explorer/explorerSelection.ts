@@ -120,6 +120,8 @@ const MODEL_SCOPE_IDS: Readonly<Partial<Record<ExplorerNode["kind"], string>>> =
   "visualizations-2d.root": "visualizations-2d",
   "physics.couplings": "couplings",
   "physics.field-drives": "field-drives",
+  "physics.mechanical-bcs": "mechanical-bcs",
+  "physics.acoustic-drives": "acoustic-drives",
   "physics.scope.global": "global",
   "physics.scope.cross-object": "cross-object",
   "physics.scope.unresolved": "unresolved",
@@ -692,6 +694,24 @@ export function selectionRefFromNode(node: ExplorerNode): SelectionRef | null {
     };
   }
 
+  if (node.kind === "physics.mechanical-bc" && node.mechanicalBcIndex !== undefined) {
+    return {
+      kind: "physics.mechanical-bc",
+      mechanicalBcIndex: node.mechanicalBcIndex,
+      nodeId: node.id,
+      type: "mechanical-bc",
+    };
+  }
+
+  if (node.kind === "physics.acoustic-drive" && node.acousticDriveId) {
+    return {
+      acousticDriveId: node.acousticDriveId,
+      kind: "physics.acoustic-drive",
+      nodeId: node.id,
+      type: "acoustic-drive",
+    };
+  }
+
   if (
     node.kind === "physics.structured-current-closure" &&
     node.currentTransportId &&
@@ -786,6 +806,14 @@ export function selectionRefFromNode(node: ExplorerNode): SelectionRef | null {
         kind: "physics.field-drive",
         nodeId: node.id,
         type: "physics-field-drive",
+      };
+    }
+    if (node.physicsModuleKind === "acoustic_drive") {
+      return {
+        acousticDriveId: node.physicsModuleId,
+        kind: "physics.acoustic-drive",
+        nodeId: node.id,
+        type: "acoustic-drive",
       };
     }
     return {

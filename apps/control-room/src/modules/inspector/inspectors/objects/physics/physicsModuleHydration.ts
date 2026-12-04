@@ -15,6 +15,10 @@ import {
   validateInteractionDraftForDiscretization,
   type InteractionDiscretization,
 } from "@/shared/domain/physics/interactions";
+import {
+  DEFAULT_SHAPE_NORMAL,
+  validateShapeNormal,
+} from "@/shared/domain/material/elasticMath";
 
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
 import {
@@ -371,6 +375,9 @@ export function hydratePhysicsModuleBaseline(input: {
     melLawKind,
     melLambdaS: readFinite(lawRec?.lambda_s ?? params.lambda_s, 20e-6),
     melIncludeLatticeRotation: params.include_lattice_rotation !== false,
+    melIncludeBarnettGyromagnetic: params.include_barnett_gyromagnetic === true,
+    melIncludeShapeRotation: params.include_shape_rotation === true,
+    melShapeNormal: readV3(params.shape_normal, DEFAULT_SHAPE_NORMAL),
     melAnisotropyReference:
       params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
     rawMagnetoelasticParams:
@@ -513,6 +520,10 @@ export function evaluatePhysicsModuleConflictOrLaneError(
     ) {
       return "Mass-proportional damping η_m must be non-negative.";
     }
+  }
+  if (d.moduleKind === "magnetoelastic" && d.present && d.enabled) {
+    const normalError = validateShapeNormal(d.melShapeNormal, d.melIncludeShapeRotation);
+    if (normalError) return normalError;
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

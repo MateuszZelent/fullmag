@@ -320,7 +320,10 @@ vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
 }));
 
 import {
+  buildBaselineMaterialDraft,
   buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildMaterialHeaderFacts,
   buildSessionMaterialOptions,
   buildUniaxialInteractionPayload,
   classifyUniaxialAnisotropyRegime,
@@ -880,6 +883,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
               include_shape_rotation: false,
               include_barnett_gyromagnetic: false,
               anisotropy_reference: "stress_free",
+              shape_normal: [0, 0, 1],
             },
           ],
           objects: expect.arrayContaining([
@@ -2344,5 +2348,67 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       viscosity_voigt_pa_s: (tetIr?.damping as { viscosity_voigt_pa_s: number[] })
         .viscosity_voigt_pa_s,
     });
+  });
+
+  it("hydrates and commits v2.1 Barnett/EdH, Nanson shape rotation, normalized shape_normal, and Taylor-Hood P2/P1 header fact", () => {
+    const scene = {
+      revision: 9,
+      objects: [
+        { id: "yig-v21", name: "YIG Film", role: "magnet", material_ref: "mat-yig", physics_stack: [] },
+        { id: "pdms-sub", name: "PDMS Elastomer", role: "solid", material_ref: "mat-pdms", physics_stack: [] },
+      ],
+      materials: [
+        { id: "mat-yig", name: "YIG", material_class: "magnetoelastic", properties: { Ms: 140e3, Aex: 3.7e-12, alpha: 0.001 } },
+        {
+          id: "mat-pdms",
+          name: "PDMS",
+          material_class: "elastic_solid",
+          properties: {
+            density_kg_m3: 970,
+            elastic_symmetry: "isotropic",
+            youngs_modulus_pa: 3e6,
+            poissons_ratio: 0.4995,
+          },
+        },
+      ],
+      magnetoelastic_modules: [
+        {
+          id: "yig-v21_magnetoelastic",
+          object_id: "yig-v21",
+          law: { kind: "cubic", name: "yig_mel", b1: 3.48e5, b2: 6.96e5 },
+          include_lattice_rotation: true,
+          include_barnett_gyromagnetic: true,
+          include_shape_rotation: true,
+          anisotropy_reference: "stress_free",
+          shape_normal: [0, 0.6, 0.8],
+        },
+      ],
+    } as never;
+
+    const melDraft = buildBaselineMaterialDraft("yig-v21", "YIG Film", scene);
+    expect(melDraft.includeBarnettGyromagnetic).toBe(true);
+    expect(melDraft.includeShapeRotation).toBe(true);
+    expect(melDraft.shapeNormal).toEqual([0, 0.6, 0.8]);
+
+    const rebuilt = buildCanonicalMagnetoelasticModuleIR(
+      "yig-v21",
+      {
+        ...melDraft,
+        includeBarnettGyromagnetic: false,
+        includeShapeRotation: true,
+        shapeNormal: [0, 3, 4],
+      },
+      null,
+    );
+    expect(rebuilt.include_barnett_gyromagnetic).toBe(false);
+    expect(rebuilt.include_shape_rotation).toBe(true);
+    expect(rebuilt.shape_normal).toEqual([0, 0.6, 0.8]);
+
+    // Near-incompressible elastomer surfaces automatic Taylor-Hood P2/P1 fact in header
+    const pdmsDraft = buildBaselineMaterialDraft("pdms-sub", "PDMS Elastomer", scene);
+    const pdmsFacts = buildMaterialHeaderFacts(pdmsDraft);
+    expect(pdmsFacts.some((f) => f.id === "taylor-hood" && String(f.value).includes("Taylor-Hood P2/P1"))).toBe(
+      true,
+    );
   });
 }, 25_000);
