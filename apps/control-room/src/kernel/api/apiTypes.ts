@@ -462,10 +462,14 @@ export type SolverProfileResource =
 export type MaterialClass = components["schemas"]["MaterialClass"];
 export type MaterialElasticSymmetry =
   components["schemas"]["MaterialElasticSymmetry"];
+export type MaterialMechanicalDamping =
+  components["schemas"]["MaterialMechanicalDamping"];
 export type MaterialMagnetoelasticKind =
   components["schemas"]["MaterialMagnetoelasticKind"];
 export type MaterialAnisotropyReference =
   components["schemas"]["MaterialAnisotropyReference"];
+export type MaterialPropertiesPatchRequest =
+  components["schemas"]["MaterialPropertiesPatchRequest"];
 export type MaterialPatchRequest =
   components["schemas"]["MaterialPatchRequest"];
 export type MaterialPropertiesResource =

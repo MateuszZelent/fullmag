@@ -586,6 +586,127 @@ describe("MaterialLibraryDialog mounted catalog", () => {
       expect(conductorMounted.body.textContent).toContain("Magnetoelastic materials require a magnetic object");
     } finally { await conductorMounted.dispose(); }
   });
+
+  it("creates an anisotropic elastic_solid with Miller SO(3) orientation and Rayleigh Q-window damping", async () => {
+    const mounted = await mount();
+    try {
+      await act(async () => button(mounted.body, "New material").click());
+      await act(async () => change(input(mounted.body, "Material name"), "Rotated Quartz"));
+      await act(async () => selectOption(input(mounted.body, "Material class"), "elastic_solid"));
+      await act(async () => change(input(mounted.body, "Density ρ (kg/m³)"), "2650"));
+
+      // Step through tetragonal_4mmm and orthorhombic before switching to full anisotropic Voigt-21
+      await act(async () => selectOption(input(mounted.body, "Elastic symmetry"), "tetragonal_4mmm"));
+      expect(input(mounted.body, "C66 (Pa)")).toBeTruthy();
+
+      await act(async () => selectOption(input(mounted.body, "Elastic symmetry"), "orthorhombic"));
+      expect(input(mounted.body, "C22 (Pa)")).toBeTruthy();
+      expect(input(mounted.body, "C23 (Pa)")).toBeTruthy();
+      expect(input(mounted.body, "C55 (Pa)")).toBeTruthy();
+      expect(input(mounted.body, "C66 (Pa)")).toBeTruthy();
+
+      await act(async () => selectOption(input(mounted.body, "Elastic symmetry"), "anisotropic"));
+      const voigtEditor = findElement(
+        mounted.body,
+        (el) => el.getAttribute("data-slot") === "voigt21-matrix-editor",
+        "Voigt-21 editor",
+      );
+      expect(voigtEditor.getAttribute("data-valid")).toBe("true");
+      expect(voigtEditor.textContent).toContain("Born SPD ✓");
+
+      // Enable custom SO(3) orientation and build (111) rotation from default Miller indices [1,-1,0]/[1,1,1]
+      const so3Toggle = findElement(
+        mounted.body,
+        (el) => el.tagName === "INPUT" && el.getAttribute("aria-label") === "Custom crystal orientation (SO(3))",
+        "SO(3) toggle",
+      );
+      await act(async () => so3Toggle.click());
+      await act(async () => button(mounted.body, "Build R from Miller").click());
+      expect(mounted.body.textContent).toContain("SO(3) valid ✓");
+
+      // Select Rayleigh damping and compute α_R, β_R from Q-window helper
+      const dampingSelect = findElement(
+        mounted.body,
+        (el) => el.tagName === "SELECT" && el.getAttribute("aria-label") === "Mechanical damping model",
+        "Mechanical damping select",
+      );
+      await act(async () => selectOption(dampingSelect, "rayleigh"));
+      await act(async () => button(mounted.body, "Apply α_R, β_R").click());
+
+      await act(async () => submit(mounted.body));
+      expect(workspace().createMaterial).toHaveBeenCalledTimes(1);
+      const [payload] = workspace().createMaterial.mock.calls[0] as [
+        {
+          material_class: string;
+          name: string;
+          properties: Record<string, unknown>;
+        },
+      ];
+      expect(payload.material_class).toBe("elastic_solid");
+      expect(payload.name).toBe("Rotated Quartz");
+      expect(payload.properties.elastic_symmetry).toBe("anisotropic");
+      expect(Array.isArray(payload.properties.voigt_21_pa)).toBe(true);
+      expect((payload.properties.voigt_21_pa as number[]).length).toBe(21);
+      expect(Array.isArray(payload.properties.crystal_rotation_so3)).toBe(true);
+      expect(payload.properties.mechanical_damping).toMatchObject({
+        kind: "rayleigh",
+        alpha_r_per_s: expect.any(Number),
+        beta_r_s: expect.any(Number),
+      });
+      expect("mechanical_damping_eta_m_per_s" in payload.properties).toBe(false);
+    } finally { await mounted.dispose(); }
+  });
+
+  it("renders anisotropic Voigt-21, SO(3) orientation, and Kelvin-Voigt f·Q damping in read-only detail view", async () => {
+    const anisoEntry = {
+      id: "user:aniso-cut",
+      name: "Rotated AlN",
+      revision: 1,
+      kind: "user",
+      material_class: "elastic_solid",
+      summary: "Anisotropic elastic solid",
+      source: null,
+      properties: {
+        Ms: null,
+        Aex: null,
+        Dind: null,
+        Dbulk: null,
+        density_kg_m3: 3260,
+        elastic_symmetry: "anisotropic",
+        voigt_21_pa: [
+          410e9, 149e9, 99e9, 0, 0, 0,
+          410e9, 99e9, 0, 0, 0,
+          389e9, 0, 0, 0,
+          125e9, 0, 0,
+          125e9, 0,
+          130.5e9,
+        ],
+        crystal_rotation_so3: [
+          [0, 1, 0],
+          [-1, 0, 0],
+          [0, 0, 1],
+        ],
+        mechanical_damping: {
+          kind: "kelvin_voigt",
+          fq_longitudinal_hz: 1.5e13,
+          fq_transverse_hz: 1.0e13,
+        },
+      },
+      references: [],
+    } as MaterialLibraryEntryResource;
+    mocks.library.data = { revision: 11, entries: [anisoEntry], versions: [] };
+
+    const mounted = await mount();
+    try {
+      expect(mounted.body.textContent).toContain("Rotated AlN");
+      expect(mounted.body.textContent).toContain("Anisotropic (Voigt-21)");
+      expect(mounted.body.textContent).toContain("Crystal orientation (SO(3))");
+      expect(mounted.body.textContent).toContain("Kelvin–Voigt");
+      expect(
+        findElements(mounted.body, (el) => el.getAttribute("data-slot") === "voigt21-matrix-editor"),
+      ).toHaveLength(1);
+    } finally { await mounted.dispose(); }
+  });
 });
 
 function workspace() {
