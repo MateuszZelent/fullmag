@@ -5,8 +5,10 @@ import type { PlanarMonitorDraft } from "@/kernel/workspace/crossSectionWorkspac
 import type {
   ExplorerNode,
   ExplorerNodeStatus,
+  ModelTreeAcousticDriveSnapshot,
   ModelTreeCouplingSnapshot,
   ModelTreeFieldDriveSnapshot,
+  ModelTreeMechanicalBcSnapshot,
   ModelTreeObjectSnapshot,
   ModelTreeSnapshot,
 } from "../explorerTypes";
@@ -255,6 +257,63 @@ export function buildFieldDrivesNode(
         drive.driveKind === "mask" ? "mask_field_drive" : "regional_field_drive",
       physicsScopeKind: "global" as const,
       status: drive.enabled === false ? ("degraded" as const) : ("ready" as const),
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildMechanicalBcsNode(
+  mechanicalBcs: readonly ModelTreeMechanicalBcSnapshot[],
+): ExplorerNode | null {
+  if (mechanicalBcs.length === 0) return null;
+  return {
+    id: "model:physics:mechanical-bcs",
+    kind: "physics.mechanical-bcs",
+    label: "Mechanical BCs",
+    parentId: "model:session",
+    badge: `${mechanicalBcs.length}`,
+    icon: "shield",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: mechanicalBcs.map((bc) => ({
+      id: `model:physics:mechanical-bcs:${bc.index}`,
+      kind: "physics.mechanical-bc" as const,
+      label: bc.label,
+      parentId: "model:physics:mechanical-bcs",
+      badge: bc.badge,
+      icon: "shield" as const,
+      mechanicalBcIndex: bc.index,
+      status: "ready" as const,
+      contextCommands: ["workspace.focus-selection"],
+    })),
+  };
+}
+
+export function buildAcousticDrivesNode(
+  acousticDrives: readonly ModelTreeAcousticDriveSnapshot[],
+): ExplorerNode | null {
+  if (acousticDrives.length === 0) return null;
+  return {
+    id: "model:physics:acoustic-drives",
+    kind: "physics.acoustic-drives",
+    label: "Acoustic Drives",
+    parentId: "model:session",
+    badge: `${acousticDrives.length}`,
+    icon: "wave",
+    selectable: true,
+    status: "ready",
+    contextCommands: ["workspace.focus-selection"],
+    children: acousticDrives.map((drive) => ({
+      id: `model:physics:acoustic-drives:${drive.driveId}`,
+      kind: "physics.acoustic-drive" as const,
+      label: drive.label,
+      parentId: "model:physics:acoustic-drives",
+      badge: drive.badge,
+      icon: "wave" as const,
+      acousticDriveId: drive.driveId,
+      objectId: drive.objectId || undefined,
+      status: "ready" as const,
       contextCommands: ["workspace.focus-selection"],
     })),
   };

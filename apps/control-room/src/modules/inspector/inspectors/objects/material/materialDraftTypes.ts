@@ -84,6 +84,9 @@ export interface UnifiedObjectMaterialDraft {
   b4: number;
   anisotropyReference: MaterialAnisotropyReference;
   includeLatticeRotation: boolean;
+  includeBarnettGyromagnetic: boolean;
+  includeShapeRotation: boolean;
+  shapeNormal: readonly [number, number, number];
   // Explicit opt-in physics module activation on Apply (default false, ADR 0086)
   activateRequiredPhysics: boolean;
 }
