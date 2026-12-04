@@ -771,6 +771,474 @@ def _run_active_hbar_coupled_frequency_response(work_dir: Path, mason_f1_hz: flo
     }
 
 
+def _build_periodic_yig_ggg_hbar_tet4_asset(
+    *,
+    yig_geom_name: str,
+    ggg_geom_name: str,
+    nx: int = 2,
+    ny: int = 2,
+    nz_ggg: int = 60,
+    nz_yig: int = 4,
+    dx: float = 25.0e-9,
+    dy: float = 25.0e-9,
+    dz: float = 25.0e-9,
+) -> tuple[dict[str, Any], int]:
+    """Build a conformal 6-tet Kuhn (Freudenthal) Tet4 bilayer YIG/GGG HBAR mesh
+    with exact translation-invariant periodic (x-, x+) and (y-, y+) faces and
+    conformal YIG/GGG material interface at z = nz_ggg * dz."""
+    nz_tot = nz_ggg + nz_yig
+    lx = nx * dx
+    ly = ny * dy
+    t_ggg = nz_ggg * dz
+    t_yig = nz_yig * dz
+    t_tot = t_ggg + t_yig
+
+    def nid(ix: int, iy: int, iz: int) -> int:
+        return ix + (nx + 1) * (iy + (ny + 1) * iz)
+
+    nodes: list[list[float]] = []
+    for iz in range(nz_tot + 1):
+        z = iz * dz
+        for iy in range(ny + 1):
+            y = iy * dy
+            for ix in range(nx + 1):
+                x = ix * dx
+                nodes.append([x, y, z])
+
+    def orient_tet(a: int, b: int, c: int, d: int) -> list[int]:
+        pa, pb, pc, pd = nodes[a], nodes[b], nodes[c], nodes[d]
+        det = float(
+            np.linalg.det(
+                np.array(
+                    [
+                        [pb[0] - pa[0], pc[0] - pa[0], pd[0] - pa[0]],
+                        [pb[1] - pa[1], pc[1] - pa[1], pd[1] - pa[1]],
+                        [pb[2] - pa[2], pc[2] - pa[2], pd[2] - pa[2]],
+                    ],
+                    dtype=np.float64,
+                )
+            )
+        )
+        return [a, b, c, d] if det > 0.0 else [a, c, b, d]
+
+    # Identical 6-tet Kuhn subdivision in every cell guarantees positive Jacobian,
+    # conformal YIG/GGG interface, and exact 1-to-1 periodic face triangulation.
+    kuhn = (
+        (0, 1, 3, 7),
+        (0, 1, 7, 5),
+        (0, 5, 7, 4),
+        (0, 2, 7, 3),
+        (0, 2, 6, 7),
+        (0, 4, 7, 6),
+    )
+    lfaces = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+
+    tets: list[list[int]] = []
+    markers: list[int] = []
+    face_map: dict[tuple[int, int, int], list[tuple[list[int], int, int]]] = {}
+    for iz in range(nz_tot):
+        mk = 2 if iz < nz_ggg else 1
+        for iy in range(ny):
+            for ix in range(nx):
+                v = [
+                    nid(ix, iy, iz),
+                    nid(ix + 1, iy, iz),
+                    nid(ix, iy + 1, iz),
+                    nid(ix + 1, iy + 1, iz),
+                    nid(ix, iy, iz + 1),
+                    nid(ix + 1, iy, iz + 1),
+                    nid(ix, iy + 1, iz + 1),
+                    nid(ix + 1, iy + 1, iz + 1),
+                ]
+                for i0, i1, i2, i3 in kuhn:
+                    tet = orient_tet(v[i0], v[i1], v[i2], v[i3])
+                    tets.append(tet)
+                    markers.append(mk)
+                    for lf in lfaces:
+                        tri = [tet[lf[0]], tet[lf[1]], tet[lf[2]]]
+                        opp = [k for k in tet if k not in tri][0]
+                        face_map.setdefault(tuple(sorted(tri)), []).append((tri, opp, mk))
+
+    tol = 1.0e-12
+    ftypes: list[str] = []
+    fnodes: list[int] = []
+    froles: list[str] = []
+    fmarkers: list[int] = []
+    for _, owners in sorted(face_map.items()):
+        if len(owners) == 1:
+            tri, opp, _ = owners[0]
+            p0, p1, p2, po = [np.asarray(nodes[k], dtype=np.float64) for k in (*tri, opp)]
+            if float(np.dot(np.cross(p1 - p0, p2 - p0), po - p0)) > 0.0:
+                tri = [tri[0], tri[2], tri[1]]
+            xs = [nodes[k][0] for k in tri]
+            ys = [nodes[k][1] for k in tri]
+            zs = [nodes[k][2] for k in tri]
+            if all(v <= tol for v in xs):
+                bmk = 101
+            elif all(abs(v - lx) <= tol for v in xs):
+                bmk = 102
+            elif all(v <= tol for v in ys):
+                bmk = 103
+            elif all(abs(v - ly) <= tol for v in ys):
+                bmk = 104
+            elif all(v <= tol for v in zs):
+                bmk = 105
+            elif all(abs(v - t_tot) <= tol for v in zs):
+                bmk = 106
+            else:
+                raise AssertionError(f"Unclassified exterior HBAR facet coordinates: xs={xs}, ys={ys}, zs={zs}")
+            ftypes.append("tri3")
+            fnodes.extend(tri)
+            froles.append("exterior")
+            fmarkers.append(bmk)
+        elif len(owners) == 2 and owners[0][2] != owners[1][2]:
+            tri, _, mk0 = owners[0]
+            mk1 = owners[1][2]
+            ftypes.append("tri3")
+            fnodes.extend(tri)
+            froles.append("material_interface")
+            fmarkers.append(max(mk0, mk1))
+
+    periodic_boundary_pairs = [
+        {
+            "pair_id": "px",
+            "marker_a": 101,
+            "marker_b": 102,
+            "translation": [lx, 0.0, 0.0],
+            "tolerance": tol,
+            "axis_hint": "x",
+        },
+        {
+            "pair_id": "py",
+            "marker_a": 103,
+            "marker_b": 104,
+            "translation": [0.0, ly, 0.0],
+            "tolerance": tol,
+            "axis_hint": "y",
+        },
+    ]
+    periodic_node_pairs: list[dict[str, Any]] = []
+    for iz in range(nz_tot + 1):
+        for iy in range(ny + 1):
+            periodic_node_pairs.append({"pair_id": "px", "node_a": nid(0, iy, iz), "node_b": nid(nx, iy, iz)})
+    for iz in range(nz_tot + 1):
+        for ix in range(nx + 1):
+            periodic_node_pairs.append({"pair_id": "py", "node_a": nid(ix, 0, iz), "node_b": nid(ix, ny, iz)})
+
+    assets = {
+        "fem_mesh_assets": [],
+        "fem_domain_mesh_asset": {
+            "mesh_name": "g6_yig_ggg_hbar_periodic_tet4",
+            "mesh": {
+                "mesh_name": "g6_yig_ggg_hbar_periodic_tet4",
+                "nodes": nodes,
+                "cells": {
+                    "types": ["tet4"] * len(tets),
+                    "offsets": [4 * i for i in range(len(tets) + 1)],
+                    "nodes": [idx for tet in tets for idx in tet],
+                    "global_ordinals": list(range(len(tets))),
+                },
+                "element_markers": markers,
+                "facets": {
+                    "types": ftypes,
+                    "offsets": [3 * i for i in range(len(ftypes) + 1)],
+                    "nodes": fnodes,
+                    "global_ordinals": list(range(len(ftypes))),
+                    "roles": froles,
+                },
+                "boundary_markers": fmarkers,
+                "periodic_boundary_pairs": periodic_boundary_pairs,
+                "periodic_node_pairs": periodic_node_pairs,
+            },
+            "fe_order": 1,
+            "hmax": max(dx, dy, dz),
+            "mesher": "synthetic_g6_hbar_periodic_tet4",
+            "region_markers": [
+                {"geometry_name": yig_geom_name, "marker": 1},
+                {"geometry_name": ggg_geom_name, "marker": 2},
+            ],
+            "air_marker": None,
+            "outer_boundary_marker": None,
+        },
+        "fdm_grid_assets": [],
+    }
+    return assets, len(nodes)
+
+
+def _load_response_zarr_complex_field(out_dir: Path, zarr_rel_path: str, expected_nodes: int) -> np.ndarray:
+    array_dir = out_dir / zarr_rel_path
+    assert array_dir.is_dir(), f"Missing Zarr array directory: {array_dir}"
+    zmeta = json.loads((array_dir / ".zarray").read_text(encoding="utf-8"))
+    assert zmeta["shape"] == [expected_nodes, 3, 2], f"Unexpected shape in {zarr_rel_path}: {zmeta}"
+    assert zmeta["dtype"] == "<f8", f"Unexpected dtype in {zarr_rel_path}: {zmeta}"
+    chunk = array_dir / "0.0.0"
+    assert chunk.is_file(), f"Missing Zarr chunk file: {chunk}"
+    raw = np.fromfile(chunk, dtype="<f8").reshape(expected_nodes, 3, 2)
+    field = raw[:, :, 0] + 1j * raw[:, :, 1]
+    assert np.all(np.isfinite(field)), f"Non-finite values in {zarr_rel_path}"
+    return field
+
+
+def _run_active_hbar_coupled_frequency_response_fem(
+    work_dir: Path,
+    mason_f1_hz: float,
+    fdm_fr_res: dict[str, Any],
+) -> dict[str, Any]:
+    """Part (b5): Active FMR-pumped bilayer YIG/GGG HBAR coupled `FrequencyResponse` on
+    FEM CPU (oneMKL PARDISO mtype=13) and FEM GPU (cuDSS CUDSS_C_64F, NPIVOTS == 0)."""
+    dx = dy = dz = 25.0e-9
+    nx, ny = 2, 2
+    nz_ggg, nz_yig = 60, 4
+    lx, ly = nx * dx, ny * dy
+    t_ggg, t_yig = nz_ggg * dz, nz_yig * dz
+    n_parent_nodes = (nx + 1) * (ny + 1) * (nz_ggg + nz_yig + 1)
+    freqs_hz = [mason_f1_hz * mult for mult in (0.94, 0.98, 0.996, 1.000, 1.004, 1.02, 1.06)]
+
+    u0_path = work_dir / "g6_hbar_fr_fem_u0.json"
+    u0_path.parent.mkdir(parents=True, exist_ok=True)
+    u0_path.write_text(json.dumps({"values": [[0.0, 0.0, 0.0]] * n_parent_nodes}), encoding="utf-8")
+    eq_state = {"u0_tensor_id": str(u0_path), "elastic_residual_norm": 0.0}
+
+    sweeps: dict[str, dict[str, Any]] = {}
+    lanes: dict[str, str] = {}
+    receipts: dict[str, dict[str, Any]] = {}
+    shas: dict[str, str] = {}
+    u_fields: dict[str, list[np.ndarray]] = {}
+    dm_fields: dict[str, list[np.ndarray]] = {}
+
+    for dev in ("cpu", "gpu"):
+        fm.reset()
+        st = fm.study(f"g6_hbar_fr_fem_{dev}")
+        st.engine("fem")
+        st.device(dev, precision="double")
+        st.mode("strict")
+        st.objects.mesh.defaults(hmax=25.0e-9, order=1)
+        st.pbc(x=True, y=True, z=False)
+        ggg = st.solid(
+            fm.Box(lx, ly, t_ggg).translate((0.5 * lx, 0.5 * ly, 0.5 * t_ggg)),
+            name="ggg_hbar_fem",
+            object_id="ggg-hbar-fem-id",
+        )
+        yig = st.geometry(
+            fm.Box(lx, ly, t_yig).translate((0.5 * lx, 0.5 * ly, t_ggg + 0.5 * t_yig)),
+            name="yig_hbar_fem",
+            object_id="yig-hbar-fem-id",
+        )
+        mech_damp = fm.MassProportionalDamping(eta_m_per_s=2.0e7)
+        ggg.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=GGG_C11, C12=GGG_C12, C44=GGG_C44, rho=GGG_RHO, damping=mech_damp
+        )
+        yig.Ms = YIG_MS
+        yig.Aex = YIG_AEX
+        yig.alpha = 1.0e-3
+        yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        yig.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=YIG_C11, C12=YIG_C12, C44=YIG_C44, rho=YIG_RHO, damping=mech_damp
+        )
+        yig.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=YIG_B1, B2=YIG_B2, include_rotation=False, anisotropy_reference="clamped"
+        )
+        ggg.mechanical_bc.traction_free(faces=("z-",))
+        yig.mechanical_bc.traction_free(faces=("z+",))
+        ggg.mechanical_bc.periodic(pair_id="px")
+        ggg.mechanical_bc.periodic(pair_id="py")
+        st.exchange()
+        st.disable_demag()
+        st.b_ext(0.0, 0.0, MU0 * (2.0 * math.pi * 5.0e9 / YIG_GAMMA0))
+        st.solver(gamma=YIG_GAMMA0)
+        st.stages.add_frequency_response(
+            frequencies_hz=freqs_hz,
+            excitation_field_au_per_m=(100.0, 0.0, 0.0),
+            observable="u_complex",
+            include_demag=False,
+            include_mechanics=True,
+            bc="periodic",
+            damping_policy="include",
+            mechanical_damping_policy="include",
+        )
+        ir = st.to_ir(stage_index=0, include_geometry_assets=False)
+        gnames = [e["name"] for e in ir["geometry"]["entries"]]
+        yig_g = next(n for n in gnames if "yig" in n)
+        ggg_g = next(n for n in gnames if "ggg" in n)
+        fem_domain_assets, built_nodes = _build_periodic_yig_ggg_hbar_tet4_asset(
+            yig_geom_name=yig_g,
+            ggg_geom_name=ggg_g,
+            nx=nx,
+            ny=ny,
+            nz_ggg=nz_ggg,
+            nz_yig=nz_yig,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+        )
+        assert built_nodes == n_parent_nodes, (built_nodes, n_parent_nodes)
+        ir["geometry_assets"] = fem_domain_assets
+        ir["study"]["equilibrium_mechanics"] = eq_state
+
+        out = work_dir / f"g6_hbar_fr_fem_{dev}"
+        summary, out = run_problem_direct(ir, until_s=None, out_dir=out)
+        lane, receipt = extract_lane_and_receipt(out, summary)
+        lanes[dev] = lane
+        receipts[dev] = receipt
+        shas[dev] = zarr_tree_sha256(out)
+
+        expected_lane = "fem_cpu_native" if dev == "cpu" else "fem_native_gpu"
+        assert lane == expected_lane, f"[G6:FEM_FR:{dev}] expected lane {expected_lane}, got {lane} ({receipt})"
+        assert receipt["fallback_occurred"] in (False, None), (
+            f"[G6:FEM_FR:{dev}] unexpected fallback: {receipt}"
+        )
+        if dev == "gpu":
+            assert isinstance(receipt["device_name"], str) and len(receipt["device_name"].strip()) > 0, (
+                f"[G6:FEM_FR:gpu] missing GPU device_name in provenance receipt: {receipt}"
+            )
+
+        zarr_root = out / "response" / "field_payloads.zarr"
+        assert zarr_root.is_dir(), f"[G6:FEM_FR:{dev}] missing Zarr archive at {zarr_root}"
+
+        sw = json.loads((out / "response" / "magnetic_response_sweep.v1.json").read_text(encoding="utf-8"))
+        assert sw["coupled_mechanics"] is True, sw
+        assert sw["used_gpu"] is (dev == "gpu"), sw
+        if dev == "gpu":
+            assert sw["cudss_npivots_status"] == "measured", sw
+            assert sw["cudss_npivots_max"] == 0, sw
+        else:
+            assert sw["cudss_npivots_status"] == "not_applicable", sw
+            assert sw["cudss_npivots_max"] is None, sw
+
+        assert len(sw["points"]) == len(freqs_hz), f"[G6:FEM_FR:{dev}] expected {len(freqs_hz)} points"
+        dev_u_fields: list[np.ndarray] = []
+        dev_dm_fields: list[np.ndarray] = []
+        for fi, pt in enumerate(sw["points"]):
+            res_norm = float(pt["max_block_residual"])
+            p_abs = float(pt["absorbed_power_w"])
+            assert math.isfinite(res_norm) and res_norm <= 1.0e-8, (
+                f"[G6:FEM_FR:{dev}] frequency {fi} block residual {res_norm:.3e} > 1e-8"
+            )
+            assert math.isfinite(p_abs) and p_abs >= 0.0, (
+                f"[G6:FEM_FR:{dev}] frequency {fi} negative/non-finite absorbed_power_w={p_abs}"
+            )
+            u_rel_path = pt["u_complex"]["zarr_array_path"]
+            dm_rel_path = pt["delta_m_complex"]["zarr_array_path"]
+            assert u_rel_path == f"response/field_payloads.zarr/frequency_{fi:04}/u_complex", u_rel_path
+            assert dm_rel_path == f"response/field_payloads.zarr/frequency_{fi:04}/delta_m_complex", dm_rel_path
+            dev_u_fields.append(_load_response_zarr_complex_field(out, u_rel_path, n_parent_nodes))
+            dev_dm_fields.append(_load_response_zarr_complex_field(out, dm_rel_path, n_parent_nodes))
+
+        sweeps[dev] = sw
+        u_fields[dev] = dev_u_fields
+        dm_fields[dev] = dev_dm_fields
+
+    u_amps_cpu = [float(pt["displacement_amplitude_m"]) for pt in sweeps["cpu"]["points"]]
+    u_amps_gpu = [float(pt["displacement_amplitude_m"]) for pt in sweeps["gpu"]["points"]]
+    p_abs_cpu = [float(pt["absorbed_power_w"]) for pt in sweeps["cpu"]["points"]]
+    p_abs_gpu = [float(pt["absorbed_power_w"]) for pt in sweeps["gpu"]["points"]]
+
+    peak_idx_cpu = int(np.argmax(u_amps_cpu))
+    peak_idx_gpu = int(np.argmax(u_amps_gpu))
+    assert peak_idx_cpu == peak_idx_gpu, (
+        f"[G6:FEM_FR] CPU peak_idx={peak_idx_cpu} != GPU peak_idx={peak_idx_gpu}"
+    )
+    peak_idx = peak_idx_gpu
+    f_peak_hz = freqs_hz[peak_idx]
+    err_f_peak = abs(f_peak_hz - mason_f1_hz) / mason_f1_hz
+    peak_to_off_ratio = u_amps_gpu[peak_idx] / max(min(u_amps_gpu[0], u_amps_gpu[-1]), 1.0e-30)
+
+    assert err_f_peak < 0.005, (
+        f"[G6:FEM_FR] HBAR peak f={f_peak_hz/1e9:.5f} GHz vs Mason f1={mason_f1_hz/1e9:.5f} GHz (err={err_f_peak:.4%})"
+    )
+    assert peak_to_off_ratio > 5.0, f"[G6:FEM_FR] Weak HBAR resonance peak ratio={peak_to_off_ratio:.2f}"
+    assert p_abs_cpu[peak_idx] > 0.0 and p_abs_gpu[peak_idx] > 0.0, (
+        f"[G6:FEM_FR] Resonance absorbed power must be strictly positive: cpu={p_abs_cpu[peak_idx]}, gpu={p_abs_gpu[peak_idx]}"
+    )
+    assert float(np.linalg.norm(u_fields["gpu"][peak_idx])) > 0.0, "[G6:FEM_FR] Zero Zarr u_complex at peak"
+    assert float(np.linalg.norm(dm_fields["gpu"][peak_idx])) > 0.0, "[G6:FEM_FR] Zero Zarr delta_m_complex at peak"
+
+    max_cg_m_err = 0.0
+    max_cg_u_amp_err = 0.0
+    max_cg_p_abs_err = 0.0
+    max_cg_u_zarr_err = 0.0
+    max_cg_dm_zarr_err = 0.0
+    for fi, (pc, pg) in enumerate(zip(sweeps["cpu"]["points"], sweeps["gpu"]["points"])):
+        mc_raw = np.asarray(pc["m_complex"], dtype=np.float64)
+        mg_raw = np.asarray(pg["m_complex"], dtype=np.float64)
+        mc = mc_raw[..., 0] + 1j * mc_raw[..., 1]
+        mg = mg_raw[..., 0] + 1j * mg_raw[..., 1]
+        max_cg_m_err = max(
+            max_cg_m_err,
+            float(np.linalg.norm(mc - mg) / max(float(np.linalg.norm(mc)), 1.0e-30)),
+        )
+        uc, ug = float(pc["displacement_amplitude_m"]), float(pg["displacement_amplitude_m"])
+        max_cg_u_amp_err = max(max_cg_u_amp_err, abs(uc - ug) / max(abs(uc), 1.0e-30))
+        pac, pag = float(pc["absorbed_power_w"]), float(pg["absorbed_power_w"])
+        max_cg_p_abs_err = max(max_cg_p_abs_err, abs(pac - pag) / max(abs(pac), 1.0e-30))
+
+        u_c, u_g = u_fields["cpu"][fi], u_fields["gpu"][fi]
+        max_cg_u_zarr_err = max(
+            max_cg_u_zarr_err,
+            float(np.linalg.norm(u_c - u_g) / max(float(np.linalg.norm(u_c)), 1.0e-30)),
+        )
+        dm_c, dm_g = dm_fields["cpu"][fi], dm_fields["gpu"][fi]
+        max_cg_dm_zarr_err = max(
+            max_cg_dm_zarr_err,
+            float(np.linalg.norm(dm_c - dm_g) / max(float(np.linalg.norm(dm_c)), 1.0e-30)),
+        )
+
+    max_cg_err = max(
+        max_cg_m_err,
+        max_cg_u_amp_err,
+        max_cg_p_abs_err,
+        max_cg_u_zarr_err,
+        max_cg_dm_zarr_err,
+    )
+    assert max_cg_err < 1.0e-10, (
+        f"[G6:FEM_FR] FEM CPU <-> GPU parity exceeded 1e-10: "
+        f"m={max_cg_m_err:.3e}, u_amp={max_cg_u_amp_err:.3e}, p_abs={max_cg_p_abs_err:.3e}, "
+        f"u_zarr={max_cg_u_zarr_err:.3e}, dm_zarr={max_cg_dm_zarr_err:.3e}"
+    )
+
+    fdm_f_peak_hz = float(fdm_fr_res["f_peak_ghz"]) * 1.0e9
+    fdm_fem_f_peak_rel_diff = abs(f_peak_hz - fdm_f_peak_hz) / mason_f1_hz
+    assert fdm_fem_f_peak_rel_diff < 0.005, (
+        f"[G6:FEM_FR] FDM ({fdm_f_peak_hz/1e9:.5f} GHz) vs FEM ({f_peak_hz/1e9:.5f} GHz) peak mismatch: "
+        f"{fdm_fem_f_peak_rel_diff:.4%}"
+    )
+    fdm_peak_to_off = float(fdm_fr_res["peak_to_off_ratio"])
+    peak_to_off_rel_diff_vs_fdm = abs(peak_to_off_ratio - fdm_peak_to_off) / max(fdm_peak_to_off, 1.0e-30)
+
+    max_res_cpu = max(float(pt["max_block_residual"]) for pt in sweeps["cpu"]["points"])
+    max_res_gpu = max(float(pt["max_block_residual"]) for pt in sweeps["gpu"]["points"])
+
+    return {
+        "mason_f1_ghz": mason_f1_hz / 1.0e9,
+        "f_peak_ghz": f_peak_hz / 1.0e9,
+        "err_f_peak": err_f_peak,
+        "peak_u_amp_m": u_amps_gpu[peak_idx],
+        "peak_absorbed_power_w": p_abs_gpu[peak_idx],
+        "peak_to_off_ratio": peak_to_off_ratio,
+        "fdm_peak_to_off_ratio": fdm_peak_to_off,
+        "peak_to_off_rel_diff_vs_fdm": peak_to_off_rel_diff_vs_fdm,
+        "fdm_fem_f_peak_rel_diff": fdm_fem_f_peak_rel_diff,
+        "cpu_gpu_m_rel_err": max_cg_m_err,
+        "cpu_gpu_u_amp_rel_err": max_cg_u_amp_err,
+        "cpu_gpu_p_abs_rel_err": max_cg_p_abs_err,
+        "cpu_gpu_u_zarr_rel_err": max_cg_u_zarr_err,
+        "cpu_gpu_dm_zarr_rel_err": max_cg_dm_zarr_err,
+        "cpu_gpu_max_rel_err": max_cg_err,
+        "gpu_cudss_npivots_max": sweeps["gpu"]["cudss_npivots_max"],
+        "gpu_cudss_npivots_status": sweeps["gpu"]["cudss_npivots_status"],
+        "max_block_residual_cpu": max_res_cpu,
+        "max_block_residual_gpu": max_res_gpu,
+        "max_block_residual": max(max_res_cpu, max_res_gpu),
+        "n_parent_nodes": n_parent_nodes,
+        "lane_cpu": lanes["cpu"],
+        "lane_gpu": lanes["gpu"],
+        "receipt_cpu": receipts["cpu"],
+        "receipt_gpu": receipts["gpu"],
+        "sha_cpu": shas["cpu"],
+        "sha_gpu": shas["gpu"],
+    }
+
+
 def run_g6(work_dir: Path) -> dict[str, Any]:
     cases: list[dict[str, Any]] = []
     archives: dict[str, str] = {}
@@ -980,6 +1448,81 @@ def run_g6(work_dir: Path) -> dict[str, Any]:
     print(
         f"  PASS Coupled HBAR FR ({fr_res['lane_cpu']} + {fr_res['lane_gpu']}): f_peak={fr_res['f_peak_ghz']:.4f} vs Mason {fr_res['mason_f1_ghz']:.4f} GHz "
         f"(err={fr_res['err_f_peak']*100:.3f}%, peak/off={fr_res['peak_to_off_ratio']:.1f}x, CPU<->GPU={max(fr_res['cpu_gpu_m_rel_err'], fr_res['cpu_gpu_u_rel_err']):.2e}, NPIVOTS={fr_res['gpu_cudss_npivots_total']})"
+    )
+
+    # (b5) Real coupled FrequencyResponse active FMR-pumped HBAR sweep (FEM CPU oneMKL PARDISO mtype=13 & FEM GPU cuDSS CUDSS_C_64F)
+    print("[G6] Part (b5): Coupled FrequencyResponse active FMR-pumped YIG/GGG HBAR sweep (FEM CPU MKL PARDISO mtype=13 & FEM GPU cuDSS CUDSS_C_64F)...")
+    fem_fr_res = _run_active_hbar_coupled_frequency_response_fem(work_dir, mason_f1_hz, fr_res)
+    archives["g6_hbar_coupled_fr_fem_cpu"] = fem_fr_res["sha_cpu"]
+    archives["g6_hbar_coupled_fr_fem_gpu"] = fem_fr_res["sha_gpu"]
+    cases.append(
+        {
+            "case_id": "g6_active_hbar_coupled_frequency_response_fem_cpu_and_gpu",
+            "geometry": "Conformal 6-tet Kuhn periodic Tet4 YIG(100nm) / GGG(1500nm) HBAR bilayer (dx=dy=dz=25nm, 585 nodes, 1536 tets)",
+            "boundary_conditions": "z-/z+ traction_free, periodic x/y (px/py), pure magnetic RF excitation h_rf=100 A/m across Mason f1",
+            "si_parameters": {
+                "t_yig_nm": 100.0,
+                "t_ggg_nm": 1500.0,
+                "mason_f1_GHz": fem_fr_res["mason_f1_ghz"],
+                "eta_m_per_s": 2.0e7,
+                "n_parent_nodes": fem_fr_res["n_parent_nodes"],
+            },
+            "observable_definition": "FEM coupled 3-block Schur harmonic balance resonant peak f_peak vs Mason root f1 (<0.5%), oneMKL PARDISO mtype=13 <-> cuDSS CUDSS_C_64F parity (<1e-10 incl. Zarr u_complex & delta_m_complex), unscaled SI block residuals (<=1e-8), and FDM <-> FEM cross-check",
+            "reference_oracle": {
+                "mason_f1_GHz": fem_fr_res["mason_f1_ghz"],
+                "cpu_gpu_rel_bound": 1.0e-10,
+                "max_block_residual": 1.0e-8,
+                "cudss_npivots_max": 0,
+            },
+            "measured_value": {
+                "f_peak_GHz": fem_fr_res["f_peak_ghz"],
+                "peak_u_amp_m": fem_fr_res["peak_u_amp_m"],
+                "peak_absorbed_power_w": fem_fr_res["peak_absorbed_power_w"],
+                "peak_to_off_ratio": fem_fr_res["peak_to_off_ratio"],
+                "fdm_peak_to_off_ratio": fem_fr_res["fdm_peak_to_off_ratio"],
+                "peak_to_off_rel_diff_vs_fdm": fem_fr_res["peak_to_off_rel_diff_vs_fdm"],
+                "fdm_fem_f_peak_rel_diff": fem_fr_res["fdm_fem_f_peak_rel_diff"],
+                "cpu_gpu_m_rel_err": fem_fr_res["cpu_gpu_m_rel_err"],
+                "cpu_gpu_u_amp_rel_err": fem_fr_res["cpu_gpu_u_amp_rel_err"],
+                "cpu_gpu_p_abs_rel_err": fem_fr_res["cpu_gpu_p_abs_rel_err"],
+                "cpu_gpu_u_zarr_rel_err": fem_fr_res["cpu_gpu_u_zarr_rel_err"],
+                "cpu_gpu_dm_zarr_rel_err": fem_fr_res["cpu_gpu_dm_zarr_rel_err"],
+                "gpu_cudss_npivots_max": fem_fr_res["gpu_cudss_npivots_max"],
+                "max_block_residual_cpu": fem_fr_res["max_block_residual_cpu"],
+                "max_block_residual_gpu": fem_fr_res["max_block_residual_gpu"],
+            },
+            "error_norm": {
+                "rel_err_f_peak": fem_fr_res["err_f_peak"],
+                "cpu_gpu_max_rel_err": fem_fr_res["cpu_gpu_max_rel_err"],
+                "max_block_residual": fem_fr_res["max_block_residual"],
+                "fdm_fem_f_peak_rel_diff": fem_fr_res["fdm_fem_f_peak_rel_diff"],
+            },
+            "tolerance": {
+                "rel_err_f_peak": 0.005,
+                "cpu_gpu_rel_err": 1.0e-10,
+                "max_block_residual": 1.0e-8,
+                "cudss_npivots_max": 0,
+            },
+            "passed": True,
+            "resolved_execution_lane": f"{fem_fr_res['lane_cpu']} + {fem_fr_res['lane_gpu']}",
+            "execution_receipt": {
+                "cpu_solver": "oneMKL PARDISO mtype=13",
+                "gpu_solver": "cuDSS CUDSS_C_64F",
+                "cpu_receipt": fem_fr_res["receipt_cpu"],
+                "gpu_receipt": fem_fr_res["receipt_gpu"],
+                "cudss_npivots_max": fem_fr_res["gpu_cudss_npivots_max"],
+                "cudss_npivots_status": fem_fr_res["gpu_cudss_npivots_status"],
+                "max_block_residual": fem_fr_res["max_block_residual"],
+            },
+            "zarr_archive_sha256": fem_fr_res["sha_gpu"],
+        }
+    )
+    print(
+        f"  PASS Coupled HBAR FR FEM ({fem_fr_res['lane_cpu']} + {fem_fr_res['lane_gpu']}): "
+        f"f_peak={fem_fr_res['f_peak_ghz']:.4f} vs Mason {fem_fr_res['mason_f1_ghz']:.4f} GHz "
+        f"(err={fem_fr_res['err_f_peak']*100:.3f}%, peak/off={fem_fr_res['peak_to_off_ratio']:.1f}x, "
+        f"CPU<->GPU={fem_fr_res['cpu_gpu_max_rel_err']:.2e}, max_res={fem_fr_res['max_block_residual']:.2e}, "
+        f"NPIVOTS={fem_fr_res['gpu_cudss_npivots_max']})"
     )
 
     return {
