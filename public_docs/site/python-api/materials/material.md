@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-04
+reviewed_revision: bb3c72e2e336f02e1bdc5334c7e4a231dec226ed
 ---
 
 # Magnetic material
@@ -14,14 +14,19 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-materials-material-problem-statement)=
 ## Problem statement
 
-`Material` is the typed source of magnetic constitutive coefficients.
+`Material` is the typed source of pure ferromagnetic (`material_class == "ferromagnet"`)
+constitutive coefficients.
 
 This page covers the Python authoring contract: construction validates required positive magnetic
 constants, optional uniaxial/cubic anisotropy and DMI coefficients, and mesh-aligned spatial
 compatibility arrays in Python, while `to_ir()` emits the canonical `ProblemIR` material record
 with lowercase field keys (`saturation_magnetisation`, `exchange_stiffness`, `damping`, `ms_field`,
 `a_field`, `alpha_field`, `ku_field`, `ku2_field`, `kc1_field`, `kc2_field`, `kc3_field`,
-`dind_field`, `dbulk_field`).
+`dind_field`, `dbulk_field`) and `to_catalog_properties()` exports the magnetic properties record
+compatible with the shared Material Library (`material_class="ferromagnet"`). For coupled
+magnetoelastic materials see {doc}`magnetostriction-laws`; for non-magnetic elastic solids see
+{doc}`elastic-materials`; for the verified 10-material built-in SI catalog (`fm.materials`) see
+{doc}`index`.
 
 (python-api-materials-material-governing-equations)=
 ## Governing equations
@@ -57,7 +62,12 @@ vector axes, or invalid field overrides fail closed at construction.
 
 ### Constructor and `MagnetHandle` direct properties
 
-- Canonical class constructor: `fm.Material(name, Ms, A, alpha, ...)`
+- Canonical class constructor: `fm.Material(name, Ms, A, alpha, ...)` (read-only property
+  `material_class == "ferromagnet"` and helper `to_catalog_properties()`).
+- Assigning via `MagnetHandle.material`: `film.material` accepts a `fm.Material`, a
+  `fm.MagnetoelasticMaterial`, or a `ferromagnet`/`magnetoelastic` `PublishedMaterialVersion` from
+  `fm.materials` (such as `fm.materials.yig.v1`). Assigning an `fm.ElasticMaterial` or an
+  `elastic_solid` catalog entry raises `TypeError` / `ValueError`.
 - Fluent `MagnetHandle` direct properties (on `film = study.geometry(...)`):
   `film.Ms`, `film.Aex`, `film.alpha` (accepts scalar, `fm.fields.*` spatial fields such as
   `alpha_field`, or `film.alpha.absorbing_boundary(...)`), `film.Ku1`, `film.Ku2`, `film.anisU`,
@@ -183,17 +193,22 @@ include `test_material_constructor_and_field_overrides_round_trip`,
 (python-api-materials-material-limitations)=
 ## Limitations and Control Room
 
-- **Supported scalar material editing in Control Room:** `Model Explorer -> Objects -> <object> -> Material`
-  renders `ObjectMaterialSpec`
-  (`apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx`) and
-  absorbing-boundary controls for supported scalar magnetic constants and ABL layers, while
+- **Supported interactive material authoring in Control Room:** `Model Explorer -> Objects -> <object> -> Material`
+  renders `ObjectMaterialInspectorPanel`
+  (`apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx`)
+  and `MaterialLibraryDialog` (`apps/control-room/src/kernel/layout/MaterialLibraryDialog.tsx`)
+  across all three material classes (`ferromagnet`, `magnetoelastic`, and `elastic_solid`),
+  including the 10 verified built-in SI materials, live Born positive-definiteness validation,
+  isotropic/cubic/hexagonal/trigonal-`3m` elastic constants, cubic/isotropic/hexagonal
+  magnetostriction laws, opt-in material physics activation, and absorbing-boundary controls.
   `RegionsRootSpec` / `RegionMagneticParametersSpec`
   (`apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMagneticParametersSpec.tsx`)
   override scalar magnetic parameters per labeled region.
-- **Python-only surfaces:** Mesh-aligned compatibility `*_field` arrays, analytical spatial
-  parameter fields, elastic/magnetoelastic tensors, and parameters without a named UI field remain
-  `Python-only`; see {doc}`/frontend/inspectors/objects-and-materials` and
-  {doc}`/frontend/capability-register`.
+- **Python-only surfaces:** Mesh-aligned compatibility `*_field` arrays, analytical/callable
+  spatial parameter fields, higher-symmetry-less elastic tensors (`tetragonal_4mmm`,
+  `orthorhombic`, `anisotropic` 21-entry `voigt_21`, crystal orientations, Kelvin–Voigt/Rayleigh
+  damping), and parameters without a named UI field remain `Python-only`; see
+  {doc}`/frontend/inspectors/objects-and-materials` and {doc}`/frontend/capability-register`.
 
 ```{image} /_static/images/ui/inspector-material-and-regions.png
 :alt: Control Room Object Regions inspector showing Pinning Annulus and Skyrmion Core regions on obj_yig_film for scoped material overrides
@@ -211,4 +226,4 @@ include `test_material_constructor_and_field_overrides_round_trip`,
 
 | Source path | Symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/structure.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/structure.py#L16) | [`class Material`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/structure.py#L16) | public constructor, validation, and lowercase IR lowering |
+| [`packages/fullmag-py/src/fullmag/model/structure.py`](https://github.com/MateuszZelent/fullmag/blob/bb3c72e2e336f02e1bdc5334c7e4a231dec226ed/packages/fullmag-py/src/fullmag/model/structure.py#L20) | [`class Material`](https://github.com/MateuszZelent/fullmag/blob/bb3c72e2e336f02e1bdc5334c7e4a231dec226ed/packages/fullmag-py/src/fullmag/model/structure.py#L20) | public `ferromagnet` constructor, validation, catalog export, and lowercase IR lowering |
