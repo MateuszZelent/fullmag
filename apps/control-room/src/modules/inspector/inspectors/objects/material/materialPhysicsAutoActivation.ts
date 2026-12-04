@@ -408,7 +408,20 @@ export async function commitObjectMaterialDraft({
         draft.c13 !== prev.c13 ||
         draft.c33 !== prev.c33 ||
         draft.c14 !== prev.c14 ||
-        draft.mechanicalDampingEta !== prev.mechanicalDampingEta));
+        draft.c22 !== prev.c22 ||
+        draft.c23 !== prev.c23 ||
+        draft.c55 !== prev.c55 ||
+        draft.c66 !== prev.c66 ||
+        JSON.stringify(draft.voigt21Pa) !== JSON.stringify(prev.voigt21Pa) ||
+        JSON.stringify(draft.crystalRotationSo3) !== JSON.stringify(prev.crystalRotationSo3) ||
+        draft.mechanicalDampingKind !== prev.mechanicalDampingKind ||
+        draft.mechanicalDampingEta !== prev.mechanicalDampingEta ||
+        draft.kelvinVoigtMode !== prev.kelvinVoigtMode ||
+        draft.kelvinVoigtFqL !== prev.kelvinVoigtFqL ||
+        draft.kelvinVoigtFqT !== prev.kelvinVoigtFqT ||
+        JSON.stringify(draft.kelvinVoigtPaS) !== JSON.stringify(prev.kelvinVoigtPaS) ||
+        draft.rayleighAlphaR !== prev.rayleighAlphaR ||
+        draft.rayleighBetaR !== prev.rayleighBetaR));
 
   const magnetoelasticParamsChanged =
     effectiveMagnetoelasticActive !== prevMagnetoelasticActive ||

@@ -617,6 +617,7 @@ fn expand_k_sampling(k_sampling: Option<&KSamplingIR>) -> Vec<[f64; 3]> {
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn build_fem_plan_from_frequency_response(
     plan: &FemFrequencyResponsePlanIR,
+    mech: &FemMechanicalPlanIR,
     use_gpu: bool,
 ) -> FemPlanIR {
     FemPlanIR {
@@ -689,7 +690,7 @@ fn build_fem_plan_from_frequency_response(
         oersted_time_dep_t_on: 0.0,
         oersted_time_dep_t_off: 0.0,
         magnetoelastic: None,
-        mechanics: None,
+        mechanics: Some(mech.clone()),
         demag_solver_policy: plan.demag_solver_policy.clone(),
         thermal_seed_config: None,
         oersted_realization: None,
@@ -700,7 +701,11 @@ fn build_fem_plan_from_frequency_response(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn build_fem_plan_from_eigen(plan: &FemEigenPlanIR, use_gpu: bool) -> FemPlanIR {
+fn build_fem_plan_from_eigen(
+    plan: &FemEigenPlanIR,
+    mech: &FemMechanicalPlanIR,
+    use_gpu: bool,
+) -> FemPlanIR {
     FemPlanIR {
         gpu_bb_preconditioner: None,
         mesh_name: plan.mesh_name.clone(),
@@ -771,7 +776,7 @@ fn build_fem_plan_from_eigen(plan: &FemEigenPlanIR, use_gpu: bool) -> FemPlanIR 
         oersted_time_dep_t_on: 0.0,
         oersted_time_dep_t_off: 0.0,
         magnetoelastic: None,
-        mechanics: None,
+        mechanics: Some(mech.clone()),
         demag_solver_policy: None,
         thermal_seed_config: None,
         oersted_realization: None,
@@ -867,6 +872,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     outputs: &[fullmag_ir::OutputIR],
     write_u_complex: bool,
     susceptibility: bool,
+    resolved_use_gpu: Option<bool>,
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
@@ -917,7 +923,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex, write_strain, write_stress, susceptibility);
+        let _ = (mech, u0_nodal, resolved_use_gpu, output_dir, periodic_axis_mask, write_u_complex, write_strain, write_stress, susceptibility);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -935,18 +941,23 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 ),
             });
         }
-        let use_gpu = matches!(
-            plan.requested_device,
-            fullmag_ir::ExecutionDevice::Gpu
-        );
-        let mut fem_plan = build_fem_plan_from_frequency_response(plan, use_gpu);
+        let use_gpu = resolved_use_gpu.unwrap_or_else(|| {
+            matches!(plan.requested_device, fullmag_ir::ExecutionDevice::Gpu)
+        });
+        let mut fem_plan = build_fem_plan_from_frequency_response(plan, mech, use_gpu);
         let (include_damping, mech_effective) = apply_independent_sector_damping_policies(
             plan.damping_policy,
             plan.mechanical_damping_policy,
             &mut fem_plan,
             mech,
         );
-        let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
+        fem_plan.mechanics = Some(mech_effective.clone());
+        let backend = crate::native_fem::NativeFemBackend::create_for_coupled_spectral(&fem_plan)?;
+        let device_name = backend
+            .device_info()
+            .ok()
+            .map(|info| info.name)
+            .filter(|name| !name.trim().is_empty());
 
         let m0_soa = if plan.equilibrium_magnetization.is_empty() {
             vec![0.0_f64; 3 * n_parent]
@@ -1203,6 +1214,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             "schema_version": "magnetic_response_sweep.v1",
             "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
+            "used_gpu": use_gpu,
             "cudss_npivots_max": resp.measured_cudss_pivots,
             "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
@@ -1232,6 +1244,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             "complete": true,
             "interrupted": false,
             "backend_engine_id": engine_id,
+            "used_gpu": use_gpu,
             "cudss_npivots_max": resp.measured_cudss_pivots,
             "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
@@ -1306,6 +1319,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             auxiliary_artifacts: Vec::new(),
             provenance: ExecutionProvenance {
                 execution_engine: engine_id.to_string(),
+                device_name,
                 precision: "double".to_string(),
                 mfem_version: build_info.as_ref().map(|b| b.mfem_version.clone()),
                 hypre_version: build_info.as_ref().map(|b| b.hypre_version.clone()),
@@ -1381,14 +1395,20 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     {
-        let mut fem_plan = build_fem_plan_from_eigen(plan, use_gpu);
+        let mut fem_plan = build_fem_plan_from_eigen(plan, mech, use_gpu);
         let (include_damping, mech_effective) = apply_independent_sector_damping_policies(
             plan.damping_policy,
             plan.mechanical_damping_policy,
             &mut fem_plan,
             mech,
         );
-        let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
+        fem_plan.mechanics = Some(mech_effective.clone());
+        let backend = crate::native_fem::NativeFemBackend::create_for_coupled_spectral(&fem_plan)?;
+        let device_name = backend
+            .device_info()
+            .ok()
+            .map(|info| info.name)
+            .filter(|name| !name.trim().is_empty());
 
         let m0_soa = if plan.equilibrium_magnetization.is_empty() {
             vec![0.0_f64; 3 * n_parent]
@@ -1667,6 +1687,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             auxiliary_artifacts: aux_artifacts,
             provenance: ExecutionProvenance {
                 execution_engine: engine_id.to_string(),
+                device_name,
                 precision: "double".to_string(),
                 mfem_version: build_info.as_ref().map(|b| b.mfem_version.clone()),
                 hypre_version: build_info.as_ref().map(|b| b.hypre_version.clone()),

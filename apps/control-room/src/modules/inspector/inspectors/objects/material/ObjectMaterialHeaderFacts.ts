@@ -1,6 +1,8 @@
 import type { MaterialClass, SceneResource } from "@/kernel/api/apiTypes";
 import {
+  analyzeCrystalRotationSo3,
   ELASTIC_SYMMETRY_LABELS,
+  formatMechanicalDampingSummary,
   resolveMaterialClass,
 } from "@/shared/domain/material/materialLibrary";
 import {
@@ -20,6 +22,7 @@ import {
   classifyUniaxialAnisotropyRegime,
   computeExchangeLengthMeters,
   computeLongitudinalWaveSpeedMetersPerSec,
+  draftToMaterialMechanicalDamping,
   type RevisionConflictState,
   type UnifiedObjectMaterialDraft,
 } from "./materialShared";
@@ -78,9 +81,20 @@ export function buildMaterialHeaderFacts(
 ): readonly InspectorFact[] {
   if (draft.isElasticSolidBody) {
     const primaryModulusPa =
-      draft.elasticSymmetry === "isotropic" ? draft.youngsModulusPa : draft.c11;
+      draft.elasticSymmetry === "isotropic"
+        ? draft.youngsModulusPa
+        : draft.elasticSymmetry === "anisotropic"
+          ? (draft.voigt21Pa?.[0] ?? Number.NaN)
+          : draft.c11;
     const vL = computeLongitudinalWaveSpeedMetersPerSec(draft);
-    return [
+    const hasCustomRotation =
+      draft.crystalRotationSo3 != null &&
+      !analyzeCrystalRotationSo3(draft.crystalRotationSo3).isIdentity;
+    const activeDamping = draftToMaterialMechanicalDamping(draft);
+    const hasActiveDamping =
+      activeDamping.kind !== "none" &&
+      !(activeDamping.kind === "mass_proportional" && activeDamping.eta_m_per_s <= 0);
+    const facts: InspectorFact[] = [
       {
         id: "density",
         label: "Density \u03c1",
@@ -96,7 +110,12 @@ export function buildMaterialHeaderFacts(
       },
       {
         id: "stiffness",
-        label: draft.elasticSymmetry === "isotropic" ? "Young's E" : "Stiffness C\u2081\u2081",
+        label:
+          draft.elasticSymmetry === "isotropic"
+            ? "Young's E"
+            : draft.elasticSymmetry === "anisotropic"
+              ? "C\u2081\u2081 (Voigt)"
+              : "Stiffness C\u2081\u2081",
         value:
           Number.isFinite(primaryModulusPa) && primaryModulusPa > 0
             ? `${Number((primaryModulusPa / 1e9).toPrecision(4))} GPa`
@@ -109,6 +128,22 @@ export function buildMaterialHeaderFacts(
         tone: "info",
       },
     ];
+    if (hasCustomRotation) {
+      facts.push({
+        id: "orientation",
+        label: "Orientation",
+        value: "Rotated SO(3)",
+        tone: "info",
+      });
+    }
+    if (hasActiveDamping) {
+      facts.push({
+        id: "damping",
+        label: "Damping",
+        value: formatMechanicalDampingSummary(activeDamping),
+      });
+    }
+    return facts;
   }
 
   const lex =

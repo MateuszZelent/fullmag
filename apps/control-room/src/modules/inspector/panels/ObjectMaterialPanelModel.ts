@@ -12,11 +12,13 @@ import type {
 
 import { authoringWriteOptions } from "@/kernel/authoring/authoringHistoryMutation";
 import {
+  cloneMaterialProperties,
   copyMaterialSource,
   materialCatalogSelectionSnapshot,
   materialClassPropertiesFromDraft,
   materialClassPropertiesToDraft,
   materialPropertiesFromDraft,
+  normalizeElasticSymmetry,
   resolveMaterialClass,
   type MaterialCatalogSelection,
 } from "@/shared/domain/material/materialLibrary";
@@ -168,7 +170,7 @@ export function materialAssetFromLibraryEntry(entry: MaterialCatalogSelection): 
     materialId: `mat:${crypto.randomUUID()}`,
     ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name,
-    properties: { ...source.properties },
+    properties: cloneMaterialProperties(source.properties),
     references: (source.references ?? []).map((reference) => ({ ...reference })),
     source,
   };
@@ -180,7 +182,7 @@ export function independentMaterialAsset(material: MaterialResource): MaterialAs
     materialId: `mat:${crypto.randomUUID()}`,
     ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name: `${material.name} copy`,
-    properties: { ...material.properties },
+    properties: cloneMaterialProperties(material.properties),
     references: (material.references ?? []).map((reference) => ({ ...reference })),
     source: copySource(material.source),
   };
@@ -512,6 +514,10 @@ export function magneticParameterMaterialResourceFromSceneResource(
     "c13_pa",
     "c33_pa",
     "c14_pa",
+    "c22_pa",
+    "c23_pa",
+    "c55_pa",
+    "c66_pa",
     "mechanical_damping_eta_m_per_s",
     "b1_j_m3",
     "b2_j_m3",
@@ -526,15 +532,38 @@ export function magneticParameterMaterialResourceFromSceneResource(
       extendedProps[key] = val;
     }
   }
+  const normalizedSymmetry = normalizeElasticSymmetry(properties.elastic_symmetry);
+  if (normalizedSymmetry !== null) {
+    extendedProps.elastic_symmetry = normalizedSymmetry;
+  }
   if (
-    properties.elastic_symmetry === "isotropic" ||
-    properties.elastic_symmetry === "cubic" ||
-    properties.elastic_symmetry === "hexagonal" ||
-    properties.elastic_symmetry === "trigonal_3m"
+    Array.isArray(properties.voigt_21_pa) &&
+    properties.voigt_21_pa.length === 21 &&
+    properties.voigt_21_pa.every((v) => typeof v === "number" && Number.isFinite(v))
   ) {
-    extendedProps.elastic_symmetry = properties.elastic_symmetry;
-  } else if (properties.elastic_symmetry === "trigonal3m") {
-    extendedProps.elastic_symmetry = "trigonal_3m";
+    extendedProps.voigt_21_pa = [...properties.voigt_21_pa];
+  }
+  if (
+    Array.isArray(properties.crystal_rotation_so3) &&
+    properties.crystal_rotation_so3.length === 3 &&
+    properties.crystal_rotation_so3.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 3 &&
+        row.every((v) => typeof v === "number" && Number.isFinite(v)),
+    )
+  ) {
+    extendedProps.crystal_rotation_so3 = (properties.crystal_rotation_so3 as number[][]).map(
+      (row) => [...row],
+    );
+  }
+  if (
+    properties.mechanical_damping &&
+    typeof properties.mechanical_damping === "object" &&
+    !Array.isArray(properties.mechanical_damping)
+  ) {
+    extendedProps.mechanical_damping =
+      properties.mechanical_damping as MaterialPropertiesResource["mechanical_damping"];
   }
   if (
     properties.magnetoelastic_kind === "isotropic" ||

@@ -28,25 +28,33 @@ import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdenti
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import {
   ANISOTROPY_REFERENCE_LABELS,
+  ELASTIC_SYMMETRIES,
   ELASTIC_SYMMETRY_LABELS,
+  ELASTIC_SYMMETRY_OPTION_LABELS,
   MAGNETOELASTIC_KIND_LABELS,
   MATERIAL_CLASS_LABELS,
   MATERIAL_PROPERTY_FIELDS,
+  assembleVoigt6x6FromProperties,
   copyMaterialSource,
+  defaultVoigt21FromSymmetry,
   formatMaterialSourceChange,
+  formatMechanicalDampingSummary,
   hasElasticProperties,
   hasMagnetoelasticProperties,
   materialCatalogSelectionSnapshot,
   materialClassPropertiesFromDraft,
   materialClassPropertiesToDraft,
   materialSourceChanges,
+  normalizeElasticSymmetry,
   publicationRequirement,
   resolveMaterialClass,
+  resolveMaterialMechanicalDamping,
   validateElasticBornStability,
   type MaterialCatalogSelection,
   type MaterialClassFilter,
   type MaterialClassPropertyDraft,
   type MaterialSourceSnapshot,
+  type Matrix3x3,
 } from "@/shared/domain/material/materialLibrary";
 import { isElasticSolidRole, isMagneticRole } from "@/shared/domain/physics/objectMagneticModel";
 import { Badge } from "@/shared/ui/Badge";
@@ -55,6 +63,11 @@ import { Checkbox } from "@/shared/ui/Checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/shared/ui/Dialog";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { Input } from "@/shared/ui/Input";
+import {
+  CrystalOrientationEditor,
+  MechanicalDampingEditor,
+  Voigt21MatrixEditor,
+} from "@/shared/ui/material";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Textarea } from "@/shared/ui/Textarea";
 import {
@@ -157,9 +170,7 @@ function sceneProperties(material: SceneMaterialResource): MaterialPropertiesRes
       : null;
   };
   const materialClass = resolveMaterialClass(material);
-  const rawSymmetry = properties.elastic_symmetry === "trigonal3m"
-    ? "trigonal_3m"
-    : optionalString("elastic_symmetry", ["isotropic", "cubic", "hexagonal", "trigonal_3m"] as const);
+  const rawSymmetry = normalizeElasticSymmetry(properties.elastic_symmetry);
   const base: MaterialPropertiesResource = {
     Ms: optionalNumber("Ms"),
     Aex: optionalNumber("Aex"),
@@ -172,11 +183,38 @@ function sceneProperties(material: SceneMaterialResource): MaterialPropertiesRes
   if (rawSymmetry !== null) base.elastic_symmetry = rawSymmetry;
   for (const key of [
     "youngs_modulus_pa", "poissons_ratio", "c11_pa", "c12_pa", "c44_pa",
-    "c13_pa", "c33_pa", "c14_pa", "mechanical_damping_eta_m_per_s",
+    "c13_pa", "c33_pa", "c14_pa", "c22_pa", "c23_pa", "c55_pa", "c66_pa",
+    "mechanical_damping_eta_m_per_s",
     "b1_j_m3", "b2_j_m3", "b3_j_m3", "b4_j_m3", "lambda_s", "lambda_100", "lambda_111",
   ] as const) {
     const num = optionalNumber(key);
     if (num !== null) base[key] = num;
+  }
+  if (
+    Array.isArray(properties.voigt_21_pa) &&
+    properties.voigt_21_pa.length === 21 &&
+    properties.voigt_21_pa.every((v) => typeof v === "number" && Number.isFinite(v))
+  ) {
+    base.voigt_21_pa = [...properties.voigt_21_pa];
+  }
+  if (
+    Array.isArray(properties.crystal_rotation_so3) &&
+    properties.crystal_rotation_so3.length === 3 &&
+    properties.crystal_rotation_so3.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 3 &&
+        row.every((v) => typeof v === "number" && Number.isFinite(v)),
+    )
+  ) {
+    base.crystal_rotation_so3 = (properties.crystal_rotation_so3 as number[][]).map((row) => [...row]);
+  }
+  if (
+    properties.mechanical_damping &&
+    typeof properties.mechanical_damping === "object" &&
+    !Array.isArray(properties.mechanical_damping)
+  ) {
+    base.mechanical_damping = properties.mechanical_damping as MaterialPropertiesResource["mechanical_damping"];
   }
   const melKind = optionalString("magnetoelastic_kind", ["isotropic", "cubic", "hexagonal"] as const);
   if (melKind !== null) base.magnetoelastic_kind = melKind;
@@ -234,39 +272,63 @@ function resolveUseInModelCompatibilityReason(
   return null;
 }
 
-function liveDraftBornError(draft: EditorDraft): string | null {
-  if (draft.materialClass === "ferromagnet") return null;
+function draftElasticPropsForMath(p: MaterialClassPropertyDraft): MaterialPropertiesResource {
   const parseNum = (text: string): number | null => {
     const trimmed = text.trim();
     if (!trimmed) return null;
     const value = Number(trimmed);
     return Number.isFinite(value) ? value : null;
   };
+  return {
+    elastic_symmetry: p.elastic_symmetry,
+    youngs_modulus_pa: parseNum(p.youngs_modulus_pa),
+    poissons_ratio: parseNum(p.poissons_ratio),
+    c11_pa: parseNum(p.c11_pa),
+    c12_pa: parseNum(p.c12_pa),
+    c44_pa: parseNum(p.c44_pa),
+    c13_pa: parseNum(p.c13_pa),
+    c33_pa: parseNum(p.c33_pa),
+    c14_pa: parseNum(p.c14_pa),
+    c22_pa: parseNum(p.c22_pa),
+    c23_pa: parseNum(p.c23_pa),
+    c55_pa: parseNum(p.c55_pa),
+    c66_pa: parseNum(p.c66_pa),
+    voigt_21_pa: p.voigt_21_pa,
+  };
+}
+
+function liveDraftStiffness6x6(draft: EditorDraft): number[][] | null {
+  if (draft.materialClass === "ferromagnet") return null;
+  const assembled = assembleVoigt6x6FromProperties(draftElasticPropsForMath(draft.properties));
+  return assembled.ok ? assembled.matrix : null;
+}
+
+function liveDraftBornError(draft: EditorDraft): string | null {
+  if (draft.materialClass === "ferromagnet") return null;
   const p = draft.properties;
   const sym = p.elastic_symmetry;
+  const parsed = draftElasticPropsForMath(p);
   if (sym === "isotropic") {
-    const E = parseNum(p.youngs_modulus_pa);
-    const nu = parseNum(p.poissons_ratio);
-    if (E === null && nu === null) return null;
-    return validateElasticBornStability(sym, { youngs_modulus_pa: E, poissons_ratio: nu });
+    if (parsed.youngs_modulus_pa === null && parsed.poissons_ratio === null) return null;
+    return validateElasticBornStability(sym, parsed);
   }
-  const c11 = parseNum(p.c11_pa);
-  const c12 = parseNum(p.c12_pa);
-  const c44 = parseNum(p.c44_pa);
-  const c13 = parseNum(p.c13_pa);
-  const c33 = parseNum(p.c33_pa);
-  const c14 = parseNum(p.c14_pa);
-  if (c11 === null && c12 === null && c44 === null && c13 === null && c33 === null && c14 === null) {
-    return null;
+  if (sym === "anisotropic") {
+    return validateElasticBornStability(sym, parsed);
   }
-  return validateElasticBornStability(sym, {
-    c11_pa: c11,
-    c12_pa: c12,
-    c44_pa: c44,
-    c13_pa: c13,
-    c33_pa: c33,
-    c14_pa: c14,
-  });
+  const hasAny = [
+    parsed.c11_pa,
+    parsed.c12_pa,
+    parsed.c44_pa,
+    parsed.c13_pa,
+    parsed.c33_pa,
+    parsed.c14_pa,
+    parsed.c22_pa,
+    parsed.c23_pa,
+    parsed.c55_pa,
+    parsed.c66_pa,
+  ].some((v) => v !== null);
+  if (!hasAny) return null;
+  return validateElasticBornStability(sym, parsed);
 }
 
 function safeReferenceUrl(value: string): string | null {
@@ -911,19 +973,26 @@ function MaterialLibraryContent({
                           id={fieldId("elastic_symmetry")}
                           className="fm-material-library__select"
                           value={draft.properties.elastic_symmetry}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            const nextSym = event.target.value as MaterialElasticSymmetry;
+                            const nextVoigt =
+                              nextSym === "anisotropic"
+                                ? defaultVoigt21FromSymmetry(draftElasticPropsForMath(draft.properties))
+                                : draft.properties.voigt_21_pa;
                             updateDraft({
                               properties: {
                                 ...draft.properties,
-                                elastic_symmetry: event.target.value as MaterialElasticSymmetry,
+                                elastic_symmetry: nextSym,
+                                voigt_21_pa: nextVoigt,
                               },
-                            })
-                          }
+                            });
+                          }}
                         >
-                          <option value="isotropic">Isotropic</option>
-                          <option value="cubic">Cubic</option>
-                          <option value="hexagonal">Hexagonal</option>
-                          <option value="trigonal_3m">Trigonal 3m</option>
+                          {ELASTIC_SYMMETRIES.map((sym) => (
+                            <option key={sym} value={sym}>
+                              {ELASTIC_SYMMETRY_OPTION_LABELS[sym]}
+                            </option>
+                          ))}
                         </select>
                       </div>
                       {draft.properties.elastic_symmetry === "isotropic" ? <>
@@ -939,7 +1008,7 @@ function MaterialLibraryContent({
                             aria-invalid={feedback?.field === "poissons_ratio" || undefined}
                             onChange={(event) => updateDraft({ properties: { ...draft.properties, poissons_ratio: event.target.value } })} />
                         </div>
-                      </> : <>
+                      </> : draft.properties.elastic_symmetry === "anisotropic" ? null : <>
                         <div className="fm-material-library__field" data-invalid={feedback?.field === "c11_pa" || undefined}>
                           <label htmlFor={fieldId("c11_pa")}>C11 (Pa)</label>
                           <Input id={fieldId("c11_pa")} inputMode="decimal" value={draft.properties.c11_pa}
@@ -958,7 +1027,10 @@ function MaterialLibraryContent({
                             aria-invalid={feedback?.field === "c44_pa" || undefined}
                             onChange={(event) => updateDraft({ properties: { ...draft.properties, c44_pa: event.target.value } })} />
                         </div>
-                        {(draft.properties.elastic_symmetry === "hexagonal" || draft.properties.elastic_symmetry === "trigonal_3m") ? <>
+                        {(draft.properties.elastic_symmetry === "hexagonal" ||
+                          draft.properties.elastic_symmetry === "trigonal_3m" ||
+                          draft.properties.elastic_symmetry === "tetragonal_4mmm" ||
+                          draft.properties.elastic_symmetry === "orthorhombic") ? <>
                           <div className="fm-material-library__field" data-invalid={feedback?.field === "c13_pa" || undefined}>
                             <label htmlFor={fieldId("c13_pa")}>C13 (Pa)</label>
                             <Input id={fieldId("c13_pa")} inputMode="decimal" value={draft.properties.c13_pa}
@@ -980,14 +1052,72 @@ function MaterialLibraryContent({
                               onChange={(event) => updateDraft({ properties: { ...draft.properties, c14_pa: event.target.value } })} />
                           </div>
                         ) : null}
+                        {(draft.properties.elastic_symmetry === "tetragonal_4mmm" ||
+                          draft.properties.elastic_symmetry === "orthorhombic") ? (
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c66_pa" || undefined}>
+                            <label htmlFor={fieldId("c66_pa")}>C66 (Pa)</label>
+                            <Input id={fieldId("c66_pa")} inputMode="decimal" value={draft.properties.c66_pa}
+                              aria-invalid={feedback?.field === "c66_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c66_pa: event.target.value } })} />
+                          </div>
+                        ) : null}
+                        {draft.properties.elastic_symmetry === "orthorhombic" ? <>
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c22_pa" || undefined}>
+                            <label htmlFor={fieldId("c22_pa")}>C22 (Pa)</label>
+                            <Input id={fieldId("c22_pa")} inputMode="decimal" value={draft.properties.c22_pa}
+                              aria-invalid={feedback?.field === "c22_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c22_pa: event.target.value } })} />
+                          </div>
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c23_pa" || undefined}>
+                            <label htmlFor={fieldId("c23_pa")}>C23 (Pa)</label>
+                            <Input id={fieldId("c23_pa")} inputMode="decimal" value={draft.properties.c23_pa}
+                              aria-invalid={feedback?.field === "c23_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c23_pa: event.target.value } })} />
+                          </div>
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c55_pa" || undefined}>
+                            <label htmlFor={fieldId("c55_pa")}>C55 (Pa)</label>
+                            <Input id={fieldId("c55_pa")} inputMode="decimal" value={draft.properties.c55_pa}
+                              aria-invalid={feedback?.field === "c55_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c55_pa: event.target.value } })} />
+                          </div>
+                        </> : null}
                       </>}
-                      <div className="fm-material-library__field" data-invalid={feedback?.field === "mechanical_damping_eta_m_per_s" || undefined}>
-                        <label htmlFor={fieldId("mechanical_damping_eta_m_per_s")}>Mechanical damping η (s⁻¹)</label>
-                        <Input id={fieldId("mechanical_damping_eta_m_per_s")} inputMode="decimal" value={draft.properties.mechanical_damping_eta_m_per_s}
-                          aria-invalid={feedback?.field === "mechanical_damping_eta_m_per_s" || undefined}
-                          onChange={(event) => updateDraft({ properties: { ...draft.properties, mechanical_damping_eta_m_per_s: event.target.value } })} />
-                      </div>
                     </div>
+                    {draft.properties.elastic_symmetry === "anisotropic" ? (
+                      <Voigt21MatrixEditor
+                        mode="stiffness"
+                        value={draft.properties.voigt_21_pa}
+                        onChange={(next) =>
+                          updateDraft({
+                            properties: { ...draft.properties, voigt_21_pa: next },
+                          })
+                        }
+                      />
+                    ) : null}
+                    <CrystalOrientationEditor
+                      value={draft.properties.crystal_rotation_so3}
+                      onChange={(next) =>
+                        updateDraft({
+                          properties: { ...draft.properties, crystal_rotation_so3: next },
+                        })
+                      }
+                    />
+                    <MechanicalDampingEditor
+                      stiffness6x6={liveDraftStiffness6x6(draft)}
+                      value={draft.properties.mechanical_damping}
+                      onChange={(next) =>
+                        updateDraft({
+                          properties: {
+                            ...draft.properties,
+                            mechanical_damping: next,
+                            mechanical_damping_eta_m_per_s:
+                              next.kind === "mass_proportional" && next.eta_m_per_s > 0
+                                ? String(next.eta_m_per_s)
+                                : "",
+                          },
+                        })
+                      }
+                    />
                     {draftBornError ? (
                       <p className="fm-material-library__callout" data-born-status="invalid" role="status">
                         {draftBornError}
@@ -1285,8 +1415,31 @@ function MaterialProperties({
   // Strictly gated on magnetoelastic class (or explicit magnetoelastic constants) so
   // pure ferromagnet views never display J/m³ magnetoelastic units.
   const showMagnetoelastic = materialClass === "magnetoelastic" || hasMagnetoelasticProperties(properties);
-  const symmetry = properties.elastic_symmetry;
+  const symmetry = normalizeElasticSymmetry(properties.elastic_symmetry);
   const melKind = properties.magnetoelastic_kind;
+  const resolvedDamping = resolveMaterialMechanicalDamping(properties);
+  const crystalRotation: Matrix3x3 | null =
+    Array.isArray(properties.crystal_rotation_so3) &&
+    properties.crystal_rotation_so3.length === 3 &&
+    properties.crystal_rotation_so3.every((row) => Array.isArray(row) && row.length === 3)
+      ? [
+          [
+            properties.crystal_rotation_so3[0]![0]!,
+            properties.crystal_rotation_so3[0]![1]!,
+            properties.crystal_rotation_so3[0]![2]!,
+          ],
+          [
+            properties.crystal_rotation_so3[1]![0]!,
+            properties.crystal_rotation_so3[1]![1]!,
+            properties.crystal_rotation_so3[1]![2]!,
+          ],
+          [
+            properties.crystal_rotation_so3[2]![0]!,
+            properties.crystal_rotation_so3[2]![1]!,
+            properties.crystal_rotation_so3[2]![2]!,
+          ],
+        ]
+      : null;
 
   return (
     <>
@@ -1323,7 +1476,7 @@ function MaterialProperties({
                 <dt>ν <span>(1)</span></dt>
                 <dd>{properties.poissons_ratio == null ? <span className="fm-material-library__missing">Not set</span> : String(properties.poissons_ratio)}</dd>
               </div>
-            </> : <>
+            </> : symmetry === "anisotropic" ? null : <>
               <div>
                 <dt>C₁₁ <span>(GPa)</span></dt>
                 <dd>{formatGpa(properties.c11_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
@@ -1336,7 +1489,7 @@ function MaterialProperties({
                 <dt>C₄₄ <span>(GPa)</span></dt>
                 <dd>{formatGpa(properties.c44_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
               </div>
-              {(symmetry === "hexagonal" || symmetry === "trigonal_3m") ? <>
+              {(symmetry === "hexagonal" || symmetry === "trigonal_3m" || symmetry === "tetragonal_4mmm" || symmetry === "orthorhombic") ? <>
                 <div>
                   <dt>C₁₃ <span>(GPa)</span></dt>
                   <dd>{formatGpa(properties.c13_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
@@ -1352,14 +1505,65 @@ function MaterialProperties({
                   <dd>{formatGpa(properties.c14_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
                 </div>
               ) : null}
+              {(symmetry === "tetragonal_4mmm" || symmetry === "orthorhombic") ? (
+                <div>
+                  <dt>C₆₆ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c66_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              ) : null}
+              {symmetry === "orthorhombic" ? <>
+                <div>
+                  <dt>C₂₂ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c22_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+                <div>
+                  <dt>C₂₃ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c23_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+                <div>
+                  <dt>C₅₅ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c55_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              </> : null}
             </>}
-            {properties.mechanical_damping_eta_m_per_s != null ? (
+            {resolvedDamping.kind !== "none" || properties.mechanical_damping != null || properties.mechanical_damping_eta_m_per_s != null ? (
               <div>
-                <dt>η_mech <span>(s⁻¹)</span></dt>
-                <dd>{String(properties.mechanical_damping_eta_m_per_s)}</dd>
+                <dt>Mechanical damping</dt>
+                <dd>{formatMechanicalDampingSummary(properties)}</dd>
               </div>
             ) : null}
           </dl>
+          {symmetry === "anisotropic" && Array.isArray(properties.voigt_21_pa) ? (
+            <Voigt21MatrixEditor
+              mode="stiffness"
+              readOnly
+              value={properties.voigt_21_pa}
+              onChange={() => {}}
+            />
+          ) : null}
+          {crystalRotation ? (
+            <CrystalOrientationEditor
+              readOnly
+              value={crystalRotation}
+              onChange={() => {}}
+            />
+          ) : null}
+          {resolvedDamping.kind === "kelvin_voigt" && Array.isArray(resolvedDamping.viscosity_voigt_pa_s) ? (
+            <Voigt21MatrixEditor
+              mode="viscosity"
+              readOnly
+              value={resolvedDamping.viscosity_voigt_pa_s}
+              onChange={() => {}}
+            />
+          ) : null}
+          {resolvedDamping.kind === "combined" ? (
+            <Voigt21MatrixEditor
+              mode="viscosity"
+              readOnly
+              value={resolvedDamping.viscosity_voigt_pa_s}
+              onChange={() => {}}
+            />
+          ) : null}
         </section>
       ) : null}
       {showMagnetoelastic ? (

@@ -662,16 +662,40 @@ bool read_cudss_pivot_count(cudssHandle_t handle, cudssData_t data, bool hermiti
                             int32_t &count, std::string &error) {
     size_t written = 0;
     count = -1;
-    const auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count, sizeof(count), &written);
+    int32_t count32 = -1;
+    auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count32, sizeof(count32), &written);
+    int64_t raw_count = -1;
+    if (status == CUDSS_STATUS_SUCCESS) {
+        if (written != sizeof(count32) || count32 < 0) {
+            error = "cuDSS returned invalid int32 NPIVOTS diagnostic (written=" +
+                    std::to_string(written) + ", count=" + std::to_string(count32) + ")";
+            return false;
+        }
+        raw_count = static_cast<int64_t>(count32);
+    } else if (status == CUDSS_STATUS_INVALID_VALUE) {
+        int64_t count64 = -1;
+        written = 0;
+        status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count64, sizeof(count64), &written);
+        if (status == CUDSS_STATUS_SUCCESS) {
+            if (written != sizeof(count64) || count64 < 0) {
+                error = "cuDSS returned invalid int64 NPIVOTS diagnostic (written=" +
+                        std::to_string(written) + ", count=" + std::to_string(count64) + ")";
+                return false;
+            }
+            raw_count = count64;
+        }
+    }
     if (status == CUDSS_STATUS_NOT_SUPPORTED && !hermitian) {
         count = -1;
         return true;
     }
-    if (status != CUDSS_STATUS_SUCCESS || written != sizeof(count) || count < 0) {
+    if (status != CUDSS_STATUS_SUCCESS || raw_count < 0) {
         error = "cuDSS failed to return a complete NPIVOTS diagnostic (status=" +
                 std::to_string(static_cast<int>(status)) + ")";
         return false;
     }
+    const int64_t max_i32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    count = static_cast<int32_t>(std::min(raw_count, max_i32));
     return true;
 }
 

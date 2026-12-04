@@ -5,6 +5,6 @@ pub use fullmag_workspace::material_catalog::{
     MaterialAnisotropyReference, MaterialClass, MaterialElasticSymmetry,
     MaterialLibraryEntryResource, MaterialLibraryError, MaterialLibraryMutationResource,
     MaterialLibraryResource, MaterialLibraryStore, MaterialLibraryWriteRequest,
-    MaterialMagnetoelasticKind, MaterialVersionMutationResource, MaterialVersionPublishRequest,
-    MaterialVersionUpdateRequest, PublishedMaterialVersion,
+    MaterialMagnetoelasticKind, MaterialMechanicalDamping, MaterialVersionMutationResource,
+    MaterialVersionPublishRequest, MaterialVersionUpdateRequest, PublishedMaterialVersion,
 };

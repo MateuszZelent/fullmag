@@ -33,6 +33,14 @@ The November 2026 documentation synchronization updated the getting-started, arc
 The December 2026 magnetoelastic & material-classes update documented the v2 bidirectional magnetoelastic physics and solver qualification (**PR #631**, **PR #636** — `G1`–`G8` 91/91, 4-rank MPI `G8`, and pure-phonon `elastic_only` 6/6 on RTX 4080 SUPER) alongside first-class `ferromagnet`, `magnetoelastic`, and `elastic_solid` material classes, the verified 10-material SI catalog (`fm.materials`), `fm.MagnetoelasticMaterial`, upgraded v1+v2 `fm.ElasticMaterial`, `fm.NonMagneticSolid`, Control Room Material Library & elastic solid authoring, and physics-grouped viewport defaults (**PR #639**).
 ```
 
+```{versionchanged} development
+Control Room (`MaterialLibraryDialog` and `ObjectMaterialInspectorPanel`), OpenAPI v2, the SQLite v2 Material Library, and Python catalog round-trip (`to_catalog_properties` / `from_catalog_properties`) now support all seven elastic crystal symmetries (`isotropic`, `cubic`, `hexagonal`, `trigonal_3m`, `tetragonal_4mmm`, `orthorhombic`, and 21-constant `anisotropic` `voigt_21` via `Voigt21MatrixEditor`), $SO(3)$ crystal orientations (`crystal_rotation_so3` via `CrystalOrientationEditor` with Miller-index `(x, z)` construction and live orthogonality/determinant checks), and all five v2 mechanical damping models (`none`, `mass_proportional`, `kelvin_voigt` direct Voigt-21 or Akhiezer `from_fQ`, `rayleigh` with `from_Q_window`, and `combined` via `MechanicalDampingEditor`), backed by exact $6\times 6$ FP64 Cholesky Born positive-definiteness and cyclic Jacobi viscosity PSD validation across Rust, Python, and TypeScript.
+```
+
+```{versionchanged} development
+The v2.1 coupled FEM HBAR `FrequencyResponse` qualification closed the remaining `G6` FEM CPU (`oneMKL PARDISO mtype=13`) and FEM GPU (`cuDSS CUDSS_C_64F`) cells on RTX 4080 SUPER (`f_peak = 1.1343 GHz` vs Mason `0.000%`, `28.1×` peak/off-resonance, CPU↔GPU `3.40e-11`, `max_block_residual = 2.98e-13`, `NPIVOTS = 0`; Gate `G6` 7/7 and Task 13 6/6 PASS).
+```
+
 FullMag exposes two complementary change records:
 
 1. **Documentation history** below is generated from the repository's first-parent Git history and
