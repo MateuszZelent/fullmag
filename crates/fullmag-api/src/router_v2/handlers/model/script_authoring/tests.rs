@@ -3338,9 +3338,10 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert_eq!(body["result"]["unpatchable"].as_array().unwrap().len(), 0);
-        let patched = body["result"]["patched_source"]
-            .as_str()
+        let result: fullmag_script_cst::SurgicalPatchResult =
+            serde_json::from_value(body["result"].clone()).expect("typed surgical patch result");
+        assert!(result.unpatchable.is_empty(), "{:?}", result.unpatchable);
+        let patched = result.patched_source
             .expect("custom region name should produce a surgical script patch");
         assert!(
             patched.contains("added_layer.region_name = \"custom_core\""),
