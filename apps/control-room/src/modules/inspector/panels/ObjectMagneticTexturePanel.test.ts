@@ -25,6 +25,37 @@ describe("ObjectMagneticTexturePanel", () => {
     expect(api.model.syncAuthoringScript).toHaveBeenCalledWith({});
   });
 
+  it("skips best-effort /model/syncs when the committed scene has explicit empty physics_stack and no interactions", async () => {
+    const syncAuthoringScript = vi.fn(async () => ({}));
+    const api = { model: { syncAuthoringScript } };
+    const incompleteScene = {
+      revision: 3,
+      objects: [{ id: "sphere-1", name: "Sphere", role: "magnet", physics_stack: [] }],
+      materials: [{ id: "mat-1", name: "Py", properties: { Ms: 800e3 } }],
+    };
+
+    await expect(
+      syncAuthoringScriptBestEffort(api, "scope-1", incompleteScene as never),
+    ).resolves.toBeNull();
+    expect(syncAuthoringScript).not.toHaveBeenCalled();
+
+    const completeScene = {
+      ...incompleteScene,
+      objects: [
+        {
+          id: "sphere-1",
+          name: "Sphere",
+          role: "magnet",
+          physics_stack: [{ kind: "exchange", enabled: true }],
+        },
+      ],
+    };
+    await expect(
+      syncAuthoringScriptBestEffort(api, "scope-1", completeScene as never),
+    ).resolves.toBeNull();
+    expect(syncAuthoringScript).toHaveBeenCalledOnce();
+  });
+
   it("maps every magnetic texture tree node to its own inspector view", () => {
     expect(magneticTextureInspectorView("object.magnetic-texture")).toBe(
       "overview",
