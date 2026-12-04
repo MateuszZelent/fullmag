@@ -6035,30 +6035,35 @@ export function useViewport3DSceneModel({
     hysteresisReplayMeshCompatibility,
     primaryFieldQuantityId,
   ]);
+  const scopedFdmFieldResource = fdmObjectFieldsActive && targetQuantityFieldRequests.size > 0
+    ? targetQuantityFieldVectors
+    : null;
+  const reportedFieldResource = scopedFdmFieldResource ?? fieldVector;
+  const hasFieldRefreshDemand = scopedFdmFieldResource !== null || fieldVectorEnabled;
   const fieldRefresh = useMemo<Viewport3DFieldRefreshState>(
     () => ({
       enabled:
         !pinnedObservationActive &&
         (Boolean(femLaneActive && topologyManifestRefreshKey) ||
-          (fieldVectorEnabled && (
-            fieldVector.status === "loading" || fieldVector.status === "stale" ||
+          (hasFieldRefreshDemand && (
+            reportedFieldResource.status === "loading" || reportedFieldResource.status === "stale" ||
             (!preparedSource && computeRunning)
           ))),
-      payloadRevision: fieldVector.payloadRevision ?? null,
+      payloadRevision: reportedFieldResource.payloadRevision ?? null,
       quantityId: primaryFieldQuantityId,
       resourceKey: fieldVectorResourceKey,
-      revision: fieldVector.revision,
-      requestedRevision: fieldVector.revision,
-      status: femLaneActive && topologyManifestRefreshKey ? "loading" : fieldVector.status,
+      revision: reportedFieldResource.revision,
+      requestedRevision: reportedFieldResource.revision,
+      status: femLaneActive && topologyManifestRefreshKey ? "loading" : reportedFieldResource.status,
     }),
     [
       computeRunning,
       femLaneActive,
       topologyManifestRefreshKey,
-      fieldVector.revision,
-      fieldVector.payloadRevision,
-      fieldVector.status,
-      fieldVectorEnabled,
+      reportedFieldResource.revision,
+      reportedFieldResource.payloadRevision,
+      reportedFieldResource.status,
+      hasFieldRefreshDemand,
       fieldVectorResourceKey,
       pinnedObservationActive,
       preparedSource,
@@ -8254,10 +8259,6 @@ export function useViewport3DSceneModel({
         view.fieldBuffer !== null &&
         (view.surfaceColors !== null || view.vectorSegments !== null),
     )?.fieldBuffer ?? fdmAirboxFieldBuffer;
-  const scopedFdmFieldResource = fdmObjectFieldsActive && targetQuantityFieldRequests.size > 0
-    ? targetQuantityFieldVectors
-    : null;
-  const reportedFieldResource = scopedFdmFieldResource ?? fieldVector;
   const reportedFieldDisplayedRevision = scopedFdmFieldResource
     ? adoptedFdmFieldBuffer?.fieldRevision ?? null
     : fieldVectorDisplayedRevision;

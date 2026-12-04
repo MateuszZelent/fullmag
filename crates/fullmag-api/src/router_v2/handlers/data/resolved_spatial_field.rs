@@ -11,7 +11,9 @@ use fullmag_quantities::{quantity_spec, QuantityComponent, QuantityLocation, Qua
 use fullmag_runner::FemMeshPayload;
 use sha2::{Digest, Sha256};
 
-use super::fdm_region_membership::{load_resolved_fdm_membership, ResolvedFdmMembership};
+use super::fdm_region_membership::{
+    load_resolved_fdm_membership, membership_scene_object, ResolvedFdmMembership,
+};
 use super::field_resolution::{
     current_fem_nodal_projection_kind, fem_magnetic_node_indices,
     fem_nodal_visualization_projection_allowed, field_value_count_matches_current_domain,
@@ -129,17 +131,22 @@ impl FdmCellMembership {
         value: &ResolvedFdmMembership,
         snapshot: &SessionStateResponse,
     ) -> Self {
-        let object_ids = value.object_ids.iter().filter(|id| {
-            !snapshot.scene_document.as_ref().is_some_and(|scene| {
-                scene.objects.iter().any(|object| {
-                    matches!(object.role.as_str(), "conductor" | "electrode")
-                        && object_ids_match(&object.id, id)
-                })
-            })
-        }).cloned().collect();
+        let object_ids = value.object_ids.iter().filter_map(|id| {
+            match membership_scene_object(snapshot, id) {
+                Some(object) if matches!(object.role.as_str(), "conductor" | "electrode") => None,
+                Some(object) => Some(object.id.clone()),
+                None => Some(id.clone()),
+            }
+        }).collect();
+        let mut region_legend = value.region_legend.clone();
+        for entry in &mut region_legend {
+            if let Some(object) = membership_scene_object(snapshot, &entry.object_id) {
+                entry.object_id.clone_from(&object.id);
+            }
+        }
         Self {
             object_ids,
-            region_legend: value.region_legend.clone(),
+            region_legend,
             cell_membership: value.cell_membership.clone(),
         }
     }
@@ -2733,6 +2740,36 @@ mod tests {
         let membership = FdmCellMembership::for_magnetic_domain(&grid, &snapshot);
         assert_eq!(resolve_fdm_object_indices(&membership, "film").unwrap(), [1, 2]);
         assert!(resolve_fdm_object_indices(&membership, "beta_w").is_err());
+    }
+
+    #[test]
+    fn fdm_legacy_aliases_resolve_to_one_canonical_magnetic_object() {
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": "magnet-with-aliases",
+        })).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.objects.push(serde_json::from_value(serde_json::json!({
+            "id": "film-id", "name": "Perforated film", "role": "magnet", "material_ref": "",
+            "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [1.0, 1.0, 1.0] } },
+        })).unwrap());
+        snapshot.scene_document = Some(scene);
+        let grid = super::ResolvedFdmMembership {
+            grid_fingerprint: "test-grid".into(),
+            counts: [3, 1, 1],
+            origin_m: [0.0; 3],
+            cell_m: [1.0; 3],
+            object_ids: vec!["film-id".into(), "Perforated film".into(), "Perforated film_geom".into()],
+            region_legend: vec![FdmRegionLegendEntryResource {
+                object_id: "Perforated film".into(),
+                region_id: "contrast".into(),
+                numeric_id: 1,
+                priority: 0,
+            }],
+            cell_membership: vec![u32::MAX, 0, 1],
+        };
+        let membership = FdmCellMembership::for_magnetic_domain(&grid, &snapshot);
+        assert_eq!(resolve_fdm_object_indices(&membership, "film-id").unwrap(), [1, 2]);
     }
 
     fn fem_mesh() -> FemMeshPayload {
