@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #if FULLMAG_FEM_WITH_SLEPC
@@ -378,7 +380,11 @@ FrequencyDomainStatus validate_problem(
     if (result == nullptr) {
         return FrequencyDomainStatus::validation_error;
     }
-    *result = PoissonAirboxModalEigenResult{};
+    // The result owns bounded diagnostics buffers totaling hundreds of KiB.
+    // Reinitializing it through a temporary materializes another full result
+    // on the native stack before assignment.
+    result->~PoissonAirboxModalEigenResult();
+    ::new (static_cast<void *>(result)) PoissonAirboxModalEigenResult();
     result->q_dof_count = problem.q_dof_count;
     result->phi_dof_count = problem.phi_dof_count;
     result->augmented_dof_count = augmented_dof_count_for(problem);
@@ -1229,8 +1235,12 @@ FrequencyDomainStatus evaluate_poisson_airbox_modal_residuals(
         return FrequencyDomainStatus::validation_error;
     }
     *out_metrics = PoissonAirboxModalResidualMetrics{};
-    PoissonAirboxModalEigenResult validation_result{};
-    if (validate_problem(problem, &validation_result) != FrequencyDomainStatus::ok) {
+    std::unique_ptr<PoissonAirboxModalEigenResult> validation_result(
+        new (std::nothrow) PoissonAirboxModalEigenResult{});
+    if (!validation_result) {
+        return FrequencyDomainStatus::operator_error;
+    }
+    if (validate_problem(problem, validation_result.get()) != FrequencyDomainStatus::ok) {
         return FrequencyDomainStatus::validation_error;
     }
     const std::uint64_t expected_count = augmented_dof_count_for(problem);
@@ -1368,14 +1378,23 @@ FrequencyDomainStatus apply_poisson_airbox_modal_shift_invert_action_cpu_referen
     out_result->sigma_real = sigma_real;
     out_result->sigma_imag = sigma_imag;
 
-    PoissonAirboxModalEigenResult validation_result{};
-    FrequencyDomainStatus status = validate_problem(problem, &validation_result);
+    std::unique_ptr<PoissonAirboxModalEigenResult> validation_result(
+        new (std::nothrow) PoissonAirboxModalEigenResult{});
+    if (!validation_result) {
+        return fail_shift_invert_action(
+            problem,
+            out_result,
+            FrequencyDomainStatus::operator_error,
+            "PA-G3 modal validation scratch allocation failed",
+            "poisson_airbox_shift_invert_action_validation_allocation_failed");
+    }
+    FrequencyDomainStatus status = validate_problem(problem, validation_result.get());
     if (status != FrequencyDomainStatus::ok) {
         return fail_shift_invert_action(
             problem,
             out_result,
             status,
-            validation_result.error_message,
+            validation_result->error_message,
             "poisson_airbox_shift_invert_action_invalid_problem");
     }
     if (v_q_real == nullptr ||
