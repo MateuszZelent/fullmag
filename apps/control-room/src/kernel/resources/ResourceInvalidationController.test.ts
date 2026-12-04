@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { MODEL_SCENE_PATH, SESSION_CURRENT_PATH } from "../api/apiPaths";
+import { MODEL_SCENE_PATH, SESSION_CURRENT_PATH, SESSION_GPU_RESERVATION_PATH } from "../api/apiPaths";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 
@@ -186,19 +186,22 @@ describe("ResourceInvalidationController", () => {
     expect(controller.getRevision(newSceneKey)).toBe(2);
   });
 
-  it("propagates exact canonical invalidation to an active session-scoped key", () => {
-    const bus = new EventBus<KernelEventMap>();
-    const controller = new ResourceInvalidationController(bus);
-    const resourceKey = sessionScopedResourceKey(
-      { sessionId: "session-a", sessionEpoch: "session-a@7", requestScopeEpoch: "test-api:7" },
-      MODEL_SCENE_PATH,
-    );
-    const listener = vi.fn();
+  it.each([MODEL_SCENE_PATH, SESSION_GPU_RESERVATION_PATH])(
+    "propagates exact canonical invalidation of %s to an active session-scoped key",
+    (canonicalPath) => {
+      const bus = new EventBus<KernelEventMap>();
+      const controller = new ResourceInvalidationController(bus);
+      const resourceKey = sessionScopedResourceKey(
+        { sessionId: "session-a", sessionEpoch: "session-a@7", requestScopeEpoch: "test-api:7" },
+        canonicalPath,
+      );
+      const listener = vi.fn();
 
-    controller.subscribe(resourceKey, listener);
-    controller.invalidate(MODEL_SCENE_PATH, 16);
+      controller.subscribe(resourceKey, listener);
+      controller.invalidate(canonicalPath, "new-resource-revision");
 
-    expect(listener).toHaveBeenCalledWith(16);
-    expect(controller.getRevision(resourceKey)).toBe(16);
-  });
+      expect(listener).toHaveBeenCalledWith("new-resource-revision");
+      expect(controller.getRevision(resourceKey)).toBe("new-resource-revision");
+    },
+  );
 });
