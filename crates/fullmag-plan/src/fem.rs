@@ -26,7 +26,8 @@ use crate::mesh::{
 };
 use crate::oersted::{resolve_fem_oersted_term, ResolvedOerstedTerm};
 use crate::spin_torque::{
-    resolve_legacy_spin_torque, resolve_sot_fields, SpinTorqueExecutableLane,
+    resolve_legacy_spin_torque, resolve_sot_fields, LegacySpinTorqueFields,
+    SpinTorqueExecutableLane,
 };
 use crate::spin_transport::resolve_fem_charge_only_transport;
 use crate::util::{
@@ -5040,8 +5041,13 @@ pub(crate) fn plan_fem(
     };
     let current_transports =
         resolve_current_transports(problem, CurrentTransportExecutableLane::Fem)?;
-    let spin_torque =
-        resolve_legacy_spin_torque(problem, SpinTorqueExecutableLane::Fem, &current_transports)?;
+    let spin_torque = if crate::mtj::has_fem_mtj_broken_h1_transport(problem)
+        && crate::spin_torque::has_only_mtj_interface_cpp_spin_torque_modules(problem)?
+    {
+        LegacySpinTorqueFields::default()
+    } else {
+        resolve_legacy_spin_torque(problem, SpinTorqueExecutableLane::Fem, &current_transports)?
+    };
     let sot = resolve_sot_fields(problem, &current_transports, true)?;
 
     let base_material = selected_material.unwrap_or_else(elastic_only_placeholder_material);
@@ -5592,6 +5598,18 @@ pub(crate) fn plan_fem(
         &object_segments,
         &magnet_materials,
     )?;
+    if let Some(cert_v3) = mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+    {
+        if let Some(tunnel_transport) =
+            crate::mtj::resolve_fem_mtj_tunnel_transport(problem, &mesh, cert_v3)?
+        {
+            mtj_interfaces
+                .get_or_insert_with(Default::default)
+                .tunnel_transport = Some(tunnel_transport);
+        }
+    }
     if let Some(mtj) = mtj_interfaces.as_mut() {
         mtj.use_consistent_mass = Some(false);
     }

@@ -193,6 +193,10 @@ fn make_transport_ir(
         linear_max_iters: 2000,
         newton_rel_tol: 1.0e-11,
         newton_max_iters: 40,
+        minus_terminal_potential_v: 0.0,
+        plus_terminal_potential_v: 0.0,
+        enable_interface_stt: false,
+        bind_vcma_voltage_view: false,
         provenance_identifiers: vec![
             "operator:fem_charge_tunnel_broken_h1_robin.v1".to_string(),
             "engine:fem_charge_tunnel_robin_hypre_cpu_v1".to_string(),

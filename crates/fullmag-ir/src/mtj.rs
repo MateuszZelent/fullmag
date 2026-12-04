@@ -738,6 +738,14 @@ pub struct ResolvedFemMtjTransportIR {
     pub linear_max_iters: u32,
     pub newton_rel_tol: f64,
     pub newton_max_iters: u32,
+    #[serde(default)]
+    pub minus_terminal_potential_v: f64,
+    #[serde(default)]
+    pub plus_terminal_potential_v: f64,
+    #[serde(default)]
+    pub enable_interface_stt: bool,
+    #[serde(default)]
+    pub bind_vcma_voltage_view: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provenance_identifiers: Vec<String>,
 }
