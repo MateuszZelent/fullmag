@@ -3046,6 +3046,28 @@ async fn commit_live_preparation_receipt_for_context_under_transition_with_sourc
     Ok(committed.disposition)
 }
 
+/// The aggregate Compute status has no solver preparation receipt of its own.
+/// Only its durable launch intent may hand it off to a task preparation.
+fn accepted_compute_handoff_matches(
+    intent: &fullmag_session::FmsRunIntent,
+    context: &CurrentLiveRequestContext,
+    api_instance_id: &str,
+    command_id: &str,
+) -> bool {
+    intent
+        .specification
+        .pointer("/parameters/live_workspace")
+        .is_some_and(|live| {
+            context.run_id.as_deref() == Some(intent.run_id.as_str())
+                && live.get("api_instance_id").and_then(Value::as_str) == Some(api_instance_id)
+                && live.get("session_id").and_then(Value::as_str)
+                    == Some(context.session_id.as_str())
+                && live.get("session_epoch").and_then(Value::as_u64) == Some(context.session_epoch)
+                && live.get("command_id").and_then(Value::as_str) == Some(command_id)
+                && live.pointer("/command/command_id").and_then(Value::as_str) == Some(command_id)
+        })
+}
+
 struct CommittedLivePreparationReceipt {
     disposition: fullmag_session::PreparationReceiptCommitDisposition,
     receipt: fullmag_session::FmsPreparationReceipt,
@@ -3087,6 +3109,17 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
         .simulation_preparation
         .as_ref()
         .map(|preparation| preparation.preparation_id.clone());
+    let completed_compute_command = snapshot
+        .simulation_preparation
+        .as_ref()
+        .filter(|preparation| {
+            preparation.status == "ready"
+                && preparation.completed_at_unix_ms.is_some()
+                && preparation.failure.is_none()
+        })
+        .and_then(|preparation| preparation.preparation_id.strip_prefix("live-command-"))
+        .filter(|command_id| !command_id.is_empty())
+        .map(str::to_owned);
     let snapshot_accepted_run_id = snapshot
         .mesh_workspace
         .as_ref()
@@ -3285,9 +3318,34 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
             && !stale_accepted_replacement
             && !same_run_previous_stage_is_durable
         {
-            return Err(ApiError::conflict(
-                "current_live_preparation_receipt_id_mismatch",
-            ));
+            // Require the exact launch binding and first preparation anchor.
+            // An idempotent retry may see the same anchor already persisted.
+            let accepts_compute_handoff = match completed_compute_command.as_deref() {
+                Some(command_id)
+                    if previous_durable_receipt
+                        .as_ref()
+                        .is_none_or(|anchor| anchor.same_immutable_payload(&durable_receipt)) =>
+                {
+                    accepted_store
+                        .read_run_intent(&durable_receipt.run_id)
+                        .map_err(|error| ApiError::conflict(error.to_string()))?
+                        .as_ref()
+                        .is_some_and(|intent| {
+                            accepted_compute_handoff_matches(
+                                intent,
+                                context,
+                                &state.request_scope_instance_id,
+                                command_id,
+                            )
+                        })
+                }
+                _ => false,
+            };
+            if !accepts_compute_handoff {
+                return Err(ApiError::conflict(
+                    "current_live_preparation_receipt_id_mismatch",
+                ));
+            }
         }
 
         let stage_disposition = fullmag_runtime_control::retry_store_writer_busy(|| {
@@ -4051,6 +4109,57 @@ mod tests {
 
     fn digest(character: char) -> String {
         format!("sha256:{}", character.to_string().repeat(64))
+    }
+
+    #[test]
+    fn accepted_compute_handoff_requires_the_run_command_and_live_scope() {
+        let context = CurrentLiveRequestContext {
+            session_id: "session".into(),
+            run_id: Some("run".into()),
+            session_epoch: 7,
+            request_scope_epoch: "api:7".into(),
+        };
+        let specification = json!({"parameters": {"live_workspace": {
+            "api_instance_id": "api",
+            "session_id": "session",
+            "session_epoch": 7,
+            "command_id": "compute",
+            "command": {"command_id": "compute", "kind": "solve"}
+        }}});
+        let intent = fullmag_session::FmsRunIntent::new("run", "request", specification);
+        assert!(accepted_compute_handoff_matches(
+            &intent, &context, "api", "compute"
+        ));
+        assert!(!accepted_compute_handoff_matches(
+            &intent, &context, "new-api", "compute"
+        ));
+        assert!(!accepted_compute_handoff_matches(
+            &intent,
+            &context,
+            "api",
+            "previous-compute"
+        ));
+
+        for (field, wrong_value) in [
+            ("session_id", json!("other-session")),
+            ("session_epoch", json!(8)),
+            ("command", json!({"command_id": "other-compute"})),
+        ] {
+            let mut foreign = intent.clone();
+            foreign.specification["parameters"]["live_workspace"][field] = wrong_value;
+            assert!(
+                !accepted_compute_handoff_matches(&foreign, &context, "api", "compute"),
+                "incorrect {field}"
+            );
+        }
+        let mut foreign_run = intent;
+        foreign_run.run_id = "other-run".into();
+        assert!(!accepted_compute_handoff_matches(
+            &foreign_run,
+            &context,
+            "api",
+            "compute"
+        ));
     }
 
     #[test]
