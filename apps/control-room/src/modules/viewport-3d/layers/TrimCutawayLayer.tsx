@@ -224,13 +224,13 @@ const PrimitiveTrimCutCap = memo(function PrimitiveTrimCutCap({
     const next = usePbr
       ? new MeshStandardMaterial({
           ...common,
-          color: useVertexColors ? "#ffffff" : fallbackColor,
+          ...(useVertexColors ? {} : { color: fallbackColor }),
           metalness: materialProfile.uniformGeometry.metalness,
           roughness: materialProfile.uniformGeometry.roughness,
         })
       : new MeshBasicMaterial({
           ...common,
-          color: useVertexColors ? "#ffffff" : fallbackColor,
+          ...(useVertexColors ? {} : { color: fallbackColor }),
         });
     applyViewport3DTrimShaderPatch(next, {
       isCutCap: true,

@@ -107,11 +107,14 @@ export function TopologyMeshLayer({
     ? fieldModel
     : null;
 
+  const magneticParts = topologyModel?.magneticParts ?? null;
+  const primitiveObjects = primitiveModel?.objects ?? null;
+
   const magneticPartDescriptors = useMemo(() => {
-    if (!topologyModel?.magneticParts.length) return [];
-    return topologyModel.magneticParts.map((partModel) => {
+    if (!magneticParts?.length) return [];
+    return magneticParts.map((partModel) => {
       const settings = getPartSettings(partModel.part);
-      const previewObject = primitiveModel?.objects.find((object) =>
+      const previewObject = primitiveObjects?.find((object) =>
         [object.objectId, object.objectId.endsWith("_geom")
           ? object.objectId.slice(0, -5) : object.objectId + "_geom"]
           .some((id) => id === partModel.part.object_id || id === partModel.part.geometry_id),
@@ -167,12 +170,12 @@ export function TopologyMeshLayer({
   }, [
     authoredTextureSurfaceObjectIds,
     getPartSettings,
+    magneticParts,
     modeCompositionFieldLayers,
     modeCompositionPhaseUniformByLayerId,
-    primitiveModel?.objects,
+    primitiveObjects,
     replacementObjectIds,
     topologyCurrent,
-    topologyModel?.magneticParts,
   ]);
 
   const { trim, dynamicCameraPeel: peel } = useViewport3DCommandState().widgets;

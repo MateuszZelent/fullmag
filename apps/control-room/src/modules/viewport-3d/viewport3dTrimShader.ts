@@ -54,7 +54,7 @@ export function createViewport3DSharedTrimUniforms(): Viewport3DSharedTrimUnifor
     uFmPeelCamPos: { value: new Vector3(0, 0, 1) },
     uFmPeelCamForward: { value: new Vector3(0, 0, -1) },
     uFmPeelHighlightRim: { value: 1 },
-    uFmPeelRimColor: { value: new Color("#38bdf8") },
+    uFmPeelRimColor: { value: new Color().setRGB(0.22, 0.74, 0.97) },
   };
 }
 

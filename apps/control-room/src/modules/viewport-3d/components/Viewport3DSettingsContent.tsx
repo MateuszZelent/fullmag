@@ -26,6 +26,13 @@ import {
 } from "./Viewport3DSettingsPrimitives";
 import { Viewport3DVisualizationModeControl } from "./Viewport3DVisualizationModeControl";
 import { viewport3dStore, useViewport3DCommandState } from "../viewport3dStore";
+import type {
+  Viewport3DDynamicPeelMode,
+  Viewport3DDynamicPeelStyle,
+  Viewport3DTrimAxis,
+  Viewport3DTrimMode,
+  Viewport3DTrimScope,
+} from "../viewport3dTrimModel";
 
 export type Viewport3DSettingsSection = "view" | "appearance" | "quality";
 
@@ -171,6 +178,177 @@ export function Viewport3DSettingsContent({
               <p className="fm-viewport-3d-settings__help">
                 Deforms mechanical solid vertices (Ω_mech) by x + s_warp·u without distorting airbox vertices.
               </p>
+            </SettingsGroup>
+
+            <SettingsGroup
+              onReset={() => viewport3dStore.resetTrim()}
+              resetLabel="Reset 3D trim"
+              title="3D Trim & Cutaway"
+            >
+              <Choice
+                id="fm-view-trim-mode"
+                label="Cutaway mode"
+                onChange={(value) => viewport3dStore.setTrim({ mode: value as Viewport3DTrimMode })}
+                options={[
+                  ["off", "Off"],
+                  ["plane", "Plane"],
+                  ["box", "Box / Slab"],
+                  ["corner", "Quarter / Octant"],
+                ]}
+                value={state.widgets.trim.mode}
+              />
+              <Choice
+                id="fm-view-trim-scope"
+                label="Trim scope"
+                onChange={(value) => viewport3dStore.setTrim({ scope: value as Viewport3DTrimScope })}
+                options={[
+                  ["scene", "Whole scene"],
+                  ["selected", "Selected object"],
+                ]}
+                value={state.widgets.trim.scope}
+              />
+              {state.widgets.trim.mode === "plane" ? (
+                <>
+                  <Choice
+                    id="fm-view-trim-axis"
+                    label="Cut plane axis"
+                    onChange={(value) => viewport3dStore.setTrim({ axis: value as Viewport3DTrimAxis })}
+                    options={[
+                      ["x", "X axis"],
+                      ["y", "Y axis"],
+                      ["z", "Z axis"],
+                    ]}
+                    value={state.widgets.trim.axis}
+                  />
+                  <RangePreference
+                    id="fm-view-trim-position"
+                    label="Cut position"
+                    max={1}
+                    min={0}
+                    onChange={(position) => viewport3dStore.setTrim({ position })}
+                    step={0.01}
+                    value={state.widgets.trim.position}
+                  />
+                  <RangePreference
+                    id="fm-view-trim-azimuth"
+                    label="Tilt azimuth (deg)"
+                    max={180}
+                    min={-180}
+                    onChange={(azimuthDeg) => viewport3dStore.setTrim({ azimuthDeg })}
+                    step={1}
+                    value={state.widgets.trim.azimuthDeg}
+                  />
+                  <RangePreference
+                    id="fm-view-trim-elevation"
+                    label="Tilt elevation (deg)"
+                    max={90}
+                    min={-90}
+                    onChange={(elevationDeg) => viewport3dStore.setTrim({ elevationDeg })}
+                    step={1}
+                    value={state.widgets.trim.elevationDeg}
+                  />
+                </>
+              ) : null}
+              {state.widgets.trim.mode !== "off" ? (
+                <>
+                  <TogglePreference
+                    checked={state.widgets.trim.invert}
+                    description="Flip which side of the cut remains visible."
+                    id="fm-view-trim-invert"
+                    label="Invert cutaway"
+                    onCheckedChange={(invert) => viewport3dStore.setTrim({ invert })}
+                  />
+                  <TogglePreference
+                    checked={state.widgets.trim.showCap}
+                    description="Fill cut faces with solid magnetic texture or interior field values."
+                    id="fm-view-trim-cap"
+                    label="Interior cross-section cap"
+                    onCheckedChange={(showCap) => viewport3dStore.setTrim({ showCap })}
+                  />
+                  <TogglePreference
+                    checked={state.widgets.trim.showGuide}
+                    description="Show translucent cut plane frame and drag handle."
+                    id="fm-view-trim-guide"
+                    label="Cut plane guide"
+                    onCheckedChange={(showGuide) => viewport3dStore.setTrim({ showGuide })}
+                  />
+                </>
+              ) : null}
+            </SettingsGroup>
+
+            <SettingsGroup
+              onReset={() => viewport3dStore.resetDynamicCameraPeel()}
+              resetLabel="Reset camera peel"
+              title="Dynamic Camera Peel"
+            >
+              <TogglePreference
+                checked={state.widgets.dynamicCameraPeel.enabled}
+                description="Peel away nearest layers smoothly with a transparency gradient as the camera moves closer."
+                id="fm-view-peel-enabled"
+                label="Dynamic proximity peel"
+                onCheckedChange={(enabled) => viewport3dStore.setDynamicCameraPeel({ enabled })}
+              />
+              <Choice
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-scope"
+                label="Peel scope"
+                onChange={(value) => viewport3dStore.setDynamicCameraPeel({ scope: value as Viewport3DTrimScope })}
+                options={[
+                  ["scene", "Whole scene"],
+                  ["selected", "Selected object"],
+                ]}
+                value={state.widgets.dynamicCameraPeel.scope}
+              />
+              <Choice
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-mode"
+                label="Peel geometry"
+                onChange={(value) => viewport3dStore.setDynamicCameraPeel({ mode: value as Viewport3DDynamicPeelMode })}
+                options={[
+                  ["depth-plane", "View-depth plane"],
+                  ["radial-sphere", "Radial proximity lens"],
+                ]}
+                value={state.widgets.dynamicCameraPeel.mode}
+              />
+              <Choice
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-style"
+                label="Fade style"
+                onChange={(value) => viewport3dStore.setDynamicCameraPeel({ style: value as Viewport3DDynamicPeelStyle })}
+                options={[
+                  ["alpha", "Smooth alpha gradient"],
+                  ["dither", "Exact-depth dither"],
+                ]}
+                value={state.widgets.dynamicCameraPeel.style}
+              />
+              <RangePreference
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-depth"
+                label="Peel depth reach"
+                max={1.5}
+                min={0}
+                onChange={(depthFraction) => viewport3dStore.setDynamicCameraPeel({ depthFraction })}
+                step={0.05}
+                value={state.widgets.dynamicCameraPeel.depthFraction}
+              />
+              <RangePreference
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-softness"
+                label="Fade softness"
+                max={1}
+                min={0.05}
+                onChange={(softnessFraction) => viewport3dStore.setDynamicCameraPeel({ softnessFraction })}
+                step={0.05}
+                value={state.widgets.dynamicCameraPeel.softnessFraction}
+              />
+              <TogglePreference
+                checked={state.widgets.dynamicCameraPeel.highlightRim}
+                description="Add a subtle luminous cue along the peeling front without tinting intact regions."
+                disabled={!state.widgets.dynamicCameraPeel.enabled}
+                id="fm-view-peel-rim"
+                label="Fade edge highlight"
+                onCheckedChange={(highlightRim) => viewport3dStore.setDynamicCameraPeel({ highlightRim })}
+              />
             </SettingsGroup>
 
             <SettingsGroup title="Orientation aids">

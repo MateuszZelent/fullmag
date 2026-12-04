@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyViewport3DTrimPreset,
-  DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
   DEFAULT_VIEWPORT_3D_TRIM_STATE,
   isPointKeptByViewport3DTrim,
   isTargetAffectedByViewport3DTrim,

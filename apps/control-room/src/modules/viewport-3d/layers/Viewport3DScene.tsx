@@ -1777,6 +1777,8 @@ function Viewport3DModelLayerStack({
     }
     return colorsByTarget;
   }, [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews, textureBinding, textureTransformModel]);
+  const { trim: trimState, dynamicCameraPeel: peelState } =
+    useViewport3DCommandState().widgets;
 
   if (!sceneLayersEnabled) return null;
 
@@ -1796,8 +1798,6 @@ function Viewport3DModelLayerStack({
     : null;
   const stagedMeshQualityOverlayVisible =
     stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
-  const { trim: trimState, dynamicCameraPeel: peelState } =
-    useViewport3DCommandState().widgets;
 
   return (
     <>
