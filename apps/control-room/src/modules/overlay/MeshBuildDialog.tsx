@@ -55,7 +55,17 @@ import {
   meshBuildDialogRuntimeStatusEquals,
   selectMeshBuildDialogRuntimeStatus,
 } from "./MeshBuildDialogRuntimeStatus";
-import { fdmGridPreflightState, resolveMeshBuildDialogLane, shouldLoadMeshBuildDialogFemResources, meshBuildDialogUnavailableMessage } from "./MeshBuildDialog.model";
+import {
+  fdmGridExtentMismatch,
+  fdmGridPreflightState,
+  femMeshAirboxBlockReason,
+  meshBuildDialogUnavailableMessage,
+  resolveFdmCellSpacingFromShape,
+  resolveMeshBuildDialogLane,
+  resolveMeshBuildSceneRevision,
+  shouldLoadMeshBuildDialogFemResources,
+  unionFdmMagneticObjectBounds,
+} from "./MeshBuildDialog.model";
 
 function asRecord(value: unknown): JsonObject | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -84,11 +94,11 @@ type MeshBuildDialogSnapshot = {
   };
 };
 
-const tuple3 = (values: readonly number[] | null | undefined): [number, number, number] | null => {
-  if (!values || values.length < 3) return null;
-  const t = [values[0], values[1], values[2]];
-  return t.every((v) => typeof v === "number" && Number.isFinite(v))
-    ? (t as [number, number, number])
+const tuple3 = (values: unknown): [number, number, number] | null => {
+  if (!Array.isArray(values) || values.length < 3) return null;
+  const tuple = values.slice(0, 3);
+  return tuple.every((value) => typeof value === "number" && Number.isFinite(value))
+    ? (tuple as [number, number, number])
     : null;
 };
 
@@ -104,6 +114,10 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const runtimeStatus = useSessionStatusSelector(
     selectMeshBuildDialogRuntimeStatus,
     { enabled: state.open, isEqual: meshBuildDialogRuntimeStatusEquals },
+  );
+  const sessionStatusRefetch = useSessionStatusSelector(
+    (status) => status.refetch,
+    { enabled: state.open },
   );
   const lane = resolveMeshBuildDialogLane(
     resolveSessionAuthoringDiscretization(runtimeStatus),
@@ -156,7 +170,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const fdmDomain = useDomainMetaResource({ enabled: state.open && lane === "fdm" });
   const fdmMembership = useFdmRegionMembershipResource({ enabled: state.open && lane === "fdm" });
   const objectPolicy = useObjectMeshPolicyResource(objectId, { enabled: explicitFemLane && Boolean(objectId) });
-  const universePolicy = useUniverseMeshPolicyResource({ enabled: explicitFemLane && !objectId });
+  const universePolicy = useUniverseMeshPolicyResource({ enabled: explicitFemLane });
   const sharedPolicy = useMeshSharedDomainPolicyResource({ enabled: explicitFemLane && !objectId });
   const requestedPolicyKey = JSON.stringify(
     objectId
@@ -171,13 +185,14 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     : typeof scene.data?.scene_revision === "number"
       ? scene.data.scene_revision
       : null;
-  // The scene resource mounts with this dialog and can serve a cached revision;
-  // the session status follows every scene commit, so prefer the newer value
-  // for the scene_revision precondition.
+  // Preflight may use a scene revision only when the resource and status
+  // projections agree. Taking the maximum would allow an old scene snapshot
+  // to authorize a build against a newer session revision.
   const statusSceneRevision = runtimeStatus?.resources.scene_revision;
-  const sceneRevision = typeof statusSceneRevision === "number"
-    ? Math.max(statusSceneRevision, resourceSceneRevision ?? statusSceneRevision)
-    : resourceSceneRevision;
+  const sceneRevision = resolveMeshBuildSceneRevision(
+    resourceSceneRevision,
+    statusSceneRevision,
+  );
   const requestedSceneRevision = typeof inputRecord?.scene_revision === "number"
     ? inputRecord.scene_revision
     : null;
@@ -280,57 +295,35 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     current: currentSnapshot?.policy,
     draft: currentSnapshot?.requestedPolicy,
     scope: objectId ? "object" : "shared-domain",
-  });
+  }).filter((row) => row.state !== "unchanged");
 
+  const fdmPolicy = asRecord(asRecord(asRecord(scene.data)?.study)?.fdm);
   const geometryBounds = useMemo(() => {
-    const bounds = fdmDomain.data?.bounds;
-    const min = tuple3(bounds?.min);
-    const max = tuple3(bounds?.max);
-    if (
-      min &&
-      max &&
-      (max[0] > min[0] || max[1] > min[1] || max[2] > min[2])
-    ) {
-      return { min, max };
-    }
     const objects = scene.data?.objects;
     if (!objects || objects.length === 0) return null;
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-    let found = false;
-    for (const obj of objects) {
-      const b = authoredObjectBounds(obj);
-      if (b) {
-        found = true;
-        minX = Math.min(minX, b.min[0]);
-        minY = Math.min(minY, b.min[1]);
-        minZ = Math.min(minZ, b.min[2]);
-        maxX = Math.max(maxX, b.max[0]);
-        maxY = Math.max(maxY, b.max[1]);
-        maxZ = Math.max(maxZ, b.max[2]);
-      }
-    }
-    return found
-      ? {
-          min: [minX, minY, minZ] as [number, number, number],
-          max: [maxX, maxY, maxZ] as [number, number, number],
-        }
-      : null;
-  }, [fdmDomain.data?.bounds, scene.data?.objects]);
+    return unionFdmMagneticObjectBounds(
+      objects
+        .filter((obj) => obj.role == null || obj.role === "magnet")
+        .map((obj) => authoredObjectBounds(obj)),
+    );
+  }, [scene.data?.objects]);
 
-  const rawAuthoredFdmCell = asRecord(asRecord(asRecord(scene.data)?.study)?.fdm)?.default_cell;
   const authoredFdmCell = tuple3(
-    Array.isArray(rawAuthoredFdmCell)
-      ? rawAuthoredFdmCell.filter((v): v is number => typeof v === "number")
+    Array.isArray(fdmPolicy?.default_cell)
+      ? fdmPolicy.default_cell.filter((v): v is number => typeof v === "number")
       : null,
   );
-  const hasPendingAuthoredGrid = refreshingFdmPlan && authoredFdmCell !== null;
-  const gridSpacing = hasPendingAuthoredGrid ? authoredFdmCell : tuple3(fdmDomain.data?.grid?.spacing) ?? authoredFdmCell;
+  const requestedGridShape = tuple3(fdmPolicy?.grid_shape);
+  const countModeSpacing = resolveFdmCellSpacingFromShape(geometryBounds, requestedGridShape);
+  const hasPendingAuthoredGrid = refreshingFdmPlan &&
+    (authoredFdmCell !== null || countModeSpacing !== null);
+  const gridSpacing = requestedGridShape !== null
+    ? countModeSpacing
+    : hasPendingAuthoredGrid
+      ? authoredFdmCell
+      : tuple3(fdmDomain.data?.grid?.spacing) ?? authoredFdmCell ?? countModeSpacing;
   const gridShape =
+    requestedGridShape ??
     (hasPendingAuthoredGrid ? null : tuple3(fdmDomain.data?.grid?.shape)) ??
     (geometryBounds && gridSpacing && gridSpacing.every((v) => v > 0)
       ? ([
@@ -421,9 +414,23 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
     ? fdmGridBuildOperation
     : buildOperation;
 
+  const fdmGridSizingMismatch = isFdmGridBuildRequest
+    ? fdmGridExtentMismatch(geometryBounds, gridSpacing)
+    : null;
+  const airboxPreflightReady = !explicitFemLane ||
+    (scene.status === "ready" && universePolicy.status === "ready");
+  const airboxBlockReason = explicitFemLane && airboxPreflightReady
+    ? femMeshAirboxBlockReason(scene.data, universePolicy.data)
+    : null;
+  const sceneRevisionMismatch = explicitFemLane &&
+    resourceSceneRevision !== null &&
+    typeof statusSceneRevision === "number" &&
+    resourceSceneRevision !== statusSceneRevision;
   const isStale = (stableSnapshotBefore !== null && !snapshotCurrent) ||
+    sceneRevisionMismatch ||
     (isFdmGridBuildRequest && fdmPreflight === "stale");
-  const isReady = snapshotCurrent && activeBuildOperation.enabled;
+  const isReady = snapshotCurrent && activeBuildOperation.enabled &&
+    airboxPreflightReady && !airboxBlockReason && !fdmGridSizingMismatch;
   const isRebuild = isFdmGridBuildRequest
     ? (fdmMembership.data?.region_membership_revision ?? 0) > 0
     : (currentSnapshot?.meshRevision ?? 0) > 0;
@@ -443,7 +450,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
             ? { label: "Paused", variant: "warning" }
             : isStale
               ? { label: "Preflight stale", variant: "warning" }
-              : !activeBuildOperation.enabled
+              : !activeBuildOperation.enabled || airboxBlockReason || fdmGridSizingMismatch
                 ? { label: "Preflight blocked", variant: "danger" }
                 : !isReady
                   ? { label: "Preparing…", variant: "secondary" }
@@ -479,9 +486,34 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   }, [explicitFemLane, objectId, objectPolicy.data?.config, sharedPolicy.data?.config, universePolicy.data?.config]);
 
   function confirmBuild(): void {
-    if (!state.request?.requestId || !stableSnapshotBefore || !snapshotCurrent || !activeBuildOperation.enabled || state.phase !== "pre-build") return;
+    if (
+      !state.request?.requestId ||
+      !stableSnapshotBefore ||
+      !snapshotCurrent ||
+      !activeBuildOperation.enabled ||
+      !airboxPreflightReady ||
+      airboxBlockReason ||
+      fdmGridSizingMismatch ||
+      state.phase !== "pre-build"
+    ) return;
     dispatch({ type: "submitting" });
     kernel.bus.emit("mesh:build-confirm-resolved", { requestId: state.request.requestId, confirmed: true, precondition: { scene_revision: stableSnapshotBefore.sceneRevision, mesh_revision: stableSnapshotBefore.meshRevision } });
+  }
+
+  function refreshPreflight(): void {
+    captureSnapshot(null);
+    sessionStatusRefetch();
+    scene.refetch();
+    if (!explicitFemLane) return;
+    if (objectId) objectPolicy.refetch();
+    else sharedPolicy.refetch();
+    universePolicy.refetch();
+    activeBuild.refetch();
+    latestBuild.refetch();
+    summary.refetch();
+    manifest.refetch();
+    sharedQuality.refetch();
+    regionDiagnostics.refetch();
   }
 
   const useCompactWidth = isFdmGridBuildRequest || !explicitFemLane || diffRows.length === 0;
@@ -556,13 +588,21 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
               hideFooter
               mode={state.phase}
               objectsCount={scene.data?.objects?.length ?? 0}
-              ready={snapshotCurrent && buildOperation.enabled}
+              ready={snapshotCurrent && buildOperation.enabled && airboxPreflightReady && !airboxBlockReason}
               sceneRevision={sceneRevision}
               stale={isStale}
-              onRefresh={() => {
-                captureSnapshot(null);
-                if (state.request) dispatch({ type: "request", request: state.request });
+              preflightBlockReason={airboxBlockReason}
+              onConfigureAirbox={() => {
+                closeDialog();
+                kernel.selection.set({
+                  kind: "airbox.mesh.parameters",
+                  label: "Mesh Parameters",
+                  nodeId: "model:airbox:mesh:parameters",
+                  objectId: null,
+                  ref: null,
+                }, "inspector");
               }}
+              onRefresh={refreshPreflight}
               onResumeObservation={() => {
                 dispatch({ type: "submitting" });
                 void resumeMeshBuildObservation(createCommandContext(state.request?.source ?? "inspector", kernel));
@@ -601,7 +641,18 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
                 closeDialog();
                 openMeshBuildDiagnostics(kernel);
               }}
-              ready={snapshotCurrent && fdmGridBuildOperation.enabled}
+              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch}
+              gridExtentMismatch={fdmGridSizingMismatch}
+              onEditGridSizing={() => {
+                closeDialog();
+                kernel.selection.set({
+                  kind: "mesh.root",
+                  label: "Mesh",
+                  nodeId: "model:mesh",
+                  objectId: null,
+                  ref: null,
+                }, "inspector");
+              }}
               rendered={state.lastCommandStatus === "rendered"}
               sceneRevision={sceneRevision}
               stale={isStale}
@@ -643,7 +694,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           {explicitFemLane ? (
             <MeshBuildConfirmFooter
               mode={state.phase}
-              ready={snapshotCurrent && buildOperation.enabled}
+              ready={snapshotCurrent && buildOperation.enabled && airboxPreflightReady && !airboxBlockReason}
               stale={isStale}
               onApplyBuild={() => {
                 void confirmBuild();
@@ -653,10 +704,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
                 closeDialog();
                 openMeshBuildDiagnostics(kernel);
               }}
-              onRefresh={() => {
-                captureSnapshot(null);
-                if (state.request) dispatch({ type: "request", request: state.request });
-              }}
+              onRefresh={refreshPreflight}
               onResumeObservation={() => {
                 dispatch({ type: "submitting" });
                 void resumeMeshBuildObservation(createCommandContext(state.request?.source ?? "inspector", kernel));
@@ -665,7 +713,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           ) : isFdmGridBuildRequest ? (
             <FdmGridBuildConfirmFooter
               mode={state.phase}
-              ready={snapshotCurrent && fdmGridBuildOperation.enabled}
+              ready={snapshotCurrent && fdmGridBuildOperation.enabled && !fdmGridSizingMismatch}
               onApplyBuild={() => {
                 void confirmBuild();
               }}

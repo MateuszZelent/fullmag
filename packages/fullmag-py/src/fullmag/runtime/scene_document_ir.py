@@ -265,7 +265,7 @@ def _capture_scene_document(
         include_legacy_relax_stages=include_legacy_relax_stages,
         source_preparation_assets=source_preparation_assets,
     )
-    builder = build_builder_from_scene_document(scene)
+    builder = build_builder_from_scene_document(scene, source_root=stable_source_root)
     if include_authored_stages:
         authored_stages = _enabled_scene_stages(_scene_antenna_stage_sequence(builder))
     elif include_legacy_relax_stages:

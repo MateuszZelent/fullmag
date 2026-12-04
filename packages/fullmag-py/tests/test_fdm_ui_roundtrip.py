@@ -190,7 +190,16 @@ class FdmUiRoundTripTests(unittest.TestCase):
                         boundary_phi_floor=0.1,
                         boundary_delta_min=0.2e-9,
                     )
-                    free = fm.geometry(fm.Box(size=(20e-9, 20e-9, 2e-9), name="free"), name="free")
+                    free = fm.geometry(
+                        fm.Difference(
+                            fm.Box(size=(20e-9, 16e-9, 2e-9), name="base"),
+                            fm.Box(size=(6e-9, 16e-9, 2e-9), name="cutter").translate(
+                                (7e-9, 0.0, 0.0)
+                            ),
+                            name="free",
+                        ),
+                        name="free",
+                    )
                     free.Ms = 800e3
                     free.Aex = 13e-12
                     free.m = fm.texture.uniform(1.0, 0.0, 0.0)
@@ -205,6 +214,11 @@ class FdmUiRoundTripTests(unittest.TestCase):
             # The canonical SceneDocument uses object ids for per-object FDM
             # overrides.  The public Python renderer must accept that name
             # while continuing to emit the stable ``per_magnet`` DSL keyword.
+            # The runtime geometry realization reports the post-boolean extent [-10, 4] nm.
+            # The authored Difference base still spans 20 nm along x.
+            scene["objects"][0]["geometry"]["bounds_min"] = [-10e-9, -8e-9, -1e-9]
+            scene["objects"][0]["geometry"]["bounds_max"] = [4e-9, 8e-9, 1e-9]
+            scene["study"]["fdm"]["grid_shape"] = [14, 8, 2]
             scene["study"]["fdm"]["per_object_grid"] = scene["study"]["fdm"].pop(
                 "per_magnet"
             )
@@ -225,12 +239,18 @@ class FdmUiRoundTripTests(unittest.TestCase):
 
             rebuilt = build_builder_from_scene_document(scene)
             overrides = builder_overrides_from_scene_document(scene)
+            # SceneDocument records the requested count; lowering realizes it as
+            # the canonical public FDM cell spacing using the post-CSG bounds.
+            self.assertNotIn("grid_shape", rebuilt["fdm"])
+            self.assertEqual(rebuilt["fdm"]["default_cell"], [1e-9, 2e-9, 1e-9])
+            self.assertEqual(overrides["fdm"]["default_cell"], [1e-9, 2e-9, 1e-9])
+            self.assertEqual(scene["study"]["fdm"]["grid_shape"], [14, 8, 2])
             rendered = rewrite_loaded_problem_script(loaded, overrides=overrides)[
                 "rendered_source"
             ]
             assert isinstance(rendered, str)
             self.assertIn(
-                'fm.fdm(default_cell=(2e-09, 2e-09, 1e-09), per_magnet={"free": fm.FDMGrid(cell=(3e-09, 3e-09, 3e-09))',
+                'fm.fdm(default_cell=(1e-09, 2e-09, 1e-09), per_magnet={"free": fm.FDMGrid(cell=(3e-09, 3e-09, 3e-09))',
                 rendered,
             )
             self.assertIn(

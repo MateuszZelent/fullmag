@@ -1,11 +1,14 @@
 import { AlertTriangle, CheckCircle2, Grid3X3, Loader2 } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
+import type { FdmGridExtentMismatch } from "../MeshBuildDialog.model";
 
 export interface FdmGridBuildConfirmContentProps {
   commandId: string | null;
   commandStatus: string;
   errorMessage?: string | null;
+  gridExtentMismatch?: FdmGridExtentMismatch | null;
+  onEditGridSizing?: () => void;
   geometryBounds?: {
     max: [number, number, number];
     min: [number, number, number];
@@ -87,6 +90,33 @@ export function FdmGridBuildConfirmFooter({
   );
 }
 
+export function conciseFdmGridBuildError(message: string): { message: string; action: string } {
+  if (/FDM requires at least .*default_cell|FDM requires default_cell|cell-count sizing needs/i.test(message)) {
+    return {
+      message: "The requested FDM cell count could not be converted to a cell size.",
+      action: "Choose Cell size Δ or review Cell count N and the magnetic object bounds, then build the grid again.",
+    };
+  }
+  const exception = message
+    .split("\n")
+    .map((line) => line.trim())
+    .reverse()
+    .find((line) => /^(ValueError|GeometryMeshBuildError|RuntimeError|TypeError):/.test(line));
+  const summary = (exception ?? message.split("\n").find((line) => line.trim())?.trim() ?? "FDM grid build failed.")
+    .replace(/^(ValueError|GeometryMeshBuildError|RuntimeError|TypeError):\s*/, "");
+  return {
+    message: summary.length > 240 ? `${summary.slice(0, 237)}…` : summary,
+    action: "Review the FDM grid settings and retry the build.",
+  };
+}
+
+function formatLengthM(value: number): string {
+  if (Math.abs(value) < 1e-6) return `${formatCompactNumber(value * 1e9, 2)} nm`;
+  if (Math.abs(value) < 1e-3) return `${formatCompactNumber(value * 1e6, 2)} µm`;
+  if (Math.abs(value) < 1) return `${formatCompactNumber(value * 1e3, 2)} mm`;
+  return `${formatCompactNumber(value, 3)} m`;
+}
+
 function resolveLengthUnit(values: readonly number[]): {
   scale: number;
   unit: string;
@@ -140,6 +170,8 @@ function formatCellSize(
 export function FdmGridBuildConfirmContent({
   commandId,
   errorMessage,
+  gridExtentMismatch = null,
+  onEditGridSizing,
   geometryBounds,
   gridMemoryMB,
   gridShape,
@@ -158,6 +190,8 @@ export function FdmGridBuildConfirmContent({
   totalCells,
 }: FdmGridBuildConfirmContentProps) {
   const phase = mode ?? "pre-build";
+  const errorSummary = errorMessage ? conciseFdmGridBuildError(errorMessage) : null;
+  const preflightReady = ready && gridExtentMismatch === null;
 
   const kpis = [
     { label: "Grid", value: formatShape(gridShape) },
@@ -214,7 +248,10 @@ export function FdmGridBuildConfirmContent({
               {phase === "error" ? "Build Error" : "Observation paused"}
             </h3>
             <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
-              {errorMessage}
+              {errorSummary?.message}
+            </p>
+            <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+              {errorSummary?.action}
             </p>
           </div>
         </section>
@@ -243,7 +280,34 @@ export function FdmGridBuildConfirmContent({
         </section>
       ) : null}
 
-      {!ready && phase === "pre-build" ? (
+      {gridExtentMismatch && phase === "pre-build" ? (
+        <section
+          aria-label="FDM cell size conflict"
+          className="flex items-start gap-2.5 rounded-md border border-[var(--fm-danger)] bg-[color-mix(in_srgb,var(--fm-danger)_10%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          role="alert"
+        >
+          <AlertTriangle
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-[var(--fm-danger-text)]"
+            size={15}
+          />
+          <div className="min-w-0 space-y-0.5">
+            <h3 className="m-0 text-xs font-semibold text-[var(--fm-danger-text)]">
+              Cell size does not match the geometry extent
+            </h3>
+            <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+              {gridExtentMismatch.axis} extent {formatLengthM(gridExtentMismatch.extentM)} with {formatLengthM(gridExtentMismatch.cellSizeM)} cells gives {gridExtentMismatch.cellCount} cells spanning {formatLengthM(gridExtentMismatch.realizedExtentM)}. Choose a cell size that divides this extent.
+            </p>
+            {onEditGridSizing ? (
+              <Button size="sm" type="button" variant="secondary" onClick={onEditGridSizing}>
+                Edit cell size
+              </Button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {!preflightReady && phase === "pre-build" && !gridExtentMismatch ? (
         <div className="flex items-center gap-2 rounded-md border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2 text-xs text-[var(--fm-text-muted)]">
           <Loader2
             aria-hidden="true"
@@ -317,7 +381,7 @@ export function FdmGridBuildConfirmContent({
         <div className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fm-border-subtle)] pt-3.5">
           <FdmGridBuildConfirmFooter
             mode={mode}
-            ready={ready}
+            ready={preflightReady}
             onApplyBuild={onApplyBuild}
             onCancel={onCancel}
             onOpenMeshOverview={onOpenMeshOverview}

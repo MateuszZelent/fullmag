@@ -3658,7 +3658,7 @@ def materialize_loaded_problem(
                 pipeline = _flat_pipeline_for_stage_magnetization(study_map)
                 if pipeline is not None:
                     scene["study"] = {**study_map, "study_pipeline": pipeline}
-        builder = build_builder_from_scene_document(scene)
+        builder = build_builder_from_scene_document(scene, source_root=source_root)
         if include_authored_stages and _scene_pipeline_contains_macro(
             builder.get("study_pipeline")
         ):
