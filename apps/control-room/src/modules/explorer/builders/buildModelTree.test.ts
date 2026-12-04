@@ -1077,7 +1077,7 @@ describe("buildModelTree", () => {
     ).toBe("mesh-stale");
     expect(
       flattened.find((node) => node.id === "model:object:box-1:mesh")?.badge,
-    ).toBe("mesh stale");
+    ).toBe("mesh build required");
     expect(
       flattened.find((node) => node.id === "model:object:box-1:material"),
     ).toMatchObject({

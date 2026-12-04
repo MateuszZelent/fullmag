@@ -50,9 +50,12 @@ export function canonicalScriptSyncPendingReason(
       )
     : null;
 
-  for (const object of objects) {
+  const magneticObjects = objects.filter((object) => {
     const role = String(object?.role ?? "magnet").trim().toLowerCase();
-    if (role !== "magnet" && role !== "ferromagnet" && role !== "magnetic") continue;
+    return role === "magnet" || role === "ferromagnet" || role === "magnetic";
+  });
+
+  for (const object of magneticObjects) {
     const objectRec = object as unknown as Record<string, unknown>;
     const reference = objectRec.magnetization_ref;
     if (
@@ -101,15 +104,10 @@ export function canonicalScriptSyncPendingReason(
     return null;
   }
 
-  let sawExplicitPhysicsStack = false;
-  for (const object of objects) {
-    const role = String(object?.role ?? "magnet").trim().toLowerCase();
-    if (role !== "magnet" && role !== "ferromagnet" && role !== "magnetic") {
-      return null;
-    }
+  if (magneticObjects.length === 0) return null;
+  for (const object of magneticObjects) {
     const stack = object?.physics_stack;
     if (!Array.isArray(stack)) continue;
-    sawExplicitPhysicsStack = true;
     if (
       stack.some((entry) => {
         const rec = asRecord(entry);
@@ -120,16 +118,13 @@ export function canonicalScriptSyncPendingReason(
     }
   }
 
-  return sawExplicitPhysicsStack
-    ? "Canonical script sync is pending until the scene has at least one interaction or material anisotropy."
-    : null;
+  return "Canonical script sync is pending until the scene has at least one interaction or material anisotropy.";
 }
 
 /**
  * Returns false when a full scene shows magnetic references or physics that
- * the canonical SceneDocument renderer cannot yet represent. Minimal fixtures
- * that omit physics_stack remain eligible when their other required references
- * are present.
+ * the canonical SceneDocument renderer cannot yet represent. The API omits
+ * an empty physics_stack in committed scenes.
  */
 export function sceneAllowsCanonicalScriptSync(
   scene: SceneResource | null | undefined,

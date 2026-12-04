@@ -220,6 +220,21 @@ describe("ObjectOverviewInspectorPanel parity", () => {
     mocks.objectEditSession = undefined;
   });
 
+  it("describes a dirty authored object as requiring a mesh build, including the first build", () => {
+    const object = mocks.sceneData.objects[0]!;
+    const originalTags = object.tags;
+    object.tags = ["mesh:dirty"];
+
+    try {
+      mounted = mountWave4TestElement(
+        <ObjectOverviewInspectorPanel selection={mocks.currentSelection} />,
+      );
+      expect(mounted.host.textContent).toContain("Mesh build required");
+    } finally {
+      object.tags = originalTags;
+    }
+  });
+
   it("renders per-object micromagnetic energies, region_name, compound Frozen Spins match, and commits canonical SAL schema", async () => {
     const selection: Selection = {
       kind: "object.root",

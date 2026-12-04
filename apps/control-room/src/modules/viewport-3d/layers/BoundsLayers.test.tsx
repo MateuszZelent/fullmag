@@ -15,7 +15,11 @@ import type {
   Viewport3DTopologyRenderModel,
 } from "../viewport3dRenderModel";
 import { getViewport3DVisualProfile } from "../viewport3dVisualProfile";
-import { AirboxLayerContent, SelectionHighlightLayerContent } from "./BoundsLayers";
+import {
+  AirboxLayerContent,
+  BoundsVolumeWireframe,
+  SelectionHighlightLayerContent,
+} from "./BoundsLayers";
 import { airboxWireframeOpacityFromSettings, buildBoundsVolumeWireframePositions, resolveAirboxRuntimeVisualizationSettings, resolveAirboxSurfaceColorState, resolveAirboxMeshPartSurfacePickIdentity, resolveAirboxTopologyVisualizationSettings, resolveAirboxWireframeEdgeIndices, resolveAirboxWireframePrimitive, resolveAirboxWireframeSemantic, resolvePartNodeIndices, getUniqueSortedIndices } from "./BoundsLayers.model";
 import { VERTEX_COLOR_MATERIAL_COLOR } from "./viewport3DLayerSettings";
 import { resolveViewport3DMaterialProfile } from "./viewport3DMaterialProfile";
@@ -548,6 +552,26 @@ buildReference: null,
     );
   });
 
+  it("builds a selection bounds outline from the twelve box edges only", () => {
+    const positions = buildBoundsVolumeWireframePositions(
+      {
+        center: [0, 0, 0],
+        radius: Math.hypot(300e-9, 160e-9, 6e-9),
+        size: [600e-9, 320e-9, 12e-9],
+      },
+      1,
+    );
+
+    expect(positions).not.toBeNull();
+    expect(positions).toHaveLength(12 * 6);
+    for (let offset = 0; offset < (positions?.length ?? 0); offset += 6) {
+      const changedAxes = [0, 1, 2].filter(
+        (axis) => positions![offset + axis] !== positions![offset + 3 + axis],
+      );
+      expect(changedAxes).toHaveLength(1);
+    }
+  });
+
   it("passes the airbox selection handler into mesh part layers", () => {
     const onSelectPart = vi.fn();
     const topologyModel = airboxTopology();
@@ -627,7 +651,8 @@ buildReference: null,
 });
 
 describe("SelectionHighlightLayer", () => {
-  it("renders a high-emphasis bounds box for selected primitive or mesh bounds", () => {
+  it("renders an edge-only high-emphasis outline for selected bounds", () => {
+    const tracker = new Viewport3DResourceTracker();
     const element = SelectionHighlightLayerContent({
       bounds: {
         center: [1, 2, 3],
@@ -636,26 +661,34 @@ describe("SelectionHighlightLayer", () => {
       },
       colors,
       materialProfile,
+      tracker,
     });
 
     expect(isValidElement(element)).toBe(true);
-    const boundsBox = element as ReactElement<{
+    expect(element?.type).toBe(BoundsVolumeWireframe);
+    const selectionWireframe = element as ReactElement<{
       bounds: {
         center: [number, number, number];
         radius: number;
         size: [number, number, number];
       };
       color: string;
+      divisions: number;
       opacity: number;
+      policySemantic: string;
+      tracker: Viewport3DResourceTracker;
     }>;
-    expect(boundsBox.props).toMatchObject({
+    expect(selectionWireframe.props).toMatchObject({
       bounds: {
         center: [1, 2, 3],
         radius: 4,
         size: [5, 6, 7],
       },
       color: colors.accent,
+      divisions: 1,
       opacity: materialProfile.selectionShell.opacity,
+      policySemantic: "selectionShell",
+      tracker,
     });
   });
 
@@ -664,6 +697,7 @@ describe("SelectionHighlightLayer", () => {
       bounds: null,
       colors,
       materialProfile,
+      tracker: new Viewport3DResourceTracker(),
     });
     expect(element).toBeNull();
   });

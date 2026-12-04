@@ -1,5 +1,17 @@
 import { resolveSessionAuthoringDiscretization, type SessionDiscretizationCapabilitiesProjection } from "@/kernel/resources/sessionDiscretization";
-import type { LiveStatusResource } from "@/kernel/api/apiTypes";
+import type { ArtifactResource, LiveStatusResource } from "@/kernel/api/apiTypes";
+import { canonicalFrequencyDomainResourceKey } from "@/kernel/resources/frequencyDomainResourceKeys";
+
+export function publishedExplorerFrequencyResources(
+  artifacts: readonly Pick<ArtifactResource, "path">[] | null | undefined,
+): Set<string> {
+  const resources = new Set<string>();
+  for (const artifact of artifacts ?? []) {
+    const resource = canonicalFrequencyDomainResourceKey(artifact.path);
+    if (resource) resources.add(resource);
+  }
+  return resources;
+}
 
 export type ExplorerModelRuntimeStatus = {
   capabilities: Pick<LiveStatusResource["capabilities"], "explicit_topology"> &

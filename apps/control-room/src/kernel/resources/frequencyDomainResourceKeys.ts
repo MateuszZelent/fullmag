@@ -177,6 +177,7 @@ export function canonicalFrequencyDomainResourceKey(
       return ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH;
     case "response/magnetic_response_sweep.v1.json":
     case "response/magnetic_response_sweep.v2.json":
+    case "response/magnetic_response_sweep.v3.json":
       return ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH;
     case "response/progress.v1.json":
       return ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_PROGRESS_V1_PATH;

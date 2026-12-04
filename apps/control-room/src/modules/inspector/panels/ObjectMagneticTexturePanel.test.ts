@@ -25,17 +25,25 @@ describe("ObjectMagneticTexturePanel", () => {
     expect(api.model.syncAuthoringScript).toHaveBeenCalledWith({});
   });
 
-  it("skips best-effort /model/syncs when the committed scene has explicit empty physics_stack and no interactions", async () => {
+  it.each([
+    { serializedStack: "an explicit empty stack", fields: { physics_stack: [] } },
+    { serializedStack: "an omitted empty stack", fields: {} },
+    {
+      serializedStack: "an omitted empty stack next to a non-magnetic object",
+      fields: {},
+      extraObjects: [{ id: "spacer-1", role: "dielectric" }],
+    },
+  ])("skips best-effort /model/syncs with $serializedStack and no interactions", async ({ fields, extraObjects = [] }) => {
     const syncAuthoringScript = vi.fn(async () => ({}));
     const api = { model: { syncAuthoringScript } };
     const incompleteScene = {
       revision: 3,
-      objects: [{
+      objects: [...extraObjects, {
         id: "sphere-1",
         name: "Sphere",
         role: "magnet",
         magnetization_ref: "mag:sphere-1:uniform",
-        physics_stack: [],
+        ...fields,
       }],
       magnetization_assets: [{ id: "mag:sphere-1:uniform" }],
       materials: [{ id: "mat-1", name: "Py", properties: { Ms: 800e3 } }],
@@ -49,6 +57,7 @@ describe("ObjectMagneticTexturePanel", () => {
     const completeScene = {
       ...incompleteScene,
       objects: [
+        ...extraObjects,
         {
           id: "sphere-1",
           name: "Sphere",

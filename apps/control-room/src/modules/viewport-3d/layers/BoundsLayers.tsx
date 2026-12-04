@@ -120,21 +120,23 @@ export function BoundsVolumeWireframe({
   color,
   opacity,
   policySemantic,
+  divisions,
   tracker,
 }: {
   bounds: Viewport3DBounds | null;
   color: ColorRepresentation;
   opacity: number;
-  policySemantic: Extract<RenderSemantic, "featureEdges" | "hiddenEdges">;
+  policySemantic: Extract<RenderSemantic, "featureEdges" | "hiddenEdges" | "selectionShell">;
+  divisions?: number;
   tracker: Viewport3DResourceTracker;
 }) {
   const geometry = useMemo(() => {
-    const positions = buildBoundsVolumeWireframePositions(bounds);
+    const positions = buildBoundsVolumeWireframePositions(bounds, divisions);
     if (!positions) return null;
     const next = new BufferGeometry();
     next.setAttribute("position", new BufferAttribute(positions, 3));
     return next;
-  }, [bounds]);
+  }, [bounds, divisions]);
 
   useEffect(() => {
     if (!geometry) return undefined;
@@ -1009,10 +1011,12 @@ export function SelectionHighlightLayerContent({
   bounds,
   colors,
   materialProfile,
+  tracker,
 }: {
   bounds: Viewport3DBounds | null;
   colors: Viewport3DColors;
   materialProfile: Viewport3DMaterialProfile;
+  tracker: Viewport3DResourceTracker;
 }) {
   const renderPlan = resolveViewport3DSelectionRenderPlan(
     Boolean(bounds),
@@ -1020,10 +1024,13 @@ export function SelectionHighlightLayerContent({
   );
   if (!renderPlan.visible) return null;
   return (
-    <BoundsBox
+    <BoundsVolumeWireframe
       bounds={bounds}
       color={colors.accent}
+      divisions={1}
       opacity={renderPlan.opacity}
+      policySemantic="selectionShell"
+      tracker={tracker}
     />
   );
 }
