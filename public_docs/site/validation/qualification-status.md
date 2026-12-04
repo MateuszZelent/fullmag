@@ -82,17 +82,19 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 
 ### Magnetoelasticity and pure-phonon elastodynamics
 
-Executed FP64 verification across `G1`–`G8` (91/91 individual checks), 4-rank MPI `G8`, and
-zero-magnet `elastic_only` (6/6 benchmark groups) on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`)
-with single-OpenMP `libgomp.so.1` linkage:
+Re-qualified in **PR #631** (2026-12-03, build snapshot `sbb798cd7d959`) across `G1`–`G8`
+(91/91 individual checks), 4-rank MPI `G8` (`scripts/docker_dev_mpi.py --np 4`), and zero-magnet
+`elastic_only` (6/6 benchmark groups) in `FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with
+single-OpenMP `libgomp.so.1` linkage, including true-residual PCG restart on `quasistatic` solves
+and two-step device-resident iterative refinement in `GpuElasticCudssSolver`:
 
-| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & evidence |
+| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Dec 2026 (PR #631) evidence |
 |---|---|---|---|---|---|
 | Mode 1 prescribed strain (`B1`, `B2`) | `validated` | `validated` | `validated` | `validated` | Exact `B1`/`B2` field, engineering-shear halving, and Mode 1 vs. Mode 2 hydrostatic offset (`2.27e-16`) verified in `G1` |
-| Bidirectional quasistatic & elastodynamics (`G1`–`G8`) | `validated` | `validated` | `validated` | `validated` | All 7 crystal symmetries, Bond $SO(3)$, hexagonal `B1..B4`, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping models, `ABL` / `Lysmer–Kuhlemeyer` / `ADE-CFS-PML`, Langevin FDT (`< 3%`), CPU$\leftrightarrow$GPU parity `< 1e-14`, FDM$\leftrightarrow$FEM `3.69e-5` |
-| Coupled magnon–polaron spectrum (`G5` native probes) | `validated` | `validated` | `validated` | `validated` | FDM and FEM spectral probes reproduce the YIG 5 GHz gap within 0.003% |
-| Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Not measured in G6 | Not measured in G6 | The FDM driven sweep reproduced the Mason peak. The separate FEM GPU Sylvester-inertia check found 9/9 modes with `NPIVOTS=0` |
-| 4-rank MPI coupled FEM (`G8`) | `validated` (column halo) | `not_applicable` | `validated` (`ParMETIS` `ncon=3` + `MUMPS`) | `not_applicable` | Identical terminal energy across 4 MPI ranks (`final_E_total=-7.681120e-20 J`); FDM halo `1.79e-16`, FEM MUMPS `2.54e-14` |
+| Bidirectional quasistatic & elastodynamics (`G1`–`G8`) | `validated` | `validated` | `validated` | `validated` | All 7 crystal symmetries, Bond $SO(3)$, hexagonal `B1..B4`, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping models, Flauger Ni/Al bilayer `< 8.51e-14` across all 4 lanes (PCG residual-replacement restart + 2-step `cuDSS` GPU refinement), `ABL` / `Lysmer–Kuhlemeyer` / `ADE-CFS-PML` ($R < 10^{-3}$), Langevin FDT (`< 3%`), CPU$\leftrightarrow$GPU parity `< 2.72e-16`, FDM$\leftrightarrow$FEM `3.69e-5` |
+| Coupled magnon–polaron spectrum (`G5` native probes) | `validated` | `validated` | `validated` | `validated` | FDM and FEM spectral probes reproduce the YIG 5 GHz 1-TA (`79.6312 MHz`) and 3D doublet (`112.6155 MHz`) gaps within `0.003%` (`0.251%` time-domain FFT) |
+| Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Not measured in G6 | Not measured in G6 | Active FMR-pumped YIG/GGG HBAR sweep reproduced Mason `f_peak` to `0.000%` (`34.7×` peak/off-resonance, CPU$\leftrightarrow$GPU `2.07e-12`, `NPIVOTS=0`). Separate FEM GPU Sylvester-inertia check found 9/9 modes (`4.35e-15`, `NPIVOTS=0`) |
+| 4-rank MPI coupled FEM (`G8`) | `validated` (column halo) | `not_applicable` | `validated` (`ParMETIS` `ncon=3` + `MUMPS`) | `not_applicable` | `scripts/docker_dev_mpi.py --np 4` exact batch exit `0` with bit-identical terminal energy across 4 ranks (`final_E_total=-7.681120e-20 J`, deterministic 1-thread Gmsh); FDM halo `1.79e-16`, FEM MUMPS signed displacement `4.41e-14` (`np=4` $L_\infty$ `2.50e-14`) |
 | Pure-phonon `elastic_only` mode (`0` magnets) | `validated` | `validated` | `validated` | `validated` | Bulk LA/TA (`3.63e-14` FEM), Lamb (`0.004%`–`0.434%`), Rayleigh SAW (`0.013%` `YZ-LiNbO3`), Love (`0.022%`–`0.561%`), Sezawa (`0.026%`–`0.819%`); magnetic terms fail closed |
 
 **Fail-closed v2.0 boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid` coupling,

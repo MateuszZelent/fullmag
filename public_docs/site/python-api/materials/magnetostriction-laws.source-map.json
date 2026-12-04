@@ -1,38 +1,44 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/magnetostriction-laws.md",
-    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
-    "reviewed_at": "2026-12-03"
+    "reviewed_revision": "bb3c72e2e336f02e1bdc5334c7e4a231dec226ed",
+    "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Cubic, isotropic, hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "Cubic, isotropic, hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Cubic, isotropic, hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 across G1-G8."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "Cubic, isotropic, hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
+      "reason": "MagnetoelasticMaterial, cubic/isotropic/hexagonal (B1..B4), Melcher rotation, and anisotropy_reference verified in FP64 on RTX 4080 SUPER."
     }
   ],
   "equations": [],
   "symbols": [],
   "sources": [
+    {
+      "id": "source_magnetoelastic_material",
+      "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
+      "symbol": "class MagnetoelasticMaterial",
+      "responsibility": "first-class magnetoelastic material combining magnetic, elastic, and coupling parameters"
+    },
     {
       "id": "source_magnetoelastic_coupling",
       "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
@@ -46,6 +52,12 @@
       "responsibility": "legacy v1/v2 magnetostriction law constructor and IR lowering"
     },
     {
+      "id": "source_published_material_version",
+      "path": "packages/fullmag-py/src/fullmag/_material_versions.py",
+      "symbol": "class PublishedMaterialVersion",
+      "responsibility": "read-only catalog material version and built-in 10-material SI library"
+    },
+    {
       "id": "source_ir_coupling",
       "path": "crates/fullmag-ir/src/mechanics.rs",
       "symbol": "ObjectMagnetoelasticModuleIR",
@@ -56,11 +68,167 @@
       "path": "crates/fullmag-ir/src/mechanics.rs",
       "symbol": "MagnetostrictionLawIR",
       "responsibility": "canonical Rust IR enum for cubic, isotropic, and hexagonal laws"
+    },
+    {
+      "id": "source_material_class",
+      "path": "crates/fullmag-authoring/src/material_source.rs",
+      "symbol": "MaterialClass",
+      "responsibility": "canonical material-class enum and cross-domain validation across Rust and API v2"
     }
   ],
   "public_api": {
-    "owner": "fm.MagnetoelasticCoupling(...) and fm.MagnetostrictionLaw(...)",
+    "owner": "fm.MagnetoelasticMaterial(...), fm.MagnetoelasticCoupling(...), and fm.MagnetostrictionLaw(...)",
     "parameters": [
+      {
+        "python": "MagnetoelasticMaterial.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "non-empty",
+        "meaning": "`magnetoelastic` material identifier",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "materials[].name"
+      },
+      {
+        "python": "MagnetoelasticMaterial.magnetic",
+        "type": "Material | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "required in composed form; exclusive with flat kwargs",
+        "meaning": "ferromagnetic constitutive record",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "materials[]"
+      },
+      {
+        "python": "MagnetoelasticMaterial.elasticity",
+        "type": "Elasticity | ElasticMaterial | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "required in composed form; Born SPD",
+        "meaning": "elastic constitutive record",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[]"
+      },
+      {
+        "python": "MagnetoelasticMaterial.coupling",
+        "type": "MagnetoelasticCoupling | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "required in composed form; symmetry-compatible with `elasticity`",
+        "meaning": "magnetoelastic coupling law",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[]"
+      },
+      {
+        "python": "MagnetoelasticMaterial.Ms",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "positive finite in flat form",
+        "meaning": "saturation magnetization $M_s$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "materials[].saturation_magnetisation"
+      },
+      {
+        "python": "MagnetoelasticMaterial.A",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "positive finite (or via `Aex`, never conflicting)",
+        "meaning": "exchange stiffness $A_{\\mathrm{ex}}$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "materials[].exchange_stiffness"
+      },
+      {
+        "python": "MagnetoelasticMaterial.alpha",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "finite non-negative in flat form",
+        "meaning": "Gilbert damping $\\alpha$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "materials[].damping"
+      },
+      {
+        "python": "MagnetoelasticMaterial.symmetry",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "one of 7 symmetries or inferred from elastic constants",
+        "meaning": "elastic crystal symmetry",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].stiffness.symmetry"
+      },
+      {
+        "python": "MagnetoelasticMaterial.rho",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{kg\\,m^{-3}}$",
+        "validation": "positive finite in flat form",
+        "meaning": "mass density $\\rho$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "elasticity_modules[].density_kg_m3"
+      },
+      {
+        "python": "MagnetoelasticMaterial.magnetoelastic_kind",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`\"cubic\"`, `\"isotropic\"`, `\"hexagonal\"`, or inferred",
+        "meaning": "magnetostriction symmetry family",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].law.kind"
+      },
+      {
+        "python": "MagnetoelasticMaterial.B1",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "finite; cubic/hexagonal",
+        "meaning": "first magnetoelastic constant $B_1$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].law.b1"
+      },
+      {
+        "python": "MagnetoelasticMaterial.B2",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "finite; cubic/hexagonal",
+        "meaning": "second magnetoelastic constant $B_2$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].law.b2"
+      },
+      {
+        "python": "MagnetoelasticMaterial.lambda_s",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "finite; isotropic coupling",
+        "meaning": "isotropic saturation magnetostriction $\\lambda_s$",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].law.lambda_s"
+      },
+      {
+        "python": "MagnetoelasticMaterial.anisotropy_reference",
+        "type": "str | None",
+        "default": "\"stress_free\"",
+        "si_unit": "$1$",
+        "validation": "`\"stress_free\"` or `\"clamped\"`",
+        "meaning": "reference state for $K_{c1}$ renormalization",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].anisotropy_reference"
+      },
+      {
+        "python": "MagnetoelasticMaterial.include_rotation",
+        "type": "bool | None",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean",
+        "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ rotational coupling",
+        "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
+        "problem_ir": "magnetoelastic_modules[].include_lattice_rotation"
+      },
       {
         "python": "MagnetoelasticCoupling.kind",
         "type": "str",
