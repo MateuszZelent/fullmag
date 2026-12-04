@@ -105,7 +105,10 @@ def _resume_quarantines(b, store, output, control_root, build_root):
         _finish_quarantine(b, store, output, control_root, build_root, proof)
 
 
-def _quarantine_mismatch(b, store, output, control_root, build_root, candidate, marker, receipt, raw):
+def _quarantine_mismatch(
+    b, store, output, control_root, build_root, candidate, marker, receipt, raw,
+    *, reason="shared-input-receipt-mismatch",
+):
     records = receipt["artifacts"]
     if marker["artifact_inventory_sha256"] != b._sha256_bytes(b._canonical(records)):
         b._fail("ready shared candidate marker inventory differs")
@@ -124,7 +127,7 @@ def _quarantine_mismatch(b, store, output, control_root, build_root, candidate, 
     inventory = _quarantine_inventory(b, candidate)
     proof = {"schema": QUARANTINE_SCHEMA, "state": "prepared", "name": candidate.name,
         "output": str(output), "build_root": str(build_root), "group": group,
-        "reason": "shared-input-receipt-mismatch", "marker_sha256": b._sha256_bytes(marker_raw),
+        "reason": reason, "marker_sha256": b._sha256_bytes(marker_raw),
         "receipt_sha256": b._sha256_bytes(raw), "inventory": inventory,
         "inventory_sha256": b._sha256_bytes(b._canonical(inventory))}
     _immutable_receipt(b, archive / (candidate.name + ".prepared.json"), proof)
@@ -173,7 +176,19 @@ def recover_ready(b, output, control_root, build_root):
         receipt, raw, _ = b._validated_package(candidate, "shared ready candidate", exclude_candidate_marker=True)
         binding = receipt.get("shared_package")
         if binding is None:
-            continue  # Legacy ready candidates retain their Make-attempt proof.
+            # The current DEV path builds this candidate before binding it to
+            # the shared key. An interrupted or rejected publication leaves
+            # a valid private payload, but no admissible current package.
+            if (b.os.environ.get("FULLMAG_PRIVATE_GROUP_STORAGE") == "group-volume-v1"
+                    and receipt.get("operation") == "direct-compose-build"):
+                try:
+                    _quarantine_mismatch(
+                        b, store, output, control_root, build_root, candidate, marker, receipt, raw,
+                        reason="unpublished-group-package",
+                    )
+                except shared.StoreError as error:
+                    b._fail(str(error))
+            continue
         if not isinstance(binding, dict) or binding.get("schema") != shared.SCHEMA:
             b._fail("ready candidate shared package binding is invalid")
         inputs = binding.get("inputs")
