@@ -37,6 +37,23 @@ export { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 export { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 export { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
 export {
+  buildDispersion3DExportResult,
+  buildDispersion3DExportTargets,
+  defaultDispersionCoordinateMode,
+  exportDispersion3DModelFile,
+  exportDispersion3DPngFile,
+  exportIfc2DPngFile,
+  renderDispersion3DPngBlob,
+  renderDispersion3DToContext,
+  renderIfc2DToContext,
+  suggestedDispersionFilenameStem,
+  summarizeDispersion3DMesh,
+  type Dispersion3DCoordinateMode,
+  type Dispersion3DExportMeshOptions,
+  type Dispersion3DExportRequest,
+  type Dispersion3DMeshSummary,
+} from "./dispersionExport";
+export {
   HYBRIDIZATION_GRADIENT_CSS,
   clampHybridizationIndex,
   classifyHybridizationRegime,
