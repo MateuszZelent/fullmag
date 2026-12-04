@@ -19,6 +19,22 @@ FEM_CASE_INTEGRATOR  heun | rk4 | rk23 | rk45                (default heun)
 FEM_CASE_PRECONDITIONER  AMG | JACOBI | default              (default AMG)
 FEM_CASE_GPU_STRATEGY    auto | cg_amg | cudss               (default auto; GPU demag solver)
 
+Native solver & diagnostic knobs honored by the FEM GPU runtime:
+
+FULLMAG_FEM_DEMAG_GPU_HYPRE_PCG_GRAPH  auto | on | off       (default on; CUDA-Graph batched PCG/AMG)
+FULLMAG_FEM_DEMAG_GPU_PCG_DIAG         0 | 1                 (default 0; log graph launches/syncs)
+FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC  0 | 1                 (default 0; cuDSS >= 0.7 deterministic mode)
+
+PCIe transfer measurement on WSL2 (Issue #584 Finding 6):
+    Under WSL2/WDDM, NVIDIA CUPTI Activity API fails with
+    ``CUPTI_ERROR_INVALID_DEVICE`` because WDDM does not expose hardware
+    CUPTI profiling counters inside WSL2 (native Linux exposes CUPTI normally).
+    When running on WSL2, use the NVML PCIe counter fallback implemented in
+    ``scripts/benchmarks/nvml_gpu_sample.c`` (NVML field IDs 197 TX GPU->host
+    and 198 RX host->GPU) via ``scripts/benchmarks/rig_probe.py`` and summarise
+    idle-subtracted TX/RX and per-step differenced PCIe traffic with
+    ``scripts/benchmarks/analyze_rig_probe.py``.
+
 The time step must stay below the exchange stability limit of the finest
 element (strict mode rejects larger steps; the limit scales with hmax^2,
 about 4.8e-14 s at hmax = 2.5 nm). With ``default`` the script does not set a
