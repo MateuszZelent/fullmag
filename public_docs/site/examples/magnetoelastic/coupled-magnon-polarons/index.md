@@ -122,66 +122,22 @@ bare magnon frequency crosses the transverse acoustic branch at $f^* = 5.000\,\m
   magnon–phonon character ($\chi_{\mathrm{ph}} = 0.5$), while the counter-rotating $\mathrm{TA}_-$
   mode stays dark at $5.000\,\mathrm{GHz}$ ($\chi_{\mathrm{ph}} = 1.0$).
 
-### Stage-first Python script (`G5` coupled `Eigenmodes`)
+### Reproducing the `G5` spectrum
 
-```python
-# %% Stage-first YIG 5 GHz magnon-polaron anticrossing eigenmodes
-import math
-import fullmag as fm
-
-c_t = math.sqrt(76.4e9 / 5170.0)
-k_star = 2.0 * math.pi * 5.0e9 / c_t
-
-study = fm.study("yig_magnon_polaron_5ghz")
-study.engine("fdm")
-study.device("gpu", precision="double")
-study.mode("strict")
-study.pbc(x=1, y=1, z=1)
-study.cell(10e-9, 10e-9, 10e-9)
-
-yig = study.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="YIG_bulk", object_id="yig")
-yig.Ms = 140.0e3
-yig.Aex = 3.7e-12
-yig.alpha = 1.0e-4
-yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
-yig.elasticity = fm.Elasticity(
-    symmetry="cubic",
-    rho=5170.0,
-    C11=269.0e9,
-    C12=107.7e9,
-    C44=76.4e9,
-)
-yig.magnetoelastic = fm.MagnetoelasticCoupling(
-    kind="cubic",
-    B1=3.48e5,
-    B2=6.96e5,
-    include_rotation=True,
-)
-
-study.exchange()
-study.disable_demag()
-study.b_ext(0.1782, theta=0.0, phi=0.0)
-study.stages.add_eigenmodes(
-    stage_id="mp_crossing",
-    count=6,
-    target="nearest",
-    target_frequency=5.0e9,
-    k_sampling=fm.KPoint("KSTAR", (0.0, 0.0, k_star)),
-    include_demag=False,
-    include_mechanics=True,
-    damping_policy="ignore",
-    bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
-)
-```
+The checked-in G5 script runs `fdm-spectral-probe` and `fem-magnon-polaron-probe` for the spectral
+rows below, and a separate FDM GPU time-domain FFT. Run the G5 command in
+[Reproducing the qualification scripts](#reproducing-the-qualification-scripts) with a native
+FullMag build. A magnetic FDM `Eigenmodes` stage with `include_mechanics=True` has an additional
+input contract: supply a certified mechanical equilibrium through `equilibrium_mechanics`.
 
 ### Verified `G5` results across all four lanes
 
 | Lane / method | 1-TA gap [MHz] (err) | 3D doublet gap [MHz] (err) | Dark $\mathrm{TA}_-$ [GHz] ($\chi_{\mathrm{ph}}$) | Hybrid $\chi_{\mathrm{ph}}^{(\pm)}$ |
 |---|---|---|---|---|
-| `FDM CPU` (`Eigenmodes`) | `79.6308` (`0.001%`) | `112.6135` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
-| `FDM GPU` (`Eigenmodes`) | `79.6308` (`0.001%`) | `112.6135` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
-| `FEM CPU` (`Eigenmodes`) | `79.6337` (`0.003%`) | `112.6177` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
-| `FEM GPU` (`Eigenmodes`) | `79.6337` (`0.003%`) | `112.6177` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
+| `FDM CPU` (`fdm-spectral-probe`) | `79.6308` (`0.001%`) | `112.6135` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
+| `FDM GPU` (`fdm-spectral-probe`) | `79.6308` (`0.001%`) | `112.6135` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
+| `FEM CPU` (`fem-magnon-polaron-probe`) | `79.6337` (`0.003%`) | `112.6177` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
+| `FEM GPU` (`fem-magnon-polaron-probe`) | `79.6337` (`0.003%`) | `112.6177` (`0.002%`) | `4.99968` (`0.99997`) | `(0.49859, 0.50141)` |
 | `FDM GPU` (40 ns TD FFT) | — | `112.3327` (`0.251%`) | — | — |
 
 In-plane angular selection rules are also verified on `fdm_cpu_native_hpc`: LA coupling follows
@@ -199,69 +155,15 @@ decomposition $u_\pm(z) = \frac{1}{2}[u_x(z) \mp (i\omega Z)^{-1}\sigma_{xz}^{\m
 must use the purely elastic stress $\sigma_{xz}^{\mathrm{el}} = C_{44}\partial_z u_x$ rather than
 the total stress $\sigma_{xz}^{\mathrm{tot}}$.
 
-### Stage-first Python script (`G6` YIG/GGG HBAR `FrequencyResponse`)
+### Reproducing the `G6` coupled response
 
-```python
-# %% Stage-first YIG/GGG HBAR coupled FrequencyResponse
-import fullmag as fm
-
-t_yig = 200e-9
-t_ggg = 1500e-9
-
-study = fm.study("yig_ggg_hbar_response")
-study.engine("fdm")
-study.device("gpu", precision="double")
-study.mode("strict")
-study.pbc(x=1, y=1, z=0)
-study.cell(20e-9, 20e-9, 20e-9)
-
-ggg = study.solid(
-    fm.Box(40e-9, 40e-9, t_ggg).translate((0.0, 0.0, -0.5 * t_ggg)),
-    name="GGG_substrate",
-    object_id="ggg",
-)
-ggg.elasticity = fm.Elasticity(
-    symmetry="cubic",
-    rho=7080.0,
-    C11=285.7e9,
-    C12=114.9e9,
-    C44=90.2e9,
-    damping=fm.MassProportionalDamping(eta_m_per_s=2.0e7),
-)
-ggg.mechanical_bc.traction_free(faces=("z-",))
-
-yig = study.geometry(
-    fm.Box(40e-9, 40e-9, t_yig).translate((0.0, 0.0, 0.5 * t_yig)),
-    name="YIG_film",
-    object_id="yig",
-)
-yig.Ms = 140.0e3
-yig.Aex = 3.7e-12
-yig.alpha = 5.0e-4
-yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
-yig.elasticity = fm.Elasticity(
-    symmetry="cubic",
-    rho=5170.0,
-    C11=269.0e9,
-    C12=107.7e9,
-    C44=76.4e9,
-    damping=fm.MassProportionalDamping(eta_m_per_s=2.0e7),
-)
-yig.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
-yig.mechanical_bc.traction_free(faces=("z+",))
-
-study.exchange()
-study.disable_demag()
-study.b_ext(0.04, theta=0.0, phi=0.0)
-study.stages.add_frequency_response(
-    frequencies_hz=[1.10e9, 1.1343e9, 1.17e9],
-    excitation_field_au_per_m=(1.0, 0.0, 0.0),
-    include_demag=False,
-    include_mechanics=True,
-    damping_policy="include",
-    bc="free",
-)
-```
+The G6 command below uses the checked-in YIG/GGG qualification script and its Mason reference.
+The driven-response case uses a 100 nm YIG layer, a 1.5 µm GGG layer, and a 25 nm grid with a
+one-cell cross-section. It tunes the bare FMR near 5 GHz, uses the clamped anisotropy reference,
+disables lattice rotation, and sweeps seven frequencies around the first shear resonance.
+The script binds the equilibrium displacement and includes mechanical damping. The public
+FDM `FrequencyResponse` runner requires an equilibrium mechanical state for this magnetic
+coupled response.
 
 ### Verified `G6` summary
 
@@ -270,7 +172,7 @@ study.stages.add_frequency_response(
 | Passive YIG/GGG Fresnel (`FDM GPU`) | $T_{u,v} = 0.88065$, $T_\sigma = 1.11922$, $T_P = 0.98565$, $R_P+T_P = 0.999996$ | `0.8805`, `1.1195`, `0.9857` (max err `0.028%`) |
 | Active HBAR Mason roots ($t_{\mathrm{GGG}} = 1.5, 3.0\,\mu\mathrm{m}$) | First 4 overtones match Mason transfer matrix | Max relative error `0.161%` (`1.5 µm`) / `0.043%` (`3.0 µm`) |
 | FEM GPU Sylvester inertia (`CUDSS_C_64F`) | `9/9` modes found, `0` missed, `NPIVOTS = 0` | Max diff vs. dense reference `4.45e-15` |
-| Coupled `FrequencyResponse` (`PARDISO` vs. `cuDSS`) | `f_peak = 1.1343 GHz` (`34.7×` peak/off-peak), residual `3.82e-14` | `0.000%` vs. Mason; CPU$\leftrightarrow$GPU `m=1.02e-15`, `u=1.91e-12` |
+| Coupled FDM `FrequencyResponse` (CPU `PARDISO` and GPU `cuDSS`) | `f_peak = 1.1343 GHz` (`34.7×` peak/off-peak), residual `3.82e-14` | `0.000%` vs. Mason; CPU$\leftrightarrow$GPU `m=1.02e-15`, `u=1.91e-12` |
 
 ---
 

@@ -243,9 +243,9 @@
         "python": "ElasticMaterial.eta_mech",
         "type": "float | None",
         "default": "None",
-        "si_unit": "$\\mathrm{Pa\\,s}$",
+        "si_unit": "$\\mathrm{s^{-1}}$ when lowered to v2",
         "validation": "finite and non-negative when supplied",
-        "meaning": "legacy v1 mechanical damping slot",
+        "meaning": "legacy damping slot mapped to mass-proportional drag in v2",
         "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
         "problem_ir": "elastic_materials[].mechanical_damping"
       },

@@ -72,8 +72,8 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
 | `MagnetoelasticCoupling.kind` | `str` | `"cubic"` | $1$ | `"cubic"`, `"isotropic"`, or `"hexagonal"` | magnetostriction symmetry family | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.kind` |
-| `MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_100`) and hexagonal | first magnetoelastic constant $B_1$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b1` |
-| `MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_111`) and hexagonal | second magnetoelastic constant $B_2$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b2` |
+| `MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_100`) and hexagonal | first magnetoelastic constant $B_1$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b1` (cubic), `magnetoelastic_modules[].law.b1_pa` (hexagonal) |
+| `MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_111`) and hexagonal | second magnetoelastic constant $B_2$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b2` (cubic), `magnetoelastic_modules[].law.b2_pa` (hexagonal) |
 | `MagnetoelasticCoupling.B3` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; required for `"hexagonal"` | third hexagonal constant $B_3$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b3_pa` |
 | `MagnetoelasticCoupling.B4` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; required for `"hexagonal"` | fourth hexagonal shear constant $B_4$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b4_pa` |
 | `MagnetoelasticCoupling.lambda_100` | `float \| None` | `None` | $1$ | finite; converted to `b1` via `.elasticity` | cubic $[100]$ saturation magnetostriction | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b1` |
@@ -83,8 +83,8 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
 | `MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free"` or `"clamped"` | reference state for $K_{c1}$ renormalization | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].anisotropy_reference` |
 | `MagnetostrictionLaw.name` | `str` | `required` | $1$ | non-empty | legacy law identifier | FDM/FEM CPU/GPU: legacy Mode 1 IR | `name` |
 | `MagnetostrictionLaw.kind` | `str` | `"cubic"` | $1$ | `"cubic"`, `"isotropic"`, or `"hexagonal"` | legacy law family | FDM/FEM CPU/GPU: legacy Mode 1 IR | `kind` |
-| `MagnetostrictionLaw.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | required finite for `"cubic"` and `"hexagonal"` | first magnetoelastic coefficient | FDM/FEM CPU/GPU: legacy Mode 1 IR | `b1` |
-| `MagnetostrictionLaw.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | required finite for `"cubic"` and `"hexagonal"` | second magnetoelastic coefficient | FDM/FEM CPU/GPU: legacy Mode 1 IR | `b2` |
+| `MagnetostrictionLaw.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | required finite for `"cubic"` and `"hexagonal"` | first magnetoelastic coefficient | FDM/FEM CPU/GPU: legacy Mode 1 IR | `b1` (cubic), `b1_pa` (hexagonal) |
+| `MagnetostrictionLaw.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | required finite for `"cubic"` and `"hexagonal"` | second magnetoelastic coefficient | FDM/FEM CPU/GPU: legacy Mode 1 IR | `b2` (cubic), `b2_pa` (hexagonal) |
 | `MagnetostrictionLaw.lambda_s` | `float \| None` | `None` | $1$ | required finite for `"isotropic"` | isotropic saturation magnetostriction | FDM/FEM CPU/GPU: legacy Mode 1 IR | `lambda_s` |
 
 ### Stage-first example
@@ -164,8 +164,8 @@ assert hex_ir["law"]["b4_pa"] == 1.2e6
 |---|---|---|---|
 | FDM | CPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 (`G1`–`G8`) |
 | FDM | GPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
-| FEM | CPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 (`G1`–`G8` + 4-rank MPI `G8`) |
-| FEM | GPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
+| FEM | CPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 (`G1`–`G8` + 4-rank MPI `G8`) |
+| FEM | GPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
 
 (python-api-materials-magnetostriction-laws-implementation-mapping)=
 ## Implementation mapping

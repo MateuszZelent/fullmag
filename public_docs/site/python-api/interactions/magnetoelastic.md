@@ -83,15 +83,18 @@ continuum derivations, boundary conditions, and solver details, see
 
 ### Parameters
 
+For Run and Relax, `mechanics=None` lets authoring resolve the stage mode from the study.
+Pass `mechanics="none"` to disable mechanics explicitly.
+
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
-| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `"none"`, `"prescribed_strain"`, `"quasistatic"`, or `"elastodynamics"` | mechanical coupling mode for a run stage | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanics` |
-| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `"auto"`, `"verlet"`, `"imex_z"`, `"implicit_hht"`, `"generalized_alpha"`, or `"central_difference"` | elastodynamics time integrator | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanical_scheme` |
-| `study.stages.add_run.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | finite positive when supplied | explicit/implicit mechanical step override | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanical_dt` |
-| `study.stages.add_relax.mechanics` | `str` | `"none"` | $1$ | `"none"`, `"prescribed_strain"`, or `"quasistatic"` | mechanical coupling mode for a relax stage | FDM/FEM CPU/GPU: validated (FP64) | `studies[].relax.mechanics` |
-| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | finite positive scalar | relative residual tolerance for quasistatic equilibrium | FDM/FEM CPU/GPU: validated (FP64) | `studies[].relax.elastic_rtol` |
-| `study.stages.add_eigenmodes.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FDM/FEM CPU/GPU: validated (FP64) | `studies[].eigenmodes.include_mechanics` |
-| `study.stages.add_frequency_response.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled driven harmonic response | FDM/FEM CPU/GPU: validated (FP64) | `studies[].frequency_response.include_mechanics` |
+| `study.stages.add_run.mechanics` | `str \| None` | `None` | $1$ | `"none"`, `"prescribed_strain"`, `"quasistatic"`, or `"elastodynamics"` | mechanical coupling mode for a run stage | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `"auto"`, `"verlet"`, `"imex_z"`, `"implicit_hht"`, `"generalized_alpha"`, or `"central_difference"` | elastodynamics time integrator | FDM: `auto`, `verlet`, `imex_z`, `implicit_hht`. FEM: `auto`, `generalized_alpha`, `central_difference`. | `problem_meta.runtime_metadata.mechanical_policy.mechanical_scheme` |
+| `study.stages.add_run.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | finite positive when supplied | explicit/implicit mechanical step override | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics.mechanical_dt` |
+| `study.stages.add_relax.mechanics` | `str \| None` | `None` | $1$ | `"none"`, `"prescribed_strain"`, or `"quasistatic"` | mechanical coupling mode for a relax stage | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | finite positive scalar | relative residual tolerance for quasistatic equilibrium | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics.picard_tolerance` |
+| `study.stages.add_eigenmodes.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FDM/FEM CPU/GPU: validated (FP64) | `study.include_mechanics` |
+| `study.stages.add_frequency_response.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled driven harmonic response | FDM/FEM CPU/GPU: validated (FP64) | `study.include_mechanics` |
 | `magnet` | `str` | `required` | $1$ | non-empty magnet link | legacy v1 magnetic object link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `magnet` |
 | `body` | `str` | `required` | $1$ | non-empty body link | legacy v1 mechanical body link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `body` |
 | `law` | `str` | `required` | $1$ | non-empty law link | legacy v1 magnetostriction law link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `law` |
@@ -110,7 +113,7 @@ continuum derivations, boundary conditions, and solver details, see
 ### Stage-first example
 
 ```python
-# %% Stage-first bidirectional YIG/GGG coupled study (relax -> elastodynamics -> eigenmodes)
+# %% Stage-first bidirectional YIG/GGG coupled study (relax -> elastodynamics)
 import fullmag as fm
 
 study = fm.study("yig_ggg_coupled_api_example")
@@ -165,27 +168,24 @@ study.stages.add_run(
     mechanics="elastodynamics",
     mechanical_scheme="verlet",
 )
-study.stages.add_eigenmodes(
-    stage_id="modes",
-    count=6,
-    k_sampling=fm.KPoint("KZ", (0.0, 0.0, 8.17e6)),
-    include_demag=False,
-    include_mechanics=True,
-)
-
 # %% Verify lowered ProblemIR contains both elasticity and magnetoelastic modules
 ir = study.to_ir(stage_index=1)
 assert len(ir["elasticity_modules"]) == 2
 assert len(ir["magnetoelastic_modules"]) == 1
+assert ir["study"]["mechanics"]["kind"] == "elastodynamics"
 ```
+
+A coupled magnetic spectral stage needs a mechanical equilibrium binding. For FDM
+`Eigenmodes` at nonzero $k_z$, the grid also needs periodicity along `z`. The bilayer
+above is open along `z` and demonstrates time evolution after quasistatic relaxation.
 
 (python-api-interactions-magnetoelastic-problem-ir)=
 ## ProblemIR
 
 Calling `study.to_ir()` lowers per-object mechanics into top-level `elasticity_modules[]`,
 `magnetoelastic_modules[]`, `mechanical_bcs[]`, and `acoustic_drives[]` arrays alongside stage
-mechanics fields (`mechanics`, `mechanical_scheme`, `mechanical_solver`, `elastic_rtol`,
-`include_mechanics`). Legacy `fm.Magnetoelastic.to_ir()` emits
+mechanics fields under `study`. The mode and its numerical parameters live in `study.mechanics`.
+A requested scheme or linear solver is recorded in `problem_meta.runtime_metadata.mechanical_policy`. Legacy `fm.Magnetoelastic.to_ir()` emits
 `{"kind": "magnetoelastic", "magnet": ..., "body": ..., "law": ...}`.
 
 (python-api-interactions-magnetoelastic-round-trip-and-failure-semantics)=
@@ -205,7 +205,7 @@ mechanics fields (`mechanics`, `mechanical_scheme`, `mechanical_solver`, `elasti
 | Backend lane | Authoring & IR | Runtime status & discretization notes |
 |---|---|---|
 | FEM CPU | Supported | Validated (`G1`–`G8`, 4-rank MPI `G8`, `elastic_only`): `SubMesh`, `Generalized-alpha`, `Central Difference`, `PGBB`/`NCG`, `oneMKL PARDISO`, `MUMPS`, `SLEPc EPS_GNHEP`. |
-| FEM GPU | Supported | Validated (`G1`–`G8`, `elastic_only`, RTX 4080 SUPER): `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, complex `cuDSS` Block-Ritz & driven response. |
+| FEM GPU | Supported | Validated (`G1`–`G8`, `elastic_only`, RTX 4080 SUPER): `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, complex `cuDSS` Block-Ritz. G6's measured driven-response comparison uses FDM CPU and GPU. |
 | FDM CPU | Supported | Validated (`G1`–`G8`, `elastic_only`): Virieux, 4-grid Lebedev, `HEVI IMEX-z`, `SpectralZThomasPCG`, `oneMKL PARDISO`, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance. |
 | FDM GPU | Supported | Validated (`G1`–`G8`, `elastic_only`, RTX 4080 SUPER): 3.5D ping-pong CUDA `Verlet`/`IMEX-z`, `cuDSS`/`GMG`, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance. |
 

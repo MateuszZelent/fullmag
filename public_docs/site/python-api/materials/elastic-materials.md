@@ -97,7 +97,7 @@ stability conditions, and damping definitions.
 | `ElasticMaterial.C12` | `float` | `required` | $\mathrm{Pa}$ | finite and positive | legacy v1 cubic stiffness $C_{12}$ | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].c12` |
 | `ElasticMaterial.C44` | `float` | `required` | $\mathrm{Pa}$ | finite and positive | legacy v1 cubic shear stiffness $C_{44}$ | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].c44` |
 | `ElasticMaterial.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite and positive | legacy v1 mass density | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].density` |
-| `ElasticMaterial.eta_mech` | `float \| None` | `None` | $\mathrm{Pa\,s}$ | finite and non-negative when supplied | legacy v1 mechanical damping slot | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].mechanical_damping` |
+| `ElasticMaterial.eta_mech` | `float \| None` | `None` | $\mathrm{s^{-1}}$ when lowered to v2 | finite and non-negative when supplied | legacy damping slot mapped to mass-proportional drag in v2 | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].mechanical_damping` |
 | `ElasticBody.name` | `str` | `required` | $1$ | non-empty | legacy v1 elastic body identifier | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_bodies[].name` |
 | `ElasticBody.geometry` | `Geometry` | `required` | $1$ | typed geometry object | legacy v1 solid geometry | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_bodies[].geometry` |
 | `ElasticBody.elastic_material` | `ElasticMaterial` | `required` | $1$ | `ElasticMaterial` instance | legacy v1 elastic material link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_bodies[].elastic_material` |

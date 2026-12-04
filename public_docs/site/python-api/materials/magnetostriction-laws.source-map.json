@@ -79,7 +79,7 @@
         "validation": "finite; cubic (or via `lambda_100`) and hexagonal",
         "meaning": "first magnetoelastic constant $B_1$",
         "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
-        "problem_ir": "magnetoelastic_modules[].law.b1"
+        "problem_ir": "magnetoelastic_modules[].law.b1 (cubic), magnetoelastic_modules[].law.b1_pa (hexagonal)"
       },
       {
         "python": "MagnetoelasticCoupling.B2",
@@ -89,7 +89,7 @@
         "validation": "finite; cubic (or via `lambda_111`) and hexagonal",
         "meaning": "second magnetoelastic constant $B_2$",
         "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
-        "problem_ir": "magnetoelastic_modules[].law.b2"
+        "problem_ir": "magnetoelastic_modules[].law.b2 (cubic), magnetoelastic_modules[].law.b2_pa (hexagonal)"
       },
       {
         "python": "MagnetoelasticCoupling.B3",
@@ -189,7 +189,7 @@
         "validation": "required finite for `\"cubic\"` and `\"hexagonal\"`",
         "meaning": "first magnetoelastic coefficient",
         "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "b1"
+        "problem_ir": "b1 (cubic), b1_pa (hexagonal)"
       },
       {
         "python": "MagnetostrictionLaw.B2",
@@ -199,7 +199,7 @@
         "validation": "required finite for `\"cubic\"` and `\"hexagonal\"`",
         "meaning": "second magnetoelastic coefficient",
         "backend_support": "FDM/FEM CPU/GPU: legacy Mode 1 IR",
-        "problem_ir": "b2"
+        "problem_ir": "b2 (cubic), b2_pa (hexagonal)"
       },
       {
         "python": "MagnetostrictionLaw.lambda_s",
