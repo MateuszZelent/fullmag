@@ -456,6 +456,7 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::material_library::MaterialLibraryDeleteResource,
         fullmag_authoring::MaterialClass,
         fullmag_authoring::MaterialElasticSymmetry,
+        fullmag_authoring::MaterialMechanicalDamping,
         fullmag_authoring::MaterialMagnetoelasticKind,
         fullmag_authoring::MaterialAnisotropyReference,
         fullmag_authoring::SceneMaterialSource,

@@ -1335,9 +1335,14 @@ def render_loaded_problem_as_script(
     if material_metadata is not None:
         from fullmag.runtime.material_assets import canonical_material_assets
 
-        lines.append(
-            f"fm.runtime_metadata('material_assets', {_py_literal(canonical_material_assets(material_metadata))})"
+        material_assets_literal = format_literal(
+            canonical_material_assets(material_metadata),
+            style=DEFAULT_STYLE,
+            float_mode="roundtrip",
+            allow_none=True,
+            context="canonical rewrite",
         )
+        lines.append(f"fm.runtime_metadata('material_assets', {material_assets_literal})")
 
     base_runtime_meta = _normalize_mapping(base_problem.runtime_metadata)
     base_viz_hint = _normalize_mapping(base_runtime_meta.get("visualization_hint"))

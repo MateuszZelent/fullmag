@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-12-04
-reviewed_revision: bb3c72e2e336f02e1bdc5334c7e4a231dec226ed
+reviewed_revision: fc0e4e97cd4a7d09a47068096b7ec81972d8bffd
 ---
 
 # Elastic materials
@@ -206,7 +206,7 @@ study.stages.add_relax(
     elastic_rtol=1.0e-10,
 )
 
-# %% Inspect lowered Elasticity module IR and catalog round-trip
+# %% Inspect lowered Elasticity module IR and full catalog round-trip
 mod_ir = spacer.elasticity.to_module_ir("spacer")
 assert linbo3.material_class == "elastic_solid"
 assert mod_ir["density_kg_m3"] == 4647.0
@@ -215,6 +215,27 @@ reconstructed = fm.ElasticMaterial.from_catalog_properties(
     "Custom_LiNbO3", linbo3.to_catalog_properties()
 )
 assert reconstructed == linbo3
+
+# Full v2 catalog round-trip: rotated orthorhombic solid with Akhiezer f*Q Kelvin-Voigt damping
+ortho = fm.ElasticMaterial(
+    "Rotated_Ortho",
+    symmetry="orthorhombic",
+    rho=4000.0,
+    C11=220.0e9,
+    C12=80.0e9,
+    C13=70.0e9,
+    C22=210.0e9,
+    C23=75.0e9,
+    C33=240.0e9,
+    C44=65.0e9,
+    C55=70.0e9,
+    C66=68.0e9,
+    crystal_axes=fm.CrystalOrientation.miller(x=(1, -1, 0), z=(1, 1, 1)),
+    damping=fm.KelvinVoigtDamping.from_fQ(fQ_longitudinal=1.0e13, fQ_transverse=5.0e12),
+)
+assert fm.ElasticMaterial.from_catalog_properties(
+    "Rotated_Ortho", ortho.to_catalog_properties()
+) == ortho
 ```
 
 (python-api-materials-elastic-materials-problem-ir)=
@@ -228,8 +249,11 @@ assert reconstructed == linbo3
   round-trips; `KelvinVoigtDamping.from_fQ(...)` materializes its 21-entry PSD viscosity tensor
   against the object's stiffness matrix.
 - `ElasticMaterial.to_catalog_properties()` emits the canonical `SceneMaterialSourceProperties`
-  payload (`material_class="elastic_solid"`, null magnetic slots, SI density/stiffness/damping)
-  for shared Material Library and Control Room interoperability.
+  payload (`material_class="elastic_solid"`, null magnetic slots, SI density, all seven crystal
+  symmetries including `c22_pa`/`c23_pa`/`c55_pa`/`c66_pa` and 21-constant `voigt_21_pa`,
+  optional `crystal_rotation_so3`, and all five mechanical damping models via backward-compatible
+  scalar `mechanical_damping_eta_m_per_s` or structured `mechanical_damping`) for lossless Material
+  Library, OpenAPI v2, and Control Room interoperability.
 - `ElasticMaterial.to_ir()` and `ElasticBody.to_ir()` remain available for legacy v1
   `elastic_materials[]` and `elastic_bodies[]` records.
 
@@ -282,16 +306,24 @@ Authoring, material-class enforcement, catalog round-trip, and Born/Bond checks 
 ## Limitations and Control Room
 
 - **Control Room support:** `MaterialLibraryDialog` and `ObjectMaterialInspectorPanel` support
-  `elastic_solid` authoring for non-magnetic solid objects (`role == "solid"`), including the five
-  verified built-in substrates (`GGG`, `SiO2`, `Silicon`, `Aluminum`, `YZ-LiNbO3`), `isotropic`,
-  `cubic`, `hexagonal`, and `trigonal_3m` symmetries, live Born positive-definiteness validation,
-  mechanical damping in $\mathrm{s^{-1}}$, mechanical header facts ($\rho$, symmetry, $E$ /
-  $C_{11}$, $v_L$), and role-filtered assignment. See
+  `elastic_solid` (and `magnetoelastic`) authoring for non-magnetic solid (`role == "solid"`) and
+  magnetic objects across **all seven elastic crystal symmetries** (`isotropic`, `cubic`,
+  `hexagonal`, `trigonal_3m`, `tetragonal_4mmm`, `orthorhombic`, and general 21-constant
+  `anisotropic` via `Voigt21MatrixEditor`), **crystal orientation rotations**
+  (`CrystalOrientationEditor` with Miller-index `(x, z)` constructor, standard crystal presets,
+  Gram–Schmidt orthonormalization, and live $\lVert \mathbf{R}^\top\mathbf{R} - \mathbf{I} \rVert_{\max} \le 10^{-12}$ /
+  $\det\mathbf{R} = +1$ verification), and **all five v2 mechanical damping models**
+  (`MechanicalDampingEditor` covering `none`, `mass_proportional` $\eta_m$ in $\mathrm{s^{-1}}$,
+  `kelvin_voigt` direct 21-entry viscosity tensor or Akhiezer `from_fQ` $fQ_L, fQ_T$, `rayleigh`
+  $\alpha_R, \beta_R$ with inline `from_Q_window` calculator, and `combined` $\eta_m$ + Voigt-21
+  viscosity), backed by exact $6\times 6$ FP64 Cholesky Born positive-definiteness checks,
+  $6\times 6$ cyclic Jacobi viscosity PSD verification, the five verified built-in substrates
+  (`GGG`, `SiO2`, `Silicon`, `Aluminum`, `YZ-LiNbO3`), mechanical header facts ($\rho$, symmetry,
+  $E$ / $C_{11}$, $v_L$), and role-filtered assignment. See
   {doc}`/frontend/inspectors/objects-and-materials` and {doc}`/frontend/capability-register`.
-- **Python-only surfaces:** `tetragonal_4mmm`, `orthorhombic`, general 21-constant `anisotropic`
-  stiffness (`voigt_21`), crystal orientation rotations (`CrystalOrientation`), Kelvin–Voigt /
-  Rayleigh / combined mechanical damping models, and volumetric acoustic absorbing layers remain
-  `Python-only`. Elastic constants are temperature-independent and linear (small strain).
+- **Python-only surfaces:** Volumetric acoustic absorbing layers
+  (`elasticity.absorbing_boundary(...)`) and Langevin phonon `thermal_bath` remain `Python-only`.
+  Elastic constants are temperature-independent and linear (small strain).
 
 (python-api-materials-elastic-materials-scientific-bibliography)=
 ## Scientific bibliography
@@ -309,6 +341,8 @@ Authoring, material-class enforcement, catalog round-trip, and Born/Bond checks 
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class Elasticity` | 7-class Born-validated elasticity module constructor and IR lowering |
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class CrystalOrientation` | $SO(3)$ crystal orientation and Miller-index constructor |
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class KelvinVoigtDamping` | anisotropic viscosity and congruent SPD `from_fQ` damping model |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class RayleighDamping` | proportional Rayleigh damping (`alpha_r_per_s`, `beta_r_s`) and `from_Q_window` constructor |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class CombinedMechanicalDamping` | combined mass-proportional and Kelvin–Voigt viscous damping model |
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class ElasticMaterial` | first-class v1+v2 `elastic_solid` material constructor, catalog round-trip, and IR lowering |
 | `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class ElasticBody` | legacy v1 elastic body binding geometry and `ElasticMaterial` |
 | `packages/fullmag-py/src/fullmag/model/structure.py` | `class NonMagneticSolid` | non-magnetic elastic solid domain descriptor ($\Omega_{\mathrm{NM}}$) |
@@ -316,3 +350,4 @@ Authoring, material-class enforcement, catalog round-trip, and Born/Bond checks 
 | `packages/fullmag-py/src/fullmag/world.py` | `class SolidHandle` | non-magnetic solid handle (`study.solid(...)`) with role-checked `.material` |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | canonical Rust IR record for per-object elasticity |
 | `crates/fullmag-authoring/src/material_source.rs` | `MaterialClass` | canonical material-class enum and Born/domain validation across Rust and API v2 |
+| `crates/fullmag-authoring/src/material_source.rs` | `MaterialElasticSymmetry` | 7-symmetry catalog elastic enum with Cholesky Born SPD and IR lowering |

@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-12-04
-reviewed_revision: bb3c72e2e336f02e1bdc5334c7e4a231dec226ed
+reviewed_revision: fc0e4e97cd4a7d09a47068096b7ec81972d8bffd
 ---
 
 # Magnetic material
@@ -198,17 +198,22 @@ include `test_material_constructor_and_field_overrides_round_trip`,
   (`apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx`)
   and `MaterialLibraryDialog` (`apps/control-room/src/kernel/layout/MaterialLibraryDialog.tsx`)
   across all three material classes (`ferromagnet`, `magnetoelastic`, and `elastic_solid`),
-  including the 10 verified built-in SI materials, live Born positive-definiteness validation,
-  isotropic/cubic/hexagonal/trigonal-`3m` elastic constants, cubic/isotropic/hexagonal
-  magnetostriction laws, opt-in material physics activation, and absorbing-boundary controls.
+  including the 10 verified built-in SI materials, exact $6\times 6$ Cholesky Born
+  positive-definiteness validation across all seven elastic crystal symmetries (`isotropic`,
+  `cubic`, `hexagonal`, `trigonal_3m`, `tetragonal_4mmm`, `orthorhombic`, and 21-constant
+  `anisotropic` `voigt_21` via `Voigt21MatrixEditor`), $SO(3)$ crystal orientations via
+  `CrystalOrientationEditor` (Miller `(x, z)` builder + live orthogonality/determinant checks),
+  all five v2 mechanical damping models via `MechanicalDampingEditor` (`none`, `mass_proportional`,
+  `kelvin_voigt` direct or Akhiezer `from_fQ`, `rayleigh` with `from_Q_window`, and `combined`
+  with $6\times 6$ cyclic Jacobi PSD checks), cubic/isotropic/hexagonal magnetostriction laws,
+  opt-in material physics activation, and absorbing-boundary controls.
   `RegionsRootSpec` / `RegionMagneticParametersSpec`
   (`apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMagneticParametersSpec.tsx`)
   override scalar magnetic parameters per labeled region.
 - **Python-only surfaces:** Mesh-aligned compatibility `*_field` arrays, analytical/callable
-  spatial parameter fields, higher-symmetry-less elastic tensors (`tetragonal_4mmm`,
-  `orthorhombic`, `anisotropic` 21-entry `voigt_21`, crystal orientations, Kelvin–Voigt/Rayleigh
-  damping), and parameters without a named UI field remain `Python-only`; see
-  {doc}`/frontend/inspectors/objects-and-materials` and {doc}`/frontend/capability-register`.
+  spatial parameter fields, volumetric acoustic absorbing layers, and parameters without a named
+  UI field remain `Python-only`; see {doc}`/frontend/inspectors/objects-and-materials` and
+  {doc}`/frontend/capability-register`.
 
 ```{image} /_static/images/ui/inspector-material-and-regions.png
 :alt: Control Room Object Regions inspector showing Pinning Annulus and Skyrmion Core regions on obj_yig_film for scoped material overrides
@@ -226,4 +231,4 @@ include `test_material_constructor_and_field_overrides_round_trip`,
 
 | Source path | Symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/structure.py`](https://github.com/MateuszZelent/fullmag/blob/bb3c72e2e336f02e1bdc5334c7e4a231dec226ed/packages/fullmag-py/src/fullmag/model/structure.py#L20) | [`class Material`](https://github.com/MateuszZelent/fullmag/blob/bb3c72e2e336f02e1bdc5334c7e4a231dec226ed/packages/fullmag-py/src/fullmag/model/structure.py#L20) | public `ferromagnet` constructor, validation, catalog export, and lowercase IR lowering |
+| [`packages/fullmag-py/src/fullmag/model/structure.py`](https://github.com/MateuszZelent/fullmag/blob/fc0e4e97cd4a7d09a47068096b7ec81972d8bffd/packages/fullmag-py/src/fullmag/model/structure.py#L20) | [`class Material`](https://github.com/MateuszZelent/fullmag/blob/fc0e4e97cd4a7d09a47068096b7ec81972d8bffd/packages/fullmag-py/src/fullmag/model/structure.py#L20) | public `ferromagnet` constructor, validation, catalog export, and lowercase IR lowering |

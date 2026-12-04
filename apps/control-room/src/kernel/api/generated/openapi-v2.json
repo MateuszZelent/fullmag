@@ -23586,7 +23586,10 @@
           "isotropic",
           "cubic",
           "hexagonal",
-          "trigonal_3m"
+          "trigonal_3m",
+          "tetragonal_4mmm",
+          "orthorhombic",
+          "anisotropic"
         ],
         "type": "string"
       },
@@ -23810,6 +23813,137 @@
           "hexagonal"
         ],
         "type": "string"
+      },
+      "MaterialMechanicalDamping": {
+        "oneOf": [
+          {
+            "description": "Zero mechanical damping.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "none"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mass-proportional Rayleigh-like drag `f_damp = -rho * eta_m * v` [s^-1].",
+            "properties": {
+              "eta_m_per_s": {
+                "format": "double",
+                "type": "number"
+              },
+              "kind": {
+                "enum": [
+                  "mass_proportional"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "eta_m_per_s",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Kelvin-Voigt viscous stress `sigma_visc = eta_V : eps_dot`.\nStrict XOR: either `viscosity_voigt_pa_s` (21 upper-triangular Voigt entries [Pa*s], PSD)\nOR both `fq_longitudinal_hz` and `fq_transverse_hz` (> 0 [Hz], Akhiezer f*Q products\nresolved via `eta_V = D C_V D` at IR lowering).",
+            "properties": {
+              "fq_longitudinal_hz": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "fq_transverse_hz": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "kelvin_voigt"
+                ],
+                "type": "string"
+              },
+              "viscosity_voigt_pa_s": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Rayleigh proportional damping `C = alpha_R M + beta_R K`.",
+            "properties": {
+              "alpha_r_per_s": {
+                "format": "double",
+                "type": "number"
+              },
+              "beta_r_s": {
+                "format": "double",
+                "type": "number"
+              },
+              "kind": {
+                "enum": [
+                  "rayleigh"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "alpha_r_per_s",
+              "beta_r_s",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Combined mass-proportional drag + Kelvin-Voigt viscous tensor.",
+            "properties": {
+              "eta_m_per_s": {
+                "format": "double",
+                "type": "number"
+              },
+              "kind": {
+                "enum": [
+                  "combined"
+                ],
+                "type": "string"
+              },
+              "viscosity_voigt_pa_s": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "eta_m_per_s",
+              "viscosity_voigt_pa_s",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MaterialParameterFieldDataListResource": {
         "properties": {
@@ -24372,6 +24506,26 @@
               }
             ]
           },
+          "c22_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c23_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
           "c33_pa": {
             "oneOf": [
               {
@@ -24390,6 +24544,39 @@
               {
                 "$ref": "#/components/schemas/NullableF64PatchValue"
               }
+            ]
+          },
+          "c55_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c66_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "crystal_rotation_so3": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           },
           "density_kg_m3": {
@@ -24458,6 +24645,16 @@
               }
             ]
           },
+          "mechanical_damping": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMechanicalDamping"
+              }
+            ]
+          },
           "mechanical_damping_eta_m_per_s": {
             "oneOf": [
               {
@@ -24476,6 +24673,16 @@
               {
                 "$ref": "#/components/schemas/NullableF64PatchValue"
               }
+            ]
+          },
+          "voigt_21_pa": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           },
           "youngs_modulus_pa": {
@@ -24594,6 +24801,20 @@
               "null"
             ]
           },
+          "c22_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c23_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "c33_pa": {
             "format": "double",
             "type": [
@@ -24605,6 +24826,33 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "c55_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c66_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "crystal_rotation_so3": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -24662,6 +24910,16 @@
               }
             ]
           },
+          "mechanical_damping": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMechanicalDamping"
+              }
+            ]
+          },
           "mechanical_damping_eta_m_per_s": {
             "format": "double",
             "type": [
@@ -24673,6 +24931,16 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "voigt_21_pa": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -41802,6 +42070,20 @@
               "null"
             ]
           },
+          "c22_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c23_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "c33_pa": {
             "format": "double",
             "type": [
@@ -41813,6 +42095,33 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "c55_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c66_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "crystal_rotation_so3": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -41870,6 +42179,16 @@
               }
             ]
           },
+          "mechanical_damping": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMechanicalDamping"
+              }
+            ]
+          },
           "mechanical_damping_eta_m_per_s": {
             "format": "double",
             "type": [
@@ -41881,6 +42200,16 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "voigt_21_pa": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
