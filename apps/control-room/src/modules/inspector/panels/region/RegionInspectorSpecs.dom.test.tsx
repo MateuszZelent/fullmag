@@ -1,7 +1,11 @@
 import { act, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { MODEL_SCENE_PATH } from "@/kernel/api/apiPaths";
+import type { SceneResource } from "@/kernel/api/apiTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { resetSharedResourceRuntimeStoreForTests, sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
 import { ObjectVisualizationController } from "@/kernel/visualization/ObjectVisualizationController";
 
 import { TopologicalChargeExtensionPanel } from "../../extensions/topological-charge/TopologicalChargeExtensionPanel";
@@ -322,6 +326,7 @@ const mocks = vi.hoisted(() => ({
     .fn()
     .mockResolvedValue({ committed_scene: { revision: 32, objects: [] }, scene_revision: 32 }),
   syncAuthoringScript: vi.fn().mockResolvedValue({}),
+  publishCommittedSceneResource: vi.fn(),
   executeCommand: vi.fn().mockResolvedValue({ status: "ok" }),
   historyRecord: vi.fn(),
   queueVizPatch: vi.fn().mockReturnValue({ transactionId: "tx-viz-1" }),
@@ -363,7 +368,7 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => {
         get: () => ({ activeViewportMainModuleId: "viewport-3d" }),
         setPanelVisible: vi.fn(),
       },
-      resources: { invalidate: vi.fn() },
+      resources: { getRevision: () => null, invalidate: vi.fn() },
       selection: {
         get: () => mocks.selectionState,
         set: (...args: unknown[]) => mocks.selectionSet(...args),
@@ -383,7 +388,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) 
     await importOriginal<typeof import("@/kernel/resources/geometryLifecycleResources")>();
   return {
     ...actual,
-    publishCommittedSceneResource: vi.fn(),
+    publishCommittedSceneResource: mocks.publishCommittedSceneResource,
     useSceneResource: () => ({ data: mocks.sceneData, status: "ready", error: null }),
     useModelRegionDiagnosticsResource: () => ({
       data: mocks.diagnosticsData,
@@ -550,8 +555,10 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
   let mounted: ReturnType<typeof mountWave4TestElement> | null = null;
 
   afterEach(() => {
+    resetSharedResourceRuntimeStoreForTests();
     mounted?.unmount();
     mounted = null;
+    mocks.publishCommittedSceneResource.mockReset();
     mocks.activeLane = { lane: null };
     mocks.sceneData = buildDefaultSceneData();
     mocks.apiSceneData = null;
@@ -770,6 +777,58 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     );
   });
 
+  it("publishes a committed object region into the same session and client scene cache", async () => {
+    resetSharedResourceRuntimeStoreForTests();
+    const actual = await vi.importActual<
+      typeof import("@/kernel/resources/geometryLifecycleResources")
+    >("@/kernel/resources/geometryLifecycleResources");
+    mocks.publishCommittedSceneResource.mockImplementation(actual.publishCommittedSceneResource);
+
+    const sessionScopeKey = "session=session-a&epoch=e1&request_scope_epoch=r1";
+    const resourceCacheScope = "region-authoring-client";
+    const runtimeKey = resourceRuntimeKeyForClientScope(
+      sessionScopeKey + "|" + MODEL_SCENE_PATH,
+      resourceCacheScope,
+    );
+    const unsubscribe = sharedResourceRuntimeStore.subscribe(runtimeKey, () => undefined);
+    const before = buildDefaultSceneData() as unknown as SceneResource;
+    before.revision = 2;
+    sharedResourceRuntimeStore.updateData(runtimeKey, before, 2);
+    const committed = structuredClone(before);
+    committed.revision = 3;
+    committed.objects[0]!.regions = [
+      {
+        region_id: "audit-sphere:r1",
+        name: "Audit region",
+        enabled: true,
+        frame: "object",
+        priority: 20,
+        realization_policy: "inherit",
+        shape: { kind: "sphere", radius: 5e-8, center: [0, 0, 0] },
+      },
+    ];
+
+    try {
+      await finalizeRegionAuthoringCommit({
+        committedScene: committed,
+        fallbackRev: 2,
+        kernel: {
+          api: { model: {}, resourceCacheScope },
+          resources: { getRevision: () => null, invalidate: vi.fn() },
+        } as never,
+        sceneRevision: 3,
+        sessionScopeKey,
+      });
+
+      const published = sharedResourceRuntimeStore.getSnapshot<SceneResource>(runtimeKey).data;
+      expect(published?.revision).toBe(3);
+      expect(published?.objects?.[0]?.regions?.[0]?.region_id).toBe("audit-sphere:r1");
+    } finally {
+      unsubscribe();
+      resetSharedResourceRuntimeStoreForTests();
+    }
+  });
+
   it("does not keep a committed regional material save pending on script sync", async () => {
     let resolveSync!: (value: Record<string, never>) => void;
     const syncPending = new Promise<Record<string, never>>((resolve) => {
@@ -786,7 +845,7 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
         model: { syncAuthoringScript: mocks.syncAuthoringScript },
         resourceCacheScope: null,
       },
-      resources: { invalidate: vi.fn() },
+      resources: { getRevision: () => null, invalidate: vi.fn() },
     };
 
     let finalized = false;

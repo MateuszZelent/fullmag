@@ -20,7 +20,7 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { invalidateAuthoringMutationDependents } from "@/kernel/authoring/authoringMutationInvalidation";
 import { authoringWriteOptions, runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
 import { useKernel } from "@/kernel/KernelContext";
-import { resolveMaterialResourceKey, useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import { publishCommittedSceneResource, resolveMaterialResourceKey, useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
 import {
   MATERIAL_LIBRARY_RESOURCE_KEY, useMaterialLibraryResource, useMaterialLibraryVersionMutations,
 } from "@/kernel/resources/materialLibraryResources";
@@ -618,6 +618,15 @@ function MaterialLibraryContent({
           },
         ));
         if (isCurrentSessionScope()) {
+          publishCommittedSceneResource(
+            resources,
+            response.committed_scene,
+            response.scene_revision,
+            undefined,
+            true,
+            sessionScopeKey,
+            api.resourceCacheScope,
+          );
           invalidateAuthoringMutationDependents(resources, "material", response.scene_revision);
           resources.invalidate(resolveMaterialResourceKey(materialId), response.scene_revision);
         }

@@ -293,6 +293,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(
@@ -437,6 +438,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 undefined,
                 true,
                 sessionScopeKey,
+                kernel.api.resourceCacheScope,
               );
               try {
                 const patched = await kernel.api.model.patchObject(
@@ -491,6 +493,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(
@@ -601,6 +604,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
               undefined,
               true,
               sessionScopeKey,
+              kernel.api.resourceCacheScope,
             );
             let patched: SceneResource;
             try {
@@ -636,6 +640,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(resolveMaterialResourceKey(asset.materialId), rev);

@@ -13,6 +13,8 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { MaterialCatalogSelection } from "@/shared/domain/material/materialLibrary";
+import { resetSharedResourceRuntimeStoreForTests, sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
 import {
@@ -227,6 +229,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/kernel/KernelContext", () => ({
   useKernel: () => ({
     api: {
+      resourceCacheScope: "object-material-client",
       model: {
         scene: mocks.sceneLoad,
         createMaterial: mocks.createMaterial,
@@ -249,6 +252,7 @@ vi.mock("@/kernel/KernelContext", () => ({
       setPanelVisible: vi.fn(),
     },
     resources: {
+      getRevision: () => null,
       invalidate: mocks.invalidate,
       invalidatePrefix: mocks.invalidatePrefix,
     },
@@ -385,6 +389,23 @@ function makeSelection(objectId = "disk-a"): Selection {
   };
 }
 
+const MATERIAL_AUTHORING_SESSION_SCOPE_KEY =
+  "session=s1&epoch=e1&request_scope_epoch=r1";
+
+async function seedMaterialAuthoringClientSceneCache(): Promise<string> {
+  const actual = await vi.importActual<
+    typeof import("@/kernel/resources/geometryLifecycleResources")
+  >("@/kernel/resources/geometryLifecycleResources");
+  mocks.publishCommittedSceneResource.mockImplementation(actual.publishCommittedSceneResource);
+  const runtimeKey = resourceRuntimeKeyForClientScope(
+    MATERIAL_AUTHORING_SESSION_SCOPE_KEY + "|" + MODEL_SCENE_PATH,
+    "object-material-client",
+  );
+  sharedResourceRuntimeStore.subscribe(runtimeKey, () => undefined);
+  sharedResourceRuntimeStore.updateData(runtimeKey, mocks.sceneData, mocks.sceneData.revision ?? 0);
+  return runtimeKey;
+}
+
 function assertNoTemplateInvalidationKeys(): void {
   for (const [resourceKey] of mocks.invalidate.mock.calls as [string, unknown][]) {
     expect(resourceKey).not.toBe(MODEL_MATERIAL_PATH);
@@ -399,6 +420,8 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   let mounted: ReturnType<typeof mountWave4TestElement> | null = null;
 
   beforeEach(() => {
+    resetSharedResourceRuntimeStoreForTests();
+    mocks.publishCommittedSceneResource.mockReset();
     mocks.sceneData = defaultSceneFixture();
     mocks.lastDialogProps = null;
     mocks.sceneLoad.mockImplementation(async () => mocks.sceneData);
@@ -425,6 +448,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   afterEach(() => {
     mounted?.unmount();
     mounted = null;
+    resetSharedResourceRuntimeStoreForTests();
     vi.clearAllMocks();
   });
 
@@ -506,6 +530,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   });
 
   it("renders Ku2, Bk readout, shared-material warning, and commits Cobalt preset with Ku2 & constitutive properties via Apply", async () => {
+    const sceneRuntimeKey = await seedMaterialAuthoringClientSceneCache();
     mounted = mountWave4TestElement(
       <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
     );
@@ -596,6 +621,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       { sessionScopeKey: "session=s1&epoch=e1&request_scope_epoch=r1" },
     );
     expect(mocks.historyRecord).toHaveBeenCalledTimes(1);
+    expect(sharedResourceRuntimeStore.getSnapshot<SceneResource>(sceneRuntimeKey).data?.revision).toBe(23);
     assertNoTemplateInvalidationKeys();
   });
 
@@ -951,6 +977,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   });
 
   it("wires MaterialLibraryDialog with modelMaterial and onUseMaterial (with provenance, history, and invalidation)", async () => {
+    const sceneRuntimeKey = await seedMaterialAuthoringClientSceneCache();
     mounted = mountWave4TestElement(
       <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
     );
@@ -1022,6 +1049,9 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       }),
     });
     expect(mocks.historyRecord).toHaveBeenCalledTimes(1);
+    expect(sharedResourceRuntimeStore.getSnapshot<SceneResource>(sceneRuntimeKey).data).toEqual(
+      expect.objectContaining({ revision: 22, materials: expect.arrayContaining([expect.objectContaining({ id: createdId })]) }),
+    );
     expect(mocks.invalidate).toHaveBeenCalledWith(
       `/v2/sessions/current/model/materials/${encodeURIComponent(createdId)}`,
       22,
