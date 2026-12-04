@@ -49,7 +49,8 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     bool gpu_requested,
     uint64_t mechanical_dof_count,
     FemMechanicalSolverPolicy &out_policy,
-    std::string &error)
+    std::string &error,
+    bool use_taylor_hood_p2_p1)
 {
     error.clear();
     out_policy = {};
@@ -99,6 +100,12 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     if (time_scheme == kFemMechSchemeCentralDifference) {
+        if (use_taylor_hood_p2_p1) {
+            error =
+                "taylor_hood_incompatible_with_explicit_central_difference: Taylor-Hood mixed "
+                "P2/P1 incompressible mechanics requires Quasistatic or GeneralizedAlpha";
+            return false;
+        }
         out_policy.resolved_kind = FemMechanicalCpuSolverKind::ExplicitLumpedMass;
         out_policy.use_amg_elasticity_options = false;
         out_policy.label = "explicit_lumped_mass";
@@ -110,6 +117,7 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     const auto mkl_label = [&]() -> std::string {
         return explicit_ooc_env ? "mkl_pardiso_ooc" : "mkl_pardiso_incore";
     };
+    (void)mkl_label;
 
     if (requested_linear_solver == kFemMechSolverMklPardiso) {
         if (mpi_world_size > 1 && !explicit_ooc_env) {
@@ -148,6 +156,12 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     if (requested_linear_solver == kFemMechSolverHypreBoomerAmg) {
+        if (use_taylor_hood_p2_p1) {
+            error =
+                "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                "SPD-only and cannot solve mixed Taylor-Hood saddle-point systems";
+            return false;
+        }
         if (mpi_world_size > 1) {
             error =
                 "fem_mpi_hypre_e2e_requires_distributed_parmesh: explicit HypreBoomerAMG under "
@@ -191,13 +205,33 @@ bool resolve_fem_mechanical_cpu_solver_policy(
 #endif
         }
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
-        if (mechanical_dof_count <= 150000u || explicit_ooc_env) {
+        if (use_taylor_hood_p2_p1 || mechanical_dof_count <= 150000u || explicit_ooc_env) {
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
             out_policy.use_amg_elasticity_options = false;
             out_policy.label = mkl_label();
             return true;
         }
 #endif
+        if (use_taylor_hood_p2_p1) {
+#if defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+            out_policy.resolved_kind = FemMechanicalCpuSolverKind::MpiMumpsDirect;
+            out_policy.use_amg_elasticity_options = false;
+            out_policy.mumps_use_blr = true;
+            out_policy.label = "mumps_blr";
+            return true;
+#else
+            if (mechanical_dof_count <= 3000u) {
+                out_policy.resolved_kind = FemMechanicalCpuSolverKind::SparseDirectCpuFallback;
+                out_policy.use_amg_elasticity_options = false;
+                out_policy.label = "cpu_sparse_direct_ldlt_baseline";
+                return true;
+            }
+            error =
+                "taylor_hood_requires_symmetric_indefinite_direct_solver: neither MKL PARDISO "
+                "nor MUMPS is available for large Taylor-Hood mixed solve";
+            return false;
+#endif
+        }
         if (mechanical_dof_count <= 1800u) {
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::SparseDirectCpuFallback;
             out_policy.use_amg_elasticity_options = false;

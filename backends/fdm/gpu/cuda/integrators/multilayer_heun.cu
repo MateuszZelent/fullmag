@@ -458,6 +458,17 @@ bool save_original_and_predict(Context &ctx, double dt, const char *operation) {
                 context_end_compute_stream_work(ctx, operation);
                 return false;
             }
+            if constexpr (std::is_same<Scalar, double>::value) {
+                if (ws->has_any_barnett && !ctx.disable_precession &&
+                    ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED &&
+                    ws->d_cell_omega_lat != nullptr) {
+                    if (!elastodynamics::elasto_compute_cell_omega_lat_fp64(
+                            ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream)) {
+                        context_end_compute_stream_work(ctx, operation);
+                        return false;
+                    }
+                }
+            }
         }
     }
 
@@ -570,6 +581,14 @@ bool save_original_and_predict(Context &ctx, double dt, const char *operation) {
             ctx.periodic_z ? 1 : 0,
             ctx.enable_exchange ? 1 : 0);
 
+        if constexpr (std::is_same<Scalar, double>::value) {
+            if (!elastodynamics::elasto_add_barnett_torque_multilayer_layer_fp64(
+                    ctx, li, layer.m, layer.k1, false, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        }
+
         multilayer_heun_predictor_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<const Scalar *>(layer.tmp.x),
             static_cast<const Scalar *>(layer.tmp.y),
@@ -608,6 +627,16 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
                 return false;
             }
         } else {
+            if constexpr (std::is_same<Scalar, double>::value) {
+                if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                    if (!elastodynamics::elasto_push_multilayer_field_to_mech(
+                            ctx, &DeviceMultilayerLayer::k1, ws->d_cell_dm_dt, stream)) {
+                        context_end_compute_stream_work(ctx, operation);
+                        return false;
+                    }
+                    ws->has_dm_dt = true;
+                }
+            }
             if (!elastodynamics::elasto_push_multilayer_m_to_mech(ctx, ws->d_cell_m_stage_b, stream) ||
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, ctx.current_time, dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, stream) ||
@@ -615,6 +644,17 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
                 !elastodynamics::elasto_compute_h_mel_and_energies(ctx, ctx.current_time + dt, true, stream)) {
                 context_end_compute_stream_work(ctx, operation);
                 return false;
+            }
+            if constexpr (std::is_same<Scalar, double>::value) {
+                if (ws->has_any_barnett && !ctx.disable_precession &&
+                    ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED &&
+                    ws->d_cell_omega_lat != nullptr) {
+                    if (!elastodynamics::elasto_compute_cell_omega_lat_fp64(
+                            ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream)) {
+                        context_end_compute_stream_work(ctx, operation);
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -719,6 +759,14 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
             ctx.periodic_z ? 1 : 0,
             ctx.enable_exchange ? 1 : 0);
 
+        if constexpr (std::is_same<Scalar, double>::value) {
+            if (!elastodynamics::elasto_add_barnett_torque_multilayer_layer_fp64(
+                    ctx, li, layer.m, layer.k2, false, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        }
+
         multilayer_heun_corrector_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<const Scalar *>(layer.tmp.x),
             static_cast<const Scalar *>(layer.tmp.y),
@@ -735,6 +783,20 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
             static_cast<Scalar *>(layer.m.z),
             layer.cell_count,
             static_cast<Scalar>(0.5 * dt));
+    }
+
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (ctx.elasto_ws != nullptr && ctx.elasto_ws->has_any_barnett &&
+            ctx.elasto_ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
+            ctx.elasto_ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED &&
+            ctx.elasto_ws->d_cell_dm_dt != nullptr) {
+            if (!elastodynamics::elasto_push_multilayer_field_to_mech(
+                    ctx, &DeviceMultilayerLayer::k2, ctx.elasto_ws->d_cell_dm_dt, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+            ctx.elasto_ws->has_dm_dt = true;
+        }
     }
 
     cudaError_t err = cudaGetLastError();

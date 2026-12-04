@@ -4662,6 +4662,7 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
                     id: "film:mel".into(), object_id: "strip".into(), law: problem.magnetostriction_laws.remove(0),
                     include_lattice_rotation: false, include_shape_rotation: false, include_barnett_gyromagnetic: false,
                     anisotropy_reference: AnisotropyReferenceIR::Clamped,
+                    shape_normal: [0.0, 0.0, 1.0],
                 });
             }
             for (stage, requested) in [(0, MechanicsIR::Disabled), (1, MechanicsIR::PrescribedStrain)] {

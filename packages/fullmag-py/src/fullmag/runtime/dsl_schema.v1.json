@@ -6815,7 +6815,7 @@
           "annotation": "MagnetoelasticKind",
           "default": "cubic",
           "default_repr": "'cubic'",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "magnetostriction symmetry family",
           "name": "kind",
           "problem_ir": "magnetoelastic_modules[].law.kind",
@@ -6826,14 +6826,14 @@
         {
           "annotation": "str | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "name": "name",
           "required": false
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "first magnetoelastic constant $B_1$",
           "name": "B1",
           "problem_ir": "magnetoelastic_modules[].law.b1",
@@ -6844,7 +6844,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "second magnetoelastic constant $B_2$",
           "name": "B2",
           "problem_ir": "magnetoelastic_modules[].law.b2",
@@ -6855,7 +6855,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "third hexagonal constant $B_3$",
           "name": "B3",
           "problem_ir": "magnetoelastic_modules[].law.b3_pa",
@@ -6866,7 +6866,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "fourth hexagonal shear constant $B_4$",
           "name": "B4",
           "problem_ir": "magnetoelastic_modules[].law.b4_pa",
@@ -6877,7 +6877,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "cubic $[100]$ saturation magnetostriction",
           "name": "lambda_100",
           "problem_ir": "magnetoelastic_modules[].law.b1",
@@ -6888,7 +6888,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "cubic $[111]$ saturation magnetostriction",
           "name": "lambda_111",
           "problem_ir": "magnetoelastic_modules[].law.b2",
@@ -6899,7 +6899,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "isotropic saturation magnetostriction",
           "name": "lambda_s",
           "problem_ir": "magnetoelastic_modules[].law.lambda_s",
@@ -6911,7 +6911,7 @@
           "annotation": "bool",
           "default": true,
           "default_repr": "True",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ rotational coupling",
           "name": "include_rotation",
           "problem_ir": "magnetoelastic_modules[].include_lattice_rotation",
@@ -6923,23 +6923,57 @@
           "annotation": "bool",
           "default": false,
           "default_repr": "False",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
+          "meaning": "enable Nanson $\\mathcal{O}(\\lVert\\mathbf{s}\\rVert^2)$ surface-tilt shape-anisotropy coupling",
           "name": "include_shape_rotation",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_shape_rotation",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean"
         },
         {
-          "annotation": "bool",
-          "default": false,
-          "default_repr": "False",
-          "kind": "positional_or_keyword",
+          "annotation": "bool | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
           "name": "include_barnett_field",
-          "required": false
+          "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean alias for `include_barnett_gyromagnetic` (defaults `False`)"
+        },
+        {
+          "annotation": "bool | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "enable Barnett gyromagnetic & Einstein–de Haas coupling",
+          "name": "include_barnett_gyromagnetic",
+          "problem_ir": "magnetoelastic_modules[].include_barnett_gyromagnetic",
+          "required": false,
+          "unit": "1",
+          "validation": "boolean alias for `include_barnett_field` (defaults `False`)"
+        },
+        {
+          "annotation": "Sequence[float]",
+          "default": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "default_repr": "(0.0, 0.0, 1.0)",
+          "kind": "keyword_only",
+          "meaning": "reference thin-film surface normal $\\hat{\\mathbf{n}}_0$ for Nanson shape rotation",
+          "name": "shape_normal",
+          "problem_ir": "magnetoelastic_modules[].shape_normal",
+          "required": false,
+          "unit": "1",
+          "validation": "finite non-zero 3-vector ($\\lVert\\mathbf{n}_0\\rVert_2 > 10^{-12}$, unit-normalized)"
         },
         {
           "annotation": "AnisotropyReference",
           "default": "stress_free",
           "default_repr": "'stress_free'",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "reference state for $K_{c1}$ renormalization",
           "name": "anisotropy_reference",
           "problem_ir": "magnetoelastic_modules[].anisotropy_reference",
@@ -23696,6 +23730,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "a11a67eaaa2752636c3204b9b6907164334591bb835a2de540b307e1c54b488e",
+  "schema_sha256": "03845acd6069f9a2fa0758bfec939f998b66263c1f98758a1b7566f91b06d3a3",
   "schema_version": "dsl_schema.v1"
 }

@@ -133,7 +133,7 @@ function ConnectedStudyExecutionInspectorPanel({
     const revision = `gpu-res:${Date.now()}`;
     kernel.resources.invalidate(PLATFORM_GPUS_PATH, revision);
     kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
-    kernel.resources.invalidatePrefix(SESSION_GPU_RESERVATION_PATH, revision);
+    kernel.resources.invalidate(SESSION_GPU_RESERVATION_PATH, revision);
   }, [kernel]);
 
   const handleReserveSessionGpu = useCallback(

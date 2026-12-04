@@ -27,6 +27,11 @@ const BOUNDED_SOURCE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const PYTHON_HELPER_TIMEOUT_CODE: &str = "python_helper_timeout";
 const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
+// A direct applied-script run config realizes the solver's geometry assets
+// and serializes the shared-domain mesh with the stage inputs. Keep its file
+// output and runtime bounded independently of ordinary authoring helpers.
+const BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const BOUNDED_APPLIED_RUN_CONFIG_OUTPUT_LIMIT: u64 = 128 * 1024 * 1024;
 const STREAMED_PYTHON_HELPER_LINE_LIMIT: usize = 16 * 1024;
 const STREAMED_PYTHON_HELPER_STDERR_LIMIT: usize = 128 * 1024;
 const STREAMED_PYTHON_HELPER_TRUNCATION_MARKER: &str = "[earlier helper stderr truncated]\n";
@@ -2448,7 +2453,7 @@ pub(crate) fn applied_script_source_to_study_execution_inputs(
         .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
     let policy = match progress_sender {
         Some(sender) => PythonHelperOutputPolicy::Progress { sender },
-        None => PythonHelperOutputPolicy::Bounded {
+        None => PythonHelperOutputPolicy::BoundedAppliedRunConfig {
             workspace_root: &private_dir,
         },
     };
@@ -3225,7 +3230,12 @@ pub(crate) fn python_workspace_root(root: &Path) -> PathBuf {
 #[derive(Clone, Copy)]
 enum PythonHelperOutputPolicy<'a> {
     Capture,
-    Bounded { workspace_root: &'a Path },
+    Bounded {
+        workspace_root: &'a Path,
+    },
+    BoundedAppliedRunConfig {
+        workspace_root: &'a Path,
+    },
     Progress {
         sender: &'a tokio::sync::mpsc::Sender<PythonHelperProgress>,
     },
@@ -3364,8 +3374,15 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
                     interpreter.path.display()
                 ))
             }),
-            PythonHelperOutputPolicy::Bounded { workspace_root } => {
-                match run_bounded_python_helper(command, workspace_root) {
+            PythonHelperOutputPolicy::Bounded { workspace_root }
+            | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
+                let (maximum, deadline) = bounded_output_budget(policy);
+                match run_bounded_python_helper_with_budget(
+                    command,
+                    workspace_root,
+                    maximum,
+                    deadline,
+                ) {
                     Ok(output) => Ok(output),
                     Err(BoundedHelperError::Spawn(error)) => Err(ApiError::internal(format!(
                         "failed to spawn python helper ({}): {error}",
@@ -3584,21 +3601,28 @@ struct BoundedHelperLogGuard {
     stderr_path: PathBuf,
 }
 
+fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
+    if matches!(
+        policy,
+        PythonHelperOutputPolicy::BoundedAppliedRunConfig { .. }
+    ) {
+        (
+            BOUNDED_APPLIED_RUN_CONFIG_OUTPUT_LIMIT,
+            BOUNDED_APPLIED_RUN_CONFIG_TIMEOUT,
+        )
+    } else {
+        (
+            BOUNDED_PYTHON_HELPER_LOG_LIMIT,
+            BOUNDED_PYTHON_HELPER_TIMEOUT,
+        )
+    }
+}
+
 impl Drop for BoundedHelperLogGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.stdout_path);
         let _ = fs::remove_file(&self.stderr_path);
     }
-}
-
-fn run_bounded_python_helper(command: ProcessCommand, workspace_root: &Path) -> Result<Output, BoundedHelperError> {
-    run_bounded_python_helper_with_limit(command, workspace_root, BOUNDED_PYTHON_HELPER_LOG_LIMIT)
-}
-
-fn run_bounded_python_helper_with_limit(
-    command: ProcessCommand, workspace_root: &Path, maximum: u64,
-) -> Result<Output, BoundedHelperError> {
-    run_bounded_python_helper_with_budget(command, workspace_root, maximum, BOUNDED_PYTHON_HELPER_TIMEOUT)
 }
 
 fn run_bounded_python_helper_with_budget(
@@ -5010,11 +5034,38 @@ pub(crate) fn capture_startup_script_scene_with_options(
 
 #[cfg(test)]
 mod python_command_env_tests {
-    use super::{python_command, repo_root};
-    use crate::compute_operator_env::{
-        LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV,
+    use super::{
+        PythonHelperOutputPolicy, bounded_helper_log_size_with_limit, bounded_output_budget,
+        python_command, repo_root,
     };
+    use crate::compute_operator_env::{LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV};
     use std::ffi::OsStr;
+
+    #[test]
+    fn applied_run_config_budget_admits_mesh_payload_without_loosening_authoring() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let (authoring_bytes, authoring_deadline) =
+            bounded_output_budget(PythonHelperOutputPolicy::Bounded {
+                workspace_root: root,
+            });
+        let (run_bytes, run_deadline) =
+            bounded_output_budget(PythonHelperOutputPolicy::BoundedAppliedRunConfig {
+                workspace_root: root,
+            });
+        let stdout = root.join("mesh-run-config.json");
+        let stderr = root.join("diagnostics.log");
+        let file = std::fs::File::create(&stdout).unwrap();
+        let mesh_payload_bytes = 24 * 1024 * 1024;
+        file.set_len(mesh_payload_bytes).unwrap();
+        std::fs::write(&stderr, b"mesh export ready").unwrap();
+        assert_eq!(authoring_deadline.as_secs(), 30);
+        assert_eq!(run_deadline.as_secs(), 900);
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, authoring_bytes).is_err());
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, run_bytes).is_ok());
+        file.set_len(run_bytes).unwrap();
+        assert!(bounded_helper_log_size_with_limit(&stdout, &stderr, run_bytes).is_err());
+    }
 
     #[test]
     fn python_command_scrubs_operator_token_and_script_authoring_pin() {

@@ -153,6 +153,22 @@ describe("viewport3dTopologyStaleness", () => {
     ).toBe("current");
   });
 
+  it("rejects scoped fields while the published FEM topology and manifest disagree", () => {
+    const scene = { revision: 11 };
+    const manifest = {
+      generation_id: "old-generation",
+      revision: 6,
+      topology_fingerprint: "sha256:old",
+      validated_for_scene_revision: 11,
+    };
+    expect(resolveViewport3DTopologyFreshness(scene, manifest, {
+      topology: { topologyFingerprint: "sha256:new" },
+    })).toBe("unknown");
+    expect(resolveViewport3DTopologyFreshness(scene, manifest, {
+      topology: { topologyFingerprint: "sha256:old" },
+    })).toBe("current");
+  });
+
   it("only allows full field rendering for topology proven current", () => {
     expect(isViewport3DTopologyCurrent("current")).toBe(true);
     expect(isViewport3DTopologyCurrent("stale")).toBe(false);

@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-12-04
-reviewed_revision: bb3c72e2e336f02e1bdc5334c7e4a231dec226ed
+reviewed_revision: 8611d4a8d2a3dc621d78972768f767e5c9398648
 ---
 
 # Magnetostriction laws
@@ -43,9 +43,16 @@ $w_{\mathrm{mel}}(\tilde{\mathbf{m}}, \tilde{\boldsymbol{\varepsilon}})$:
   basal/axial convention.
 
 Setting `include_rotation=True` adds Melcher's $\mathcal{O}(\omega^2)$ rotational energy and
-antisymmetric rotational stress $\boldsymbol{\sigma}^{\mathrm{rot}}$. Full derivations and
-anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
-{doc}`../../physics/interactions/magnetoelastic/index`.
+antisymmetric rotational stress $\boldsymbol{\sigma}^{\mathrm{rot}}$. Setting
+`include_barnett_field=True` (alias `include_barnett_gyromagnetic=True`) enables inertial-frame
+Barnett / Einstein–de Haas gyromagnetic coupling via rotationally invariant Gilbert dissipation
+$\mathcal{R}_{\mathrm{Gilbert}}^{\mathrm{rot}}$ ($\mathbf{H}_{\mathrm{Barnett}} = -\boldsymbol{\Omega}/\gamma_0$,
+$\boldsymbol{\Omega} = \frac{1}{2}\nabla\times\dot{\mathbf{u}}$) and the reciprocal antisymmetric
+stress $\boldsymbol{\sigma}^{\mathrm{EdH,diss}}$, conserving total angular momentum
+$\mathbf{L}_{\mathrm{lat}} + \mathbf{S}_{\mathrm{spin}}$. Setting `include_shape_rotation=True`
+with unit film normal `shape_normal` (default `(0.0, 0.0, 1.0)`) enables Nanson $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$
+surface-tilt shape-anisotropy coupling. Full derivations and anisotropy renormalization
+$\Delta K_{c1}^{\mathrm{ms}}$ are documented in {doc}`../../physics/interactions/magnetoelastic/index`.
 
 (python-api-materials-magnetostriction-laws-symbols-and-si-units)=
 ## Symbols and SI units
@@ -74,8 +81,14 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
   positive-definiteness of the stiffness tensor and cross-domain elastic/coupling compatibility
   (for example, isotropic `lambda_s` paired with isotropic/cubic elasticity or `(lambda_100, lambda_111)`
   with cubic/isotropic elasticity) at construction time.
-- Deferred v2.1 flags `include_shape_rotation=True` and `include_barnett_field=True` are stored in
-  IR and rejected fail-closed at planning.
+- `include_barnett_field` and `include_barnett_gyromagnetic` are exact boolean aliases (defaulting
+  to `False` when both are `None`); passing conflicting values raises `ValueError`. Barnett /
+  Einstein–de Haas coupling vanishes identically in quasistatics ($\dot{\mathbf{u}} = \mathbf{0}$)
+  and is validated across time-domain and frequency-domain $(k,\omega)$ stages on all four lanes.
+- `include_shape_rotation=True` uses unit-normalized `shape_normal` (must be a finite non-zero
+  3-vector with $\lVert\mathbf{n}_0\rVert_2 > 10^{-12}$, default `(0.0, 0.0, 1.0)`). On FDM grids,
+  requesting a non-in-plane `shape_normal` ($|n_{0,z}| > 10^{-12}$) requires 3D vertical thickness
+  $N_z \ge 2$ (`PlaneStress2D` monolayer layouts fail closed).
 
 (python-api-materials-magnetostriction-laws-python-api)=
 ## Python API
@@ -84,7 +97,7 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
 
 - First-class coupled material (`material_class == "magnetoelastic"`):
   - Composed form: `fm.MagnetoelasticMaterial(name, *, magnetic, elasticity, coupling)`
-  - Flat SI form: `fm.MagnetoelasticMaterial(name, *, Ms, A=None, Aex=None, alpha, symmetry=None, rho, E=None, nu=None, C11=None, C12=None, C44=None, ..., magnetoelastic_kind=None, B1=None, B2=None, B3=None, B4=None, lambda_s=None, lambda_100=None, lambda_111=None, anisotropy_reference=None, include_rotation=None, ...)`
+  - Flat SI form: `fm.MagnetoelasticMaterial(name, *, Ms, A=None, Aex=None, alpha, symmetry=None, rho, E=None, nu=None, C11=None, C12=None, C44=None, ..., magnetoelastic_kind=None, B1=None, B2=None, B3=None, B4=None, lambda_s=None, lambda_100=None, lambda_111=None, anisotropy_reference=None, include_rotation=None, include_shape_rotation=None, include_barnett_field=None, include_barnett_gyromagnetic=None, shape_normal=None)`
   - Accessors & converters: `.magnetic`, `.elasticity`, `.coupling`, `.to_magnetic_material()`,
     `.to_elasticity()`, `.to_coupling()`, `.to_ir()`, `.to_catalog_properties()`,
     `MagnetoelasticMaterial.from_catalog_properties(name, properties)`
@@ -92,7 +105,7 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
     `fm.materials.cofeb.v1`, `fm.materials.permalloy.v1`, `fm.materials.iron.v1` (see {doc}`index`)
 - Standalone coupling law:
   - Primary v2 API:
-    `fm.MagnetoelasticCoupling(*, kind="cubic", name=None, B1=None, B2=None, B3=None, B4=None, lambda_100=None, lambda_111=None, lambda_s=None, include_rotation=True, include_shape_rotation=False, include_barnett_field=False, anisotropy_reference="stress_free")`
+    `fm.MagnetoelasticCoupling(*, kind="cubic", name=None, B1=None, B2=None, B3=None, B4=None, lambda_100=None, lambda_111=None, lambda_s=None, include_rotation=True, include_shape_rotation=False, include_barnett_field=None, include_barnett_gyromagnetic=None, shape_normal=(0.0, 0.0, 1.0), anisotropy_reference="stress_free")`
   - Legacy v1 API:
     `fm.MagnetostrictionLaw(name, kind="cubic", B1=None, B2=None, B3=None, B4=None, lambda_s=None)`
 
@@ -115,6 +128,10 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
 | `MagnetoelasticMaterial.lambda_s` | `float \| None` | `None` | $1$ | finite; isotropic coupling | isotropic saturation magnetostriction $\lambda_s$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.lambda_s` |
 | `MagnetoelasticMaterial.anisotropy_reference` | `str \| None` | `"stress_free"` | $1$ | `"stress_free"` or `"clamped"` | reference state for $K_{c1}$ renormalization | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].anisotropy_reference` |
 | `MagnetoelasticMaterial.include_rotation` | `bool \| None` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ rotational coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_lattice_rotation` |
+| `MagnetoelasticMaterial.include_shape_rotation` | `bool \| None` | `None` | $1$ | boolean (defaults `False`) | enable Nanson $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$ surface-tilt shape-anisotropy coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_shape_rotation` |
+| `MagnetoelasticMaterial.include_barnett_field` | `bool \| None` | `None` | $1$ | boolean alias for `include_barnett_gyromagnetic` (defaults `False`) | enable Barnett gyromagnetic & Einstein–de Haas coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_barnett_gyromagnetic` |
+| `MagnetoelasticMaterial.include_barnett_gyromagnetic` | `bool \| None` | `None` | $1$ | boolean alias for `include_barnett_field` (defaults `False`) | enable Barnett gyromagnetic & Einstein–de Haas coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_barnett_gyromagnetic` |
+| `MagnetoelasticMaterial.shape_normal` | `Sequence[float] \| None` | `None` | $1$ | finite non-zero 3-vector ($\lVert\mathbf{n}_0\rVert_2 > 10^{-12}$, unit-normalized) | reference thin-film surface normal $\hat{\mathbf{n}}_0$ for Nanson shape rotation | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].shape_normal` |
 | `MagnetoelasticCoupling.kind` | `str` | `"cubic"` | $1$ | `"cubic"`, `"isotropic"`, or `"hexagonal"` | magnetostriction symmetry family | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.kind` |
 | `MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_100`) and hexagonal | first magnetoelastic constant $B_1$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b1` (cubic), `magnetoelastic_modules[].law.b1_pa` (hexagonal) |
 | `MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite; cubic (or via `lambda_111`) and hexagonal | second magnetoelastic constant $B_2$ | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b2` (cubic), `magnetoelastic_modules[].law.b2_pa` (hexagonal) |
@@ -124,6 +141,10 @@ anisotropy renormalization $\Delta K_{c1}^{\mathrm{ms}}$ are documented in
 | `MagnetoelasticCoupling.lambda_111` | `float \| None` | `None` | $1$ | finite; converted to `b2` via `.elasticity` | cubic $[111]$ saturation magnetostriction | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.b2` |
 | `MagnetoelasticCoupling.lambda_s` | `float \| None` | `None` | $1$ | finite; required for `"isotropic"` | isotropic saturation magnetostriction | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].law.lambda_s` |
 | `MagnetoelasticCoupling.include_rotation` | `bool` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ rotational coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_lattice_rotation` |
+| `MagnetoelasticCoupling.include_shape_rotation` | `bool` | `False` | $1$ | boolean | enable Nanson $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$ surface-tilt shape-anisotropy coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_shape_rotation` |
+| `MagnetoelasticCoupling.include_barnett_field` | `bool \| None` | `None` | $1$ | boolean alias for `include_barnett_gyromagnetic` (defaults `False`) | enable Barnett gyromagnetic & Einstein–de Haas coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_barnett_gyromagnetic` |
+| `MagnetoelasticCoupling.include_barnett_gyromagnetic` | `bool \| None` | `None` | $1$ | boolean alias for `include_barnett_field` (defaults `False`) | enable Barnett gyromagnetic & Einstein–de Haas coupling | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].include_barnett_gyromagnetic` |
+| `MagnetoelasticCoupling.shape_normal` | `Sequence[float]` | `(0.0, 0.0, 1.0)` | $1$ | finite non-zero 3-vector ($\lVert\mathbf{n}_0\rVert_2 > 10^{-12}$, unit-normalized) | reference thin-film surface normal $\hat{\mathbf{n}}_0$ for Nanson shape rotation | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].shape_normal` |
 | `MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free"` or `"clamped"` | reference state for $K_{c1}$ renormalization | FDM/FEM CPU/GPU: validated (FP64) | `magnetoelastic_modules[].anisotropy_reference` |
 | `MagnetostrictionLaw.name` | `str` | `required` | $1$ | non-empty | legacy law identifier | FDM/FEM CPU/GPU: legacy Mode 1 IR | `name` |
 | `MagnetostrictionLaw.kind` | `str` | `"cubic"` | $1$ | `"cubic"`, `"isotropic"`, or `"hexagonal"` | legacy law family | FDM/FEM CPU/GPU: legacy Mode 1 IR | `kind` |
@@ -193,7 +214,11 @@ assert fm.MagnetoelasticMaterial.from_catalog_properties(
   `ObjectMagnetoelasticModuleIR` record under `magnetoelastic_modules[]` with `law`
   (`{"kind": "cubic", "name", "b1", "b2"}`, `{"kind": "isotropic", "name", "lambda_s"}`, or
   `{"kind": "hexagonal", "name", "b1_pa", "b2_pa", "b3_pa", "b4_pa"}`), `include_lattice_rotation`,
-  `include_shape_rotation`, `include_barnett_gyromagnetic`, and `anisotropy_reference`.
+  `include_shape_rotation`, `include_barnett_gyromagnetic`, `shape_normal` (unit 3-vector), and
+  `anisotropy_reference`.
+- When Barnett/EdH coupling is active, snapshot schedules can additionally export the lattice
+  vorticity rate `"omega_lat_dot"` ($\mathrm{rad\,s^{-1}}$) and the reciprocal antisymmetric
+  Einstein–de Haas stress `"sigma_edh"` ($\mathrm{Pa}$).
 - `MagnetoelasticMaterial.to_catalog_properties()` exports the combined SI magnetic, elastic, and
   magnetoelastic `SceneMaterialSourceProperties` record compatible with the Material Library and
   Control Room UI.
@@ -203,26 +228,28 @@ assert fm.MagnetoelasticMaterial.from_catalog_properties(
 ## Round-trip and failure semantics
 
 - **Requested intent** preserves material class (`magnetoelastic`), symmetry kind, coupling
-  constants, rotational flag, and `anisotropy_reference` in `ProblemIR` and `SceneMaterialSource`
-  independently of **resolved execution**.
+  constants, rotational, Barnett, and shape-rotation flags, unit `shape_normal`, and
+  `anisotropy_reference` in `ProblemIR` and `SceneMaterialSource` independently of
+  **resolved execution**.
 - **Validation errors** reject unknown `kind` values, mixing composed and flat kwargs on
   `MagnetoelasticMaterial`, missing or conflicting parameters (such as setting both `B1` and
-  `lambda_100`, or conflicting `A` and `Aex`), non-Born-SPD stiffness matrices, non-finite numbers,
-  or `(lambda_100, lambda_111)` without cubic/isotropic `.elasticity`.
-- **Unsupported combinations** (such as `include_shape_rotation=True`,
-  `include_barnett_field=True`, assigning a `MagnetoelasticMaterial` to a non-magnetic
-  `SolidHandle` / `NonMagneticSolid`, or attaching `.magnetoelastic` to a `SolidHandle`) fail
-  closed at construction or planning.
+  `lambda_100`, conflicting `A` and `Aex`, or conflicting `include_barnett_field` and
+  `include_barnett_gyromagnetic`), zero or non-finite `shape_normal`, non-Born-SPD stiffness
+  matrices, non-finite numbers, or `(lambda_100, lambda_111)` without cubic/isotropic `.elasticity`.
+- **Unsupported combinations** (such as `include_shape_rotation=True` with non-in-plane
+  `shape_normal` on an FDM `PlaneStress2D` monolayer $N_z = 1$, assigning a
+  `MagnetoelasticMaterial` to a non-magnetic `SolidHandle` / `NonMagneticSolid`, or attaching
+  `.magnetoelastic` to a `SolidHandle`) fail closed at construction or planning.
 
 (python-api-materials-magnetostriction-laws-discrete-realization)=
 ## Discrete realization
 
 | Solver | Device | Magnetostriction law support | Qualification boundary |
 |---|---|---|---|
-| FDM | CPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 (`G1`–`G8`) |
-| FDM | GPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
-| FEM | CPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 (`G1`–`G8` + 4-rank MPI `G8`) |
-| FEM | GPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
+| FDM | CPU | Cubic in legacy Mode 1. Cubic, isotropic, and hexagonal (`B1..B4`) with Melcher rotation, Barnett/EdH (`omega_lat_dot`, `sigma_edh`), and Nanson shape rotation in Mode 2 | Validated in FP64 (`G1`–`G11`) |
+| FDM | GPU | Cubic in legacy Mode 1. Cubic, isotropic, and hexagonal (`B1..B4`) with Melcher rotation, Barnett/EdH (`omega_lat_dot`, `sigma_edh`), and Nanson shape rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (`G1`–`G11`, parity $< 10^{-14}$) |
+| FEM | CPU | Cubic in legacy Mode 1. Cubic, isotropic, and hexagonal (`B1..B4`) with Melcher rotation, Barnett/EdH (`omega_lat_dot`, `sigma_edh`), and Nanson shape rotation in Mode 2 | Validated in FP64 (`G1`–`G11` + 4-rank MPI `G8`) |
+| FEM | GPU | Cubic in legacy Mode 1. Cubic, isotropic, and hexagonal (`B1..B4`) with Melcher rotation, Barnett/EdH (`omega_lat_dot`, `sigma_edh`), and Nanson shape rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (`G1`–`G11`, parity $< 10^{-12}$) |
 
 (python-api-materials-magnetostriction-laws-implementation-mapping)=
 ## Implementation mapping
@@ -241,8 +268,12 @@ Unit tests cover `MagnetoelasticMaterial` composed/flat constructors, catalog ro
 cubic/isotropic/hexagonal validation, and lazy `lambda_100`/`lambda_111` lowering; variational
 finite-difference derivatives across all symmetries (including `B4`-only perturbation and Melcher
 rotation) are verified to $< 10^{-9}$ in
-`examples/validation/magnetoelastic_g1_variational_fd.py`, and `stress_free` vs. `clamped`
-renormalization is verified in `examples/validation/magnetoelastic_g4_turov_shavrov_gap.py`.
+`examples/validation/magnetoelastic_g1_variational_fd.py`, `stress_free` vs. `clamped`
+renormalization is verified in `examples/validation/magnetoelastic_g4_turov_shavrov_gap.py`,
+Barnett/Einstein–de Haas conservation and $(k,\omega)$ cross-susceptibility are verified in
+`examples/validation/magnetoelastic_g9_barnett_edh.py` (`20/20` PASS), and Nanson surface-tilt
+shape-anisotropy variational consistency, Goldstone invariance, and chiral SAW rectification are
+verified in `examples/validation/magnetoelastic_g10_shape_rotation.py` (`24/24` PASS).
 
 (python-api-materials-magnetostriction-laws-limitations)=
 ## Limitations and Control Room

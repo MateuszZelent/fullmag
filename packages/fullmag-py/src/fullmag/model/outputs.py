@@ -156,7 +156,8 @@ _KNOWN_FIELDS = {
     "dm_dt", "torque_stt", "torque_sot",
     "eden_ex", "eden_demag", "eden_ext", "eden_drive", "eden_ani", "eden_dmi", "eden_total",
     # Magnetoelastic / phonon fields
-    "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el", "omega_rot", "sigma_rot",
+    "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el",
+    "omega_rot", "sigma_rot", "pressure", "omega_lat_dot", "sigma_edh",
 }
 _COMPONENTS = {"x", "y", "z"}
 

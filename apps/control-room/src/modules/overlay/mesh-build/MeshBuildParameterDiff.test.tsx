@@ -59,7 +59,25 @@ describe("MeshBuildParameterDiff", () => {
     expect(html).toContain("New");
     expect(html).toContain("Last realized");
     expect(html).toContain("Impact");
-    expect(html).toContain("airbox_hmax");
+    expect(html).toContain("Max element size (Hmax)");
     expect(html).toContain("resolution");
+  });
+
+  it("labels nested shared-domain keys without exposing their raw path", () => {
+    const row: MeshPolicyDiffRow = {
+      currentValue: "unset",
+      draftValue: "5e-9",
+      impact: "resolution",
+      label: "shared_domain.hmax",
+      path: "shared_domain.hmax",
+      realizedValue: "unset",
+      scope: "shared-domain",
+      state: "added",
+    };
+    const html = renderToStaticMarkup(<MeshBuildParameterDiff rows={[row]} />);
+    expect(html).toContain("Shared domain");
+    expect(html).toContain("Max element size (h_max)");
+    expect(html).toContain("5.000 nm");
+    expect(html).not.toContain(">shared_domain.hmax<");
   });
 });

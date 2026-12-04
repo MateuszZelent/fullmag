@@ -32,6 +32,7 @@ namespace {
 constexpr int kBlockSize = 256;
 constexpr double kOneThird = 1.0 / 3.0;
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kMu0Vacuum = 4.0 * kPi * 1.0e-7;
 constexpr double kBoltzmannJPerK = 1.380649e-23;
 
 __device__ __forceinline__ double dev_dot3(const double a[3], const double b[3])
@@ -312,6 +313,82 @@ __device__ __forceinline__ void dev_eval_melcher_rot(
     }
 }
 
+__device__ __forceinline__ void dev_eval_shape_rotation(
+    double ms_local,
+    const double n0[3],
+    const double m_lab[3],
+    const double gu[3][3],
+    double &out_energy,
+    double out_neg_dm[3],
+    double out_sigma_sym6[6],
+    double out_sigma_rot_yz_xz_xy[3],
+    double out_k_ss[3][3])
+{
+    out_energy = 0.0;
+    out_neg_dm[0] = out_neg_dm[1] = out_neg_dm[2] = 0.0;
+    for (int i = 0; i < 6; ++i) out_sigma_sym6[i] = 0.0;
+    out_sigma_rot_yz_xz_xy[0] = out_sigma_rot_yz_xz_xy[1] = out_sigma_rot_yz_xz_xy[2] = 0.0;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) out_k_ss[i][j] = 0.0;
+    if (!(ms_local > 0.0)) return;
+
+    const double e_d = kMu0Vacuum * ms_local * ms_local;
+    const double g_n[3] = {
+        gu[0][0] * n0[0] + gu[1][0] * n0[1] + gu[2][0] * n0[2],
+        gu[0][1] * n0[0] + gu[1][1] * n0[1] + gu[2][1] * n0[2],
+        gu[0][2] * n0[0] + gu[1][2] * n0[1] + gu[2][2] * n0[2],
+    };
+    const double gn_dot_n0 = dev_dot3(g_n, n0);
+    const double s[3] = {
+        -(g_n[0] - gn_dot_n0 * n0[0]),
+        -(g_n[1] - gn_dot_n0 * n0[1]),
+        -(g_n[2] - gn_dot_n0 * n0[2]),
+    };
+
+    const double m_n = dev_dot3(m_lab, n0);
+    const double m_perp[3] = {
+        m_lab[0] - m_n * n0[0],
+        m_lab[1] - m_n * n0[1],
+        m_lab[2] - m_n * n0[2],
+    };
+    const double m_s = dev_dot3(m_lab, s);
+    const double s2 = dev_dot3(s, s);
+    const double mn2 = m_n * m_n;
+
+    out_energy = e_d * (m_n * m_s + 0.5 * (m_s * m_s - mn2 * s2));
+    const double c_n0 = m_s - m_n * s2;
+    const double c_s = m_n + m_s;
+    for (int i = 0; i < 3; ++i) {
+        out_neg_dm[i] = -e_d * (c_n0 * n0[i] + c_s * s[i]);
+    }
+    const double p_shape[3] = {
+        e_d * (c_s * m_perp[0] - mn2 * s[0]),
+        e_d * (c_s * m_perp[1] - mn2 * s[1]),
+        e_d * (c_s * m_perp[2] - mn2 * s[2]),
+    };
+    double sig[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            sig[i][j] = -n0[i] * p_shape[j];
+        }
+    }
+    out_sigma_sym6[0] = sig[0][0];
+    out_sigma_sym6[1] = sig[1][1];
+    out_sigma_sym6[2] = sig[2][2];
+    out_sigma_sym6[3] = 0.5 * (sig[1][2] + sig[2][1]);
+    out_sigma_sym6[4] = 0.5 * (sig[0][2] + sig[2][0]);
+    out_sigma_sym6[5] = 0.5 * (sig[0][1] + sig[1][0]);
+    out_sigma_rot_yz_xz_xy[0] = 0.5 * (sig[1][2] - sig[2][1]);
+    out_sigma_rot_yz_xz_xy[1] = 0.5 * (sig[0][2] - sig[2][0]);
+    out_sigma_rot_yz_xz_xy[2] = 0.5 * (sig[0][1] - sig[1][0]);
+
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const double p_perp_ij = ((i == j) ? 1.0 : 0.0) - n0[i] * n0[j];
+            out_k_ss[i][j] = e_d * (m_perp[i] * m_perp[j] - mn2 * p_perp_ij);
+        }
+    }
+}
+
 __device__ __forceinline__ double dev_eval_envelope(
     const DeviceAcousticDriveSpec &spec,
     const double *tab_times,
@@ -448,6 +525,7 @@ __global__ void apply_pinned_dirichlet_csr_kernel(
     const int *__restrict__ offsets,
     const int *__restrict__ columns,
     const uint8_t *__restrict__ pinned_mask,
+    double diag_val,
     double *__restrict__ val)
 {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -458,7 +536,7 @@ __global__ void apply_pinned_dirichlet_csr_kernel(
     for (int p = start; p < end; ++p) {
         const int col = columns[p];
         if (r_pin || pinned_mask[col] != 0u) {
-            val[p] = (row == col) ? 1.0 : 0.0;
+            val[p] = (row == col) ? diag_val : 0.0;
         }
     }
 }
@@ -635,6 +713,19 @@ __device__ __forceinline__ void interpolate_m(const MelQuadratureView &grid, int
     }
 }
 
+__device__ __forceinline__ double interpolate_node_scalar(
+    const MelQuadratureView &grid, int e, int q, const double *d_node_field, double fallback)
+{
+    if (d_node_field == nullptr) return fallback;
+    const int v0 = grid.d_elem_vert_offsets[e];
+    const double *psi = grid.d_m_shape + grid.d_q_shape_offsets[q];
+    double val = 0.0;
+    for (int v = v0; v < grid.d_elem_vert_offsets[e + 1]; ++v) {
+        val += psi[v - v0] * d_node_field[grid.d_parent_vertices[v]];
+    }
+    return val;
+}
+
 __global__ void quadrature_force_kernel(MelQuadratureView grid,
     const double *mx, const double *my, const double *mz, double *force)
 {
@@ -657,11 +748,29 @@ __global__ void quadrature_force_kernel(MelQuadratureView grid,
     // Only the first-order rotational stress is an applied force. Its derivative
     // with respect to displacement is assembled separately into K_rot.
     const double sx = 0.5 * tau[0], sy = 0.5 * tau[1], sz = 0.5 * tau[2];
-    const double stress[3][3] = {
+    double stress[3][3] = {
         {sig[0], sig[5] - sz, sig[4] + sy},
         {sig[5] + sz, sig[1], sig[3] - sx},
         {sig[4] - sy, sig[3] + sx, sig[2]},
     };
+    if (mat.include_shape_rotation != 0u) {
+        const double ms_q = interpolate_node_scalar(grid, e, q, grid.d_ms_node, mat.ms);
+        if (ms_q > 0.0) {
+            const double *n0 = mat.shape_normal;
+            const double e_d = kMu0Vacuum * ms_q * ms_q;
+            const double m_n = dev_dot3(m, n0);
+            const double p1[3] = {
+                e_d * m_n * (m[0] - m_n * n0[0]),
+                e_d * m_n * (m[1] - m_n * n0[1]),
+                e_d * m_n * (m[2] - m_n * n0[2]),
+            };
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    stress[i][j] -= n0[i] * p1[j];
+                }
+            }
+        }
+    }
     const int j0 = grid.d_elem_dof_offsets[e];
     const double *grads = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
     for (int j = j0; j < grid.d_elem_dof_offsets[e + 1]; ++j) {
@@ -676,7 +785,10 @@ __global__ void quadrature_force_kernel(MelQuadratureView grid,
 template<bool project_maps>
 __global__ void quadrature_response_kernel(MelQuadratureView grid,
     const double *mx, const double *my, const double *mz, const double *u, const double *v,
-    double *hx, double *hy, double *hz, double *row_energy, MechanicalProjectionView maps)
+    double *hx, double *hy, double *hz, double *row_energy, MechanicalProjectionView maps,
+    const double *d_p,
+    const double *d_dm_dt_x, const double *d_dm_dt_y, const double *d_dm_dt_z,
+    bool allow_barnett_edh)
 {
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= grid.n_rows) return;
@@ -710,7 +822,7 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
                 } else {
                     velocity[c] += vc * grid.d_u_shape[grad0 + (j - j0)];
                 }
-                if (project_material && mat.viscous_stress) {
+                if ((project_material && mat.viscous_stress) || !stiffness_row) {
                     for (int k = 0; k < 3; ++k) gv[c][k] += vc * grad[k];
                 }
             }
@@ -720,19 +832,67 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
         gu[1][2] + gu[2][1], gu[0][2] + gu[2][0], gu[0][1] + gu[1][0]};
     const double theta[3] = {0.5 * (gu[2][1] - gu[1][2]), 0.5 * (gu[0][2] - gu[2][0]),
         0.5 * (gu[1][0] - gu[0][1])};
+    const double omega_lat[3] = {
+        0.5 * (gv[2][1] - gv[1][2]),
+        0.5 * (gv[0][2] - gv[2][0]),
+        0.5 * (gv[1][0] - gv[0][1]),
+    };
 
-    double energy = 0.0, neg_dm[3]{}, stress[6]{}, srot[9]{};
+    double energy = 0.0, neg_dm[3]{}, stress[6]{}, srot[9]{}, sigma_edh3[3]{};
+    double m_interp[3]{};
+    bool have_m_interp = false;
     if (coupled) {
-        double m[3]{};
-        interpolate_m(grid, e, q, mx, my, mz, m);
-        dev_eval_sym_mel_energy_and_neg_dm(mat, m, eps, energy, neg_dm);
-        if (project_maps) dev_eval_sym_mel_stress_lab(mat, m, stress);
+        interpolate_m(grid, e, q, mx, my, mz, m_interp);
+        have_m_interp = true;
+        dev_eval_sym_mel_energy_and_neg_dm(mat, m_interp, eps, energy, neg_dm);
+        if (project_maps) dev_eval_sym_mel_stress_lab(mat, m_interp, stress);
         if (mat.include_rotation) {
             double e_rot, dm_rot[3], krot[3][3];
             const auto ani = quadrature_anisotropy(grid, q, mat);
-            dev_eval_melcher_rot(mat, ani, m, theta, e_rot, srot, dm_rot, krot);
+            dev_eval_melcher_rot(mat, ani, m_interp, theta, e_rot, srot, dm_rot, krot);
             energy += e_rot;
             for (int c = 0; c < 3; ++c) neg_dm[c] += dm_rot[c];
+        }
+        if (mat.include_shape_rotation != 0u) {
+            const double ms_q = interpolate_node_scalar(grid, e, q, grid.d_ms_node, mat.ms);
+            double e_shp = 0.0, dm_shp[3]{}, sig_shp6[6]{}, srot_shp3[3]{}, k_ss_dummy[3][3]{};
+            dev_eval_shape_rotation(ms_q, mat.shape_normal, m_interp, gu,
+                                    e_shp, dm_shp, sig_shp6, srot_shp3, k_ss_dummy);
+            energy += e_shp;
+            for (int c = 0; c < 3; ++c) neg_dm[c] += dm_shp[c];
+            if (project_maps) {
+                for (int c = 0; c < 6; ++c) stress[c] += sig_shp6[c];
+                srot[5] += srot_shp3[0];
+                srot[2] += srot_shp3[1];
+                srot[1] += srot_shp3[2];
+            }
+        }
+    }
+    if (project_maps && !stiffness_row && allow_barnett_edh &&
+        mat.include_barnett != 0u && mat.gamma0 > 0.0 && mx != nullptr) {
+        const double ms_q = interpolate_node_scalar(grid, e, q, grid.d_ms_node, mat.ms);
+        const double alpha_q = interpolate_node_scalar(grid, e, q, grid.d_alpha_node, mat.alpha);
+        if (ms_q > 0.0 && alpha_q > 0.0 && isfinite(alpha_q)) {
+            if (!have_m_interp) {
+                interpolate_m(grid, e, q, mx, my, mz, m_interp);
+                have_m_interp = true;
+            }
+            double dm_dt[3]{};
+            if (d_dm_dt_x != nullptr && d_dm_dt_y != nullptr && d_dm_dt_z != nullptr) {
+                interpolate_m(grid, e, q, d_dm_dt_x, d_dm_dt_y, d_dm_dt_z, dm_dt);
+            }
+            double m_x_dmdt[3], om_x_m[3], m_x_om_x_m[3];
+            dev_cross3(m_interp, dm_dt, m_x_dmdt);
+            dev_cross3(omega_lat, m_interp, om_x_m);
+            dev_cross3(m_interp, om_x_m, m_x_om_x_m);
+            const double coeff = (alpha_q * kMu0Vacuum * ms_q) / mat.gamma0;
+            const double t0 = coeff * (m_x_dmdt[0] - m_x_om_x_m[0]);
+            const double t1 = coeff * (m_x_dmdt[1] - m_x_om_x_m[1]);
+            const double t2 = coeff * (m_x_dmdt[2] - m_x_om_x_m[2]);
+            // [yz, xz, xy] = [sigma_12, sigma_02, sigma_01] = [+0.5*t0, -0.5*t1, +0.5*t2]
+            sigma_edh3[0] = +0.5 * t0;
+            sigma_edh3[1] = -0.5 * t1;
+            sigma_edh3[2] = +0.5 * t2;
         }
     }
     const double w = grid.d_q_weight[q];
@@ -746,23 +906,53 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             const double dv = (mean_div_v - (rate[0] + rate[1] + rate[2])) / 3.0;
             for (int axis = 0; axis < 3; ++axis) { eps[axis] += du; rate[axis] += dv; }
         }
-        int upper = 0;
-        double sig_el[6]{};
-        for (int i = 0; i < 6; ++i) {
-            for (int j = i; j < 6; ++j) {
-                if (mat.viscous_stress) {
-                    const double eta = mat.eta21[upper];
-                    stress[i] += eta * rate[j];
-                    if (i != j) stress[j] += eta * rate[i];
-                }
-                const double cij = mat.C21[upper++];
-                sig_el[i] += cij * eps[j];
-                if (i != j) sig_el[j] += cij * eps[i];
+        if (mat.use_taylor_hood != 0u && d_p != nullptr) {
+            const int v0p = grid.d_elem_vert_offsets[e];
+            const double *psip = grid.d_m_shape + grid.d_q_shape_offsets[q];
+            double p_q = 0.0;
+            for (int a = v0p; a < grid.d_elem_vert_offsets[e + 1]; ++a) {
+                p_q += psip[a - v0p] * d_p[grid.d_mech_vertices[a]];
             }
-        }
-        for (int i = 0; i < 6; ++i) {
-            stress[i] += sig_el[i];
-            e_el += 0.5 * eps[i] * sig_el[i];
+            int upper = 0;
+            double sig_red[6]{};
+            for (int i = 0; i < 6; ++i) {
+                for (int j = i; j < 6; ++j) {
+                    if (mat.viscous_stress) {
+                        const double eta = mat.eta21[upper];
+                        stress[i] += eta * rate[j];
+                        if (i != j) stress[j] += eta * rate[i];
+                    }
+                    const double cij = mat.C_red21[upper++];
+                    sig_red[i] += cij * eps[j];
+                    if (i != j) sig_red[j] += cij * eps[i];
+                }
+            }
+            for (int i = 0; i < 6; ++i) {
+                stress[i] += sig_red[i] - ((i < 3) ? p_q : 0.0);
+                e_el += 0.5 * eps[i] * sig_red[i];
+            }
+            if (mat.lambda_split > 0.0) {
+                e_el += 0.5 * (p_q * p_q) / mat.lambda_split;
+            }
+        } else {
+            int upper = 0;
+            double sig_el[6]{};
+            for (int i = 0; i < 6; ++i) {
+                for (int j = i; j < 6; ++j) {
+                    if (mat.viscous_stress) {
+                        const double eta = mat.eta21[upper];
+                        stress[i] += eta * rate[j];
+                        if (i != j) stress[j] += eta * rate[i];
+                    }
+                    const double cij = mat.C21[upper++];
+                    sig_el[i] += cij * eps[j];
+                    if (i != j) sig_el[j] += cij * eps[i];
+                }
+            }
+            for (int i = 0; i < 6; ++i) {
+                stress[i] += sig_el[i];
+                e_el += 0.5 * eps[i] * sig_el[i];
+            }
         }
     }
 
@@ -785,6 +975,12 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             for (int c = 0; c < 3; ++c) {
                 atomicAdd(maps.d_out_omega3 + 3 * mv + c, scale * omega[c]);
                 atomicAdd(maps.d_out_sigma_rot3 + 3 * mv + c, scale * antisym[c]);
+                if (maps.d_out_omega_lat_dot3 != nullptr) {
+                    atomicAdd(maps.d_out_omega_lat_dot3 + 3 * mv + c, scale * omega_lat[c]);
+                }
+                if (maps.d_out_sigma_edh3 != nullptr) {
+                    atomicAdd(maps.d_out_sigma_edh3 + 3 * mv + c, scale * sigma_edh3[c]);
+                }
             }
         } else {
             const int pv = grid.d_parent_vertices[a];
@@ -843,74 +1039,140 @@ __global__ void assemble_krot_csr_kernel(
     const int *full_map = elem_full_csr_idx ? elem_full_csr_idx + offsets[e].full : nullptr;
 
     const int end = grid.d_elem_coupling_end ? grid.d_elem_coupling_end[element] : grid.d_elem_q_offsets[element + 1];
+    const bool has_melcher = (mat.include_rotation != 0u);
+    const bool has_shape = (mat.include_shape_rotation != 0u);
+    if (!has_melcher && !has_shape) return;
+    const double *n0 = mat.shape_normal;
+
     for (int q = grid.d_elem_q_offsets[element]; q < end; ++q) {
         const double *dsh = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
         const double wJ = grid.d_q_weight[q];
         double m_q[3]{};
         interpolate_m(grid, element, q, d_mx, d_my, d_mz, m_q);
-        const auto ani = quadrature_anisotropy(grid, q, mat);
-        const double zero_theta[3] = {0.0, 0.0, 0.0};
-        double e_dummy = 0.0, s_dummy[9], dm_dummy[3], krot_th[3][3];
-        dev_eval_melcher_rot(mat, ani, m_q, zero_theta, e_dummy, s_dummy, dm_dummy, krot_th);
 
-        // Curl matrix C_a (3x3): theta = sum_a C_a u_a (or C_a Q_a^T u_rot_a when roller_Q9_opt != nullptr!)
-        for (int a = 0; a < nd; ++a) {
-            const double gx = 0.5 * dsh[a * 3 + 0];
-            const double gy = 0.5 * dsh[a * 3 + 1];
-            const double gz = 0.5 * dsh[a * 3 + 2];
-            const double Ca_lab[3][3] = {
-                {0.0, gz, -gy},
-                {-gz, 0.0, gx},
-                {gy, -gx, 0.0},
-            };
-            double Ca[3][3];
-            if (roller_Q9_opt != nullptr) {
-                const double *Qa = roller_Q9_opt + static_cast<size_t>(sdofs[a]) * 9;
-                for (int r = 0; r < 3; ++r) {
-                    for (int i = 0; i < 3; ++i) {
-                        Ca[r][i] = Qa[r * 3 + 0] * Ca_lab[0][i] +
-                                   Qa[r * 3 + 1] * Ca_lab[1][i] +
-                                   Qa[r * 3 + 2] * Ca_lab[2][i];
+        double krot_th[3][3]{};
+        if (has_melcher) {
+            const auto ani = quadrature_anisotropy(grid, q, mat);
+            const double zero_theta[3] = {0.0, 0.0, 0.0};
+            double e_dummy = 0.0, s_dummy[9], dm_dummy[3];
+            dev_eval_melcher_rot(mat, ani, m_q, zero_theta, e_dummy, s_dummy, dm_dummy, krot_th);
+        }
+
+        double k_ss[3][3]{};
+        bool shape_q_active = false;
+        if (has_shape) {
+            const double ms_q = interpolate_node_scalar(grid, element, q, grid.d_ms_node, mat.ms);
+            if (ms_q > 0.0) {
+                shape_q_active = true;
+                const double e_d = kMu0Vacuum * ms_q * ms_q;
+                const double m_n = dev_dot3(m_q, n0);
+                const double mn2 = m_n * m_n;
+                const double m_perp[3] = {
+                    m_q[0] - m_n * n0[0],
+                    m_q[1] - m_n * n0[1],
+                    m_q[2] - m_n * n0[2],
+                };
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < 3; ++j) {
+                        const double p_perp_ij = ((i == j) ? 1.0 : 0.0) - n0[i] * n0[j];
+                        k_ss[i][j] = e_d * (m_perp[i] * m_perp[j] - mn2 * p_perp_ij);
                     }
                 }
-            } else {
-                for (int r = 0; r < 3; ++r) {
-                    for (int i = 0; i < 3; ++i) Ca[r][i] = Ca_lab[r][i];
-                }
             }
-            double KCa[3][3];
-            for (int ca = 0; ca < 3; ++ca) {
-                for (int i = 0; i < 3; ++i) {
-                    KCa[ca][i] = wJ * (krot_th[i][0] * Ca[ca][0] + krot_th[i][1] * Ca[ca][1] + krot_th[i][2] * Ca[ca][2]);
-                }
-            }
-            for (int b = 0; b < nd; ++b) {
-                const double bx = 0.5 * dsh[b * 3 + 0];
-                const double by = 0.5 * dsh[b * 3 + 1];
-                const double bz = 0.5 * dsh[b * 3 + 2];
-                const double Cb_lab[3][3] = {
-                    {0.0, bz, -by},
-                    {-bz, 0.0, bx},
-                    {by, -bx, 0.0},
+        }
+
+        // Curl matrix C_a (3x3) for Melcher + Nanson tilt matrix S_a for shape rotation.
+        for (int a = 0; a < nd; ++a) {
+            const double *Qa = roller_Q9_opt ? (roller_Q9_opt + static_cast<size_t>(sdofs[a]) * 9) : nullptr;
+            double KCa[3][3]{};
+            if (has_melcher) {
+                const double gx = 0.5 * dsh[a * 3 + 0];
+                const double gy = 0.5 * dsh[a * 3 + 1];
+                const double gz = 0.5 * dsh[a * 3 + 2];
+                const double Ca_lab[3][3] = {
+                    {0.0, gz, -gy},
+                    {-gz, 0.0, gx},
+                    {gy, -gx, 0.0},
                 };
-                double Cb[3][3];
-                if (roller_Q9_opt != nullptr) {
-                    const double *Qb = roller_Q9_opt + static_cast<size_t>(sdofs[b]) * 9;
+                double Ca[3][3];
+                if (Qa != nullptr) {
                     for (int r = 0; r < 3; ++r) {
                         for (int i = 0; i < 3; ++i) {
-                            Cb[r][i] = Qb[r * 3 + 0] * Cb_lab[0][i] +
-                                       Qb[r * 3 + 1] * Cb_lab[1][i] +
-                                       Qb[r * 3 + 2] * Cb_lab[2][i];
+                            Ca[r][i] = Qa[r * 3 + 0] * Ca_lab[0][i] +
+                                       Qa[r * 3 + 1] * Ca_lab[1][i] +
+                                       Qa[r * 3 + 2] * Ca_lab[2][i];
                         }
                     }
                 } else {
                     for (int r = 0; r < 3; ++r) {
-                        for (int i = 0; i < 3; ++i) Cb[r][i] = Cb_lab[r][i];
+                        for (int i = 0; i < 3; ++i) Ca[r][i] = Ca_lab[r][i];
                     }
                 }
                 for (int ca = 0; ca < 3; ++ca) {
+                    for (int i = 0; i < 3; ++i) {
+                        KCa[ca][i] = wJ * (krot_th[i][0] * Ca[ca][0] + krot_th[i][1] * Ca[ca][1] + krot_th[i][2] * Ca[ca][2]);
+                    }
+                }
+            }
+
+            double n0_a[3]{n0[0], n0[1], n0[2]};
+            double Kg_a[3]{};
+            if (shape_q_active) {
+                if (Qa != nullptr) dev_mat3_vec(Qa, n0, n0_a);
+                const double *ga = dsh + a * 3;
+                const double ga_n = dev_dot3(ga, n0);
+                const double gp_a[3] = {ga[0] - ga_n * n0[0], ga[1] - ga_n * n0[1], ga[2] - ga_n * n0[2]};
+                for (int i = 0; i < 3; ++i) {
+                    Kg_a[i] = wJ * (k_ss[i][0] * gp_a[0] + k_ss[i][1] * gp_a[1] + k_ss[i][2] * gp_a[2]);
+                }
+            }
+
+            for (int b = 0; b < nd; ++b) {
+                const double *Qb = roller_Q9_opt ? (roller_Q9_opt + static_cast<size_t>(sdofs[b]) * 9) : nullptr;
+                double Cb[3][3]{};
+                if (has_melcher) {
+                    const double bx = 0.5 * dsh[b * 3 + 0];
+                    const double by = 0.5 * dsh[b * 3 + 1];
+                    const double bz = 0.5 * dsh[b * 3 + 2];
+                    const double Cb_lab[3][3] = {
+                        {0.0, bz, -by},
+                        {-bz, 0.0, bx},
+                        {by, -bx, 0.0},
+                    };
+                    if (Qb != nullptr) {
+                        for (int r = 0; r < 3; ++r) {
+                            for (int i = 0; i < 3; ++i) {
+                                Cb[r][i] = Qb[r * 3 + 0] * Cb_lab[0][i] +
+                                           Qb[r * 3 + 1] * Cb_lab[1][i] +
+                                           Qb[r * 3 + 2] * Cb_lab[2][i];
+                            }
+                        }
+                    } else {
+                        for (int r = 0; r < 3; ++r) {
+                            for (int i = 0; i < 3; ++i) Cb[r][i] = Cb_lab[r][i];
+                        }
+                    }
+                }
+
+                double n0_b[3]{n0[0], n0[1], n0[2]};
+                double shape_s_ba = 0.0;
+                if (shape_q_active) {
+                    if (Qb != nullptr) dev_mat3_vec(Qb, n0, n0_b);
+                    const double *gb = dsh + b * 3;
+                    const double gb_n = dev_dot3(gb, n0);
+                    const double gp_b[3] = {gb[0] - gb_n * n0[0], gb[1] - gb_n * n0[1], gb[2] - gb_n * n0[2]};
+                    shape_s_ba = dev_dot3(gp_b, Kg_a);
+                }
+
+                for (int ca = 0; ca < 3; ++ca) {
                     for (int cb = 0; cb < 3; ++cb) {
-                        const double val = Cb[cb][0] * KCa[ca][0] + Cb[cb][1] * KCa[ca][1] + Cb[cb][2] * KCa[ca][2];
+                        double val = 0.0;
+                        if (has_melcher) {
+                            val += Cb[cb][0] * KCa[ca][0] + Cb[cb][1] * KCa[ca][1] + Cb[cb][2] * KCa[ca][2];
+                        }
+                        if (shape_q_active) {
+                            val += shape_s_ba * n0_b[cb] * n0_a[ca];
+                        }
                         const int row = 3 * b + cb, col = 3 * a + ca;
                         // Global H1 byVDIM numbers are interleaved by component.
                         const bool global_lower = sdofs[b] > sdofs[a] || (sdofs[b] == sdofs[a] && cb >= ca);
@@ -1487,6 +1749,248 @@ __global__ void hermite_interpolate_u_kernel(
     u_out[i] = h00 * u0[i] + h10 * dt_s * v0[i] + h01 * u1[i] + h11 * dt_s * v1[i];
 }
 
+__global__ void hermite_interpolate_v_kernel(
+    int n_vdofs,
+    double s,
+    double dt_s,
+    const double *__restrict__ u0,
+    const double *__restrict__ v0,
+    const double *__restrict__ u1,
+    const double *__restrict__ v1,
+    double *__restrict__ v_out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_vdofs) return;
+    const double s2 = s * s;
+    const double dh00_dt = (dt_s > 0.0) ? ((6.0 * s2 - 6.0 * s) / dt_s) : 0.0;
+    const double dh10 = 3.0 * s2 - 4.0 * s + 1.0;
+    const double dh11 = 3.0 * s2 - 2.0 * s;
+    v_out[i] = dh00_dt * (u0[i] - u1[i]) + dh10 * v0[i] + dh11 * v1[i];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. v2.1 Barnett / Einstein-de Haas & Taylor-Hood Kernels
+// ─────────────────────────────────────────────────────────────────────────────
+
+__global__ void barnett_omega_lat_accum_kernel(
+    MelQuadratureView grid,
+    const double *__restrict__ d_v,
+    double *__restrict__ d_om_x,
+    double *__restrict__ d_om_y,
+    double *__restrict__ d_om_z,
+    double *__restrict__ d_weight)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= grid.n_rows) return;
+    const int e = grid.d_q_elem[q];
+    if (grid.d_elem_coupling_end && q >= grid.d_elem_coupling_end[e]) return;
+    const auto &mat = grid.d_materials[grid.d_elem_mat[e]];
+    if (mat.include_barnett == 0u) return;
+
+    const int j0 = grid.d_elem_dof_offsets[e];
+    const double *grads = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
+    double gv[3][3]{};
+    for (int j = j0; j < grid.d_elem_dof_offsets[e + 1]; ++j) {
+        const int dof = 3 * grid.d_scalar_dofs[j];
+        const double *grad = grads + 3 * (j - j0);
+        for (int c = 0; c < 3; ++c) {
+            const double vc = d_v[dof + c];
+            gv[c][0] += vc * grad[0];
+            gv[c][1] += vc * grad[1];
+            gv[c][2] += vc * grad[2];
+        }
+    }
+    const double omega_q[3] = {
+        0.5 * (gv[2][1] - gv[1][2]),
+        0.5 * (gv[0][2] - gv[2][0]),
+        0.5 * (gv[1][0] - gv[0][1]),
+    };
+    const double w = grid.d_q_weight[q];
+    const int v0 = grid.d_elem_vert_offsets[e];
+    const double *psi = grid.d_m_shape + grid.d_q_shape_offsets[q];
+    for (int a = v0; a < grid.d_elem_vert_offsets[e + 1]; ++a) {
+        const int pv = grid.d_parent_vertices[a];
+        const double wa = w * psi[a - v0];
+        atomicAdd(d_weight + pv, wa);
+        atomicAdd(d_om_x + pv, wa * omega_q[0]);
+        atomicAdd(d_om_y + pv, wa * omega_q[1]);
+        atomicAdd(d_om_z + pv, wa * omega_q[2]);
+    }
+}
+
+__global__ void barnett_omega_lat_normalize_kernel(
+    int n_parent,
+    double *__restrict__ d_om_x,
+    double *__restrict__ d_om_y,
+    double *__restrict__ d_om_z,
+    const double *__restrict__ d_weight)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_parent) return;
+    const double w = d_weight[i];
+    if (w > 0.0) {
+        const double inv = 1.0 / w;
+        d_om_x[i] *= inv;
+        d_om_y[i] *= inv;
+        d_om_z[i] *= inv;
+    }
+}
+
+__global__ void add_barnett_direct_torque_kernel(
+    int n_nodes,
+    const double *__restrict__ mx,
+    const double *__restrict__ my,
+    const double *__restrict__ mz,
+    const double *__restrict__ om_x,
+    const double *__restrict__ om_y,
+    const double *__restrict__ om_z,
+    const double *__restrict__ alpha_node,
+    double uniform_alpha,
+    const uint8_t *__restrict__ active_mask,
+    const uint8_t *__restrict__ frozen_mask,
+    double *__restrict__ rhs_x,
+    double *__restrict__ rhs_y,
+    double *__restrict__ rhs_z)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_nodes) return;
+    if (active_mask != nullptr && active_mask[i] == 0u) return;
+    if (frozen_mask != nullptr && frozen_mask[i] != 0u) return;
+    const double alpha = (alpha_node != nullptr) ? alpha_node[i] : uniform_alpha;
+    if (!(alpha > 0.0) || !isfinite(alpha)) return;
+
+    const double m[3] = {mx[i], my[i], mz[i]};
+    const double om[3] = {om_x[i], om_y[i], om_z[i]};
+    double m_x_om[3], m_x_m_x_om[3];
+    dev_cross3(m, om, m_x_om);
+    dev_cross3(m, m_x_om, m_x_m_x_om);
+    const double inv_denom = 1.0 / (1.0 + alpha * alpha);
+    const double c1 = alpha * inv_denom;
+    const double c2 = (alpha * alpha) * inv_denom;
+    rhs_x[i] += c1 * m_x_m_x_om[0] - c2 * m_x_om[0];
+    rhs_y[i] += c1 * m_x_m_x_om[1] - c2 * m_x_om[1];
+    rhs_z[i] += c1 * m_x_m_x_om[2] - c2 * m_x_om[2];
+}
+
+__global__ void accumulate_barnett_edh_rhs_kernel(
+    MelQuadratureView grid,
+    const double *__restrict__ mx,
+    const double *__restrict__ my,
+    const double *__restrict__ mz,
+    const double *__restrict__ dm_dt_x,
+    const double *__restrict__ dm_dt_y,
+    const double *__restrict__ dm_dt_z,
+    const double *__restrict__ d_v_opt,
+    bool full_drag_in_lhs_damping,
+    double *__restrict__ d_force_io)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= grid.n_rows) return;
+    const int e = grid.d_q_elem[q];
+    if (grid.d_elem_coupling_end && q >= grid.d_elem_coupling_end[e]) return;
+    const auto &mat = grid.d_materials[grid.d_elem_mat[e]];
+    if (mat.include_barnett == 0u || !(mat.gamma0 > 0.0)) return;
+
+    const double ms_q = interpolate_node_scalar(grid, e, q, grid.d_ms_node, mat.ms);
+    const double alpha_q = interpolate_node_scalar(grid, e, q, grid.d_alpha_node, mat.alpha);
+    if (!(ms_q > 0.0) || !(alpha_q > 0.0) || !isfinite(alpha_q)) return;
+
+    double m_q[3]{}, dm_dt_q[3]{};
+    interpolate_m(grid, e, q, mx, my, mz, m_q);
+    if (dm_dt_x != nullptr && dm_dt_y != nullptr && dm_dt_z != nullptr) {
+        interpolate_m(grid, e, q, dm_dt_x, dm_dt_y, dm_dt_z, dm_dt_q);
+    }
+
+    const int j0 = grid.d_elem_dof_offsets[e];
+    const int j1 = grid.d_elem_dof_offsets[e + 1];
+    const double *grads = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
+    double omega_q[3]{};
+    if (d_v_opt != nullptr) {
+        double gv[3][3]{};
+        for (int j = j0; j < j1; ++j) {
+            const int dof = 3 * grid.d_scalar_dofs[j];
+            const double *grad = grads + 3 * (j - j0);
+            for (int c = 0; c < 3; ++c) {
+                const double vc = d_v_opt[dof + c];
+                gv[c][0] += vc * grad[0];
+                gv[c][1] += vc * grad[1];
+                gv[c][2] += vc * grad[2];
+            }
+        }
+        omega_q[0] = 0.5 * (gv[2][1] - gv[1][2]);
+        omega_q[1] = 0.5 * (gv[0][2] - gv[2][0]);
+        omega_q[2] = 0.5 * (gv[1][0] - gv[0][1]);
+    }
+
+    double m_x_dmdt[3], om_x_m[3], m_x_om_x_m[3];
+    dev_cross3(m_q, dm_dt_q, m_x_dmdt);
+    dev_cross3(omega_q, m_q, om_x_m);
+    dev_cross3(m_q, om_x_m, m_x_om_x_m);
+    const double coeff = (alpha_q * kMu0Vacuum * ms_q) / mat.gamma0;
+    const double add_om = (full_drag_in_lhs_damping && d_v_opt != nullptr) ? 1.0 : 0.0;
+    const double tau[3] = {
+        coeff * (m_x_dmdt[0] - m_x_om_x_m[0] + add_om * omega_q[0]),
+        coeff * (m_x_dmdt[1] - m_x_om_x_m[1] + add_om * omega_q[1]),
+        coeff * (m_x_dmdt[2] - m_x_om_x_m[2] + add_om * omega_q[2]),
+    };
+
+    const double w = grid.d_q_weight[q];
+    for (int j = j0; j < j1; ++j) {
+        const double *grad = grads + 3 * (j - j0);
+        const double gx = 0.5 * grad[0];
+        const double gy = 0.5 * grad[1];
+        const double gz = 0.5 * grad[2];
+        const int dof = 3 * grid.d_scalar_dofs[j];
+        // +w * B_theta^T * tau_rhs (exact match to elastic_operators.cpp:2224)
+        atomicAdd(d_force_io + dof + 0, w * (gz * tau[1] - gy * tau[2]));
+        atomicAdd(d_force_io + dof + 1, w * (-gz * tau[0] + gx * tau[2]));
+        atomicAdd(d_force_io + dof + 2, w * (gy * tau[0] - gx * tau[1]));
+    }
+}
+
+__global__ void compute_dm_dt_fd_perp_kernel(
+    int n_nodes,
+    double inv_dt_s,
+    const double *__restrict__ m_prev_x,
+    const double *__restrict__ m_prev_y,
+    const double *__restrict__ m_prev_z,
+    const double *__restrict__ m_next_x,
+    const double *__restrict__ m_next_y,
+    const double *__restrict__ m_next_z,
+    double *__restrict__ dm_dt_x,
+    double *__restrict__ dm_dt_y,
+    double *__restrict__ dm_dt_z)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_nodes) return;
+    const double mn[3] = {m_next_x[i], m_next_y[i], m_next_z[i]};
+    double d[3] = {
+        (mn[0] - m_prev_x[i]) * inv_dt_s,
+        (mn[1] - m_prev_y[i]) * inv_dt_s,
+        (mn[2] - m_prev_z[i]) * inv_dt_s,
+    };
+    const double proj = dev_dot3(d, mn);
+    dm_dt_x[i] = d[0] - proj * mn[0];
+    dm_dt_y[i] = d[1] - proj * mn[1];
+    dm_dt_z[i] = d[2] - proj * mn[2];
+}
+
+__global__ void update_max_pressure_residual_kernel(
+    const double *__restrict__ d_num_norm,
+    const double *__restrict__ d_bu_norm,
+    const double *__restrict__ d_cp_norm,
+    double *__restrict__ d_max_rel_io)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const double num = *d_num_norm;
+        const double scale = fmax(*d_bu_norm, *d_cp_norm) + 1.0e-30;
+        const double rel = num / scale;
+        if (isfinite(rel) && rel > *d_max_rel_io) {
+            *d_max_rel_io = rel;
+        }
+    }
+}
+
 __global__ void axpy_combine3_kernel(
     int n,
     double a,
@@ -1554,11 +2058,12 @@ void launch_apply_pinned_dirichlet_csr_kernel(
     const int *d_columns,
     const uint8_t *d_pinned_mask,
     double *d_val,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    double diag_val)
 {
     if (n_dofs <= 0) return;
     apply_pinned_dirichlet_csr_kernel<<<(n_dofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
-        n_dofs, d_offsets, d_columns, d_pinned_mask, d_val);
+        n_dofs, d_offsets, d_columns, d_pinned_mask, diag_val, d_val);
 }
 
 void launch_mask_pinned_rhs_kernel(
@@ -1684,7 +2189,8 @@ void launch_device_csr_triple_h_mel_kernel(const MechDeviceCsrTriple &triple,
     if (triple.n_rows == 0) return;
     const int blocks = 1 + (triple.n_rows - 1) / kBlockSize;
     quadrature_response_kernel<false><<<blocks, kBlockSize, 0, stream>>>(triple, mx, my, mz, u, nullptr,
-        hx, hy, hz, energy ? triple.d_row_energy : nullptr, MechanicalProjectionView{});
+        hx, hy, hz, energy ? triple.d_row_energy : nullptr, MechanicalProjectionView{},
+        nullptr, nullptr, nullptr, nullptr, false);
     if (energy) {
         sum_scalar_array_kernel<<<min(64, blocks), kBlockSize, 0, stream>>>(triple.n_rows, triple.d_row_energy, energy);
     }
@@ -1972,6 +2478,22 @@ void launch_hermite_interpolate_u_kernel(
         n_vdofs, s, dt_s, d_u0, d_v0, d_u1, d_v1, d_u_out);
 }
 
+void launch_hermite_interpolate_v_kernel(
+    int n_vdofs,
+    double s,
+    double dt_s,
+    const double *d_u0,
+    const double *d_v0,
+    const double *d_u1,
+    const double *d_v1,
+    double *d_v_out,
+    cudaStream_t stream)
+{
+    if (n_vdofs <= 0) return;
+    hermite_interpolate_v_kernel<<<(n_vdofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_vdofs, s, dt_s, d_u0, d_v0, d_u1, d_v1, d_v_out);
+}
+
 void launch_axpy_combine3_kernel(
     int n,
     double a,
@@ -1988,6 +2510,107 @@ void launch_axpy_combine3_kernel(
         n, a, d_x, b, d_y, c, d_z, d_out);
 }
 
+void launch_eval_barnett_omega_lat_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_v_mech,
+    double *d_parent_omega_soa,
+    double *d_parent_weight,
+    cudaStream_t stream)
+{
+    const int np = quadrature.n_parent_nodes;
+    if (np <= 0 || d_parent_omega_soa == nullptr || d_parent_weight == nullptr) return;
+    cudaMemsetAsync(d_parent_omega_soa, 0, static_cast<size_t>(np) * 3u * sizeof(double), stream);
+    cudaMemsetAsync(d_parent_weight, 0, static_cast<size_t>(np) * sizeof(double), stream);
+    if (quadrature.n_rows <= 0 || d_v_mech == nullptr) return;
+    double *om_x = d_parent_omega_soa;
+    double *om_y = d_parent_omega_soa + np;
+    double *om_z = d_parent_omega_soa + 2 * np;
+    const int q_blocks = (quadrature.n_rows + kBlockSize - 1) / kBlockSize;
+    barnett_omega_lat_accum_kernel<<<q_blocks, kBlockSize, 0, stream>>>(
+        quadrature, d_v_mech, om_x, om_y, om_z, d_parent_weight);
+    const int p_blocks = (np + kBlockSize - 1) / kBlockSize;
+    barnett_omega_lat_normalize_kernel<<<p_blocks, kBlockSize, 0, stream>>>(
+        np, om_x, om_y, om_z, d_parent_weight);
+}
+
+void launch_add_barnett_direct_torque_kernel(
+    int n_nodes,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_parent_omega_soa,
+    const double *d_alpha_node,
+    double uniform_alpha,
+    const uint8_t *d_active_mask,
+    const uint8_t *d_frozen_mask,
+    double *d_rhs_x,
+    double *d_rhs_y,
+    double *d_rhs_z,
+    cudaStream_t stream)
+{
+    if (n_nodes <= 0 || d_parent_omega_soa == nullptr) return;
+    const double *om_x = d_parent_omega_soa;
+    const double *om_y = d_parent_omega_soa + n_nodes;
+    const double *om_z = d_parent_omega_soa + 2 * n_nodes;
+    add_barnett_direct_torque_kernel<<<(n_nodes + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_nodes, d_mx, d_my, d_mz, om_x, om_y, om_z,
+        d_alpha_node, uniform_alpha, d_active_mask, d_frozen_mask,
+        d_rhs_x, d_rhs_y, d_rhs_z);
+}
+
+void launch_accumulate_barnett_edh_rhs_kernel(
+    const MelQuadratureView &quadrature,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_dm_dt_x,
+    const double *d_dm_dt_y,
+    const double *d_dm_dt_z,
+    const double *d_v_opt,
+    bool full_drag_in_lhs_damping,
+    double *d_force_io,
+    cudaStream_t stream)
+{
+    if (quadrature.n_rows <= 0 || d_force_io == nullptr || d_mx == nullptr) return;
+    const int blocks = (quadrature.n_rows + kBlockSize - 1) / kBlockSize;
+    accumulate_barnett_edh_rhs_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        quadrature, d_mx, d_my, d_mz, d_dm_dt_x, d_dm_dt_y, d_dm_dt_z,
+        d_v_opt, full_drag_in_lhs_damping, d_force_io);
+}
+
+void launch_compute_dm_dt_fd_perp_kernel(
+    int n_nodes,
+    double inv_dt_s,
+    const double *d_m_prev_x,
+    const double *d_m_prev_y,
+    const double *d_m_prev_z,
+    const double *d_m_next_x,
+    const double *d_m_next_y,
+    const double *d_m_next_z,
+    double *d_dm_dt_soa,
+    cudaStream_t stream)
+{
+    if (n_nodes <= 0 || d_dm_dt_soa == nullptr) return;
+    double *dx = d_dm_dt_soa;
+    double *dy = d_dm_dt_soa + n_nodes;
+    double *dz = d_dm_dt_soa + 2 * n_nodes;
+    compute_dm_dt_fd_perp_kernel<<<(n_nodes + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_nodes, inv_dt_s, d_m_prev_x, d_m_prev_y, d_m_prev_z,
+        d_m_next_x, d_m_next_y, d_m_next_z, dx, dy, dz);
+}
+
+void launch_update_max_pressure_residual_kernel(
+    const double *d_num_norm,
+    const double *d_bu_norm,
+    const double *d_cp_norm,
+    double *d_max_rel_io,
+    cudaStream_t stream)
+{
+    if (d_num_norm == nullptr || d_bu_norm == nullptr || d_cp_norm == nullptr || d_max_rel_io == nullptr) return;
+    update_max_pressure_residual_kernel<<<1, 1, 0, stream>>>(
+        d_num_norm, d_bu_norm, d_cp_norm, d_max_rel_io);
+}
+
 void launch_reconstruct_mechanical_fields_kernel(
     const DeviceFieldReconData &recon,
     const MelQuadratureView &quadrature,
@@ -1996,7 +2619,12 @@ void launch_reconstruct_mechanical_fields_kernel(
     const double *d_mz,
     const double *d_u,
     const double *d_v,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const double *d_p_opt,
+    const double *d_dm_dt_x_opt,
+    const double *d_dm_dt_y_opt,
+    const double *d_dm_dt_z_opt,
+    bool allow_barnett_edh)
 {
     const int nv = recon.n_mech_vertices;
     if (nv <= 0) return;
@@ -2007,12 +2635,21 @@ void launch_reconstruct_mechanical_fields_kernel(
     cudaMemsetAsync(recon.d_out_eden_kin, 0, static_cast<size_t>(nv) * sizeof(double), stream);
     cudaMemsetAsync(recon.d_out_omega3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
     cudaMemsetAsync(recon.d_out_sigma_rot3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    if (recon.d_out_pressure != nullptr) {
+        cudaMemsetAsync(recon.d_out_pressure, 0, static_cast<size_t>(nv) * sizeof(double), stream);
+    }
+    if (recon.d_out_omega_lat_dot3 != nullptr) {
+        cudaMemsetAsync(recon.d_out_omega_lat_dot3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
+    if (recon.d_out_sigma_edh3 != nullptr) {
+        cudaMemsetAsync(recon.d_out_sigma_edh3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
 
     if (quadrature.n_rows == 0) return;
     const int blocks = 1 + (quadrature.n_rows - 1) / kBlockSize;
     quadrature_response_kernel<true><<<blocks, kBlockSize, 0, stream>>>(quadrature,
-        d_mx, d_my, d_mz, d_u, d_v, nullptr, nullptr, nullptr, nullptr, recon);
-
+        d_mx, d_my, d_mz, d_u, d_v, nullptr, nullptr, nullptr, nullptr, recon,
+        d_p_opt, d_dm_dt_x_opt, d_dm_dt_y_opt, d_dm_dt_z_opt, allow_barnett_edh);
 }
 
 } // namespace fullmag::fem

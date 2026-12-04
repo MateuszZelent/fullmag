@@ -15947,7 +15947,7 @@ export interface components {
         /** @enum {string} */
         MaterialClass: "ferromagnet" | "magnetoelastic" | "elastic_solid";
         /** @enum {string} */
-        MaterialElasticSymmetry: "isotropic" | "cubic" | "hexagonal" | "trigonal_3m";
+        MaterialElasticSymmetry: "isotropic" | "cubic" | "hexagonal" | "trigonal_3m" | "tetragonal_4mmm" | "orthorhombic" | "anisotropic";
         MaterialLibraryDeleteRequest: {
             /**
              * Format: int64
@@ -16007,6 +16007,36 @@ export interface components {
         };
         /** @enum {string} */
         MaterialMagnetoelasticKind: "isotropic" | "cubic" | "hexagonal";
+        MaterialMechanicalDamping: {
+            /** @enum {string} */
+            kind: "none";
+        } | {
+            /** Format: double */
+            eta_m_per_s: number;
+            /** @enum {string} */
+            kind: "mass_proportional";
+        } | {
+            /** Format: double */
+            fq_longitudinal_hz?: number | null;
+            /** Format: double */
+            fq_transverse_hz?: number | null;
+            /** @enum {string} */
+            kind: "kelvin_voigt";
+            viscosity_voigt_pa_s?: number[] | null;
+        } | {
+            /** Format: double */
+            alpha_r_per_s: number;
+            /** Format: double */
+            beta_r_s: number;
+            /** @enum {string} */
+            kind: "rayleigh";
+        } | {
+            /** Format: double */
+            eta_m_per_s: number;
+            /** @enum {string} */
+            kind: "combined";
+            viscosity_voigt_pa_s: number[];
+        };
         MaterialParameterFieldDataListResource: {
             fields: components["schemas"]["MaterialParameterFieldDataSummaryResource"][];
             /** Format: int64 */
@@ -16115,8 +16145,13 @@ export interface components {
             c12_pa?: null | components["schemas"]["NullableF64PatchValue"];
             c13_pa?: null | components["schemas"]["NullableF64PatchValue"];
             c14_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c22_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c23_pa?: null | components["schemas"]["NullableF64PatchValue"];
             c33_pa?: null | components["schemas"]["NullableF64PatchValue"];
             c44_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c55_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c66_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            crystal_rotation_so3?: number[][] | null;
             density_kg_m3?: null | components["schemas"]["NullableF64PatchValue"];
             elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
             include_lattice_rotation?: boolean | null;
@@ -16124,8 +16159,10 @@ export interface components {
             lambda_111?: null | components["schemas"]["NullableF64PatchValue"];
             lambda_s?: null | components["schemas"]["NullableF64PatchValue"];
             magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            mechanical_damping?: null | components["schemas"]["MaterialMechanicalDamping"];
             mechanical_damping_eta_m_per_s?: null | components["schemas"]["NullableF64PatchValue"];
             poissons_ratio?: null | components["schemas"]["NullableF64PatchValue"];
+            voigt_21_pa?: number[] | null;
             youngs_modulus_pa?: null | components["schemas"]["NullableF64PatchValue"];
         };
         MaterialPropertiesResource: {
@@ -16157,9 +16194,18 @@ export interface components {
             /** Format: double */
             c14_pa?: number | null;
             /** Format: double */
+            c22_pa?: number | null;
+            /** Format: double */
+            c23_pa?: number | null;
+            /** Format: double */
             c33_pa?: number | null;
             /** Format: double */
             c44_pa?: number | null;
+            /** Format: double */
+            c55_pa?: number | null;
+            /** Format: double */
+            c66_pa?: number | null;
+            crystal_rotation_so3?: number[][] | null;
             /** Format: double */
             density_kg_m3?: number | null;
             elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
@@ -16171,10 +16217,12 @@ export interface components {
             /** Format: double */
             lambda_s?: number | null;
             magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            mechanical_damping?: null | components["schemas"]["MaterialMechanicalDamping"];
             /** Format: double */
             mechanical_damping_eta_m_per_s?: number | null;
             /** Format: double */
             poissons_ratio?: number | null;
+            voigt_21_pa?: number[] | null;
             /** Format: double */
             youngs_modulus_pa?: number | null;
         };
@@ -16379,7 +16427,7 @@ export interface components {
         /** @enum {string} */
         MaterializedDatasetProjectionMethodResource: "nearest" | "linear" | "conservative" | "l2";
         /** @enum {string} */
-        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "u_dot" | "E_mel" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot" | "mode_hybridization_index" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
+        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "u_dot" | "E_mel" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot" | "pressure" | "omega_lat_dot" | "sigma_edh" | "mode_hybridization_index" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
         /** @enum {string} */
         MaterializedDatasetResolutionResource: "quantitative" | "preview_only";
         MaterializedDatasetResource: {
@@ -20677,9 +20725,18 @@ export interface components {
             /** Format: double */
             c14_pa?: number | null;
             /** Format: double */
+            c22_pa?: number | null;
+            /** Format: double */
+            c23_pa?: number | null;
+            /** Format: double */
             c33_pa?: number | null;
             /** Format: double */
             c44_pa?: number | null;
+            /** Format: double */
+            c55_pa?: number | null;
+            /** Format: double */
+            c66_pa?: number | null;
+            crystal_rotation_so3?: number[][] | null;
             /** Format: double */
             density_kg_m3?: number | null;
             elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
@@ -20691,10 +20748,12 @@ export interface components {
             /** Format: double */
             lambda_s?: number | null;
             magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            mechanical_damping?: null | components["schemas"]["MaterialMechanicalDamping"];
             /** Format: double */
             mechanical_damping_eta_m_per_s?: number | null;
             /** Format: double */
             poissons_ratio?: number | null;
+            voigt_21_pa?: number[] | null;
             /** Format: double */
             youngs_modulus_pa?: number | null;
         };

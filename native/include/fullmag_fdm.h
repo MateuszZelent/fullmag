@@ -3529,6 +3529,86 @@ int fullmag_fdm_spectral_probe_v1(
     char *out_json,
     uint64_t out_cap);
 
+/* ============================================================================
+ * Append-only PR 2 (v2.1) Magnetoelastic Physics Extensions (Barnett/EdH,
+ * Nanson Shape Rotation, Staggered Mixed u-p Incompressibility)
+ * ============================================================================ */
+
+#define FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT 11u /* cell-avg 0.5*curl(v) [rad/s], 3 doubles/cell */
+#define FULLMAG_FDM_MECH_FIELD_SIGMA_EDH     12u /* cell-avg sigma_EdH [yz,xz,xy] [Pa], 3 doubles/cell */
+#define FULLMAG_FDM_MECH_FIELD_PRESSURE      13u /* mixed u-p cell pressure p_c [Pa], 1 double/cell */
+
+typedef struct fullmag_fdm_elastodynamics_v21_physics_desc_v1 {
+    uint32_t abi_version;                      /* FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1 */
+    uint32_t struct_size;                      /* sizeof(fullmag_fdm_elastodynamics_v21_physics_desc_v1) */
+    uint32_t material_count;
+    uint32_t use_mixed_up_incompressible;      /* 0 or 1: staggered u-p saddle point */
+    const uint8_t *mat_include_barnett_gyromagnetic; /* [material_count], 0 or 1 */
+    const uint8_t *mat_include_shape_rotation;       /* [material_count], 0 or 1 */
+    const double  *mat_shape_normal_xyz;             /* [3 * material_count], unit vectors */
+    const double  *mat_gamma0_m_a_s;                 /* [material_count], Gilbert gamma_0 */
+    const double  *mat_alpha_llg;                    /* [material_count], Gilbert alpha */
+} fullmag_fdm_elastodynamics_v21_physics_desc_v1;
+
+/* Called after bind_elastodynamics_ext_v1 / cpu_hpc_backend_create_ext_v1, before first step/solve. */
+int fullmag_fdm_context_set_elastodynamics_v21_physics_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_v21_physics_desc_v1 *desc);
+
+int fullmag_fdm_cpu_hpc_set_v21_physics_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const fullmag_fdm_elastodynamics_v21_physics_desc_v1 *desc);
+
+int fullmag_fdm_cpu_hpc_set_dm_dt_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *dm_dt_mech_aos,
+    uint64_t len);
+
+/* Append-only spectral v2.1 entrypoints (reusing frozen v1 descriptors + separate v21 struct). */
+typedef struct fullmag_fdm_spectral_v21_physics_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t entry_count;                      /* nz (Floquet 1D) or material_count (HB 3D) */
+    uint32_t reserved0;
+    const uint8_t *include_barnett_gyromagnetic;
+    const uint8_t *include_shape_rotation;
+    const double  *shape_normal_xyz;           /* [3 * entry_count] */
+} fullmag_fdm_spectral_v21_physics_desc_v1;
+
+int fullmag_fdm_solve_floquet_1d_v21_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf, uint64_t err_cap);
+
+int fullmag_fdm_solve_harmonic_balance_3d_v21_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fdm_elastodynamics_v21_physics_desc_v1) == 56,
+              "fullmag_fdm_elastodynamics_v21_physics_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_elastodynamics_v21_physics_desc_v1) == 8,
+              "fullmag_fdm_elastodynamics_v21_physics_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v21_physics_desc_v1, mat_include_barnett_gyromagnetic) == 16,
+              "mat_include_barnett_gyromagnetic offset mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_v21_physics_desc_v1, mat_alpha_llg) == 48,
+              "mat_alpha_llg offset mismatch");
+static_assert(sizeof(fullmag_fdm_spectral_v21_physics_desc_v1) == 40,
+              "fullmag_fdm_spectral_v21_physics_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_spectral_v21_physics_desc_v1) == 8,
+              "fullmag_fdm_spectral_v21_physics_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_spectral_v21_physics_desc_v1, include_barnett_gyromagnetic) == 16,
+              "include_barnett_gyromagnetic offset mismatch");
+static_assert(offsetof(fullmag_fdm_spectral_v21_physics_desc_v1, shape_normal_xyz) == 32,
+              "shape_normal_xyz offset mismatch");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

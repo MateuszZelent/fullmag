@@ -191,10 +191,7 @@ export async function applyGeometryDraftMutation({
           return response;
         },
         undefined,
-        {
-          ...(sceneRevision !== null ? { expectedSceneRevision: sceneRevision } : {}),
-          captureWorkspaceStateAfter: () => selectedCreatedObject,
-        },
+        { captureWorkspaceStateAfter: () => selectedCreatedObject },
       );
 
       if (!isCurrentSessionScope()) return false;
@@ -277,7 +274,6 @@ export async function applyGeometryDraftMutation({
               requestOptions,
             ),
       undefined,
-      sceneRevision !== null ? { expectedSceneRevision: sceneRevision } : undefined,
     );
 
     if (!isCurrentSessionScope()) {

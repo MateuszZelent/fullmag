@@ -5,7 +5,7 @@ import type {
   SceneResource,
 } from "@/kernel/api/apiTypes";
 import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
-import { sceneAllowsCanonicalScriptSync } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
+import { canonicalScriptSyncPendingReason } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
 
 import type { resolveObjectMagneticTexturePanelModel } from "./ObjectMagneticTexturePanelModel";
 
@@ -61,8 +61,9 @@ export async function syncAuthoringScriptBestEffort(
   sessionScopeKey?: string | null,
   scene?: SceneResource | null,
 ): Promise<string | null> {
-  if (scene !== undefined && !sceneAllowsCanonicalScriptSync(scene)) {
-    return null;
+  if (scene !== undefined) {
+    const pendingReason = canonicalScriptSyncPendingReason(scene);
+    if (pendingReason) return pendingReason;
   }
   try {
     if (sessionScopeKey) {

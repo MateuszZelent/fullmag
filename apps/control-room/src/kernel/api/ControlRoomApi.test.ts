@@ -4412,6 +4412,7 @@ describe("ControlRoomApi", () => {
           headers: {
             "content-range": `bytes ${start}-${end}/${topologyBuffer.byteLength}`,
             etag: '"topology-large"',
+            "x-fullmag-mesh-topology-hash": "sha256:published-topology",
             ...contractHeaders,
           },
           status: 206,
@@ -4428,6 +4429,7 @@ describe("ControlRoomApi", () => {
     }
     expect(result.byteLength).toBe(topologyBuffer.byteLength);
     expect(result.data.nodeCount).toBe(700_000);
+    expect(result.data.topologyFingerprint).toBe("sha256:published-topology");
     expect(result.data.indices.length).toBe(4);
     expect(result.data.boundaryFaces.length).toBe(3);
     expect(observedRanges[0]).toBe("bytes=0-63");

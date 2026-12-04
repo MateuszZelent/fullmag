@@ -2635,13 +2635,15 @@ bool configure_cpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext_opt,
-    std::string &error)
+    std::string &error,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21_opt)
 {
     error.clear();
 #if !FULLMAG_HAS_MFEM_STACK
     (void)ctx;
     (void)desc;
     (void)ext_opt;
+    (void)v21_opt;
     error = "FEM CPU bidirectional mechanics requires MFEM stack";
     return false;
 #else
@@ -2659,6 +2661,24 @@ bool configure_cpu_mechanics_from_abi(
             return false;
         }
     }
+    bool use_taylor_hood = false;
+    std::unordered_map<uint32_t, fullmag_fem_region_v21_physics_v1> v21_region_map;
+    if (v21_opt != nullptr) {
+        if (v21_opt->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21_opt->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            error = "FEM mechanics v2.1 extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (v21_opt->region_physics_count > 0u && v21_opt->region_physics == nullptr) {
+            error = "FEM mechanics v2.1 extension has non-zero region_physics_count with null pointer";
+            return false;
+        }
+        use_taylor_hood = (v21_opt->use_taylor_hood_p2_p1 != 0u);
+        for (uint64_t i = 0; i < v21_opt->region_physics_count; ++i) {
+            const auto &rp = v21_opt->region_physics[i];
+            v21_region_map[rp.cell_marker] = rp;
+        }
+    }
 
     const bool gpu_requested = mfem_device_requests_gpu(ctx);
     FemMechanicalSolverPolicy policy{};
@@ -2669,7 +2689,8 @@ bool configure_cpu_mechanics_from_abi(
             gpu_requested,
             static_cast<uint64_t>(ctx.mesh.n_nodes) * 3u,
             policy,
-            error)) {
+            error,
+            use_taylor_hood)) {
         return false;
     }
 
@@ -2706,10 +2727,15 @@ bool configure_cpu_mechanics_from_abi(
     rt->materials.reserve(static_cast<size_t>(desc.region_count));
     for (uint64_t i = 0; i < desc.region_count; ++i) {
         const auto &rd = desc.regions[i];
+        const auto v21_it = v21_region_map.find(rd.cell_marker);
+        const bool rp_barnett = (v21_it != v21_region_map.end() &&
+                                 v21_it->second.include_barnett_gyromagnetic != 0u);
+        const bool rp_shape = (v21_it != v21_region_map.end() &&
+                               v21_it->second.include_shape_rotation != 0u);
         const bool has_b = (rd.b_mel_constants_pa[0] != 0.0 || rd.b_mel_constants_pa[1] != 0.0 ||
                             rd.b_mel_constants_pa[2] != 0.0 || rd.b_mel_constants_pa[3] != 0.0);
         const bool is_fm = (ctx_mag_markers.find(rd.cell_marker) != ctx_mag_markers.end()) ||
-                           has_b || (rd.include_lattice_rotation != 0u);
+                           has_b || (rd.include_lattice_rotation != 0u) || rp_barnett || rp_shape;
         ElasticRegionMaterial mat{};
         if (!import_elastic_region_material(
                 rd,
@@ -2726,6 +2752,24 @@ bool configure_cpu_mechanics_from_abi(
         if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
             mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
                 ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
+        if (v21_it != v21_region_map.end()) {
+            const auto &rp = v21_it->second;
+            mat.include_barnett_gyromagnetic = (rp.include_barnett_gyromagnetic != 0u);
+            mat.gamma0_m_a_s = ctx.material_fields.material.gyromagnetic_ratio;
+            mat.alpha_llg = ctx.material_fields.material.damping;
+            mat.include_shape_rotation = (rp.include_shape_rotation != 0u);
+            if (mat.include_shape_rotation) {
+                const double nx = rp.shape_normal_lab[0];
+                const double ny = rp.shape_normal_lab[1];
+                const double nz = rp.shape_normal_lab[2];
+                const double nrm = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || !(nrm > 1e-12)) {
+                    error = "FEM mechanics v2.1 shape_normal_lab must be finite with norm > 1e-12";
+                    return false;
+                }
+                mat.shape_normal_lab = {nx / nrm, ny / nrm, nz / nrm};
+            }
         }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) {
@@ -2776,36 +2820,44 @@ bool configure_cpu_mechanics_from_abi(
     }
 
     // Re-evaluate solver policy with exact mechanical DOF count on SubMesh.
-    if (!resolve_fem_mechanical_cpu_solver_policy(
-            desc.mode,
-            desc.time_scheme,
-            desc.linear_solver_policy,
-            gpu_requested,
-            static_cast<uint64_t>(rt->mesh_space.n_mech_vertices) * 3u,
-            rt->solver_policy,
-            error)) {
+    const auto resolve_and_apply_solver_policy = [&](uint64_t total_mech_dofs) -> bool {
+        if (!resolve_fem_mechanical_cpu_solver_policy(
+                desc.mode,
+                desc.time_scheme,
+                desc.linear_solver_policy,
+                gpu_requested,
+                total_mech_dofs,
+                rt->solver_policy,
+                error,
+                use_taylor_hood)) {
+            return false;
+        }
+        if (std::isfinite(desc.mech_rel_tol) && desc.mech_rel_tol > 0.0) {
+            rt->solver_policy.rtol = desc.mech_rel_tol;
+        }
+        if (std::isfinite(desc.dt_refactor_min_ratio) && desc.dt_refactor_min_ratio > 0.0 &&
+            desc.dt_refactor_min_ratio <= 1.0) {
+            rt->solver_policy.dt_refactor_min_ratio = desc.dt_refactor_min_ratio;
+        }
+        if (std::isfinite(desc.dt_refactor_max_ratio) && desc.dt_refactor_max_ratio >= 1.0) {
+            rt->solver_policy.dt_refactor_max_ratio = desc.dt_refactor_max_ratio;
+        }
+        if (desc.max_frozen_pcg_iters > 0u) {
+            rt->solver_policy.max_frozen_pcg_iters = desc.max_frozen_pcg_iters;
+        }
+        if (ext_opt != nullptr &&
+            ext_opt->struct_size >=
+                static_cast<uint32_t>(offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double)) &&
+            std::isfinite(ext_opt->mech_abs_tol) && ext_opt->mech_abs_tol > 0.0) {
+            rt->solver_policy.atol = ext_opt->mech_abs_tol;
+        }
+        rt->resolved_linear_solver = rt->solver_policy.label;
+        return true;
+    };
+    if (!resolve_and_apply_solver_policy(
+            static_cast<uint64_t>(rt->mesh_space.n_mech_vertices) * 3u)) {
         return false;
     }
-    if (std::isfinite(desc.mech_rel_tol) && desc.mech_rel_tol > 0.0) {
-        rt->solver_policy.rtol = desc.mech_rel_tol;
-    }
-    if (std::isfinite(desc.dt_refactor_min_ratio) && desc.dt_refactor_min_ratio > 0.0 &&
-        desc.dt_refactor_min_ratio <= 1.0) {
-        rt->solver_policy.dt_refactor_min_ratio = desc.dt_refactor_min_ratio;
-    }
-    if (std::isfinite(desc.dt_refactor_max_ratio) && desc.dt_refactor_max_ratio >= 1.0) {
-        rt->solver_policy.dt_refactor_max_ratio = desc.dt_refactor_max_ratio;
-    }
-    if (desc.max_frozen_pcg_iters > 0u) {
-        rt->solver_policy.max_frozen_pcg_iters = desc.max_frozen_pcg_iters;
-    }
-    if (ext_opt != nullptr &&
-        ext_opt->struct_size >=
-            static_cast<uint32_t>(offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double)) &&
-        std::isfinite(ext_opt->mech_abs_tol) && ext_opt->mech_abs_tol > 0.0) {
-        rt->solver_policy.atol = ext_opt->mech_abs_tol;
-    }
-    rt->resolved_linear_solver = rt->solver_policy.label;
 
     std::vector<fullmag_fem_mech_bc_desc_v1> bc_vec;
     if (desc.boundary_condition_count > 0u && desc.boundary_conditions != nullptr) {
@@ -2855,6 +2907,10 @@ bool configure_cpu_mechanics_from_abi(
         spatial_views.ea_z_node = ctx.anisotropy.uniaxial_axis_z_field.data();
         spatial_views.ea_node_len = static_cast<uint32_t>(ctx.anisotropy.uniaxial_axis_x_field.size());
     }
+    if (!ctx.material_fields.alpha_field.empty()) {
+        spatial_views.alpha_node = ctx.material_fields.alpha_field.data();
+        spatial_views.alpha_node_len = static_cast<uint32_t>(ctx.material_fields.alpha_field.size());
+    }
 
     // First initialize operators to create u_fespace, then resolve BCs onto u_fespace, then assemble matrices!
     if (!rt->operators.initialize(
@@ -2863,7 +2919,8 @@ bool configure_cpu_mechanics_from_abi(
             MechanicalConstraintSet{},
             use_mitc6,
             use_bbar,
-            error)) {
+            error,
+            use_taylor_hood)) {
         return false;
     }
     if (!rt->mesh_space.resolve_boundary_conditions(
@@ -2876,13 +2933,25 @@ bool configure_cpu_mechanics_from_abi(
             rt->constraints,
             use_mitc6,
             use_bbar,
-            error)) {
+            error,
+            use_taylor_hood)) {
         return false;
     }
     rt->operators.set_spatial_magnetic_fields(spatial_views);
+    // Re-evaluate solver policy with exact FE DOF count (including P2 displacement + P1 pressure DOFs).
+    const uint64_t exact_mech_dofs =
+        static_cast<uint64_t>(std::max(0, rt->operators.n_vdofs())) +
+        (use_taylor_hood ? static_cast<uint64_t>(std::max(0, rt->operators.n_p_dofs())) : 0u);
+    if (!resolve_and_apply_solver_policy(exact_mech_dofs)) {
+        return false;
+    }
     if (!rt->operators.assemble_base_matrices(error)) {
         return false;
     }
+    rt->taylor_hood_active = rt->operators.use_taylor_hood();
+    rt->barnett_active = rt->operators.has_any_barnett();
+    rt->shape_rotation_active = rt->operators.has_any_shape_rotation();
+    rt->max_pressure_residual_rel = 0.0;
 
     // Configure acoustic drives (IDT, Harmonic traction, Thomsen laser), drive envelopes,
     // static mechanical loads (BodyForce, PrescribedStress), and any bc_kind==3 traction BCs.
@@ -2966,9 +3035,11 @@ bool configure_cpu_mechanics_from_abi(
     const int n_vdofs = rt->operators.n_vdofs();
     rt->u_curr.SetSize(n_vdofs);
     rt->v_curr.SetSize(n_vdofs);
+    rt->p_curr.SetSize(rt->taylor_hood_active ? rt->operators.n_p_dofs() : 0);
     rt->f_curr.SetSize(n_vdofs);
     rt->u_curr = 0.0;
     rt->v_curr = 0.0;
+    rt->p_curr = 0.0;
     rt->f_curr = 0.0;
 
     std::vector<double> m_soa;
@@ -2990,12 +3061,14 @@ bool configure_cpu_mechanics_from_abi(
         if (!rt->quasistatic_solver.solve_equilibrium(
                 m_soa.data(), ctx.mesh.n_nodes,
                 rt->drives.has_drives() ? &f_ext : nullptr,
-                rt->u_curr, rt->f_curr, diag, error)) {
+                rt->u_curr, rt->f_curr, diag, error,
+                rt->taylor_hood_active ? &rt->p_curr : nullptr)) {
             return false;
         }
         rt->e_el_j = diag.e_el_j;
         rt->e_kin_el_j = 0.0;
         rt->elastic_residual_norm = diag.relative_residual;
+        rt->max_pressure_residual_rel = std::max(rt->max_pressure_residual_rel, diag.pressure_residual_rel);
         rt->max_pcg_iters = std::max(
             rt->max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
         if (!diag.resolved_linear_solver.empty()) {
@@ -3036,7 +3109,11 @@ bool configure_cpu_mechanics_from_abi(
         }
         rt->u_curr = rt->dynamic_stepper.u();
         rt->v_curr = rt->dynamic_stepper.v();
-        rt->e_el_j = rt->operators.compute_elastic_energy(rt->u_curr);
+        if (rt->taylor_hood_active) {
+            rt->p_curr = rt->dynamic_stepper.p();
+        }
+        rt->e_el_j = rt->operators.compute_elastic_energy(
+            rt->u_curr, rt->taylor_hood_active ? &rt->p_curr : nullptr);
         rt->e_kin_el_j = rt->operators.compute_kinetic_energy(rt->v_curr, rt->dynamic_stepper.is_explicit());
         rt->dt_refactor_count = rt->dynamic_stepper.dt_refactor_count();
         if (!rt->dynamic_stepper.resolved_linear_solver().empty()) {
@@ -3105,12 +3182,14 @@ bool evaluate_cpu_mechanics_h_mel(
         if (!rt.quasistatic_solver.solve_equilibrium(
                 m_soa.data(), n_nodes,
                 rt.drives.has_drives() ? &f_ext : nullptr,
-                rt.u_curr, rt.f_curr, diag, error)) {
+                rt.u_curr, rt.f_curr, diag, error,
+                rt.taylor_hood_active ? &rt.p_curr : nullptr)) {
             return false;
         }
         rt.e_el_j = diag.e_el_j;
         rt.e_kin_el_j = 0.0;
         rt.elastic_residual_norm = diag.relative_residual;
+        rt.max_pressure_residual_rel = std::max(rt.max_pressure_residual_rel, diag.pressure_residual_rel);
         rt.max_pcg_iters = std::max(
             rt.max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
         if (!diag.resolved_linear_solver.empty()) {
@@ -3123,9 +3202,13 @@ bool evaluate_cpu_mechanics_h_mel(
         } else {
             rt.u_curr = rt.dynamic_stepper.u();
             rt.v_curr = rt.dynamic_stepper.v();
+            if (rt.taylor_hood_active) {
+                rt.p_curr = rt.dynamic_stepper.p();
+            }
             u_eval = &rt.u_curr;
         }
-        rt.e_el_j = rt.operators.compute_elastic_energy(*u_eval);
+        const mfem::Vector *p_eval = rt.taylor_hood_active ? &rt.dynamic_stepper.p() : nullptr;
+        rt.e_el_j = rt.operators.compute_elastic_energy(*u_eval, p_eval);
         rt.e_kin_el_j = rt.operators.compute_kinetic_energy(
             rt.dynamic_stepper.v(), rt.dynamic_stepper.is_explicit());
     }
@@ -3197,12 +3280,17 @@ bool step_cpu_mechanics_elastodynamics_only(
     }
     rt.u_curr = rt.dynamic_stepper.u();
     rt.v_curr = rt.dynamic_stepper.v();
-    rt.e_el_j = rt.operators.compute_elastic_energy(rt.u_curr);
+    if (rt.taylor_hood_active) {
+        rt.p_curr = rt.dynamic_stepper.p();
+    }
+    rt.e_el_j = rt.operators.compute_elastic_energy(
+        rt.u_curr, rt.taylor_hood_active ? &rt.p_curr : nullptr);
     rt.e_kin_el_j = rt.operators.compute_kinetic_energy(rt.v_curr, rt.dynamic_stepper.is_explicit());
     rt.e_mel_j = 0.0;
     rt.max_pcg_iters = std::max(rt.max_pcg_iters, rt.dynamic_stepper.max_pcg_iters());
     rt.dt_refactor_count = rt.dynamic_stepper.dt_refactor_count();
     rt.elastic_residual_norm = mech_diag.linear_rel_residual;
+    rt.max_pressure_residual_rel = std::max(rt.max_pressure_residual_rel, mech_diag.pressure_residual_rel);
     ctx.state.current_time = start_time_s + dt_s;
     return true;
 #endif
@@ -3247,10 +3335,11 @@ bool compute_cpu_mechanics_primal_dual_increment(
     // Solve at previous_m and trial_m WITHOUT mutating accepted rt.u_curr / rt.f_curr / rt.e_el_j!
     // Capture K_rot(m0)*u0 before solving at m1 so varying K_rot(m0) != K_rot(m1) is exact,
     // and restore K_rot(accepted_m) before returning so rejected trials have zero side effects.
-    mfem::Vector u0, f0, u1, f1;
+    mfem::Vector u0, f0, u1, f1, p0, p1;
     QuasistaticSolveDiagnostics d0{}, d1{};
     if (!rt.quasistatic_solver.solve_equilibrium(
-            m0_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u0, f0, d0, error)) {
+            m0_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u0, f0, d0, error,
+            rt.taylor_hood_active ? &p0 : nullptr)) {
         return false;
     }
     const bool has_krot = (rt.operators.k_rot_matrix() != nullptr);
@@ -3261,7 +3350,8 @@ bool compute_cpu_mechanics_primal_dual_increment(
     }
 
     if (!rt.quasistatic_solver.solve_equilibrium(
-            m1_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u1, f1, d1, error)) {
+            m1_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u1, f1, d1, error,
+            rt.taylor_hood_active ? &p1 : nullptr)) {
         if (has_krot) {
             std::vector<double> m_acc_soa;
             aos_to_soa(ctx.state.m_xyz, m_acc_soa);
@@ -3278,7 +3368,9 @@ bool compute_cpu_mechanics_primal_dual_increment(
     out_delta_mech_j = rt.quasistatic_solver.compute_primal_dual_energy_increment(
         u0, f0, u1, f1, rt.operators.k_rot_matrix(), 0.0,
         has_krot ? &kr0_u0 : nullptr,
-        has_krot ? &kr1_u1 : nullptr);
+        has_krot ? &kr1_u1 : nullptr,
+        rt.taylor_hood_active ? &p0 : nullptr,
+        rt.taylor_hood_active ? &p1 : nullptr);
     out_operand_abs_j = std::abs(d0.e_el_j) + std::abs(d1.e_el_j);
 
     // Restore K_rot to the currently accepted magnetization so trial evaluations never pollute accepted state!
@@ -3326,6 +3418,13 @@ bool copy_cpu_mechanics_field_f64(
     const mfem::Vector &v_cur = (rt.mode == kFemMechModeElastodynamic)
         ? rt.dynamic_stepper.v()
         : rt.v_curr;
+    const mfem::Vector *p_cur_ptr = rt.taylor_hood_active
+        ? ((rt.mode == kFemMechModeElastodynamic) ? &rt.dynamic_stepper.p() : &rt.p_curr)
+        : nullptr;
+    const double *dm_dt_ptr =
+        (rt.dm_dt_curr_soa.size() == 3u * static_cast<size_t>(ctx.mesh.n_nodes))
+            ? rt.dm_dt_curr_soa.data()
+            : nullptr;
 
     MechanicalFieldSnapshotBuffers fields{};
     if (!rt.operators.reconstruct_mechanical_fields(
@@ -3335,7 +3434,9 @@ bool copy_cpu_mechanics_field_f64(
             v_cur,
             rt.mode == kFemMechModeElastodynamic && rt.dynamic_stepper.is_explicit(),
             fields,
-            error)) {
+            error,
+            p_cur_ptr,
+            dm_dt_ptr)) {
         return false;
     }
 
@@ -3350,6 +3451,9 @@ bool copy_cpu_mechanics_field_f64(
         case 6u: src = &fields.eden_kin_el; break;
         case 7u: src = &fields.omega_rot_3; break;
         case 8u: src = &fields.sigma_rot_3; break;
+        case 9u: src = &fields.pressure; break;
+        case 10u: src = &fields.omega_lat_dot_3; break;
+        case 11u: src = &fields.sigma_edh_3; break;
         default:
             error = "unknown FEM CPU mechanics field_kind";
             return false;
@@ -3415,6 +3519,107 @@ bool query_cpu_mechanics_resolved_solver(
 #endif
     }
     return true;
+}
+
+bool query_cpu_mechanics_v21_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v21_telemetry_v1 &out_telemetry,
+    std::string &error)
+{
+    error.clear();
+    out_telemetry = {};
+    out_telemetry.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
+    out_telemetry.struct_size = sizeof(fullmag_fem_mechanics_v21_telemetry_v1);
+    if (ctx.cpu_mechanics == nullptr || !ctx.cpu_mechanics->active) {
+        return true;
+    }
+    const auto &rt = *ctx.cpu_mechanics;
+    out_telemetry.taylor_hood_active = rt.taylor_hood_active ? 1u : 0u;
+    out_telemetry.barnett_active = rt.barnett_active ? 1u : 0u;
+    out_telemetry.shape_rotation_active = rt.shape_rotation_active ? 1u : 0u;
+    out_telemetry.reserved0 = 0u;
+#if FULLMAG_HAS_MFEM_STACK
+    out_telemetry.displacement_dofs = static_cast<uint64_t>(std::max(0, rt.operators.n_vdofs()));
+    out_telemetry.pressure_dofs =
+        rt.taylor_hood_active ? static_cast<uint64_t>(std::max(0, rt.operators.n_p_dofs())) : 0u;
+#else
+    out_telemetry.displacement_dofs = 0u;
+    out_telemetry.pressure_dofs = 0u;
+#endif
+    out_telemetry.max_pressure_residual_rel = rt.max_pressure_residual_rel;
+    return true;
+}
+
+void add_cpu_barnett_direct_torque_aos(
+    Context &ctx,
+    const std::vector<double> &m_aos,
+    std::vector<double> &in_out_k_aos,
+    double &in_out_max_rhs)
+{
+#if !FULLMAG_HAS_MFEM_STACK
+    (void)ctx;
+    (void)m_aos;
+    (void)in_out_k_aos;
+    (void)in_out_max_rhs;
+#else
+    if (ctx.cpu_mechanics == nullptr || !ctx.cpu_mechanics->active ||
+        ctx.cpu_mechanics->mode != kFemMechModeElastodynamic ||
+        !ctx.cpu_mechanics->operators.has_any_barnett()) {
+        return;
+    }
+    auto &rt = *ctx.cpu_mechanics;
+    const uint32_t n_nodes = ctx.mesh.n_nodes;
+    if (m_aos.size() != 3u * static_cast<size_t>(n_nodes) ||
+        in_out_k_aos.size() != 3u * static_cast<size_t>(n_nodes)) {
+        return;
+    }
+
+    const mfem::Vector &v_eval = rt.has_stage_v_override
+        ? rt.v_stage_override
+        : rt.dynamic_stepper.v();
+
+    std::vector<double> omega_soa(3u * static_cast<size_t>(n_nodes), 0.0);
+    std::string proj_err;
+    if (!rt.operators.project_barnett_omega_lat(v_eval, n_nodes, omega_soa.data(), proj_err)) {
+        return;
+    }
+
+    const double uniform_alpha = ctx.material_fields.material.damping;
+    const bool has_alpha_field = (ctx.material_fields.alpha_field.size() == static_cast<size_t>(n_nodes));
+    const bool has_mag_mask = (ctx.mesh.magnetic_node_mask.size() == static_cast<size_t>(n_nodes));
+
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        if (has_mag_mask && ctx.mesh.magnetic_node_mask[i] == 0u) {
+            continue;
+        }
+        const double alpha_i = has_alpha_field ? ctx.material_fields.alpha_field[i] : uniform_alpha;
+        if (!(alpha_i > 0.0)) {
+            continue;
+        }
+        const Vec3 om{
+            omega_soa[0u * n_nodes + i],
+            omega_soa[1u * n_nodes + i],
+            omega_soa[2u * n_nodes + i],
+        };
+        if (om[0] == 0.0 && om[1] == 0.0 && om[2] == 0.0) {
+            continue;
+        }
+        const Vec3 m_i{
+            m_aos[3u * i + 0u],
+            m_aos[3u * i + 1u],
+            m_aos[3u * i + 2u],
+        };
+        const Vec3 tau = evaluate_barnett_direct_torque(m_i, om, alpha_i);
+        in_out_k_aos[3u * i + 0u] += tau[0];
+        in_out_k_aos[3u * i + 1u] += tau[1];
+        in_out_k_aos[3u * i + 2u] += tau[2];
+        const double norm = std::sqrt(
+            in_out_k_aos[3u * i + 0u] * in_out_k_aos[3u * i + 0u] +
+            in_out_k_aos[3u * i + 1u] * in_out_k_aos[3u * i + 1u] +
+            in_out_k_aos[3u * i + 2u] * in_out_k_aos[3u * i + 2u]);
+        in_out_max_rhs = std::max(in_out_max_rhs, norm);
+    }
+#endif
 }
 
 #if FULLMAG_HAS_MFEM_STACK

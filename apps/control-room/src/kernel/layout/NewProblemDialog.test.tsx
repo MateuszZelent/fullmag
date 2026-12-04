@@ -27,7 +27,11 @@ import {
   TestEvent,
 } from "./simulationPreparationTestDom.test-support";
 
-import { cancelDomainSetupNavigation, pendingDomainSetupNavigation } from "./domainSetupNavigation";
+import {
+  cancelDomainSetupNavigation,
+  pendingDomainSetupNavigation,
+  pendingDomainSetupNavigationTarget,
+} from "./domainSetupNavigation";
 import { NewProblemDialog } from "./NewProblemDialog";
 import {
   clearPendingTabSessionReplacement,
@@ -185,32 +189,22 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("blocks FEM Single (f32) with an explicit explanation and one-click switch back to Double (f64)", async () => {
+  it("keeps FEM on available double precision and explains why f32 is unavailable", async () => {
     const create = vi.fn(async () => createResponse(3));
     const { body, dispose } = await mountDialog({ create });
 
     try {
-      await act(async () => findRadio(body, "FEM").click());
       await act(async () => findRadio(body, "Single (f32)").click());
+      await act(async () => findRadio(body, "FEM").click());
 
       const createButton = findButton(body, "Create simulation");
-      expect(createButton.disabled).toBe(true);
-      const describedById = createButton.getAttribute("aria-describedby");
-      expect(describedById).toBeTruthy();
-
-      const blockerCopy = findElement(
-        body,
-        (element) => element.getAttribute("id") === describedById,
-        "blocking reason summary",
-      );
-      expect(blockerCopy.textContent).toContain("Cannot create simulation yet");
-      expect(blockerCopy.textContent).toContain("Single precision (f32) is not available for FEM yet.");
-
-      const switchButton = findButton(body, "Switch to Double (f64)");
-      await act(async () => switchButton.click());
-
       expect(findRadio(body, "Double (f64)").getAttribute("aria-checked")).toBe("true");
-      expect(findButton(body, "Create simulation").disabled).toBe(false);
+      expect(findRadio(body, "Single (f32)").getAttribute("aria-disabled")).toBe("true");
+      expect(body.textContent).toContain("Single precision (f32) is not available for FEM yet.");
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => findRadio(body, "FDM").click());
+      expect(findRadio(body, "Single (f32)").getAttribute("aria-disabled")).not.toBe("true");
     } finally {
       await dispose();
     }
@@ -317,7 +311,7 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("records the Universe navigation at ACK only when Configure now is selected", async () => {
+  it("records Universe navigation at ACK when Configure now is selected", async () => {
     // The session connectors apply the request; the dialog itself may be
     // remounted while the workspace shell changes, so it never selects.
     const create = vi.fn(async () => createResponse(3));
@@ -331,6 +325,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith(expect.objectContaining({ backend: "fdm" }));
       expect(pendingDomainSetupNavigation()).toBe("scratch-session");
+      expect(pendingDomainSetupNavigationTarget()).toBe("universe");
       expect(layout.setPanelVisible).not.toHaveBeenCalled();
       expect(selection.set).not.toHaveBeenCalled();
     } finally {
@@ -339,7 +334,7 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("does not record the Universe navigation when setup is left for later", async () => {
+  it("records the model workspace navigation when setup is left for later", async () => {
     const create = vi.fn(async () => createResponse(3));
     const { body, dispose } = await mountDialog({ create });
     cancelDomainSetupNavigation();
@@ -349,7 +344,8 @@ describe("NewProblemDialog", () => {
       await settle();
 
       expect(create).toHaveBeenCalled();
-      expect(pendingDomainSetupNavigation()).toBeNull();
+      expect(pendingDomainSetupNavigation()).toBe("scratch-session");
+      expect(pendingDomainSetupNavigationTarget()).toBe("model");
     } finally {
       await dispose();
     }
@@ -494,6 +490,15 @@ describe("NewProblemDialog", () => {
       expect(createButton.getAttribute("aria-describedby")).toBeTruthy();
       expect(body.textContent).toContain("Cannot create simulation yet");
       expect(body.textContent).toContain("Confirm replacing the active simulation to continue.");
+      expect(body.textContent).toContain(
+        "Use the “Replace the active simulation and its unsaved project changes” checkbox before creating a new simulation.",
+      );
+      const goToConfirmation = findButton(body, "Go to replacement confirmation");
+      expect(goToConfirmation).toBeTruthy();
+      await act(async () => goToConfirmation.click());
+      expect(body.ownerDocument.activeElement?.getAttribute("id")).toBe(
+        "fm-new-problem-replace",
+      );
 
       Object.assign(checkbox!, { checked: true });
       await act(async () => {

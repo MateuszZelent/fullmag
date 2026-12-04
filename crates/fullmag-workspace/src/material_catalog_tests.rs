@@ -741,3 +741,280 @@ fn decodes_legacy_v2_sqlite_rows_without_material_class_and_keeps_user_version_2
         MaterialClass::Ferromagnet
     );
 }
+
+#[test]
+fn sqlite_v2_round_trips_seven_symmetries_so3_and_five_damping_models_plus_legacy_eta() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("full_elastic_v2.sqlite3");
+
+    // 1. Seed a legacy SQLite v2 fixture row containing only mechanical_damping_eta_m_per_s (no new JSON keys).
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+        conn.execute("UPDATE catalog_state SET revision=2", [])
+            .unwrap();
+        let legacy_elastic = json!({
+            "id": "custom:legacy_ggg",
+            "revision": 2,
+            "name": "Legacy GGG",
+            "summary": null,
+            "kind": "custom",
+            "material_class": "elastic_solid",
+            "properties": {
+                "density_kg_m3": 7080.0,
+                "elastic_symmetry": "cubic",
+                "c11_pa": 285.7e9,
+                "c12_pa": 114.9e9,
+                "c44_pa": 90.2e9,
+                "mechanical_damping_eta_m_per_s": 2500.0
+            },
+            "references": [],
+            "source": null
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO material_entries VALUES('custom:legacy_ggg', 2, ?1)",
+            [&legacy_elastic],
+        )
+        .unwrap();
+    }
+
+    let mut store = MaterialLibraryStore::open(&path).unwrap();
+    assert_eq!(
+        database_identity(&store.connection).unwrap(),
+        (APPLICATION_ID, 2)
+    );
+    let initial = store.list().unwrap();
+    let legacy_loaded = initial
+        .entries
+        .iter()
+        .find(|e| e.id == "custom:legacy_ggg")
+        .unwrap();
+    assert_eq!(
+        legacy_loaded.properties.mechanical_damping_eta_m_per_s,
+        Some(2500.0)
+    );
+    assert!(legacy_loaded.properties.mechanical_damping.is_none());
+    assert!(legacy_loaded.properties.crystal_rotation_so3.is_none());
+
+    // Verify all 10 built-in materials remain untouched without any of the 7 new keys serialized.
+    for builtin in &initial.entries[..10] {
+        let wire = serde_json::to_value(&builtin.properties).unwrap();
+        for new_key in [
+            "c22_pa",
+            "c23_pa",
+            "c55_pa",
+            "c66_pa",
+            "voigt_21_pa",
+            "crystal_rotation_so3",
+            "mechanical_damping",
+        ] {
+            assert!(
+                wire.get(new_key).is_none(),
+                "builtin {} unexpectedly serialized {new_key}",
+                builtin.id
+            );
+        }
+    }
+
+    let rot = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut kv_visc = [0.0_f64; 21];
+    for idx in fullmag_authoring::VOIGT21_DIAGONAL_INDICES {
+        kv_visc[idx] = 1.2e-3;
+    }
+
+    // 2. Tetragonal 4/mmm + SO(3) + Kelvin-Voigt from_fQ
+    let tet_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:rutile_tet",
+        "name": "Rutile TiO2",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4250.0,
+            "elastic_symmetry": "tetragonal_4mmm",
+            "c11_pa": 268.0e9,
+            "c12_pa": 175.0e9,
+            "c13_pa": 147.0e9,
+            "c33_pa": 484.0e9,
+            "c44_pa": 124.0e9,
+            "c66_pa": 190.0e9,
+            "crystal_rotation_so3": rot,
+            "mechanical_damping": {
+                "kind": "kelvin_voigt",
+                "fq_longitudinal_hz": 1.0e13,
+                "fq_transverse_hz": 5.0e12
+            }
+        }
+    }))
+    .unwrap();
+    let tet_saved = store.create_with_revision(tet_req).unwrap();
+    assert_eq!(
+        tet_saved.material.properties.elastic_symmetry,
+        Some(MaterialElasticSymmetry::Tetragonal4mmm)
+    );
+    assert_eq!(tet_saved.material.properties.c66_pa, Some(190.0e9));
+    assert_eq!(tet_saved.material.properties.crystal_rotation_so3, Some(rot));
+
+    // Update rutile to direct Kelvin-Voigt viscosity and publish it.
+    let tet_update: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "name": "Rutile TiO2 Direct KV",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4250.0,
+            "elastic_symmetry": "tetragonal_4mmm",
+            "c11_pa": 268.0e9,
+            "c12_pa": 175.0e9,
+            "c13_pa": 147.0e9,
+            "c33_pa": 484.0e9,
+            "c44_pa": 124.0e9,
+            "c66_pa": 190.0e9,
+            "crystal_rotation_so3": rot,
+            "mechanical_damping": {
+                "kind": "kelvin_voigt",
+                "viscosity_voigt_pa_s": kv_visc
+            }
+        }
+    }))
+    .unwrap();
+    let tet_updated = store
+        .update_with_revision(
+            &tet_saved.material.id,
+            tet_update,
+            tet_saved.material.revision,
+        )
+        .unwrap();
+    let tet_pub = store
+        .publish(MaterialVersionPublishRequest {
+            material_id: tet_updated.material.id.clone(),
+            base_revision: tet_updated.material.revision,
+            family: "rutile".into(),
+            version: "v1".into(),
+            display_name: "Rutile v1".into(),
+            source_project: None,
+        })
+        .unwrap();
+    assert_eq!(
+        tet_pub.published.source.properties.elastic_symmetry,
+        Some(MaterialElasticSymmetry::Tetragonal4mmm)
+    );
+
+    // 3. Orthorhombic + Rayleigh
+    let ortho_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:ortho_sub",
+        "name": "Orthorhombic Crystal",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 3200.0,
+            "elastic_symmetry": "orthorhombic",
+            "c11_pa": 220.0e9,
+            "c12_pa": 60.0e9,
+            "c13_pa": 50.0e9,
+            "c22_pa": 200.0e9,
+            "c23_pa": 55.0e9,
+            "c33_pa": 240.0e9,
+            "c44_pa": 70.0e9,
+            "c55_pa": 65.0e9,
+            "c66_pa": 80.0e9,
+            "mechanical_damping": {
+                "kind": "rayleigh",
+                "alpha_r_per_s": 120.0,
+                "beta_r_s": 2.0e-12
+            }
+        }
+    }))
+    .unwrap();
+    store.create_with_revision(ortho_req).unwrap();
+
+    // 4. Anisotropic Voigt-21 + Combined damping + SO(3)
+    let voigt_21 = [
+        203.0e9, 53.0e9, 75.0e9, 9.0e9, 2.0e9, 0.0,
+        203.0e9, 75.0e9, -9.0e9, 0.0, -1.5e9,
+        245.0e9, 0.0, 0.0, 0.0,
+        60.0e9, 0.0, 0.0,
+        60.0e9, 9.0e9,
+        75.0e9,
+    ];
+    let aniso_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:aniso_xtal",
+        "name": "General Anisotropic",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4647.0,
+            "elastic_symmetry": "anisotropic",
+            "voigt_21_pa": voigt_21,
+            "crystal_rotation_so3": rot,
+            "mechanical_damping": {
+                "kind": "combined",
+                "eta_m_per_s": 500.0,
+                "viscosity_voigt_pa_s": kv_visc
+            }
+        }
+    }))
+    .unwrap();
+    store.create_with_revision(aniso_req).unwrap();
+
+    // 5. Conflicting damping rejected cleanly.
+    let bad_conflict: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_damping",
+        "name": "Conflict",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 7080.0,
+            "elastic_symmetry": "cubic",
+            "c11_pa": 285.7e9,
+            "c12_pa": 114.9e9,
+            "c44_pa": 90.2e9,
+            "mechanical_damping_eta_m_per_s": 2500.0,
+            "mechanical_damping": {
+                "kind": "rayleigh",
+                "alpha_r_per_s": 10.0,
+                "beta_r_s": 1.0e-12
+            }
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        store.create_with_revision(bad_conflict),
+        Err(MaterialLibraryError::Invalid(_))
+    ));
+
+    // Reopen SQLite DB from disk and verify lossless reload & IR validation of all entries.
+    drop(store);
+    let reopened = MaterialLibraryStore::open(&path).unwrap();
+    assert_eq!(
+        database_identity(&reopened.connection).unwrap(),
+        (APPLICATION_ID, 2)
+    );
+    let catalog = reopened.list().unwrap();
+    for id in [
+        "custom:legacy_ggg",
+        "custom:rutile_tet",
+        "custom:ortho_sub",
+        "custom:aniso_xtal",
+    ] {
+        let entry = catalog.entries.iter().find(|e| e.id == id).unwrap();
+        let snapshot = entry.source_snapshot();
+        fullmag_authoring::validate_material_mechanics_against_ir(
+            entry.material_class,
+            &snapshot.properties,
+            "body",
+        )
+        .unwrap_or_else(|e| panic!("{id} IR validation failed: {e}"));
+    }
+    let aniso_reloaded = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "custom:aniso_xtal")
+        .unwrap();
+    assert_eq!(aniso_reloaded.properties.voigt_21_pa, Some(voigt_21));
+    assert_eq!(aniso_reloaded.properties.crystal_rotation_so3, Some(rot));
+    assert_eq!(
+        aniso_reloaded.properties.mechanical_damping,
+        Some(MaterialMechanicalDamping::Combined {
+            eta_m_per_s: 500.0,
+            viscosity_voigt_pa_s: kv_visc,
+        })
+    );
+}

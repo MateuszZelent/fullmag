@@ -91,6 +91,32 @@ impl LiveComputeRequest {
         if self.legacy_intent_key.is_none() {
             return Ok(None);
         }
+        if let Some(pending) = state
+            .current_live_compute_preparations
+            .lock()
+            .await
+            .get(&self.key_sha256)
+            .cloned()
+        {
+            if pending.session_id != expected.session_id
+                || pending.session_epoch != expected.session_epoch
+            {
+                return Err(ApiError::conflict("request_context_stale"));
+            }
+            if pending.request_sha256 != self.request_sha256 {
+                return Err(ApiError::conflict_with_code(
+                    "live_compute_idempotency_conflict",
+                    "This idempotency key is already preparing a different Compute request.",
+                ));
+            }
+            return Ok(Some(CommandResponse {
+                accepted: true,
+                command_id: pending.command_id,
+                request_id: pending.request_id,
+                execution_binding: None,
+                error: None,
+            }));
+        }
         let current = crate::capture_current_live_read_context(state).await?;
         if current.session_id != expected.session_id || current.session_epoch != expected.session_epoch {
             return Err(ApiError::conflict("request_context_stale"));

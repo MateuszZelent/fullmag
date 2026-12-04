@@ -665,4 +665,65 @@ describe("physics interaction catalog", () => {
       patch: { enabled: true, present: true, params: hexMelParams },
     });
   });
+
+  it("emits exact fullmag-ir StiffnessTensorIR tags (trigonal3m, tetragonal4mmm, anisotropic_voigt21)", () => {
+    const trig = buildObjectInteractionPatchFromDraft({
+      enabled: true,
+      id: "elasticity",
+      present: true,
+      values: {
+        symmetry: "trigonal_3m",
+        density_kg_m3: "4647",
+        c11_pa: "203e9",
+        c12_pa: "53e9",
+        c13_pa: "75e9",
+        c14_pa: "9e9",
+        c33_pa: "245e9",
+        c44_pa: "60e9",
+      },
+    });
+    expect("patch" in trig && (trig.patch.params as { stiffness: { symmetry: string } }).stiffness.symmetry).toBe(
+      "trigonal3m",
+    );
+
+    const tet = buildObjectInteractionPatchFromDraft({
+      enabled: true,
+      id: "elasticity",
+      present: true,
+      values: {
+        symmetry: "tetragonal_4mmm",
+        density_kg_m3: "6000",
+        c11_pa: "240e9",
+        c12_pa: "120e9",
+        c13_pa: "110e9",
+        c33_pa: "280e9",
+        c44_pa: "95e9",
+        c66_pa: "115e9",
+      },
+    });
+    expect("patch" in tet && (tet.patch.params as { stiffness: { symmetry: string } }).stiffness.symmetry).toBe(
+      "tetragonal4mmm",
+    );
+
+    const upper21 = Array.from({ length: 21 }, (_, idx) =>
+      [0, 6, 11, 15, 18, 20].includes(idx) ? "100e9" : "0",
+    );
+    const aniso = buildObjectInteractionPatchFromDraft({
+      enabled: true,
+      id: "elasticity",
+      present: true,
+      values: {
+        symmetry: "anisotropic_voigt_21",
+        density_kg_m3: "5000",
+        upper_triangle_pa: upper21,
+      },
+    });
+    expect("patch" in aniso && (aniso.patch.params as { stiffness: { symmetry: string } }).stiffness.symmetry).toBe(
+      "anisotropic_voigt21",
+    );
+    if ("patch" in aniso) {
+      const roundTripped = draftFromObjectInteractionResource("elasticity", aniso.patch.params, true, true);
+      expect(roundTripped.values.symmetry).toBe("anisotropic_voigt_21");
+    }
+  });
 });

@@ -949,7 +949,12 @@ def test_unassigned_magnetoelastic_and_solid_preserve_mechanics_and_combined_dam
     assert custom_mel_mat["properties"]["density_kg_m3"] == 8908.0
     assert custom_mel_mat["properties"]["c11_pa"] == 254.0e9
     assert custom_mel_mat["properties"]["b1_j_m3"] == 6.831e6
-    assert custom_mel_mat["properties"]["mechanical_damping_eta_m_per_s"] == 2.5e4
+    assert "mechanical_damping_eta_m_per_s" not in custom_mel_mat["properties"]
+    assert custom_mel_mat["properties"]["mechanical_damping"] == {
+        "kind": "combined",
+        "eta_m_per_s": 2.5e4,
+        "viscosity_voigt_pa_s": [0.0] * 21,
+    }
 
     custom_solid_mat = mats[objs["custom-solid"]["material_ref"]]
     assert custom_solid_mat["material_class"] == "elastic_solid"

@@ -851,6 +851,10 @@ export function ExplorerTreeView({
   tabId,
 }: ExplorerTreeViewProps) {
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const previousRevealTarget = useRef<{
+    activeNodeId: string | null;
+    materialized: boolean;
+  }>({ activeNodeId: null, materialized: false });
   const [viewport, setViewport] = useState({ height: 420, scrollTop: 0 });
   const runtimeResourceData = useRuntimeCommandControlResourceData({
     includeSharedDomainReadiness: false,
@@ -965,6 +969,22 @@ export function ExplorerTreeView({
   }, []);
 
   useEffect(() => {
+    const previous = previousRevealTarget.current;
+    const selectionChanged = activeNodeId !== previous.activeNodeId;
+    const wasMaterialized = !selectionChanged && previous.materialized;
+    const isMaterialized =
+      activeNodeId !== null &&
+      rows.some((row) => row.node.id === activeNodeId);
+    const shouldReveal =
+      activeNodeId !== null &&
+      isMaterialized &&
+      (selectionChanged || !wasMaterialized);
+    previousRevealTarget.current = {
+      activeNodeId,
+      materialized: activeNodeId !== null && (wasMaterialized || isMaterialized),
+    };
+    if (!shouldReveal) return;
+
     const tree = treeRef.current;
     if (!tree) return;
     const nextScrollTop = resolveExplorerRevealScrollTop({

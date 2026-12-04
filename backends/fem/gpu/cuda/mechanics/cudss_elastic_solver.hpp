@@ -92,6 +92,7 @@ struct GpuElasticCudssConfig {
     uint32_t max_frozen_pcg_iters = 12u;
     bool force_direct_policy = false;
     bool symmetric_indefinite = false; // default SPD (CUDSS_MTYPE_SPD); true => CUDSS_MTYPE_SYMMETRIC
+    double pinned_diag_scale = 1.0;    // diagonal value for pinned/essential rows when symmetric_indefinite == true
     uint64_t vram_budget_override_bytes = 0ull; // 0 => query cudaMemGetInfo with max(512 MiB, 5%) margin
 };
 
@@ -206,6 +207,7 @@ public:
     /// Update d_Krot_val in-place on GPU (when K_rot(m) changes in nonlinear/quasistatic solve).
     double *lower_krot_values() noexcept { return lower_.d_Krot_val; }
     double *full_krot_values() noexcept { return full_.d_Krot_val; }
+    void mark_krot_dirty() noexcept { krot_dirty_ = true; }
     const UnionFullCsrDevice &full_csr() const noexcept { return full_; }
     const UnionLowerCsrDevice &lower_csr() const noexcept { return lower_; }
 
@@ -218,7 +220,8 @@ public:
         double cK,
         cudaStream_t stream,
         std::string &error,
-        TransferAudit *transfer_audit = nullptr);
+        TransferAudit *transfer_audit = nullptr,
+        bool force_full_factorization = false);
 
     /// Solve K_tilde * d_x = d_b on GPU:
     ///   - If dt_s matches dt_ref_ (within 1e-12 relative) and !force_pcg: direct CudssElasticDeviceGraph solve
@@ -312,6 +315,7 @@ private:
     // Reference factorization parameters
     double dt_ref_ = 0.0;
     bool reference_has_krot_ = false;
+    bool krot_dirty_ = false;
     double cM_ref_ = 0.0;
     double cD_ref_ = 0.0;
     double cK_ref_ = 0.0;
@@ -406,7 +410,8 @@ void launch_apply_pinned_dirichlet_csr_kernel(
     const int *d_columns,
     const uint8_t *d_pinned_mask,
     double *d_val,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    double diag_val = 1.0);
 
 void launch_mask_pinned_rhs_kernel(
     int n_dofs,

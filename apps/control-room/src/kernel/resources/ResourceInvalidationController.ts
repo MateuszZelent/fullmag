@@ -12,6 +12,10 @@ export class ResourceInvalidationController {
   private readonly revisionOrders = new Map<ResourceKey, number>();
   private readonly prefixRevisions = new Map<ResourceKey, ResourceRevision>();
   private readonly prefixRevisionOrders = new Map<ResourceKey, number>();
+  private readonly sessionResourceRevisions = new Map<
+    string,
+    { revision: ResourceRevision; order: number }
+  >();
   private readonly listeners = new Map<ResourceKey, Set<ResourceListener>>();
   private sequence = 0;
 
@@ -20,6 +24,20 @@ export class ResourceInvalidationController {
   getRevision(resourceKey: ResourceKey): ResourceRevision | null {
     let revision = this.revisions.get(resourceKey) ?? null;
     let revisionOrder = this.revisionOrders.get(resourceKey) ?? -1;
+    const sessionKey = sessionResourceReplayKey(resourceKey);
+    const sessionRevision = sessionKey
+      ? this.sessionResourceRevisions.get(sessionKey)
+      : undefined;
+    if (sessionRevision) {
+      const selected = selectRevision(
+        revision,
+        revisionOrder,
+        sessionRevision.revision,
+        sessionRevision.order,
+      );
+      revision = selected.revision;
+      revisionOrder = selected.order;
+    }
     for (const [prefix, prefixRevision] of this.prefixRevisions) {
       if (resourceKeyMatchesPrefix(resourceKey, prefix)) {
         const prefixRevisionOrder =
@@ -42,6 +60,25 @@ export class ResourceInvalidationController {
 
     for (const scopedResourceKey of this.listeners.keys()) {
       if (isSessionScopedExactResourceKey(scopedResourceKey, resourceKey)) {
+        this.invalidateOne(scopedResourceKey, revision);
+      }
+    }
+  }
+
+  /** Replay this notification for late subscriptions within its source session. */
+  invalidateSessionResource(
+    resourceKey: ResourceKey,
+    sessionId: string,
+    revision: ResourceRevision,
+  ): void {
+    const sessionKey = `session=${encodeURIComponent(sessionId)}|${resourceKey}`;
+    const current = this.sessionResourceRevisions.get(sessionKey)?.revision;
+    if (current === revision || isOlderNumericRevision(revision, current)) return;
+
+    this.sessionResourceRevisions.set(sessionKey, { revision, order: ++this.sequence });
+    this.invalidateOne(resourceKey, revision);
+    for (const scopedResourceKey of this.listeners.keys()) {
+      if (sessionResourceReplayKey(scopedResourceKey) === sessionKey) {
         this.invalidateOne(scopedResourceKey, revision);
       }
     }
@@ -125,6 +162,7 @@ export class ResourceInvalidationController {
     this.revisionOrders.clear();
     this.prefixRevisions.clear();
     this.prefixRevisionOrders.clear();
+    this.sessionResourceRevisions.clear();
     this.listeners.clear();
     this.sequence = 0;
   }
@@ -154,7 +192,10 @@ function resourceKeyMatchesPrefix(
   const canonicalSuffix = canonicalizeSessionResourcePath(
     resourceKey.slice(separator + 1),
   );
-  return canonicalSuffix.startsWith(canonicalPrefix);
+  return (
+    canonicalSuffix !== canonicalPrefix &&
+    canonicalSuffix.startsWith(canonicalPrefix)
+  );
 }
 
 function isSessionScopedExactResourceKey(
@@ -171,6 +212,19 @@ function isSessionScopedExactResourceKey(
     canonicalizeSessionResourcePath(resourceKey.slice(separator + 1)) ===
     canonicalizeSessionResourcePath(canonicalResourceKey)
   );
+}
+
+function sessionResourceReplayKey(resourceKey: ResourceKey): string | null {
+  const separator = resourceKey.indexOf("|");
+  const epochStart = resourceKey.indexOf("&epoch=");
+  if (
+    !resourceKey.startsWith("session=") ||
+    epochStart <= "session=".length ||
+    separator <= epochStart
+  ) {
+    return null;
+  }
+  return resourceKey.slice(0, epochStart) + resourceKey.slice(separator);
 }
 
 function selectRevision(

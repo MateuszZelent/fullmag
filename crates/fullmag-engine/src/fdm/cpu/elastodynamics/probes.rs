@@ -108,6 +108,9 @@ fn make_material_plan(
         anisotropy_reference: AnisotropyReferenceIR::Clamped,
         delta_kc1_ms_j_m3: 0.0,
         thermal_bath_enabled: thermal_bath,
+        include_shape_rotation: false,
+        shape_normal: [0.0, 0.0, 1.0],
+        include_barnett_gyromagnetic: false,
     }
 }
 
@@ -151,6 +154,7 @@ fn make_base_plan(
         picard_tolerance: Some(1.0e-13),
         mechanical_dt: None,
         absorbing_layers: Vec::new(),
+        use_mixed_up_incompressible: false,
     }
 }
 

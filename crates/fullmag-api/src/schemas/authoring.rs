@@ -1536,7 +1536,8 @@ pub struct ObjectRegionReorderRequest {
 
 pub use fullmag_workspace::material_catalog::{
     MaterialAnisotropyReference, MaterialClass, MaterialElasticSymmetry,
-    MaterialMagnetoelasticKind, MaterialPropertiesResource, MaterialReferenceResource,
+    MaterialMagnetoelasticKind, MaterialMechanicalDamping, MaterialPropertiesResource,
+    MaterialReferenceResource,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1671,7 +1672,49 @@ pub struct MaterialPropertiesPatchRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_nullable_f64_patch_field"
     )]
+    pub c22_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c23_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c55_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c66_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub voigt_21_pa: Option<Option<[f64; 21]>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub crystal_rotation_so3: Option<Option<[[f64; 3]; 3]>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub mechanical_damping_eta_m_per_s: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub mechanical_damping: Option<Option<MaterialMechanicalDamping>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

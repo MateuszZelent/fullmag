@@ -963,6 +963,18 @@ export class RealtimeInvalidationBridge {
     if (this.options.shouldSuppressInvalidation?.(resourceKey, revision)) {
       return;
     }
+    if (
+      this.currentSessionId &&
+      (resourceKey === ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH ||
+        resourceKey === ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH)
+    ) {
+      this.resources.invalidateSessionResource(
+        resourceKey,
+        this.currentSessionId,
+        revision,
+      );
+      return;
+    }
     this.resources.invalidate(resourceKey, revision);
   }
 

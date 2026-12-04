@@ -22,7 +22,7 @@ This page documents the complete FullMag numerical architecture across all four 
 (FDM CPU, FDM GPU, FEM CPU, FEM GPU), the C ABI v1 capability contracts, HPC/CUDA/AVX-512/MPI
 optimizations, the pinned external numerical library stack (`cuDSS`, `oneMKL PARDISO`, `MFEM`,
 `libCEED`, `Hypre`, `PETSc`, `SLEPc`, `MUMPS`, `ParMETIS`, `OpenMPI`, `FFTW`/`cuFFT`), and the
-eight quantitative verification gates (`G1`–`G8`). For continuum physics see {doc}`index`; for
+eleven quantitative verification gates (`G1`–`G11`). For continuum physics see {doc}`index`; for
 boundary conditions, interfaces, and spatial meshing see {doc}`boundary-conditions-and-meshing`;
 and for FullMag's measured production optimizations across FDM, FEM, and multiphysics see
 {ref}`numerical-methods-performance` (in particular
@@ -30,17 +30,21 @@ and for FullMag's measured production optimizations across FDM, FEM, and multiph
 {ref}`numerical-methods-performance-fem-spectral-multiphysics`).
 
 :::{important}
-**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode.**
-All four solver lanes — FDM CPU (`Virieux`, `HEVI IMEX-z`, `oneMKL PARDISO`, `SpectralZThomasPCG`,
-`oneMKL LAPACK zgeev` Floquet, 3D Harmonic Balance), FDM GPU (3.5D ping-pong CUDA `Verlet` /
-`IMEX-z`, `cuDSS` / `GMG`, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance),
-FEM CPU (Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO`, parallel
-`MUMPS` Sylvester inertia, `SLEPc EPS_GNHEP`, 3-weight `ParMETIS` MPI), and FEM GPU
-(`GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, complex
-`cuDSS` `CUDSS_C_64F` Block-Ritz & driven response) — are implemented and validated across golden
-gates `G1`–`G8` (including 4-rank MPI `G8`) as well as pure-phonon `elastic_only` analytical
-benchmarks ({doc}`../../../examples/magnetoelastic/isolated-phonons/index`). The native toolchain
-links `Intel oneMKL` strictly via `Fullmag::MklGnuThread` (`libgomp.so.1` only, zero `libiomp5.so`).
+**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode (`G1`–`G11`, 166/166 checks).**
+All four solver lanes — FDM CPU (`Virieux`, `HEVI IMEX-z`, `oneMKL PARDISO` `mtype=2/-2/13`,
+`SpectralZThomasPCG`, staggered mixed $u$–$p$ `AL-Uzawa`/`PARDISO mtype=-2`, `oneMKL LAPACK zgeev`
+Floquet, 3D Harmonic Balance), FDM GPU (3.5D ping-pong CUDA `Verlet` / `IMEX-z`, `cuDSS` / `GMG`,
+staggered mixed $u$–$p$ `cuDSS`, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic
+Balance), FEM CPU (Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `Tet10` $\bar{\mathbf{B}}$
+& Taylor–Hood `P2/P1` via `oneMKL PARDISO mtype=-2` / `MUMPS SYM=2`, parallel `MUMPS` Sylvester
+inertia, `SLEPc EPS_GNHEP`, coupled `FrequencyResponse`, 3-weight `ParMETIS` MPI), and FEM GPU
+(`GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1`, `libCEED` PA
++ `Hypre 3.1.0` GPU `BoomerAMG`, complex `cuDSS` `CUDSS_C_64F` Block-Ritz & coupled
+`FrequencyResponse`) — are implemented and validated across golden gates `G1`–`G11` (including
+4-rank MPI `G8`, Barnett/EdH `G9`, Nanson shape rotation `G10`, and near-incompressible mixed
+$u$–$p$ `G11`) as well as pure-phonon `elastic_only` analytical benchmarks
+({doc}`../../../examples/magnetoelastic/isolated-phonons/index`). The native toolchain links
+`Intel oneMKL` strictly via `Fullmag::MklGnuThread` (`libgomp.so.1` only, zero `libiomp5.so`).
 :::
 
 (magnetoelastic-num-problem-statement)=
@@ -95,7 +99,7 @@ numerical libraries (Chung & Hulbert 1993; Ascher *et al.* 1997; Anderson *et al
 | MuMax3 / Vanderveken *et al.* (2021) | FDM GPU (cubic/isotropic) | Explicit velocity-Verlet / RK; uniform cubic cells | FullMag adds 7-class anisotropy + Bond rotation, 4-grid Lebedev, HEVI IMEX-$z$, Melcher $\mathcal{O}(\omega^2)$ rotation, and FEM conformal heterostructures |
 | magnum.np / Flauger *et al.* (2026) | FDM PyTorch GPU | Explicit staggered / RK; multilayer films | FullMag adds native C++/CUDA 3.5D ping-pong kernels, `cuDSS`/`oneMKL` quasistatics, 2D plane-stress Schur, and coupled $(k,\omega)$ eigensolvers |
 | Normington & Ruggeri (2025, `arXiv:2309.00605`) | FEM CPU (Firedrake/PETSc) | Decoupled tangent-plane LLG + **implicit Backward Euler (BDF1)** elasticity | FullMag uses 2nd-order Chung–Hulbert Generalized-$\alpha$ (zero artificial amplitude decay at $\rho_\infty = 1$), `Prism6` `MITC6+EAS-1`, and GPU `cuDSS`/`libCEED`/`Hypre` |
-| FullMag v2 (4-lane unified) | FDM + FEM on CPU + GPU + MPI | Unified `ProblemIR`, C ABI v1 bitmasks, exact variational adjoint | Single physics schema driving both FDM supergrids and FEM `SubMesh` with matched `G1`–`G8` verification oracles |
+| FullMag v2/v2.1 (4-lane unified) | FDM + FEM on CPU + GPU + MPI | Unified `ProblemIR`, C ABI v1 bitmasks, exact variational adjoint | Single physics schema driving both FDM supergrids and FEM `SubMesh` (including Barnett/EdH, Nanson shape rotation, and mixed $u$–$p$ Taylor–Hood `P2/P1`) with matched `G1`–`G11` verification oracles |
 
 (magnetoelastic-v2-cabi-contract)=
 ### Versioned C ABI v1 and capability bitmasks
@@ -481,10 +485,10 @@ target, the neutral `/opt/fullmag-metis` prefix, and the isolated MPI batch runn
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet + Hermite multirate, `HEVI IMEX-z`, `SpectralZThomasPCG` & `oneMKL PARDISO`, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | `G1`–`G8` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision; `libgomp.so.1` only (`Fullmag::MklGnuThread`); unsupported combinations fail closed |
-| FDM | GPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: 3.5D ping-pong SMEM CUDA Virieux `Verlet` & `IMEX-z`, `cuDSS` / `GMG` quasistatic, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | `G1`–`G8` + pure-phonon Bulk/Rayleigh verified on RTX 4080 SUPER; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted zero-transfer hot-loop CUDA execution; zero silent CPU fallback |
-| FEM | CPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO` (`iparm[23]` per `mtype`), parallel `MUMPS` inertia (`ICNTL(13)=1, 24=1, 35=0`), `SLEPc EPS_GNHEP`, 3-weight `ParMETIS` MPI | `G1`–`G8` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision; `v2.1` Taylor–Hood and single-precision FEM fail closed |
-| FEM | GPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type=18`), Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & driven response | `G1`–`G8` + pure-phonon Bulk verified on RTX 4080 SUPER; `NPIVOTS == 0` | Strict FP64 device residency with verified execution receipts; unsupported options fail closed |
+| FDM | CPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet + Hermite multirate, `HEVI IMEX-z`, `SpectralZThomasPCG` & `oneMKL PARDISO`, staggered mixed $u$–$p$ (`AL-Uzawa`/`PARDISO mtype=-2` for $\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | `G1`–`G11` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision; `libgomp.so.1` only (`Fullmag::MklGnuThread`); unsupported combinations fail closed |
+| FDM | GPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: 3.5D ping-pong SMEM CUDA Virieux `Verlet` & `IMEX-z`, `cuDSS` / `GMG` quasistatic, staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | `G1`–`G11` + pure-phonon Bulk/Rayleigh verified on RTX 4080 SUPER; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted zero-transfer hot-loop CUDA execution; zero silent CPU fallback |
+| FEM | CPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, `oneMKL PARDISO` (`mtype=2/-2/13`, `iparm[23]` per `mtype`), parallel `MUMPS` (`SYM=2` & inertia `ICNTL(13)=1, 24=1, 35=0`), `SLEPc EPS_GNHEP`, coupled `FrequencyResponse`, 3-weight `ParMETIS` MPI | `G1`–`G11` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision; Taylor–Hood with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM spectral, and single-precision FEM fail closed |
+| FEM | GPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$, 2-step IR), Barnett/EdH, Nanson shape rotation, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type=18`), Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & coupled `FrequencyResponse` | `G1`–`G11` + pure-phonon Bulk verified on RTX 4080 SUPER; `NPIVOTS == 0` | Strict FP64 device residency with verified execution receipts; unsupported options fail closed |
 
 (magnetoelastic-num-python-api)=
 ## Python API and stage-first example
@@ -606,8 +610,10 @@ solver policy, and Fredholm RBM diagnostics:
 - **Unsupported combinations** fail closed before solver launch:
   - missing C ABI v1 capability bit on the requested lane;
   - requesting `Float32` on spectral or FEM mechanics, `Lebedev4Grid` spectral execution, `Hybrid`
-    coupling, or deferred v2.1 options (`include_shape_rotation`, `include_barnett_gyromagnetic`,
-    `incompressible_taylor_hood`) fails closed at the planner boundary;
+    coupling, `PlaneStress2D` monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal`, FDM
+    `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, or FEM Taylor–Hood
+    `P2/P1` paired with explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM
+    frequency-domain spectral stages fails closed at the planner boundary;
   - requesting `MUMPS` inertia counting with BLR compression enabled (`ICNTL(35) > 0`) fails
     closed to protect Sylvester inertia exactness.
 
@@ -634,23 +640,26 @@ solver policy, and Fredholm RBM diagnostics:
   `scripts/docker_dev_mpi.py`.
 
 (magnetoelastic-num-validation)=
-## Validation: canonical `G1`–`G8` golden verification benchmarks
+## Validation: canonical `G1`–`G11` golden verification benchmarks
 
 All four bidirectional magnetoelastic solver lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`)
-are verified against all eight quantitative golden verification gates (as well as pure-phonon
-`elastic_only` analytical dispersion benchmarks in
-{doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
+are verified against all eleven quantitative golden verification gates (`166/166` checks on
+RTX 4080 SUPER, build `s3de96f6f97f5`, as well as pure-phonon `elastic_only` analytical dispersion
+benchmarks in {doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
 
 | Gate | Physical system & test | Analytical / reference oracle | Measured qualification result (all 4 lanes) |
 |---|---|---|---|
-| **G1** | Variational FD (5 models), Mode 1/2 offset, two-body RBM, free cube | Central FD $< 10^{-9}$; RBM `12`/`6`; free cube $\varepsilon_{xx} = +\lambda_{100}$ (excess $< 10^{-26}$) | `28/28` PASS; worst FD `5.91e-10`; cube excess $\le 8.92\times 10^{-30}$ |
-| **G2** | Flauger $\mathrm{Ni}(250\,\mathrm{nm})/\mathrm{Al}(100\,\mathrm{nm})$ bilayer & $\mathrm{CoFeB}/\mathrm{SiO}_2$ cantilever | $\partial_x u_x = -4.48228\times 10^{-6}$, $\sigma^{\mathrm{tot}} = (0, +0.443746, -2.971754)\,\mathrm{MPa}$; $L/t=33$ cantilever | `5/5` PASS; Ni/Al $< 9.10\times 10^{-14}$ on all 4 lanes; `Prism6` rank `12`, deflection error `0.850%` |
-| **G3** | Rayleigh SAW ($\mathrm{SiO}_2$, $\mathrm{YZ\text{-}LiNbO}_3$), Thomsen pulse, oblique `ABL` / `ADE-CFS-PML` | $v_R = 3410.84$ & $3389.88\,\mathrm{m\,s^{-1}}$ ($< 0.5\%$); bipolar inversion; $R(\omega) < 10^{-3}$ at $0^\circ, 30^\circ, 60^\circ$ | `13/13` PASS; SAW `0.131%`/`0.013%` (IDT TD `0.466%`); PML `1.62e-5` (FDM), `2.41e-4`–`5.45e-4` (FEM) |
+| **G1** | Variational FD (5 models), Mode 1/2 offset, two-body RBM, free cube | Central FD $< 10^{-9}$; RBM `12`/`6`; free cube $\varepsilon_{xx} = +\lambda_{100}$ (excess $< 10^{-26}$) | `28/28` PASS; worst FD `1.41e-10` (adjoint `9.36e-10`); cube excess $\le 1.16\times 10^{-29}$ |
+| **G2** | Flauger $\mathrm{Ni}(250\,\mathrm{nm})/\mathrm{Al}(100\,\mathrm{nm})$ bilayer & $\mathrm{CoFeB}/\mathrm{SiO}_2$ cantilever | $\partial_x u_x = -4.48228\times 10^{-6}$, $\sigma^{\mathrm{tot}} = (0, +0.443746, -2.971754)\,\mathrm{MPa}$; $L/t=33$ cantilever | `5/5` PASS; Ni/Al $< 8.51\times 10^{-14}$ on all 4 lanes; `Prism6` rank `12`, deflection error `0.850%` |
+| **G3** | Rayleigh SAW ($\mathrm{SiO}_2$, $\mathrm{YZ\text{-}LiNbO}_3$), Thomsen pulse, oblique `ABL` / `ADE-CFS-PML` | $v_R = 3410.84$ & $3389.88\,\mathrm{m\,s^{-1}}$ ($< 0.5\%$); bipolar inversion; $R(\omega) < 10^{-3}$ at $0^\circ, 30^\circ, 60^\circ$ | `13/13` PASS; SAW `0.131%`/`0.013%` (IDT TD `0.466%`); PML `1.62e-5` (FDM), `1.59e-4`–`5.30e-4` (FEM) |
 | **G4** | YIG Turov–Shavrov gap (`stress_free` vs. `clamped`) & 5-lane $1\times \Delta K_{c1}^{\mathrm{ms}}$ | `stress_free`: $36.040 / 17.704\,\mathrm{A\,m^{-1}}$; `clamped`: $8.535 / 36.040\,\mathrm{A\,m^{-1}}$ | `22/22` PASS; static $< 2.27\times 10^{-8}$; TD FMR `1.99e-6`; live 5-lane $\Delta K_{c1}^{\mathrm{ms}}$ $< 1.14\times 10^{-12}$ |
 | **G5** | YIG magnon–polaron anticrossing at $5.0\,\mathrm{GHz}$ & LA/SH angular rules | $\Delta f_{\mathrm{1D}} = 79.6312\,\mathrm{MHz}$, $\Delta f_{\mathrm{3D}} = 112.6155\,\mathrm{MHz}$, dark $\mathrm{TA}_-$ $5.000\,\mathrm{GHz}$ | `6/6` PASS; eigen `0.003%`; TD FFT `0.251%`; $\lvert\chi_{\mathrm{ph}}-0.5\rvert = 1.41\times 10^{-3}$ |
-| **G6** | $\mathrm{YIG}/\mathrm{GGG}$ Fresnel transmission, active pumping, HBAR Mason comb & `FrequencyResponse` | $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, $T_P = 0.9857$; Mason roots; Sylvester `9/9`, `NPIVOTS=0` | `6/6` PASS; Fresnel `0.028%`; Mason `0.043%`–`0.161%`; Sylvester `4.45e-15`; FR `f_peak` `0.000%` |
+| **G6** | $\mathrm{YIG}/\mathrm{GGG}$ Fresnel transmission, active pumping, HBAR Mason comb & FDM/FEM `FrequencyResponse` | $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, $T_P = 0.9857$; Mason roots; Sylvester `9/9`, `NPIVOTS=0` | `7/7` PASS; Fresnel `0.028%`; Mason `0.043%`–`0.161%`; Sylvester `4.35e-15`; FDM & FEM FR `f_peak` `0.000%` (`NPIVOTS=0`) |
 | **G7** | Melcher birefringence, exact $B_2=K_{u1}$ cancellation, Thm 5.1 power & angular momentum | Matrix ratio `0.500000`, 3D ratio `0.707107`; $\mathcal{O}(\Delta t^2)$ power; $\mathbf{L}_{\mathrm{lat}}+\mathbf{S}_{\mathrm{spin}}$ | `6/6` PASS; 3D `1.55e-6`; cancellation $k_z = 0.00978\,\mathrm{MHz}$; power ratios `4.13, 4.04` |
-| **G8** | Langevin FDT equipartition, 4-lane $\mathrm{YIG}/\mathrm{GGG}$ parity & 4-rank MPI | $\langle E_{\mathrm{tot},n}\rangle = k_B T$ ($< 3\%$); FDM $< 10^{-11}$; FEM $< 10^{-10}$; FDM$\leftrightarrow$FEM $< 5\times 10^{-3}$ | `5/5` + 4-rank MPI PASS; FDT `1.0156 k_B T`; FDM `5.51e-16`; FEM `4.04e-15`; FDM$\leftrightarrow$FEM `3.69e-5` |
+| **G8** | Langevin FDT equipartition, 4-lane $\mathrm{YIG}/\mathrm{GGG}$ parity & 4-rank MPI | $\langle E_{\mathrm{tot},n}\rangle = k_B T$ ($< 3\%$); FDM $< 10^{-11}$; FEM $< 10^{-10}$; FDM$\leftrightarrow$FEM $< 5\times 10^{-3}$ | `5/5` + 4-rank MPI PASS; FDT `1.0156 k_B T`; FDM `1.87e-16`; FEM `2.72e-16`; FDM$\leftrightarrow$FEM `3.69e-5` |
+| **G9** | Barnett ODE, $\alpha=0$ invariance, Einstein–de Haas conservation, $(k,\omega)$ cross-susceptibility & 1D-$z$ Floquet dichroism | $\alpha=0$: `< 1e-13`; Barnett ODE `< 1e-6`; EdH & power `< 1e-4`; QS null `< 1e-14`; FR `< 1e-6`; Floquet `< 1e-4` | `20/20` PASS (22 Zarr archives); $\alpha=0$: `0.0`; ODE `1.72e-14`–`7.29e-10`; EdH `1.42e-6`–`1.57e-6`; FR `6.60e-16`–`2.64e-9`; Floquet `2.57e-8` |
+| **G10** | Nanson surface-tilt shape rotation FD adjoint ($\hat{\mathbf{z}}$ & oblique), HBAR null, pure tilt, Goldstone mode & Xu chiral SAW | Central FD `< 1e-9`; pure tilt `< 1e-11`; Goldstone `< 1e-7` (spec `< 1e-4`); chiral SAW `> 20 dB`, `< 1%` | `24/24` PASS (26 Zarr archives); FD $\le 5.57\times 10^{-10}$ / $6.56\times 10^{-13}$; Goldstone `4.60e-8` (spec `23,328×`); chiral SAW `31.99–32.02 dB` (`2.57e-5`–`1.58e-3`) |
+| **G11** | Near-incompressible FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$ ($\nu \in \{0.499, 0.4999, 0.49999\}$), cantilever & coupled cube | FEM patch `u < 1e-11`, `p < 1e-10`; FDM $\mathcal{O}(h^2) \ge 1.9$; drift `< 2e-3`; cube `< 1e-10`; lossless dyn `< 1e-11` (FEM) | `30/30` PASS (32 Zarr archives); FEM `u: 1.79e-14–1.82e-12`, `p: 5.19e-16–2.68e-12`; FDM $\mathcal{O}(h^{2.002})$; drift `0.0665%`–`0.1015%`; 4-lane cube `2.18e-14` |
 
 (magnetoelastic-num-limitations)=
 ## Limitations

@@ -1728,6 +1728,24 @@ fn fem_engine_kind(engine: dispatch::FemEngine) -> fem::engine::FemEngineKind {
     }
 }
 
+fn resolve_fem_coupled_frequency_response_engine(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<Option<dispatch::EngineResolution<dispatch::FemEngine>>, RunError> {
+    if !(response.include_mechanics || response.mechanical_plan.is_some()) {
+        return Ok(None);
+    }
+    validate_fem_frequency_response_mechanics_execution_support(response)?;
+    let resolution = dispatch::resolve_fem_engine_with_trail(problem)?;
+    let use_gpu = matches!(resolution.engine, dispatch::FemEngine::NativeGpu);
+    if matches!(response.requested_device, fullmag_ir::ExecutionDevice::Gpu) && !use_gpu {
+        return Err(RunError {
+            message: "Coupled FEM frequency_response requested GPU execution, but FEM engine resolved to CPU; refusing silent fallback".to_string(),
+        });
+    }
+    Ok(Some(resolution))
+}
+
 pub(crate) fn attach_resolved_fallback_to_executed_run(
     executed: &mut types::ExecutedRun,
     fallback: Option<ResolvedFallback>,
@@ -4469,15 +4487,35 @@ fn run_planned_problem_with_artifact_context(
             let stage_context =
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
                     .expect("FEM stage context");
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                &stage_context,
-                artifact_identity,
-                output_dir,
-                None,
-                None,
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    &stage_context,
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    None,
+                    None,
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);
@@ -5190,15 +5228,35 @@ fn run_planned_problem_with_callback_artifact_context(
             )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                fem_stage_context.as_ref().expect("FEM stage context"),
-                artifact_identity,
-                output_dir,
-                None,
-                Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    fem_stage_context.as_ref().expect("FEM stage context"),
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    None,
+                    Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);
@@ -6059,15 +6117,35 @@ fn run_planned_problem_with_live_preview_artifact_context(
             )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
-            frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
-                response,
-                &plan.output_plan.outputs,
-                fem_stage_context.as_ref().expect("FEM stage context"),
-                artifact_identity,
-                output_dir,
-                interrupt_requested,
-                Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
-            )
+            let coupled_resolution =
+                resolve_fem_coupled_frequency_response_engine(problem, response)?;
+            let resolved_use_gpu = coupled_resolution
+                .as_ref()
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
+            let bound_gpu = if resolved_use_gpu == Some(true) {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
+            let mut executed =
+                frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
+                    response,
+                    &plan.output_plan.outputs,
+                    fem_stage_context.as_ref().expect("FEM stage context"),
+                    artifact_identity,
+                    resolved_use_gpu,
+                    output_dir,
+                    interrupt_requested,
+                    Some(&mut on_step as &mut dyn FnMut(StepUpdate) -> StepAction),
+                )?;
+            if let Some(resolution) = coupled_resolution {
+                attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            }
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
+            Ok(executed)
         }
     });
     drop(drain_writer);

@@ -906,7 +906,22 @@ bool elasto_imex_z_substep_fp64(
     /* Refresh boundary ghost shear with post-step magnetization d_m_end & real velocities at t_end
      * and commit L-stable BDF2 history (matching Task 7 imex_z_hevi.rs & Task 9 cpu_hpc_workspace.cpp) */
     const double *d_m_post = (d_m_end != nullptr) ? d_m_end : d_m_start;
-    if (!elasto_solve_boundary_ghost_shear_fp64(ctx, d_m_post, t_start + dt_sub, dt_sub, true, stream)) {
+    const double *d_sigma_edh_post = nullptr;
+    if (ws->has_any_barnett && d_m_post != nullptr &&
+        ws->d_cell_omega_lat != nullptr && ws->d_cell_sigma_edh != nullptr) {
+        const double *dm_dt_post = ws->has_dm_dt_end
+            ? ws->d_cell_dm_dt_end
+            : (ws->has_dm_dt ? ws->d_cell_dm_dt : nullptr);
+        if (!elasto_compute_cell_omega_lat_fp64(
+                ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream) ||
+            !elasto_compute_cell_sigma_edh_fp64(
+                ctx, d_m_post, dm_dt_post, ws->d_cell_omega_lat, ws->d_cell_sigma_edh, stream)) {
+            return false;
+        }
+        d_sigma_edh_post = ws->d_cell_sigma_edh;
+    }
+    if (!elasto_solve_boundary_ghost_shear_fp64(
+            ctx, d_m_post, t_start + dt_sub, dt_sub, true, stream, kStiffFull, d_sigma_edh_post, nullptr)) {
         return false;
     }
 

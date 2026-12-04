@@ -5024,13 +5024,16 @@ export class ControlRoomApi {
     options: BinaryRequestOptions = {},
     pathParams?: PathParams,
   ): Promise<BinaryResourceResult<DecodedTopology>> {
-    const headerResult = await this.requestBinaryBytes(
+    const readTopologyFingerprint = (response: Response) =>
+      response.headers.get("x-fullmag-mesh-topology-hash");
+    const headerResult = await this.requestBinaryResource(
       path,
-      {
-        ...options,
-        range: `bytes=0-${FMMT_HEADER_LEN - 1}`,
-      },
+      "raw-bytes",
+      (buffer) => buffer,
+      { ...options, range: `bytes=0-${FMMT_HEADER_LEN - 1}` },
       pathParams,
+      undefined,
+      readTopologyFingerprint,
     );
     if (headerResult.status !== "ready") {
       return headerResult;
@@ -5068,13 +5071,20 @@ export class ControlRoomApi {
       );
     }
     if (expectedByteLength <= CHUNKED_TOPOLOGY_THRESHOLD_BYTES) {
-      return this.requestBinaryResource(
+      const result = await this.requestBinaryResource(
         path,
         "topology",
         decodeTopology,
         options,
         pathParams,
+        undefined,
+        readTopologyFingerprint,
       );
+      if (result.status !== "ready") return result;
+      return {
+        ...result,
+        data: { ...result.data, topologyFingerprint: result.responseMetadata },
+      };
     }
 
     const data = await this.loadTopologySectionsByRange(
@@ -5088,7 +5098,7 @@ export class ControlRoomApi {
     this.requireApiInstanceCurrent();
     return {
       byteLength: expectedByteLength,
-      data,
+      data: { ...data, topologyFingerprint: headerResult.responseMetadata },
       etag: headerResult.etag,
       status: "ready",
     };

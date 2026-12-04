@@ -6,8 +6,8 @@
 use crate::EngineError;
 
 use super::staggered_grid::{
-    solve_3x3, CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, MechanicalMagneticSource,
-    StaggeredVirieuxGrid,
+    solve_3x3, CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, ElasticStiffnessMode,
+    MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
 
 /// Which boundary closure solver variant achieved convergence.
@@ -200,6 +200,8 @@ pub struct GhostClosureConfig {
     /// When true, solves the pure homogeneous Kelvin–Voigt viscous free-surface closure
     /// (`C = 0, edot = e(u_in, gamma)`, zero loads) used by `IMEX-z HEVI` `eval_pure_viscous_force`.
     pub viscous_only: bool,
+    /// Stiffness matrix mode used for cell normal stress evaluation (`Full`, `Reduced`, or `AugmentedLagrangian`).
+    pub stiffness_mode: ElasticStiffnessMode,
 }
 
 impl Default for GhostClosureConfig {
@@ -213,6 +215,7 @@ impl Default for GhostClosureConfig {
             linear_homogeneous_only: false,
             linear_viscous_ratio: 0.0,
             viscous_only: false,
+            stiffness_mode: ElasticStiffnessMode::Full,
         }
     }
 }
@@ -291,6 +294,42 @@ pub fn solve_boundary_ghost_closure_with_source(
     config: GhostClosureConfig,
     ghost_eps_out: &mut Vec<f64>,
 ) -> Result<GhostClosureDiagnostics, EngineError> {
+    solve_boundary_ghost_closure_v21(
+        grid,
+        ux,
+        uy,
+        uz,
+        mag_src,
+        None,
+        cell_drive_stress,
+        dyn_tractions,
+        visc_step,
+        include_static_loads,
+        homogeneous_dirichlet,
+        config,
+        ghost_eps_out,
+    )
+}
+
+/// v2.1 boundary ghost closure adding Nanson shape-rotation stress/stiffness,
+/// optional reciprocal Einstein–de Haas antisymmetric stress `cell_edh_rot`,
+/// linearized Barnett rotational drag (for HHT Jacobian), and `config.stiffness_mode`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_boundary_ghost_closure_v21(
+    grid: &StaggeredVirieuxGrid,
+    ux: &[f64],
+    uy: &[f64],
+    uz: &[f64],
+    mag_src: MechanicalMagneticSource<'_>,
+    cell_edh_rot: Option<&[[f64; 3]]>,
+    cell_drive_stress: Option<&[[f64; 6]]>,
+    dyn_tractions: Option<&DynamicGhostTractions>,
+    visc_step: Option<&ViscoelasticGhostStep<'_>>,
+    include_static_loads: bool,
+    homogeneous_dirichlet: bool,
+    config: GhostClosureConfig,
+    ghost_eps_out: &mut Vec<f64>,
+) -> Result<GhostClosureDiagnostics, EngineError> {
     let n_ghosts = grid.ghost_edges.len();
     ghost_eps_out.resize(n_ghosts, 0.0);
     if n_ghosts == 0 {
@@ -361,6 +400,7 @@ pub fn solve_boundary_ghost_closure_with_source(
     // Precompute cell-center symmetric mel stresses (independent of u and gamma!).
     let mut cell_mel_sym = vec![[0.0_f64; 6]; n_cells];
     let mut has_rot_on_ghost = false;
+    let mut has_shape_on_ghost = false;
     if !config.viscous_only && mag_src.is_some() {
         for c in 0..n_cells {
             if let Some(mat) = grid.cell_material(c) {
@@ -377,13 +417,27 @@ pub fn solve_boundary_ghost_closure_with_source(
                             has_rot_on_ghost = true;
                         }
                     }
+                    if mat.include_shape_rotation && grid.has_any_shape_rotation {
+                        has_shape_on_ghost = true;
+                    }
                 }
             }
         }
     }
+    let has_linear_barnett_drag = !config.viscous_only
+        && config.linear_homogeneous_only
+        && config.linear_viscous_ratio > 0.0
+        && grid.has_any_barnett
+        && mag_src.is_some();
+    let has_edh_on_ghost = (!config.viscous_only
+        && !config.linear_homogeneous_only
+        && cell_edh_rot
+            .is_some_and(|arr| arr.iter().any(|s| s[0] != 0.0 || s[1] != 0.0 || s[2] != 0.0)))
+        || has_linear_barnett_drag;
 
     // Check if the ghost system is decoupled (exact 0-iteration closed form!).
-    let is_coupled = grid.has_any_anisotropy || has_rot_on_ghost;
+    let is_coupled =
+        grid.has_any_anisotropy || has_rot_on_ghost || has_shape_on_ghost || has_edh_on_ghost;
 
     // Precompute velocity edge kinematics if viscosity is active.
     let (cell_edot_fixed, edge_edot_fixed) = if let Some(vs) = visc_step.filter(|_| use_visc) {
@@ -503,6 +557,7 @@ pub fn solve_boundary_ghost_closure_with_source(
     let mut edge_omg_buf = [Vec::new(), Vec::new(), Vec::new()];
     let mut cell_e_buf = vec![[0.0_f64; 6]; n_cells];
     let mut cell_o_buf = vec![[0.0_f64; 3]; n_cells];
+    let mut cell_mel_sym_work = vec![[0.0_f64; 6]; n_cells];
     let mut cell_rot_buf = vec![[0.0_f64; 3]; n_cells];
     let mut cell_norm_buf = vec![[0.0_f64; 3]; n_cells];
     let mut edge_sym_buf = [Vec::new(), Vec::new(), Vec::new()];
@@ -559,6 +614,49 @@ pub fn solve_boundary_ghost_closure_with_source(
             }
         } else {
             cell_rot_buf.fill([0.0; 3]);
+        }
+
+        // Prepare symmetric MEL buffer and accumulate v2.1 Nanson shape-rotation + Barnett/EdH stresses.
+        if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
+            cell_mel_sym_work.copy_from_slice(&cell_mel_sym);
+        } else {
+            cell_mel_sym_work.fill([0.0; 6]);
+        }
+        if has_shape_on_ghost && mag_src.is_some() {
+            for c in 0..n_cells {
+                let (ss, sr) = if include_rhs && !config.linear_homogeneous_only {
+                    let (_, ss, sr) =
+                        mag_src.cell_shape_rotation(grid, c, cell_e_buf[c], cell_o_buf[c]);
+                    (ss, sr)
+                } else {
+                    mag_src.cell_shape_rotation_linear(grid, c, cell_e_buf[c], cell_o_buf[c])
+                };
+                for j in 0..6 {
+                    cell_mel_sym_work[c][j] += ss[j];
+                }
+                for j in 0..3 {
+                    cell_rot_buf[c][j] += sr[j];
+                }
+            }
+        }
+        if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
+            if let Some(edh) = cell_edh_rot {
+                for c in 0..n_cells.min(edh.len()) {
+                    cell_rot_buf[c][0] += edh[c][0];
+                    cell_rot_buf[c][1] += edh[c][1];
+                    cell_rot_buf[c][2] += edh[c][2];
+                }
+            }
+        } else if has_linear_barnett_drag {
+            let rv = config.linear_viscous_ratio;
+            for c in 0..n_cells {
+                let w = cell_o_buf[c];
+                let omega_lat_p = [-rv * w[0], rv * w[1], -rv * w[2]];
+                let sd = mag_src.cell_barnett_drag_stress(grid, c, omega_lat_p);
+                cell_rot_buf[c][0] += sd[0];
+                cell_rot_buf[c][1] += sd[1];
+                cell_rot_buf[c][2] += sd[2];
+            }
         }
 
         // BDF2 / linear-viscous / viscous-only strain-rate on ghost edges:
@@ -654,12 +752,6 @@ pub fn solve_boundary_ghost_closure_with_source(
             edge_edot_work = Some(e_edot);
         }
 
-        let zero_mel = if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
-            None
-        } else {
-            Some(vec![[0.0_f64; 6]; n_cells])
-        };
-        let mel_slice = zero_mel.as_deref().unwrap_or(&cell_mel_sym);
         let drv_slice = if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
             cell_drive_stress
         } else {
@@ -667,15 +759,17 @@ pub fn solve_boundary_ghost_closure_with_source(
         };
         let c_e_slice = zero_cell_e_visc.as_deref().unwrap_or(&cell_e_buf);
         let e_e_ref = zero_edge_e_visc.as_ref().unwrap_or(&edge_eps_buf);
-        grid.compute_stresses_from_kinematics(
+        grid.compute_stresses_from_kinematics_mode(
             c_e_slice,
             cell_edot_work.as_deref(),
             e_e_ref,
             edge_edot_work.as_ref(),
-            mel_slice,
+            &cell_mel_sym_work,
             &cell_rot_buf,
             drv_slice,
             include_static_loads && include_rhs && !config.viscous_only && !config.linear_homogeneous_only,
+            config.stiffness_mode,
+            None,
             &mut cell_norm_buf,
             &mut edge_sym_buf,
             &mut edge_rot_buf,

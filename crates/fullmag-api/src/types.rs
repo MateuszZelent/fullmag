@@ -206,6 +206,12 @@ pub(crate) struct LiveSessionContext {
     pub current_control_queue: Arc<Mutex<VecDeque<SessionCommand>>>,
     /// Recent idempotent command responses keyed by request identity.
     pub current_command_responses: Arc<Mutex<VecDeque<(String, CommandResponse)>>>,
+    /// Idempotency receipts for accepted Compute requests currently preparing
+    /// outside the session transition fence. Entries are process-local and are
+    /// retired when preparation commits or fails; the command journal carries
+    /// the visible status and restart recovery terminalizes abandoned entries.
+    pub current_live_compute_preparations:
+        Arc<Mutex<HashMap<String, PendingLiveComputePreparation>>>,
     /// Recovered projection of the durable command journal used by
     /// resource-first command status endpoints.
     pub current_command_ledger: Arc<Mutex<VecDeque<TrackedCommandRecord>>>,
@@ -295,6 +301,7 @@ impl LiveSessionContext {
             current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
             current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
             current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+            current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
             current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
             current_control_events: watch::channel(0).0,
             current_control_next_seq: Arc::new(Mutex::new(0)),
@@ -2748,6 +2755,15 @@ pub(crate) struct TrackedCommandRecord {
     pub completion_status: Option<CommandCompletionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLiveComputePreparation {
+    pub request_sha256: String,
+    pub command_id: String,
+    pub request_id: Option<String>,
+    pub session_id: String,
+    pub session_epoch: u64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
