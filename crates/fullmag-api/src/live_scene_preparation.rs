@@ -422,13 +422,14 @@ const CANONICAL_PREPARATION_STAGE_IDS: [&str; 9] = [
     "ready",
 ];
 
+const AUTHORED_MODEL_PREPARATION_READY: &str = "Authored model preparation is ready";
+
 fn canonical_completed_preparation_stages(
     ready_at_unix_ms: u64,
     detail: &str,
 ) -> Vec<SimulationPreparationStageSnapshot> {
     const SOLVER_INITIALIZATION_DETAIL: &str =
         "Native solver initialization is deferred until Compute; no solver was invoked during preparation";
-    const READY_DETAIL: &str = "Authored model preparation is ready";
 
     CANONICAL_PREPARATION_STAGE_IDS
         .into_iter()
@@ -438,7 +439,7 @@ fn canonical_completed_preparation_stages(
             let stage_detail = if is_solver_initialization {
                 SOLVER_INITIALIZATION_DETAIL
             } else if is_ready {
-                READY_DETAIL
+                AUTHORED_MODEL_PREPARATION_READY
             } else {
                 detail
             };
@@ -2726,7 +2727,7 @@ async fn publish_accepted_task_preparation_with_mode(
     let ready_log = if terminal_observation || verified_output_only {
         "verified accepted domain restored; no solver was restarted"
     } else {
-        "accepted task authored model preparation ready; Compute has not run"
+        AUTHORED_MODEL_PREPARATION_READY
     };
     let mut preparation_log = existing_preparation.as_ref()
         .map(|existing| existing.log_tail.clone()).unwrap_or_default();
