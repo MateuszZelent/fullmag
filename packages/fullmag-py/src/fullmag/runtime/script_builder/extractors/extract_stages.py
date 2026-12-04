@@ -8,7 +8,8 @@ from typing import cast
 
 from fullmag.model.antenna import RegionalFieldDrive
 from fullmag.model.dynamics import AdaptiveTimestep
-from fullmag.model.eigen import serialize_k_sampling
+from fullmag.model.eigen import KPath, serialize_k_sampling
+from fullmag.model.outputs import SaveDispersion
 from fullmag.model.study import (
     Eigenmodes,
     FrequencyResponse,
@@ -154,6 +155,16 @@ def _text_k_path(value: object | None) -> str:
     if payload.get("closed") is True:
         options.append("closed=true")
     return f"{'; '.join(rendered_points)} | {'; '.join(options)}"
+
+
+def _has_dispersion_path(study: Eigenmodes) -> bool:
+    """Whether an Eigenmodes stage explicitly requests non-Gamma dispersion."""
+    path = study.k_sampling
+    return (
+        isinstance(path, KPath)
+        and any(point.k != (0.0, 0.0, 0.0) for point in path.points)
+        and any(isinstance(output, SaveDispersion) for output in study.outputs)
+    )
 
 
 def _first_relax_stage(loaded: LoadedProblem) -> Relaxation | None:
@@ -545,7 +556,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     dynamics = study.dynamics
     if isinstance(study, Eigenmodes):
         solver_policy = study.solver_policy
-        return {
+        payload = {
             "kind": "eigenmodes",
             "entrypoint_kind": stage.entrypoint_kind,
             "integrator": dynamics.integrator,
@@ -602,6 +613,12 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 else {}
             ),
         }
+        if _has_dispersion_path(study):
+            # The pipeline materializer uses this existing authoring field to
+            # restore the canonical dispersion output when the workspace IR
+            # only carries the spectrum output.
+            payload["eigen_calculation_mode"] = "dispersion_modal"
+        return payload
     if isinstance(study, FrequencyResponse):
         return {
             "kind": "frequency_response",
