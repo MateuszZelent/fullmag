@@ -703,6 +703,24 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_dev_mpi.py" "${mpi_script_args[@]}"
     ;;
+  *"scripts/docker_volume_api_exit_stop.py"*)
+    api_exit_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_api_exit_stop.py\" --repo-root \"[^\"]+\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --port '([0-9]{1,5})' --backend-container-id '([0-9a-f]{64})' --frontend-container-id '([0-9a-f]{64})' --image-id '(sha256:[0-9a-f]{64})' --process-receipt-sha256 '([0-9a-f]{64})'( --preview| --apply --plan-sha256 '([0-9a-f]{64})')[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${api_exit_stop_pattern} ]]; then
+      echo "[fullmag just] invalid managed API-exit stop recipe" >&2
+      exit 2
+    fi
+    api_exit_stop_args=(--repo-root "${repo_root}" --source-root "${BASH_REMATCH[1]}"
+      --attempt "${BASH_REMATCH[2]}" --config-sha256 "${BASH_REMATCH[3]}"
+      --port "${BASH_REMATCH[4]}" --backend-container-id "${BASH_REMATCH[5]}"
+      --frontend-container-id "${BASH_REMATCH[6]}" --image-id "${BASH_REMATCH[7]}"
+      --process-receipt-sha256 "${BASH_REMATCH[8]}")
+    if [[ "${BASH_REMATCH[9]}" == " --preview" ]]; then
+      api_exit_stop_args+=(--preview)
+    else
+      api_exit_stop_args+=(--apply --plan-sha256 "${BASH_REMATCH[10]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_volume_api_exit_stop.py" "${api_exit_stop_args[@]}"
+    ;;
   *"scripts/docker_dev.py"*" stop-diagnostic-volume "*)
     diagnostic_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-diagnostic-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --resume-attempt '([0-9a-f]{32})')?( --preview)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${diagnostic_stop_pattern} ]]; then

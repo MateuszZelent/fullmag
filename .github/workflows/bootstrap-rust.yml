@@ -70,6 +70,9 @@ jobs:
       - name: Run saved generated authoring restart contracts
         run: python -B -m unittest discover -s scripts -p 'test_docker_saved_authoring*.py'
 
+      - name: Run the Docker API-exit drain contracts
+        run: python -B -m unittest discover -s scripts -p 'test_docker_volume_api_exit_stop.py'
+
       - name: Run execution-intent roundtrip contracts
         env:
           RUST_MIN_STACK: 8388608
