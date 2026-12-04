@@ -1907,7 +1907,7 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
             "checkout_kind": "worktree",
             "source_root": str(ROOT),
         }
-        image = "mcr.microsoft.com/playwright:v1.62.1-noble@sha256:" + "a" * 64
+        image = "mcr.microsoft.com/playwright:v1.65.1-noble@sha256:" + "a" * 64
         document = self.qa._compose_document(ROOT, identity, image, "fullmag-frontend-state", 32871, 180)
         service = document["services"]["browser-qa"]
         self.assertEqual(service["user"], "65532:65532")
@@ -3020,7 +3020,7 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
             "state": "passed",
             "public_url": "http://127.0.0.1:32871",
             "probe_url": "http://frontend:8080",
-            "playwright_version": "1.62.1",
+            "playwright_version": "1.65.1",
             "browser_gpu_mode": "swiftshader-webgl-requested",
             "canvas_only": False,
             "expect_live_field": None,
@@ -3091,7 +3091,7 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
         text = (ROOT / "apps/control-room/scripts/docker-dev-browser-qa.mjs").read_text(encoding="utf-8")
         for required in (
             'require("playwright/package.json")',
-            "1.62.1",
+            "1.65.1",
             '.fm-home-overlay[data-state="home-overlay"]',
             'name: "Home"',
             'name: "Back to simulation"',
@@ -3125,8 +3125,8 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
 
     def test_lock_and_managed_check_registration_are_pinned(self):
         lock = (ROOT / "pnpm-lock.yaml").read_text(encoding="utf-8")
-        self.assertRegex(lock, r"playwright:\n\s+specifier: 1\.62\.1\n\s+version: 1\.62\.1(?:\n|$)")
-        self.assertRegex(lock, r"'@playwright/test':\n\s+specifier: 1\.62\.1\n\s+version: 1\.62\.1(?:\n|\()")
+        self.assertRegex(lock, r"playwright:\n\s+specifier: 1\.65\.1\n\s+version: 1\.65\.1(?:\n|$)")
+        self.assertRegex(lock, r"'@playwright/test':\n\s+specifier: 1\.65\.1\n\s+version: 1\.65\.1(?:\n|\()")
         self.assertIn("test_docker_dev_browser_qa", (ROOT / "scripts/docker_volume_checks.py").read_text(encoding="utf-8"))
 
 

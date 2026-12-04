@@ -12,7 +12,7 @@ const timeout = Math.min(
 );
 const publicUrl = process.env.CONTROL_ROOM_PUBLIC_URL ?? "";
 const probeUrl = process.env.CONTROL_ROOM_URL ?? "http://frontend:8080";
-const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? "1.62.1";
+const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? "1.65.1";
 const browserGpuMode = process.env.CONTROL_ROOM_BROWSER_GPU_MODE ?? "swiftshader-webgl-requested";
 const resultSchema = "fullmag.docker-dev-airbox-inspector-result.v1";
 const proofSchema = "fullmag.airbox-inspector-browser-proof.v1";

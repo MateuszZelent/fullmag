@@ -41,17 +41,17 @@ from docker_backend_volume_cache import _safe_project_id as cache_project_id_for
 from bootstrap_docker_toolchain import CONTROL_ROOT, CONTROL_VOLUME_SCHEMA
 
 
-PLAYWRIGHT_VERSION = "1.62.1"
+PLAYWRIGHT_VERSION = "1.65.1"
 DEFAULT_BROWSER_IMAGE = (
-    "mcr.microsoft.com/playwright:v1.62.1-noble@"
-    "sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e"
+    "mcr.microsoft.com/playwright:v1.65.1-noble@"
+    "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
 )
 # The index pin is the default. Child manifest pins are accepted only for the
 # same official immutable image when the selected Docker platform requires one.
 BROWSER_IMAGE_DIGESTS = frozenset({
-    "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
-    "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac",
-    "941cc91e5022880ac1d14ae90b476b624deb6399dbbc28d612d5d5bd7928fcbd",
+    "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579",
+    "766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9",
+    "56be08aca06bf736a928da2e3235a3b63ef71ee97313beb18c6019fea791aba4",
 })
 RESULT_SCHEMA = "fullmag.docker-dev-browser-qa-result.v1"
 AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
@@ -109,7 +109,7 @@ STUDY_STAGE_TEXTURE_SOURCES = {
 SAVED_PLAYBACK_RESULT_SCHEMA = "fullmag.docker-dev-saved-playback-result.v1"
 OPERATION_SCHEMA = "fullmag.docker-dev-browser-qa.v1"
 BROWSER_IMAGE_RE = re.compile(
-    r"^mcr\.microsoft\.com/playwright:v1\.62\.1-noble@sha256:([0-9a-f]{64})$"
+    r"^mcr\.microsoft\.com/playwright:v1\.65\.1-noble@sha256:([0-9a-f]{64})$"
 )
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -1032,7 +1032,7 @@ def _validate_frontend(
 def _validate_browser_image_reference(image: str) -> None:
     match = BROWSER_IMAGE_RE.fullmatch(image)
     if match is None or match.group(1) not in BROWSER_IMAGE_DIGESTS:
-        raise BuildControlError("Browser QA requires the official immutable Playwright v1.62.1 Noble pin")
+        raise BuildControlError("Browser QA requires the official immutable Playwright v1.65.1 Noble pin")
 
 
 def _inspect_image(identifier: str) -> dict[str, object] | None:
