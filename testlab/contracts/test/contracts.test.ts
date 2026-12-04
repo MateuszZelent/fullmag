@@ -366,4 +366,91 @@ describe("validateScenarioDraftInput", () => {
     assert.equal(solverLayout.directory, "<backend>/tests/demo-solver");
     assert.equal(solverLayout.entrypoint_filename, "scenario.py");
   });
+
+  it("distinguishes string '-1' from numeric -1 in ui.value.expected YAML serialization", () => {
+    const base = {
+      scenario_id: "ui-value-type-distinction",
+      title: "Numeric vs string ui.value",
+      goal: "Verify YAML distinguishes string '-1' from numeric -1.",
+      mode: "ui" as const,
+      ui_scope: "interface_only" as const,
+      target: "application-ui",
+      profile: "chromium-headless",
+      timeout_s: 60,
+      steps: [{ step_id: "s1", action: "Inspect field value." }],
+    };
+
+    const strRes = validateScenarioDraftInput({
+      ...base,
+      assertions: [
+        {
+          assertion_id: "a1",
+          step_id: "s1",
+          kind: "ui.value",
+          locator: { test_id: "val" },
+          expected: "-1",
+        },
+      ],
+    });
+    const numRes = validateScenarioDraftInput({
+      ...base,
+      assertions: [
+        {
+          assertion_id: "a1",
+          step_id: "s1",
+          kind: "ui.value",
+          locator: { test_id: "val" },
+          expected: -1,
+        },
+      ],
+    });
+    assert.equal(strRes.ok, true);
+    assert.equal(numRes.ok, true);
+    assert.notEqual(strRes.manifest_yaml, numRes.manifest_yaml);
+    assert.match(strRes.manifest_yaml!, /expected: "-1"/);
+    assert.match(numRes.manifest_yaml!, /expected: -1$/m);
+  });
+
+  it("rejects malformed input entries, unsupported input sources, and path traversal without throwing", () => {
+    const badRes = validateScenarioDraftInput({
+      scenario_id: "solver-bad-inputs",
+      title: "Malformed inputs check",
+      goal: "Ensure validation rejects non-object inputs, bad sources, and '..' traversal.",
+      mode: "solver_headless",
+      inputs: [
+        null as unknown as { path: string; sha256: string },
+        {
+          input_id: 123 as unknown as string,
+          path: "../etc/passwd",
+          sha256: "a".repeat(64),
+          source: "untrusted_source" as unknown as "fixture",
+        },
+        {
+          path: "outside.json",
+          sha256: "b".repeat(64),
+          source: "fixture",
+        },
+      ],
+      steps: [{ step_id: "s1", action: "Run solver." }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "a2",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "../../secret.json", field: "v" },
+          reference: { field: "v" },
+          unit: "1",
+          atol: 1e-6,
+          rtol: 1e-4,
+        },
+      ],
+    });
+    assert.equal(badRes.ok, false);
+    assert.ok(badRes.errors.some((e) => e.code === "INVALID_INPUT"));
+    assert.ok(badRes.errors.some((e) => e.code === "INVALID_INPUT_PATH"));
+    assert.ok(badRes.errors.some((e) => e.code === "INVALID_INPUT_SOURCE"));
+    assert.ok(badRes.errors.some((e) => e.code === "INVALID_FIXTURE_BOUNDARY"));
+    assert.ok(badRes.errors.some((e) => e.code === "INVALID_NUMERIC_ACTUAL"));
+  });
 });

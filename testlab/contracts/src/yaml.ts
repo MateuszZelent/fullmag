@@ -5,8 +5,12 @@ function quoteYamlScalar(value: string): string {
     value === "" ||
     /^[\s]|[\s]$/.test(value) ||
     /[:#\[\]{}&*!|>'"%@`,?]/.test(value) ||
-    /^(true|false|null|yes|no|on|off|~|\d+(\.\d+)?)$/i.test(value) ||
-    value.includes("\n")
+    /^[-?]($|\s)/.test(value) ||
+    /^(true|false|null|yes|no|on|off|~|[+-]?(\.inf|\.nan)|[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?|0[xXoObB][0-9a-fA-F_]+)$/i.test(
+      value,
+    ) ||
+    value.includes("\n") ||
+    value.includes("\r")
   ) {
     return JSON.stringify(value);
   }
@@ -63,7 +67,7 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
         `    expected: ${
           typeof assertion.expected === "number"
             ? String(assertion.expected)
-            : quoteYamlScalar(assertion.expected)
+            : JSON.stringify(assertion.expected)
         }`,
       );
       break;

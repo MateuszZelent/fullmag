@@ -26,6 +26,13 @@ export class ValidationError extends TestLabError {
   }
 }
 
+export class ForbiddenError extends TestLabError {
+  constructor(message: string, code = "FORBIDDEN") {
+    super(403, code, message);
+    this.name = "ForbiddenError";
+  }
+}
+
 export class NotFoundError extends TestLabError {
   constructor(message: string, code = "NOT_FOUND") {
     super(404, code, message);

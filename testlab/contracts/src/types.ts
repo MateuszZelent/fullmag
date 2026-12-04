@@ -153,6 +153,8 @@ export interface ScenarioDraftInput {
   readonly authoring_session_id?: string | null;
   readonly entrypoint_source?: string | null;
   readonly fixtures?: Record<string, string> | null;
+  readonly publish_candidate?: boolean;
+  readonly client_id?: "portal" | "codex" | "gemini";
 }
 
 export interface ScenarioVersionRecord {
@@ -297,6 +299,14 @@ export interface TelemetrySampleRow {
   readonly unavailable_reason?: string;
 }
 
+export interface GpuDeviceTelemetrySummary {
+  readonly device_id: string;
+  readonly driver_version: string | null;
+  readonly gpu_avg_util_pct: number | null;
+  readonly gpu_peak_util_pct: number | null;
+  readonly vram_peak_bytes: number | null;
+}
+
 export interface AttemptTelemetrySummary {
   readonly attempt_id: string;
   readonly target_execution_id: string | null;
@@ -314,6 +324,7 @@ export interface AttemptTelemetrySummary {
   readonly gpu_avg_util_pct: number | null;
   readonly gpu_peak_util_pct: number | null;
   readonly vram_peak_bytes: number | null;
+  readonly gpu_devices?: readonly GpuDeviceTelemetrySummary[];
   readonly telemetry_jsonl_path: string | null;
   readonly telemetry_jsonl_sha256: string | null;
   readonly recorded_at: string;
@@ -494,6 +505,13 @@ export interface WorkerArtifactUploadRequest {
   readonly producer?: "worker" | "observer";
 }
 
+export interface WorkerCredentialBinding {
+  readonly token: string;
+  readonly worker_id: string;
+  readonly worker_type: WorkerType;
+  readonly allowed_environment_ids?: readonly string[];
+}
+
 export interface WorkerCompleteAttemptRequest {
   readonly worker_id: string;
   readonly lease_token: string;
@@ -503,6 +521,7 @@ export interface WorkerCompleteAttemptRequest {
   readonly verify_artifacts?: boolean;
   readonly solver_completed?: boolean;
   readonly solver_exit_code?: number | null;
+  readonly target_confirmed_stopped?: boolean;
   readonly resolved_profile?: string;
   readonly target_software_version?: string;
   readonly target_execution_id?: string | null;
@@ -510,6 +529,14 @@ export interface WorkerCompleteAttemptRequest {
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
   readonly message?: string;
+}
+
+export interface ReconcileAttemptInput {
+  readonly confirmed_target_state: "stopped" | "completed" | "failed" | "not_started";
+  readonly actor?: string;
+  readonly actor_role?: ActorRole;
+  readonly target_execution_id?: string | null;
+  readonly note?: string | null;
 }
 
 export interface PortalStatusSnapshot {
@@ -544,4 +571,96 @@ export interface PortalStatusSnapshot {
   };
   readonly server_started_at: string;
   readonly now: string;
+}
+
+export type AuthoringClientId = "portal" | "codex" | "gemini";
+export type ActorRole = "reader" | "author" | "operator" | "activator" | "admin";
+
+export interface AuthoringSessionActionRecord {
+  readonly action_id: string;
+  readonly session_id: string;
+  readonly seq: number;
+  readonly action_type: string;
+  readonly selector_or_command: string | null;
+  readonly observed_effect: string;
+  readonly payload: Record<string, unknown>;
+  readonly created_at: string;
+}
+
+export interface AuthoringSessionRecord {
+  readonly session_id: string;
+  readonly scenario_id: string;
+  readonly mode: ScenarioMode;
+  readonly ui_scope: UiScope | null;
+  readonly environment_id: string;
+  readonly client_id: AuthoringClientId;
+  readonly author: string;
+  readonly status: "active" | "finished" | "budget_exhausted" | "expired";
+  readonly max_actions: number;
+  readonly actions_used: number;
+  readonly timeout_s: number;
+  readonly expires_at: string;
+  readonly evidence_ids: readonly string[];
+  readonly actions: readonly AuthoringSessionActionRecord[];
+  readonly created_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface VersionQualificationRecord {
+  readonly qualification_id: string;
+  readonly version_id: string;
+  readonly scenario_id: string;
+  readonly package_sha256: string;
+  readonly environment_id: string;
+  readonly requested_profile: string;
+  readonly required_passes: number;
+  readonly completed_passes: number;
+  readonly failed_runs: number;
+  readonly status: "running" | "qualified" | "rejected";
+  readonly run_ids: readonly string[];
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface VersionActivationRecord {
+  readonly activation_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly previous_version_id: string | null;
+  readonly action: "activate" | "rollback";
+  readonly actor: string;
+  readonly actor_role: ActorRole;
+  readonly criteria_changed: boolean;
+  readonly reason: string | null;
+  readonly created_at: string;
+}
+
+export interface VersionDiffLine {
+  readonly type: "context" | "add" | "remove";
+  readonly line: string;
+}
+
+export interface ScenarioVersionDiffRecord {
+  readonly scenario_id: string;
+  readonly target_version_id: string;
+  readonly base_version_id: string | null;
+  readonly criteria_changed: boolean;
+  readonly metadata_changes: readonly {
+    readonly field: string;
+    readonly before: unknown;
+    readonly after: unknown;
+  }[];
+  readonly steps_summary: {
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly modified: readonly string[];
+  };
+  readonly assertions_summary: {
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly modified: readonly string[];
+  };
+  readonly yaml_diff: readonly VersionDiffLine[];
+  readonly entrypoint_diff: readonly VersionDiffLine[];
 }

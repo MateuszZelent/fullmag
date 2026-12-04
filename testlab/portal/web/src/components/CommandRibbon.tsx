@@ -29,6 +29,7 @@ export interface CommandRibbonProps {
   readonly rightOpen: boolean;
   readonly bottomExpanded: boolean;
   readonly hasSelectedScenario: boolean;
+  readonly queueing?: boolean;
   readonly onNewDraft: (mode: ScenarioMode, uiScope?: UiScope) => void;
   readonly onEditAsNewVersion: () => void;
   readonly onShowYaml: () => void;
@@ -165,11 +166,13 @@ export function CommandRibbon(props: CommandRibbonProps) {
                     <button
                       type="button"
                       className="tl-ribbon-action-btn"
-                      disabled={!props.hasSelectedScenario}
+                      disabled={!props.hasSelectedScenario || Boolean(props.queueing)}
                       onClick={props.onEnqueueSelected}
                     >
                       <Play size={18} aria-hidden="true" />
-                      <span className="tl-ribbon-action-btn__label">Dodaj do kolejki</span>
+                      <span className="tl-ribbon-action-btn__label">
+                        {props.queueing ? "Kolejkowanie…" : "Dodaj do kolejki"}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -191,11 +194,13 @@ export function CommandRibbon(props: CommandRibbonProps) {
                   <button
                     type="button"
                     className="tl-ribbon-action-btn"
-                    disabled={!props.hasSelectedScenario}
+                    disabled={!props.hasSelectedScenario || Boolean(props.queueing)}
                     onClick={props.onEnqueueSelected}
                   >
                     <Play size={18} aria-hidden="true" />
-                    <span className="tl-ribbon-action-btn__label">Zleć RUN</span>
+                    <span className="tl-ribbon-action-btn__label">
+                      {props.queueing ? "Kolejkowanie…" : "Zleć RUN"}
+                    </span>
                   </button>
                   <button
                     type="button"

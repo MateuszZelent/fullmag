@@ -11,9 +11,28 @@ import { WorkerProtocolClient, WorkerProtocolError } from "@testlab/worker-commo
 
 import { createPortalServer } from "../dist/index.js";
 
+const SOLVER_TOKEN = "test-solver-token";
+const UI_TOKEN = "test-ui-token";
+
 async function startPortal(dbPath: string, artifactsDir: string) {
   const store = new TestLabStore({ dbPath, artifactsDir });
-  const server = createPortalServer({ store });
+  const server = createPortalServer({
+    store,
+    workerCredentials: [
+      {
+        token: SOLVER_TOKEN,
+        worker_id: "runner-solver-01",
+        worker_type: "runner-solver",
+        allowed_environment_ids: ["env-solver-cpu", "env-solver-gpu"],
+      },
+      {
+        token: UI_TOKEN,
+        worker_id: "runner-ui-01",
+        worker_type: "runner-ui",
+        allowed_environment_ids: ["env-app-ui"],
+      },
+    ],
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -131,6 +150,21 @@ describe("TestLab Portal API integration (validation, persistence across restart
     // Boot #1: create drafts in both modes + enqueue a run
     const portal1 = await startPortal(dbPath, artifactsDir);
     try {
+      // Register approved reference artifact before creating solver scenario
+      const refRes = await fetch(`${portal1.baseUrl}/api/references`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "api-persist-ref",
+          unit: "1",
+          source_description: "API persistence test reference",
+          approved_by: "engineer-1",
+          data: { scalar_value: 1.0 },
+        }),
+      });
+      assert.equal(refRes.status, 201);
+      const refJson = (await refRes.json()) as { reference: { sha256: string } };
+
       const solverRes = await fetch(`${portal1.baseUrl}/api/scenarios`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -147,8 +181,8 @@ describe("TestLab Portal API integration (validation, persistence across restart
               assertion_id: "a2",
               step_id: "s1",
               kind: "numeric.close",
-              actual: { artifact: "output/summary.json", field: "scalar_value" },
-              reference: { field: "scalar_value", source: "neutral-ref-v1" },
+              actual: { artifact: "result_summary.json", field: "scalar_value" },
+              reference: { sha256: refJson.reference.sha256, field: "scalar_value", source: "neutral-ref-v1" },
               unit: "1",
               atol: 1e-6,
               rtol: 1e-4,
@@ -237,7 +271,34 @@ describe("TestLab Portal API integration (validation, persistence across restart
       assert.equal(statusBody.counts.scenarios_solver_headless, 1);
       assert.equal(statusBody.counts.scenarios_ui, 1);
 
-      const uiWorker = new WorkerProtocolClient({ baseUrl: portal2.baseUrl });
+      // Anonymous worker request MUST be rejected with 401
+      const anonClaim = await fetch(`${portal2.baseUrl}/api/workers/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worker_id: "runner-ui-01", worker_type: "runner-ui" }),
+      });
+      assert.equal(anonClaim.status, 401);
+
+      // UI token spoofing solver type or disallowed environment MUST be rejected with 403
+      const uiWorker = new WorkerProtocolClient({ baseUrl: portal2.baseUrl, workerToken: UI_TOKEN });
+      await assert.rejects(
+        () =>
+          uiWorker.claimNext({
+            worker_id: "runner-ui-01",
+            worker_type: "runner-solver",
+          }),
+        (err: unknown) => err instanceof WorkerProtocolError && err.status === 403,
+      );
+      await assert.rejects(
+        () =>
+          uiWorker.claimNext({
+            worker_id: "runner-ui-01",
+            worker_type: "runner-ui",
+            environment_ids: ["env-solver-cpu"],
+          }),
+        (err: unknown) => err instanceof WorkerProtocolError && err.status === 403,
+      );
+
       // Wrong worker mode request rejected with 400
       await assert.rejects(
         () =>
@@ -256,8 +317,8 @@ describe("TestLab Portal API integration (validation, persistence across restart
       });
       assert.equal(uiAssignment, null);
 
-      // runner-solver claims the persisted queued attempt
-      const solverWorker = new WorkerProtocolClient({ baseUrl: portal2.baseUrl });
+      // runner-solver claims the persisted queued attempt using its bound solver token
+      const solverWorker = new WorkerProtocolClient({ baseUrl: portal2.baseUrl, workerToken: SOLVER_TOKEN });
       const assignment = await solverWorker.claimNext({
         worker_id: "runner-solver-01",
         worker_type: "runner-solver",
@@ -288,43 +349,44 @@ describe("TestLab Portal API integration (validation, persistence across restart
         ],
       });
 
+      // Upload actual numeric output artifact for independent portal verification
+      await solverWorker.uploadArtifact(assignment.attempt_id, {
+        worker_id: "runner-solver-01",
+        lease_token: assignment.lease_token,
+        lease_generation: assignment.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", scalar_value: 1.0 })).toString("base64"),
+      });
+
       const completed = await solverWorker.completeAttempt(assignment.attempt_id, {
         worker_id: "runner-solver-01",
         lease_token: assignment.lease_token,
         lease_generation: assignment.lease_generation,
         status: "completed",
+        solver_completed: true,
         target_execution_id: "exec-restart-check-1",
         resolved_profile: "solver-cpu-default",
-        evidence: [
-          {
-            assertion_id: "a1",
-            producer_id: "runner-solver-01",
-            target_execution_id: "exec-restart-check-1",
-            kind: "solver.completed",
-            artifact_path: null,
-            artifact_sha256: null,
-            reference_id: null,
-            expected: true,
-            observed: true,
-            deviation: null,
-            passed: true,
-            observed_at: new Date().toISOString(),
-          },
-          {
-            assertion_id: "a2",
-            producer_id: "runner-solver-01",
-            target_execution_id: "exec-restart-check-1",
-            kind: "numeric.close",
-            artifact_path: "output/summary.json",
-            artifact_sha256: null,
-            reference_id: null,
-            expected: 1.0,
-            observed: 1.0,
-            deviation: { max_deviation: 0 },
-            passed: true,
-            observed_at: new Date().toISOString(),
-          },
-        ],
+        solver_duration_ms: 85,
+        telemetry: {
+          target_execution_id: "exec-restart-check-1",
+          requested_profile: "solver-cpu-default",
+          resolved_profile: "solver-cpu-default",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.04,
+          cpu_avg_pct: 50,
+          cpu_peak_pct: 75,
+          ram_peak_bytes: 8 * 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
       });
 
       assert.equal(completed.status, "completed");
@@ -442,12 +504,22 @@ describe("TestLab Portal API integration (validation, persistence across restart
       });
       assert.equal(v2ConflictRes.status, 409);
 
-      // 2. Invalid lease_ttl_s returns 400 (not 500)
-      const badClaimRes = await fetch(`${portal.baseUrl}/api/workers/claim`, {
+      // 2. Non-object JSON body and invalid lease_ttl_s return 400 (not 500)
+      const arrayBodyRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: "[]",
+      });
+      assert.equal(arrayBodyRes.status, 400);
+
+      const badClaimRes = await fetch(`${portal.baseUrl}/api/workers/claim`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${SOLVER_TOKEN}`,
+        },
         body: JSON.stringify({
-          worker_id: "runner-solver-bad-ttl",
+          worker_id: "runner-solver-01",
           worker_type: "runner-solver",
           lease_ttl_s: "not-a-number",
         }),
@@ -455,7 +527,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       assert.equal(badClaimRes.status, 400);
 
       // 3. Portal enforces verdict when worker passes verdict: "passed" without evidence, and rejects duplicate complete/heartbeat (409)
-      const worker = new WorkerProtocolClient({ baseUrl: portal.baseUrl });
+      const worker = new WorkerProtocolClient({ baseUrl: portal.baseUrl, workerToken: SOLVER_TOKEN });
       const run1Res = await fetch(`${portal.baseUrl}/api/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -463,13 +535,13 @@ describe("TestLab Portal API integration (validation, persistence across restart
       });
       assert.equal(run1Res.status, 202);
       const claim1 = (await worker.claimNext({
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         worker_type: "runner-solver",
       }))!;
       assert.ok(claim1);
 
       const forgedAttempt = await worker.completeAttempt(claim1.attempt_id, {
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         lease_token: claim1.lease_token,
         lease_generation: claim1.lease_generation,
         status: "completed",
@@ -481,7 +553,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       await assert.rejects(
         () =>
           worker.completeAttempt(claim1.attempt_id, {
-            worker_id: "runner-solver-guard",
+            worker_id: "runner-solver-01",
             lease_token: claim1.lease_token,
             lease_generation: claim1.lease_generation,
             status: "completed",
@@ -493,7 +565,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       await assert.rejects(
         () =>
           worker.heartbeat(claim1.attempt_id, {
-            worker_id: "runner-solver-guard",
+            worker_id: "runner-solver-01",
             lease_token: claim1.lease_token,
             lease_generation: claim1.lease_generation,
             status: "running",
@@ -509,7 +581,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       });
       const run2Json = (await run2Res.json()) as { lab_run_id: string };
       const claim2 = (await worker.claimNext({
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         worker_type: "runner-solver",
       }))!;
 
@@ -521,7 +593,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       assert.equal(cancelRes.status, 200);
 
       const hbAttempt = await worker.heartbeat(claim2.attempt_id, {
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         lease_token: claim2.lease_token,
         lease_generation: claim2.lease_generation,
       });
@@ -532,9 +604,12 @@ describe("TestLab Portal API integration (validation, persistence across restart
         `${portal.baseUrl}/api/workers/attempts/${claim2.attempt_id}/heartbeat`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${SOLVER_TOKEN}`,
+          },
           body: JSON.stringify({
-            worker_id: "runner-solver-guard",
+            worker_id: "runner-solver-01",
             lease_token: claim2.lease_token,
             lease_generation: claim2.lease_generation,
           }),
@@ -549,7 +624,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       assert.ok(rawHbJson.cancel_requested_at);
 
       const cancelledRun = await worker.completeAttempt(claim2.attempt_id, {
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         lease_token: claim2.lease_token,
         lease_generation: claim2.lease_generation,
         status: "cancelled",
@@ -557,7 +632,8 @@ describe("TestLab Portal API integration (validation, persistence across restart
       assert.equal(cancelledRun.status, "cancelled");
       assert.equal(cancelledRun.verdict, "cancelled");
 
-      // 5. Expired lease reconciles on GET /api/runs/:id and /api/status and rejects stale heartbeat (409)
+      // 5. Expired lease reconciles on GET /api/runs/:id and /api/status, rejects stale heartbeat (409),
+      //    and POST /api/attempts/:id/reconcile releases the resource cleanly
       const run3Res = await fetch(`${portal.baseUrl}/api/runs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -565,7 +641,7 @@ describe("TestLab Portal API integration (validation, persistence across restart
       });
       const run3Json = (await run3Res.json()) as { lab_run_id: string };
       const claim3 = (await worker.claimNext({
-        worker_id: "runner-solver-guard",
+        worker_id: "runner-solver-01",
         worker_type: "runner-solver",
       }))!;
 
@@ -587,13 +663,34 @@ describe("TestLab Portal API integration (validation, persistence across restart
       await assert.rejects(
         () =>
           worker.heartbeat(claim3.attempt_id, {
-            worker_id: "runner-solver-guard",
+            worker_id: "runner-solver-01",
             lease_token: claim3.lease_token,
             lease_generation: claim3.lease_generation,
             status: "running",
           }),
         (err: unknown) => err instanceof WorkerProtocolError && err.status === 409,
       );
+
+      // Reconcile over HTTP to release held_reconciling and fence old worker
+      const reconcileRes = await fetch(
+        `${portal.baseUrl}/api/attempts/${claim3.attempt_id}/reconcile`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            confirmed_target_state: "stopped",
+            actor: "ops-test",
+            actor_role: "operator",
+          }),
+        },
+      );
+      assert.equal(reconcileRes.status, 200);
+      const recJson = (await reconcileRes.json()) as {
+        run: { status: string; verdict: string; attempts: Array<{ reservations: Array<{ status: string }> }> };
+      };
+      assert.equal(recJson.run.status, "completed");
+      assert.equal(recJson.run.verdict, "incomplete");
+      assert.equal(recJson.run.attempts[0]?.reservations[0]?.status, "released");
     } finally {
       await portal.stop();
       rmSync(dir, { recursive: true, force: true });

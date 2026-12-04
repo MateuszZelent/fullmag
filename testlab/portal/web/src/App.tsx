@@ -17,6 +17,7 @@ import type {
   ScenarioDetailRecord,
   ScenarioMode,
   ScenarioRecord,
+  ScenarioVersionRecord,
   UiScope,
   ValidationIssue,
   WorkerRegistrationRecord,
@@ -45,10 +46,18 @@ import {
   buildDraftPayloadFromForm,
   createNeutralDraftState,
   formStateFromVersion,
+  resolveCompatibleEnvironment,
   resolvePreferredEnvironmentId,
   upsertScenarioRecord,
   type DraftFormState,
 } from "./model/draftFormModel";
+
+function createClientIdempotencyKey(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 type CenterTabId = "card" | "draft" | "yaml" | "queue";
 
@@ -141,17 +150,28 @@ export function App() {
   const [selectedScenario, setSelectedScenario] = useState<ScenarioDetailRecord | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
 
   // Draft form state
   const [draftState, setDraftState] = useState<DraftFormState>(() =>
     createNeutralDraftState("solver_headless"),
   );
+  const [draftDirty, setDraftDirty] = useState(false);
   const [editingScenarioId, setEditingScenarioId] = useState<string | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [queueingRun, setQueueingRun] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [draftIssues, setDraftIssues] = useState<readonly ValidationIssue[]>([]);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+
+  const detailRequestSeqRef = useRef(0);
+  const centerTabRef = useRef<CenterTabId>(centerTab);
+  centerTabRef.current = centerTab;
+  const draftIdemKeyRef = useRef<string | null>(null);
+  const runIdemRef = useRef<{ signature: string; key: string } | null>(null);
+  const narrowRestoreRef = useRef<{ left: boolean; right: boolean } | null>(null);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
 
   const selectLeftSection = useCallback((section: LeftSectionId) => {
     setLeftSection(section);
@@ -175,23 +195,62 @@ export function App() {
     }
   }, [layout]);
 
+  // Exact Control Room WorkspaceDockLayout parity: below 760px collapse side panels and restore when widening.
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(max-width: 759px)");
+    const apply = () => {
+      const current = layoutRef.current;
+      if (query.matches && narrowRestoreRef.current === null) {
+        narrowRestoreRef.current = {
+          left: current.leftOpen,
+          right: current.rightOpen,
+        };
+        setLayout((prev) =>
+          prev.leftOpen || prev.rightOpen ? { ...prev, leftOpen: false, rightOpen: false } : prev,
+        );
+      } else if (!query.matches && narrowRestoreRef.current !== null) {
+        const previous = narrowRestoreRef.current;
+        narrowRestoreRef.current = null;
+        setLayout((prev) => ({
+          ...prev,
+          leftOpen: previous.left,
+          rightOpen: previous.right,
+        }));
+      }
+    };
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, []);
+
   useEffect(() => {
     if (centerScrollRef.current) {
       centerScrollRef.current.scrollTop = 0;
     }
   }, [centerTab, selectedScenario?.scenario_id]);
 
-  const loadScenarioDetail = useCallback(async (scenarioId: string) => {
-    try {
-      const detail = await testlabApi.getScenario(scenarioId);
-      setSelectedScenario(detail);
-      setSelectedVersionId(detail.latest_version_id);
-      setSelectedRunId(null);
-      setCenterTab("card");
-    } catch {
-      // Keep previous selection on transient error.
-    }
-  }, []);
+  const loadScenarioDetail = useCallback(
+    async (scenarioId: string, options?: { openCardTab?: boolean }) => {
+      const seq = ++detailRequestSeqRef.current;
+      try {
+        const detail = await testlabApi.getScenario(scenarioId);
+        // Discard stale responses and never hijack an active draft editor unless explicitly requested.
+        if (seq !== detailRequestSeqRef.current) return;
+        if (!options?.openCardTab && centerTabRef.current === "draft") return;
+        setSelectedScenario(detail);
+        setSelectedVersionId(detail.latest_version_id);
+        setSelectedRunId(null);
+        setSelectedRunVersion(null);
+        if (options?.openCardTab !== false) {
+          setCenterTab("card");
+        }
+      } catch {
+        // Keep previous selection on transient error.
+      }
+    },
+    [],
+  );
 
   const refreshPortal = useCallback(async () => {
     try {
@@ -225,6 +284,26 @@ export function App() {
     void refreshPortal();
   }, [refreshPortal]);
 
+  // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const linkedScenario = params.get("scenario");
+    const linkedVersion = params.get("version");
+    if (!linkedScenario) return;
+    void (async () => {
+      try {
+        const detail = await testlabApi.getScenario(linkedScenario);
+        selectLeftSection(detail.mode);
+        setSelectedScenario(detail);
+        setSelectedVersionId(linkedVersion || detail.latest_version_id);
+        setSelectedRunId(null);
+        setCenterTab("card");
+      } catch {
+        // Ignore stale deep-link IDs.
+      }
+    })();
+  }, [selectLeftSection]);
+
   // Select first scenario in current mode if nothing is selected and not editing a draft
   useEffect(() => {
     if (centerTab === "draft" || centerTab === "queue") return;
@@ -234,8 +313,9 @@ export function App() {
     }
     const modeScenarios = scenarios.filter((s) => s.mode === leftSection);
     if (modeScenarios.length > 0) {
-      void loadScenarioDetail(modeScenarios[0]!.scenario_id);
+      void loadScenarioDetail(modeScenarios[0]!.scenario_id, { openCardTab: false });
     } else {
+      detailRequestSeqRef.current += 1;
       setSelectedScenario(null);
       setSelectedVersionId(null);
     }
@@ -249,7 +329,17 @@ export function App() {
         return;
       }
       selectLeftSection(section);
-      setLayout((prev) => (prev.leftOpen ? prev : { ...prev, leftOpen: true }));
+      setLayout((prev) => {
+        const isNarrow =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(max-width: 759px)").matches;
+        return {
+          ...prev,
+          leftOpen: true,
+          ...(isNarrow ? { rightOpen: false } : {}),
+        };
+      });
       if (section === "runs") {
         setRibbonTab("runs");
         setCenterTab("queue");
@@ -275,22 +365,41 @@ export function App() {
         return;
       }
       setRightSection(section);
-      setLayout((prev) => (prev.rightOpen ? prev : { ...prev, rightOpen: true }));
+      setLayout((prev) => {
+        const isNarrow =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(max-width: 759px)").matches;
+        return {
+          ...prev,
+          rightOpen: true,
+          ...(isNarrow ? { leftOpen: false } : {}),
+        };
+      });
     },
     [layout.rightOpen, rightSection],
   );
 
   const handleStartNewDraft = useCallback(
     (mode: ScenarioMode, uiScope: UiScope = "interface_only") => {
+      detailRequestSeqRef.current += 1;
+      draftIdemKeyRef.current = null;
       selectLeftSection(mode);
-      setLayout((prev) => ({ ...prev, leftOpen: true }));
+      setLayout((prev) => {
+        const isNarrow =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(max-width: 759px)").matches;
+        return isNarrow ? prev : { ...prev, leftOpen: true };
+      });
       setEditingScenarioId(null);
       setDraftState(createNeutralDraftState(mode, uiScope));
+      setDraftDirty(false);
       setDraftError(null);
       setDraftIssues([]);
       setBannerNotice(null);
       setCenterTab("draft");
-      const envForMode = environments.find((e) => e.supported_modes.includes(mode));
+      const envForMode = resolveCompatibleEnvironment(environments, mode, null, "");
       if (envForMode) setSelectedEnvId(envForMode.environment_id);
     },
     [environments, selectLeftSection],
@@ -298,18 +407,28 @@ export function App() {
 
   const handleEditAsNewVersion = useCallback(() => {
     if (!selectedScenario) return;
+    detailRequestSeqRef.current += 1;
+    draftIdemKeyRef.current = null;
     const baseVersion =
       selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
       selectedScenario.latest_version;
     setEditingScenarioId(selectedScenario.scenario_id);
     setDraftState(formStateFromVersion(baseVersion, selectedScenario.author));
+    setDraftDirty(false);
     setDraftError(null);
     setDraftIssues([]);
     setBannerNotice(null);
     setCenterTab("draft");
   }, [selectedScenario, selectedVersionId]);
 
+  const handleDraftChange = useCallback((next: DraftFormState) => {
+    setDraftState(next);
+    setDraftDirty(true);
+    draftIdemKeyRef.current = null;
+  }, []);
+
   const handleSaveDraft = useCallback(async () => {
+    if (savingDraft) return;
     setDraftError(null);
     setDraftIssues([]);
 
@@ -321,17 +440,27 @@ export function App() {
       return;
     }
 
+    // Generate one idempotency key per operator save intent and reuse across retries until resolved.
+    if (!draftIdemKeyRef.current) {
+      draftIdemKeyRef.current = createClientIdempotencyKey(
+        editingScenarioId ? `ver-${editingScenarioId}` : `draft-${payload.scenario_id}`,
+      );
+    }
+    const idemKey = draftIdemKeyRef.current;
+
     setSavingDraft(true);
     try {
       const saved = editingScenarioId
-        ? await testlabApi.createScenarioVersion(editingScenarioId, payload)
-        : await testlabApi.createScenarioDraft(payload);
+        ? await testlabApi.createScenarioVersion(editingScenarioId, payload, idemKey)
+        : await testlabApi.createScenarioDraft(payload, idemKey);
 
+      draftIdemKeyRef.current = null;
       setScenarios((prev) => upsertScenarioRecord(prev, saved));
       setSelectedScenario(saved);
       setSelectedVersionId(saved.latest_version_id);
       selectLeftSection(saved.mode);
       setEditingScenarioId(null);
+      setDraftDirty(false);
       setCenterTab("card");
       setBannerNotice(
         `Zapisano ${saved.scenario_id} jako wersję ${saved.latest_version_id} w bazie SQLite.`,
@@ -339,6 +468,9 @@ export function App() {
       await refreshPortal();
     } catch (error) {
       if (error instanceof ApiClientError) {
+        if (error.status >= 400 && error.status < 500 && error.status !== 409) {
+          draftIdemKeyRef.current = null;
+        }
         setDraftError(error.message);
         setDraftIssues(error.issues);
       } else {
@@ -347,42 +479,68 @@ export function App() {
     } finally {
       setSavingDraft(false);
     }
-  }, [draftState, editingScenarioId, refreshPortal, selectLeftSection]);
+  }, [draftState, editingScenarioId, refreshPortal, savingDraft, selectLeftSection]);
 
   const handleEnqueueRun = useCallback(
     async (scenarioId: string, versionId?: string) => {
+      if (queueingRun) return;
       setQueueingRun(true);
       setBannerNotice(null);
       try {
-        const scenarioItem =
+        const detail =
           selectedScenario?.scenario_id === scenarioId
             ? selectedScenario
-            : scenarios.find((s) => s.scenario_id === scenarioId);
-        const compatibleEnv =
-          environments.find(
-            (e) =>
-              e.environment_id === selectedEnvId &&
-              (!scenarioItem || e.supported_modes.includes(scenarioItem.mode)),
-          ) ??
-          environments.find(
-            (e) => !scenarioItem || e.supported_modes.includes(scenarioItem.mode),
+            : await testlabApi.getScenario(scenarioId);
+        const targetVer =
+          (versionId ? detail.versions.find((v) => v.version_id === versionId) : null) ??
+          detail.latest_version;
+        const compatibleEnv = resolveCompatibleEnvironment(
+          environments,
+          targetVer.mode,
+          targetVer.profile,
+          selectedEnvId,
+          targetVer.target,
+        );
+        if (!compatibleEnv) {
+          setBannerNotice(
+            `Brak zgodnego środowiska dla profilu '${targetVer.profile}' (tryb ${targetVer.mode}) — zlecenie wstrzymane bez fallbacku.`,
           );
+          return;
+        }
+
+        if (compatibleEnv.environment_id !== selectedEnvId) {
+          setSelectedEnvId(compatibleEnv.environment_id);
+        }
+
+        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}`;
+        if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
+          runIdemRef.current = {
+            signature,
+            key: createClientIdempotencyKey(`run-${scenarioId}`),
+          };
+        }
 
         const res = await testlabApi.enqueueRun({
           scenario_id: scenarioId,
           version_id: versionId,
-          environment_id: compatibleEnv?.environment_id,
+          environment_id: compatibleEnv.environment_id,
+          requested_profile: targetVer.profile,
           requested_by: "operator",
+          idempotency_key: runIdemRef.current.key,
         });
 
+        runIdemRef.current = null;
         setSelectedRunId(res.lab_run_id);
         setBottomTab("events");
         setLayout((prev) => ({ ...prev, bottomExpanded: true }));
         setBannerNotice(
-          `Dodano zlecenie ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) do trwałej kolejki.`,
+          `Dodano zlecenie ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name} (${compatibleEnv.environment_id}).`,
         );
         await refreshPortal();
       } catch (error) {
+        if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
+          runIdemRef.current = null;
+        }
         setBannerNotice(
           error instanceof Error ? `Błąd kolejkowania: ${error.message}` : "Błąd kolejkowania.",
         );
@@ -390,7 +548,7 @@ export function App() {
         setQueueingRun(false);
       }
     },
-    [environments, refreshPortal, scenarios, selectedEnvId, selectedScenario],
+    [environments, queueingRun, refreshPortal, selectedEnvId, selectedScenario],
   );
 
   const handleCancelRun = useCallback(
@@ -407,6 +565,81 @@ export function App() {
     },
     [refreshPortal],
   );
+
+  const handleVerifyVersion = useCallback(
+    async (versionId: string) => {
+      setQueueingRun(true);
+      setBannerNotice(null);
+      try {
+        const qual = await testlabApi.startVersionQualification(versionId, {
+          requested_by: "operator",
+        });
+        setBannerNotice(
+          `Uruchomiono kwalifikację ${qual.qualification_id} (${qual.required_passes}× RUN) dla ${versionId}.`,
+        );
+        await refreshPortal();
+        if (selectedScenario) {
+          await loadScenarioDetail(selectedScenario.scenario_id);
+        }
+      } catch (error) {
+        setBannerNotice(
+          error instanceof Error ? `Błąd kwalifikacji: ${error.message}` : "Błąd kwalifikacji.",
+        );
+      } finally {
+        setQueueingRun(false);
+      }
+    },
+    [loadScenarioDetail, refreshPortal, selectedScenario],
+  );
+
+  const handleActivateVersion = useCallback(
+    async (versionId: string, criteriaApproved: boolean) => {
+      setQueueingRun(true);
+      setBannerNotice(null);
+      try {
+        const res = await testlabApi.activateScenarioVersion(versionId, {
+          expected_previous_version_id: selectedScenario?.active_version_id ?? null,
+          criteria_review_approved: criteriaApproved,
+          actor: "operator",
+        });
+        setSelectedScenario(res.scenario);
+        setSelectedVersionId(versionId);
+        setBannerNotice(`Aktywowano wersję ${versionId} jako aktywną wersję scenariusza.`);
+        await refreshPortal();
+      } catch (error) {
+        setBannerNotice(
+          error instanceof Error ? `Błąd aktywacji: ${error.message}` : "Błąd aktywacji.",
+        );
+      } finally {
+        setQueueingRun(false);
+      }
+    },
+    [refreshPortal, selectedScenario],
+  );
+
+  const handleRollbackVersion = useCallback(async () => {
+    if (!selectedScenario) return;
+    setQueueingRun(true);
+    setBannerNotice(null);
+    try {
+      const res = await testlabApi.rollbackScenarioVersion(selectedScenario.scenario_id, {
+        expected_previous_version_id: selectedScenario.active_version_id,
+        actor: "operator",
+      });
+      setSelectedScenario(res.scenario);
+      setSelectedVersionId(res.scenario.active_version_id);
+      setBannerNotice(
+        `Cofnięto aktywną wersję do ${res.scenario.active_version_id ?? "poprzedniej"}.`,
+      );
+      await refreshPortal();
+    } catch (error) {
+      setBannerNotice(
+        error instanceof Error ? `Błąd rollbacku: ${error.message}` : "Błąd rollbacku.",
+      );
+    } finally {
+      setQueueingRun(false);
+    }
+  }, [refreshPortal, selectedScenario]);
 
   // Global keyboard shortcuts (Control Room conventions + Alt+1 / Alt+2 mode switches)
   useEffect(() => {
@@ -495,6 +728,34 @@ export function App() {
     () => runs.find((r) => r.lab_run_id === selectedRunId) ?? null,
     [runs, selectedRunId],
   );
+
+  // Load exact version for selectedRun.version_id so inspector never displays another scenario's manifest.
+  useEffect(() => {
+    if (!selectedRun) {
+      setSelectedRunVersion(null);
+      return;
+    }
+    const localMatch = selectedScenario?.versions.find(
+      (v) => v.version_id === selectedRun.version_id,
+    );
+    if (localMatch) {
+      setSelectedRunVersion(localMatch);
+      return;
+    }
+    let active = true;
+    setSelectedRunVersion(null);
+    void testlabApi
+      .getVersion(selectedRun.version_id)
+      .then((ver) => {
+        if (active) setSelectedRunVersion(ver);
+      })
+      .catch(() => {
+        if (active) setSelectedRunVersion(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRun, selectedScenario]);
   const activeCancelableRun =
     selectedRun && (selectedRun.status === "queued" || selectedRun.status === "running")
       ? selectedRun
@@ -581,6 +842,7 @@ export function App() {
           onSelectEnvironment={setSelectedEnvId}
           activeMode={activeMode}
           canEnqueueSelected={Boolean(selectedScenario)}
+          queueing={queueingRun}
           activeCancelableRun={activeCancelableRun}
           connected={connected}
           theme={theme}
@@ -628,6 +890,7 @@ export function App() {
           rightOpen={layout.rightOpen}
           bottomExpanded={layout.bottomExpanded}
           hasSelectedScenario={Boolean(selectedScenario)}
+          queueing={queueingRun}
           onNewDraft={handleStartNewDraft}
           onEditAsNewVersion={handleEditAsNewVersion}
           onShowYaml={() => setCenterTab("yaml")}
@@ -695,7 +958,7 @@ export function App() {
                               environments={environments}
                               filterText={filterText}
                               onFilterChange={setFilterText}
-                              onSelectScenario={(id) => void loadScenarioDetail(id)}
+                              onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
                               onSelectRun={(runId) => {
                                 setSelectedRunId(runId);
                                 setCenterTab("queue");
@@ -755,7 +1018,17 @@ export function App() {
                                 role="tab"
                                 className="tl-center-tab"
                                 aria-selected={centerTab === "draft"}
-                                onClick={() => setCenterTab("draft")}
+                                onClick={() => {
+                                  if (!editingScenarioId && !draftDirty && draftState.mode !== activeMode) {
+                                    setDraftState(
+                                      createNeutralDraftState(
+                                        activeMode,
+                                        activeMode === "ui" ? "interface_only" : "interface_only",
+                                      ),
+                                    );
+                                  }
+                                  setCenterTab("draft");
+                                }}
                               >
                                 <FilePlus2 size={13} aria-hidden="true" />
                                 <span>
@@ -829,10 +1102,12 @@ export function App() {
                                 saving={savingDraft}
                                 errorMessage={draftError}
                                 validationIssues={draftIssues}
-                                onChange={setDraftState}
+                                onChange={handleDraftChange}
                                 onSubmit={() => void handleSaveDraft()}
                                 onCancel={() => {
+                                  draftIdemKeyRef.current = null;
                                   setEditingScenarioId(null);
+                                  setDraftDirty(false);
                                   setCenterTab("card");
                                 }}
                               />
@@ -868,6 +1143,11 @@ export function App() {
                                 onEnqueueRun={(verId) =>
                                   void handleEnqueueRun(selectedScenario.scenario_id, verId)
                                 }
+                                onVerifyVersion={(verId) => void handleVerifyVersion(verId)}
+                                onActivateVersion={(verId, approved) =>
+                                  void handleActivateVersion(verId, approved)
+                                }
+                                onRollbackVersion={() => void handleRollbackVersion()}
                                 onOpenYamlTab={() => setCenterTab("yaml")}
                                 queueing={queueingRun}
                               />
@@ -1003,6 +1283,7 @@ export function App() {
                               scenario={selectedScenario}
                               selectedVersionId={selectedVersionId}
                               selectedRun={selectedRun}
+                              runVersion={selectedRunVersion}
                               environments={environments}
                               onSelectVersion={setSelectedVersionId}
                             />
@@ -1085,7 +1366,7 @@ export function App() {
         open={paletteOpen}
         scenarios={scenarios}
         actions={paletteActions}
-        onSelectScenario={(id) => void loadScenarioDetail(id)}
+        onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
         onClose={() => setPaletteOpen(false)}
       />
     </div>

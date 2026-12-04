@@ -19,6 +19,23 @@ import { canonicalizeScenarioYaml } from "./yaml.js";
 const SCENARIO_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const VALID_INPUT_SOURCES = new Set(["fixture", "artifact_store"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSafeRelativePath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, "/").trim();
+  if (!normalized || normalized.includes("\0") || normalized.startsWith("/")) {
+    return false;
+  }
+  if (/^[a-zA-Z]:/.test(normalized)) {
+    return false;
+  }
+  const segments = normalized.split("/");
+  return segments.every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
 
 export const VALID_SCENARIO_MODES: readonly ScenarioMode[] = ["solver_headless", "ui"];
 export const VALID_UI_SCOPES: readonly UiScope[] = ["interface_only", "interface_and_solver"];
@@ -198,6 +215,18 @@ export interface DraftValidationResult {
 
 export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftValidationResult {
   const errors: ValidationIssue[] = [];
+  if (!isPlainObject(input)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          field: "body",
+          code: "INVALID_PAYLOAD",
+          message: "Treść żądania scenariusza musi być obiektem JSON.",
+        },
+      ],
+    };
+  }
 
   const scenarioId = typeof input.scenario_id === "string" ? input.scenario_id.trim() : "";
   if (!SCENARIO_ID_RE.test(scenarioId)) {
@@ -282,13 +311,35 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
       });
     } else {
       input.inputs.forEach((entry, idx) => {
-        const path = typeof entry?.path === "string" ? entry.path.trim() : "";
-        const sha256 = typeof entry?.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
-        if (!path) {
+        if (!isPlainObject(entry)) {
+          errors.push({
+            field: `inputs[${idx}]`,
+            code: "INVALID_INPUT",
+            message: "Każdy element inputs musi być obiektem JSON.",
+          });
+          return;
+        }
+        const path = typeof entry.path === "string" ? entry.path.trim() : "";
+        const sha256 = typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
+        const hasInputId = entry.input_id !== undefined && entry.input_id !== null && entry.input_id !== "";
+        const inputId = typeof entry.input_id === "string" ? entry.input_id.trim() : "";
+        const hasSource = entry.source !== undefined && entry.source !== null && entry.source !== "";
+        const source = typeof entry.source === "string" ? entry.source.trim() : "";
+        const hasDescription =
+          entry.description !== undefined && entry.description !== null && entry.description !== "";
+        const description = typeof entry.description === "string" ? entry.description.trim() : "";
+
+        if (!path || !isSafeRelativePath(path)) {
           errors.push({
             field: `inputs[${idx}].path`,
             code: "INVALID_INPUT_PATH",
-            message: "Wejście musi wskazywać ścieżkę w fixtures/ lub klucz artefaktu.",
+            message: "Wejście musi wskazywać bezpieczną ścieżkę względną bez segmentów '..'.",
+          });
+        } else if (source === "fixture" && !path.replace(/\\/g, "/").startsWith("fixtures/")) {
+          errors.push({
+            field: `inputs[${idx}].path`,
+            code: "INVALID_FIXTURE_BOUNDARY",
+            message: "Wejście ze źródłem 'fixture' musi znajdować się w katalogu 'fixtures/'.",
           });
         }
         if (!SHA256_RE.test(sha256)) {
@@ -298,12 +349,35 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             message: "Wejście wymaga poprawnego 64-znakowego skrótu SHA-256.",
           });
         }
+        if (hasInputId && (typeof entry.input_id !== "string" || !IDENTIFIER_RE.test(inputId))) {
+          errors.push({
+            field: `inputs[${idx}].input_id`,
+            code: "INVALID_INPUT_ID",
+            message: "Opcjonalne pole input_id musi być poprawnym identyfikatorem tekstowym.",
+          });
+        }
+        if (hasSource && (typeof entry.source !== "string" || !VALID_INPUT_SOURCES.has(source))) {
+          errors.push({
+            field: `inputs[${idx}].source`,
+            code: "INVALID_INPUT_SOURCE",
+            message: "Dozwolone źródła wejścia to wyłącznie 'fixture' albo 'artifact_store'.",
+          });
+        }
+        if (hasDescription && typeof entry.description !== "string") {
+          errors.push({
+            field: `inputs[${idx}].description`,
+            code: "INVALID_INPUT_DESCRIPTION",
+            message: "Pole description w inputs musi być tekstem.",
+          });
+        }
         normalizedInputs.push({
-          ...(entry.input_id ? { input_id: entry.input_id.trim() } : {}),
-          path,
+          ...(hasInputId && inputId ? { input_id: inputId } : {}),
+          path: path.replace(/\\/g, "/"),
           sha256,
-          ...(entry.source ? { source: entry.source } : {}),
-          ...(entry.description ? { description: entry.description.trim() } : {}),
+          ...(hasSource && VALID_INPUT_SOURCES.has(source)
+            ? { source: source as "fixture" | "artifact_store" }
+            : {}),
+          ...(hasDescription && description ? { description } : {}),
         });
       });
     }
@@ -319,8 +393,16 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
     });
   } else {
     input.steps.forEach((step, idx) => {
-      const stepId = typeof step?.step_id === "string" ? step.step_id.trim() : "";
-      const action = typeof step?.action === "string" ? step.action.trim() : "";
+      if (!isPlainObject(step)) {
+        errors.push({
+          field: `steps[${idx}]`,
+          code: "INVALID_STEP",
+          message: "Każdy element steps musi być obiektem JSON.",
+        });
+        return;
+      }
+      const stepId = typeof step.step_id === "string" ? step.step_id.trim() : "";
+      const action = typeof step.action === "string" ? step.action.trim() : "";
       if (!IDENTIFIER_RE.test(stepId)) {
         errors.push({
           field: `steps[${idx}].step_id`,
@@ -358,12 +440,20 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
   } else {
     input.assertions.forEach((rawAssertion, idx) => {
       const prefix = `assertions[${idx}]`;
+      if (!isPlainObject(rawAssertion)) {
+        errors.push({
+          field: prefix,
+          code: "INVALID_ASSERTION",
+          message: "Każda asercja musi być obiektem JSON.",
+        });
+        return;
+      }
       const assertionId =
-        typeof rawAssertion?.assertion_id === "string" ? rawAssertion.assertion_id.trim() : "";
-      const stepId = typeof rawAssertion?.step_id === "string" ? rawAssertion.step_id.trim() : "";
-      const kind = rawAssertion?.kind;
+        typeof rawAssertion.assertion_id === "string" ? rawAssertion.assertion_id.trim() : "";
+      const stepId = typeof rawAssertion.step_id === "string" ? rawAssertion.step_id.trim() : "";
+      const kind = rawAssertion.kind;
       const description =
-        typeof rawAssertion?.description === "string" && rawAssertion.description.trim().length > 0
+        typeof rawAssertion.description === "string" && rawAssertion.description.trim().length > 0
           ? rawAssertion.description.trim()
           : undefined;
 
@@ -447,7 +537,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             step_id: stepId,
             kind,
             locator,
-            expected: rawAssertion.expected,
+            expected: rawAssertion.expected as string | number,
             ...(description ? { description } : {}),
           });
         }
@@ -465,7 +555,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           ...(description ? { description } : {}),
         });
       } else if (kind === "numeric.close") {
-        const numAssertion = rawAssertion as NumericCloseAssertion;
+        const numAssertion = rawAssertion as unknown as NumericCloseAssertion;
         const actualArtifact =
           typeof numAssertion.actual?.artifact === "string" ? numAssertion.actual.artifact.trim() : "";
         const actualField =
@@ -488,11 +578,11 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
         const validAtol = typeof rawAtol === "number" && Number.isFinite(rawAtol) && rawAtol >= 0;
         const validRtol = typeof rawRtol === "number" && Number.isFinite(rawRtol) && rawRtol >= 0;
 
-        if (!actualArtifact) {
+        if (!actualArtifact || !isSafeRelativePath(actualArtifact)) {
           errors.push({
             field: `${prefix}.actual.artifact`,
             code: "INVALID_NUMERIC_ACTUAL",
-            message: "numeric.close wymaga ścieżki artefaktu actual.artifact.",
+            message: "numeric.close wymaga bezpiecznej ścieżki względnej actual.artifact wewnątrz katalogu wyników.",
           });
         }
         if (!actualField) {

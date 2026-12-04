@@ -14,6 +14,7 @@ import type {
   EnvironmentRecord,
   LabRunRecord,
   ScenarioDetailRecord,
+  ScenarioVersionRecord,
 } from "@testlab/contracts";
 import type { RightSectionId } from "./SideRail";
 
@@ -22,6 +23,7 @@ export interface RightInspectorPanelProps {
   readonly scenario: ScenarioDetailRecord | null;
   readonly selectedVersionId: string | null;
   readonly selectedRun: LabRunRecord | null;
+  readonly runVersion?: ScenarioVersionRecord | null;
   readonly environments: readonly EnvironmentRecord[];
   readonly onSelectVersion: (versionId: string) => void;
 }
@@ -29,10 +31,16 @@ export interface RightInspectorPanelProps {
 export function RightInspectorPanel(props: RightInspectorPanelProps) {
   const [copiedId, setCopiedId] = useState(false);
 
-  const version = props.scenario
-    ? (props.scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
-      props.scenario.latest_version)
-    : null;
+  const focusRun = props.selectedRun;
+  // When inspecting a run, resolve requirements & contract from exact run.version_id, never another scenario.
+  const version: ScenarioVersionRecord | null = focusRun
+    ? (props.runVersion && props.runVersion.version_id === focusRun.version_id
+        ? props.runVersion
+        : (props.scenario?.versions.find((v) => v.version_id === focusRun.version_id) ?? null))
+    : props.scenario
+      ? (props.scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
+        props.scenario.latest_version)
+      : null;
 
   const domain =
     (props.selectedRun?.mode ?? props.scenario?.mode) === "solver_headless"
@@ -74,7 +82,6 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
     );
   }
 
-  const focusRun = props.selectedRun;
   const focusAttempt = focusRun?.attempts[focusRun.attempts.length - 1] ?? null;
   const focusEnv = props.environments.find(
     (e) => e.environment_id === (focusRun?.environment_id ?? ""),

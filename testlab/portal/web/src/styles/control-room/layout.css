@@ -549,4 +549,3 @@
 .fm-workspace-frame:not(:has(.fm-workspace-shell > .fm-workspace-body)) .fm-workspace-fullscreen-exit {
   display: none;
 }
-

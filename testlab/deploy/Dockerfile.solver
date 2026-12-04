@@ -9,8 +9,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY package.json tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY contracts/package.json ./contracts/
+COPY authoring/cli/package.json ./authoring/cli/
 COPY portal/orchestration/package.json ./portal/orchestration/
 COPY portal/verification/package.json ./portal/verification/
 COPY portal/api/package.json ./portal/api/
@@ -20,7 +21,7 @@ COPY workers/playwright/package.json ./workers/playwright/
 COPY workers/solver/package.json ./workers/solver/
 COPY workers/ui/package.json ./workers/ui/
 
-RUN npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 
 COPY contracts ./contracts
 COPY portal ./portal

@@ -5,12 +5,15 @@ import {
   validateScenarioDraftInput,
   type EnvironmentRecord,
   type ScenarioRecord,
+  type ScenarioVersionRecord,
 } from "@testlab/contracts";
 import {
   buildDraftPayloadFromForm,
   createDefaultAssertionRow,
   createNeutralDraftState,
+  formStateFromVersion,
   removeDraftStep,
+  resolveCompatibleEnvironment,
   resolvePreferredEnvironmentId,
   updateDraftStep,
   upsertScenarioRecord,
@@ -192,6 +195,128 @@ describe("draftFormModel", () => {
     assert.equal(resolvePreferredEnvironmentId(envs, "ui", ""), "env-app-ui");
     assert.equal(
       resolvePreferredEnvironmentId(envs, "solver_headless", "env-solver-gpu"),
+      "env-solver-gpu",
+    );
+  });
+
+  it("preserves pinned inputs, numeric ui.value.expected, and absent optional fields when editing only title", () => {
+    const inputSha = "a".repeat(64);
+    const baseVersion: ScenarioVersionRecord = {
+      version_id: "ui-title-preserve@v1",
+      scenario_id: "ui-title-preserve",
+      version_number: 1,
+      schema_version: "testlab/v1",
+      mode: "ui",
+      ui_scope: "interface_and_solver",
+      entrypoint: "scenario.spec.ts",
+      target: "application-ui",
+      profile: "chromium-headless",
+      timeout_s: 90,
+      goal: "Verify title-only version edit preserves inputs, types, and omitted optional fields.",
+      manifest: {
+        schema_version: "testlab/v1",
+        scenario_id: "ui-title-preserve",
+        title: "Original title",
+        goal: "Verify title-only version edit preserves inputs, types, and omitted optional fields.",
+        mode: "ui",
+        ui_scope: "interface_and_solver",
+        entrypoint: "scenario.spec.ts",
+        target: "application-ui",
+        profile: "chromium-headless",
+        timeout_s: 90,
+        inputs: [
+          {
+            input_id: "cfg",
+            path: "fixtures/config.json",
+            sha256: inputSha,
+            source: "fixture",
+          },
+        ],
+        steps: [{ step_id: "s1", action: "Open app and run calculation." }],
+        assertions: [
+          {
+            assertion_id: "a1",
+            step_id: "s1",
+            kind: "ui.value",
+            locator: { test_id: "numeric-input" },
+            expected: 42,
+          },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "solver.completed",
+          },
+        ],
+      },
+      manifest_yaml: "",
+      layout: {
+        directory: "<frontend>/tests/ui-title-preserve",
+        manifest_path: "<frontend>/tests/ui-title-preserve/scenario.yaml",
+        entrypoint_path: "<frontend>/tests/ui-title-preserve/scenario.spec.ts",
+        entrypoint_filename: "scenario.spec.ts",
+        fixtures_dir: "<frontend>/tests/ui-title-preserve/fixtures",
+        runner_service: "runner-ui",
+      },
+      source_commit: null,
+      package_sha256: "b".repeat(64),
+      package_files: ["scenario.yaml"],
+      authoring_session_id: null,
+      qualification_status: "draft",
+      created_by: "operator",
+      created_at: "2026-12-04T00:00:00.000Z",
+    };
+
+    const formState = formStateFromVersion(baseVersion, "operator");
+    const edited = { ...formState, title: "Updated title only" };
+    const payload = buildDraftPayloadFromForm(edited);
+    const validated = validateScenarioDraftInput(payload);
+
+    assert.equal(validated.ok, true, JSON.stringify(validated.errors));
+    assert.equal(validated.manifest!.title, "Updated title only");
+    assert.deepEqual(validated.manifest!.inputs, baseVersion.manifest.inputs);
+    assert.deepEqual(validated.manifest!.steps, baseVersion.manifest.steps);
+    assert.deepEqual(validated.manifest!.assertions, baseVersion.manifest.assertions);
+    const valAssertion = validated.manifest!.assertions.find((a) => a.assertion_id === "a1");
+    assert.ok(valAssertion && valAssertion.kind === "ui.value");
+    assert.equal(typeof valAssertion.expected, "number");
+    assert.equal(valAssertion.expected, 42);
+    const solverAssertion = validated.manifest!.assertions.find((a) => a.assertion_id === "a2");
+    assert.ok(solverAssertion && solverAssertion.kind === "solver.completed");
+    assert.equal("expected_profile" in solverAssertion, false);
+  });
+
+  it("never binds a GPU profile to a CPU-only environment", () => {
+    const cpuEnv: EnvironmentRecord = {
+      environment_id: "env-solver-cpu",
+      name: "CPU",
+      kind: "solver",
+      supported_modes: ["solver_headless"],
+      capabilities: ["python3", "cpu"],
+      target_key: "solver-runtime-cpu",
+      default_profile: "solver-cpu-default",
+      target_url: null,
+      hardware_profile: { cpu_cores: 8, ram_gib: 32, gpu_available: false, gpu_label: null },
+      status: "online",
+      created_at: "2026-12-04T00:00:00.000Z",
+      updated_at: "2026-12-04T00:00:00.000Z",
+    };
+    const gpuEnv: EnvironmentRecord = {
+      ...cpuEnv,
+      environment_id: "env-solver-gpu",
+      name: "GPU",
+      capabilities: ["python3", "cpu", "gpu"],
+      target_key: "solver-runtime-gpu",
+      default_profile: "solver-gpu-default",
+      hardware_profile: { cpu_cores: 8, ram_gib: 32, gpu_available: true, gpu_label: "CUDA" },
+    };
+
+    assert.equal(
+      resolveCompatibleEnvironment([cpuEnv], "solver_headless", "solver-gpu-default", "env-solver-cpu"),
+      null,
+    );
+    assert.equal(
+      resolveCompatibleEnvironment([cpuEnv, gpuEnv], "solver_headless", "solver-gpu-default", "env-solver-cpu")
+        ?.environment_id,
       "env-solver-gpu",
     );
   });

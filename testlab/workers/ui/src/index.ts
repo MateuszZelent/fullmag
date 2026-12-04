@@ -508,6 +508,7 @@ export default {
         status: "failed",
         verdict: "timed_out",
         verifyArtifacts: true,
+        targetConfirmedStopped: true,
         targetSoftwareVersion: appVersion ?? undefined,
         targetExecutionId,
         evidence,

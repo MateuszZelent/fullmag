@@ -33,6 +33,16 @@ export function evaluateNumericClose(input: NumericCloseInput): NumericCloseResu
     };
   }
 
+  if (Array.isArray(input.actual) !== Array.isArray(input.reference)) {
+    return {
+      passed: false,
+      maxDeviation: null,
+      allowedTolerance: null,
+      worstIndex: null,
+      reason: "SHAPE_MISMATCH",
+    };
+  }
+
   const actualValues = Array.isArray(input.actual) ? input.actual : [input.actual];
   const refValues = Array.isArray(input.reference) ? input.reference : [input.reference];
 
@@ -132,7 +142,7 @@ export function evaluateAttemptVerdict(input: AttemptVerdictInput): AttemptVerdi
   if (requiresSolver && (!input.targetExecutionId || input.targetExecutionId.trim() === "")) {
     reasons.push("MISSING_TARGET_EXECUTION_ID");
   }
-  if (requiresSolver && input.telemetryComplete === false) {
+  if (requiresSolver && input.telemetryComplete !== true) {
     reasons.push("INCOMPLETE_TELEMETRY");
   }
 
@@ -159,9 +169,13 @@ export interface TelemetryProfileSpec {
   readonly samplePeriodMs: number;
 }
 
-export function resolveTelemetryProfile(requestedProfile: string): TelemetryProfileSpec {
+export function profileRequiresGpu(requestedProfile: string): boolean {
   const normalized = requestedProfile.trim().toLowerCase();
-  const isGpu = normalized.includes("gpu") || normalized.includes("cuda");
+  return normalized.includes("gpu") || normalized.includes("cuda");
+}
+
+export function resolveTelemetryProfile(requestedProfile: string): TelemetryProfileSpec {
+  const isGpu = profileRequiresGpu(requestedProfile);
   if (isGpu) {
     return {
       version: "telemetry/v1-gpu",

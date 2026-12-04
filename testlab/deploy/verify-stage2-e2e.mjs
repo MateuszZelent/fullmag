@@ -9,14 +9,17 @@
 import assert from "node:assert/strict";
 
 const baseUrl = (process.env.TESTLAB_URL ?? "http://127.0.0.1:4180").replace(/\/+$/, "");
+const solverWorkerToken = process.env.TESTLAB_SOLVER_WORKER_TOKEN ?? "testlab-local-solver-token-v1";
+const uiWorkerToken = process.env.TESTLAB_UI_WORKER_TOKEN ?? "testlab-local-ui-token-v1";
 const suffix = Date.now().toString(36).slice(-5);
 
-async function apiJson(method, route, body) {
+async function apiJson(method, route, body, extraHeaders = {}) {
   const res = await fetch(`${baseUrl}${route}`, {
     method,
     headers: {
       Accept: "application/json",
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...extraHeaders,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -417,14 +420,40 @@ report.checks.uiAndSolverUnlinkedBlocked = {
   reasons: uiUnlinkedRun.attempts[0].result?.verification_reasons,
 };
 
-// 10. Wrong worker type claim rejected with 400
-const wrongClaim = await apiJson("POST", "/api/workers/claim", {
-  worker_id: "wrong-worker-probe",
+// 10. Anonymous worker claim rejected (401), cross-type token rejected (403), wrong worker mode rejected (400)
+const anonClaim = await apiJson("POST", "/api/workers/claim", {
+  worker_id: "runner-ui-1",
   worker_type: "runner-ui",
-  supported_modes: ["solver_headless"],
 });
+assert.equal(anonClaim.status, 401);
+
+const spoofedTypeClaim = await apiJson(
+  "POST",
+  "/api/workers/claim",
+  {
+    worker_id: "runner-ui-1",
+    worker_type: "runner-solver",
+  },
+  { Authorization: `Bearer ${uiWorkerToken}` },
+);
+assert.equal(spoofedTypeClaim.status, 403);
+
+const wrongClaim = await apiJson(
+  "POST",
+  "/api/workers/claim",
+  {
+    worker_id: "runner-ui-1",
+    worker_type: "runner-ui",
+    supported_modes: ["solver_headless"],
+  },
+  { Authorization: `Bearer ${uiWorkerToken}` },
+);
 assert.equal(wrongClaim.status, 400);
-report.checks.wrongWorkerModeRejected = { status: wrongClaim.status };
+report.checks.wrongWorkerModeRejected = {
+  anonymousStatus: anonClaim.status,
+  spoofedTypeStatus: spoofedTypeClaim.status,
+  wrongModeStatus: wrongClaim.status,
+};
 
 // 11. Busy resource contention: second run stays queued with explicit wait_reason while first holds solver_compute
 const sSlowId = `s2-solver-slow-${suffix}`;
@@ -459,11 +488,16 @@ const contentionDeadline = Date.now() + 15_000;
 while (Date.now() < contentionDeadline) {
   const r1 = (await apiJson("GET", `/api/runs/${slow1.lab_run_id}`)).data.run;
   if (r1.status === "running") {
-    const blockedClaim = await apiJson("POST", "/api/workers/claim", {
-      worker_id: "runner-solver-contention-probe",
-      worker_type: "runner-solver",
-    });
-    assert.equal(blockedClaim.status, 204, "Second solver worker must not claim while solver_compute is busy");
+    const blockedClaim = await apiJson(
+      "POST",
+      "/api/workers/claim",
+      {
+        worker_id: "runner-solver-1",
+        worker_type: "runner-solver",
+      },
+      { Authorization: `Bearer ${solverWorkerToken}` },
+    );
+    assert.equal(blockedClaim.status, 204, "Solver worker must not claim second run while solver_compute is busy");
     const r2 = (await apiJson("GET", `/api/runs/${slow2.lab_run_id}`)).data.run;
     if (r2.status === "queued" && r2.attempts[0]?.wait_reason?.includes("solver_compute")) {
       observedWaitReason = r2.attempts[0].wait_reason;

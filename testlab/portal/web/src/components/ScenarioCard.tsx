@@ -1,18 +1,24 @@
 import {
   Check,
+  CheckCircle2,
   Copy,
   FileCode2,
+  FileDiff,
   FilePlus2,
   FolderGit2,
   Play,
+  RotateCcw,
+  ShieldCheck,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type {
   ScenarioAssertion,
   ScenarioDetailRecord,
+  ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
+import { testlabApi } from "../api/client";
 
 export interface ScenarioCardProps {
   readonly scenario: ScenarioDetailRecord;
@@ -20,8 +26,24 @@ export interface ScenarioCardProps {
   readonly onSelectVersion: (versionId: string) => void;
   readonly onEditAsNewVersion: () => void;
   readonly onEnqueueRun: (versionId: string) => void;
+  readonly onVerifyVersion?: (versionId: string) => void;
+  readonly onActivateVersion?: (versionId: string, criteriaApproved: boolean) => void;
+  readonly onRollbackVersion?: () => void;
   readonly onOpenYamlTab: () => void;
   readonly queueing: boolean;
+}
+
+function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
+  switch (status) {
+    case "qualified":
+      return "Zakwalifikowana";
+    case "pending_verification":
+      return "Do weryfikacji";
+    case "rejected":
+      return "Odrzucona";
+    default:
+      return "Szkic";
+  }
 }
 
 function summarizeAssertion(a: ScenarioAssertion): string {
@@ -45,6 +67,36 @@ export function ScenarioCard(props: ScenarioCardProps) {
     scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
     scenario.latest_version;
   const [copiedYaml, setCopiedYaml] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+  const [diff, setDiff] = useState<ScenarioVersionDiffRecord | null>(null);
+  const [criteriaApproved, setCriteriaApproved] = useState(false);
+
+  useEffect(() => {
+    setDiff(null);
+    setCriteriaApproved(false);
+    if (!showDiff) return;
+    let cancelled = false;
+    void testlabApi
+      .getVersionDiff(version.version_id)
+      .then((res) => {
+        if (!cancelled) setDiff(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDiff(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showDiff, version.version_id]);
+
+  const isActiveVersion = scenario.active_version_id === version.version_id;
+  const hasExecutablePackage = (version.package_files ?? []).includes(version.entrypoint);
+  const canRollback =
+    scenario.active_version_id !== null &&
+    scenario.versions.some(
+      (v) =>
+        v.version_id !== scenario.active_version_id && v.qualification_status === "qualified",
+    );
 
   const handleCopyYaml = async () => {
     try {
@@ -75,7 +127,25 @@ export function ScenarioCard(props: ScenarioCardProps) {
               <span className="tl-pill tl-pill--mono" data-testid="scenario-card-version">
                 {version.version_id}
               </span>
-              <span className="tl-pill">{scenario.status === "draft" ? "Szkic" : scenario.status}</span>
+              <span
+                className={`tl-pill ${
+                  version.qualification_status === "qualified"
+                    ? "tl-pill--ok"
+                    : version.qualification_status === "rejected"
+                      ? "tl-pill--danger"
+                      : version.qualification_status === "pending_verification"
+                        ? "tl-pill--warn"
+                        : ""
+                }`}
+                data-testid="scenario-qualification-badge"
+              >
+                {qualificationLabel(version.qualification_status)}
+              </span>
+              {isActiveVersion ? (
+                <span className="tl-pill tl-pill--ok" data-testid="scenario-active-badge">
+                  Aktywna
+                </span>
+              ) : null}
             </div>
 
             <h2 className="tl-surface-card__title" style={{ marginTop: 8 }}>
@@ -109,8 +179,76 @@ export function ScenarioCard(props: ScenarioCardProps) {
           </div>
         </div>
 
+        {/* Stage 3 Lifecycle Controls: Diff, Qualification (3x), Activation & Rollback */}
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+            marginTop: 10,
+            paddingTop: 10,
+            borderTop: "1px solid var(--fm-border-subtle)",
+          }}
+        >
+          <button
+            type="button"
+            className="fm-button fm-button--secondary"
+            style={{ paddingInline: 10, fontSize: 12 }}
+            onClick={() => setShowDiff((prev) => !prev)}
+            data-testid="card-toggle-diff-btn"
+          >
+            <FileDiff size={13} aria-hidden="true" />
+            <span>{showDiff ? "Ukryj różnice (Diff)" : "Porównaj wersje (Diff)"}</span>
+          </button>
+
+          {props.onVerifyVersion && hasExecutablePackage ? (
+            <button
+              type="button"
+              className="fm-button fm-button--secondary"
+              style={{ paddingInline: 10, fontSize: 12 }}
+              disabled={props.queueing}
+              onClick={() => props.onVerifyVersion?.(version.version_id)}
+              data-testid="card-verify-version-btn"
+            >
+              <ShieldCheck size={13} aria-hidden="true" />
+              <span>Kwalifikuj (3× RUN)</span>
+            </button>
+          ) : null}
+
+          {props.onActivateVersion &&
+          version.qualification_status === "qualified" &&
+          !isActiveVersion ? (
+            <button
+              type="button"
+              className="fm-button fm-button--primary"
+              style={{ paddingInline: 12, fontSize: 12 }}
+              disabled={props.queueing}
+              onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
+              data-testid="card-activate-version-btn"
+            >
+              <CheckCircle2 size={13} aria-hidden="true" />
+              <span>Aktywuj wersję</span>
+            </button>
+          ) : null}
+
+          {props.onRollbackVersion && canRollback ? (
+            <button
+              type="button"
+              className="fm-button fm-button--ghost"
+              style={{ paddingInline: 10, fontSize: 12 }}
+              disabled={props.queueing}
+              onClick={() => props.onRollbackVersion?.()}
+              data-testid="card-rollback-version-btn"
+            >
+              <RotateCcw size={13} aria-hidden="true" />
+              <span>Cofnij do poprzedniej</span>
+            </button>
+          ) : null}
+        </div>
+
         {/* Version switcher & Git layout */}
-        <div className="tl-form-grid" style={{ marginTop: 8 }}>
+        <div className="tl-form-grid" style={{ marginTop: 10 }}>
           <div className="tl-fact-tile">
             <span className="tl-fact-tile__label">Wersja scenariusza</span>
             <select
@@ -122,7 +260,8 @@ export function ScenarioCard(props: ScenarioCardProps) {
             >
               {scenario.versions.map((v) => (
                 <option key={v.version_id} value={v.version_id}>
-                  {v.version_id} ({v.qualification_status})
+                  {v.version_id} ({v.qualification_status}
+                  {scenario.active_version_id === v.version_id ? " · AKTYWNA" : ""})
                 </option>
               ))}
             </select>
@@ -157,6 +296,53 @@ export function ScenarioCard(props: ScenarioCardProps) {
           </div>
         </div>
       </div>
+
+      {showDiff && diff ? (
+        <div className="tl-surface-card" data-testid="version-diff-panel">
+          <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                Przegląd różnic: <code>{diff.base_version_id ?? "brak wersji bazowej"}</code> →{" "}
+                <code>{diff.target_version_id}</code>
+              </h3>
+            </div>
+            {diff.criteria_changed ? (
+              <span className="tl-pill tl-pill--warn">Zmiana kryteriów / tolerancji</span>
+            ) : (
+              <span className="tl-pill tl-pill--ok">Kryteria bez zmian</span>
+            )}
+          </div>
+
+          {diff.criteria_changed ? (
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                marginBottom: 10,
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "var(--fm-bg-subtle)",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={criteriaApproved}
+                onChange={(e) => setCriteriaApproved(e.target.checked)}
+                data-testid="diff-criteria-approve-checkbox"
+              />
+              <span>Zatwierdzam przegląd merytoryczny zmian kryteriów / wzorca przed aktywacją.</span>
+            </label>
+          ) : null}
+
+          <pre className="tl-code-block" style={{ maxHeight: 240, overflowY: "auto" }}>
+            {diff.yaml_diff
+              .map((l) => `${l.type === "add" ? "+" : l.type === "remove" ? "-" : " "} ${l.line}`)
+              .join("\n")}
+          </pre>
+        </div>
+      ) : null}
 
       {/* Ordered Steps */}
       <div className="tl-surface-card">

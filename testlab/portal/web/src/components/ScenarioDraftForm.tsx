@@ -50,7 +50,8 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
   const allowedKinds = allowedAssertionKindsForMode(state.mode, state.ui_scope);
 
   const handleModeChange = (nextMode: ScenarioMode) => {
-    if (props.editingScenarioId) return;
+    // Clicking the already-active mode tile must not wipe typed draft fields.
+    if (props.editingScenarioId || nextMode === state.mode) return;
     const preset = createNeutralDraftState(
       nextMode,
       nextMode === "ui" ? state.ui_scope : "interface_only",
@@ -388,6 +389,18 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
               required
             />
           </div>
+          {state.inputs.length > 0 ? (
+            <div className="tl-field tl-field--full" data-testid="draft-preserved-inputs">
+              <span className="tl-label">Przypięte wejścia bazowe ({state.inputs.length})</span>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {state.inputs.map((inp, idx) => (
+                  <span key={`${inp.path}-${idx}`} className="tl-pill tl-pill--mono">
+                    {inp.path} · {inp.sha256.slice(0, 12)}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -575,6 +588,31 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
                         <option value="true">true (widoczny)</option>
                         <option value="false">false (ukryty)</option>
                       </select>
+                    ) : row.kind === "ui.value" ? (
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <select
+                          className="tl-select"
+                          style={{ width: 96, flex: "0 0 96px" }}
+                          aria-label={`Typ oczekiwanej wartości asercji ${index + 1}`}
+                          value={row.expectedValueType}
+                          onChange={(e) =>
+                            updateAssertion(index, {
+                              expectedValueType: e.target.value as "string" | "number",
+                            })
+                          }
+                        >
+                          <option value="string">tekst</option>
+                          <option value="number">liczba</option>
+                        </select>
+                        <input
+                          className="tl-input"
+                          type={row.expectedValueType === "number" ? "number" : "text"}
+                          step="any"
+                          value={row.expectedText}
+                          onChange={(e) => updateAssertion(index, { expectedText: e.target.value })}
+                          required
+                        />
+                      </div>
                     ) : (
                       <input
                         className="tl-input"

@@ -11,13 +11,23 @@ import type { CertifiedAttemptResult, TelemetrySampleRow } from "@testlab/contra
 
 import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
 
-async function startPortal(workerToken?: string) {
+async function startPortal(workerToken: string, workerId = "runner-solver-test-1") {
   const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-e2e-"));
   const store = new TestLabStore({
     dbPath: path.join(dir, "db", "testlab.sqlite"),
     artifactsDir: path.join(dir, "artifacts"),
   });
-  const server = createPortalServer({ store, workerToken: workerToken ?? null });
+  const server = createPortalServer({
+    store,
+    workerCredentials: [
+      {
+        token: workerToken,
+        worker_id: workerId,
+        worker_type: "runner-solver",
+        allowed_environment_ids: ["env-solver-cpu", "env-solver-gpu"],
+      },
+    ],
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -243,6 +253,50 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       assert.equal(gpuResult.telemetry_complete, false);
       assert.ok(gpuResult.telemetry_summary?.missing_required_metrics.includes("gpu_util_pct"));
       assert.ok(gpuResult.telemetry_summary?.missing_required_metrics.includes("vram_peak_bytes"));
+
+      // Verify Case 5: Multi-GPU telemetry records every GPU device in telemetry.jsonl and summary.gpu_devices
+      const runMultiGpu = await enqueue({
+        scenario_id: "solver-real-pass",
+        environment_id: "env-solver-gpu",
+        requested_profile: "solver-gpu-default",
+      });
+      const multiGpuAdapter = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 50,
+        gpuProbe: async () => ({
+          samples: [
+            {
+              deviceId: "GPU-AAA",
+              driverVersion: "560.35.03",
+              gpuUtilPct: 60,
+              vramUsedBytes: 1024 * 1024 * 1024,
+              exclusive: true,
+            },
+            {
+              deviceId: "GPU-BBB",
+              driverVersion: "560.35.03",
+              gpuUtilPct: 80,
+              vramUsedBytes: 2048 * 1024 * 1024,
+              exclusive: true,
+            },
+          ],
+        }),
+      });
+      const multiLoop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-test-1",
+        workerToken: "secret-worker-token-stage2",
+        adapter: multiGpuAdapter,
+      });
+      assert.equal(await multiLoop.runOnce(), true);
+      const multiRes = await fetch(
+        `${portal.baseUrl}/api/attempts/${runMultiGpu.attempt_id}/result`,
+      );
+      const { result: multiResult } = (await multiRes.json()) as { result: CertifiedAttemptResult };
+      assert.equal(multiResult.verdict, "passed");
+      assert.equal(multiResult.telemetry_complete, true);
+      assert.equal(multiResult.telemetry_summary?.gpu_devices?.length, 2);
+      assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA,GPU-BBB");
+      assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 3072 * 1024 * 1024);
     } finally {
       await portal.stop();
     }

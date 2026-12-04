@@ -18,6 +18,7 @@ export interface AppHeaderProps {
   readonly onSelectEnvironment: (envId: string) => void;
   readonly activeMode: ScenarioMode;
   readonly canEnqueueSelected: boolean;
+  readonly queueing?: boolean;
   readonly activeCancelableRun: LabRunRecord | null;
   readonly connected: boolean;
   readonly theme: PortalTheme;
@@ -137,7 +138,7 @@ export function AppHeader(props: AppHeaderProps) {
           kind: "action",
           id: "enqueue-selected",
           label: "Dodaj wybrany scenariusz do kolejki",
-          disabled: !props.canEnqueueSelected,
+          disabled: !props.canEnqueueSelected || Boolean(props.queueing),
           onSelect: props.onEnqueueSelected,
         },
         {
@@ -382,12 +383,12 @@ export function AppHeader(props: AppHeaderProps) {
           <button
             type="button"
             className="fm-button fm-button--secondary tl-header-cta"
-            disabled={!props.canEnqueueSelected}
+            disabled={!props.canEnqueueSelected || Boolean(props.queueing)}
             onClick={props.onEnqueueSelected}
             title="Dodaj zaznaczony scenariusz do trwałej kolejki"
           >
             <Play size={13} aria-hidden="true" />
-            <span>Uruchom</span>
+            <span>{props.queueing ? "Kolejkowanie…" : "Uruchom"}</span>
           </button>
 
           {props.activeCancelableRun ? (

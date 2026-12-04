@@ -13,7 +13,12 @@ services:
       TESTLAB_DB_PATH: /var/lib/testlab/db/testlab.sqlite
       TESTLAB_ARTIFACTS_DIR: /var/lib/testlab/artifacts
       TESTLAB_WEB_DIST_DIR: /app/portal/web/dist
-      TESTLAB_WORKER_TOKEN: ${TESTLAB_WORKER_TOKEN:-}
+      TESTLAB_SOLVER_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
+      TESTLAB_SOLVER_WORKER_ID: runner-solver-1
+      TESTLAB_SOLVER_WORKER_ENVS: env-solver-cpu,env-solver-gpu
+      TESTLAB_UI_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
+      TESTLAB_UI_WORKER_ID: runner-ui-1
+      TESTLAB_UI_WORKER_ENVS: env-app-ui
     volumes:
       - testlab_sqlite_data:/var/lib/testlab/db
       - testlab_artifacts_data:/var/lib/testlab/artifacts
@@ -31,7 +36,8 @@ services:
     environment:
       TESTLAB_PORTAL_URL: http://portal:8080
       TESTLAB_WORKER_ID: runner-solver-1
-      TESTLAB_WORKER_TOKEN: ${TESTLAB_WORKER_TOKEN:-}
+      TESTLAB_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
+      TESTLAB_ENVIRONMENT_IDS: env-solver-cpu,env-solver-gpu
       TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
       TESTLAB_DISABLE_GPU_PROBE: ${TESTLAB_DISABLE_GPU_PROBE:-0}
     restart: unless-stopped
@@ -49,7 +55,8 @@ services:
     environment:
       TESTLAB_PORTAL_URL: http://portal:8080
       TESTLAB_WORKER_ID: runner-ui-1
-      TESTLAB_WORKER_TOKEN: ${TESTLAB_WORKER_TOKEN:-}
+      TESTLAB_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
+      TESTLAB_ENVIRONMENT_IDS: env-app-ui
       TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
     restart: unless-stopped
     networks:

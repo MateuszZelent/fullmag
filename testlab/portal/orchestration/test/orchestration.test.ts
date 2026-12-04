@@ -138,6 +138,13 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
     const { dir, dbPath, artifactsDir } = createTempPaths();
     try {
       const store = new TestLabStore({ dbPath, artifactsDir });
+      const ref = store.registerReferenceArtifact({
+        name: "queue-ref-01",
+        unit: "1",
+        source_description: "Neutral queue dispatch reference",
+        approved_by: "qa",
+        data: { v: 1.0 },
+      });
       store.createScenarioDraft({
         scenario_id: "solver-queue-01",
         title: "Solver queue dispatch test",
@@ -151,7 +158,7 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
             step_id: "s1",
             kind: "numeric.close",
             actual: { artifact: "out.json", field: "v" },
-            reference: { field: "v" },
+            reference: { sha256: ref.sha256, field: "v" },
             unit: "1",
             atol: 1e-6,
             rtol: 1e-4,
@@ -210,45 +217,26 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
         LeaseMismatchError,
       );
 
+      // Upload real output artifact + complete with verified telemetry
+      store.uploadAttemptArtifact(claim1.attempt_id, {
+        worker_id: "w-solver-1",
+        lease_token: claim1.lease_token,
+        lease_generation: claim1.lease_generation,
+        relative_path: "out.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", v: 1.0 })).toString("base64"),
+      });
+
       // Valid completion releases reservation and records evidence & telemetry
       const completedRun1 = store.completeAttempt(claim1.attempt_id, {
         worker_id: "w-solver-1",
         lease_token: claim1.lease_token,
         lease_generation: claim1.lease_generation,
         status: "completed",
+        solver_completed: true,
         target_execution_id: "exec-neutral-001",
         resolved_profile: "solver-cpu-default",
         solver_duration_ms: 420,
-        evidence: [
-          {
-            assertion_id: "a1",
-            producer_id: "w-solver-1",
-            target_execution_id: "exec-neutral-001",
-            kind: "solver.completed",
-            artifact_path: null,
-            artifact_sha256: null,
-            reference_id: null,
-            expected: true,
-            observed: true,
-            deviation: null,
-            passed: true,
-            observed_at: new Date().toISOString(),
-          },
-          {
-            assertion_id: "a2",
-            producer_id: "w-solver-1",
-            target_execution_id: "exec-neutral-001",
-            kind: "numeric.close",
-            artifact_path: "output/out.json",
-            artifact_sha256: null,
-            reference_id: null,
-            expected: 1.0,
-            observed: 1.0,
-            deviation: { max_deviation: 0 },
-            passed: true,
-            observed_at: new Date().toISOString(),
-          },
-        ],
         telemetry: {
           target_execution_id: "exec-neutral-001",
           requested_profile: "solver-cpu-default",
@@ -290,6 +278,13 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
     const { dir, dbPath, artifactsDir } = createTempPaths();
     try {
       const store = new TestLabStore({ dbPath, artifactsDir });
+      const ref = store.registerReferenceArtifact({
+        name: "verdict-guard-ref",
+        unit: "1",
+        source_description: "Reference for verdict guard tests",
+        approved_by: "qa",
+        data: { v: 1.0 },
+      });
       store.createScenarioDraft({
         scenario_id: "solver-verdict-guard",
         title: "Portal verdict enforcement test",
@@ -303,7 +298,7 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
             step_id: "s1",
             kind: "numeric.close",
             actual: { artifact: "result_summary.json", field: "v" },
-            reference: { field: "v" },
+            reference: { sha256: ref.sha256, field: "v" },
             unit: "1",
             atol: 1e-6,
             rtol: 1e-4,
@@ -356,19 +351,27 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
       });
       assert.equal(run1.verdict, "incomplete");
 
-      // 2. Failed assertion + worker tries verdict: "passed" -> portal returns "failed"
+      // 2. Failed assertion (value exceeds tolerance) + worker tries verdict: "passed" -> portal returns "failed"
       store.enqueueRun({ scenario_id: "solver-verdict-guard" });
       const claim2 = store.claimNextAttempt({ worker_id: "w-solver-1", worker_type: "runner-solver" })!;
-      const evFailed = makePassedEvidence();
-      evFailed[1] = { ...evFailed[1]!, passed: false };
+      store.uploadAttemptArtifact(claim2.attempt_id, {
+        worker_id: "w-solver-1",
+        lease_token: claim2.lease_token,
+        lease_generation: claim2.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", v: 99.0 })).toString("base64"),
+      });
       const run2 = store.completeAttempt(claim2.attempt_id, {
         worker_id: "w-solver-1",
         lease_token: claim2.lease_token,
         lease_generation: claim2.lease_generation,
         status: "completed",
         verdict: "passed",
+        solver_completed: true,
         target_execution_id: "exec-01",
-        evidence: evFailed,
+        resolved_profile: "solver-cpu-default",
+        evidence: makePassedEvidence(),
       });
       assert.equal(run2.verdict, "failed");
 
@@ -1135,6 +1138,381 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
       assert.equal(runNoRef.verdict, "incomplete");
       const noRefResult = store.getAttemptResult(claimNoRef.attempt_id);
       assert.ok(noRefResult?.verification_reasons.some((r) => r.includes("MISSING_REFERENCE_ARTIFACT")));
+
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strict SQLite CHECK rejecting mode='ui' with ui_scope=NULL across all 5 tables", () => {
+    const { dir, dbPath, artifactsDir } = createTempPaths();
+    try {
+      const store = new TestLabStore({ dbPath, artifactsDir });
+      store.createScenarioDraft({
+        scenario_id: "chk-ui-base",
+        title: "Valid UI scenario",
+        goal: "Provide FK parents for direct SQLite CHECK constraint tests.",
+        mode: "ui",
+        ui_scope: "interface_only",
+        steps: [{ step_id: "s1", action: "Open view." }],
+        assertions: [
+          {
+            assertion_id: "a1",
+            step_id: "s1",
+            kind: "ui.visible",
+            locator: { test_id: "root" },
+            expected: true,
+          },
+        ],
+      });
+      const validRun = store.enqueueRun({ scenario_id: "chk-ui-base" }).run;
+      store.close();
+
+      const rawDb = new DatabaseSync(dbPath);
+      const now = new Date().toISOString();
+
+      // 1. scenarios
+      assert.throws(() => {
+        rawDb
+          .prepare(
+            `INSERT INTO scenarios (
+              scenario_id, title, goal, author, mode, ui_scope, status,
+              active_version_id, latest_version_id, latest_version_number, created_at, updated_at
+            ) VALUES ('bad-sc', 'Bad', 'Bad', 'op', 'ui', NULL, 'draft', NULL, 'bad-sc@v1', 1, ?, ?)`,
+          )
+          .run(now, now);
+      }, /CHECK constraint failed/);
+
+      // 2. scenario_versions
+      assert.throws(() => {
+        rawDb
+          .prepare(
+            `INSERT INTO scenario_versions (
+              version_id, scenario_id, version_number, schema_version, mode, ui_scope, entrypoint,
+              target_key, profile_key, timeout_s, goal, manifest_yaml, manifest_json, inputs_json,
+              steps_json, assertions_json, package_sha256, created_by, created_at
+            ) VALUES ('chk-ui-base@v99', 'chk-ui-base', 99, 'testlab/v1', 'ui', NULL, 'scenario.spec.ts',
+              'application-ui', 'chromium', 60, 'Bad', '', '{}', '[]', '[]', '[]', ?, 'op', ?)`,
+          )
+          .run("a".repeat(64), now);
+      }, /CHECK constraint failed/);
+
+      // 3. lab_runs
+      assert.throws(() => {
+        rawDb
+          .prepare(
+            `INSERT INTO lab_runs (
+              lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
+              environment_id, requested_profile, status, requested_by, created_at, updated_at
+            ) VALUES ('run_bad_ui', 'portal', 'chk-ui-base', 'chk-ui-base@v1', 'ui', NULL,
+              'env-app-ui', 'chromium', 'queued', 'op', ?, ?)`,
+          )
+          .run(now, now);
+      }, /CHECK constraint failed/);
+
+      // 4. run_attempts
+      assert.throws(() => {
+        rawDb
+          .prepare(
+            `INSERT INTO run_attempts (
+              attempt_id, lab_run_id, attempt_number, scenario_id, version_id, mode, ui_scope,
+              environment_id, requested_profile, status, queued_at, created_at, updated_at
+            ) VALUES ('att_bad_ui', ?, 99, 'chk-ui-base', 'chk-ui-base@v1', 'ui', NULL,
+              'env-app-ui', 'chromium', 'queued', ?, ?, ?)`,
+          )
+          .run(validRun.lab_run_id, now, now, now);
+      }, /CHECK constraint failed/);
+
+      // 5. authoring_sessions
+      assert.throws(() => {
+        rawDb
+          .prepare(
+            `INSERT INTO authoring_sessions (
+              session_id, scenario_id, mode, ui_scope, environment_id, client_id,
+              author, status, max_actions, actions_used, timeout_s, expires_at, created_at
+            ) VALUES ('sess_bad_ui', 'chk-ui-base', 'ui', NULL, 'env-app-ui', 'codex',
+              'op', 'active', 10, 0, 60, ?, ?)`,
+          )
+          .run(now, now);
+      }, /CHECK constraint failed/);
+
+      rawDb.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks forged worker passes (missing telemetry, wrong UI observed/kind), enforces GPU/CPU capability matching, supports reconciliation, and preserves raw-request idempotency across v2", () => {
+    const { dir, dbPath, artifactsDir } = createTempPaths();
+    try {
+      const store = new TestLabStore({ dbPath, artifactsDir });
+      const ref = store.registerReferenceArtifact({
+        name: "hardening-ref",
+        unit: "1",
+        source_description: "Hardening regression reference",
+        approved_by: "qa",
+        data: { v: 1.0 },
+      });
+
+      // 1. Raw-request idempotency on enqueueRun survives v2 publication; changing requested_by conflicts (409)
+      store.createScenarioDraft({
+        scenario_id: "idem-v2-check",
+        title: "Idempotency v1",
+        goal: "Verify identical RUN retry without version_id returns original v1 run even after v2 exists.",
+        mode: "solver_headless",
+        steps: [{ step_id: "s1", action: "Compute." }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "result_summary.json", field: "v" },
+            reference: { sha256: ref.sha256, field: "v" },
+            unit: "1",
+            atol: 1e-4,
+            rtol: 1e-4,
+          },
+        ],
+      });
+
+      const firstRun = store.enqueueRun({
+        scenario_id: "idem-v2-check",
+        requested_by: "alice",
+        idempotency_key: "run-retry-v2-key",
+      });
+      assert.equal(firstRun.reused, false);
+      assert.equal(firstRun.run.version_id, "idem-v2-check@v1");
+
+      // Publish v2 (with source_commit included in version idempotency hash)
+      store.createScenarioVersion(
+        "idem-v2-check",
+        {
+          title: "Idempotency v2",
+          goal: "Second version.",
+          mode: "solver_headless",
+          source_commit: "commit-aaa",
+          steps: [{ step_id: "s1", action: "Compute v2." }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "result_summary.json", field: "v" },
+              reference: { sha256: ref.sha256, field: "v" },
+              unit: "1",
+              atol: 1e-4,
+              rtol: 1e-4,
+            },
+          ],
+        },
+        "ver-commit-hash-key",
+      );
+      // Same version key with different source_commit -> ConflictError
+      assert.throws(
+        () =>
+          store.createScenarioVersion(
+            "idem-v2-check",
+            {
+              title: "Idempotency v2",
+              goal: "Second version.",
+              mode: "solver_headless",
+              source_commit: "commit-bbb",
+              steps: [{ step_id: "s1", action: "Compute v2." }],
+              assertions: [
+                { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+                {
+                  assertion_id: "a2",
+                  step_id: "s1",
+                  kind: "numeric.close",
+                  actual: { artifact: "result_summary.json", field: "v" },
+                  reference: { sha256: ref.sha256, field: "v" },
+                  unit: "1",
+                  atol: 1e-4,
+                  rtol: 1e-4,
+                },
+              ],
+            },
+            "ver-commit-hash-key",
+          ),
+        ConflictError,
+      );
+
+      // Identical RUN retry after v2 exists MUST return original v1 run (reused: true), NOT 409!
+      const retriedRun = store.enqueueRun({
+        scenario_id: "idem-v2-check",
+        requested_by: "alice",
+        idempotency_key: "run-retry-v2-key",
+      });
+      assert.equal(retriedRun.reused, true);
+      assert.equal(retriedRun.run.lab_run_id, firstRun.run.lab_run_id);
+      assert.equal(retriedRun.run.version_id, "idem-v2-check@v1");
+
+      // Changing requested_by with same key MUST conflict (409)
+      assert.throws(
+        () =>
+          store.enqueueRun({
+            scenario_id: "idem-v2-check",
+            requested_by: "bob",
+            idempotency_key: "run-retry-v2-key",
+          }),
+        ConflictError,
+      );
+
+      // 2. GPU profile rejected on env-solver-cpu; CPU-only worker cannot claim GPU attempt
+      assert.throws(
+        () =>
+          store.enqueueRun({
+            scenario_id: "idem-v2-check",
+            environment_id: "env-solver-cpu",
+            requested_profile: "solver-gpu-default",
+          }),
+        ValidationError,
+      );
+
+      const gpuRun = store.enqueueRun({
+        scenario_id: "idem-v2-check",
+        requested_profile: "solver-gpu-default",
+      }).run;
+      assert.equal(gpuRun.environment_id, "env-solver-gpu");
+
+      // Drain CPU firstRun first so we isolate gpuRun claim
+      const firstClaim = store.claimNextAttempt({
+        worker_id: "w-cpu-only",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+      })!;
+      assert.equal(firstClaim.lab_run_id, firstRun.run.lab_run_id);
+
+      // Unconfirmed timed_out with target_execution_id holds reservation in held_reconciling!
+      const timedOutReconciling = store.completeAttempt(firstClaim.attempt_id, {
+        worker_id: "w-cpu-only",
+        lease_token: firstClaim.lease_token,
+        lease_generation: firstClaim.lease_generation,
+        status: "failed",
+        verdict: "timed_out",
+        target_execution_id: "exec-still-running-1",
+        target_confirmed_stopped: false,
+      });
+      assert.equal(timedOutReconciling.status, "reconciling");
+      assert.equal(timedOutReconciling.attempts[0]?.reservations[0]?.status, "held_reconciling");
+
+      // Next CPU run is blocked while held_reconciling is active
+      const cpuRun2 = store.enqueueRun({ scenario_id: "idem-v2-check" }).run;
+      const blockedByReconcile = store.claimNextAttempt({
+        worker_id: "w-cpu-only",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-solver-cpu"],
+      });
+      assert.equal(blockedByReconcile, null);
+
+      // Old worker is fenced off (cannot heartbeat/complete)
+      assert.throws(
+        () =>
+          store.heartbeatAttempt(firstClaim.attempt_id, {
+            worker_id: "w-cpu-only",
+            lease_token: firstClaim.lease_token,
+            lease_generation: firstClaim.lease_generation,
+          }),
+        LeaseMismatchError,
+      );
+
+      // Reconcile attempt confirms stop, records audit event, and releases reservation
+      const reconciled = store.reconcileAttempt(firstClaim.attempt_id, {
+        confirmed_target_state: "stopped",
+        actor: "ops-lead",
+        actor_role: "operator",
+        note: "Verified process exited on solver node.",
+      });
+      assert.equal(reconciled.status, "completed");
+      assert.equal(reconciled.verdict, "timed_out");
+      assert.equal(reconciled.attempts[0]?.reservations[0]?.status, "released");
+
+      // Now cpuRun2 can be claimed, and submitting without telemetry is blocked as incomplete!
+      const cpuClaim2 = store.claimNextAttempt({
+        worker_id: "w-cpu-only",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+        environment_ids: ["env-solver-cpu"],
+      })!;
+      assert.equal(cpuClaim2.lab_run_id, cpuRun2.lab_run_id);
+      store.uploadAttemptArtifact(cpuClaim2.attempt_id, {
+        worker_id: "w-cpu-only",
+        lease_token: cpuClaim2.lease_token,
+        lease_generation: cpuClaim2.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", v: 1.0 })).toString("base64"),
+      });
+      const noTelemetryRun = store.completeAttempt(cpuClaim2.attempt_id, {
+        worker_id: "w-cpu-only",
+        lease_token: cpuClaim2.lease_token,
+        lease_generation: cpuClaim2.lease_generation,
+        status: "completed",
+        solver_completed: true,
+        target_execution_id: "exec-no-tel",
+        resolved_profile: "solver-cpu-default",
+        solver_duration_ms: 50,
+      });
+      assert.equal(noTelemetryRun.verdict, "incomplete");
+      assert.ok(noTelemetryRun.attempts[0]?.result?.verification_reasons.includes("INCOMPLETE_TELEMETRY"));
+
+      // CPU-only worker cannot claim gpuRun and sets explicit wait_reason
+      const cpuTriesGpu = store.claimNextAttempt({
+        worker_id: "w-cpu-only",
+        worker_type: "runner-solver",
+        capabilities: ["python3", "cpu"],
+      });
+      assert.equal(cpuTriesGpu, null);
+      const waitingGpu = store.getRun(gpuRun.lab_run_id)!;
+      assert.match(waitingGpu.attempts[0]?.wait_reason ?? "", /GPU/);
+
+      // 3. UI forged evidence (observed mismatches expected despite passed: true) is overridden to failed!
+      store.createScenarioDraft({
+        scenario_id: "ui-forge-check",
+        title: "UI Forgery Guard",
+        goal: "Portal must evaluate observed value against manifest expected rather than trusting worker passed.",
+        mode: "ui",
+        ui_scope: "interface_only",
+        steps: [{ step_id: "s1", action: "Check text." }],
+        assertions: [
+          {
+            assertion_id: "a1",
+            step_id: "s1",
+            kind: "ui.text",
+            locator: { test_id: "status" },
+            expected: "EXACT_OK",
+          },
+        ],
+      });
+      store.enqueueRun({ scenario_id: "ui-forge-check" });
+      const uiClaim = store.claimNextAttempt({ worker_id: "w-ui-forge", worker_type: "runner-ui" })!;
+      const forgedUi = store.completeAttempt(uiClaim.attempt_id, {
+        worker_id: "w-ui-forge",
+        lease_token: uiClaim.lease_token,
+        lease_generation: uiClaim.lease_generation,
+        status: "completed",
+        evidence: [
+          {
+            assertion_id: "a1",
+            producer_id: "runner-ui-observer",
+            target_execution_id: null,
+            kind: "ui.text",
+            artifact_path: null,
+            artifact_sha256: null,
+            reference_id: null,
+            expected: "EXACT_OK",
+            observed: "WRONG_TEXT",
+            deviation: null,
+            passed: true, // Worker tries to forge pass!
+            observed_at: new Date().toISOString(),
+          },
+        ],
+      });
+      assert.equal(forgedUi.verdict, "failed");
 
       store.close();
     } finally {

@@ -3,16 +3,21 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 
 import type {
+  ActorRole,
+  AuthoringClientId,
+  ReconcileAttemptInput,
   ReferenceArtifactInput,
   ScenarioDraftInput,
   WorkerArtifactUploadRequest,
   WorkerClaimRequest,
   WorkerCompleteAttemptRequest,
+  WorkerCredentialBinding,
   WorkerEventBatchRequest,
   WorkerHeartbeatRequest,
   WorkerRegisterInput,
 } from "@testlab/contracts";
 import {
+  ForbiddenError,
   TestLabError,
   TestLabStore,
   ValidationError,
@@ -22,7 +27,7 @@ import {
 export interface PortalServerOptions {
   readonly store: TestLabStore;
   readonly webDistDir?: string | null;
-  readonly workerToken?: string | null;
+  readonly workerCredentials?: readonly WorkerCredentialBinding[];
   readonly serverStartedAt?: string;
 }
 
@@ -87,8 +92,15 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_BODY_BYTES):
   }
 
   try {
-    return JSON.parse(raw) as T;
-  } catch {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new ValidationError("Treść żądania musi być obiektem JSON.", [
+        { field: "body", code: "INVALID_JSON_OBJECT", message: "Oczekiwano obiektu JSON." },
+      ]);
+    }
+    return parsed as T;
+  } catch (err) {
+    if (err instanceof TestLabError) throw err;
     throw new ValidationError("Nieprawidłowy JSON w treści żądania.");
   }
 }
@@ -152,19 +164,68 @@ function serveStaticFile(
 }
 
 export function createPortalServer(options: PortalServerOptions): http.Server {
-  const { store, webDistDir = null, workerToken = null } = options;
+  const { store, webDistDir = null } = options;
   const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
 
-  const checkWorkerAuth = (req: IncomingMessage): void => {
-    if (!workerToken) return;
+  // Map every configured bearer token to its portal-bound worker identity, type, and allowed environments.
+  const credentialByToken = new Map<string, WorkerCredentialBinding>();
+  for (const cred of options.workerCredentials ?? []) {
+    const token = typeof cred.token === "string" ? cred.token.trim() : "";
+    if (!token) continue;
+    credentialByToken.set(token, cred);
+  }
+
+  const authenticateWorker = (req: IncomingMessage): WorkerCredentialBinding => {
     const auth = readHeaderString(req, "authorization");
-    if (auth !== `Bearer ${workerToken}`) {
+    if (!auth || !auth.startsWith("Bearer ")) {
       throw new TestLabError(
         401,
         "WORKER_UNAUTHORIZED",
-        "Brak poprawnego poświadczenia wykonawcy.",
+        "Wymagane poświadczenie wykonawcy (Authorization: Bearer <token>).",
       );
     }
+    const token = auth.slice("Bearer ".length).trim();
+    const binding = credentialByToken.get(token);
+    if (!binding) {
+      throw new TestLabError(
+        401,
+        "WORKER_UNAUTHORIZED",
+        "Nieprawidłowe lub nieznane poświadczenie wykonawcy.",
+      );
+    }
+    return binding;
+  };
+
+  const assertBoundWorkerIdentity = (
+    binding: WorkerCredentialBinding,
+    bodyWorkerId: unknown,
+    bodyWorkerType?: unknown,
+    bodyEnvironmentIds?: readonly string[],
+  ): { environment_ids: readonly string[] | undefined } => {
+    if (typeof bodyWorkerId !== "string" || bodyWorkerId.trim() !== binding.worker_id) {
+      throw new ForbiddenError(
+        `Poświadczenie należy do wykonawcy '${binding.worker_id}', nie '${String(bodyWorkerId ?? "")}'.`,
+      );
+    }
+    if (bodyWorkerType !== undefined && bodyWorkerType !== binding.worker_type) {
+      throw new ForbiddenError(
+        `Poświadczenie '${binding.worker_id}' jest powiązane wyłącznie z typem '${binding.worker_type}'.`,
+      );
+    }
+    const allowedEnvs = binding.allowed_environment_ids ?? [];
+    if (allowedEnvs.length > 0) {
+      if (Array.isArray(bodyEnvironmentIds) && bodyEnvironmentIds.length > 0) {
+        const forbiddenEnv = bodyEnvironmentIds.find((envId) => !allowedEnvs.includes(envId));
+        if (forbiddenEnv) {
+          throw new ForbiddenError(
+            `Wykonawca '${binding.worker_id}' nie ma uprawnień do środowiska '${forbiddenEnv}'.`,
+          );
+        }
+        return { environment_ids: bodyEnvironmentIds };
+      }
+      return { environment_ids: allowedEnvs };
+    }
+    return { environment_ids: bodyEnvironmentIds };
   };
 
   return http.createServer((req, res) => {
@@ -218,7 +279,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<ScenarioDraftInput>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
             const scenario = store.createScenarioDraft(body, idemKey);
-            sendJson(res, 201, { scenario });
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(scenario.latest_version_id)}`;
+            sendJson(res, 201, { scenario, card_url });
             return;
           }
 
@@ -242,7 +304,89 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               body,
               idemKey,
             );
-            sendJson(res, reused ? 200 : 201, { scenario, version, reused });
+            const card_url = `/?scenario=${encodeURIComponent(scenario.scenario_id)}&version=${encodeURIComponent(version.version_id)}`;
+            sendJson(res, reused ? 200 : 201, { scenario, version, reused, card_url });
+            return;
+          }
+
+          const scenarioRollbackMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/rollback$/);
+          if (method === "POST" && scenarioRollbackMatch) {
+            const body = await readJsonBody<{
+              target_version_id?: string | null;
+              expected_previous_version_id?: string | null;
+              actor?: string;
+              actor_role?: ActorRole;
+              reason?: string | null;
+            }>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const { scenario, activation } = store.rollbackScenarioVersion(
+              scenarioRollbackMatch[1]!,
+              {
+                ...body,
+                actor_role: body.actor_role ?? headerRole ?? "activator",
+              },
+            );
+            sendJson(res, 200, { scenario, activation });
+            return;
+          }
+
+          const scenarioActivationsMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/activations$/);
+          if (method === "GET" && scenarioActivationsMatch) {
+            sendJson(res, 200, {
+              activations: store.listVersionActivations(scenarioActivationsMatch[1]!),
+            });
+            return;
+          }
+
+          // Authoring / demonstration sessions
+          if (method === "GET" && pathname === "/api/authoring-sessions") {
+            const sessions = store.listAuthoringSessions(url.searchParams.get("scenario_id"));
+            sendJson(res, 200, { sessions });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/authoring-sessions") {
+            const body = await readJsonBody<{
+              scenario_id: string;
+              environment_id?: string | null;
+              client_id?: AuthoringClientId;
+              author?: string;
+              max_actions?: number;
+              timeout_s?: number;
+            }>(req);
+            const session = store.startAuthoringSession(body);
+            sendJson(res, 201, { session });
+            return;
+          }
+
+          const sessionMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)$/);
+          if (method === "GET" && sessionMatch) {
+            const session = store.getAuthoringSession(sessionMatch[1]!);
+            if (!session) {
+              sendJson(res, 404, { error: "Nie znaleziono sesji demonstracji.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { session });
+            return;
+          }
+
+          const sessionActionsMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)\/actions$/);
+          if (method === "POST" && sessionActionsMatch) {
+            const body = await readJsonBody<{
+              action_type: string;
+              selector_or_command?: string | null;
+              observed_effect: string;
+              payload?: Record<string, unknown>;
+            }>(req);
+            const session = store.recordAuthoringSessionAction(sessionActionsMatch[1]!, body);
+            sendJson(res, 200, { session });
+            return;
+          }
+
+          const sessionFinishMatch = pathname.match(/^\/api\/authoring-sessions\/([^/]+)\/finish$/);
+          if (method === "POST" && sessionFinishMatch) {
+            const session = store.finishAuthoringSession(sessionFinishMatch[1]!);
+            sendJson(res, 200, { session, evidence_ids: session.evidence_ids });
             return;
           }
 
@@ -270,6 +414,58 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          const versionDiffMatch = pathname.match(/^\/api\/versions\/([^/]+)\/diff$/);
+          if (method === "GET" && versionDiffMatch) {
+            const diff = store.diffScenarioVersions(
+              versionDiffMatch[1]!,
+              url.searchParams.get("against"),
+            );
+            sendJson(res, 200, { diff });
+            return;
+          }
+
+          const versionVerifyMatch = pathname.match(/^\/api\/versions\/([^/]+)\/verify$/);
+          if (method === "POST" && versionVerifyMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              requested_profile?: string | null;
+              required_passes?: number;
+              requested_by?: string;
+            }>(req);
+            const qualification = store.startVersionQualification(versionVerifyMatch[1]!, body);
+            sendJson(res, 202, { qualification });
+            return;
+          }
+
+          const versionQualsMatch = pathname.match(/^\/api\/versions\/([^/]+)\/qualifications$/);
+          if (method === "GET" && versionQualsMatch) {
+            sendJson(res, 200, {
+              qualifications: store.listVersionQualifications(versionQualsMatch[1]!),
+            });
+            return;
+          }
+
+          const versionActivateMatch = pathname.match(/^\/api\/versions\/([^/]+)\/activate$/);
+          if (method === "POST" && versionActivateMatch) {
+            const body = await readJsonBody<{
+              actor?: string;
+              actor_role?: ActorRole;
+              expected_previous_version_id?: string | null;
+              criteria_review_approved?: boolean;
+              reason?: string | null;
+            }>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const { scenario, activation } = store.activateScenarioVersion(
+              versionActivateMatch[1]!,
+              {
+                ...body,
+                actor_role: body.actor_role ?? headerRole ?? "activator",
+              },
+            );
+            sendJson(res, 200, { scenario, activation });
             return;
           }
 
@@ -306,6 +502,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             sendJson(res, 200, { result });
+            return;
+          }
+
+          const attemptReconcileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/reconcile$/);
+          if (method === "POST" && attemptReconcileMatch) {
+            const body = await readJsonBody<ReconcileAttemptInput>(req);
+            const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
+              ...body,
+              actor_role: body.actor_role ?? headerRole ?? "operator",
+            });
+            sendJson(res, 200, { run });
             return;
           }
 
@@ -401,17 +609,39 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           if (method === "POST" && pathname === "/api/workers/register") {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerRegisterInput>(req);
-            const worker = store.registerWorker(body);
+            const { environment_ids } = assertBoundWorkerIdentity(
+              binding,
+              body.worker_id,
+              body.worker_type,
+              body.environment_ids,
+            );
+            const worker = store.registerWorker({
+              ...body,
+              worker_id: binding.worker_id,
+              worker_type: binding.worker_type,
+              environment_ids,
+            });
             sendJson(res, 200, { worker });
             return;
           }
 
           if (method === "POST" && pathname === "/api/workers/claim") {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerClaimRequest>(req);
-            const assignment = store.claimNextAttempt(body);
+            const { environment_ids } = assertBoundWorkerIdentity(
+              binding,
+              body.worker_id,
+              body.worker_type,
+              body.environment_ids,
+            );
+            const assignment = store.claimNextAttempt({
+              ...body,
+              worker_id: binding.worker_id,
+              worker_type: binding.worker_type,
+              environment_ids,
+            });
             if (!assignment) {
               sendNoContent(res);
               return;
@@ -422,9 +652,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const heartbeatMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/heartbeat$/);
           if (method === "POST" && heartbeatMatch) {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerHeartbeatRequest>(req);
-            const attempt = store.heartbeatAttempt(heartbeatMatch[1]!, body);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const attempt = store.heartbeatAttempt(heartbeatMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
             sendJson(res, 200, {
               attempt,
               cancel_requested: attempt.cancel_requested,
@@ -435,16 +669,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const workerEventsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/events$/);
           if (method === "POST" && workerEventsMatch) {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerEventBatchRequest>(req);
-            const events = store.appendAttemptEvents(workerEventsMatch[1]!, body);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const events = store.appendAttemptEvents(workerEventsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
             sendJson(res, 200, { events });
             return;
           }
 
           const workerPackageMatch = pathname.match(/^\/api\/workers\/packages\/([a-f0-9]{64})$/);
           if (method === "GET" && workerPackageMatch) {
-            checkWorkerAuth(req);
+            authenticateWorker(req);
             const pkg = store.readPackageBundle(workerPackageMatch[1]!);
             if (!pkg) {
               sendJson(res, 404, { error: "Nie znaleziono pakietu testowego.", code: "NOT_FOUND" });
@@ -456,21 +694,29 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const workerArtifactsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
           if (method === "POST" && workerArtifactsMatch) {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerArtifactUploadRequest>(
               req,
               MAX_ARTIFACT_BODY_BYTES,
             );
-            const artifact = store.uploadAttemptArtifact(workerArtifactsMatch[1]!, body);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const artifact = store.uploadAttemptArtifact(workerArtifactsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
             sendJson(res, 201, { artifact });
             return;
           }
 
           const completeMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/complete$/);
           if (method === "POST" && completeMatch) {
-            checkWorkerAuth(req);
+            const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
-            const run = store.completeAttempt(completeMatch[1]!, body);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const run = store.completeAttempt(completeMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
             sendJson(res, 200, { run });
             return;
           }
@@ -503,11 +749,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           return;
         }
 
-        const detail = error instanceof Error ? error.message : String(error);
+        // Keep internal exception details in server logs; never leak stack/messages in HTTP 500 responses.
+        console.error(
+          JSON.stringify({
+            event: "testlab.portal.internal_error",
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
         sendJson(res, 500, {
           error: "Wewnętrzny błąd portalu TestLab.",
           code: "INTERNAL_ERROR",
-          detail,
         });
       }
     })();

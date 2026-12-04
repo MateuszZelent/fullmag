@@ -45,6 +45,7 @@ export interface AttemptExecutionResult {
   readonly verifyArtifacts?: boolean;
   readonly solverCompleted?: boolean;
   readonly solverExitCode?: number | null;
+  readonly targetConfirmedStopped?: boolean;
   readonly resolvedProfile?: string;
   readonly targetSoftwareVersion?: string;
   readonly targetExecutionId?: string | null;
@@ -334,6 +335,7 @@ export class WorkerRunnerLoop {
         verify_artifacts: outcome.verifyArtifacts ?? true,
         solver_completed: outcome.solverCompleted,
         solver_exit_code: outcome.solverExitCode,
+        target_confirmed_stopped: outcome.targetConfirmedStopped,
         resolved_profile: outcome.resolvedProfile,
         target_software_version: outcome.targetSoftwareVersion,
         target_execution_id:
@@ -365,6 +367,7 @@ export class WorkerRunnerLoop {
           status: cancelled ? "cancelled" : "failed",
           verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : "infra_error",
           verify_artifacts: true,
+          target_confirmed_stopped: false,
           target_execution_id: currentTargetExecutionId ?? null,
           message: `Błąd wykonawcy ${this.options.workerId}: ${errMsg}`,
         });

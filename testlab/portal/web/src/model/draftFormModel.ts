@@ -3,6 +3,7 @@ import type {
   EnvironmentRecord,
   ScenarioAssertion,
   ScenarioDraftInput,
+  ScenarioInputRef,
   ScenarioMode,
   ScenarioRecord,
   ScenarioStep,
@@ -18,6 +19,7 @@ export interface DraftAssertionFormRow {
   locatorValue: string;
   locatorName: string;
   expectedText: string;
+  expectedValueType: "string" | "number";
   expectedBool: boolean;
   expectedProfile: string;
   actualArtifact: string;
@@ -41,6 +43,7 @@ export interface DraftFormState {
   target: string;
   profile: string;
   timeout_s: string;
+  inputs: ScenarioInputRef[];
   steps: ScenarioStep[];
   assertions: DraftAssertionFormRow[];
 }
@@ -58,8 +61,9 @@ export function createDefaultAssertionRow(
     locatorValue: "observed-result",
     locatorName: "",
     expectedText: "gotowy",
+    expectedValueType: "string",
     expectedBool: true,
-    expectedProfile: "solver-cpu-default",
+    expectedProfile: "",
     actualArtifact: "result_summary.json",
     actualField: "scalar_value",
     referenceField: "scalar_value",
@@ -87,6 +91,7 @@ export function createNeutralDraftState(
       target: "solver-runtime-cpu",
       profile: "solver-cpu-default",
       timeout_s: "120",
+      inputs: [],
       steps: [
         {
           step_id: "s1",
@@ -111,6 +116,7 @@ export function createNeutralDraftState(
       target: "application-ui",
       profile: "chromium-headless",
       timeout_s: "120",
+      inputs: [],
       steps: [
         {
           step_id: "s1",
@@ -134,6 +140,7 @@ export function createNeutralDraftState(
     target: "application-ui",
     profile: "chromium-headless",
     timeout_s: "60",
+    inputs: [],
     steps: [
       {
         step_id: "s1",
@@ -171,6 +178,7 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
         base.locatorName = a.locator.name ?? "";
       }
     } else if (a.kind === "ui.value") {
+      base.expectedValueType = typeof a.expected === "number" ? "number" : "string";
       base.expectedText = String(a.expected);
       if ("test_id" in a.locator) {
         base.locatorType = "test_id";
@@ -181,7 +189,8 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
         base.locatorName = a.locator.name ?? "";
       }
     } else if (a.kind === "solver.completed") {
-      base.expectedProfile = a.expected_profile ?? version.profile;
+      // Preserve absence of optional expected_profile instead of injecting version.profile.
+      base.expectedProfile = a.expected_profile ?? "";
     } else if (a.kind === "numeric.close") {
       base.actualArtifact = a.actual.artifact;
       base.actualField = a.actual.field;
@@ -205,6 +214,7 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
     target: version.target,
     profile: version.profile,
     timeout_s: String(version.timeout_s),
+    inputs: version.manifest.inputs.map((inp) => ({ ...inp })),
     steps: version.manifest.steps.map((s) => ({ ...s })),
     assertions,
   };
@@ -239,15 +249,23 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           expected: row.expectedText,
           ...desc,
         };
-      case "ui.value":
+      case "ui.value": {
+        const parsedNum = Number(row.expectedText);
+        const expectedValue =
+          row.expectedValueType === "number" &&
+          row.expectedText.trim() !== "" &&
+          Number.isFinite(parsedNum)
+            ? parsedNum
+            : row.expectedText;
         return {
           assertion_id: row.assertion_id.trim(),
           step_id: row.step_id.trim(),
           kind: "ui.value",
           locator,
-          expected: row.expectedText,
+          expected: expectedValue,
           ...desc,
         };
+      }
       case "solver.completed":
         return {
           assertion_id: row.assertion_id.trim(),
@@ -289,6 +307,7 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
     target: state.target.trim(),
     profile: state.profile.trim(),
     timeout_s: Number.parseInt(state.timeout_s, 10),
+    ...(state.inputs.length > 0 ? { inputs: state.inputs.map((inp) => ({ ...inp })) } : {}),
     steps: state.steps.map((s) => ({
       step_id: s.step_id.trim(),
       action: s.action.trim(),
@@ -377,16 +396,64 @@ export function upsertScenarioRecord(
   return [saved, ...scenarios.filter((item) => item.scenario_id !== saved.scenario_id)];
 }
 
+export function profileNeedsGpu(profile: string | null | undefined): boolean {
+  const lower = (profile ?? "").trim().toLowerCase();
+  return lower.includes("gpu") || lower.includes("cuda");
+}
+
+export function isEnvironmentCompatible(
+  env: EnvironmentRecord,
+  mode: ScenarioMode,
+  requestedProfile?: string | null,
+): boolean {
+  if (!env.supported_modes.includes(mode)) return false;
+  if (profileNeedsGpu(requestedProfile)) {
+    return env.hardware_profile.gpu_available === true && env.capabilities.includes("gpu");
+  }
+  return true;
+}
+
+export function resolveCompatibleEnvironment(
+  environments: readonly EnvironmentRecord[],
+  mode: ScenarioMode,
+  requestedProfile: string | null | undefined,
+  preferredEnvId: string,
+  targetKey?: string | null,
+): EnvironmentRecord | null {
+  const compatible = environments.filter((env) =>
+    isEnvironmentCompatible(env, mode, requestedProfile),
+  );
+  if (compatible.length === 0) return null;
+  if (preferredEnvId) {
+    const preferred = compatible.find((env) => env.environment_id === preferredEnvId);
+    if (preferred) return preferred;
+  }
+  return (
+    compatible.find(
+      (env) =>
+        env.status === "online" &&
+        ((targetKey && env.target_key === targetKey) ||
+          (requestedProfile && env.default_profile === requestedProfile)),
+    ) ??
+    compatible.find((env) => env.status === "online") ??
+    compatible[0] ??
+    null
+  );
+}
+
 export function resolvePreferredEnvironmentId(
   environments: readonly EnvironmentRecord[],
   mode: ScenarioMode,
   currentEnvId: string,
+  requestedProfile?: string | null,
 ): string {
-  if (currentEnvId && environments.some((env) => env.environment_id === currentEnvId)) {
-    return currentEnvId;
-  }
-  const matchingMode = environments.find((env) => env.supported_modes.includes(mode));
-  return matchingMode?.environment_id ?? environments[0]?.environment_id ?? "";
+  const matched = resolveCompatibleEnvironment(
+    environments,
+    mode,
+    requestedProfile,
+    currentEnvId,
+  );
+  return matched?.environment_id ?? "";
 }
 
 export function allowedAssertionKindsForMode(

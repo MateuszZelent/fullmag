@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -11,16 +11,22 @@ import {
   validateModeAndScope,
   validateScenarioDraftInput,
   workerTypeForMode,
+  type ActorRole,
   type AttemptArtifactRecord,
   type AttemptEvidenceRecord,
   type AttemptEventRecord,
   type AttemptTelemetrySummary,
+  type AuthoringClientId,
+  type AuthoringSessionActionRecord,
+  type AuthoringSessionRecord,
   type CertifiedAttemptResult,
   type EnvironmentRecord,
+  type GpuDeviceTelemetrySummary,
   type LabRunRecord,
   type NumericCloseAssertion,
   type PackageBundleRecord,
   type PortalStatusSnapshot,
+  type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type ReferenceArtifactRecord,
   type ResourceReservationRecord,
@@ -31,9 +37,12 @@ import {
   type ScenarioManifestV1,
   type ScenarioMode,
   type ScenarioRecord,
+  type ScenarioVersionDiffRecord,
   type ScenarioVersionRecord,
   type UiScope,
   type Verdict,
+  type VersionActivationRecord,
+  type VersionQualificationRecord,
   type WorkerArtifactUploadRequest,
   type WorkerClaimAssignment,
   type WorkerClaimRequest,
@@ -49,10 +58,13 @@ import {
   evaluateNumericClose,
   evaluateTelemetryCompleteness,
   extractNumericPayloadField,
+  profileRequiresGpu,
 } from "@testlab/verification";
 
+import { buildScenarioVersionDiff } from "./diff.js";
 import {
   ConflictError,
+  ForbiddenError,
   LeaseMismatchError,
   NotFoundError,
   ValidationError,
@@ -179,6 +191,57 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+function validatePublishedCandidateFiles(
+  manifest: ScenarioManifestV1,
+  extraFiles: Record<string, string>,
+): void {
+  const entryContent = extraFiles[manifest.entrypoint];
+  if (typeof entryContent !== "string" || entryContent.trim().length === 0) {
+    throw new ValidationError(
+      `Publikacja kandydata wymaga zawartości pliku wykonawczego '${manifest.entrypoint}'.`,
+      [
+        {
+          field: "entrypoint_source",
+          code: "MISSING_ENTRYPOINT_SOURCE",
+          message: `Brak źródła pliku '${manifest.entrypoint}' podczas publikacji.`,
+        },
+      ],
+    );
+  }
+  for (const [idx, inp] of manifest.inputs.entries()) {
+    const isFixture = inp.source === "fixture" || inp.path.startsWith("fixtures/");
+    if (!isFixture) continue;
+    const normPath = inp.path.replace(/\\/g, "/");
+    const fileKey = normPath.startsWith("fixtures/") ? normPath : `fixtures/${normPath}`;
+    const content = extraFiles[fileKey];
+    if (content === undefined) {
+      throw new ValidationError(
+        `Brak zadeklarowanego pliku wejściowego '${fileKey}' w publikowanym pakiecie.`,
+        [
+          {
+            field: `inputs[${idx}].path`,
+            code: "MISSING_FIXTURE_FILE",
+            message: `Plik '${fileKey}' nie został dołączony do pakietu.`,
+          },
+        ],
+      );
+    }
+    const actualSha = sha256Buffer(Buffer.from(content, "utf8"));
+    if (actualSha !== inp.sha256.toLowerCase()) {
+      throw new ValidationError(
+        `Niezgodność skrótu SHA-256 pliku '${fileKey}' (oczekiwano ${inp.sha256}, obliczono ${actualSha}).`,
+        [
+          {
+            field: `inputs[${idx}].sha256`,
+            code: "FIXTURE_SHA256_MISMATCH",
+            message: `Skrót SHA-256 pliku '${fileKey}' nie odpowiada manifestowi.`,
+          },
+        ],
+      );
+    }
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -233,17 +296,37 @@ export class TestLabStore {
     manifestYaml: string,
     extraFiles: Record<string, string> = {},
   ): void {
-    const dir = path.join(this.artifactsDir, "packages", packageSha256);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "scenario.yaml"), manifestYaml, "utf8");
-    for (const [relPath, content] of Object.entries(extraFiles)) {
-      const safe = sanitizeRelativePath(relPath, "package_file");
-      const target = path.resolve(dir, safe);
-      if (!target.startsWith(`${path.resolve(dir)}${path.sep}`)) {
-        throw new ValidationError(`Nieprawidłowa ścieżka pliku pakietu '${relPath}'.`);
+    const packagesRoot = path.join(this.artifactsDir, "packages");
+    mkdirSync(packagesRoot, { recursive: true });
+    const finalDir = path.join(packagesRoot, packageSha256);
+    if (existsSync(path.join(finalDir, "scenario.yaml"))) {
+      return;
+    }
+
+    const tmpDir = path.join(packagesRoot, `.tmp-${packageSha256.slice(0, 12)}-${randomUUID().slice(0, 8)}`);
+    mkdirSync(tmpDir, { recursive: true });
+    try {
+      writeFileSync(path.join(tmpDir, "scenario.yaml"), manifestYaml, "utf8");
+      for (const [relPath, content] of Object.entries(extraFiles)) {
+        const safe = sanitizeRelativePath(relPath, "package_file");
+        const target = path.resolve(tmpDir, safe);
+        if (!target.startsWith(`${path.resolve(tmpDir)}${path.sep}`)) {
+          throw new ValidationError(`Nieprawidłowa ścieżka pliku pakietu '${relPath}'.`);
+        }
+        mkdirSync(path.dirname(target), { recursive: true });
+        writeFileSync(target, content, "utf8");
       }
-      mkdirSync(path.dirname(target), { recursive: true });
-      writeFileSync(target, content, "utf8");
+      try {
+        renameSync(tmpDir, finalDir);
+      } catch (err) {
+        if (!existsSync(path.join(finalDir, "scenario.yaml"))) {
+          throw err;
+        }
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    } catch (error) {
+      rmSync(tmpDir, { recursive: true, force: true });
+      throw error;
     }
   }
 
@@ -448,13 +531,39 @@ export class TestLabStore {
       input.entrypoint_source,
       input.fixtures,
     );
+    const isCandidatePublish = input.publish_candidate === true;
+    if (isCandidatePublish) {
+      validatePublishedCandidateFiles(manifest, extraFiles);
+    }
     const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : "operator";
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-    const payloadHash = sha256Json({ manifest, author, extraFiles });
+    const sourceCommit =
+      typeof input.source_commit === "string" && input.source_commit.trim().length > 0
+        ? input.source_commit.trim()
+        : null;
+    const authoringSessionId =
+      typeof input.authoring_session_id === "string" && input.authoring_session_id.trim().length > 0
+        ? input.authoring_session_id.trim()
+        : null;
+    const clientId = input.client_id ?? null;
+    const payloadHash = sha256Json({
+      manifest,
+      author,
+      extraFiles,
+      isCandidatePublish,
+      source_commit: sourceCommit,
+      authoring_session_id: authoringSessionId,
+      client_id: clientId,
+    });
+    const initialQualStatus = isCandidatePublish ? "pending_verification" : "draft";
+    const initialScenarioStatus = isCandidatePublish ? "pending_verification" : "draft";
+
+    // Write content-addressed package atomically BEFORE committing SQLite transaction.
+    this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
 
     const createdId = this.runInTransaction(() => {
       if (key) {
@@ -491,7 +600,7 @@ export class TestLabStore {
             scenario_id, title, goal, author, mode, ui_scope, status,
             active_version_id, latest_version_id, latest_version_number,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'draft', NULL, ?, 1, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?)`,
         )
         .run(
           manifest.scenario_id,
@@ -500,6 +609,7 @@ export class TestLabStore {
           author,
           manifest.mode,
           manifest.mode === "ui" ? (manifest.ui_scope ?? null) : null,
+          initialScenarioStatus,
           versionId,
           now,
           now,
@@ -514,7 +624,7 @@ export class TestLabStore {
             assertions_json, source_commit, package_sha256, authoring_session_id,
             qualification_status, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -531,9 +641,10 @@ export class TestLabStore {
           JSON.stringify(manifest.inputs),
           JSON.stringify(manifest.steps),
           JSON.stringify(manifest.assertions),
-          input.source_commit ?? null,
+          sourceCommit,
           packageSha256,
-          input.authoring_session_id ?? null,
+          authoringSessionId,
+          initialQualStatus,
           key,
           payloadHash,
           author,
@@ -543,7 +654,6 @@ export class TestLabStore {
       return manifest.scenario_id;
     });
 
-    this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
     const detail = this.getScenario(createdId);
     if (!detail) {
       throw new Error("Failed to read newly created scenario.");
@@ -593,13 +703,39 @@ export class TestLabStore {
       input.entrypoint_source,
       input.fixtures,
     );
+    const isCandidatePublish = input.publish_candidate === true;
+    if (isCandidatePublish) {
+      validatePublishedCandidateFiles(manifest, extraFiles);
+    }
     const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : existingScenario.author;
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-    const payloadHash = sha256Json({ scenarioId, manifest, author, extraFiles });
+    const sourceCommit =
+      typeof input.source_commit === "string" && input.source_commit.trim().length > 0
+        ? input.source_commit.trim()
+        : null;
+    const authoringSessionId =
+      typeof input.authoring_session_id === "string" && input.authoring_session_id.trim().length > 0
+        ? input.authoring_session_id.trim()
+        : null;
+    const clientId = input.client_id ?? null;
+    const payloadHash = sha256Json({
+      scenarioId,
+      manifest,
+      author,
+      extraFiles,
+      isCandidatePublish,
+      source_commit: sourceCommit,
+      authoring_session_id: authoringSessionId,
+      client_id: clientId,
+    });
+    const nextQualStatus = isCandidatePublish ? "pending_verification" : "draft";
+
+    // Write content-addressed package atomically BEFORE committing SQLite transaction.
+    this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
 
     const outcome = this.runInTransaction(() => {
       if (key) {
@@ -644,7 +780,7 @@ export class TestLabStore {
             assertions_json, source_commit, package_sha256, authoring_session_id,
             qualification_status, idempotency_key, request_payload_hash,
             created_by, created_at
-          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, 'testlab/v1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           versionId,
@@ -662,19 +798,27 @@ export class TestLabStore {
           JSON.stringify(manifest.inputs),
           JSON.stringify(manifest.steps),
           JSON.stringify(manifest.assertions),
-          input.source_commit ?? null,
+          sourceCommit,
           packageSha256,
-          input.authoring_session_id ?? null,
+          authoringSessionId,
+          nextQualStatus,
           key,
           payloadHash,
           author,
           now,
         );
 
+      const nextScenarioStatus =
+        existingScenario.status === "active"
+          ? "active"
+          : isCandidatePublish
+            ? "pending_verification"
+            : existingScenario.status;
+
       this.db
         .prepare(
           `UPDATE scenarios
-             SET title = ?, goal = ?, ui_scope = ?, latest_version_id = ?,
+             SET title = ?, goal = ?, ui_scope = ?, status = ?, latest_version_id = ?,
                  latest_version_number = ?, updated_at = ?
            WHERE scenario_id = ?`,
         )
@@ -682,6 +826,7 @@ export class TestLabStore {
           manifest.title,
           manifest.goal ?? "",
           manifest.mode === "ui" ? (manifest.ui_scope ?? null) : null,
+          nextScenarioStatus,
           versionId,
           nextNumber,
           now,
@@ -691,9 +836,6 @@ export class TestLabStore {
       return { versionId, reused: false };
     });
 
-    if (!outcome.reused) {
-      this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
-    }
     const updated = this.getScenario(scenarioId);
     const version = this.getVersion(outcome.versionId);
     if (!updated || !version) {
@@ -895,7 +1037,8 @@ export class TestLabStore {
 
     this.reconcileExpiredLeases();
     return this.runInTransaction(() => {
-      this.assertValidLease(attemptId, req.worker_id, req.lease_token, req.lease_generation);
+      const now = nowIso();
+      this.assertValidLease(attemptId, req.worker_id, req.lease_token, req.lease_generation, now);
       return this.writeAttemptArtifactInternal({
         attemptId,
         relativePath: safeRel,
@@ -1090,6 +1233,9 @@ export class TestLabStore {
                 : Number(telemetryRow.gpu_peak_util_pct),
             vram_peak_bytes:
               telemetryRow.vram_peak_bytes === null ? null : Number(telemetryRow.vram_peak_bytes),
+            gpu_devices: telemetryRow.gpu_devices_json
+              ? (JSON.parse(String(telemetryRow.gpu_devices_json)) as GpuDeviceTelemetrySummary[])
+              : [],
             telemetry_jsonl_path:
               telemetryRow.telemetry_jsonl_path === null
                 ? null
@@ -1165,72 +1311,43 @@ export class TestLabStore {
   }
 
   enqueueRun(input: EnqueueRunInput): EnqueueRunResult {
-    const scenario = this.getScenario(input.scenario_id);
-    if (!scenario) {
-      throw new NotFoundError(`Nie znaleziono scenariusza '${input.scenario_id}'.`);
-    }
-
-    const pinnedVersionId =
-      input.version_id && input.version_id.trim().length > 0
-        ? input.version_id.trim()
-        : scenario.active_version_id ?? scenario.latest_version_id;
-    const version = this.getVersion(pinnedVersionId);
-    if (!version || version.scenario_id !== scenario.scenario_id) {
-      throw new NotFoundError(
-        `Wersja '${pinnedVersionId}' nie należy do scenariusza '${scenario.scenario_id}'.`,
-      );
-    }
-
-    const envs = this.listEnvironments();
-    const resolvedEnv = input.environment_id
-      ? envs.find((e) => e.environment_id === input.environment_id)
-      : envs.find(
-          (e) =>
-            e.supported_modes.includes(version.mode) &&
-            (e.target_key === version.target || e.default_profile === version.profile),
-        ) ?? envs.find((e) => e.supported_modes.includes(version.mode));
-
-    if (!resolvedEnv) {
-      throw new ValidationError("Brak zarejestrowanego środowiska dla wybranego scenariusza.", [
-        {
-          field: "environment_id",
-          code: "ENVIRONMENT_NOT_FOUND",
-          message: "Wskaż poprawne środowisko obsługujące tryb scenariusza.",
-        },
+    const scenarioId = typeof input.scenario_id === "string" ? input.scenario_id.trim() : "";
+    if (!scenarioId) {
+      throw new ValidationError("Pole scenario_id jest wymagane.", [
+        { field: "scenario_id", code: "INVALID_SCENARIO_ID", message: "Podaj scenario_id." },
       ]);
     }
 
-    if (!resolvedEnv.supported_modes.includes(version.mode)) {
-      throw new ValidationError(
-        `Środowisko '${resolvedEnv.environment_id}' nie obsługuje trybu '${version.mode}'.`,
-        [
-          {
-            field: "environment_id",
-            code: "ENVIRONMENT_MODE_MISMATCH",
-            message: `Środowisko '${resolvedEnv.environment_id}' obsługuje tryby: ${resolvedEnv.supported_modes.join(", ")}.`,
-          },
-        ],
-      );
-    }
-
-    const requestedProfile =
-      input.requested_profile && input.requested_profile.trim().length > 0
+    const rawVersionId =
+      typeof input.version_id === "string" && input.version_id.trim().length > 0
+        ? input.version_id.trim()
+        : null;
+    const rawEnvironmentId =
+      typeof input.environment_id === "string" && input.environment_id.trim().length > 0
+        ? input.environment_id.trim()
+        : null;
+    const rawRequestedProfile =
+      typeof input.requested_profile === "string" && input.requested_profile.trim().length > 0
         ? input.requested_profile.trim()
-        : version.profile;
+        : null;
     const triggerSource: RunTriggerSource = input.trigger_source ?? "portal";
     const requestedBy =
-      input.requested_by && input.requested_by.trim().length > 0
+      typeof input.requested_by === "string" && input.requested_by.trim().length > 0
         ? input.requested_by.trim()
         : "operator";
     const key =
-      input.idempotency_key && input.idempotency_key.trim().length > 0
+      typeof input.idempotency_key === "string" && input.idempotency_key.trim().length > 0
         ? input.idempotency_key.trim()
         : null;
+
+    // Hash the normalized raw request BEFORE resolving mutable defaults (active/latest version, default env).
     const payloadHash = sha256Json({
-      scenario_id: scenario.scenario_id,
-      version_id: version.version_id,
-      environment_id: resolvedEnv.environment_id,
-      requested_profile: requestedProfile,
+      scenario_id: scenarioId,
+      version_id: rawVersionId,
+      environment_id: rawEnvironmentId,
+      requested_profile: rawRequestedProfile,
+      trigger_source: triggerSource,
+      requested_by: requestedBy,
     });
 
     const outcome = this.runInTransaction(() => {
@@ -1248,6 +1365,104 @@ export class TestLabStore {
           return { labRunId: existing.lab_run_id, reused: true };
         }
       }
+
+      const scenario = this.getScenario(scenarioId);
+      if (!scenario) {
+        throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+      }
+
+      const pinnedVersionId =
+        rawVersionId ?? scenario.active_version_id ?? scenario.latest_version_id;
+      const version = this.getVersion(pinnedVersionId);
+      if (!version || version.scenario_id !== scenario.scenario_id) {
+        throw new NotFoundError(
+          `Wersja '${pinnedVersionId}' nie należy do scenariusza '${scenario.scenario_id}'.`,
+        );
+      }
+
+      const requestedProfile = rawRequestedProfile ?? version.profile;
+      const needsGpu = profileRequiresGpu(requestedProfile);
+      const envs = this.listEnvironments();
+
+      const envSatisfiesCapabilities = (env: EnvironmentRecord): boolean => {
+        if (!env.supported_modes.includes(version.mode)) return false;
+        if (needsGpu) {
+          return env.hardware_profile.gpu_available === true && env.capabilities.includes("gpu");
+        }
+        return true;
+      };
+
+      let resolvedEnv: EnvironmentRecord | undefined;
+      if (rawEnvironmentId) {
+        resolvedEnv = envs.find((e) => e.environment_id === rawEnvironmentId);
+        if (!resolvedEnv) {
+          throw new ValidationError("Brak zarejestrowanego środowiska dla wybranego scenariusza.", [
+            {
+              field: "environment_id",
+              code: "ENVIRONMENT_NOT_FOUND",
+              message: `Środowisko '${rawEnvironmentId}' nie istnieje.`,
+            },
+          ]);
+        }
+        if (!resolvedEnv.supported_modes.includes(version.mode)) {
+          throw new ValidationError(
+            `Środowisko '${resolvedEnv.environment_id}' nie obsługuje trybu '${version.mode}'.`,
+            [
+              {
+                field: "environment_id",
+                code: "ENVIRONMENT_MODE_MISMATCH",
+                message: `Środowisko '${resolvedEnv.environment_id}' obsługuje tryby: ${resolvedEnv.supported_modes.join(", ")}.`,
+              },
+            ],
+          );
+        }
+        if (needsGpu && !envSatisfiesCapabilities(resolvedEnv)) {
+          throw new ValidationError(
+            `Profil GPU '${requestedProfile}' nie może zostać przypisany do środowiska CPU '${resolvedEnv.environment_id}' (brak cichego fallbacku CPU).`,
+            [
+              {
+                field: "environment_id",
+                code: "ENVIRONMENT_CAPABILITY_MISMATCH",
+                message: `Środowisko '${resolvedEnv.environment_id}' nie udostępnia wymaganego zasobu GPU.`,
+              },
+            ],
+          );
+        }
+      } else {
+        const compatible = envs.filter(envSatisfiesCapabilities);
+        resolvedEnv =
+          compatible.find(
+            (e) =>
+              e.status === "online" &&
+              (e.target_key === version.target || e.default_profile === requestedProfile),
+          ) ??
+          compatible.find((e) => e.status === "online") ??
+          compatible[0];
+
+        if (!resolvedEnv) {
+          throw new ValidationError(
+            needsGpu
+              ? `Brak środowiska z obsługą GPU dla profilu '${requestedProfile}' (brak cichego fallbacku CPU).`
+              : "Brak zarejestrowanego środowiska dla wybranego scenariusza.",
+            [
+              {
+                field: "environment_id",
+                code: needsGpu ? "ENVIRONMENT_CAPABILITY_MISMATCH" : "ENVIRONMENT_NOT_FOUND",
+                message: needsGpu
+                  ? `Żadne środowisko nie spełnia wymagań profilu GPU '${requestedProfile}'.`
+                  : "Wskaż poprawne środowisko obsługujące tryb scenariusza.",
+              },
+            ],
+          );
+        }
+      }
+
+      const initialWaitReason =
+        resolvedEnv.status !== "online"
+          ? `Środowisko ${resolvedEnv.environment_id} jest niedostępne (${resolvedEnv.status})`
+          : needsGpu
+            ? `Oczekuje na dostępnego wykonawcę z obsługą GPU (${requestedProfile})`
+            : "Oczekuje na dostępnego wykonawcę";
 
       const now = nowIso();
       const labRunId = `run_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1283,7 +1498,7 @@ export class TestLabStore {
             attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
             mode, ui_scope, environment_id, requested_profile,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'queued', 'Oczekuje na dostępnego wykonawcę', 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1294,6 +1509,7 @@ export class TestLabStore {
           version.ui_scope,
           resolvedEnv.environment_id,
           requestedProfile,
+          initialWaitReason,
           now,
           now,
           now,
@@ -1312,6 +1528,7 @@ export class TestLabStore {
           mode: version.mode,
           ui_scope: version.ui_scope,
           environment_id: resolvedEnv.environment_id,
+          requested_profile: requestedProfile,
           required_resources: requiredResourcesForExecution(version.mode, version.ui_scope),
         },
       });
@@ -1507,18 +1724,23 @@ export class TestLabStore {
 
     this.runInTransaction(() => {
       const existing = this.db
-        .prepare("SELECT worker_id FROM workers WHERE worker_id = ?")
-        .get(workerId);
+        .prepare("SELECT worker_id, worker_type FROM workers WHERE worker_id = ?")
+        .get(workerId) as { worker_id: string; worker_type: string } | undefined;
       if (existing) {
+        if (existing.worker_type !== input.worker_type) {
+          throw new ConflictError(
+            `Wykonawca '${workerId}' jest już zarejestrowany jako '${existing.worker_type}' i nie może zmienić typu na '${input.worker_type}'.`,
+            "WORKER_TYPE_IMMUTABLE",
+          );
+        }
         this.db
           .prepare(
             `UPDATE workers
-                SET worker_type = ?, supported_modes_json = ?, capabilities_json = ?,
+                SET supported_modes_json = ?, capabilities_json = ?,
                     environment_ids_json = ?, status = 'online', last_heartbeat_at = ?
               WHERE worker_id = ?`,
           )
           .run(
-            input.worker_type,
             JSON.stringify(modes),
             JSON.stringify(capabilities),
             JSON.stringify(environmentIds),
@@ -1653,22 +1875,75 @@ export class TestLabStore {
     const allowedModes = this.validateWorkerModes(request.worker_type, request.supported_modes);
     const allowedMode = allowedModes[0]!;
     const leaseTtlS = parseLeaseTtlSeconds(request.lease_ttl_s);
-    const restrictedEnvs =
-      Array.isArray(request.environment_ids) && request.environment_ids.length > 0
-        ? new Set(request.environment_ids.map(String))
-        : null;
-
-    this.registerWorker({
-      worker_id: workerId,
-      worker_type: request.worker_type,
-      supported_modes: allowedModes,
-      capabilities: request.capabilities,
-      environment_ids: request.environment_ids,
-    });
 
     return this.runInTransaction(() => {
       const now = nowIso();
       this.transitionExpiredLeasesToReconciling(now);
+
+      // Preserve previously registered worker type & environment restrictions instead of silently overwriting them.
+      const existingWorker = this.db
+        .prepare("SELECT * FROM workers WHERE worker_id = ?")
+        .get(workerId) as Record<string, unknown> | undefined;
+
+      let effectiveCapabilities: string[];
+      let restrictedEnvs: Set<string> | null = null;
+
+      if (existingWorker) {
+        if (String(existingWorker.worker_type) !== request.worker_type) {
+          throw new ConflictError(
+            `Wykonawca '${workerId}' jest zarejestrowany jako '${String(existingWorker.worker_type)}', nie '${request.worker_type}'.`,
+            "WORKER_TYPE_MISMATCH",
+          );
+        }
+        const registeredCaps = JSON.parse(String(existingWorker.capabilities_json)) as string[];
+        const registeredEnvs = JSON.parse(String(existingWorker.environment_ids_json)) as string[];
+        effectiveCapabilities =
+          Array.isArray(request.capabilities) && request.capabilities.length > 0
+            ? request.capabilities.map(String)
+            : registeredCaps;
+
+        const reqEnvs =
+          Array.isArray(request.environment_ids) && request.environment_ids.length > 0
+            ? request.environment_ids.map(String)
+            : null;
+        if (registeredEnvs.length > 0 && reqEnvs) {
+          restrictedEnvs = new Set(reqEnvs.filter((id) => registeredEnvs.includes(id)));
+        } else if (registeredEnvs.length > 0) {
+          restrictedEnvs = new Set(registeredEnvs);
+        } else if (reqEnvs) {
+          restrictedEnvs = new Set(reqEnvs);
+        }
+
+        this.db
+          .prepare("UPDATE workers SET last_heartbeat_at = ? WHERE worker_id = ?")
+          .run(now, workerId);
+      } else {
+        effectiveCapabilities = Array.isArray(request.capabilities)
+          ? request.capabilities.map(String)
+          : [];
+        const initialEnvs = Array.isArray(request.environment_ids)
+          ? request.environment_ids.map(String)
+          : [];
+        if (initialEnvs.length > 0) {
+          restrictedEnvs = new Set(initialEnvs);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO workers (
+              worker_id, worker_type, supported_modes_json, capabilities_json,
+              environment_ids_json, status, last_heartbeat_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'online', ?, ?)`,
+          )
+          .run(
+            workerId,
+            request.worker_type,
+            JSON.stringify(allowedModes),
+            JSON.stringify(effectiveCapabilities),
+            JSON.stringify(initialEnvs),
+            now,
+            now,
+          );
+      }
 
       const candidates = this.db
         .prepare(
@@ -1691,6 +1966,42 @@ export class TestLabStore {
           continue;
         }
 
+        const environment = this.getEnvironment(envId);
+        if (!environment || environment.status === "offline") {
+          this.db
+            .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+            .run(`Środowisko ${envId} jest niedostępne (offline)`, now, attemptId);
+          continue;
+        }
+
+        const requestedProfile = String(candidate.requested_profile);
+        if (profileRequiresGpu(requestedProfile)) {
+          if (!environment.hardware_profile.gpu_available || !environment.capabilities.includes("gpu")) {
+            this.db
+              .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+              .run(
+                `Środowisko ${envId} nie spełnia wymagania GPU dla profilu ${requestedProfile}`,
+                now,
+                attemptId,
+              );
+            continue;
+          }
+          const workerHasGpu =
+            effectiveCapabilities.length === 0 ||
+            effectiveCapabilities.includes("gpu") ||
+            effectiveCapabilities.includes("nvidia-telemetry");
+          if (!workerHasGpu) {
+            this.db
+              .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+              .run(
+                `Oczekuje na wykonawcę z obsługą GPU (${requestedProfile}) w środowisku ${envId}`,
+                now,
+                attemptId,
+              );
+            continue;
+          }
+        }
+
         const requiredResources = requiredResourcesForExecution(mode, uiScope);
         let blockedResource: string | null = null;
         for (const resourceKind of requiredResources) {
@@ -1710,6 +2021,29 @@ export class TestLabStore {
             blockedResource = `${resourceKind} (zajęty przez próbę ${busy.attempt_id}, stan ${busy.status})`;
             break;
           }
+
+          // Also respect active authoring/demonstration sessions reserving the same environment & resource.
+          const activeSession = this.db
+            .prepare(
+              `SELECT session_id, mode, ui_scope
+                 FROM authoring_sessions
+                WHERE environment_id = ?
+                  AND status = 'active'
+                  AND expires_at > ?
+                LIMIT 1`,
+            )
+            .get(envId, now) as
+            | { session_id: string; mode: ScenarioMode; ui_scope: UiScope | null }
+            | undefined;
+          if (
+            activeSession &&
+            requiredResourcesForExecution(activeSession.mode, activeSession.ui_scope).includes(
+              resourceKind,
+            )
+          ) {
+            blockedResource = `${resourceKind} (zajęty przez sesję demonstracji ${activeSession.session_id})`;
+            break;
+          }
         }
 
         if (blockedResource) {
@@ -1720,8 +2054,7 @@ export class TestLabStore {
         }
 
         const version = this.getVersion(String(candidate.version_id));
-        const environment = this.getEnvironment(envId);
-        if (!version || !environment) {
+        if (!version) {
           continue;
         }
 
@@ -1817,6 +2150,7 @@ export class TestLabStore {
     workerId: string,
     leaseToken: string,
     leaseGeneration: number,
+    now: string,
   ): Record<string, unknown> {
     const attempt = this.db
       .prepare("SELECT * FROM run_attempts WHERE attempt_id = ?")
@@ -1828,6 +2162,12 @@ export class TestLabStore {
     if (status !== "claimed" && status !== "running") {
       throw new LeaseMismatchError(
         `Próba '${attemptId}' nie ma aktywnej dzierżawy (bieżący stan: '${status}').`,
+      );
+    }
+    // Check lease expiry INSIDE the write transaction to avoid race windows between check and lock.
+    if (attempt.lease_expires_at !== null && String(attempt.lease_expires_at) < now) {
+      throw new LeaseMismatchError(
+        `Dzierżawa próby '${attemptId}' wygasła (${String(attempt.lease_expires_at)} < ${now}).`,
       );
     }
     if (
@@ -1858,13 +2198,14 @@ export class TestLabStore {
     this.reconcileExpiredLeases();
 
     const labRunId = this.runInTransaction(() => {
+      const now = nowIso();
       const attempt = this.assertValidLease(
         attemptId,
         req.worker_id,
         req.lease_token,
         req.lease_generation,
+        now,
       );
-      const now = nowIso();
       const nextExpiry = addSecondsIso(leaseTtlS);
       const nextStatus =
         req.status ?? (attempt.status === "claimed" ? "running" : String(attempt.status));
@@ -1921,11 +2262,13 @@ export class TestLabStore {
     this.reconcileExpiredLeases();
 
     return this.runInTransaction(() => {
+      const now = nowIso();
       const attempt = this.assertValidLease(
         attemptId,
         req.worker_id,
         req.lease_token,
         req.lease_generation,
+        now,
       );
       const labRunId = String(attempt.lab_run_id);
       const created: AttemptEventRecord[] = [];
@@ -1969,13 +2312,14 @@ export class TestLabStore {
     this.reconcileExpiredLeases();
 
     const labRunId = this.runInTransaction(() => {
+      const now = nowIso();
       const attempt = this.assertValidLease(
         attemptId,
         req.worker_id,
         req.lease_token,
         req.lease_generation,
+        now,
       );
-      const now = nowIso();
       const version = this.getVersion(String(attempt.version_id));
       const targetExecutionId =
         req.target_execution_id !== undefined
@@ -2168,17 +2512,13 @@ export class TestLabStore {
         };
       };
 
-      const verifyModeActive = req.verify_artifacts === true || uploadedArtifacts.length > 0;
-
       if (version) {
         const handledIds = new Set<string>();
         for (const assertion of version.manifest.assertions) {
           if (assertion.kind === "numeric.close") {
-            const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
-            const shouldVerify =
-              verifyModeActive || Boolean(assertion.reference.sha256) || !workerEv;
-            if (shouldVerify && req.status === "completed") {
+            if (req.status === "completed") {
               handledIds.add(assertion.assertion_id);
+              // Unconditionally verify numeric.close against uploaded attempt artifacts and approved reference_artifacts.
               const res = evaluateNumericAssertionFromArtifacts(assertion);
               if (res.evidence) {
                 finalEvidenceItems.push(res.evidence);
@@ -2188,47 +2528,194 @@ export class TestLabStore {
               }
               continue;
             }
-          } else if (assertion.kind === "solver.completed" && verifyModeActive && req.status === "completed") {
+          } else if (assertion.kind === "solver.completed" && req.status === "completed") {
             handledIds.add(assertion.assertion_id);
             const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
             const hasExecId = Boolean(targetExecutionId && targetExecutionId.trim().length > 0);
-            const solverDone = req.solver_completed === true || workerEv?.passed === true;
-            const resolvedProf = req.resolved_profile ?? String(attempt.requested_profile);
-            const profileMatches =
-              !assertion.expected_profile || resolvedProf === assertion.expected_profile;
+            const requestedProf = String(attempt.requested_profile);
+            const resolvedProf = req.resolved_profile?.trim() ?? "";
+
+            if (
+              workerEv &&
+              workerEv.target_execution_id &&
+              targetExecutionId &&
+              workerEv.target_execution_id !== targetExecutionId
+            ) {
+              portalIncompleteReasons.push(
+                `TARGET_EXECUTION_MISMATCH:${assertion.assertion_id}`,
+              );
+              continue;
+            }
 
             if (!hasExecId) {
               portalIncompleteReasons.push(`MISSING_TARGET_EXECUTION_ID:${assertion.assertion_id}`);
-            } else {
-              finalEvidenceItems.push({
-                assertion_id: assertion.assertion_id,
-                producer_id: "portal-verifier",
-                target_execution_id: targetExecutionId,
-                kind: "solver.completed",
-                artifact_path: workerEv?.artifact_path ?? null,
-                artifact_sha256: workerEv?.artifact_sha256 ?? null,
-                reference_id: null,
-                expected: {
-                  completed: true,
-                  ...(assertion.expected_profile ? { profile: assertion.expected_profile } : {}),
-                },
-                observed: {
-                  completed: solverDone,
-                  profile: resolvedProf,
-                  exit_code: req.solver_exit_code ?? null,
-                  target_execution_id: targetExecutionId,
-                },
-                deviation: profileMatches
-                  ? null
-                  : {
-                      reason: "PROFILE_MISMATCH",
-                      expected_profile: assertion.expected_profile,
-                      resolved_profile: resolvedProf,
-                    },
-                passed: solverDone && profileMatches,
-                observed_at: now,
-              });
+              continue;
             }
+
+            if (!resolvedProf) {
+              portalIncompleteReasons.push(`MISSING_RESOLVED_PROFILE:${assertion.assertion_id}`);
+              continue;
+            }
+
+            const workerSolverProof =
+              workerEv !== undefined &&
+              workerEv.kind === "solver.completed" &&
+              typeof workerEv.producer_id === "string" &&
+              workerEv.producer_id.trim().length > 0 &&
+              workerEv.passed === true;
+            const solverDone = req.solver_completed === true || workerSolverProof;
+            if (req.solver_completed === undefined && !workerEv) {
+              portalIncompleteReasons.push(`MISSING_SOLVER_COMPLETION_PROOF:${assertion.assertion_id}`);
+              continue;
+            }
+
+            const expectedProfileMatches =
+              !assertion.expected_profile || resolvedProf === assertion.expected_profile;
+            const gpuFallbackBlocked =
+              !profileRequiresGpu(requestedProf) || profileRequiresGpu(resolvedProf);
+            const profileMatches = expectedProfileMatches && gpuFallbackBlocked;
+
+            finalEvidenceItems.push({
+              assertion_id: assertion.assertion_id,
+              producer_id: "portal-verifier",
+              target_execution_id: targetExecutionId,
+              kind: "solver.completed",
+              artifact_path: workerEv?.artifact_path ?? null,
+              artifact_sha256: workerEv?.artifact_sha256 ?? null,
+              reference_id: null,
+              expected: {
+                completed: true,
+                ...(assertion.expected_profile ? { profile: assertion.expected_profile } : {}),
+                ...(profileRequiresGpu(requestedProf) ? { requires_gpu: true } : {}),
+              },
+              observed: {
+                completed: solverDone,
+                profile: resolvedProf,
+                exit_code: req.solver_exit_code ?? null,
+                target_execution_id: targetExecutionId,
+              },
+              deviation: profileMatches
+                ? solverDone
+                  ? null
+                  : { reason: "SOLVER_NOT_COMPLETED" }
+                : {
+                    reason: !gpuFallbackBlocked ? "GPU_FALLBACK_FORBIDDEN" : "PROFILE_MISMATCH",
+                    expected_profile: assertion.expected_profile ?? requestedProf,
+                    resolved_profile: resolvedProf,
+                  },
+              passed: solverDone && profileMatches,
+              observed_at: now,
+            });
+            continue;
+          } else if (
+            (assertion.kind === "ui.visible" ||
+              assertion.kind === "ui.text" ||
+              assertion.kind === "ui.value") &&
+            req.status === "completed"
+          ) {
+            const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
+            if (!workerEv) {
+              continue;
+            }
+            handledIds.add(assertion.assertion_id);
+
+            const producerId =
+              typeof workerEv.producer_id === "string" ? workerEv.producer_id.trim() : "";
+            if (!producerId) {
+              portalIncompleteReasons.push(`MISSING_EVIDENCE_PRODUCER:${assertion.assertion_id}`);
+              continue;
+            }
+
+            if (
+              workerEv.target_execution_id &&
+              targetExecutionId &&
+              workerEv.target_execution_id !== targetExecutionId
+            ) {
+              portalIncompleteReasons.push(
+                `TARGET_EXECUTION_MISMATCH:${assertion.assertion_id}`,
+              );
+              continue;
+            }
+
+            if (workerEv.artifact_path) {
+              const linkedArt = findAttemptArtifact(workerEv.artifact_path);
+              if (!linkedArt) {
+                portalIncompleteReasons.push(
+                  `MISSING_EVIDENCE_ARTIFACT:${assertion.assertion_id}:${workerEv.artifact_path}`,
+                );
+                continue;
+              }
+              if (workerEv.artifact_sha256 && linkedArt.sha256 !== workerEv.artifact_sha256) {
+                portalIncompleteReasons.push(
+                  `EVIDENCE_ARTIFACT_SHA_MISMATCH:${assertion.assertion_id}`,
+                );
+                continue;
+              }
+            }
+
+            if (workerEv.kind !== assertion.kind) {
+              finalEvidenceItems.push({
+                ...workerEv,
+                producer_id: producerId,
+                expected: assertion.expected,
+                deviation: {
+                  reason: "ASSERTION_KIND_MISMATCH",
+                  expected_kind: assertion.kind,
+                  observed_kind: workerEv.kind,
+                },
+                passed: false,
+              });
+              continue;
+            }
+
+            let observedValid = false;
+            let matchesExpected = false;
+            if (assertion.kind === "ui.visible") {
+              if (typeof workerEv.observed === "boolean") {
+                observedValid = true;
+                matchesExpected = workerEv.observed === assertion.expected;
+              }
+            } else if (assertion.kind === "ui.text") {
+              if (typeof workerEv.observed === "string") {
+                observedValid = true;
+                matchesExpected = workerEv.observed.includes(assertion.expected);
+              }
+            } else if (assertion.kind === "ui.value") {
+              if (
+                typeof workerEv.observed === "string" ||
+                (typeof workerEv.observed === "number" && Number.isFinite(workerEv.observed))
+              ) {
+                observedValid = true;
+                if (typeof assertion.expected === "number") {
+                  matchesExpected =
+                    typeof workerEv.observed === "number"
+                      ? workerEv.observed === assertion.expected
+                      : workerEv.observed === String(assertion.expected);
+                } else {
+                  matchesExpected = String(workerEv.observed) === assertion.expected;
+                }
+              }
+            }
+
+            if (!observedValid) {
+              portalIncompleteReasons.push(`INVALID_OBSERVED_VALUE:${assertion.assertion_id}`);
+              continue;
+            }
+
+            const verifiedPassed = matchesExpected && workerEv.passed === true;
+            finalEvidenceItems.push({
+              ...workerEv,
+              producer_id: producerId,
+              expected: assertion.expected,
+              deviation: verifiedPassed
+                ? null
+                : (workerEv.deviation ?? {
+                    reason: "OBSERVED_VALUE_MISMATCH",
+                    expected: assertion.expected,
+                    observed: workerEv.observed,
+                  }),
+              passed: verifiedPassed,
+            });
             continue;
           }
 
@@ -2306,23 +2793,44 @@ export class TestLabStore {
       let telemetryComplete: boolean | null = null;
       let persistedTelemetry: AttemptTelemetrySummary | null = null;
 
-      if (req.telemetry || (req.verify_artifacts === true && requiresSolver && req.status === "completed")) {
-        const requestedProfileForTelemetry =
-          req.telemetry?.requested_profile ?? String(attempt.requested_profile);
+      if (req.telemetry || (requiresSolver && req.status === "completed")) {
+        const requestedProfileForTelemetry = String(attempt.requested_profile);
         const completeness = evaluateTelemetryCompleteness(
           requestedProfileForTelemetry,
           req.telemetry ?? null,
-          req.solver_duration_ms ?? (attempt.solver_duration_ms === null ? null : Number(attempt.solver_duration_ms)),
+          req.solver_duration_ms ??
+            (attempt.solver_duration_ms === null ? null : Number(attempt.solver_duration_ms)),
         );
-        telemetryComplete = completeness.complete;
+        let computedComplete = completeness.complete;
         const t = req.telemetry;
+
+        if (
+          t?.target_execution_id &&
+          targetExecutionId &&
+          t.target_execution_id !== targetExecutionId
+        ) {
+          computedComplete = false;
+          portalIncompleteReasons.push("TELEMETRY_EXECUTION_MISMATCH");
+        }
+        if (t?.telemetry_jsonl_path && t.telemetry_jsonl_sha256) {
+          const uploadedTel = findAttemptArtifact(t.telemetry_jsonl_path);
+          if (uploadedTel && uploadedTel.sha256 !== t.telemetry_jsonl_sha256) {
+            computedComplete = false;
+            portalIncompleteReasons.push("TELEMETRY_JSONL_SHA_MISMATCH");
+          }
+        }
+
+        telemetryComplete = computedComplete;
+        const gpuDevices: readonly GpuDeviceTelemetrySummary[] = Array.isArray(t?.gpu_devices)
+          ? t.gpu_devices
+          : [];
         const telemetrySummary: AttemptTelemetrySummary = {
           attempt_id: attemptId,
           target_execution_id: t?.target_execution_id ?? targetExecutionId,
           requested_profile: requestedProfileForTelemetry,
           resolved_profile: t?.resolved_profile ?? req.resolved_profile ?? null,
           telemetry_profile_version: t?.telemetry_profile_version ?? completeness.profile.version,
-          telemetry_complete: completeness.complete,
+          telemetry_complete: computedComplete,
           missing_required_metrics: completeness.missingRequiredMetrics,
           cpu_time_s: t?.cpu_time_s ?? null,
           cpu_avg_pct: t?.cpu_avg_pct ?? null,
@@ -2333,6 +2841,7 @@ export class TestLabStore {
           gpu_avg_util_pct: t?.gpu_avg_util_pct ?? null,
           gpu_peak_util_pct: t?.gpu_peak_util_pct ?? null,
           vram_peak_bytes: t?.vram_peak_bytes ?? null,
+          gpu_devices: gpuDevices,
           telemetry_jsonl_path: t?.telemetry_jsonl_path ?? null,
           telemetry_jsonl_sha256: t?.telemetry_jsonl_sha256 ?? null,
           recorded_at: now,
@@ -2346,8 +2855,8 @@ export class TestLabStore {
               telemetry_profile_version, telemetry_complete, missing_required_metrics_json,
               cpu_time_s, cpu_avg_pct, cpu_peak_pct, ram_peak_bytes,
               gpu_device_id, gpu_driver_version, gpu_avg_util_pct, gpu_peak_util_pct,
-              vram_peak_bytes, telemetry_jsonl_path, telemetry_jsonl_sha256, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              vram_peak_bytes, gpu_devices_json, telemetry_jsonl_path, telemetry_jsonl_sha256, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             telemetrySummary.attempt_id,
@@ -2366,6 +2875,7 @@ export class TestLabStore {
             telemetrySummary.gpu_avg_util_pct,
             telemetrySummary.gpu_peak_util_pct,
             telemetrySummary.vram_peak_bytes,
+            JSON.stringify(gpuDevices),
             telemetrySummary.telemetry_jsonl_path,
             telemetrySummary.telemetry_jsonl_sha256,
             telemetrySummary.recorded_at,
@@ -2391,8 +2901,8 @@ export class TestLabStore {
           telemetryComplete,
         });
         evaluationReasons = Array.from(new Set([...portalIncompleteReasons, ...evaluation.reasons]));
-        if (req.status === "failed" && evaluation.verdict === "passed") {
-          finalVerdict = "failed";
+        if (req.status === "failed") {
+          finalVerdict = req.verdict === "incomplete" ? "incomplete" : "failed";
         } else if (
           (req.verdict === "failed" || req.verdict === "incomplete") &&
           evaluation.verdict === "passed"
@@ -2484,11 +2994,29 @@ export class TestLabStore {
         producer: "portal",
       });
 
+      // If a submitted target job ends with timed_out or infra_error WITHOUT confirmed stop,
+      // keep the resource held in `held_reconciling` and fence off the old worker until reconciled.
+      const needsReconciliation =
+        (finalVerdict === "timed_out" || finalVerdict === "infra_error") &&
+        Boolean(targetExecutionId && targetExecutionId.trim().length > 0) &&
+        req.target_confirmed_stopped !== true;
+
+      const nextAttemptStatus = needsReconciliation ? "reconciling" : req.status;
+      const nextWaitReason = needsReconciliation
+        ? `Wymagane uzgodnienie stanu zadania ${targetExecutionId} na celu po werdykcie ${finalVerdict}`
+        : null;
+      const fencedGeneration = needsReconciliation
+        ? Number(attempt.lease_generation) + 1
+        : Number(attempt.lease_generation);
+
       this.db
         .prepare(
           `UPDATE run_attempts
               SET status = ?,
                   verdict = ?,
+                  wait_reason = ?,
+                  lease_token = NULL,
+                  lease_generation = ?,
                   resolved_profile = COALESCE(?, resolved_profile),
                   target_software_version = COALESCE(?, target_software_version),
                   target_execution_id = ?,
@@ -2499,19 +3027,25 @@ export class TestLabStore {
             WHERE attempt_id = ?`,
         )
         .run(
-          req.status,
+          nextAttemptStatus,
           finalVerdict,
+          nextWaitReason,
+          fencedGeneration,
           req.resolved_profile ?? null,
           req.target_software_version ?? null,
           targetExecutionId,
           req.solver_duration_ms ?? null,
           finalResultText,
-          now,
+          needsReconciliation ? null : now,
           now,
           attemptId,
         );
 
-      const nextRunStatus = req.status === "cancelled" ? "cancelled" : "completed";
+      const nextRunStatus = needsReconciliation
+        ? "reconciling"
+        : req.status === "cancelled"
+          ? "cancelled"
+          : "completed";
       this.db
         .prepare(
           `UPDATE lab_runs
@@ -2520,13 +3054,23 @@ export class TestLabStore {
         )
         .run(nextRunStatus, finalVerdict, now, String(attempt.lab_run_id));
 
-      this.db
-        .prepare(
-          `UPDATE resource_reservations
-              SET status = 'released', released_at = ?
-            WHERE attempt_id = ? AND status IN ('active', 'held_reconciling')`,
-        )
-        .run(now, attemptId);
+      if (needsReconciliation) {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'held_reconciling'
+              WHERE attempt_id = ? AND status = 'active'`,
+          )
+          .run(attemptId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'released', released_at = ?
+              WHERE attempt_id = ? AND status IN ('active', 'held_reconciling')`,
+          )
+          .run(now, attemptId);
+      }
 
       this.db
         .prepare("UPDATE workers SET status = 'online', last_heartbeat_at = ? WHERE worker_id = ?")
@@ -2537,17 +3081,24 @@ export class TestLabStore {
         attempt_id: attemptId,
         level: finalVerdict === "passed" ? "info" : "warn",
         source: "verifier",
-        event_type: "attempt.completed",
+        event_type: needsReconciliation ? "attempt.reconciling_required" : "attempt.completed",
         message:
           req.message ??
-          `Zakończono próbę ${attemptId} ze statusem ${req.status} i werdyktem ${finalVerdict}.`,
+          (needsReconciliation
+            ? `Próba ${attemptId} (${finalVerdict}) wstrzymała zasób w stanie held_reconciling do potwierdzenia zatrzymania ${targetExecutionId}.`
+            : `Zakończono próbę ${attemptId} ze statusem ${req.status} i werdyktem ${finalVerdict}.`),
         payload: {
-          status: req.status,
+          status: nextAttemptStatus,
           verdict: finalVerdict,
           target_execution_id: targetExecutionId,
+          needs_reconciliation: needsReconciliation,
           verification_reasons: evaluationReasons,
         },
       });
+
+      if (!needsReconciliation) {
+        this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
+      }
 
       return String(attempt.lab_run_id);
     });
@@ -2555,6 +3106,894 @@ export class TestLabStore {
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
     return run;
+  }
+
+  reconcileAttempt(attemptId: string, input: ReconcileAttemptInput): LabRunRecord {
+    const allowedStates = new Set(["stopped", "completed", "failed", "not_started"]);
+    if (!allowedStates.has(input.confirmed_target_state)) {
+      throw new ValidationError(
+        "confirmed_target_state musi mieć wartość 'stopped', 'completed', 'failed' albo 'not_started'.",
+        [
+          {
+            field: "confirmed_target_state",
+            code: "INVALID_CONFIRMED_TARGET_STATE",
+            message: "Dozwolone stany potwierdzenia na celu: stopped, completed, failed, not_started.",
+          },
+        ],
+      );
+    }
+
+    const actorRole: ActorRole = input.actor_role ?? "operator";
+    if (actorRole !== "operator" && actorRole !== "activator" && actorRole !== "admin") {
+      throw new ForbiddenError(
+        `Rola '${actorRole}' nie ma uprawnień do uzgadniania i zwalniania rezerwacji zasobu.`,
+      );
+    }
+    const actor =
+      typeof input.actor === "string" && input.actor.trim().length > 0
+        ? input.actor.trim()
+        : "operator";
+
+    const labRunId = this.runInTransaction(() => {
+      const now = nowIso();
+      this.transitionExpiredLeasesToReconciling(now);
+
+      const attempt = this.db
+        .prepare("SELECT * FROM run_attempts WHERE attempt_id = ?")
+        .get(attemptId) as Record<string, unknown> | undefined;
+      if (!attempt) {
+        throw new NotFoundError(`Nie znaleziono próby '${attemptId}'.`);
+      }
+      if (String(attempt.status) !== "reconciling") {
+        throw new ConflictError(
+          `Próba '${attemptId}' nie znajduje się w stanie uzgadniania (bieżący stan: '${String(attempt.status)}').`,
+          "ATTEMPT_NOT_RECONCILING",
+        );
+      }
+
+      const prevGen = Number(attempt.lease_generation);
+      const fencedGen = prevGen + 1;
+      const existingVerdict = attempt.verdict === null ? null : (attempt.verdict as Verdict);
+      const finalVerdict: Verdict =
+        existingVerdict === "timed_out" || existingVerdict === "infra_error"
+          ? existingVerdict
+          : "incomplete";
+      const targetExecId =
+        input.target_execution_id !== undefined
+          ? input.target_execution_id
+          : attempt.target_execution_id === null
+            ? null
+            : String(attempt.target_execution_id);
+
+      this.db
+        .prepare(
+          `UPDATE run_attempts
+              SET status = 'failed',
+                  verdict = ?,
+                  wait_reason = NULL,
+                  lease_token = NULL,
+                  lease_generation = ?,
+                  target_execution_id = ?,
+                  finished_at = COALESCE(finished_at, ?),
+                  updated_at = ?
+            WHERE attempt_id = ?`,
+        )
+        .run(finalVerdict, fencedGen, targetExecId, now, now, attemptId);
+
+      this.db
+        .prepare(
+          `UPDATE lab_runs
+              SET status = 'completed', verdict = ?, updated_at = ?
+            WHERE lab_run_id = ?`,
+        )
+        .run(finalVerdict, now, String(attempt.lab_run_id));
+
+      this.db
+        .prepare(
+          `UPDATE resource_reservations
+              SET status = 'released', released_at = ?
+            WHERE attempt_id = ? AND status IN ('active', 'held_reconciling')`,
+        )
+        .run(now, attemptId);
+
+      if (attempt.claimed_by_worker_id) {
+        this.db
+          .prepare("UPDATE workers SET status = 'online' WHERE worker_id = ? AND status = 'busy'")
+          .run(String(attempt.claimed_by_worker_id));
+      }
+
+      this.appendEventInternal({
+        lab_run_id: String(attempt.lab_run_id),
+        attempt_id: attemptId,
+        level: "info",
+        source: "portal",
+        event_type: "attempt.reconciled",
+        message: `Uzgodniono stan próby ${attemptId} (cel: ${input.confirmed_target_state}, odcięto gen ${prevGen} -> ${fencedGen}) i zwolniono rezerwację zasobu.`,
+        payload: {
+          confirmed_target_state: input.confirmed_target_state,
+          actor,
+          actor_role: actorRole,
+          previous_lease_generation: prevGen,
+          fenced_lease_generation: fencedGen,
+          target_execution_id: targetExecId,
+          verdict: finalVerdict,
+          note: input.note ?? null,
+        },
+      });
+
+      this.updateQualificationsForRunInternal(String(attempt.lab_run_id), finalVerdict, now);
+      return String(attempt.lab_run_id);
+    });
+
+    const run = this.getRun(labRunId);
+    if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
+    return run;
+  }
+
+  private updateQualificationsForRunInternal(
+    labRunId: string,
+    finalVerdict: Verdict,
+    now: string,
+  ): void {
+    const runningQuals = this.db
+      .prepare("SELECT * FROM version_qualifications WHERE status = 'running'")
+      .all() as Record<string, unknown>[];
+
+    for (const q of runningQuals) {
+      const runIds = JSON.parse(String(q.run_ids_json)) as string[];
+      if (!runIds.includes(labRunId)) continue;
+
+      const qualificationId = String(q.qualification_id);
+      const versionId = String(q.version_id);
+      const requiredPasses = Number(q.required_passes);
+      let completedPasses = Number(q.completed_passes);
+      let failedRuns = Number(q.failed_runs);
+
+      if (finalVerdict === "passed") {
+        completedPasses += 1;
+      } else {
+        failedRuns += 1;
+      }
+
+      if (failedRuns > 0) {
+        this.db
+          .prepare(
+            `UPDATE version_qualifications
+                SET completed_passes = ?, failed_runs = ?, status = 'rejected', finished_at = ?
+              WHERE qualification_id = ?`,
+          )
+          .run(completedPasses, failedRuns, now, qualificationId);
+        this.db
+          .prepare(
+            `UPDATE scenario_versions
+                SET qualification_status = 'rejected'
+              WHERE version_id = ?`,
+          )
+          .run(versionId);
+        // Cancel remaining queued sibling runs for this failed qualification.
+        for (const siblingId of runIds) {
+          if (siblingId === labRunId) continue;
+          this.db
+            .prepare(
+              `UPDATE run_attempts
+                  SET status = 'cancelled', verdict = 'cancelled',
+                      wait_reason = 'Anulowano po niepowodzeniu wcześniejszej próby kwalifikacji',
+                      finished_at = ?, updated_at = ?
+                WHERE lab_run_id = ? AND status = 'queued'`,
+            )
+            .run(now, now, siblingId);
+          this.db
+            .prepare(
+              `UPDATE lab_runs
+                  SET status = 'cancelled', verdict = 'cancelled', cancel_requested_at = ?, updated_at = ?
+                WHERE lab_run_id = ? AND status = 'queued'`,
+            )
+            .run(now, now, now, siblingId);
+        }
+      } else if (completedPasses >= requiredPasses) {
+        this.db
+          .prepare(
+            `UPDATE version_qualifications
+                SET completed_passes = ?, failed_runs = ?, status = 'qualified', finished_at = ?
+              WHERE qualification_id = ?`,
+          )
+          .run(completedPasses, failedRuns, now, qualificationId);
+        this.db
+          .prepare(
+            `UPDATE scenario_versions
+                SET qualification_status = 'qualified'
+              WHERE version_id = ?`,
+          )
+          .run(versionId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE version_qualifications
+                SET completed_passes = ?, failed_runs = ?
+              WHERE qualification_id = ?`,
+          )
+          .run(completedPasses, failedRuns, qualificationId);
+      }
+    }
+  }
+
+  private expireAuthoringSessionsInternal(now: string): void {
+    this.db
+      .prepare(
+        `UPDATE authoring_sessions
+            SET status = 'expired', finished_at = COALESCE(finished_at, ?)
+          WHERE status = 'active' AND expires_at <= ?`,
+      )
+      .run(now, now);
+  }
+
+  private mapAuthoringSession(row: Record<string, unknown>): AuthoringSessionRecord {
+    const sessionId = String(row.session_id);
+    const actionRows = this.db
+      .prepare("SELECT * FROM authoring_session_actions WHERE session_id = ? ORDER BY seq ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    const actions: AuthoringSessionActionRecord[] = actionRows.map((a) => ({
+      action_id: String(a.action_id),
+      session_id: sessionId,
+      seq: Number(a.seq),
+      action_type: String(a.action_type),
+      selector_or_command: a.selector_or_command === null ? null : String(a.selector_or_command),
+      observed_effect: String(a.observed_effect),
+      payload: JSON.parse(String(a.payload_json)) as Record<string, unknown>,
+      created_at: String(a.created_at),
+    }));
+    return {
+      session_id: sessionId,
+      scenario_id: String(row.scenario_id),
+      mode: row.mode as ScenarioMode,
+      ui_scope: row.ui_scope === null ? null : (row.ui_scope as UiScope),
+      environment_id: String(row.environment_id),
+      client_id: row.client_id as AuthoringClientId,
+      author: String(row.author),
+      status: row.status as AuthoringSessionRecord["status"],
+      max_actions: Number(row.max_actions),
+      actions_used: Number(row.actions_used),
+      timeout_s: Number(row.timeout_s),
+      expires_at: String(row.expires_at),
+      evidence_ids: JSON.parse(String(row.evidence_ids_json)) as string[],
+      actions,
+      created_at: String(row.created_at),
+      finished_at: row.finished_at === null ? null : String(row.finished_at),
+    };
+  }
+
+  startAuthoringSession(input: {
+    readonly scenario_id: string;
+    readonly environment_id?: string | null;
+    readonly client_id?: AuthoringClientId;
+    readonly author?: string;
+    readonly max_actions?: number;
+    readonly timeout_s?: number;
+  }): AuthoringSessionRecord {
+    const scenario = this.getScenario(input.scenario_id);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${input.scenario_id}'.`);
+    }
+    const clientId: AuthoringClientId =
+      input.client_id === "codex" || input.client_id === "gemini" ? input.client_id : "portal";
+    const envs = this.listEnvironments();
+    const resolvedEnv = input.environment_id
+      ? envs.find((e) => e.environment_id === input.environment_id)
+      : envs.find((e) => e.supported_modes.includes(scenario.mode));
+    if (!resolvedEnv || !resolvedEnv.supported_modes.includes(scenario.mode)) {
+      throw new ValidationError("Środowisko sesji demonstracji nie obsługuje trybu scenariusza.");
+    }
+    const maxActions =
+      typeof input.max_actions === "number" && Number.isInteger(input.max_actions) && input.max_actions >= 1 && input.max_actions <= 200
+        ? input.max_actions
+        : 25;
+    const timeoutS =
+      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 3600
+        ? input.timeout_s
+        : 600;
+    const author =
+      typeof input.author === "string" && input.author.trim().length > 0
+        ? input.author.trim()
+        : clientId;
+
+    const sessionId = this.runInTransaction(() => {
+      const now = nowIso();
+      this.transitionExpiredLeasesToReconciling(now);
+      this.expireAuthoringSessionsInternal(now);
+
+      const reqResources = requiredResourcesForExecution(scenario.mode, scenario.ui_scope);
+      for (const resKind of reqResources) {
+        const busyRun = this.db
+          .prepare(
+            `SELECT attempt_id FROM resource_reservations
+              WHERE environment_id = ? AND resource_kind = ? AND status IN ('active', 'held_reconciling')
+              LIMIT 1`,
+          )
+          .get(resolvedEnv.environment_id, resKind) as { attempt_id: string } | undefined;
+        if (busyRun) {
+          throw new ConflictError(
+            `Zasób ${resKind} w środowisku ${resolvedEnv.environment_id} jest zajęty przez próbę ${busyRun.attempt_id}.`,
+            "RESOURCE_BUSY",
+          );
+        }
+        const busySession = this.db
+          .prepare(
+            `SELECT session_id, mode, ui_scope FROM authoring_sessions
+              WHERE environment_id = ? AND status = 'active' AND expires_at > ?
+              LIMIT 1`,
+          )
+          .get(resolvedEnv.environment_id, now) as
+          | { session_id: string; mode: ScenarioMode; ui_scope: UiScope | null }
+          | undefined;
+        if (
+          busySession &&
+          requiredResourcesForExecution(busySession.mode, busySession.ui_scope).includes(resKind)
+        ) {
+          throw new ConflictError(
+            `Zasób ${resKind} w środowisku ${resolvedEnv.environment_id} jest zajęty przez sesję ${busySession.session_id}.`,
+            "RESOURCE_BUSY",
+          );
+        }
+      }
+
+      const id = `auth_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const expiresAt = addSecondsIso(timeoutS);
+      this.db
+        .prepare(
+          `INSERT INTO authoring_sessions (
+            session_id, scenario_id, mode, ui_scope, environment_id, client_id,
+            author, status, max_actions, actions_used, timeout_s, expires_at,
+            evidence_ids_json, created_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, '[]', ?, NULL)`,
+        )
+        .run(
+          id,
+          scenario.scenario_id,
+          scenario.mode,
+          scenario.ui_scope,
+          resolvedEnv.environment_id,
+          clientId,
+          author,
+          maxActions,
+          timeoutS,
+          expiresAt,
+          now,
+        );
+      return id;
+    });
+
+    return this.getAuthoringSession(sessionId)!;
+  }
+
+  recordAuthoringSessionAction(
+    sessionId: string,
+    input: {
+      readonly action_type: string;
+      readonly selector_or_command?: string | null;
+      readonly observed_effect: string;
+      readonly payload?: Record<string, unknown>;
+    },
+  ): AuthoringSessionRecord {
+    const actionType = typeof input.action_type === "string" ? input.action_type.trim() : "";
+    const observedEffect =
+      typeof input.observed_effect === "string" ? input.observed_effect.trim() : "";
+    if (!actionType || !observedEffect) {
+      throw new ValidationError("Akcja demonstracji wymaga pól action_type oraz observed_effect.");
+    }
+
+    this.runInTransaction(() => {
+      const now = nowIso();
+      this.expireAuthoringSessionsInternal(now);
+      const row = this.db
+        .prepare("SELECT * FROM authoring_sessions WHERE session_id = ?")
+        .get(sessionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new NotFoundError(`Nie znaleziono sesji demonstracji '${sessionId}'.`);
+      }
+      if (row.status !== "active") {
+        throw new ConflictError(
+          `Sesja demonstracji '${sessionId}' nie jest aktywna (stan: ${String(row.status)}).`,
+          "SESSION_NOT_ACTIVE",
+        );
+      }
+
+      const mode = row.mode as ScenarioMode;
+      const uiScope = row.ui_scope === null ? null : (row.ui_scope as UiScope);
+      const isUiAction = actionType.startsWith("ui.");
+      const isSolverAction = actionType.startsWith("solver.");
+      if (mode === "solver_headless" && !isSolverAction) {
+        throw new ValidationError("Sesja solver_headless dopuszcza wyłącznie operacje 'solver.*'.");
+      }
+      if (mode === "ui" && uiScope === "interface_only" && !isUiAction) {
+        throw new ValidationError("Sesja ui (interface_only) dopuszcza wyłącznie operacje 'ui.*'.");
+      }
+      if (mode === "ui" && uiScope === "interface_and_solver" && !isUiAction && !isSolverAction) {
+        throw new ValidationError(
+          "Sesja ui (interface_and_solver) dopuszcza operacje 'ui.*' lub 'solver.*'.",
+        );
+      }
+
+      const actionsUsed = Number(row.actions_used);
+      const maxActions = Number(row.max_actions);
+      const seq = actionsUsed + 1;
+      const actionId = `act_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO authoring_session_actions (
+            action_id, session_id, seq, action_type, selector_or_command,
+            observed_effect, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          actionId,
+          sessionId,
+          seq,
+          actionType,
+          input.selector_or_command ?? null,
+          observedEffect,
+          JSON.stringify(input.payload ?? {}),
+          now,
+        );
+
+      const evidenceIds = JSON.parse(String(row.evidence_ids_json)) as string[];
+      evidenceIds.push(actionId);
+      const exhausted = seq >= maxActions;
+
+      this.db
+        .prepare(
+          `UPDATE authoring_sessions
+              SET actions_used = ?,
+                  evidence_ids_json = ?,
+                  status = ?,
+                  finished_at = ?
+            WHERE session_id = ?`,
+        )
+        .run(
+          seq,
+          JSON.stringify(evidenceIds),
+          exhausted ? "budget_exhausted" : "active",
+          exhausted ? now : null,
+          sessionId,
+        );
+    });
+
+    return this.getAuthoringSession(sessionId)!;
+  }
+
+  finishAuthoringSession(sessionId: string): AuthoringSessionRecord {
+    this.runInTransaction(() => {
+      const now = nowIso();
+      const row = this.db
+        .prepare("SELECT status FROM authoring_sessions WHERE session_id = ?")
+        .get(sessionId) as { status: string } | undefined;
+      if (!row) {
+        throw new NotFoundError(`Nie znaleziono sesji demonstracji '${sessionId}'.`);
+      }
+      if (row.status === "active") {
+        this.db
+          .prepare(
+            `UPDATE authoring_sessions
+                SET status = 'finished', finished_at = ?
+              WHERE session_id = ?`,
+          )
+          .run(now, sessionId);
+      }
+    });
+    return this.getAuthoringSession(sessionId)!;
+  }
+
+  getAuthoringSession(sessionId: string): AuthoringSessionRecord | null {
+    const now = nowIso();
+    this.expireAuthoringSessionsInternal(now);
+    const row = this.db
+      .prepare("SELECT * FROM authoring_sessions WHERE session_id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapAuthoringSession(row) : null;
+  }
+
+  listAuthoringSessions(scenarioId?: string | null): AuthoringSessionRecord[] {
+    const now = nowIso();
+    this.expireAuthoringSessionsInternal(now);
+    const rows = scenarioId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM authoring_sessions WHERE scenario_id = ? ORDER BY created_at DESC",
+          )
+          .all(scenarioId) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM authoring_sessions ORDER BY created_at DESC LIMIT 50")
+          .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapAuthoringSession(r));
+  }
+
+  diffScenarioVersions(
+    targetVersionId: string,
+    againstVersionId?: string | null,
+  ): ScenarioVersionDiffRecord {
+    const target = this.getVersion(targetVersionId);
+    if (!target) {
+      throw new NotFoundError(`Nie znaleziono wersji '${targetVersionId}'.`);
+    }
+    const scenario = this.getScenario(target.scenario_id);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${target.scenario_id}'.`);
+    }
+
+    let base: ScenarioVersionRecord | null = null;
+    if (againstVersionId && againstVersionId.trim().length > 0) {
+      const candidate = this.getVersion(againstVersionId.trim());
+      if (!candidate || candidate.scenario_id !== target.scenario_id) {
+        throw new NotFoundError(`Wersja bazowa '${againstVersionId}' nie należy do scenariusza.`);
+      }
+      base = candidate;
+    } else if (scenario.active_version_id && scenario.active_version_id !== target.version_id) {
+      base = this.getVersion(scenario.active_version_id);
+    } else {
+      base =
+        scenario.versions.find((v) => v.version_number < target.version_number) ?? null;
+    }
+
+    const targetPkg = this.readPackageBundle(target.package_sha256);
+    const basePkg = base ? this.readPackageBundle(base.package_sha256) : null;
+
+    return buildScenarioVersionDiff({
+      target,
+      targetEntrypointSource: targetPkg?.files[target.entrypoint] ?? "",
+      base,
+      baseEntrypointSource: base ? (basePkg?.files[base.entrypoint] ?? "") : "",
+    });
+  }
+
+  private mapQualification(row: Record<string, unknown>): VersionQualificationRecord {
+    return {
+      qualification_id: String(row.qualification_id),
+      version_id: String(row.version_id),
+      scenario_id: String(row.scenario_id),
+      package_sha256: String(row.package_sha256),
+      environment_id: String(row.environment_id),
+      requested_profile: String(row.requested_profile),
+      required_passes: Number(row.required_passes),
+      completed_passes: Number(row.completed_passes),
+      failed_runs: Number(row.failed_runs),
+      status: row.status as VersionQualificationRecord["status"],
+      run_ids: JSON.parse(String(row.run_ids_json)) as string[],
+      requested_by: String(row.requested_by),
+      created_at: String(row.created_at),
+      finished_at: row.finished_at === null ? null : String(row.finished_at),
+    };
+  }
+
+  startVersionQualification(
+    versionId: string,
+    input: {
+      readonly environment_id?: string | null;
+      readonly requested_profile?: string | null;
+      readonly required_passes?: number;
+      readonly requested_by?: string;
+    } = {},
+  ): VersionQualificationRecord {
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    const pkg = this.readPackageBundle(version.package_sha256);
+    if (!pkg || !pkg.files[version.entrypoint]) {
+      throw new ValidationError(
+        `Wersja '${versionId}' nie zawiera pliku wykonawczego '${version.entrypoint}' — najpierw opublikuj pakiet przez testlab publish.`,
+      );
+    }
+
+    const defaultPasses = version.timeout_s <= 300 ? 3 : 1;
+    const requiredPasses =
+      typeof input.required_passes === "number" &&
+      Number.isInteger(input.required_passes) &&
+      input.required_passes >= 1 &&
+      input.required_passes <= 5
+        ? input.required_passes
+        : defaultPasses;
+    const requestedBy =
+      typeof input.requested_by === "string" && input.requested_by.trim().length > 0
+        ? input.requested_by.trim()
+        : "verifier";
+
+    const runIds: string[] = [];
+    let resolvedEnvId = "";
+    let resolvedProfile = "";
+
+    for (let i = 0; i < requiredPasses; i += 1) {
+      const { run } = this.enqueueRun({
+        scenario_id: version.scenario_id,
+        version_id: version.version_id,
+        environment_id: input.environment_id ?? undefined,
+        requested_profile: input.requested_profile ?? undefined,
+        trigger_source: "verification",
+        requested_by: requestedBy,
+      });
+      runIds.push(run.lab_run_id);
+      resolvedEnvId = run.environment_id;
+      resolvedProfile = run.requested_profile;
+    }
+
+    const qualId = `qual_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = nowIso();
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO version_qualifications (
+            qualification_id, version_id, scenario_id, package_sha256,
+            environment_id, requested_profile, required_passes,
+            completed_passes, failed_runs, status, run_ids_json,
+            requested_by, created_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'running', ?, ?, ?, NULL)`,
+        )
+        .run(
+          qualId,
+          version.version_id,
+          version.scenario_id,
+          version.package_sha256,
+          resolvedEnvId,
+          resolvedProfile,
+          requiredPasses,
+          JSON.stringify(runIds),
+          requestedBy,
+          now,
+        );
+      this.db
+        .prepare("UPDATE scenario_versions SET qualification_status = 'pending_verification' WHERE version_id = ?")
+        .run(version.version_id);
+    });
+
+    return this.listVersionQualifications(version.version_id).find(
+      (q) => q.qualification_id === qualId,
+    )!;
+  }
+
+  listVersionQualifications(versionId: string): VersionQualificationRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM version_qualifications WHERE version_id = ? ORDER BY created_at DESC")
+      .all(versionId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapQualification(r));
+  }
+
+  private mapActivation(row: Record<string, unknown>): VersionActivationRecord {
+    return {
+      activation_id: String(row.activation_id),
+      scenario_id: String(row.scenario_id),
+      version_id: String(row.version_id),
+      previous_version_id:
+        row.previous_version_id === null ? null : String(row.previous_version_id),
+      action: row.action as VersionActivationRecord["action"],
+      actor: String(row.actor),
+      actor_role: row.actor_role as ActorRole,
+      criteria_changed: Number(row.criteria_changed) === 1,
+      reason: row.reason === null ? null : String(row.reason),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listVersionActivations(scenarioId: string): VersionActivationRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM version_activations WHERE scenario_id = ? ORDER BY created_at DESC")
+      .all(scenarioId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapActivation(r));
+  }
+
+  activateScenarioVersion(
+    versionId: string,
+    input: {
+      readonly actor?: string;
+      readonly actor_role?: ActorRole;
+      readonly expected_previous_version_id?: string | null;
+      readonly criteria_review_approved?: boolean;
+      readonly reason?: string | null;
+    } = {},
+  ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
+    const role: ActorRole = input.actor_role ?? "activator";
+    if (role !== "activator" && role !== "admin") {
+      throw new ForbiddenError(
+        `Rola '${role}' nie posiada uprawnień do aktywacji wersji scenariusza.`,
+      );
+    }
+
+    const version = this.getVersion(versionId);
+    if (!version) {
+      throw new NotFoundError(`Nie znaleziono wersji '${versionId}'.`);
+    }
+    if (version.qualification_status !== "qualified") {
+      throw new ConflictError(
+        `Wersja '${versionId}' nie przeszła kwalifikacji (bieżący stan: '${version.qualification_status}').`,
+        "VERSION_NOT_QUALIFIED",
+      );
+    }
+
+    const scenarioBefore = this.getScenario(version.scenario_id);
+    if (!scenarioBefore) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
+    }
+
+    const diff = scenarioBefore.active_version_id
+      ? this.diffScenarioVersions(versionId, scenarioBefore.active_version_id)
+      : null;
+    const criteriaChanged = diff?.criteria_changed ?? false;
+
+    if (criteriaChanged && input.criteria_review_approved !== true) {
+      throw new ConflictError(
+        "Zmiana kryteriów, wzorca lub tolerancji wymaga jawnego zatwierdzenia przeglądu merytorycznego (criteria_review_approved: true).",
+        "CRITERIA_REVIEW_REQUIRED",
+      );
+    }
+
+    const actor =
+      typeof input.actor === "string" && input.actor.trim().length > 0
+        ? input.actor.trim()
+        : "operator";
+
+    const activationId = this.runInTransaction(() => {
+      const currentRow = this.db
+        .prepare("SELECT active_version_id FROM scenarios WHERE scenario_id = ?")
+        .get(version.scenario_id) as { active_version_id: string | null } | undefined;
+      if (!currentRow) {
+        throw new NotFoundError(`Nie znaleziono scenariusza '${version.scenario_id}'.`);
+      }
+
+      if (
+        input.expected_previous_version_id !== undefined &&
+        currentRow.active_version_id !== input.expected_previous_version_id
+      ) {
+        throw new ConflictError(
+          `Konflikt aktywnej wersji: oczekiwano '${String(input.expected_previous_version_id)}', bieżąca aktywna to '${String(currentRow.active_version_id)}'. Wymagany ponowny przegląd.`,
+          "ACTIVE_VERSION_CONFLICT",
+        );
+      }
+
+      const now = nowIso();
+      const id = `actv_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      this.db
+        .prepare(
+          `UPDATE scenarios
+              SET active_version_id = ?, status = 'active', updated_at = ?
+            WHERE scenario_id = ?`,
+        )
+        .run(version.version_id, now, version.scenario_id);
+
+      this.db
+        .prepare(
+          `INSERT INTO version_activations (
+            activation_id, scenario_id, version_id, previous_version_id,
+            action, actor, actor_role, criteria_changed, reason, created_at
+          ) VALUES (?, ?, ?, ?, 'activate', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          version.scenario_id,
+          version.version_id,
+          currentRow.active_version_id,
+          actor,
+          role,
+          criteriaChanged ? 1 : 0,
+          input.reason ?? null,
+          now,
+        );
+      return id;
+    });
+
+    const updated = this.getScenario(version.scenario_id)!;
+    const activation = this.listVersionActivations(version.scenario_id).find(
+      (a) => a.activation_id === activationId,
+    )!;
+    return { scenario: updated, activation };
+  }
+
+  rollbackScenarioVersion(
+    scenarioId: string,
+    input: {
+      readonly target_version_id?: string | null;
+      readonly expected_previous_version_id?: string | null;
+      readonly actor?: string;
+      readonly actor_role?: ActorRole;
+      readonly reason?: string | null;
+    } = {},
+  ): { scenario: ScenarioDetailRecord; activation: VersionActivationRecord } {
+    const role: ActorRole = input.actor_role ?? "activator";
+    if (role !== "activator" && role !== "admin") {
+      throw new ForbiddenError(
+        `Rola '${role}' nie posiada uprawnień do cofnięcia aktywnej wersji.`,
+      );
+    }
+
+    const scenario = this.getScenario(scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+    }
+
+    let targetVersionId = input.target_version_id?.trim() || null;
+    if (!targetVersionId) {
+      const history = this.listVersionActivations(scenarioId);
+      const prev = history.find(
+        (h) =>
+          h.previous_version_id &&
+          h.previous_version_id !== scenario.active_version_id &&
+          this.getVersion(h.previous_version_id)?.qualification_status === "qualified",
+      );
+      targetVersionId = prev?.previous_version_id ?? null;
+    }
+
+    if (!targetVersionId) {
+      throw new ConflictError(
+        "Brak poprzedniej zakwalifikowanej wersji do cofnięcia.",
+        "NO_ROLLBACK_TARGET",
+      );
+    }
+
+    const targetVersion = this.getVersion(targetVersionId);
+    if (!targetVersion || targetVersion.scenario_id !== scenarioId) {
+      throw new NotFoundError(`Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`);
+    }
+    if (targetVersion.qualification_status !== "qualified") {
+      throw new ConflictError(
+        `Docelowa wersja cofnięcia '${targetVersionId}' nie jest zakwalifikowana.`,
+        "VERSION_NOT_QUALIFIED",
+      );
+    }
+
+    const actor =
+      typeof input.actor === "string" && input.actor.trim().length > 0
+        ? input.actor.trim()
+        : "operator";
+
+    const activationId = this.runInTransaction(() => {
+      const currentRow = this.db
+        .prepare("SELECT active_version_id FROM scenarios WHERE scenario_id = ?")
+        .get(scenarioId) as { active_version_id: string | null } | undefined;
+      if (!currentRow) {
+        throw new NotFoundError(`Nie znaleziono scenariusza '${scenarioId}'.`);
+      }
+      if (
+        input.expected_previous_version_id !== undefined &&
+        currentRow.active_version_id !== input.expected_previous_version_id
+      ) {
+        throw new ConflictError(
+          `Konflikt aktywnej wersji przy rollbacku: oczekiwano '${String(input.expected_previous_version_id)}', bieżąca to '${String(currentRow.active_version_id)}'.`,
+          "ACTIVE_VERSION_CONFLICT",
+        );
+      }
+
+      const now = nowIso();
+      const id = `actv_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      this.db
+        .prepare(
+          `UPDATE scenarios
+              SET active_version_id = ?, status = 'active', updated_at = ?
+            WHERE scenario_id = ?`,
+        )
+        .run(targetVersion.version_id, now, scenarioId);
+
+      this.db
+        .prepare(
+          `INSERT INTO version_activations (
+            activation_id, scenario_id, version_id, previous_version_id,
+            action, actor, actor_role, criteria_changed, reason, created_at
+          ) VALUES (?, ?, ?, ?, 'rollback', ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          id,
+          scenarioId,
+          targetVersion.version_id,
+          currentRow.active_version_id,
+          actor,
+          role,
+          input.reason ?? "Cofnięcie do poprzedniej zakwalifikowanej wersji",
+          now,
+        );
+      return id;
+    });
+
+    const updated = this.getScenario(scenarioId)!;
+    const activation = this.listVersionActivations(scenarioId).find(
+      (a) => a.activation_id === activationId,
+    )!;
+    return { scenario: updated, activation };
   }
 
   getStatusSnapshot(serverStartedAt: string): PortalStatusSnapshot {

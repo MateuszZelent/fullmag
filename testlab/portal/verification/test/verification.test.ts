@@ -46,7 +46,7 @@ describe("evaluateNumericClose", () => {
     assert.equal(nanRes.reason, "NON_FINITE_VALUE");
   });
 
-  it("identifies the worst exceedance index for array comparisons", () => {
+  it("identifies the worst exceedance index for array comparisons and rejects scalar-vs-vector rank mismatch", () => {
     const res = evaluateNumericClose({
       actual: [1.0, 2.0, 3.5],
       reference: [1.0, 2.0, 3.0],
@@ -57,6 +57,17 @@ describe("evaluateNumericClose", () => {
     });
     assert.equal(res.passed, false);
     assert.equal(res.worstIndex, 2);
+
+    const rankMismatch = evaluateNumericClose({
+      actual: 1,
+      reference: [1],
+      atol: 1e-6,
+      rtol: 1e-6,
+      actualUnit: "1",
+      expectedUnit: "1",
+    });
+    assert.equal(rankMismatch.passed, false);
+    assert.equal(rankMismatch.reason, "SHAPE_MISMATCH");
   });
 });
 
@@ -77,7 +88,7 @@ describe("evaluateAttemptVerdict", () => {
     assert.equal(result.reasons.includes("MISSING_TARGET_EXECUTION_ID"), true);
   });
 
-  it("returns incomplete when a required assertion is missing", () => {
+  it("returns incomplete when a required assertion is missing or solver telemetry is null", () => {
     const result = evaluateAttemptVerdict({
       mode: "ui",
       uiScope: "interface_only",
@@ -88,6 +99,20 @@ describe("evaluateAttemptVerdict", () => {
     });
     assert.equal(result.verdict, "incomplete");
     assert.deepEqual(result.missingAssertionIds, ["a2"]);
+
+    const missingSolverTelemetry = evaluateAttemptVerdict({
+      mode: "solver_headless",
+      uiScope: null,
+      requiredAssertionIds: ["a1", "a2"],
+      evidence: [
+        { assertion_id: "a1", passed: true },
+        { assertion_id: "a2", passed: true },
+      ],
+      targetExecutionId: "exec-123",
+      telemetryComplete: null,
+    });
+    assert.equal(missingSolverTelemetry.verdict, "incomplete");
+    assert.ok(missingSolverTelemetry.reasons.includes("INCOMPLETE_TELEMETRY"));
   });
 });
 

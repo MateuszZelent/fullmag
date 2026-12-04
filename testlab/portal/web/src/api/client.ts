@@ -11,7 +11,11 @@ import type {
   ScenarioDraftInput,
   ScenarioMode,
   ScenarioRecord,
+  ScenarioVersionDiffRecord,
+  ScenarioVersionRecord,
   ValidationIssue,
+  VersionActivationRecord,
+  VersionQualificationRecord,
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
 
@@ -87,9 +91,20 @@ export const testlabApi = {
     return res.scenario;
   },
 
-  async createScenarioDraft(input: ScenarioDraftInput): Promise<ScenarioDetailRecord> {
+  async getVersion(versionId: string): Promise<ScenarioVersionRecord> {
+    const res = await apiRequest<{ version: ScenarioVersionRecord }>(
+      `/api/versions/${encodeURIComponent(versionId)}`,
+    );
+    return res.version;
+  },
+
+  async createScenarioDraft(
+    input: ScenarioDraftInput,
+    idempotencyKey?: string,
+  ): Promise<ScenarioDetailRecord> {
     const res = await apiRequest<{ scenario: ScenarioDetailRecord }>("/api/scenarios", {
       method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify(input),
     });
     return res.scenario;
@@ -98,11 +113,13 @@ export const testlabApi = {
   async createScenarioVersion(
     scenarioId: string,
     input: Omit<ScenarioDraftInput, "scenario_id">,
+    idempotencyKey?: string,
   ): Promise<ScenarioDetailRecord> {
     const res = await apiRequest<{ scenario: ScenarioDetailRecord }>(
       `/api/scenarios/${encodeURIComponent(scenarioId)}/versions`,
       {
         method: "POST",
+        headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
         body: JSON.stringify(input),
       },
     );
@@ -188,5 +205,67 @@ export const testlabApi = {
       .map((seg) => encodeURIComponent(seg))
       .join("/");
     return `/api/attempts/${encodeURIComponent(attemptId)}/artifacts/${encodedPath}`;
+  },
+
+  async getVersionDiff(
+    versionId: string,
+    againstVersionId?: string | null,
+  ): Promise<ScenarioVersionDiffRecord> {
+    const qs = againstVersionId ? `?against=${encodeURIComponent(againstVersionId)}` : "";
+    const res = await apiRequest<{ diff: ScenarioVersionDiffRecord }>(
+      `/api/versions/${encodeURIComponent(versionId)}/diff${qs}`,
+    );
+    return res.diff;
+  },
+
+  async startVersionQualification(
+    versionId: string,
+    input: { required_passes?: number; requested_by?: string } = {},
+  ): Promise<VersionQualificationRecord> {
+    const res = await apiRequest<{ qualification: VersionQualificationRecord }>(
+      `/api/versions/${encodeURIComponent(versionId)}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    return res.qualification;
+  },
+
+  async listVersionQualifications(versionId: string): Promise<VersionQualificationRecord[]> {
+    const res = await apiRequest<{ qualifications: VersionQualificationRecord[] }>(
+      `/api/versions/${encodeURIComponent(versionId)}/qualifications`,
+    );
+    return res.qualifications;
+  },
+
+  async activateScenarioVersion(
+    versionId: string,
+    input: {
+      expected_previous_version_id?: string | null;
+      criteria_review_approved?: boolean;
+      actor?: string;
+      reason?: string;
+    },
+  ): Promise<{ scenario: ScenarioDetailRecord; activation: VersionActivationRecord }> {
+    return apiRequest(`/api/versions/${encodeURIComponent(versionId)}/activate`, {
+      method: "POST",
+      body: JSON.stringify({ actor_role: "activator", ...input }),
+    });
+  },
+
+  async rollbackScenarioVersion(
+    scenarioId: string,
+    input: {
+      target_version_id?: string | null;
+      expected_previous_version_id?: string | null;
+      actor?: string;
+      reason?: string;
+    },
+  ): Promise<{ scenario: ScenarioDetailRecord; activation: VersionActivationRecord }> {
+    return apiRequest(`/api/scenarios/${encodeURIComponent(scenarioId)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ actor_role: "activator", ...input }),
+    });
   },
 };
