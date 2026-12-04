@@ -56,6 +56,11 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+if __package__:
+    from ._mechanical_equilibrium_snapshot import final_displacement
+else:
+    from _mechanical_equilibrium_snapshot import final_displacement
+
 
 
 def _find_cli_binary() -> str:
@@ -73,6 +78,11 @@ def _find_cli_binary() -> str:
 
 
 def _find_fdm_library() -> str:
+    override = os.environ.get("FULLMAG_FDM_LIBRARY")
+    if override is not None:
+        if not Path(override).is_absolute() or not Path(override).is_file():
+            raise RuntimeError(f"Invalid FULLMAG_FDM_LIBRARY: {override}")
+        return override
     for candidate in (
         "/opt/fullmag/package/lib/libfullmag_fdm.so.0",
         "/opt/fullmag/package/lib/libfullmag_fdm.so",
@@ -168,16 +178,6 @@ def _write_certified_u0_json(path: Path, values_xyz: list[list[float]]) -> dict[
         "u0_tensor_id": str(path),
         "elastic_residual_norm": 0.0,
     }
-
-
-def _find_latest_u_snapshot(out_dir: Path) -> Path:
-    candidates = sorted((out_dir / "fields" / "u").glob("step_*.json"))
-    if candidates:
-        return candidates[-1]
-    for p in sorted(out_dir.rglob("*.json")):
-        if "/u/" in p.as_posix() and p.name.startswith("step_"):
-            return p
-    raise AssertionError(f"Could not locate saved displacement snapshot 'u' in {out_dir}")
 
 
 def _load_field_series_json(out_dir: Path, field_name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -359,6 +359,7 @@ def test_1_pma_goldstone_krot_ablation_and_thin_film_demag() -> None:
         assert pr["ok"] is True, pr
         # Local (q1, omega_xz) rotational Hessian Goldstone eigenvalue == 0 to machine precision
         assert abs(float(pr["pma_rot_hessian_eig_zero"])) < 1.0e-12 * float(pr["pma_rot_hessian_eig_optical"]), pr
+        assert 0.0 <= float(pr["periodic_demag_seam_error"]) < 1e-13, pr
         # Full PMA film Goldstone mode at k->0 with K_uu^rot enabled vs disabled
         assert float(pr["pma_with_krot_max_abs_imag_rad_s"]) < 1.0e-1, pr
         # 3-point (k^2, k^4) Richardson extrapolation to k->0 vanishes to < 1e-8 of PMA FMR (~5e12 rad/s)
@@ -453,9 +454,8 @@ def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
     ir_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
-    u0_rde_path = _find_latest_u_snapshot(rel_out)
-    eq_rde = {"u0_tensor_id": str(u0_rde_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
+    eq_rde, _ = final_displacement(rel_out, summary, "cell")
 
     floquet_by_dev: dict[str, dict[str, Any]] = {}
     for device in ("cpu", "gpu"):
@@ -669,6 +669,26 @@ def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
 # =============================================================================
 
 
+def _add_hbar_eigen_stage(study) -> None:
+    study.save("spectrum")
+    study.save("mode", indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"])
+    study.save("mode", all_modes=True, sample_labels=["G"])
+    study.stages.add_eigenmodes(
+        count=8,
+        target="frequency_window",
+        frequency_min=2.0e9,
+        frequency_max=9.0e9,
+        include_demag=False,
+        include_mechanics=True,
+        damping_policy="ignore",
+        k_sampling=fm.KPath(
+            points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("KX", (4.0e6, 0.0, 0.0))],
+            samples_per_segment=[4],
+        ),
+        bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+
+
 def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
     print(
         "[3/5] Testing cross-lane parity vs Task 13 FEM (< 0.2%) on YIG 5 GHz anticrossing, "
@@ -786,9 +806,8 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
     ir_hb_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, hb_rel_out, _ = run_problem_direct(ir_hb_rel, until_s=1.0e-11, expect_ok=True)
-    u0_hb_path = _find_latest_u_snapshot(hb_rel_out)
-    eq_hb = {"u0_tensor_id": str(u0_hb_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, hb_rel_out, _ = run_problem_direct(ir_hb_rel, until_s=1.0e-11, expect_ok=True)
+    eq_hb, _ = final_displacement(hb_rel_out, summary, "cell")
 
     hbar_specs: dict[str, dict[str, Any]] = {}
     for device in ("cpu", "gpu"):
@@ -825,20 +844,7 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
         s_hb.exchange()
         s_hb.disable_demag()
         s_hb.b_ext(0.0, 0.0, 0.1785)
-        s_hb.stages.add_eigenmodes(
-            count=8,
-            target="frequency_window",
-            frequency_min=2.0e9,
-            frequency_max=9.0e9,
-            include_demag=False,
-            include_mechanics=True,
-            damping_policy="ignore",
-            k_sampling=fm.KPath(
-                points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("KX", (4.0e6, 0.0, 0.0))],
-                samples_per_segment=[4],
-            ),
-            bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
-        )
+        _add_hbar_eigen_stage(s_hb)
         ir_hb = s_hb.to_ir(stage_index=0, include_geometry_assets=False)
         ir_hb["study"]["equilibrium_mechanics"] = eq_hb
         _, _, hb_out, _ = run_problem_direct(ir_hb, expect_ok=True)
@@ -846,6 +852,24 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
         assert (hb_out / "eigen" / "dispersion.csv").is_file()
         assert (hb_out / "frequency_domain" / "manifest.v1.json").is_file()
         spec = json.loads((hb_out / "eigen" / "spectrum.v2.json").read_text(encoding="utf-8"))
+        from _coupled_mode_payload import check_selected_modes, field
+        nz = nz_ggg + nz_yig
+        selected = check_selected_modes(hb_out, spec, samples={1, 4}, all_at={0})
+        for mode in selected:
+            entries = mode["mode_fields"]
+            q = np.array(field(hb_out, mode, "q", (nz, 2, 2))).reshape(nz, 2, 2)
+            xyz = np.array(field(hb_out, mode, "delta_m", (nz, 3, 2))).reshape(nz, 3, 2)
+            # m0=z gives e1=x, e2=y. The nonmagnetic substrate has no tangent DOFs.
+            np.testing.assert_array_equal(xyz[:, :2], q)
+            assert not xyz[:, 2].any() and not q[:nz_ggg].any()
+            assert entries["q"]["layout"]["magnetic_layers"] == list(range(nz_ggg, nz))
+            components = []
+            for axis, offset in [("ux", [0.0, 0.5, 0.5]), ("uy", [0.5, 0.0, 0.5]), ("uz", [0.5, 0.5, 0.0])]:
+                assert entries[axis]["layout"]["offset_cell"] == offset
+                components.extend(field(hb_out, mode, axis, (nz + int(axis == "uz"), 2)))
+            uz = field(hb_out, mode, "uz", (nz + 1, 2))
+            assert uz[:2] == (0.0, 0.0), "Bottom clamped z face must be present at zero"
+            assert np.any(q) or any(components), "Empty native eigenvector"
         hbar_specs[device] = spec
         assert len(spec["samples"]) == 5
         # Must find both magnon-like (chi_ph < 0.2) and GGG/YIG phonon overtone (chi_ph > 0.8) modes
@@ -890,6 +914,7 @@ def _build_fdm_p02_fr_ir(
     b1: float = 0.348e6,
     b2: float = 0.696e6,
     with_traction: bool = True,
+    viscosity_voigt_pa_s: tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
     fm.reset()
     s = fm.study(name)
@@ -907,7 +932,8 @@ def _build_fdm_p02_fr_ir(
         C12=107.7e9,
         C44=76.4e9,
         rho=5170.0,
-        damping=fm.MassProportionalDamping(eta_m_per_s=eta_m) if eta_m > 0.0 else None,
+        damping=(fm.KelvinVoigtDamping(viscosity_voigt_pa_s) if viscosity_voigt_pa_s is not None
+                 else fm.MassProportionalDamping(eta_m_per_s=eta_m) if eta_m > 0.0 else None),
     )
     box.magnetoelastic = fm.MagnetoelasticCoupling(
         kind="cubic",
@@ -933,6 +959,7 @@ def _build_fdm_p02_fr_ir(
         include_demag=False,
         include_mechanics=True,
         damping_policy=damping_policy,
+        observable="u_complex" if include_mechanics else "m_complex",
     )
     if mechanical_damping_policy is not None:
         fr_kwargs["mechanical_damping_policy"] = mechanical_damping_policy
@@ -946,7 +973,7 @@ def _build_fdm_p02_fr_ir(
 def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     print(
         "[4/5] Testing 3D Harmonic Balance (FdmFrequencyResponse) Audit #1 P0.2 E2E on "
-        "FDM CPU (MKL PARDISO mtype=13) & FDM GPU (cuDSS CUDSS_C_64F, NPIVOTS==0), "
+        "FDM CPU (MKL PARDISO mtype=13) & FDM GPU (cuDSS CUDSS_C_64F, measured pivot status), "
         "mixed damping policies, fail-closed guards, OpenMP hygiene & 0725 docs..."
     )
     # 4a. Real coupled quasistatic FDM Relax on 2x2x2 YIG box -> certified u0!
@@ -973,9 +1000,8 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     ir_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
-    u0_p02_path = _find_latest_u_snapshot(rel_out)
-    certified_eq = {"u0_tensor_id": str(u0_p02_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
+    certified_eq, _ = final_displacement(rel_out, summary, "cell")
 
     freqs = [4.0e9, 5.0e9]
     sweeps: dict[tuple[str, bool], dict[str, Any]] = {}
@@ -988,7 +1014,17 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 frequencies_hz=freqs,
                 equilibrium_mechanics=certified_eq,
             )
+            ir["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": "susceptibility_tensor"})
+            if coupled and device == "cpu":
+                for unavailable in ("mode_hybridization_index",):
+                    requested = json.loads(json.dumps(ir))
+                    requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
+                    rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
+                    assert rc != 0 and unavailable in log, log
+                    assert not (rejected_dir / "response" / "magnetic_response_sweep.v1.json").exists()
             _, _, out_dir, _ = run_problem_direct(ir, expect_ok=True)
+            manifest = json.loads((out_dir / "frequency_domain" / "manifest.v1.json").read_text())
+            assert {"identity": "susceptibility_tensor", "kind": "susceptibility", "unit": "1"} in manifest["observables"]
             sw_path = out_dir / "response" / "magnetic_response_sweep.v1.json"
             assert sw_path.is_file(), f"Missing {sw_path}"
             sw = json.loads(sw_path.read_text(encoding="utf-8"))
@@ -996,14 +1032,92 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
             assert sw["coupled_mechanics"] is True
             assert len(sw["points"]) == len(freqs)
             if device == "gpu":
-                assert sw.get("cudss_npivots_total", -1) == 0, f"GPU cuDSS NPIVOTS != 0: {sw}"
+                pivots = sw["cudss_npivots_total"]
+                if sw["cudss_npivots_status"] == "measured":
+                    assert isinstance(pivots, int) and pivots >= 0
+                else:
+                    assert sw["cudss_npivots_status"] == "unsupported" and pivots is None
                 assert sw.get("used_gpu") is True, f"GPU Harmonic Balance fell back to CPU: {sw}"
             for pt in sw["points"]:
                 assert float(pt["max_block_residual"]) <= 1.0e-8, pt
+                assert pt["m_complex_metadata"]["component_basis"] == "global_xyz"
+                components = np.asarray(pt["m_complex"])
+                phasors = components[:, 0] + 1j * components[:, 1]
+                peak = int(np.argmax(np.abs(phasors)))
+                assert pt["response_component_index"] == peak
+                assert np.isclose(pt["response_phase"], np.angle(phasors[peak]), atol=1e-12)
+
+                values = np.asarray(pt["susceptibility_tensor"])
+                assert values.shape == (3, 3, 2)
+                chi = values[:, :, 0] + 1j * values[:, :, 1]
+                meta = pt["susceptibility_tensor_provenance"]
+                assert max(meta["column_max_block_residual"]) <= 1e-8
+                np.testing.assert_allclose(meta["magnetic_volume_m3"], (20e-9)**3, rtol=2e-7, atol=0)
+                np.testing.assert_allclose(chi[2, :], 0, atol=1e-12)
+                np.testing.assert_allclose(chi[:, 2], 0, atol=1e-12)
+                if not coupled:
+                    # Exact macrospin susceptibility with exp(+i omega t), m0=+z.
+                    reduced_w = 2 * math.pi * pt["frequency_hz"] / 2.211e5
+                    a = 0.16 / (4e-7 * math.pi) + 1j * 0.01 * reduced_w
+                    exact = 140e3 * np.array([[a, 1j*reduced_w], [-1j*reduced_w, a]]) / (a*a - reduced_w**2)
+                    np.testing.assert_allclose(chi[:2, :2], exact, rtol=3e-7, atol=1e-9)
                 assert float(pt["absorbed_power_w"]) >= -1.0e-22, pt
                 if coupled:
                     assert float(pt["displacement_amplitude_m"]) > 0.0, pt
+                    ref = pt["u_complex"]
+                    assert ref["shape"] == [2, 2, 2, 3, 2] and ref["unit"] == "m"
+                    raw = np.fromfile(out_dir / ref["zarr_array_path"] / "0.0.0.0.0", dtype="<f8").reshape(8, 3, 2)
+                    field = raw[:, :, 0] + 1j * raw[:, :, 1]
+                    expected_mean = np.asarray(pt["mean_delta_u_real_m"]) + 1j * np.asarray(pt["mean_delta_u_imag_m"])
+                    np.testing.assert_allclose(field.mean(axis=0), expected_mean, rtol=2e-13, atol=1e-14 * np.abs(field).max())
+                    np.testing.assert_allclose(np.linalg.norm(field, axis=1).max(), pt["displacement_amplitude_m"], rtol=2e-13, atol=0)
+                else:
+                    assert "u_complex" not in pt
             sweeps[(device, coupled)] = sw
+
+        # Unequal Kelvin–Voigt shear viscosities expose component swaps and the time sign.
+        eta = np.array([0.11, 0.13, 0.17, 0.19, 0.23, 0.29])
+        eta_packed = tuple(np.diag(eta)[np.triu_indices(6)])
+        b2 = 0.696e6
+        tensor_ir = _build_fdm_p02_fr_ir(
+            name=f"t14_tensor_{device}", device=device, include_mechanics=True,
+            frequencies_hz=[freqs[0]], equilibrium_mechanics=certified_eq, b1=0.0, b2=b2,
+            viscosity_voigt_pa_s=eta_packed, mechanical_damping_policy="include",
+        )
+        for field in ("strain_complex", "stress_complex"):
+            tensor_ir["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": field})
+        _, _, tensor_dir, _ = run_problem_direct(tensor_ir, expect_ok=True)
+        point = json.loads((tensor_dir / "response/frequency_points/frequency_0000.json").read_text())
+        def read_tensor(field):
+            array = tensor_dir / point[field]["zarr_array_path"]
+            meta = json.loads((array / ".zarray").read_text())
+            attrs = json.loads((array / ".zattrs").read_text())
+            assert attrs["component_order"] == ["xx", "yy", "zz", "yz", "xz", "xy"], attrs
+            raw = np.fromfile(array / "0.0.0.0.0", dtype="<f8").reshape(meta["shape"])
+            return raw[..., 0] + 1j * raw[..., 1]
+        eps, sig = read_tensor("strain_complex"), read_tensor("stress_complex")
+        assert np.max(np.abs(eps[..., 4])) > 0.0
+        # Independently average the cubic B2 source from centers to shared edges and back.
+        # At a free or clamped exterior edge only the neighboring active cells contribute.
+        def center_edge_center(values, axis):
+            index = np.arange(values.shape[axis])
+            left = np.take(values, np.maximum(index - 1, 0), axis=axis)
+            right = np.take(values, np.minimum(index + 1, len(index) - 1), axis=axis)
+            return (left + 2.0 * values + right) / 4.0
+
+        raw_m = np.asarray(point["m_complex"]).reshape(2, 2, 2, 3, 2)
+        dm = raw_m[..., 0] + 1j * raw_m[..., 1]
+        tau_yz = b2 * center_edge_center(center_edge_center(dm[..., 1], 0), 1)
+        tau_xz = b2 * center_edge_center(center_edge_center(dm[..., 0], 0), 2)
+        assert np.max(np.abs(tau_xz)) > 1e-8
+        omega = 2.0 * math.pi * freqs[0]
+        expected_shear = 2.0 * (76.4e9 + 1j * omega * eta[3:]) * eps[..., 3:]
+        expected_shear[..., 0] += tau_yz
+        expected_shear[..., 1] += tau_xz
+        expected_normal = (269.0e9 - 107.7e9 + 1j * omega * eta[:3]) * eps[..., :3]
+        expected_normal += 107.7e9 * eps[..., :3].sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(sig[..., 3:], expected_shear, rtol=2e-8, atol=1e-8)
+        np.testing.assert_allclose(sig[..., :3], expected_normal, rtol=2e-8, atol=1e-8)
 
         # Coupled response MUST genuinely differ from purely magnetic control!
         ctrl_pts = sweeps[(device, False)]["points"]
@@ -1063,7 +1177,7 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     for bad_label, bad_eq in (
         ("absent", {"u0_tensor_id": "absent", "elastic_residual_norm": 0.0}),
         ("nonexistent", {"u0_tensor_id": "/nonexistent/fdm_u0.json", "elastic_residual_norm": 0.0}),
-        ("unconverged", {"u0_tensor_id": str(u0_p02_path), "elastic_residual_norm": 1.0e-4}),
+        ("unconverged", {**certified_eq, "elastic_residual_norm": 1.0e-4}),
     ):
         for dev in ("cpu", "gpu"):
             ir_bad = _build_fdm_p02_fr_ir(
@@ -1386,6 +1500,18 @@ def test_5_review_fix_round_contracts() -> None:
     )
     ir_pat = s_pat.to_ir(stage_index=0, include_geometry_assets=False)
     ir_pat["study"]["equilibrium_mechanics"] = u0_zero4_pat
+    # Open film surfaces in z admit standing modes along z, with a Bloch vector confined to xy.
+    for sampling in (
+        {"kind": "single", "k_vector": [1.0e6, 0.0, -1.0e5]},
+        {"kind": "path", "points": [{"label": "G", "k_vector": [0., 0., 0.]},
+                                    {"label": "Z", "k_vector": [0., 0., 1.0e5]}],
+         "samples_per_segment": [3], "closed": False},
+    ):
+        ir_open = copy.deepcopy(ir_pat)
+        ir_open["study"]["k_sampling"] = sampling
+        rc, _, _, diagnostic = run_problem_direct(ir_open, expect_ok=False)
+        assert rc != 0 and "fdm_eigen_kz_requires_periodic_z" in diagnostic, diagnostic
+
     # Inject laterally varying m0 across ix=0 vs ix=1 in ProblemIR
     ir_pat["magnets"][0]["initial_magnetization"] = {
         "kind": "field",

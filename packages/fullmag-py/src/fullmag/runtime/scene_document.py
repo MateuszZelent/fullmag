@@ -87,6 +87,24 @@ from fullmag.model.spin_transport import (
     SurfaceRef,
 )
 from fullmag.model.problem import FdmPbc, ParallelExecutionPolicy
+from fullmag.runtime.script_builder.authoring_doc import (
+    INTERACTION_ORDER as _INTERACTION_ORDER,
+    canonical_material_constitutive_hint,
+    decode_conservative_current_source as _decode_conservative_current_source,
+    decode_external_lead_preparation as _decode_external_lead_preparation,
+    default_interaction_params as _default_interaction_params,
+    ensure_physics_stack as _ensure_physics_stack,
+    normalize_axis3 as _normalize_axis3,
+    normalize_interaction_entry as _normalize_interaction_entry,
+    normalize_unit_axis3 as _normalize_unit_axis3,
+    scene_pbc_from_ir as _scene_pbc_from_ir,
+    scene_pbc_to_ir as _scene_pbc_to_ir,
+    validate_dmi_scope_exclusivity as _validate_dmi_scope_exclusivity,
+    validate_fem_domain_mesh_reference,
+    validate_physics_stack_compatibility,
+    validate_rotated_dmi_exchange_requirement as _validate_rotated_dmi_exchange_requirement,
+    validated_rotated_dmi_object_ids as _validated_rotated_dmi_object_ids,
+)
 
 
 _SCENE_CURRENT_MODULE_FIELDS = frozenset(
@@ -127,79 +145,6 @@ _CURRENT_TRANSPORT_FIELDS = frozenset(
         "structured_current_closure",
     }
 )
-
-
-def _scene_pbc_from_ir(value: object) -> FdmPbc | None:
-    """Decode the canonical PBC object without lossy Python coercions."""
-    if value is None:
-        return None
-    if isinstance(value, FdmPbc):
-        return value
-    if not isinstance(value, Mapping):
-        raise TypeError("SceneDocument.study.pbc must be an object or null")
-
-    unknown = set(value) - {"axes", "demag", "image_counts"}
-    if unknown:
-        names = ", ".join(sorted(str(name) for name in unknown))
-        raise ValueError(f"SceneDocument.study.pbc has unsupported fields: {names}")
-
-    raw_axes = value.get("axes")
-    if (
-        isinstance(raw_axes, (str, bytes))
-        or not isinstance(raw_axes, Sequence)
-        or len(raw_axes) != 3
-    ):
-        raise ValueError("SceneDocument.study.pbc.axes must contain three axis values")
-    if any(
-        type(axis) is not str or axis not in {"open", "periodic"}
-        for axis in raw_axes
-    ):
-        raise ValueError(
-            "SceneDocument.study.pbc.axes values must be 'open' or 'periodic'"
-        )
-
-    demag = value.get("demag")
-    if type(demag) is not str or demag not in {
-        "open",
-        "truncated_images",
-        "periodic_airbox_k0",
-    }:
-        raise ValueError(
-            "SceneDocument.study.pbc.demag must be 'open', 'truncated_images', "
-            "or 'periodic_airbox_k0'"
-        )
-
-    image_counts: tuple[int, int, int] | None = None
-    if "image_counts" in value and value["image_counts"] is not None:
-        raw_counts = value["image_counts"]
-        if (
-            isinstance(raw_counts, (str, bytes))
-            or not isinstance(raw_counts, Sequence)
-            or len(raw_counts) != 3
-        ):
-            raise ValueError(
-                "SceneDocument.study.pbc.image_counts must contain three integers or null"
-            )
-        maximum = (1 << 32) - 1
-        if any(
-            type(count) is not int or count < 0 or count > maximum
-            for count in raw_counts
-        ):
-            raise ValueError(
-                "SceneDocument.study.pbc.image_counts values must be u32 integers"
-            )
-        image_counts = tuple(raw_counts)
-
-    return FdmPbc(
-        axes=tuple(axis == "periodic" for axis in raw_axes),
-        demag=demag,
-        image_counts=image_counts,
-    )
-
-
-def _scene_pbc_to_ir(value: object) -> dict[str, object] | None:
-    pbc = _scene_pbc_from_ir(value)
-    return pbc.to_ir() if pbc is not None else None
 
 
 def _material_id(name: str) -> str:
@@ -299,64 +244,6 @@ def _reject_unknown_fields(
     if unknown_fields:
         names = ", ".join(sorted(str(name) for name in unknown_fields))
         raise ValueError(f"{context} has unsupported fields: {names}")
-
-
-def validate_fem_domain_mesh_reference(
-    value: object,
-    *,
-    context: str = "SceneDocument.study.fem_domain_mesh",
-) -> dict[str, object]:
-    """Validate the portable, content-pinned reference to a native FEM mesh."""
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{context} must be an object")
-    entry = dict(value)
-    expected_fields = frozenset({"source", "sha256", "build_requested"})
-    if set(entry) != expected_fields:
-        missing = expected_fields - set(entry)
-        unknown = set(entry) - expected_fields
-        details = []
-        if missing:
-            details.append("missing " + ", ".join(sorted(missing)))
-        if unknown:
-            details.append(
-                "unsupported " + ", ".join(sorted(str(key) for key in unknown))
-            )
-        raise ValueError(f"{context} has invalid fields: {'; '.join(details)}")
-
-    source = entry["source"]
-    if not isinstance(source, str) or not source or source.strip() != source:
-        raise ValueError(f"{context}.source must be a non-empty relative path")
-    components = source.split("/")
-    if (
-        source.startswith("/")
-        or "\\" in source
-        or ":" in source
-        or "\x00" in source
-        or any(component in {"", ".", ".."} for component in components)
-        or not source.endswith(".fullmag-mesh")
-    ):
-        raise ValueError(
-            f"{context}.source must be a normalized relative .fullmag-mesh path"
-        )
-
-    digest = entry["sha256"]
-    if (
-        not isinstance(digest, str)
-        or len(digest) != 64
-        or any(character not in "0123456789abcdef" for character in digest)
-    ):
-        raise ValueError(
-            f"{context}.sha256 must be 64 lowercase hexadecimal characters"
-        )
-
-    build_requested = entry["build_requested"]
-    if not isinstance(build_requested, bool):
-        raise ValueError(f"{context}.build_requested must be a bool")
-    return {
-        "source": source,
-        "sha256": digest,
-        "build_requested": build_requested,
-    }
 
 
 def _finite_number(value: object, context: str) -> float:
@@ -670,73 +557,6 @@ def _decode_current_transport(value: object) -> CurrentTransport:
             else None
         ),
     )
-
-
-def _decode_external_lead_preparation(value: object) -> ExternalLeadPreparation:
-    entry = dict(_mapping(value, "external_lead_preparation"))
-    if set(entry) != {"schema_version", "kind", "revision", "extensions", "drives"}:
-        raise ValueError("external_lead_preparation has unknown or missing fields")
-    if entry.pop("kind") != "isolated_branch_straight_stubs":
-        raise ValueError("unsupported external_lead_preparation kind")
-    extensions, drives = entry["extensions"], entry["drives"]
-    if not isinstance(extensions, list) or not isinstance(drives, list):
-        raise ValueError("external_lead_preparation extensions and drives must be lists")
-    if not 2 <= len(extensions) <= 128 or not drives or len(drives) * len(extensions) > _CURRENT_SOURCE_MAX_ITEMS:
-        raise ValueError("external_lead_preparation exceeds bounded input support before construction")
-    for values, key in ((extensions, "boundary_markers"), (drives, "outer_terminal_currents_a")):
-        count = 0
-        for raw in values:
-            item = _mapping(raw, "external_lead_preparation entry")
-            controls = item.get(key)
-            expected_type = list if key == "boundary_markers" else Mapping
-            if not isinstance(controls, expected_type):
-                raise ValueError(f"external_lead_preparation.{key} has an invalid shape")
-            count += len(controls)
-            if count > _CURRENT_SOURCE_MAX_ITEMS:
-                raise ValueError("external_lead_preparation exceeds bounded input support before construction")
-    groups = (
-        ("extensions", TerminalLeadExtension, {"id", "observation_id", "object_id", "boundary_markers",
-                                              "length_m", "outward_direction_xyz", "conductivity_spm", "layers"}),
-        ("drives", CurrentSourceDrive, {"id", "port_mode_ref", "outer_terminal_currents_a"}),
-    )
-    for name, cls, fields in groups:
-        values = []
-        for raw in entry[name]:
-            item = _mapping(raw, f"external_lead_preparation.{name}")
-            required = fields - {"layers"} if name == "extensions" else fields
-            if not required <= item.keys() or not item.keys() <= fields:
-                raise ValueError(f"external_lead_preparation.{name} has unknown or missing fields")
-            values.append(cls(**item))
-        entry[name] = values
-    return ExternalLeadPreparation(**entry)
-
-
-def _decode_conservative_current_source(value: object) -> ExternalLeadCurrentSource:
-    entry = dict(_mapping(value, "conservative_current_source"))
-    fields = {"schema_version", "kind", "revision", "device_stable_vertex_ids", "lead_mesh",
-              "lead_stable_vertex_ids", "lead_conductivity_spm_per_element", "interface_pairs",
-              "outer_terminals", "terminal_observations", "drives"}
-    if set(entry) != fields:
-        raise ValueError("conservative_current_source has unknown or missing fields")
-    if entry.pop("kind") != "external_lead_current":
-        raise ValueError("unsupported conservative_current_source kind")
-    groups = (
-        ("interface_pairs", CurrentSourceInterfacePair, {"id", "device_face_vertex_ids", "lead_face_vertex_ids", "vertex_pairs"}),
-        ("outer_terminals", CurrentSourceOuterTerminal, {"id", "boundary_face_vertex_ids"}),
-        ("terminal_observations", CurrentSourceTerminalObservation, {"id", "object_id", "interface_pair_ids"}),
-        ("drives", CurrentSourceDrive, {"id", "port_mode_ref", "outer_terminal_currents_a"}),
-    )
-    for name, cls, keys in groups:
-        if not isinstance(entry[name], list):
-            raise ValueError(f"conservative_current_source.{name} must be a list")
-        values = []
-        for raw in entry[name]:
-            item = _mapping(raw, f"conservative_current_source.{name}")
-            if set(item) != keys:
-                raise ValueError(f"conservative_current_source.{name} has unknown or missing fields")
-            values.append(cls(**item))
-        entry[name] = values
-    return ExternalLeadCurrentSource(**entry)
 
 
 def _decode_structured_current_closure(value: object) -> StructuredCurrentClosure:
@@ -1454,16 +1274,6 @@ def _canonical_oersted_fields(values: object, *, scene_ids: bool) -> list[dict[s
     return result
 
 
-_INTERACTION_ORDER = (
-    "exchange",
-    "demag",
-    "interfacial_dmi",
-    "bulk_dmi",
-    "uniaxial_anisotropy",
-    "cubic_anisotropy",
-)
-
-
 def _stage_relax_algorithm(stage: dict[str, Any]) -> object:
     has_canonical = "algorithm" in stage
     has_legacy = "relax_algorithm" in stage
@@ -1486,291 +1296,6 @@ def _canonical_scene_stage(raw_stage: object) -> object:
     if had_algorithm:
         stage["algorithm"] = algorithm
     return stage
-
-
-def _normalize_axis3(value: object) -> list[float]:
-    if isinstance(value, (list, tuple)) and len(value) == 3:
-        try:
-            return [float(value[0]), float(value[1]), float(value[2])]
-        except (TypeError, ValueError):
-            return [0.0, 0.0, 1.0]
-    return [0.0, 0.0, 1.0]
-
-
-def _normalize_unit_axis3(
-    value: object,
-    *,
-    field: str,
-    fallback: tuple[float, float, float],
-) -> list[float]:
-    if value is None:
-        raw = list(fallback)
-    elif isinstance(value, (list, tuple)) and len(value) == 3:
-        raw = []
-        for idx, item in enumerate(value):
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
-                raise ValueError(f"{field}[{idx}] must be a finite number")
-            numeric = float(item)
-            if not math.isfinite(numeric):
-                raise ValueError(f"{field}[{idx}] must be finite")
-            raw.append(numeric)
-    else:
-        raise ValueError(f"{field} must be a 3-element numeric vector")
-    norm = math.sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2])
-    if norm <= 1e-12:
-        raise ValueError(f"{field} must have nonzero norm")
-    return [raw[0] / norm, raw[1] / norm, raw[2] / norm]
-
-
-def _default_interaction_params(
-    kind: str,
-    *,
-    material_dind: object,
-    material_dbulk: object,
-) -> dict[str, object] | None:
-    if kind == "interfacial_dmi":
-        dind = _number_or_none(material_dind)
-        return {
-            "dind": dind if dind is not None else 1e-3,
-            "interface_normal": [0.0, 0.0, 1.0],
-        }
-    if kind == "bulk_dmi":
-        dbulk = _number_or_none(material_dbulk)
-        return {"dbulk": dbulk if dbulk is not None else 1e-3}
-    if kind == "uniaxial_anisotropy":
-        return {"ku1": 0.0, "ku2": 0.0, "axis": [0.0, 0.0, 1.0]}
-    if kind == "cubic_anisotropy":
-        return {
-            "kc1": 0.0,
-            "kc2": 0.0,
-            "kc3": 0.0,
-            "axis1": [1.0, 0.0, 0.0],
-            "axis2": [0.0, 1.0, 0.0],
-        }
-    return None
-
-
-def _normalize_interaction_entry(
-    raw: object,
-    *,
-    material_dind: object,
-    material_dbulk: object,
-) -> dict[str, object] | None:
-    if not isinstance(raw, dict):
-        return None
-    kind = str(raw.get("kind") or "").strip()
-    if kind == "rotated_interfacial_dmi":
-        raise ValueError(
-            "rotated_interfacial_dmi is study-scoped and cannot appear in object physics_stack"
-        )
-    if kind not in _INTERACTION_ORDER:
-        return None
-    if kind in {"exchange", "demag"}:
-        return {"kind": kind, "enabled": bool(raw.get("enabled", True)), "params": None}
-    params = raw.get("params")
-    params_map = dict(params) if isinstance(params, dict) else (
-        _default_interaction_params(
-            kind,
-            material_dind=material_dind,
-            material_dbulk=material_dbulk,
-        ) or {}
-    )
-    if kind == "interfacial_dmi":
-        dind = _number_or_none(params_map.get("dind"))
-        if dind is None:
-            dind = _number_or_none(material_dind)
-        params_map["dind"] = dind if dind is not None else 1e-3
-        params_map["interface_normal"] = _normalize_unit_axis3(
-            params_map.get("interface_normal"),
-            field="interfacial_dmi.interface_normal",
-            fallback=(0.0, 0.0, 1.0),
-        )
-    elif kind == "bulk_dmi":
-        dbulk = _number_or_none(params_map.get("dbulk"))
-        if dbulk is None:
-            dbulk = _number_or_none(material_dbulk)
-        params_map["dbulk"] = dbulk if dbulk is not None else 1e-3
-    elif kind == "uniaxial_anisotropy":
-        ku1 = _number_or_none(params_map.get("ku1"))
-        ku2 = _number_or_none(params_map.get("ku2"))
-        params_map["ku1"] = ku1 if ku1 is not None else 0.0
-        params_map["ku2"] = ku2 if ku2 is not None else 0.0
-        params_map["axis"] = _normalize_axis3(params_map.get("axis"))
-    elif kind == "cubic_anisotropy":
-        kc1 = _number_or_none(params_map.get("kc1"))
-        kc2 = _number_or_none(params_map.get("kc2"))
-        kc3 = _number_or_none(params_map.get("kc3"))
-        axis1 = _normalize_unit_axis3(
-            params_map.get("axis1"),
-            field="cubic_anisotropy.axis1",
-            fallback=(1.0, 0.0, 0.0),
-        )
-        axis2 = _normalize_unit_axis3(
-            params_map.get("axis2"),
-            field="cubic_anisotropy.axis2",
-            fallback=(0.0, 1.0, 0.0),
-        )
-        dot = axis1[0] * axis2[0] + axis1[1] * axis2[1] + axis1[2] * axis2[2]
-        if abs(dot) >= 1e-6:
-            raise ValueError(
-                "cubic_anisotropy axis1 and axis2 must be orthogonal "
-                "(|c1·c2| / (||c1|| ||c2||) < 1e-6)"
-            )
-        params_map["kc1"] = kc1 if kc1 is not None else 0.0
-        params_map["kc2"] = kc2 if kc2 is not None else 0.0
-        params_map["kc3"] = kc3 if kc3 is not None else 0.0
-        params_map["axis1"] = axis1
-        params_map["axis2"] = axis2
-    return {
-        "kind": kind,
-        "enabled": bool(raw.get("enabled", True)),
-        "params": params_map,
-    }
-
-
-def _ensure_physics_stack(
-    raw: object,
-    *,
-    material_dind: object = None,
-    material_dbulk: object = None,
-) -> list[dict[str, object]]:
-    by_kind: dict[str, dict[str, object]] = {}
-    if isinstance(raw, list):
-        for entry in raw:
-            normalized = _normalize_interaction_entry(
-                entry,
-                material_dind=material_dind,
-                material_dbulk=material_dbulk,
-            )
-            if normalized is not None:
-                by_kind[str(normalized["kind"])] = normalized
-    for required in ("exchange", "demag"):
-        if required not in by_kind:
-            by_kind[required] = {"kind": required, "enabled": True, "params": None}
-    material_dind_value = _number_or_none(material_dind)
-    material_dbulk_value = _number_or_none(material_dbulk)
-    if material_dind_value not in (None, 0.0) and "interfacial_dmi" not in by_kind:
-        by_kind["interfacial_dmi"] = _normalize_interaction_entry(
-            {"kind": "interfacial_dmi", "enabled": True, "params": None},
-            material_dind=material_dind,
-            material_dbulk=None,
-        ) or {"kind": "interfacial_dmi", "enabled": True, "params": {"dind": 1e-3}}
-    if material_dbulk_value not in (None, 0.0) and "bulk_dmi" not in by_kind:
-        by_kind["bulk_dmi"] = _normalize_interaction_entry(
-            {"kind": "bulk_dmi", "enabled": True, "params": None},
-            material_dind=None,
-            material_dbulk=material_dbulk,
-        ) or {"kind": "bulk_dmi", "enabled": True, "params": {"dbulk": 1e-3}}
-    ordered: list[dict[str, object]] = []
-    for kind in _INTERACTION_ORDER:
-        entry = by_kind.get(kind)
-        if entry is not None:
-            ordered.append(entry)
-    return ordered
-
-
-def _validate_dmi_scope_exclusivity(
-    objects: object,
-    rotated_interfacial_dmi: object,
-    *,
-    materials: Mapping[str, Mapping[str, object]] | None = None,
-) -> None:
-    if _number_or_none(rotated_interfacial_dmi) is None:
-        return
-    conflicts: set[str] = set()
-    if isinstance(objects, list):
-        for obj in objects:
-            if not isinstance(obj, Mapping):
-                continue
-            if str(obj.get("role") or "magnet") != "magnet":
-                continue
-            stack = obj.get("physics_stack")
-            if materials is not None:
-                material_ref = str(obj.get("material_ref") or "")
-                material = materials.get(material_ref, {})
-                stack = _ensure_physics_stack(
-                    stack,
-                    material_dind=material.get("Dind"),
-                    material_dbulk=material.get("Dbulk"),
-                )
-            elif not isinstance(stack, list):
-                continue
-            for entry in stack:
-                if not isinstance(entry, Mapping):
-                    continue
-                kind = str(entry.get("kind") or "").strip()
-                if kind in {"interfacial_dmi", "bulk_dmi"} and entry.get(
-                    "enabled", True
-                ) is not False:
-                    conflicts.add(kind)
-    if conflicts:
-        raise ValueError(
-            "rotated_interfacial_dmi is study-scoped and cannot coexist with active "
-            f"object-scoped {', '.join(sorted(conflicts))}"
-        )
-
-
-def _validate_rotated_dmi_exchange_requirement(
-    rotated_interfacial_dmi: object,
-    exchange_enabled: object,
-    *,
-    pbc: object = None,
-) -> None:
-    """Require Exchange for nonzero rotated DMI when a magnetic axis is open.
-
-    An explicitly fully periodic 3D problem has no open magnetic boundary, so
-    the coupled natural-boundary condition does not require study Exchange.
-    The planner remains responsible for validating overall PBC legality.
-    """
-    d = _number_or_none(rotated_interfacial_dmi)
-    if d is None or d == 0.0:
-        return
-    disabled = exchange_enabled is False or (
-        isinstance(exchange_enabled, str)
-        and exchange_enabled.strip().lower() == "false"
-    )
-    if disabled:
-        pbc_config = _scene_pbc_from_ir(pbc)
-        has_open_magnetic_boundary = (
-            pbc_config is None or not all(pbc_config.axes)
-        )
-        if has_open_magnetic_boundary:
-            raise ValueError(
-                "RotatedInterfacialDmi with open magnetic boundaries requires Exchange "
-                "for the coupled natural boundary condition"
-            )
-
-
-def _validated_rotated_dmi_object_ids(
-    raw_object_ids: object,
-    rotated_interfacial_dmi: object,
-    objects: object,
-) -> list[str] | None:
-    if raw_object_ids is None:
-        return None
-    d = _number_or_none(rotated_interfacial_dmi)
-    if d is None:
-        raise ValueError(
-            "rotated_interfacial_dmi_object_ids requires a rotated_interfacial_dmi value"
-        )
-    term = RotatedInterfacialDMI(D=d, object_ids=raw_object_ids)
-    magnetic_object_ids: set[str] = set()
-    if isinstance(objects, Sequence) and not isinstance(objects, (str, bytes)):
-        for obj in objects:
-            if not isinstance(obj, Mapping):
-                continue
-            if str(obj.get("role") or "magnet") != "magnet":
-                continue
-            object_id = obj.get("object_id") or obj.get("id") or obj.get("name")
-            if object_id is not None:
-                magnetic_object_ids.add(str(object_id))
-    unknown_object_ids = sorted(set(term.object_ids or ()) - magnetic_object_ids)
-    if unknown_object_ids:
-        raise ValueError(
-            "rotated_interfacial_dmi references unknown magnetic object_id(s): "
-            + ", ".join(unknown_object_ids)
-        )
-    return list(term.object_ids or ())
 
 
 def _validate_stage_execution_intent(stages: object, pipeline: object) -> None:
@@ -1814,7 +1339,12 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         if metadata.get("inactive_dmi"):
             geometries = copy.deepcopy(geometries)
             restore_inactive_material_dmi(metadata, geometries)
-        material_metadata = reconcile_material_assets(metadata, geometries)
+        material_metadata = reconcile_material_assets(
+            metadata,
+            geometries,
+            elasticity_modules=builder.get("elasticity_modules"),
+            magnetoelastic_modules=builder.get("magnetoelastic_modules"),
+        )
     materials: list[dict[str, Any]] = material_metadata["materials"] if material_metadata is not None else []
     material_assignments = material_metadata["assignments"] if material_metadata is not None else {}
     object_ids = material_metadata["object_ids"] if material_metadata is not None else {}
@@ -1868,7 +1398,11 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
                     "scale": _one_vec3(),
                     "pivot": _zero_vec3(),
                 },
-                "material_ref": "" if is_auxiliary else material_assignments.get(object_id, _material_id(name)),
+                "material_ref": (
+                    material_assignments.get(object_id, "")
+                    if role == "solid"
+                    else ("" if is_auxiliary else material_assignments.get(object_id, _material_id(name)))
+                ),
                 "region_name": geometry.get("region_name"),
                 "magnetization_ref": None if is_auxiliary else _magnetization_id(name),
                 "physics_stack": [] if is_auxiliary else physics_stack,
@@ -2115,99 +1649,27 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     return document
 
 
-def canonical_material_constitutive_hint(
-    raw: object,
-    *,
-    context: str = "SceneDocument.study.visualization_hint.material_constitutive",
-) -> dict[str, dict[str, Any]]:
-    """Validate and canonicalize ``visualization_hint.material_constitutive``."""
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{context} must be an object")
-    allowed_entry_keys = {
-        "gamma",
-        "lande_g",
-        "conductivity",
-        "density",
-        "magnetoelastic",
-    }
-    allowed_magnetoelastic_keys = {"enabled", "b1", "b2", "c11", "c12", "c44"}
-    canonical: dict[str, dict[str, Any]] = {}
-    for raw_key, raw_entry in raw.items():
-        if not isinstance(raw_key, str) or not raw_key.strip():
-            raise ValueError(f"{context} keys must be non-empty strings")
-        entry_ctx = f"{context}[{raw_key!r}]"
-        if not isinstance(raw_entry, Mapping):
-            raise ValueError(f"{entry_ctx} must be an object")
-        unknown = sorted(str(k) for k in set(raw_entry) - allowed_entry_keys)
-        if unknown:
-            raise ValueError(
-                f"{entry_ctx} has unsupported fields: {', '.join(unknown)}"
-            )
-        entry_out: dict[str, Any] = {}
-        for num_key in ("gamma", "lande_g", "conductivity", "density"):
-            if num_key in raw_entry and raw_entry[num_key] is not None:
-                entry_out[num_key] = _finite_number(
-                    raw_entry[num_key], f"{entry_ctx}.{num_key}"
-                )
-        if "magnetoelastic" in raw_entry and raw_entry["magnetoelastic"] is not None:
-            raw_me = raw_entry["magnetoelastic"]
-            me_ctx = f"{entry_ctx}.magnetoelastic"
-            if not isinstance(raw_me, Mapping):
-                raise ValueError(f"{me_ctx} must be an object")
-            unknown_me = sorted(
-                str(k) for k in set(raw_me) - allowed_magnetoelastic_keys
-            )
-            if unknown_me:
-                raise ValueError(
-                    f"{me_ctx} has unsupported fields: {', '.join(unknown_me)}"
-                )
-            me_out: dict[str, Any] = {}
-            if "enabled" in raw_me and raw_me["enabled"] is not None:
-                if not isinstance(raw_me["enabled"], bool):
-                    raise ValueError(f"{me_ctx}.enabled must be a boolean")
-                me_out["enabled"] = raw_me["enabled"]
-            for me_num_key in ("b1", "b2", "c11", "c12", "c44"):
-                if me_num_key in raw_me and raw_me[me_num_key] is not None:
-                    me_out[me_num_key] = _finite_number(
-                        raw_me[me_num_key], f"{me_ctx}.{me_num_key}"
-                    )
-            if me_out:
-                entry_out["magnetoelastic"] = me_out
-        if entry_out:
-            canonical[raw_key] = entry_out
-    return canonical
-
-
 def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
     raw_study = scene.get("study")
-    rotated_dmi_object_ids = _validated_rotated_dmi_object_ids(
-        raw_study.get("rotated_interfacial_dmi_object_ids")
-        if isinstance(raw_study, Mapping)
-        else None,
-        raw_study.get("rotated_interfacial_dmi")
-        if isinstance(raw_study, Mapping)
-        else None,
-        scene.get("objects"),
-    )
     materials = {
         str(material.get("id", "")): dict(material.get("properties") or {})
         for material in (scene.get("materials") or [])
     }
-    _validate_dmi_scope_exclusivity(
+    rotated_dmi_object_ids = validate_physics_stack_compatibility(
         scene.get("objects"),
-        raw_study.get("rotated_interfacial_dmi")
+        rotated_interfacial_dmi=raw_study.get("rotated_interfacial_dmi")
         if isinstance(raw_study, Mapping)
         else None,
-        materials=materials,
-    )
-    _validate_rotated_dmi_exchange_requirement(
-        raw_study.get("rotated_interfacial_dmi")
+        rotated_interfacial_dmi_object_ids=raw_study.get(
+            "rotated_interfacial_dmi_object_ids"
+        )
         if isinstance(raw_study, Mapping)
         else None,
-        raw_study.get("exchange_enabled", True)
+        exchange_enabled=raw_study.get("exchange_enabled", True)
         if isinstance(raw_study, Mapping)
         else True,
         pbc=raw_study.get("pbc") if isinstance(raw_study, Mapping) else None,
+        materials=materials,
     )
     magnetization_assets = {
         str(asset.get("id", "")): dict(asset)
@@ -2343,6 +1805,8 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
             entry["material"] = dict(material_properties)
             entry["magnetization"] = magnetization
             entry["physics_stack"] = physics_stack
+        elif role == "solid" and material_ref and material_ref in materials:
+            entry["material"] = dict(material_properties)
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})
@@ -2627,6 +2091,8 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
             scene["oersted_terms"], scene_ids=False
         )
     for collection in (
+        "selections",
+        "magnetization_constraints",
         "antenna_port_modes",
         "antenna_field_solve_stages",
         "antenna_target_projections",
@@ -3031,6 +2497,8 @@ def builder_overrides_from_scene_document(scene: dict[str, Any]) -> dict[str, An
     if isinstance(raw_study, Mapping) and "pbc" in raw_study:
         # Missing is no override; explicit null intentionally clears PBC.
         overrides["pbc"] = copy.deepcopy(builder["pbc"])
+    _copy_present_collection(builder, overrides, "selections")
+    _copy_present_collection(builder, overrides, "magnetization_constraints")
     _copy_present_collection(builder, overrides, "spin_torques")
     _copy_present_collection(builder, overrides, "spin_transports")
     _copy_present_collection(builder, overrides, "oersted_terms")

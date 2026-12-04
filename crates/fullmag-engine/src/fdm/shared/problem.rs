@@ -585,20 +585,38 @@ impl ExchangeLlgProblem {
     }
 
     pub fn total_energy_density(&self, state: &ExchangeLlgState) -> Result<Vec<f64>> {
+        self.total_energy_density_with_observed_fields(state, None)
+    }
+
+    /// Use the exchange and demagnetizing fields already observed at this accepted state.
+    pub fn total_energy_density_with_observed_fields(
+        &self,
+        state: &ExchangeLlgState,
+        observed: Option<(&[Vector3], &[Vector3])>,
+    ) -> Result<Vec<f64>> {
         self.ensure_state_matches_grid(state)?;
-        let mut total = vec![0.0; self.grid.cell_count()];
-        for density in [
-            self.exchange_energy_density(state)?,
-            self.demag_energy_density(state)?,
-            self.external_energy_density(state)?,
-            self.magnetoelastic_energy_density(state)?,
-            self.anisotropy_energy_density(state)?,
-            self.dmi_energy_density(state)?,
-        ] {
+        let (mut total, demag) = if let Some((exchange, demag)) = observed {
+            let m = state.magnetization();
+            if exchange.len() != m.len() || demag.len() != m.len() {
+                return Err(EngineError::new("observed energy fields must match the magnetic grid"));
+            }
+            (
+                self.exchange_energy_density_from_field(m, exchange),
+                self.demag_energy_density_from_fields(m, demag),
+            )
+        } else {
+            (self.exchange_energy_density(state)?, self.demag_energy_density(state)?)
+        };
+        let mut add_density = |density: Vec<f64>| {
             for (accum, value) in total.iter_mut().zip(density) {
                 *accum += value;
             }
-        }
+        };
+        add_density(demag);
+        add_density(self.external_energy_density(state)?);
+        add_density(self.magnetoelastic_energy_density(state)?);
+        add_density(self.anisotropy_energy_density(state)?);
+        add_density(self.dmi_energy_density(state)?);
         Ok(total)
     }
 

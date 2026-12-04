@@ -38,6 +38,7 @@ export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.hysteresis.toggle-field-unit",
       title: "Toggle Hysteresis Field Unit (mT / kA/m)",
+      shortTitle: "Field Units",
       group: "analysis",
       category: "Analysis",
       scope: "global",
@@ -56,6 +57,7 @@ export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.hysteresis.open-field-state-2d",
       title: "Inspect Hysteresis Field State in Analyze 2D",
+      shortTitle: "Inspect 2D",
       group: "analysis",
       category: "Analysis",
       scope: "global",

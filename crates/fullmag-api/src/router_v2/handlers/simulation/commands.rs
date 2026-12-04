@@ -2020,7 +2020,7 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
             cubic_anisotropy_kc1,
             cubic_anisotropy_kc2,
             cubic_anisotropy_kc3,
-            damping: material_asset.properties.alpha,
+            damping: material_asset.properties.alpha.unwrap_or(0.0),
             exchange_stiffness: material.exchange_stiffness,
             kc1_field: None,
             kc2_field: None,
@@ -3743,6 +3743,7 @@ pub(crate) fn new_session_command(command_id: String, kind: &str, created_at_uni
         profile: None,
         frozen_spins_runtime_plan_binding: None,
         field_materialization_requirements: Vec::new(),
+        allow_canonical_scene_fallback: false,
     }
 }
 
@@ -3865,7 +3866,7 @@ fn snapshot_is_fdm_multilayer(snapshot: &SessionStateResponse) -> bool {
             == Some("fdm_multilayer")
 }
 
-fn command_from_structured(
+pub(crate) fn command_from_structured(
     req: StructuredCommandRequest,
     command_id: String,
     created_at_unix_ms: u128,
@@ -4050,6 +4051,7 @@ fn apply_command_intent(
     command.client_intent_id = intent.client_intent_id;
     command.requested_at_unix_ms = intent.requested_at_unix_ms;
     command.initial_state = intent.initial_state;
+    command.allow_canonical_scene_fallback = intent.allow_canonical_scene_fallback;
 }
 
 #[cfg(test)]

@@ -377,6 +377,7 @@ pub(crate) fn build_live_status(
             .map(|preparation| preparation.revision)
             .unwrap_or(0),
         scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
+        script_revision: snapshot.script_revision,
         region_topology_revision: snapshot.region_realization_revisions.topology,
         region_membership_revision: snapshot.region_realization_revisions.membership,
         region_coefficients_revision: snapshot.region_realization_revisions.coefficients,
@@ -405,6 +406,7 @@ pub(crate) fn build_live_status(
         ],
         active_lane: active_lane_capability_snapshot(snapshot, is_fem),
         transport_authoring: Some(crate::router_v2::handlers::transport_authoring_policy::transport_authoring_capabilities()),
+        script_authoring: Some(crate::router_v2::handlers::model::script_authoring::script_authoring_capabilities()),
     };
 
     // Before the first physical step the source-qualified current observation

@@ -20,11 +20,11 @@ import {
 } from "../eigensolveModel";
 import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
 
-const SORT_OPTIONS: readonly { label: string; value: EigenModeSortKey }[] = [
-  { label: "f", value: "frequency" },
-  { label: "η", value: "eta" },
-  { label: "V_eff", value: "veff" },
-  { label: "α_eff", value: "alpha_eff" },
+const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
+  { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
+  { label: "η", accessibleLabel: "Sort by RF coupling efficiency eta", value: "eta" },
+  { label: "Vₑ", accessibleLabel: "Sort by effective mode volume ratio V_eff/V", value: "veff" },
+  { label: "αₑ", accessibleLabel: "Sort by effective damping alpha_eff", value: "alpha_eff" },
 ];
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
@@ -45,6 +45,14 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
+  const nativeModes = useEigensolveSelector((s) => s.nativeModes);
+
+  const scopedNativeModes =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+  const nativeStatus =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.status : "idle";
+  const nativeError =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.error : null;
 
   const bundle = resolveEigensolveBundle({
     activeSource,
@@ -55,6 +63,9 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     selectedModeId,
     allowClientStiffnessEstimate,
     material,
+    ...(scopedNativeModes && scopedNativeModes.length > 0
+      ? { explicitModes: scopedNativeModes }
+      : {}),
   });
 
   return (
@@ -83,8 +94,18 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
 
       <div style={{ display: "flex", flexDirection: "column", gap: 4, fontVariantNumeric: "tabular-nums" }}>
         {bundle.sortedModes.length === 0 ? (
-          <p style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
-            No eigenmode dataset loaded for the current source.
+          <p
+            style={{
+              margin: 0,
+              fontSize: "var(--fm-font-size-xs)",
+              color: nativeStatus === "error" ? "var(--fm-danger-text)" : "var(--fm-text-muted)",
+            }}
+          >
+            {nativeStatus === "loading"
+              ? "Loading eigenmode spectrum…"
+              : nativeStatus === "error" && nativeError
+                ? `Failed to load eigenmodes: ${nativeError}`
+                : "No eigenmode dataset loaded for the current source."}
           </p>
         ) : (
           bundle.sortedModes.map((mode) => {

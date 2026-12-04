@@ -2,12 +2,23 @@
 
 
 import type { ThreeEvent } from "@react-three/fiber";
-import { useEffect, useLayoutEffect, useMemo } from "react";
-import { BufferAttribute, BufferGeometry } from "three";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { BufferAttribute, BufferGeometry, type Material } from "three";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import {
+  isTargetAffectedByViewport3DTrim,
+  type Viewport3DDynamicCameraPeelState,
+  type Viewport3DTrimState,
+} from "../viewport3dTrimModel";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
+} from "../viewport3dTrimShader";
 import {
   RENDER_POLICIES,
   materialPolicyProps,
   surfaceMaterialPolicyProps,
+  surfaceMaterialPolicyPropsFront,
 } from "./viewport3DRenderPolicy";
 
 import {
@@ -57,16 +68,21 @@ export interface Viewport3DPickModifiers {
 
 export function PrimitiveObjectLayer({
   colors,
+  cutOpenAll = false,
+  cutOpenObjectIds,
   getObjectSettings,
   materialProfile,
   onSelectObject,
   primitiveModel,
   meshReadyFallbackObjectIds,
   realizedObjectIds,
+  selectedObjectId = null,
   suppressedSolidObjectIds,
   tracker,
 }: {
   colors: Viewport3DColors;
+  cutOpenAll?: boolean;
+  cutOpenObjectIds?: ReadonlySet<string>;
   getObjectSettings: (object: Viewport3DPrimitiveObject) => VisualizationTargetSettings;
   materialProfile: Viewport3DMaterialProfile;
   onSelectObject: (
@@ -76,10 +92,12 @@ export function PrimitiveObjectLayer({
   meshReadyFallbackObjectIds?: ReadonlySet<string>;
   primitiveModel: Viewport3DPrimitiveRenderModel | null;
   realizedObjectIds?: ReadonlySet<string>;
+  selectedObjectId?: string | null;
   suppressedSolidObjectIds?: ReadonlySet<string>;
   tracker: Viewport3DResourceTracker;
 }) {
   const invalidate = useBatchedInvalidate();
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
   const primitiveFrameKey = buildViewport3DPrimitiveFrameKey(primitiveModel);
   const primitiveColorAssignments = useMemo(() => {
     const ferromagneticObjectIds: string[] = [];
@@ -137,8 +155,10 @@ export function PrimitiveObjectLayer({
           <group key={object.geometryKey} visible={!hiddenByDraftOverlay}>
             <PrimitiveObject
               colors={colors}
+              cutOpen={cutOpenAll || (cutOpenObjectIds?.has(object.objectId) ?? false)}
               object={object}
               onSelectObject={onSelectObject}
+              peel={peel}
               primitiveColorAssignments={primitiveColorAssignments}
               materialProfile={materialProfile}
               hasRealizedObjectGeometry={realizedObjectIds?.has(object.objectId) ?? false}
@@ -148,9 +168,11 @@ export function PrimitiveObjectLayer({
                 (isFerromagneticPrimitiveRole(object.role) &&
                   (meshReadyFallbackObjectIds?.has(object.objectId) ?? false))
               }
+              selectedObjectId={selectedObjectId}
               settings={getObjectSettings(object)}
               surfaceFillSuppressed={suppressedSolidObjectIds?.has(object.objectId) ?? false}
               tracker={tracker}
+              trim={trim}
             />
           </group>
         );
@@ -161,17 +183,22 @@ export function PrimitiveObjectLayer({
 
 function PrimitiveObject({
   colors,
+  cutOpen = false,
   object,
   materialProfile,
   hasRealizedObjectGeometry,
   allowMeshReadyPreview,
   onSelectObject,
+  peel,
   primitiveColorAssignments,
+  selectedObjectId = null,
   settings,
   surfaceFillSuppressed = false,
   tracker,
+  trim,
 }: {
   colors: Viewport3DColors;
+  cutOpen?: boolean;
   hasRealizedObjectGeometry: boolean;
   allowMeshReadyPreview: boolean;
   materialProfile: Viewport3DMaterialProfile;
@@ -180,10 +207,13 @@ function PrimitiveObject({
     object: Viewport3DPrimitiveObject,
     modifiers?: Viewport3DPickModifiers,
   ) => void;
+  peel?: Viewport3DDynamicCameraPeelState;
   primitiveColorAssignments: ReadonlyMap<string, number>;
+  selectedObjectId?: string | null;
   settings: VisualizationTargetSettings;
   surfaceFillSuppressed?: boolean;
   tracker: Viewport3DResourceTracker;
+  trim?: Viewport3DTrimState;
 }) {
   if (!shouldRenderPrimitiveObject(
     object,
@@ -197,30 +227,39 @@ function PrimitiveObject({
   return (
     <RenderablePrimitiveObject
       colors={colors}
+      cutOpen={cutOpen}
       materialProfile={materialProfile}
       object={object}
       allowMeshReadyPreview={allowMeshReadyPreview}
       onSelectObject={onSelectObject}
+      peel={peel}
       primitiveColorAssignments={primitiveColorAssignments}
+      selectedObjectId={selectedObjectId}
       settings={settings}
       surfaceFillSuppressed={surfaceFillSuppressed}
       tracker={tracker}
+      trim={trim}
     />
   );
 }
 
 function RenderablePrimitiveObject({
   colors,
+  cutOpen = false,
   object,
   allowMeshReadyPreview = false,
   materialProfile,
   onSelectObject,
+  peel,
   primitiveColorAssignments,
+  selectedObjectId = null,
   settings,
   surfaceFillSuppressed = false,
   tracker,
+  trim,
 }: {
   colors: Viewport3DColors;
+  cutOpen?: boolean;
   materialProfile: Viewport3DMaterialProfile;
   object: Viewport3DPrimitiveObject;
   allowMeshReadyPreview?: boolean;
@@ -228,10 +267,13 @@ function RenderablePrimitiveObject({
     object: Viewport3DPrimitiveObject,
     modifiers?: Viewport3DPickModifiers,
   ) => void;
+  peel?: Viewport3DDynamicCameraPeelState;
   primitiveColorAssignments: ReadonlyMap<string, number>;
+  selectedObjectId?: string | null;
   settings: VisualizationTargetSettings;
   surfaceFillSuppressed?: boolean;
   tracker: Viewport3DResourceTracker;
+  trim?: Viewport3DTrimState;
 }) {
   const antennaTextures = useMemo(() => {
     if (object.role !== "antenna") return null;
@@ -331,6 +373,77 @@ function RenderablePrimitiveObject({
         ]
       : [0, 0, 0];
 
+  const targetTrim = useMemo(
+    () =>
+      trim && peel
+        ? isTargetAffectedByViewport3DTrim({
+            objectId: object.objectId,
+            peel,
+            selectedObjectId,
+            trim,
+          })
+        : { cutOpen: false, peelActive: false, trimActive: false },
+    [object.objectId, peel, selectedObjectId, trim],
+  );
+  const backMaterialRef = useRef<Material | null>(null);
+  const frontMaterialRef = useRef<Material | null>(null);
+  const attachBackTrimMaterial = useCallback(
+    (material: Material | null) => {
+      backMaterialRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
+  const attachFrontTrimMaterial = useCallback(
+    (material: Material | null) => {
+      frontMaterialRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
+  const attachOverlayTrimMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
+    },
+    [targetTrim.peelActive, targetTrim.trimActive],
+  );
+  const effectiveCutOpen = cutOpen || targetTrim.cutOpen;
+  const peelAlphaActive = Boolean(
+    peel && targetTrim.peelActive && peel.style === "alpha",
+  );
+  const effectivePolicyOpacity = peelAlphaActive
+    ? Math.min(opacity, 0.999)
+    : opacity;
+  const surfacePolicy = surfaceMaterialPolicyProps(effectivePolicyOpacity, {
+    closedSolid: object.kind !== "imported-surface",
+    cutOpen: effectiveCutOpen,
+  });
+  const surfacePolicyFront = peelAlphaActive
+    ? surfaceMaterialPolicyPropsFront(effectivePolicyOpacity)
+    : surfaceMaterialPolicyPropsFront(opacity);
+
+  useLayoutEffect(() => {
+    syncViewport3DMaterialProgramFlags(backMaterialRef.current);
+    syncViewport3DMaterialProgramFlags(frontMaterialRef.current);
+  }, [
+    surfacePolicy.side,
+    surfacePolicy.transparent,
+    surfacePolicyFront?.side,
+    surfacePolicyFront?.transparent,
+  ]);
+
   return (
     <group
       onPointerDown={handlePointerDown}
@@ -344,56 +457,114 @@ function RenderablePrimitiveObject({
       }}
     >
       {renderPlan.primitive.visible && !surfaceFillSuppressed && !isInstancedArrayRoot && hasVertexData ? (
-        <mesh
-          castShadow={surfaceMaterialPlan.castShadow}
-          onPointerDown={handlePointerDown}
-          receiveShadow={surfaceMaterialPlan.receiveShadow}
-          renderOrder={
-            surfaceMaterialPolicyProps(opacity).transparent
-              ? RENDER_POLICIES.contextSurface.renderOrder
-              : RENDER_POLICIES.solidSurface.renderOrder
-          }
-          userData={{
-            fallbackLabel: object.fallbackLabel,
-            objectId: object.objectId,
-            primitive: true,
-          }}
-        >
-          <primitive attach="geometry" object={geometry} />
-          {antennaTextures ? (
-            <meshMatcapMaterial
-              color={shaderColor}
-              map={antennaTextures.brush}
-              matcap={antennaTextures.matcap}
-              opacity={opacity}
-              {...materialProfile.primitivePreview}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "standard" ? (
-            <meshStandardMaterial
-              color={shaderColor}
-              metalness={surfaceMaterialPlan.metalness}
-              opacity={opacity}
-              roughness={surfaceMaterialPlan.roughness}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "lambert" ? (
-            <meshLambertMaterial
-              color={shaderColor}
-              opacity={opacity}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "basic" ? (
-            <meshBasicMaterial
-              color={shaderColor}
-              opacity={opacity}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
+        <>
+          <mesh
+            castShadow={surfaceMaterialPlan.castShadow}
+            onPointerDown={handlePointerDown}
+            receiveShadow={surfaceMaterialPlan.receiveShadow}
+            renderOrder={
+              surfacePolicy.transparent
+                ? RENDER_POLICIES.contextSurface.renderOrder
+                : RENDER_POLICIES.solidSurface.renderOrder
+            }
+            userData={{
+              fallbackLabel: object.fallbackLabel,
+              objectId: object.objectId,
+              primitive: true,
+            }}
+          >
+            <primitive attach="geometry" object={geometry} />
+            {antennaTextures ? (
+              <meshMatcapMaterial
+                ref={attachBackTrimMaterial}
+                color={shaderColor}
+                map={antennaTextures.brush}
+                matcap={antennaTextures.matcap}
+                opacity={opacity}
+                {...materialProfile.primitivePreview}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "standard" ? (
+              <meshStandardMaterial
+                ref={attachBackTrimMaterial}
+                color={shaderColor}
+                metalness={surfaceMaterialPlan.metalness}
+                opacity={opacity}
+                roughness={surfaceMaterialPlan.roughness}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "lambert" ? (
+              <meshLambertMaterial
+                ref={attachBackTrimMaterial}
+                color={shaderColor}
+                opacity={opacity}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "basic" ? (
+              <meshBasicMaterial
+                ref={attachBackTrimMaterial}
+                color={shaderColor}
+                opacity={opacity}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : null}
+          </mesh>
+          {surfacePolicyFront ? (
+            <mesh
+              castShadow={surfaceMaterialPlan.castShadow}
+              onPointerDown={handlePointerDown}
+              receiveShadow={surfaceMaterialPlan.receiveShadow}
+              renderOrder={RENDER_POLICIES.contextSurfaceFront.renderOrder}
+              userData={{
+                fallbackLabel: object.fallbackLabel,
+                objectId: object.objectId,
+                primitive: true,
+              }}
+            >
+              <primitive attach="geometry" object={geometry} />
+              {antennaTextures ? (
+                <meshMatcapMaterial
+                  ref={attachFrontTrimMaterial}
+                  color={shaderColor}
+                  map={antennaTextures.brush}
+                  matcap={antennaTextures.matcap}
+                  opacity={opacity}
+                  {...materialProfile.primitivePreview}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "standard" ? (
+                <meshStandardMaterial
+                  ref={attachFrontTrimMaterial}
+                  color={shaderColor}
+                  metalness={surfaceMaterialPlan.metalness}
+                  opacity={opacity}
+                  roughness={surfaceMaterialPlan.roughness}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "lambert" ? (
+                <meshLambertMaterial
+                  ref={attachFrontTrimMaterial}
+                  color={shaderColor}
+                  opacity={opacity}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "basic" ? (
+                <meshBasicMaterial
+                  ref={attachFrontTrimMaterial}
+                  color={shaderColor}
+                  opacity={opacity}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : null}
+            </mesh>
           ) : null}
-        </mesh>
+        </>
       ) : null}
       {renderPlan.wireframe.visible && !isInstancedArrayRoot && edgeGeometry && hasVertexData ? (
         <lineSegments
@@ -407,6 +578,7 @@ function RenderablePrimitiveObject({
           }}
         >
           <lineBasicMaterial
+            ref={attachOverlayTrimMaterial}
             color={wireframeColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.wireframe.opacity}
             {...materialPolicyProps(wireframeSemantic)}
@@ -419,6 +591,7 @@ function RenderablePrimitiveObject({
           renderOrder={RENDER_POLICIES.points.renderOrder}
         >
           <pointsMaterial
+            ref={attachOverlayTrimMaterial}
             color={pointColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.points.opacity}
             sizeAttenuation={false}

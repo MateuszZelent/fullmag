@@ -13,7 +13,7 @@ use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
     CompiledAcousticDrive, CompiledTimeEnvelope,
 };
 use fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::CellMagneticAnisotropy;
-use fullmag_engine::{FdmCpuElastodynamicsEngine, MultilayerMagneticMapping};
+use fullmag_engine::FdmCpuElastodynamicsEngine;
 use fullmag_fdm_sys as ffi;
 use fullmag_ir::{
     parse_mechanical_surface_spec, AnisotropyReferenceIR, FdmElastodynamicsPlanIR,
@@ -34,6 +34,7 @@ pub(crate) fn ensure_cuda_elastodynamics_supported(
     let Some(plan) = elasto else {
         return Ok(());
     };
+    crate::fdm::ensure_native_thermal_stresses(plan)?;
     if plan.mode == FdmMechanicalModeIR::PrescribedStrain {
         return Ok(());
     }
@@ -60,6 +61,24 @@ pub(crate) fn bind_elastodynamics_to_handle(
     ml_plan: Option<&FdmMultilayerPlanIR>,
 ) -> Result<(), RunError> {
     if elasto.mode == FdmMechanicalModeIR::PrescribedStrain {
+        use fullmag_engine::fdm::cpu::elastodynamics::prescribed;
+        let upload = |layer, forms: &[[f64; 7]]| -> Result<(), RunError> {
+            let rc = unsafe { ffi::fullmag_fdm_context_set_prescribed_mel_v2(
+                handle, layer, forms.as_ptr().cast(), forms.len() as u64,
+            ) };
+            if rc == ffi::FULLMAG_FDM_OK { Ok(()) } else { Err(RunError {
+                message: format!("FDM CUDA fixed-deformation coefficient upload failed (rc={rc})"),
+            }) }
+        };
+        let invalid = |e| RunError { message: format!("FDM prescribed magnetoelasticity: {e}") };
+        if let Some(plan) = single_plan {
+            if let Some(forms) = prescribed::single_forms(plan).map_err(invalid)? { upload(u32::MAX, &forms)?; }
+        }
+        if let Some(plan) = ml_plan {
+            if let Some(layers) = prescribed::multilayer_forms(plan).map_err(invalid)? {
+                for (i, forms) in layers.iter().enumerate() { upload(i as u32, forms)?; }
+            }
+        }
         return Ok(());
     }
     ensure_cuda_elastodynamics_supported(Some(elasto))?;
@@ -231,7 +250,10 @@ pub(crate) fn bind_elastodynamics_to_handle(
         mat_b4.push(b4);
         mat_iso_b.push(ed.iso_b_pa);
         mat_include_rotation.push(if row.include_lattice_rotation { 1 } else { 0 });
-        mat_is_ferromagnet.push(if row.is_ferromagnet { 1 } else { 0 });
+        let stationary = elasto.stationary_magnetic_materials.contains(&row.material_id);
+        mat_is_ferromagnet.push(if !row.is_ferromagnet { 0 } else if stationary {
+            1 | ffi::FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY
+        } else { 1 });
         mat_aniso_ref_stress_free.push(
             if row.anisotropy_reference == AnisotropyReferenceIR::StressFree {
                 1
@@ -320,40 +342,30 @@ pub(crate) fn bind_elastodynamics_to_handle(
                 target_reflection,
                 f0_hz,
             } => {
-                let mut fmask = [0u8; 6];
-                let mut first_face = 0u32;
-                let mut found = false;
-                for tok in faces {
-                    if let Ok((_, sel)) = parse_mechanical_surface_spec(tok) {
-                        for f in 0..6 {
-                            if sel.faces[f] {
-                                fmask[f] = 1;
-                                if !found {
-                                    first_face = f as u32;
-                                    found = true;
-                                }
-                            }
-                        }
-                    }
+                for token in faces {
+                    let (prefix, selector) = parse_mechanical_surface_spec(token)
+                        .map_err(|error| RunError { message: error })?;
+                    let owner = resolve_owner_mat(bc_plan.object_id.as_deref(), prefix);
+                    let fmask = selector.faces.map(u8::from);
+                    let first_face = fmask.iter().position(|&enabled| enabled != 0).unwrap_or(0) as u32;
+                    abi_bcs.push(ffi::fullmag_fdm_mech_bc_desc_v1 {
+                        face_id: first_face,
+                        kind: ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML,
+                        absorber_cells: 0,
+                        drive_expr_id: 0,
+                        target_reflection: *target_reflection,
+                        cfs_f0_hz: *f0_hz,
+                        prescribed_value: [0.0; 3],
+                    });
+                    bc_kind_override.push(
+                        ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML as u32,
+                    );
+                    bc_pml_width_m.push(*width_m);
+                    bc_vec_values.extend_from_slice(&[0.0, 0.0, 0.0]);
+                    bc_impedance_vals.extend_from_slice(&[0.0, 0.0]);
+                    bc_faces_mask.extend_from_slice(&fmask);
+                    bc_owner_material_id.push(owner);
                 }
-                let owner = resolve_owner_mat(bc_plan.object_id.as_deref(), None);
-                abi_bcs.push(ffi::fullmag_fdm_mech_bc_desc_v1 {
-                    face_id: first_face,
-                    kind: ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML,
-                    absorber_cells: 0,
-                    drive_expr_id: 0,
-                    target_reflection: *target_reflection,
-                    cfs_f0_hz: *f0_hz,
-                    prescribed_value: [0.0; 3],
-                });
-                bc_kind_override.push(
-                    ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML as u32,
-                );
-                bc_pml_width_m.push(*width_m);
-                bc_vec_values.extend_from_slice(&[0.0, 0.0, 0.0]);
-                bc_impedance_vals.extend_from_slice(&[0.0, 0.0]);
-                bc_faces_mask.extend_from_slice(&fmask);
-                bc_owner_material_id.push(owner);
             }
             other => {
                 let (surface_str, abi_kind, override_kind, vec3) = match other {
@@ -483,12 +495,12 @@ pub(crate) fn bind_elastodynamics_to_handle(
     let mut pull_weights_vecs = Vec::<Vec<f64>>::new();
     let mut pull_layer_cell_counts = Vec::<u64>::new();
 
-    if let Some(mp) = ml_plan {
-        let ml_map = MultilayerMagneticMapping::from_multilayer_plan(mp, &engine.grid)
-            .map_err(|e| RunError {
-                message: format!("FDM GPU multilayer overlap table build failed: {e}"),
-            })?;
-        let n_layers = mp.layers.len();
+    let ml_map = crate::fdm::magnetic_quadrature::MagneticQuadrature::mapping(&engine.grid, ml_plan)?;
+    let quadrature = crate::fdm::magnetic_quadrature::MagneticQuadrature::new(
+        &engine.grid, elasto.mag_subgrid_offset, single_plan, ml_map.as_ref(),
+    )?;
+    if let Some(ml_map) = &ml_map {
+        let n_layers = ml_map.layer_cells.len();
         let vc = engine.grid.vc;
 
         // Push CSR (mech_cell -> (layer, mag_cell, overlap_vol / V_mech))
@@ -765,20 +777,7 @@ pub(crate) fn bind_elastodynamics_to_handle(
             ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG
         }
         FdmMechanicalSolverKindIR::Auto | FdmMechanicalSolverKindIR::ExplicitOnly => {
-            match elasto.resolved_linear_solver {
-                FdmMechanicalSolverKindIR::DirectCudssMkl => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
-                }
-                FdmMechanicalSolverKindIR::SpectralZThomasPcg => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_SPECTRAL_Z_PCG
-                }
-                FdmMechanicalSolverKindIR::GeometricMg => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG
-                }
-                FdmMechanicalSolverKindIR::Auto | FdmMechanicalSolverKindIR::ExplicitOnly => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_AUTO
-                }
-            }
+            ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_AUTO
         }
     };
 
@@ -1030,7 +1029,8 @@ pub(crate) fn bind_elastodynamics_to_handle(
         },
     };
 
-    let rc = unsafe { ffi::fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &desc, &ext) };
+    let extended = quadrature.descriptor(ext);
+    let rc = unsafe { ffi::fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &desc, &extended.base) };
     if rc != ffi::FULLMAG_FDM_OK {
         let msg = unsafe {
             let err = ffi::fullmag_fdm_backend_last_error(handle);
@@ -1098,6 +1098,9 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             "cell",
             "mech_grid",
             mech_cells,
+        ),
+        "eden_mel" if elasto.mode == FdmMechanicalModeIR::PrescribedStrain => (
+            ffi::FULLMAG_FDM_MECH_FIELD_EDEN_MEL, 1usize, "scalar", "sample", "full", mag_cell_count,
         ),
         "eden_mel" => (
             ffi::FULLMAG_FDM_MECH_FIELD_EDEN_MEL,

@@ -8,6 +8,7 @@ export const LIVE_VIEWPORT_MODULE_IDS = [
   "viewport-3d",
   "field-map",
   "live-charts",
+  "script-editor",
 ] as const;
 
 export type ViewportTabDomain = "blue" | "teal" | "green" | "mauve" | "neutral";
@@ -27,9 +28,10 @@ export interface ViewportSplitPreset {
 }
 
 const PREFERRED_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
-  "field-map": ["live-charts", "viewport-3d"],
-  "live-charts": ["field-map", "viewport-3d"],
-  "viewport-3d": ["field-map", "live-charts"],
+  "field-map": ["live-charts", "viewport-3d", "script-editor"],
+  "live-charts": ["field-map", "viewport-3d", "script-editor"],
+  "script-editor": ["viewport-3d", "field-map", "live-charts"],
+  "viewport-3d": ["script-editor", "field-map", "live-charts"],
   "analysis-plots": [],
 };
 
@@ -95,6 +97,13 @@ export function resolveViewportTabDisplayMeta(
         shortLabel: "Live Charts",
         compactLabel: "Live",
         domain: "green",
+        isLive: true,
+      };
+    case "script-editor":
+      return {
+        shortLabel: "Script",
+        compactLabel: "Script",
+        domain: "neutral",
         isLive: true,
       };
     case ANALYZE_VIEWPORT_MODULE_ID:

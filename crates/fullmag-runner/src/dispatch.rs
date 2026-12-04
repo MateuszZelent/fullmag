@@ -3237,7 +3237,7 @@ pub(crate) fn execute_fem_eigen_with_producer_identity_and_parallel_policy(
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }
@@ -3349,7 +3349,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }
@@ -3421,7 +3421,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_ide
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }
@@ -3916,60 +3916,24 @@ fn record_native_fem_initial_field_snapshots(
         return Ok(());
     }
 
-    let mut names = artifacts.due_accepted_step_fields(current_stats.step, false);
-    names.extend(field_schedules.iter().map(|schedule| schedule.name.clone()));
-    names.sort();
-    names.dedup();
-    for name in names {
-        if engine == FemEngine::CpuNative
-            && crate::fem::relax::snapshots::is_antenna_field_snapshot(&name)
-        {
-            artifacts.record_field_snapshot(
-                crate::fem::relax::snapshots::build_antenna_field_snapshot(
-                    plan,
-                    &name,
-                    current_stats.step,
-                    current_stats.time,
-                    current_stats.dt,
-                )?,
-            )?;
-        } else if backend.has_cpu_mechanics()
-            && crate::fem::relax::snapshots::is_mechanics_field_snapshot(&name)
-        {
-            artifacts.record_field_snapshot(
-                crate::fem::relax::snapshots::build_mechanics_field_snapshot(
-                    backend,
-                    &name,
-                    current_stats.step,
-                    current_stats.time,
-                    current_stats.dt,
-                )?,
-            )?;
-        } else if artifacts.is_streaming() {
-            let snapshot = backend.begin_field_snapshot(
-                &name,
-                current_stats.step,
-                current_stats.time,
-                current_stats.dt,
-            )?;
-            artifacts.record_native_fem_field_snapshot(snapshot)?;
-        } else {
-            let values = crate::fem::relax::snapshots::copy_native_fem_field_snapshot(
-                backend, &name, node_count,
-            )?;
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name,
-                step: current_stats.step,
-                time: current_stats.time,
-                solver_dt: current_stats.dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: (current_stats.step as u64).saturating_add(1),
-                values: FieldSnapshot::flatten_vec3(values),
-            })?;
-        }
+    let separate = artifacts.separates_fem_llg_field_schedules(plan);
+    let accepted = artifacts.due_accepted_step_fields(current_stats.step, false);
+    let regular = field_schedules
+        .iter()
+        .map(|schedule| schedule.name.as_str());
+    for (name, targets) in
+        crate::fem::relax::snapshots::field_sample_targets(regular, accepted, separate)
+    {
+        crate::fem::relax::snapshots::record_field_sample(
+            backend,
+            engine,
+            plan,
+            artifacts,
+            node_count,
+            name,
+            current_stats,
+            targets,
+        )?;
     }
     advance_due_schedules(field_schedules, current_stats.time);
 
@@ -4046,7 +4010,7 @@ fn execute_native_fem(
         live.as_ref()
             .is_some_and(|consumer| consumer.initial_snapshot),
         native_relaxation_step.is_some(),
-        !field_schedules.is_empty(),
+        !field_schedules.is_empty() || artifact_writer.as_ref().is_some_and(ArtifactPipelineSender::has_accepted_step_fields),
         stage_autosave_initial_table_requested,
     );
 
@@ -4300,6 +4264,7 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
+    artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
     if native_relaxation_step.is_some() && current_stats.step == 0 {
         artifacts.record_scalar(&current_stats)?;
     }

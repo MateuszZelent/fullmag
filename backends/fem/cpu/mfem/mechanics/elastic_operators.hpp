@@ -33,6 +33,7 @@
 namespace fullmag::fem {
 
 struct SpatialMagneticFieldViews {
+    double uniform_parent_ms = 0.0;
     const double *ms_node = nullptr;
     uint32_t ms_node_len = 0u;
     const double *ms_elem = nullptr;
@@ -43,6 +44,10 @@ struct SpatialMagneticFieldViews {
     uint32_t ku2_node_len = 0u;
     const double *kc1_node = nullptr;
     uint32_t kc1_node_len = 0u;
+    const double *kc2_node = nullptr;
+    uint32_t kc2_node_len = 0u;
+    const double *kc3_node = nullptr;
+    uint32_t kc3_node_len = 0u;
     const double *ea_x_node = nullptr;
     const double *ea_y_node = nullptr;
     const double *ea_z_node = nullptr;
@@ -128,6 +133,12 @@ public:
     /// (Ms_field, Ms_element_field, Ku_field, Ku2_field, Kc1_field, uniaxial_axis_*_field).
     void set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views);
 
+    /// Visit the engineering strain operator (6 x vector DOFs) used to generate thermal stress.
+    bool visit_kv_noise_strains(int elem, const std::function<void(const mfem::DenseMatrix &, double)> &visit) const;
+    bool uses_projected_kv_noise(int elem) const;
+    /// Mean gradients for elements whose stiffness and material damping use B-bar, ordered [3*a + axis].
+    std::vector<double> bbar_mean_gradient(int elem) const;
+
     /// Sample exact discrete Kelvin-Voigt FDT thermal force on element elem_idx using the
     /// IDENTICAL element strain operator as assemble_base_matrices (MITC6/ANS+EAS-1 with exact
     /// Schur projection on Prism6, B-bar on Tet10/Hex8, or standard B).
@@ -141,6 +152,14 @@ public:
 
     /// Assemble consistent M, positive lumped M_L, stiffness K, and damping D.
     bool assemble_base_matrices(std::string &error);
+
+    // A scalar mass at each vertex commutes with the tangent projection for oblique rollers.
+    double central_difference_diagonal(int i) const {
+        return constraints_.general_roller_constraints.empty() ? lumped_damping_(i) : 0.0;
+    }
+
+    /// Bounds the explicit wave and viscous steps for the assembled operators and unit spins.
+    bool central_difference_limit(double &dt_limit_s, bool &has_damping_remainder, std::string &error) const;
 
     /// Assemble Melcher O(omega^2) linearized rotational stiffness K_rot(m_parent_soa).
     /// m_parent_soa has layout [mx_0..mx_{N-1}, my_0..my_{N-1}, mz_0..mz_{N-1}].
@@ -218,10 +237,11 @@ public:
         return materials_by_marker_;
     }
 
-private:
-    bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
-    bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
-    double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+
+    // Shared with CUDA setup to keep quadrature, local anisotropy and magnetic mass identical.
+    int coupling_quadrature_order(const mfem::FiniteElement &fe, const ElasticRegionMaterial &mat) const;
+    bool rotation_active(const ElasticRegionMaterial &mat) const noexcept;
+    double inverse_magnetic_weight(uint32_t vertex, const std::vector<double> &parent_magnetic_volumes) const noexcept;
     bool has_spatial_anisotropy_fields() const noexcept;
     ElasticRegionMaterial resolve_local_material_at_qp(
         int elem_idx,
@@ -229,10 +249,18 @@ private:
         const mfem::Vector &m_shape,
         const ElasticRegionMaterial &base_mat) const noexcept;
 
+private:
+    bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
+    bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
+    double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+
+
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     std::unordered_map<uint32_t, ElasticRegionMaterial> materials_by_marker_;
     MechanicalConstraintSet constraints_;
     SpatialMagneticFieldViews spatial_mag_{};
+    void rebuild_lumped_magnetic_weights();
+    std::vector<double> magnetic_volumes_, magnetic_moments_;
     bool use_mitc6_ans_eas_ = false;
     bool use_b_bar_sri_ = false;
     bool has_any_rotation_ = false;

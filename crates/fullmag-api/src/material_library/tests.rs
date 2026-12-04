@@ -24,7 +24,7 @@ fn persists_custom_entries_after_reopen() {
     let store = MaterialLibraryStore::open(&path).unwrap();
     let catalog = store.list().unwrap();
     assert_eq!(catalog.revision, revision);
-    assert_eq!(catalog.entries.len(), 6);
+    assert_eq!(catalog.entries.len(), 11);
     let loaded = catalog
         .entries
         .iter()
@@ -52,7 +52,12 @@ fn builtins_cannot_be_changed_or_deleted() {
             "builtin:cofeb",
             "builtin:yig",
             "builtin:nickel",
-            "builtin:iron"
+            "builtin:iron",
+            "builtin:ggg",
+            "builtin:sio2",
+            "builtin:silicon",
+            "builtin:aluminum",
+            "builtin:yz_linbo3",
         ]
     );
     for entry in catalog.entries {
@@ -68,7 +73,7 @@ fn builtins_cannot_be_changed_or_deleted() {
             .contains("read-only"));
         assert!(store.create(custom(&entry.id)).is_err());
     }
-    assert_eq!(store.list().unwrap().entries.len(), 5);
+    assert_eq!(store.list().unwrap().entries.len(), 10);
 }
 
 #[test]
@@ -167,7 +172,7 @@ fn validates_finite_values_and_required_alpha() {
     let mut store = MaterialLibraryStore::open(&directory.path().join("library.db")).unwrap();
     for value in [f64::NAN, f64::INFINITY, -1.0] {
         let mut input = custom("custom:bad");
-        input.properties.alpha = value;
+        input.properties.alpha = Some(value);
         assert!(store.create(input).is_err());
     }
     let mut input = custom("custom:bad-ms");
@@ -221,17 +226,12 @@ fn material_library_scene_source_survives_save_and_does_not_change_execution_ide
     scene.materials.push(SceneMaterialAsset {
         id: "mat:model-copy".into(),
         name: "Model copy".into(),
+        material_class: fullmag_authoring::MaterialClass::Ferromagnet,
         properties: ScriptBuilderMaterialState {
             ms: entry.properties.ms,
             aex: entry.properties.aex,
             alpha: entry.properties.alpha,
-            dind: None,
-            dbulk: None,
-            ku1: None,
-            ku2: None,
-            kc1: None,
-            kc2: None,
-            kc3: None,
+            ..Default::default()
         },
         references: Vec::new(),
         source: None,
@@ -295,13 +295,54 @@ fn material_library_preserves_seed_values_and_reference_urls() {
         assert_eq!(entry.id, id);
         assert_eq!(entry.properties.ms, Some(ms));
         assert_eq!(entry.properties.aex, Some(aex));
-        assert_eq!(entry.properties.alpha, alpha);
+        assert_eq!(entry.properties.alpha, Some(alpha));
         assert!(entry.properties.dind.is_none() && entry.properties.dbulk.is_none());
         assert_eq!(
             entry.references[0].url.as_deref(),
             Some(format!("https://doi.org/{doi}").as_str())
         );
     }
+}
+
+#[test]
+fn material_library_exposes_five_elastic_solid_builtins_and_accepts_alpha_free_elastic_requests() {
+    use crate::material_library::{MaterialClass, MaterialElasticSymmetry};
+    let directory = tempfile::tempdir().unwrap();
+    let store = MaterialLibraryStore::open(&directory.path().join("library.db")).unwrap();
+    let entries = store.list().unwrap().entries;
+    assert_eq!(entries.len(), 10);
+    for (entry, (id, rho, sym, doi)) in entries[5..].iter().zip([
+        ("builtin:ggg", 7080.0, MaterialElasticSymmetry::Cubic, "10.1063/1.1659195"),
+        ("builtin:sio2", 2200.0, MaterialElasticSymmetry::Isotropic, "10.1007/978-3-662-06938-7"),
+        ("builtin:silicon", 2329.0, MaterialElasticSymmetry::Cubic, "10.1109/JMEMS.2009.2039697"),
+        ("builtin:aluminum", 2700.0, MaterialElasticSymmetry::Isotropic, "10.1063/1.3253150"),
+        ("builtin:yz_linbo3", 4647.0, MaterialElasticSymmetry::Trigonal3m, "10.1121/1.1910709"),
+    ]) {
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.material_class, MaterialClass::ElasticSolid);
+        assert!(entry.properties.ms.is_none());
+        assert!(entry.properties.aex.is_none());
+        assert!(entry.properties.alpha.is_none());
+        assert_eq!(entry.properties.density_kg_m3, Some(rho));
+        assert_eq!(entry.properties.elastic_symmetry, Some(sym));
+        assert_eq!(
+            entry.references[0].url.as_deref(),
+            Some(format!("https://doi.org/{doi}").as_str())
+        );
+    }
+    let elastic_write: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "name": "Quartz",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 2650.0,
+            "elastic_symmetry": "isotropic",
+            "youngs_modulus_pa": 72e9,
+            "poissons_ratio": 0.17
+        }
+    }))
+    .unwrap();
+    assert_eq!(elastic_write.material_class, MaterialClass::ElasticSolid);
+    assert!(elastic_write.properties.alpha.is_none());
 }
 
 #[test]

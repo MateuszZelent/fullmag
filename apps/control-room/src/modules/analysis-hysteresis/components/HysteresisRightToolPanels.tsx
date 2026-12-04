@@ -227,6 +227,17 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
     (patch: Partial<typeof settings>) => {
       viewStore.patch(patch);
       const nextSettings = viewStore.get();
+      analysisContextStore.patchSpatialVisualization({
+        ...(patch.fieldPlane !== undefined ? { plane: patch.fieldPlane } : {}),
+        ...(patch.sliceFraction !== undefined ? { sliceFraction: patch.sliceFraction } : {}),
+        ...(patch.showArrows !== undefined ? { showArrows: patch.showArrows } : {}),
+        ...(patch.showNodes !== undefined ? { showContours: patch.showNodes } : {}),
+        ...(patch.fieldComponent === "x" ||
+        patch.fieldComponent === "y" ||
+        patch.fieldComponent === "z"
+          ? { component: patch.fieldComponent }
+          : {}),
+      });
       if (!activeSource || !stageData) return;
       const selectedPoint =
         stageData.points.find((p) => p.point_id === nextSettings.activePointId) ??

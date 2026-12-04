@@ -22,6 +22,9 @@
   --color-fm-strong: var(--fm-border-strong);
   --color-fm-accent: var(--fm-accent);
   --color-fm-accent-soft: var(--fm-accent-soft);
+  --color-fm-analyze-accent: var(--fm-analyze-accent);
+  --color-fm-analyze-accent-text: var(--fm-analyze-accent-text);
+  --color-fm-analyze-accent-soft: var(--fm-analyze-accent-soft);
   --color-fm-success: var(--fm-success);
   --color-fm-warning: var(--fm-warning);
   --color-fm-danger: var(--fm-danger);

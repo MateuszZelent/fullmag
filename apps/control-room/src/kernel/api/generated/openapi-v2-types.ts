@@ -788,6 +788,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/dsl-schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_dsl_schema"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/gpus": {
         parameters: {
             query?: never;
@@ -4395,6 +4411,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/model/script/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_analyze"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/script/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/script/bind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_bind"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/script/patch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_patch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/script/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_restore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/model/script/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_save"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/model/spin-interfaces": {
         parameters: {
             query?: never;
@@ -6810,6 +6922,24 @@ export interface components {
         };
         /** @enum {string} */
         ArtifactSampleIndexing: "source_nodes" | "sample_nodes" | "point_samples" | "tet4_cell_local_nodes" | "cell_centers";
+        /** @description Specification for one mutable attribute on a Fullmag handle (e.g. `MagnetHandle.Ms`). */
+        AttributeSpec: {
+            annotation?: string | null;
+            control?: string | null;
+            domain?: string;
+            exclusive_min?: boolean;
+            id?: string;
+            /** Format: double */
+            max?: number | null;
+            /** Format: double */
+            min?: number | null;
+            name?: string;
+            owner?: string;
+            quantity_id?: string | null;
+            scene_field?: string | null;
+            summary?: string;
+            unit?: string | null;
+        };
         Author: {
             affiliation?: string | null;
             email?: string | null;
@@ -6897,6 +7027,7 @@ export interface components {
             base_revision?: number | null;
             /** @enum {string} */
             kind: "create_material";
+            material_class?: components["schemas"]["MaterialClass"];
             material_id: string;
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
@@ -7117,6 +7248,11 @@ export interface components {
             min: number[];
             size: number[];
         };
+        /** @description Half-open UTF-8 byte range `[start, end)` within a Python script source. */
+        ByteRange: {
+            end: number;
+            start: number;
+        };
         CapabilityMap: {
             /** @description Planner-owned operation gating for the currently resolved execution lane. */
             active_lane: components["schemas"]["ActiveLaneCapabilitySnapshot"];
@@ -7132,8 +7268,19 @@ export interface components {
             preview_2d: boolean;
             preview_3d: boolean;
             scalar_history: boolean;
+            script_authoring?: null | components["schemas"]["ScriptAuthoringCapabilityMap"];
             structured_grid: boolean;
             transport_authoring?: null | components["schemas"]["TransportAuthoringCapabilityMap"];
+        };
+        /** @description A Jupyter / VS Code `# %%` percent-cell section discovered in the script. */
+        CellSection: {
+            body_span: components["schemas"]["ByteRange"];
+            command_count: number;
+            end_line: number;
+            header_span: components["schemas"]["ByteRange"];
+            index: number;
+            start_line: number;
+            title: string;
         };
         CheckpointCreateRequest: {
             /** Format: int64 */
@@ -7348,6 +7495,19 @@ export interface components {
             error?: string | null;
             execution_binding?: null | components["schemas"]["CommandExecutionBinding"];
             request_id?: string | null;
+        };
+        /** @description Specification for one Fullmag Python DSL command (method or constructor). */
+        CommandSpec: {
+            aliases?: string[];
+            doc_path?: string | null;
+            domain?: string;
+            id?: string;
+            name?: string;
+            owner?: string | null;
+            param_groups?: string[];
+            params?: components["schemas"]["ParamSpec"][];
+            summary?: string;
+            surface?: string[];
         };
         CommandStatusResource: {
             client_intent_id?: string | null;
@@ -7640,6 +7800,25 @@ export interface components {
             /** @enum {string} */
             kind: "pool";
         };
+        /** @description A top-level constant assignment with its definition span and cross-file usage count. */
+        ConstDefinition: {
+            def_span: components["schemas"]["ByteRange"];
+            line: number;
+            name: string;
+            name_span: components["schemas"]["ByteRange"];
+            /** Format: double */
+            numeric_value_si?: number | null;
+            usage_count: number;
+            usage_spans: components["schemas"]["ByteRange"][];
+            value_editability: components["schemas"]["EditabilityClass"];
+            value_span: components["schemas"]["ByteRange"];
+            value_text: string;
+        };
+        /**
+         * @description Strategy when an edit targets an Option-A `SingleConstRef` binding (`MS_PY = 800e3`).
+         * @enum {string}
+         */
+        ConstEditStrategy: "protect" | "edit_definition" | "override_locally";
         ConstraintActivationSchema: {
             /** @enum {string} */
             kind: "all_stages";
@@ -7836,6 +8015,30 @@ export interface components {
             base_revision: number;
             resource: components["schemas"]["SceneCurrentTransport"];
         };
+        /** @description Resolved inspector context at the current cursor byte offset. */
+        CursorContext: {
+            active_param?: string | null;
+            attribute_name?: string | null;
+            callee?: string | null;
+            cell_index?: number | null;
+            cell_title?: string | null;
+            command_id?: string | null;
+            const_name?: string | null;
+            cursor_byte: number;
+            domain?: string | null;
+            editability?: null | components["schemas"]["EditabilityClass"];
+            entity_id?: string | null;
+            handle_var?: string | null;
+            kind: components["schemas"]["CursorContextKind"];
+            parsed_args?: components["schemas"]["ParsedCallArg"][];
+            position: components["schemas"]["LineCol"];
+            span: components["schemas"]["ByteRange"];
+        };
+        /**
+         * @description Five Dynamic Command Inspector contexts resolved from cursor position in the script.
+         * @enum {string}
+         */
+        CursorContextKind: "command" | "incomplete" | "constant" | "cell" | "document";
         DefaultPlanarOperatorState: {
             /** @enum {string} */
             kind: "plane_sample";
@@ -7851,6 +8054,68 @@ export interface components {
             /** Format: double */
             position_fraction: number;
         };
+        DeleteEntityPreviewRequest: {
+            entity_id: string;
+            handle_var?: string | null;
+            region_ids?: string[];
+        };
+        /** @description Complete impact preview returned before removing an entity from a script. */
+        DeleteImpactPreview: {
+            /**
+             * @description True when every discovered cross-reference has an auto-removable delete plan so
+             *     `confirmed_cascade: true` can execute cleanly without leaving dangling references.
+             */
+            can_cascade_delete_cleanly?: boolean;
+            entity_id: string;
+            handle_var?: string | null;
+            impacted_surfaces: components["schemas"]["DeleteReferenceSurface"][];
+            owned_statement_spans: components["schemas"]["ByteRange"][];
+            references: components["schemas"]["DeleteReferenceHit"][];
+            safe_to_delete_without_cascade: boolean;
+            warnings: string[];
+        };
+        /** @description One cross-reference hit discovered on a delete surface. */
+        DeleteReferenceHit: {
+            /**
+             * @description True when this cross-reference is a standalone top-level declarative DSL statement
+             *     that can be removed cleanly as part of an explicit `confirmed_cascade: true` delete
+             *     plan without leaving dangling variable references or deleting unrelated entities.
+             */
+            auto_removable?: boolean;
+            blocks_auto_delete: boolean;
+            callee_or_context: string;
+            end: components["schemas"]["LineCol"];
+            matched_token: string;
+            removal_span?: null | components["schemas"]["ByteRange"];
+            snippet: string;
+            span: components["schemas"]["ByteRange"];
+            start: components["schemas"]["LineCol"];
+            surface: components["schemas"]["DeleteReferenceSurface"];
+        };
+        /**
+         * @description The 10 cross-reference surfaces scanned by [`scan_delete_references`].
+         * @enum {string}
+         */
+        DeleteReferenceSurface: "couplings" | "drives" | "monitors" | "frozen_spins" | "transport_and_spin" | "antennas_and_leads" | "per_magnet_mesh_or_fdm" | "boundaries_and_mechanics" | "regions_and_handle_refs" | "loops_and_helpers";
+        /**
+         * @description Formatting and naming conventions detected from the script for lossless patching
+         *     and aligned `StatementIR` fragment rendering (`StyleHints`).
+         */
+        DetectedStyle: {
+            fm_alias: string;
+            has_bom: boolean;
+            indent_width: number;
+            line_ending: components["schemas"]["LineEnding"];
+            quote_style: components["schemas"]["QuoteStyle"];
+            study_var?: string | null;
+            trailing_comma: boolean;
+            uses_tabs: boolean;
+        };
+        /**
+         * @description Diagnostic severity level for static CST diagnostics.
+         * @enum {string}
+         */
+        DiagnosticSeverity: "error" | "warning" | "info";
         /** @description A Fullmag instance answering on one loopback port. */
         DiscoveredInstance: {
             /** @description Process identity of the instance's API (`x-fullmag-api-instance`). */
@@ -7864,6 +8129,11 @@ export interface components {
             port: number;
             sessions: components["schemas"]["InstanceSessionSummary"][];
         };
+        /**
+         * @description Server-owned disk write policy governing `POST /v2/sessions/current/model/script/save`.
+         * @enum {string}
+         */
+        DiskWritePolicy: "direct" | "explicit_save_only" | "export_copy_only" | "host_dialog_required";
         DisplayPatch: {
             active_quantity_id?: string | null;
             auto_contrast?: boolean | null;
@@ -7992,6 +8262,27 @@ export interface components {
             kind: "stage_ids";
             stage_ids: string[];
         };
+        /**
+         * @description Single-source `dsl_schema.v1` catalog deserialized from Python introspection and
+         *     enriched dynamically with the canonical `fullmag_quantities` catalog.
+         */
+        DslSchema: {
+            attributes?: {
+                [key: string]: components["schemas"]["AttributeSpec"];
+            };
+            commands?: {
+                [key: string]: components["schemas"]["CommandSpec"];
+            };
+            enums?: {
+                [key: string]: components["schemas"]["EnumSpec"];
+            };
+            param_groups?: {
+                [key: string]: components["schemas"]["ParamGroupSpec"][];
+            };
+            quantities?: components["schemas"]["QuantitySchemaEntry"][];
+            schema_sha256?: string;
+            schema_version?: string;
+        };
         DynamicStructureFactorResource: {
             artifact_ref: string;
             bounded: boolean;
@@ -8027,6 +8318,50 @@ export interface components {
             wavevector_count: number;
             wavevector_unit: string;
             x_m: number[];
+        };
+        /**
+         * @description Option-A editability classification protecting custom user Python code from
+         *     silent overwriting during surgical UI -> script synchronization.
+         */
+        EditabilityClass: {
+            /** @enum {string} */
+            kind: "literal";
+        } | {
+            factor_symbol: string;
+            /** @enum {string} */
+            kind: "unit_scaled_literal";
+            /** Format: double */
+            scale_si: number;
+        } | {
+            def_span: components["schemas"]["ByteRange"];
+            /** @enum {string} */
+            kind: "single_const_ref";
+            symbol: string;
+            usage_count: number;
+        } | {
+            /** @enum {string} */
+            kind: "complex_expr";
+        } | {
+            /** @enum {string} */
+            kind: "env_read";
+        } | {
+            /** @enum {string} */
+            kind: "dict_lookup";
+        } | {
+            /** @enum {string} */
+            kind: "loop_generated";
+        } | {
+            /** @enum {string} */
+            kind: "unpacked_kwargs";
+        } | {
+            /** @enum {string} */
+            kind: "branch_bound";
+        } | {
+            /** @enum {string} */
+            kind: "helper_indirected";
+        } | {
+            /** @enum {string} */
+            kind: "unmapped";
         };
         EigenModeResourceRef: {
             artifact_revision: string;
@@ -8069,6 +8404,15 @@ export interface components {
             /** Format: int64 */
             revision: number;
             total: number;
+        };
+        /** @description Named enumeration specification (promoted from `SUPPORTED_*` / `Literal[...]`). */
+        EnumSpec: {
+            description?: string | null;
+            id?: string;
+            labels?: {
+                [key: string]: string;
+            };
+            values?: unknown[];
         };
         EquilibriumRefResource: components["schemas"]["EquilibriumReferenceResource"] | string;
         EquilibriumReferenceResource: {
@@ -10450,6 +10794,7 @@ export interface components {
             field_vector_A_per_m?: number[] | null;
             has_non_converged_steps?: boolean | null;
             is_reversal_field?: boolean | null;
+            loop_id?: string | null;
             m_avg: number[];
             /** Format: double */
             m_ip: number;
@@ -10486,6 +10831,7 @@ export interface components {
             /** Format: int32 */
             reversal_index?: number | null;
             run_status?: string | null;
+            segment_id?: string | null;
             settle_status?: string | null;
             snapshot_id?: string | null;
             snapshot_json_artifact_ref?: string | null;
@@ -10920,6 +11266,16 @@ export interface components {
             schema_version: string;
             solver: components["schemas"]["SceneSpinSolverPolicy"];
         };
+        /** @description 1-based line and 1-based UTF-8 byte column within a Python script source. */
+        LineCol: {
+            column: number;
+            line: number;
+        };
+        /**
+         * @description Line ending style detected from the script source.
+         * @enum {string}
+         */
+        LineEnding: "lf" | "crlf";
         /**
          * @description Typed request for preparing the immutable scene revision in the current
          *     Live session. Execution intent and display projection are captured by the
@@ -11179,6 +11535,12 @@ export interface components {
             origin?: null | components["schemas"]["MaskLibraryCallResource"];
             time?: null | components["schemas"]["MaskFunctionResource"];
         };
+        /** @enum {string} */
+        MaterialAnisotropyReference: "clamped" | "stress_free";
+        /** @enum {string} */
+        MaterialClass: "ferromagnet" | "magnetoelastic" | "elastic_solid";
+        /** @enum {string} */
+        MaterialElasticSymmetry: "isotropic" | "cubic" | "hexagonal" | "trigonal_3m";
         MaterialLibraryDeleteRequest: {
             /**
              * Format: int64
@@ -11196,6 +11558,7 @@ export interface components {
         MaterialLibraryEntryResource: {
             id: string;
             kind: components["schemas"]["SceneMaterialSourceKind"];
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references: components["schemas"]["MaterialReferenceResource"][];
@@ -11226,6 +11589,7 @@ export interface components {
         };
         MaterialLibraryWriteRequest: {
             id?: string | null;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references?: components["schemas"]["MaterialReferenceResource"][];
@@ -11234,6 +11598,8 @@ export interface components {
             source_project?: string | null;
             summary?: string | null;
         };
+        /** @enum {string} */
+        MaterialMagnetoelasticKind: "isotropic" | "cubic" | "hexagonal";
         MaterialParameterFieldDataListResource: {
             fields: components["schemas"]["MaterialParameterFieldDataSummaryResource"][];
             /** Format: int64 */
@@ -11322,6 +11688,7 @@ export interface components {
             warnings?: string[] | null;
         };
         MaterialPatchRequest: {
+            material_class?: null | components["schemas"]["MaterialClass"];
             name?: string | null;
             properties?: null | components["schemas"]["MaterialPropertiesPatchRequest"];
             references?: components["schemas"]["MaterialReferenceResource"][] | null;
@@ -11331,8 +11698,28 @@ export interface components {
             Dbulk?: null | components["schemas"]["NullableF64PatchValue"];
             Dind?: null | components["schemas"]["NullableF64PatchValue"];
             Ms?: null | components["schemas"]["NullableF64PatchValue"];
-            /** Format: double */
-            alpha?: number | null;
+            alpha?: null | components["schemas"]["NullableF64PatchValue"];
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            b1_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b2_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b3_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b4_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            c11_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c12_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c13_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c14_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c33_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c44_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            density_kg_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            lambda_100?: null | components["schemas"]["NullableF64PatchValue"];
+            lambda_111?: null | components["schemas"]["NullableF64PatchValue"];
+            lambda_s?: null | components["schemas"]["NullableF64PatchValue"];
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            mechanical_damping_eta_m_per_s?: null | components["schemas"]["NullableF64PatchValue"];
+            poissons_ratio?: null | components["schemas"]["NullableF64PatchValue"];
+            youngs_modulus_pa?: null | components["schemas"]["NullableF64PatchValue"];
         };
         MaterialPropertiesResource: {
             /** Format: double */
@@ -11344,7 +11731,45 @@ export interface components {
             /** Format: double */
             Ms?: number | null;
             /** Format: double */
-            alpha: number;
+            alpha?: number | null;
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            /** Format: double */
+            b1_j_m3?: number | null;
+            /** Format: double */
+            b2_j_m3?: number | null;
+            /** Format: double */
+            b3_j_m3?: number | null;
+            /** Format: double */
+            b4_j_m3?: number | null;
+            /** Format: double */
+            c11_pa?: number | null;
+            /** Format: double */
+            c12_pa?: number | null;
+            /** Format: double */
+            c13_pa?: number | null;
+            /** Format: double */
+            c14_pa?: number | null;
+            /** Format: double */
+            c33_pa?: number | null;
+            /** Format: double */
+            c44_pa?: number | null;
+            /** Format: double */
+            density_kg_m3?: number | null;
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            /** Format: double */
+            lambda_100?: number | null;
+            /** Format: double */
+            lambda_111?: number | null;
+            /** Format: double */
+            lambda_s?: number | null;
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            /** Format: double */
+            mechanical_damping_eta_m_per_s?: number | null;
+            /** Format: double */
+            poissons_ratio?: number | null;
+            /** Format: double */
+            youngs_modulus_pa?: number | null;
         };
         MaterialReferenceResource: {
             citation?: string | null;
@@ -11353,6 +11778,7 @@ export interface components {
         };
         MaterialResource: {
             id: string;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references?: components["schemas"]["MaterialReferenceResource"][];
@@ -12894,6 +13320,76 @@ export interface components {
             /** Format: int64 */
             worker_peak_rss_bytes?: number | null;
         };
+        /**
+         * @description Specification for polymorphic parameter groups or mutually exclusive alias sets
+         *     (e.g. `Box`, `b_ext`, `solver`, `add_relax`, `Demag`).
+         */
+        ParamGroupSpec: {
+            command?: string | null;
+            description?: string | null;
+            id?: string;
+            label?: string;
+            mode?: string;
+            params?: string[];
+        };
+        /** @description Specification for one parameter of a Fullmag Python DSL command. */
+        ParamSpec: {
+            alias_of?: string | null;
+            annotation?: string | null;
+            choices?: unknown[];
+            choices_ref?: string | null;
+            control?: string | null;
+            default?: unknown;
+            default_repr?: string | null;
+            exclusive_min?: boolean;
+            group?: string | null;
+            kind?: string;
+            /** Format: double */
+            max?: number | null;
+            meaning?: string | null;
+            /** Format: double */
+            min?: number | null;
+            name: string;
+            problem_ir?: string | null;
+            quantity_id?: string | null;
+            required?: boolean;
+            scene_field?: string | null;
+            unit?: string | null;
+            validation?: string | null;
+        };
+        /** @description One parsed positional, keyword, or `**kwargs` argument inside a DSL call. */
+        ParsedCallArg: {
+            editability: components["schemas"]["EditabilityClass"];
+            evaluated_value?: unknown;
+            is_kwargs_splat: boolean;
+            name?: string | null;
+            positional_index?: number | null;
+            span: components["schemas"]["ByteRange"];
+            value_span: components["schemas"]["ByteRange"];
+            value_text: string;
+        };
+        /** @description A parsed DSL call or handle attribute assignment surfaced for Outline & gutter markers. */
+        ParsedCommand: {
+            args?: components["schemas"]["ParsedCallArg"][];
+            attribute_name?: string | null;
+            callee: string;
+            command_id?: string | null;
+            domain?: string | null;
+            editability: components["schemas"]["EditabilityClass"];
+            end: components["schemas"]["LineCol"];
+            entity_id?: string | null;
+            func_end_line: number;
+            handle_var?: string | null;
+            has_kwargs_splat: boolean;
+            is_incomplete: boolean;
+            span: components["schemas"]["ByteRange"];
+            start: components["schemas"]["LineCol"];
+        };
+        /**
+         * @description Execution mode for [`compute_surgical_patch`].
+         * @enum {string}
+         */
+        PatchMode: "preview" | "rebase_check";
         /** @enum {string} */
         PeriodicValidationStatus: "valid" | "invalid" | "stale" | "unavailable";
         /** @enum {string} */
@@ -13806,6 +14302,12 @@ export interface components {
          *     by the handler; the surrounding archive remains source-preserving.
          */
         ProjectAuthoringUpdateRequest: {
+            /**
+             * @description Optional applied working Python script (`S2_applied`) persisted to
+             *     `project/source.py` (archiving previous versions under `project/source-history/{sha256}.py`
+             *     while leaving archival `project/source/script.py` strictly immutable).
+             */
+            applied_source?: string | null;
             /** @description Base64-encoded `.fms` archive bytes. */
             archive_base64: string;
             /** @description Stable label used for diagnostics; it is not a filesystem path. */
@@ -14361,6 +14863,12 @@ export interface components {
             model: components["schemas"]["ModelSummary"];
             outputs: components["schemas"]["OutputsSummary"];
         };
+        ProposedTargetPath: {
+            entity_id?: string | null;
+            field_path: string;
+            scope?: string;
+            value: unknown;
+        };
         PublishExecutionProfileRequest: {
             client_intent_id: string;
             /** Format: int64 */
@@ -14442,6 +14950,23 @@ export interface components {
         QuantityRenderCapability: "renderable" | "unsupported_shape" | "unavailable";
         /** @enum {string} */
         QuantityRequestCapability: "field_vector" | "scalar_resource" | "unsupported_shape" | "unavailable";
+        /** @description Canonical quantity entry projected dynamically from `fullmag_quantities::quantity_catalog()`. */
+        QuantitySchemaEntry: {
+            description: string;
+            domain: string;
+            id: string;
+            label: string;
+            location: string;
+            /** Format: int32 */
+            n_comp: number;
+            quick_access_label?: string | null;
+            scalar_metric_key?: string | null;
+            shape: string;
+            supports_export: boolean;
+            supports_history: boolean;
+            ui_exposed: boolean;
+            unit: string;
+        };
         QuantityTensorDescriptor: {
             axes: string[];
             component_labels: string[];
@@ -14470,6 +14995,11 @@ export interface components {
             contrast_min?: number | null;
             field_component: components["schemas"]["FieldComponent"];
         };
+        /**
+         * @description String quotation preference detected from non-docstring string literals.
+         * @enum {string}
+         */
+        QuoteStyle: "double" | "single";
         RateMetricResource: {
             /** Format: int64 */
             source_revision: number;
@@ -14590,6 +15120,13 @@ export interface components {
             effective: components["schemas"]["RealtimeCommunicationPolicy"];
             /** Format: int64 */
             revision: number;
+        };
+        /** @description Collision or post-patch syntax failure reported by `PatchMode::RebaseCheck`. */
+        RebaseConflict: {
+            edit_span: components["schemas"]["ByteRange"];
+            edited_span: components["schemas"]["ByteRange"];
+            op_index: number;
+            reason: string;
         };
         RecoveryClearResponse: {
             cleared: number;
@@ -14788,6 +15325,8 @@ export interface components {
             scalars_revision: number;
             /** Format: int64 */
             scene_revision?: number | null;
+            /** Format: int64 */
+            script_revision?: number;
             /** Format: int64 */
             simulation_preparation_revision: number;
             /** Format: int64 */
@@ -14996,6 +15535,12 @@ export interface components {
             profile_version: string;
         };
         RuntimeCommandIntent: {
+            /**
+             * @description Explicit opt-in to compute from canonical `SceneDocument` when `S2_applied`
+             *     has unpatched UI drift (`SCENE_AHEAD_UNPATCHED`). Defaults to `false`,
+             *     failing closed with `409 script_scene_unpatched_conflict`.
+             */
+            allow_canonical_scene_fallback?: boolean;
             client_intent_id?: string | null;
             initial_state?: null | components["schemas"]["RuntimeInitialStateRequest"];
             precondition?: null | components["schemas"]["RuntimeCommandPrecondition"];
@@ -15675,6 +16220,7 @@ export interface components {
         };
         SceneMaterialResource: {
             id: string;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: {
                 [key: string]: unknown;
@@ -15687,6 +16233,7 @@ export interface components {
             /** Format: int64 */
             catalog_revision: number;
             kind: components["schemas"]["SceneMaterialSourceKind"];
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["SceneMaterialSourceProperties"];
             references?: components["schemas"]["SceneMaterialReference"][];
@@ -15704,7 +16251,45 @@ export interface components {
             /** Format: double */
             Ms?: number | null;
             /** Format: double */
-            alpha: number;
+            alpha?: number | null;
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            /** Format: double */
+            b1_j_m3?: number | null;
+            /** Format: double */
+            b2_j_m3?: number | null;
+            /** Format: double */
+            b3_j_m3?: number | null;
+            /** Format: double */
+            b4_j_m3?: number | null;
+            /** Format: double */
+            c11_pa?: number | null;
+            /** Format: double */
+            c12_pa?: number | null;
+            /** Format: double */
+            c13_pa?: number | null;
+            /** Format: double */
+            c14_pa?: number | null;
+            /** Format: double */
+            c33_pa?: number | null;
+            /** Format: double */
+            c44_pa?: number | null;
+            /** Format: double */
+            density_kg_m3?: number | null;
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            /** Format: double */
+            lambda_100?: number | null;
+            /** Format: double */
+            lambda_111?: number | null;
+            /** Format: double */
+            lambda_s?: number | null;
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            /** Format: double */
+            mechanical_damping_eta_m_per_s?: number | null;
+            /** Format: double */
+            poissons_ratio?: number | null;
+            /** Format: double */
+            youngs_modulus_pa?: number | null;
         };
         SceneMaterialTransition: {
             /** Format: int32 */
@@ -15839,6 +16424,58 @@ export interface components {
             kind: "sinc_pulse";
             /** Format: double */
             t0: number;
+        };
+        /** @description One structured authoring mutation to translate into lossless [`TextEdit`]s. */
+        ScenePatchOp: {
+            const_strategy?: components["schemas"]["ConstEditStrategy"];
+            entity_id?: string | null;
+            field_path: string;
+            force_override?: boolean;
+            /** @enum {string} */
+            op: "update_value";
+            scope: string;
+            value: unknown;
+        } | {
+            const_strategy?: components["schemas"]["ConstEditStrategy"];
+            entity_id?: string | null;
+            field_path: string;
+            force_override?: boolean;
+            /** @enum {string} */
+            op: "set_kwarg";
+            param_name: string;
+            scope: string;
+            /**
+             * @description When true and a counterpart alias exists (`dt` vs `fix_dt`, `tolA` vs `tolT`,
+             *     `hmax` vs `maximum_element_size`), replace the counterpart alias with `param_name`.
+             */
+            switch_alias?: boolean;
+            value: unknown;
+        } | {
+            entity_id?: string | null;
+            field_path: string;
+            /** @enum {string} */
+            op: "remove_kwarg";
+            param_name: string;
+            scope: string;
+        } | {
+            entity_id?: string | null;
+            field_path: string;
+            /** @enum {string} */
+            op: "set_translation";
+            scope: string;
+            translation_m: number[];
+        } | {
+            domain: string;
+            /** @enum {string} */
+            op: "insert_entity";
+            payload: unknown;
+        } | {
+            confirmed_cascade?: boolean;
+            entity_id: string;
+            handle_var?: string | null;
+            /** @enum {string} */
+            op: "delete_entity";
+            region_ids?: string[];
         };
         ScenePatchRequest: {
             merge_patch: Record<string, unknown>;
@@ -16250,6 +16887,76 @@ export interface components {
             fallback: string | null;
             requested_execution: components["schemas"]["SessionExecutionResource"];
         };
+        /** @description Complete non-executing CST analysis output returned by [`analyze_script`]. */
+        ScriptAnalysis: {
+            bindings: components["schemas"]["ScriptEntityBinding"][];
+            cells: components["schemas"]["CellSection"][];
+            commands: components["schemas"]["ParsedCommand"][];
+            constants: components["schemas"]["ConstDefinition"][];
+            cursor_context: components["schemas"]["CursorContext"];
+            diagnostics: components["schemas"]["ScriptDiagnostic"][];
+            has_syntax_errors: boolean;
+            line_count: number;
+            style: components["schemas"]["DetectedStyle"];
+            surface: components["schemas"]["ScriptSurface"];
+        };
+        ScriptAnalyzeRequest: {
+            cursor_byte?: number | null;
+            source: string;
+        };
+        ScriptAnalyzeResponse: {
+            analysis: components["schemas"]["ScriptAnalysis"];
+            matches_applied: boolean;
+            /** Format: int64 */
+            scene_revision?: number | null;
+            /** Format: int64 */
+            script_revision: number;
+            source_sha256: string;
+        };
+        ScriptApplyRequest: {
+            /** Format: int64 */
+            base_scene_revision?: number | null;
+            consent: components["schemas"]["ScriptExecutionConsent"];
+            /** Format: int64 */
+            expected_script_revision?: number | null;
+            source: string;
+        };
+        ScriptApplyResponse: {
+            /** Format: int64 */
+            binding_revision: number;
+            bindings: components["schemas"]["ScriptEntityBinding"][];
+            dependency_fingerprints: {
+                [key: string]: string;
+            };
+            disk_drift: boolean;
+            disk_sha256?: string | null;
+            /** Format: int64 */
+            scene_revision: number;
+            script_binding_id: string;
+            /** Format: int64 */
+            script_revision: number;
+            source_sha256: string;
+            unpatched_scene_drift: boolean;
+            unsaved_to_disk: boolean;
+        };
+        ScriptAuthoringCapabilityMap: {
+            dsl_schema_version: string;
+            scene_history_capacity: number;
+            surgical_sync: boolean;
+        };
+        ScriptBindRequest: {
+            /** @description Opaque workspace script item identifier registered in `workspace.db` (R2). */
+            workspace_item_id: string;
+        };
+        ScriptBindResponse: {
+            /** Format: int64 */
+            binding_revision: number;
+            disk_sha256?: string | null;
+            disk_write_policy: components["schemas"]["DiskWritePolicy"];
+            script_binding_id: string;
+            /** Format: int64 */
+            script_revision: number;
+        };
         /**
          * @description Static facts of a Python script. Nothing is executed: the file is read
          *     (at most 16 MiB), hashed and scanned line by line.
@@ -16288,15 +16995,171 @@ export interface components {
             unresolved_imports?: string[] | null;
             uses_fullmag?: boolean | null;
         };
+        /** @description A non-executing syntax or static-analysis diagnostic extracted from the CST. */
+        ScriptDiagnostic: {
+            code: string;
+            end: components["schemas"]["LineCol"];
+            message: string;
+            severity: components["schemas"]["DiagnosticSeverity"];
+            span: components["schemas"]["ByteRange"];
+            start: components["schemas"]["LineCol"];
+        };
+        /**
+         * @description Structured 409 conflict body emitted by `POST /v2/sessions/current/model/script/save`
+         *     when an external editor modified the script on disk.
+         */
+        ScriptDiskConflictError: {
+            actual_disk_sha256: string;
+            code: string;
+            disk_source: string;
+            error: string;
+            message: string;
+        };
+        /**
+         * @description Dual-provenance binding linking a `(scope, entity_id, field_path)` scene parameter
+         *     to its concrete CST span and Option-A editability class.
+         */
+        ScriptEntityBinding: {
+            editability: components["schemas"]["EditabilityClass"];
+            entity_id?: string | null;
+            evaluated_value?: unknown;
+            field_path: string;
+            /**
+             * @description 0-based execution order index when confirmed by a Python `runtime_trace`
+             *     record (`Some(idx)` = runtime-confirmed; `None` = static CST only).
+             */
+            runtime_trace_index?: number | null;
+            scope: string;
+            span: components["schemas"]["ByteRange"];
+            value_span: components["schemas"]["ByteRange"];
+        };
+        /**
+         * @description Explicit R3 execution consent pinned to exact source bytes, server-owned
+         *     active file binding identity (`script_binding_id`), and `binding_revision`.
+         */
+        ScriptExecutionConsent: {
+            /** Format: int64 */
+            binding_revision: number;
+            executed_by_user: boolean;
+            script_binding_id: string;
+            script_sha256: string;
+        };
         ScriptFidelityResource: {
             notes: string[];
             round_trip: components["schemas"]["ScriptRoundTripState"];
             /** @description The helper exported a SceneDocument from the script. */
             scene_exported: boolean;
         };
+        ScriptPatchRequest: {
+            /**
+             * Format: int64
+             * @description Base `SceneDocument` revision for ring-buffer diff (defaults to `applied.scene_revision`).
+             */
+            base_scene_revision?: number | null;
+            /**
+             * @description When `true`, atomically persists a clean `preview` patch into server-owned
+             *     `S2_applied` at `target_scene_revision` (R1: zero Python execution, without
+             *     bumping `scene_revision`), or records `unpatched_scene_drift = true` if any
+             *     scene difference is unpatchable. Defaults to `false` (strictly read-only).
+             */
+            commit?: boolean;
+            /** @description Optional strategy for `SingleConstRef` ops derived from scene diffing. */
+            const_strategy?: components["schemas"]["ConstEditStrategy"];
+            delete_entity_preview?: null | components["schemas"]["DeleteEntityPreviewRequest"];
+            /** @description Byte spans modified in the user's buffer since `S2_applied` (for `rebase_check`). */
+            edited_ranges?: components["schemas"]["ByteRange"][];
+            /** @description Optional explicit opt-in to override Option-A protected values. */
+            force_override?: boolean;
+            /** @description `"preview"` (default) or `"rebase_check"`. */
+            mode?: components["schemas"]["PatchMode"];
+            /** @description Explicit surgical patch operations (highest priority when non-empty). */
+            ops?: components["schemas"]["ScenePatchOp"][];
+            /** @description Optional proposed target field paths for lightweight `rebase_check` without full scene JSON. */
+            proposed_target_paths?: components["schemas"]["ProposedTargetPath"][];
+            /** @description Optional proposed target `SceneDocument` JSON for pre-commit `rebase_check` / preview. */
+            proposed_target_scene?: unknown;
+            /** @description Script text to patch; defaults to server-owned `S2_applied` (or disk script). */
+            source?: string | null;
+            /**
+             * Format: int64
+             * @description Target `SceneDocument` revision looked up in the session's 32-rev ring buffer.
+             */
+            target_scene_revision?: number | null;
+        };
+        ScriptPatchResponse: {
+            /** Format: int64 */
+            base_scene_revision?: number | null;
+            /** @description True when `commit: true` persisted the patched source into server-owned `S2_applied`. */
+            committed?: boolean;
+            derived_ops: components["schemas"]["ScenePatchOp"][];
+            patched_source_sha256?: string | null;
+            result: components["schemas"]["SurgicalPatchResult"];
+            /** Format: int64 */
+            script_revision: number;
+            source_sha256: string;
+            /** Format: int64 */
+            target_scene_revision?: number | null;
+            /** @description Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`. */
+            unpatched_scene_drift?: boolean | null;
+        };
+        /** @description Atomic non-executing server-side paired Undo/Redo restore request (ADR 0091 / R1). */
+        ScriptRestoreRequest: {
+            applied_source: string;
+            applied_source_sha256: string;
+            bindings?: components["schemas"]["ScriptEntityBinding"][] | null;
+            /** Format: int64 */
+            expected_scene_revision: number;
+            /** Format: int64 */
+            expected_script_revision: number;
+            scene_document?: unknown;
+            /** Format: int64 */
+            target_scene_revision?: number | null;
+        };
+        ScriptRestoreResponse: {
+            /** Format: int64 */
+            binding_revision: number;
+            bindings: components["schemas"]["ScriptEntityBinding"][];
+            disk_drift: boolean;
+            disk_sha256?: string | null;
+            /** Format: int64 */
+            scene_revision: number;
+            script_binding_id: string;
+            /** Format: int64 */
+            script_revision: number;
+            source_sha256: string;
+            unsaved_to_disk: boolean;
+        };
         /** @enum {string} */
         ScriptRoundTripState: "verified" | "failed" | "not_checked";
+        /** @description R2-safe save request: never accepts any filesystem path from the renderer. */
+        ScriptSaveRequest: {
+            expected_disk_sha256?: string | null;
+            force_overwrite?: boolean;
+            source: string;
+            target?: components["schemas"]["ScriptSaveTarget"];
+        };
+        ScriptSaveResponse: {
+            backup_path?: string | null;
+            bytes_written: number;
+            disk_drift: boolean;
+            disk_sha256: string;
+            preserved_line_ending: string;
+            saved_path: string;
+            /** Format: int64 */
+            script_revision: number;
+            target: components["schemas"]["ScriptSaveTarget"];
+            unsaved_to_disk: boolean;
+        };
+        /** @enum {string} */
+        ScriptSaveTarget: "session_script" | "managed_copy";
         ScriptSourceResponse: {
+            /**
+             * Format: int64
+             * @description Monotonic binding revision incremented whenever the bound file identity changes.
+             */
+            binding_revision?: number;
+            /** @description Dual-provenance / CST entity bindings for the returned script source. */
+            bindings?: components["schemas"]["ScriptEntityBinding"][];
             bytes: number;
             /**
              * @description True when `source` is the canonical Fullmag rendering (managed script
@@ -16304,16 +17167,60 @@ export interface components {
              *     export copy yet and `source` is the user's original, unmodified file.
              */
             canonical?: boolean;
+            /** @description True when the backing disk file changed externally since last apply/load. */
+            disk_drift?: boolean;
+            /** @description Lowercase hex SHA-256 of the backing disk script file, when present on disk. */
+            disk_sha256?: string | null;
+            /**
+             * @description Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,
+             *     populated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload
+             *     operate on actual disk bytes (ADR 0091 / R2).
+             */
+            disk_source?: string | null;
+            /**
+             * @description Server-resolved save policy for this session script (`direct`,
+             *     `explicit_save_only`, `export_copy_only`, or `host_dialog_required`).
+             */
+            disk_write_policy?: components["schemas"]["DiskWritePolicy"];
             /**
              * @description Managed export copy path for `user_file` sessions (the response
              *     carries the copy when it exists, otherwise the read-only original).
              */
             managed_copy_path?: string | null;
-            /** @description Script origin of the session: `user_file`, `generated` or `none`. */
+            /** @description Script origin of the session: `user_file`, `generated`, `project` or `none`. */
             origin?: string;
+            /**
+             * Format: int64
+             * @description SceneDocument revision associated with the current applied script / session.
+             */
+            scene_revision?: number | null;
+            /**
+             * @description Server-owned opaque active file binding identity (canonical `path_key` hash)
+             *     used for R3 consent pinning without exposing renderer-controlled paths.
+             */
+            script_binding_id?: string;
             script_path: string;
+            /**
+             * Format: int64
+             * @description Monotonic authoring script revision owned by the active session (ADR 0091).
+             */
+            script_revision?: number;
             source: string;
+            /** @description Lowercase hex SHA-256 of the returned `source` UTF-8 bytes. */
+            source_sha256?: string;
+            /**
+             * @description True when a UI mutation hit an Option-A-protected construct and could not
+             *     be surgically patched into `S2_applied` (`SCENE_AHEAD_UNPATCHED`).
+             */
+            unpatched_scene_drift?: boolean;
+            /** @description True when the returned `source` differs from the backing disk file. */
+            unsaved_to_disk?: boolean;
         };
+        /**
+         * @description Top-level Fullmag Python authoring surface detected in the script.
+         * @enum {string}
+         */
+        ScriptSurface: "study_builder" | "flat_module" | "def_build";
         ScriptSyncRequest: {
             /**
              * Format: int64
@@ -18165,6 +19072,16 @@ export interface components {
         SurfaceColorSource: "solid" | "orientation" | "component_x" | "component_y" | "component_z" | "magnitude" | "colormap";
         /** @enum {string} */
         SurfaceFieldProjectionMode: "raw_nodal" | "surface_faces" | "thickness_average_z";
+        /** @description Output of [`compute_surgical_patch`]. */
+        SurgicalPatchResult: {
+            applied_ops: number;
+            delete_preview?: null | components["schemas"]["DeleteImpactPreview"];
+            edits: components["schemas"]["TextEdit"][];
+            patched_source?: string | null;
+            rebase_conflicts?: components["schemas"]["RebaseConflict"][];
+            rebase_safe: boolean;
+            unpatchable?: components["schemas"]["UnpatchableItem"][];
+        };
         TableColumnMeta: {
             column_id: string;
             component?: string | null;
@@ -18244,6 +19161,12 @@ export interface components {
         TargetFieldAvailabilityState: "supported" | "materializing" | "ready" | "stale" | "unavailable";
         /** @enum {string} */
         TempCleanupSchema: "on_success" | "always" | "never";
+        /** @description One byte-exact replacement in the script source (`[byte_start, byte_end)`). */
+        TextEdit: {
+            byte_end: number;
+            byte_start: number;
+            replacement: string;
+        };
         /** @description Existing Brown-noise intent; seed is a lossless decimal u64 string on JSON transport. */
         ThermalNoiseResource: {
             /** @description Positive u64 decimal without signs, whitespace or leading zeroes; absent uses entropy. */
@@ -18620,6 +19543,17 @@ export interface components {
             scene_revision: number;
             study_universe_mesh: Record<string, unknown> | null;
             universe: Record<string, unknown> | null;
+        };
+        /** @description Details of an operation blocked by Option-A protection, `**kwargs`, or missing binding. */
+        UnpatchableItem: {
+            editability: components["schemas"]["EditabilityClass"];
+            entity_id?: string | null;
+            field_path: string;
+            line?: number | null;
+            op_index: number;
+            reason: string;
+            scope: string;
+            span?: null | components["schemas"]["ByteRange"];
         };
         UnsupportedAuthoringRecord: {
             [key: string]: unknown;
@@ -21945,6 +22879,33 @@ export interface operations {
         responses: {
             /** @description Human-readable landing page for the realtime AsyncAPI draft */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_get_platform_dsl_schema: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Single-source dsl_schema.v1 catalog enriched with canonical QuantitySpec entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DslSchema"];
+                };
+            };
+            /** @description DSL schema catalog not modified for the supplied ETag */
+            304: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33785,6 +34746,317 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_analyze: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptAnalyzeRequest"];
+            };
+        };
+        responses: {
+            /** @description Non-executing Rust CST analysis of Python buffer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptAnalyzeResponse"];
+                };
+            };
+            /** @description Invalid or oversized script buffer */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_apply: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Script applied to active session SceneDocument (S3) and S2_applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptApplyResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope or invalid/mismatched R3 consent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid desktop/Tauri session authoring pin */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale revision, changed script binding identity, or active run lock */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description User Python script failed to execute or lower */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_bind: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptBindRequest"];
+            };
+        };
+        responses: {
+            /** @description Active session bound to workspace script item without executing Python (R2) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptBindResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope or invalid workspace_item_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Desktop authoring pin missing or invalid */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace or unknown/forgotten workspace script item */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session context changed while binding script */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Format-preserving surgical TextEdit patch or rebase_check result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptPatchResponse"];
+                };
+            };
+            /** @description Invalid patch payload, missing session scope for commit, or oversized source */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace or requested scene revision evicted from 32-rev ring buffer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale scene revision, stale applied source, or active run lock when commit=true */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_restore: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Atomically restored SceneDocument (S3) and S2_applied without executing Python */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptRestoreResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope, sha256 mismatch, or invalid scene payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace or target_scene_revision evicted from ring buffer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Optimistic revision mismatch or active run lock (`accepted_execution_input_locked`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    model_post_sessions_current_model_script_save: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Script saved atomically without BOM preserving CRLF/LF */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptSaveResponse"];
+                };
+            };
+            /** @description Invalid or oversized script payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Script path is read-only in container, escapes output root, or requires desktop host dialog */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description External disk conflict (`script_disk_conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptDiskConflictError"];
+                };
             };
         };
     };

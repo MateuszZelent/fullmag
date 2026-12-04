@@ -32,6 +32,7 @@ function defaultExpandedIds(): ExpandedIdsByTab {
     "diagnostics",
     "helper",
     "errors",
+    "script-outline",
   ];
   const result = {} as ExpandedIdsByTab;
   for (const tab of tabs) {

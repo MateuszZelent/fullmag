@@ -32,7 +32,11 @@ import {
   formatScalarColorbarValueWithDisplayUnit,
   geometryScopeDisplayPatch,
   geometryScopeVectorBudgetPatch,
+  groupVisualizationQuantityItems,
+  isElasticOnlySceneDocument,
   quantitySourcePatch,
+  resolveDefaultObjectVisualizationQuantityId,
+  resolveObjectVisualizationMaterialScope,
   resolveObjectVisualizationPanelTarget,
   resolveAirboxFieldCarrierIdentity,
   resolveSelectedTargetVectorMeshPartRows,
@@ -4586,6 +4590,116 @@ describe("ObjectVisualizationPanelModel", () => {
       target: objectTarget,
     });
     expect(vectorsOffSections.find((s) => s.id === "vectors")?.disabled).toBe(true);
+  });
+
+  it("defaults solid / elastic_solid / elastic_only targets to u, excludes m, and groups Magnetic / Magnetoelastic / Mechanical / Transport", () => {
+    const elasticScene = {
+      objects: [{ id: "sub", role: "solid", material_ref: "mat:ggg" }],
+      materials: [{ id: "mat:ggg", name: "GGG", material_class: "elastic_solid" as const, properties: {} }],
+      elasticity_modules: [{ id: "sub_el", object_id: "sub" }],
+    };
+    expect(isElasticOnlySceneDocument(elasticScene)).toBe(true);
+    expect(
+      resolveObjectVisualizationMaterialScope({
+        object: elasticScene.objects[0],
+        scene: elasticScene,
+      }),
+    ).toBe("elastic_solid");
+    expect(
+      resolveDefaultObjectVisualizationQuantityId(
+        { role: "solid", materialScope: "elastic_solid" },
+        ["m", "sigma", "u"],
+      ),
+    ).toBe("u");
+    expect(
+      resolveDefaultObjectVisualizationQuantityId({ role: "magnet", materialScope: "magnetic" }),
+    ).toBe("m");
+
+    const mixedScene = {
+      objects: [
+        { id: "yig", role: "magnet", material_ref: "mat:yig" },
+        { id: "sub", role: "solid", material_ref: "mat:ggg" },
+      ],
+      materials: [
+        { id: "mat:yig", name: "YIG", material_class: "magnetoelastic" as const, properties: {} },
+        { id: "mat:ggg", name: "GGG", material_class: "elastic_solid" as const, properties: {} },
+      ],
+      elasticity_modules: [{ id: "yig_el", object_id: "yig" }, { id: "sub_el", object_id: "sub" }],
+      magnetoelastic_modules: [{ id: "yig_mel", object_id: "yig" }],
+    };
+    expect(isElasticOnlySceneDocument(mixedScene)).toBe(false);
+    expect(
+      resolveObjectVisualizationMaterialScope({ object: mixedScene.objects[0], scene: mixedScene }),
+    ).toBe("magnetoelastic");
+
+    const mixedFieldCatalog: FieldCatalogResource = {
+      domain_generation_id: "gen-mel",
+      revision: 1,
+      quantities: [
+        { available: true, components: 3, domain: "magnetic_only", domain_generation_id: "gen-mel", field_revision: 1, kind: "vector_field", label: "Magnetization m", location: "node", materialization_wall_time_ns: 0, materialized_at_unix_ms: 1, quantity_id: "m", source_revision: 1, source_step: 1, spatial: true, stale_by_steps: 0, state: "complete", ui_exposed: true, unit: "1" },
+        { available: true, components: 3, domain: "magnetic_only", domain_generation_id: "gen-mel", field_revision: 1, kind: "vector_field", label: "Magnetoelastic field", location: "node", materialization_wall_time_ns: 0, materialized_at_unix_ms: 1, quantity_id: "H_mel", source_revision: 1, source_step: 1, spatial: true, stale_by_steps: 0, state: "complete", ui_exposed: true, unit: "A/m" },
+        { available: true, components: 3, domain: "mechanical_domain", domain_generation_id: "gen-mel", field_revision: 1, kind: "vector_field", label: "Displacement u", location: "node", materialization_wall_time_ns: 0, materialized_at_unix_ms: 1, quantity_id: "u", source_revision: 1, source_step: 1, spatial: true, stale_by_steps: 0, state: "complete", ui_exposed: true, unit: "m" },
+        { available: true, components: 6, domain: "mechanical_domain", domain_generation_id: "gen-mel", field_revision: 1, kind: "tensor_field", label: "Cauchy stress", location: "node", materialization_wall_time_ns: 0, materialized_at_unix_ms: 1, quantity_id: "sigma", source_revision: 1, source_step: 1, spatial: true, stale_by_steps: 0, state: "complete", ui_exposed: true, unit: "Pa" },
+        { available: true, components: 1, domain: "full_domain", domain_generation_id: "gen-mel", field_revision: 1, kind: "spatial_scalar", label: "Electric potential", location: "node", materialization_wall_time_ns: 0, materialized_at_unix_ms: 1, quantity_id: "V_electric", source_revision: 1, source_step: 1, spatial: true, stale_by_steps: 0, state: "complete", ui_exposed: true, unit: "V" },
+      ],
+    };
+
+    // Elastic solid excludes m, H_mel, and transport quantities (even if authoredMagnetizationAvailable is true)
+    const solidItems = visualizationQuantityItems(
+      "u",
+      "object",
+      mixedFieldCatalog,
+      null,
+      undefined,
+      true,
+      false,
+      true,
+      true,
+    );
+    expect(solidItems.map((i) => i.value)).toEqual(["u", "sigma"]);
+
+    // Even when a stale activeQuantityId="m" is passed for an elasticSolid target,
+    // "m" / "Unavailable / m" must NEVER be injected into the selector.
+    const solidItemsWithStaleM = visualizationQuantityItems(
+      "m",
+      "object",
+      mixedFieldCatalog,
+      null,
+      undefined,
+      true,
+      false,
+      true,
+      true,
+    );
+    expect(solidItemsWithStaleM.map((i) => i.value)).toEqual(["u", "sigma"]);
+    expect(solidItemsWithStaleM.some((i) => i.label.includes("Unavailable"))).toBe(false);
+
+    // Magnetoelastic grouping produces Magnetic, Magnetoelastic, Mechanical, Transport groups in order
+    const melItems = visualizationQuantityItems(
+      "m",
+      "object",
+      mixedFieldCatalog,
+      null,
+      undefined,
+      false,
+      true,
+      true,
+      false,
+    );
+    const grouped = groupVisualizationQuantityItems(melItems);
+    expect(grouped.map((g) => [g.group, g.label, g.items.map((i) => i.value)])).toEqual([
+      ["magnetic", "Magnetic", ["m"]],
+      ["magnetoelastic", "Magnetoelastic", ["H_mel"]],
+      ["mechanical", "Mechanical", ["u", "sigma"]],
+      ["transport", "Transport", ["V_electric"]],
+    ]);
+
+    // Selecting displacement u from orientation coloring switches to magnitude coloring
+    expect(quantitySourcePatch(DEFAULT_OBJECT_VISUALIZATION, "u")).toEqual({
+      activeQuantityId: "u",
+      tensorProjection: null,
+      surfaceColorSource: "magnitude",
+    });
   });
 });
 

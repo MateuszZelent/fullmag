@@ -461,18 +461,20 @@ fn select_base_field(
         "H_ex" => observables.exchange_field.clone(),
         "H_demag" => observables.demag_field.clone(),
         "H_ext" => observables.external_field.clone(),
+        "H_ant" if !observables.antenna_field.is_empty() => observables.antenna_field.clone(),
         "H_drive" => observables.drive_field.clone(),
         "H_ani" => observables.anisotropy_field.clone(),
         "H_dmi" => observables.dmi_field.clone(),
         "H_rotated_dmi" => observables.rotated_dmi_field.clone(),
+        "H_mel" if !observables.magnetoelastic_field.is_empty() => observables.magnetoelastic_field.clone(),
         "H_eff" => observables.effective_field.clone(),
         "torque" => observables.torque_field.clone(),
-        "H_OE" if include_oersted => observables.oersted_field.clone(),
+        "H_oe" | "H_OE" if include_oersted => observables.oersted_field.clone(),
         other => {
             let available = if include_oersted {
-                "m, H_ex, H_demag, H_ext, H_drive, H_ani, H_dmi, H_rotated_dmi, H_OE, H_eff, torque"
+                "m, H_ex, H_demag, H_ext, H_drive, H_ani, H_dmi, H_rotated_dmi, H_OE (H_oe), H_eff, torque, H_ant and H_mel when active"
             } else {
-                "m, H_ex, H_demag, H_ext, H_drive, H_ani, H_dmi, H_rotated_dmi, H_eff, torque"
+                "m, H_ex, H_demag, H_ext, H_drive, H_ani, H_dmi, H_rotated_dmi, H_eff, torque, H_ant and H_mel when active"
             };
             return Err(RunError {
                 message: format!(

@@ -331,4 +331,28 @@ describe("viewport3dManifest", () => {
   it("uses demand rendering instead of an always-on R3F loop", () => {
     expect(VIEWPORT_3D_FRAMELOOP).toBe("demand");
   });
+
+  it("contributes 3D trim cutaway and dynamic camera peel commands", async () => {
+    viewport3dStore.resetForTest();
+    const registry = registerViewportCommands();
+
+    expect(registry.isActive("viewport-3d.trim-toggle", { source: "test" })).toBe(false);
+    await registry.execute("viewport-3d.trim-toggle", { source: "test" });
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("plane");
+    expect(registry.isActive("viewport-3d.trim-toggle", { source: "test" })).toBe(true);
+
+    await registry.execute("viewport-3d.trim-preset-octant", { source: "test" });
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("corner");
+
+    await registry.execute("viewport-3d.trim-reset", { source: "test" });
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("off");
+
+    expect(registry.isActive("viewport-3d.dynamic-camera-peel-toggle", { source: "test" })).toBe(false);
+    await registry.execute("viewport-3d.dynamic-camera-peel-toggle", { source: "test" });
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(true);
+    expect(registry.isActive("viewport-3d.dynamic-camera-peel-toggle", { source: "test" })).toBe(true);
+
+    await registry.execute("viewport-3d.dynamic-camera-peel-reset", { source: "test" });
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(false);
+  });
 });

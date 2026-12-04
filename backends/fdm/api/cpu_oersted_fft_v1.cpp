@@ -194,7 +194,8 @@ bool same_problem(const oe::Problem &left, const oe::Problem &right) noexcept {
                             right.closure_certificate);
 }
 
-const oe::SolveResult &solve_immutable_snapshot(oe::Problem candidate) {
+// The result belongs to the persistent solver. Only a cache miss consumes the caller's input.
+const oe::SolveResult &solve_immutable_snapshot(oe::Problem &candidate) {
     // Preserve a single persistent oe::Solver across calls so its geometry-
     // keyed FftWorkspace (FFT plans + 3-D Biot-Savart kernel spectra) and
     // separable unit-source field cache survive stage, time, and envelope
@@ -862,8 +863,7 @@ int fullmag_fdm_cpu_oersted_solve_v1(
                         "field output buffer is too small");
         }
 
-        const oe::SolveResult &solved =
-            solve_immutable_snapshot(std::move(problem));
+        const oe::SolveResult &solved = solve_immutable_snapshot(problem);
         if (!solved.ok()) {
             return fail(result, mapped_status(solved.status), solved.message);
         }

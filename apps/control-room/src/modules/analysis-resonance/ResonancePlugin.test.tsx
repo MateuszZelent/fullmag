@@ -6,15 +6,22 @@ import {
   type FolderBatchSweepMapPayload,
 } from "@/kernel/analysis";
 import { MU0 } from "@/shared/domain/analysis/magnonicsPhysics";
-import { evalKittelCurveGHz } from "@/shared/domain/analysis/spectroscopyFitting";
 import {
+  evalKittelCurveGHz,
+  evalKittelEllipticity,
+} from "@/shared/domain/analysis/spectroscopyFitting";
+import {
+  buildAnalyticResonanceModes,
   buildFieldMapPixels,
+  computeFieldMapColumnBoundsPx,
   computeLockInDerivative,
   DEFAULT_RESONANCE_MATERIAL,
+  extractRidgeFromMatrix,
   formatResonanceNumber,
   generateResonancePythonSnippet,
   handleFieldMapPointPick,
   landeGFactorFromGamma,
+  parseMagneticFieldSweepAxis,
   resolveResonanceBundle,
 } from "./resonanceModel";
 import { createResonanceModuleStore } from "./resonanceStore";
@@ -242,7 +249,7 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
       },
       activeDerivedDatasetId: ds.id,
       registry,
-      material: { ...DEFAULT_RESONANCE_MATERIAL, ellipticity: 1.0 },
+      material: { ...DEFAULT_RESONANCE_MATERIAL, ellipticity: 1.0, useExactEllipticity: false },
       analyticOverlayEnabled: true,
       antennaPreset: "uniform",
       antennaConfig: {},
@@ -322,5 +329,378 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
       analyticBundle.peakFit,
     );
     expect(py).toContain('antenna_preset = "microstrip"');
+  });
+
+  it("recovers exact Gilbert damping with field-dependent Kittel ellipticity, signed lock-in on descending sweeps, and high-res analytic map", () => {
+    const registry = createDerivedDatasetRegistry();
+    const sourceId = "folder-batch:h-sweep-exact";
+
+    // Descending field sweep to verify signed dP/dH derivative!
+    const paramValuesMt = [300, 250, 200, 150, 100, 50];
+    const fieldsT = paramValuesMt.map((mT) => mT * 1e-3);
+    const trueMeffT = MU0 * 800e3;
+    const trueHkT = 0.01;
+    const trueAlpha = 0.011;
+    const trueDf0 = 0.06;
+    const trueFreqsGHz = evalKittelCurveGHz(fieldsT, {
+      Meff_T: trueMeffT,
+      Hk_T: trueHkT,
+      gamma: DEFAULT_RESONANCE_MATERIAL.gamma,
+    });
+    const trueEllip = fieldsT.map((h) =>
+      evalKittelEllipticity(h, { Meff_T: trueMeffT, Hk_T: trueHkT }),
+    );
+
+    const nFreq = 220;
+    const frequenciesHz = Array.from({ length: nFreq }, (_, c) => (4.0 + (c / (nFreq - 1)) * 18.0) * 1e9);
+    const values = new Float64Array(fieldsT.length * nFreq);
+    for (let r = 0; r < fieldsT.length; r++) {
+      const fr = trueFreqsGHz[r]!;
+      const fwhm = trueDf0 + 2 * trueAlpha * trueEllip[r]! * fr;
+      const g = 0.5 * fwhm;
+      const g2 = g * g;
+      for (let c = 0; c < nFreq; c++) {
+        const df = frequenciesHz[c]! * 1e-9 - fr;
+        values[r * nFreq + c] = g2 / (df * df + g2);
+      }
+    }
+
+    // Verify signed lock-in derivative matches ascending order at the same (H, f) point
+    const ascFieldsT = [...fieldsT].reverse();
+    const ascValues = new Float64Array(values.length);
+    for (let r = 0; r < fieldsT.length; r++) {
+      const srcRow = fieldsT.length - 1 - r;
+      ascValues.set(values.subarray(srcRow * nFreq, (srcRow + 1) * nFreq), r * nFreq);
+    }
+    const lockDesc = computeLockInDerivative(values, fieldsT, fieldsT.length, nFreq);
+    const lockAsc = computeLockInDerivative(ascValues, ascFieldsT, ascFieldsT.length, nFreq);
+    // Interior row r=2 of descending corresponds to row (n-1-2)=3 of ascending
+    for (let c = 0; c < nFreq; c++) {
+      expect(lockDesc[2 * nFreq + c]).toBeCloseTo(lockAsc[3 * nFreq + c]!, 6);
+    }
+
+    const sweepPayload: FolderBatchSweepMapPayload = {
+      kind: "folder_sweep_map",
+      sweepParamName: "H",
+      sweepParamUnit: "mT",
+      paramValues: paramValuesMt,
+      memberPaths: paramValuesMt.map((v) => `/sweep/H_${v}mT.zarr`),
+      frequenciesHz,
+      values,
+      shape: [fieldsT.length, nFreq],
+      peakFrequenciesHz: trueFreqsGHz.map((f) => f * 1e9),
+    };
+    const ds = registry.register({
+      cacheKey: "sweep-exact-ellip",
+      label: "Exact Ellipticity Sweep",
+      parentSourceId: sourceId,
+      parentSourceKind: "folder-batch",
+      datasetKind: "folder_sweep_map",
+      recipe: {
+        kind: "folder-batch",
+        aggregationMode: "sweep-map",
+        sweepParamName: "H",
+        sweepParamUnit: "mT",
+        memberCount: fieldsT.length,
+        spec: {
+          path: "/sweep",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: sweepPayload,
+    });
+
+    const bundle = resolveResonanceBundle({
+      activeSource: {
+        kind: "folder-batch",
+        id: sourceId,
+        rootPath: "/sweep",
+        label: "Exact Sweep",
+        memberPaths: sweepPayload.memberPaths,
+        discoveryRevision: 1,
+      },
+      activeDerivedDatasetId: ds.id,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL, useExactEllipticity: true },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+    });
+
+    expect(bundle.gilbertFit).not.toBeNull();
+    expect(bundle.gilbertFit!.alpha).toBeCloseTo(trueAlpha, 3);
+    expect(Math.abs(bundle.gilbertFit!.df0GHz - trueDf0)).toBeLessThan(0.01);
+
+    // Analytic map is high-resolution (96 x 192) and supports OOP saturation range
+    const oopBundle = resolveResonanceBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry: createDerivedDatasetRegistry(),
+      material: { ...DEFAULT_RESONANCE_MATERIAL, geometry: "oop", H0_mT: 1200 },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: true,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+    });
+    expect(oopBundle.fieldMap.nFields).toBe(96);
+    expect(oopBundle.fieldMap.nFreqs).toBe(192);
+    expect(oopBundle.analyticGilbertFreqsGHz.every((f) => f > 0.05)).toBe(true);
+    expect(oopBundle.analyticGilbertDeltaHmT.length).toBe(oopBundle.analyticGilbertFreqsGHz.length);
+  });
+
+  it("rejects non-magnetic sweeps (temperature K, categories) from Kittel/Gilbert/dP/dH while preserving P(param, f)", () => {
+    const tempAxis = parseMagneticFieldSweepAxis("T", [100, 200, 300], "K");
+    expect(tempAxis.isMagneticFieldAxis).toBe(false);
+    expect(tempAxis.fieldQuantityKind).toBe("non_field");
+    expect(tempAxis.fieldsT.every((v) => Number.isNaN(v))).toBe(true);
+    expect(tempAxis.paramAxisDisplay).toEqual([100, 200, 300]);
+
+    const catAxis = parseMagneticFieldSweepAxis("sample", ["runA", "runB", "runC"], "");
+    expect(catAxis.isMagneticFieldAxis).toBe(false);
+    expect(catAxis.isNumericAxis).toBe(false);
+    expect(catAxis.categoryLabels).toEqual(["runA", "runB", "runC"]);
+    expect(catAxis.fieldsT.every((v) => Number.isNaN(v))).toBe(true);
+
+    // Non-mT magnetic units (Oe, kA/m) keep exact physical display values & displayScaleFromT
+    const oeAxis = parseMagneticFieldSweepAxis("H", [1000, 2000, 3000], "Oe");
+    expect(oeAxis.isMagneticFieldAxis).toBe(true);
+    expect(oeAxis.fieldQuantityKind).toBe("field_strength_H");
+    expect(oeAxis.fieldsT).toEqual([0.1, 0.2, 0.3]);
+    expect(oeAxis.paramAxisDisplay).toEqual([1000, 2000, 3000]);
+    expect(oeAxis.displayScaleFromT).toBeCloseTo(1e4, 6);
+
+    const registry = createDerivedDatasetRegistry();
+    const sourceId = "folder-batch:temp-scan";
+    const nFreq = 50;
+    const freqsHz = Array.from({ length: nFreq }, (_, i) => (8 + i * 0.1) * 1e9);
+    const values = new Float64Array(3 * nFreq).fill(1.0);
+    const ds = registry.register({
+      cacheKey: "temp-scan-map",
+      label: "Temperature Scan",
+      parentSourceId: sourceId,
+      parentSourceKind: "folder-batch",
+      datasetKind: "folder_sweep_map",
+      recipe: {
+        kind: "folder-batch",
+        aggregationMode: "sweep-map",
+        sweepParamName: "T",
+        sweepParamUnit: "K",
+        memberCount: 3,
+        spec: {
+          path: "/temp",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: {
+        kind: "folder_sweep_map",
+        sweepParamName: "T",
+        sweepParamUnit: "K",
+        paramValues: [100, 200, 300],
+        memberPaths: ["/temp/100K.zarr", "/temp/200K.zarr", "/temp/300K.zarr"],
+        frequenciesHz: freqsHz,
+        values,
+        shape: [3, nFreq],
+        peakFrequenciesHz: [10e9, 9.8e9, 9.5e9],
+      },
+    });
+
+    const bundle = resolveResonanceBundle({
+      activeSource: {
+        kind: "folder-batch",
+        id: sourceId,
+        rootPath: "/temp",
+        label: "Temp Scan",
+        memberPaths: ["/temp/100K.zarr", "/temp/200K.zarr", "/temp/300K.zarr"],
+        discoveryRevision: 1,
+      },
+      activeDerivedDatasetId: ds.id,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+    });
+
+    expect(bundle.fieldMap.isSimulated).toBe(true);
+    expect(bundle.fieldMap.isMagneticFieldAxis).toBe(false);
+    expect(bundle.fieldMap.hasValidLockIn).toBe(false);
+    expect(bundle.kittelFit).toBeNull();
+    expect(bundle.gilbertFit).toBeNull();
+    expect(bundle.analyticKittelFieldsT).toEqual([]);
+  });
+
+  it("extracts exact FWHM on non-zero baseline (0.20 GHz, not 2.00 GHz) and excludes truncated peaks lacking crossings", () => {
+    // Benchmark: P(f) = 1.0 + 1.0 / (1 + ((f - 10) / 0.1)^2) on f in [9, 11] GHz => true FWHM = 0.20 GHz
+    const nFreq = 201;
+    const freqsGHz = Array.from({ length: nFreq }, (_, c) => 9.0 + (2.0 * c) / (nFreq - 1));
+    const mat = new Float64Array(2 * nFreq);
+    for (let c = 0; c < nFreq; c++) {
+      const f = freqsGHz[c]!;
+      const df0 = (f - 10.0) / 0.1;
+      mat[c] = 1.0 + 1.0 / (1 + df0 * df0);
+      // Row 1: peak right at the left boundary (9.02 GHz) — left half-maximum crossing is missing!
+      const df1 = (f - 9.02) / 0.15;
+      mat[nFreq + c] = 1.0 + 1.0 / (1 + df1 * df1);
+    }
+
+    const ridge = extractRidgeFromMatrix([0.1, 0.2], freqsGHz, mat, 2, nFreq);
+    expect(ridge.ridgeFreqsGHz[0]).toBeCloseTo(10.0, 3);
+    expect(ridge.ridgeFwhmGHz[0]).toBeCloseTo(0.2, 3);
+    expect(Number.isNaN(ridge.ridgeFwhmGHz[1])).toBe(true);
+  });
+
+  it("sorts descending sweeps ascending, positions irregular columns physically, flags duplicate dP/dH as NaN, uses finite-k DE ellipticity, and enforces source isolation", () => {
+    // Irregular column placement: [0, 10, 100] mT places 10 mT at exactly 10% of plot width
+    const bounds = computeFieldMapColumnBoundsPx([0, 10, 100], 50, 200);
+    expect(bounds[0]!.centerPx).toBeCloseTo(50, 6);
+    expect(bounds[1]!.centerPx).toBeCloseTo(50 + 0.1 * 200, 6);
+    expect(bounds[2]!.centerPx).toBeCloseTo(250, 6);
+    expect(bounds[1]!.pxLo).toBeCloseTo(50 + 0.05 * 200, 6);
+    expect(bounds[1]!.pxHi).toBeCloseTo(50 + 0.55 * 200, 6);
+
+    // Duplicate field rows produce NaN in lock-in derivative and transparent RGBA pixels
+    const dupLockIn = computeLockInDerivative(new Float64Array([1, 2, 3, 4]), [0.1, 0.1], 2, 2);
+    expect(Array.from(dupLockIn).every((v) => Number.isNaN(v))).toBe(true);
+
+    // Finite-k DE mode uses exact finite-k ellipticity (FWHM ~ 0.364 GHz for default Permalloy, not k=0 0.379 GHz)
+    const analyticModes = buildAnalyticResonanceModes(DEFAULT_RESONANCE_MATERIAL, {
+      signalWidthUm: 2.0,
+      gapUm: 1.0,
+    });
+    const deMode = analyticModes.find((m) => m.id === "analytic-de-1")!;
+    expect(deMode.fwhmGHz!).toBeLessThan(0.372);
+    expect(deMode.fwhmGHz!).toBeGreaterThan(0.355);
+
+    // Source ownership & scoped eigen_spectrum wiring:
+    // Source B has a sweep map, Source A has an eigen_spectrum dataset — activating A must ignore B's sweep map and use A's eigen modes!
+    const registry = createDerivedDatasetRegistry();
+    registry.register({
+      cacheKey: "source-b-sweep",
+      label: "Source B Sweep",
+      parentSourceId: "saved-run:B",
+      parentSourceKind: "saved-run",
+      datasetKind: "folder_sweep_map",
+      recipe: {
+        kind: "folder-batch",
+        aggregationMode: "sweep-map",
+        sweepParamName: "H",
+        sweepParamUnit: "mT",
+        memberCount: 2,
+        spec: {
+          path: "/b",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: {
+        kind: "folder_sweep_map",
+        sweepParamName: "H",
+        sweepParamUnit: "mT",
+        paramValues: [200, 100],
+        memberPaths: ["/b/200.zarr", "/b/100.zarr"],
+        frequenciesHz: [8e9, 10e9, 12e9],
+        values: new Float64Array([0.1, 1, 0.1, 0.2, 0.8, 0.2]),
+        shape: [2, 3],
+        peakFrequenciesHz: [10e9, 10e9],
+      },
+    });
+    registry.register({
+      cacheKey: "source-a-eigen",
+      label: "Source A Eigenmodes",
+      parentSourceId: "saved-run:A",
+      parentSourceKind: "saved-run",
+      datasetKind: "eigen_spectrum",
+      recipe: {
+        kind: "single-trajectory",
+        spec: {
+          path: "/a",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: {
+        modes: [
+          { id: "eig-0", label: "Fund", frequency_real_hz: 9.5e9, frequency_imag_hz: 0.12e9 },
+          { id: "eig-1", label: "Radial", frequency_real_hz: 13.2e9, frequency_imag_hz: 0.18e9 },
+        ],
+      },
+    });
+
+    const bundleA = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:A", runId: "A", label: "Run A" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: true,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+    });
+    expect(bundleA.fieldMap.isSimulated).toBe(false); // did NOT steal Source B's map!
+    expect(bundleA.spectrumBadge).toBe("ANTENNA RE-WEIGHTED");
+    expect(bundleA.antennaResult.weights.map((w) => w.id)).toEqual(["eig-0", "eig-1"]);
+
+    // Activating B sorts its descending [200, 100] mT sweep into ascending [100, 200] mT
+    const bundleB = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:B", runId: "B", label: "Run B" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+    });
+    expect(bundleB.fieldMap.isSimulated).toBe(true);
+    expect(bundleB.fieldMap.paramAxisDisplay).toEqual([100, 200]);
+
+    // NaN pixels in buildFieldMapPixels render transparently (alpha = 0)
+    const nanMap = {
+      ...bundleB.fieldMap,
+      powerMatrix: new Float64Array([Number.NaN, 1, 0.5, 0.2, 0.8, 0.2]),
+    };
+    const px = buildFieldMapPixels(nanMap, "power");
+    // Row r=0, freqIdx=0 is at bottom-left: c = height - 1 = 2, r = 0
+    const bottomLeftAlpha = px.rgba[(2 * 2 + 0) * 4 + 3];
+    expect(bottomLeftAlpha).toBe(0);
   });
 });

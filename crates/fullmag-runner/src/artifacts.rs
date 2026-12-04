@@ -1948,6 +1948,7 @@ fn magnetization_norm_defect<'a>(values: impl Iterator<Item = &'a [f64; 3]>) -> 
 
 #[derive(Debug, Clone)]
 pub(crate) struct FieldArtifactContext {
+    pub snapshot_owner: Option<(String, String)>,
     pub problem_name: String,
     pub ir_version: String,
     pub source_hash: Option<String>,
@@ -1963,6 +1964,12 @@ pub(crate) fn build_field_context(
 ) -> FieldArtifactContext {
     let magnetization_field_semantics = fem_p1_magnetization_field_semantics(plan);
     FieldArtifactContext {
+        snapshot_owner: {
+            let metadata = &problem.problem_meta.runtime_metadata;
+            metadata.get("producer_run_id").and_then(|v| v.as_str())
+                .zip(metadata.get("producer_stage_id").and_then(|v| v.as_str()))
+                .map(|(run, stage)| (run.to_owned(), stage.to_owned()))
+        },
         problem_name: problem.problem_meta.name.clone(),
         ir_version: problem.ir_version.clone(),
         source_hash: problem.problem_meta.source_hash.clone(),
@@ -6141,7 +6148,7 @@ pub(crate) fn write_field_snapshot_artifact(
     let Some(layers) = (if snapshot.scope == "mech_grid" {
         None
     } else {
-        multilayer_field_layers(&context.layout)?
+        multilayer_field_layers(&context.layout, snapshot.component_count)?
     }) else {
         let snapshot_path = observable_dir.join(format!("step_{:06}.json", snapshot.step));
         return write_canonical_field_snapshot_file(&snapshot_path, context, provenance, snapshot);
@@ -6232,6 +6239,12 @@ fn write_canonical_field_snapshot_file(
         serde_json::json!(snapshot.values)
     };
     let mut field_provenance = artifact_provenance_json(context, provenance);
+    if snapshot.name == "u" {
+        if let Some((run, stage)) = &context.snapshot_owner {
+            field_provenance["producer_run_id"] = serde_json::json!(run);
+            field_provenance["producer_stage_id"] = serde_json::json!(stage);
+        }
+    }
     if !provenance.transport_modules.is_empty() {
         field_provenance["transport_modules"] = serde_json::json!(provenance.transport_modules);
     }
@@ -6325,6 +6338,7 @@ fn write_canonical_field_snapshot_file(
 
 fn multilayer_field_layers(
     layout: &serde_json::Value,
+    component_count: u8,
 ) -> std::io::Result<Option<Vec<MultilayerFieldLayer>>> {
     if layout.get("backend").and_then(serde_json::Value::as_str) != Some("fdm_multilayer") {
         return Ok(None);
@@ -6372,7 +6386,7 @@ fn multilayer_field_layers(
             let directory = format!("layer-{}", sanitize_layer_id(&id));
             let value_offset = json_usize_field(raw, "value_offset")?;
             let value_count = json_usize_field(raw, "value_count")?;
-            let manifest_entry = serde_json::json!({
+            let mut manifest_entry = serde_json::json!({
                 "id": id,
                 "layer_id": raw.get("layer_id").cloned().unwrap_or(serde_json::Value::Null),
                 "object_id": raw.get("object_id").cloned().unwrap_or(serde_json::Value::Null),
@@ -6394,8 +6408,11 @@ fn multilayer_field_layers(
                 "inactive_cell_count": raw.get("inactive_cell_count").cloned().unwrap_or(serde_json::Value::Null),
                 "value_offset": value_offset,
                 "value_count": value_count,
-                "vector_shape": [value_count, 3],
+                "value_shape": if component_count == 1 { vec![value_count] } else { vec![value_count, usize::from(component_count)] },
             });
+            if component_count == 3 {
+                manifest_entry["vector_shape"] = serde_json::json!([value_count, 3]);
+            }
             Ok(MultilayerFieldLayer {
                 value_offset,
                 value_count,
@@ -8058,6 +8075,7 @@ mod tests {
     #[test]
     fn artifact_provenance_preserves_fem_gpu_execution_receipt_verbatim() {
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fem-receipt".into(),
             ir_version: "v0".into(),
             source_hash: Some("source-bound".into()),
@@ -8133,6 +8151,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "legacy-fdm".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -9972,6 +9991,7 @@ mod tests {
         };
         let plan = test_fem_execution_plan();
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "native-final-state".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -12719,6 +12739,7 @@ mod tests {
 
         let plan = test_execution_plan(None);
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "state-identity".into(),
             ir_version: "v0".into(),
             source_hash: Some("source-bound".into()),
@@ -12846,6 +12867,7 @@ mod tests {
         fs::create_dir_all(&root).expect("create FEM field semantics error fixture");
 
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fem-p1-semantics-error".into(),
             ir_version: "v0".into(),
             source_hash: None,

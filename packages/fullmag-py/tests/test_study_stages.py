@@ -40,6 +40,42 @@ body.m = fm.texture.uniform(1, 0, 0)
 
 class StudyStageIdTests(unittest.TestCase):
 
+    def test_explicit_none_and_omitted_mechanics_survive_both_script_exports(self) -> None:
+        stages = """
+study.stages.add_run(stage_id="automatic", until=1e-12)
+study.stages.add_run(stage_id="off", until=1e-12, mechanics="none")
+study.stages.add_relax(stage_id="relax_auto", max_steps=2, dt=1e-13)
+study.stages.add_relax(stage_id="relax_off", max_steps=2, dt=1e-13, mechanics="none")
+"""
+        coupling = """
+body.elasticity = fm.Elasticity(symmetry="cubic", rho=8700.0, C11=200e9, C12=100e9, C44=80e9)
+body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1.1e6, B2=-2.2e6)
+"""
+        expected = [None, {"kind": "none"}, None, {"kind": "none"}]
+        for model in ["", coupling]:
+            loaded = _load(_PREAMBLE + model + stages)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            for version in [loaded, _load(render_scene_document_as_script(scene)),
+                            _load(rewrite_loaded_problem_script(loaded)["rendered_source"])]:
+                self.assertEqual([s.problem.study.to_ir().get("mechanics") for s in version.stages], expected)
+                self.assertEqual(bool(version.stages[1].problem.magnetoelastic_modules), bool(model))
+
+    def test_pure_elastic_stages_distinguish_defaults_from_an_empty_evolution(self) -> None:
+        prefix = """
+import fullmag as fm
+study = fm.study("membrane")
+study.engine("fdm")
+study.cell(2e-9, 2e-9, 2e-9)
+plate = study.solid(fm.Box(8e-9, 8e-9, 4e-9), name="plate", object_id="plate")
+plate.elasticity = fm.Elasticity(symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17)
+"""
+        defaults = _load(prefix + "\nstudy.stages.add_run(1e-12)\nstudy.stages.add_relax()")
+        self.assertEqual([s.problem.study.to_ir()["mechanics"]["kind"] for s in defaults.stages],
+                         ["elastodynamics", "quasistatic_elasticity"])
+        for call in ('add_run(1e-12, mechanics="none")', 'add_relax(mechanics="none")'):
+            with self.assertRaisesRegex(ValueError, "no active degrees of freedom"):
+                _load(prefix + "\nstudy.stages." + call)
+
     def test_captured_stages_keep_their_own_region_textures(self) -> None:
         loaded = _load(
             _PREAMBLE

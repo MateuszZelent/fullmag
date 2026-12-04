@@ -4707,7 +4707,7 @@ describe("ribbon structure", () => {
     });
   });
 
-  it("removes the Study script sync placeholder until a command contract exists", () => {
+  it("exposes Study script sync via declarative command ids", () => {
     const content = buildRibbonTabContent("study", {
       commands: createControlRoomCommandRegistry(),
       commandContext: { source: "test" },
@@ -4728,25 +4728,57 @@ describe("ribbon structure", () => {
     const syncMenuItems =
       syncAction?.menu?.filter((node) => node.type === "item") ?? [];
 
-    expect(ALL_TAB_CONTENT.study.groups
-      .find((group) => group.id === "builder-sync")
-      ?.actions.find((action) => action.id === "study-sync")).toMatchObject({ preview: true });
-    expect(syncAction).toBeUndefined();
-    expect(syncMenuItems).toEqual([]);
+    expect(syncAction).toMatchObject({
+      id: "study-sync",
+      label: "Sync Script",
+      commandId: "workspace.script-view",
+      splitButton: true,
+    });
+    expect(syncAction?.preview).toBeUndefined();
+    expect(syncMenuItems.map((node) => node.commandId)).toEqual([
+      "workspace.script-view",
+      "script-editor.toggle-diff",
+      "script-editor.apply",
+      "script-editor.save",
+      "workspace.export-python",
+    ]);
   });
 
-  it("keeps Automation script sync disabled until a command contract exists", () => {
-    const syncAction = ALL_TAB_CONTENT.automation.groups
+  it("exposes Automation script sync via declarative command ids", () => {
+    const content = buildRibbonTabContent("automation", {
+      commands: createControlRoomCommandRegistry(),
+      commandContext: { source: "test" },
+      selection: {
+        kind: null,
+        label: null,
+        moduleSource: null,
+        nodeId: null,
+        objectId: null,
+        ref: null,
+      },
+      visualization: new ObjectVisualizationController(),
+      visualizationSnapshot: new ObjectVisualizationController().getSnapshot(),
+    });
+    const syncAction = content?.groups
       .find((group) => group.id === "automation-sync")
       ?.actions.find((action) => action.id === "automation-sync-script");
     const syncMenuItems =
       syncAction?.menu?.filter((node) => node.type === "item") ?? [];
 
     expect(syncAction).toMatchObject({
-      disabled: true,
+      id: "automation-sync-script",
       label: "Sync Script",
+      commandId: "workspace.script-view",
+      splitButton: true,
     });
-    expect(syncMenuItems.map((node) => node.disabled)).toEqual([true, true, true]);
+    expect(syncAction?.preview).toBeUndefined();
+    expect(syncMenuItems.map((node) => node.commandId)).toEqual([
+      "workspace.script-view",
+      "script-editor.toggle-diff",
+      "script-editor.apply",
+      "script-editor.save",
+      "workspace.export-python",
+    ]);
   });
 
   it("keeps unsupported Study composite workflows disabled", () => {
@@ -5726,7 +5758,7 @@ describe("stripRibbonPlaceholders", () => {
       .filter((tab) => !ribbonTabHasContent(tab.id, commands))
       .map((tab) => tab.id);
 
-    expect(hidden).toEqual(["definitions", "automation"]);
+    expect(hidden).toEqual(["definitions"]);
   });
 
   it("removes explicitly marked previews and keeps unmarked disabled actions", () => {

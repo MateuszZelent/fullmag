@@ -4,7 +4,7 @@ use super::{zero_vectors, ExchangeLlgProblem, Vector3, VectorFieldSoA};
 use crate::magnetoelastic;
 
 impl ExchangeLlgProblem {
-    pub(crate) fn magnetoelastic_field(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
+    pub fn magnetoelastic_field(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
         match &self.terms.magnetoelastic {
             Some(config) => magnetoelastic::h_mel_field(
                 magnetization,
@@ -32,7 +32,7 @@ impl ExchangeLlgProblem {
         }
     }
 
-    pub(crate) fn magnetoelastic_energy(&self, magnetization: &[Vector3]) -> f64 {
+    pub fn magnetoelastic_energy(&self, magnetization: &[Vector3]) -> f64 {
         match &self.terms.magnetoelastic {
             Some(config) => {
                 let cell_volume = self.cell_size.dx * self.cell_size.dy * self.cell_size.dz;
@@ -56,31 +56,11 @@ impl ExchangeLlgProblem {
         let n = magnetization.len();
         let cell_volume = self.cell_size.volume();
 
-        let compute_cell = |i: usize, strain: &magnetoelastic::StrainVoigt| {
-            if self.is_active(i) {
-                magnetoelastic::e_mel_density_single(
-                    [magnetization.x[i], magnetization.y[i], magnetization.z[i]],
-                    strain,
-                    &config.params,
-                )
-            } else {
-                0.0
-            }
-        };
-
-        let sum: f64 = match &config.strain {
-            magnetoelastic::PrescribedStrainField::Uniform(strain) => {
-                (0..n).map(|i| compute_cell(i, strain)).sum()
-            }
-            magnetoelastic::PrescribedStrainField::PerCell(strain) => {
-                assert_eq!(
-                    strain.len(),
-                    n,
-                    "strain field length must match magnetization"
-                );
-                (0..n).map(|i| compute_cell(i, &strain[i])).sum()
-            }
-        };
+        config.strain.check_size(n);
+        let sum: f64 = (0..n).filter(|&i| self.is_active(i)).map(|i| {
+            let m = [magnetization.x[i], magnetization.y[i], magnetization.z[i]];
+            config.strain.energy_at(i, m, &config.params)
+        }).sum();
         sum * cell_volume
     }
 
@@ -95,38 +75,14 @@ impl ExchangeLlgProblem {
         };
         let n = magnetization.len();
 
-        let add_cell =
-            |i: usize, strain: &magnetoelastic::StrainVoigt, h_eff: &mut VectorFieldSoA| {
-                if !self.is_active(i) {
-                    return;
-                }
-                let h = magnetoelastic::h_mel_single_with_ms(
-                    [magnetization.x[i], magnetization.y[i], magnetization.z[i]],
-                    strain,
-                    &config.params,
-                    self.ms_at(i),
-                );
-                h_eff.x[i] += h[0];
-                h_eff.y[i] += h[1];
-                h_eff.z[i] += h[2];
-            };
-
-        match &config.strain {
-            magnetoelastic::PrescribedStrainField::Uniform(strain) => {
-                for i in 0..n {
-                    add_cell(i, strain, h_eff);
-                }
-            }
-            magnetoelastic::PrescribedStrainField::PerCell(strain) => {
-                assert_eq!(
-                    strain.len(),
-                    n,
-                    "strain field length must match magnetization"
-                );
-                for (i, cell_strain) in strain.iter().enumerate() {
-                    add_cell(i, cell_strain, h_eff);
-                }
-            }
+        config.strain.check_size(n);
+        for i in 0..n {
+            if !self.is_active(i) { continue; }
+            let m = [magnetization.x[i], magnetization.y[i], magnetization.z[i]];
+            let h = config.strain.field_at(i, m, &config.params, self.ms_at(i));
+            h_eff.x[i] += h[0];
+            h_eff.y[i] += h[1];
+            h_eff.z[i] += h[2];
         }
     }
 

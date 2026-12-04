@@ -56,6 +56,7 @@ const DOMAIN_ROUTE_REGISTRIES = [
   "src/modules/inspector/routes/modelPhysicsRoutes.tsx",
   "src/modules/inspector/routes/meshAntennaRoutes.tsx",
   "src/modules/inspector/routes/studyResultsStartRoutes.tsx",
+  "src/modules/inspector/routes/scriptCommandRoutes.tsx",
 ] as const;
 
 const PURGED_LEGACY_INSPECTOR_WRAPPERS = [

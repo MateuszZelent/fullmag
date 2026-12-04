@@ -1,21 +1,30 @@
 "use client";
 
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Activity } from "lucide-react";
 
 import {
   analysisContextStore,
   derivedDatasetRegistry,
+  mapProductKindToDatasetKind,
   useAnalysisContextSelector,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
+import type { AntennaCouplingModeInput } from "@/shared/domain/analysis/spectroscopyFitting";
+import {
+  fetchRunScopedDatasetItems,
+  fetchRunScopedDatasets,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { FieldFrequencyMapCard } from "./components/FieldFrequencyMapCard";
 import { FmrSusceptibilityCard } from "./components/FmrSusceptibilityCard";
 import { GilbertLinewidthCard } from "./components/GilbertLinewidthCard";
 import { ResonanceLeftPanel } from "./components/ResonanceLeftPanel";
 import { RESONANCE_RIGHT_TOOL_PANELS } from "./components/ResonanceRightToolPanels";
-import { resolveResonanceBundle } from "./resonanceModel";
+import {
+  extractAntennaModesFromEigenPayload,
+  resolveResonanceBundle,
+} from "./resonanceModel";
 import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 
 function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
@@ -23,8 +32,75 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const [registryRev, setRegistryRev] = useState(0);
+  const [nativeEigenModes, setNativeEigenModes] = useState<{
+    readonly sourceId: string | null;
+    readonly modes: readonly AntennaCouplingModeInput[];
+  }>({ sourceId: null, modes: [] });
 
   useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+
+  const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
+  useEffect(() => {
+    const nextId = activeSource?.id ?? null;
+    if (prevSourceIdRef.current !== nextId) {
+      prevSourceIdRef.current = nextId;
+      resonanceModuleStore.clearTransientSelection();
+    }
+  }, [activeSource?.id]);
+
+  // Load native eigen_spectrum modes for saved-run / active-study so Virtual Antenna / mu-BLS
+  // operates on simulated modes whenever published by the solver.
+  useEffect(() => {
+    if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
+      return;
+    }
+    const pinnedSourceId = activeSource.id;
+    const runId = activeSource.runId;
+    const folderPath = activeSource.kind === "saved-run" ? activeSource.folderPath : undefined;
+    const projectId = activeSource.kind === "saved-run" ? activeSource.projectId : undefined;
+    const query =
+      folderPath || projectId
+        ? {
+            ...(folderPath ? { folder_path: folderPath } : {}),
+            ...(projectId ? { project_id: projectId } : {}),
+          }
+        : undefined;
+    const controller = new AbortController();
+    let alive = true;
+
+    void fetchRunScopedDatasets(runId, query, { sessionless: true }, { signal: controller.signal })
+      .then(async (catalog) => {
+        if (!alive || controller.signal.aborted) return;
+        const eigenDs = (catalog?.items ?? []).find(
+          (ds) =>
+            mapProductKindToDatasetKind(ds.product_kind, ds.title ?? "") === "eigen_spectrum" ||
+            ds.product_kind === "modal_eigen",
+        );
+        if (!eigenDs) {
+          setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+          return;
+        }
+        const page = await fetchRunScopedDatasetItems(
+          runId,
+          eigenDs.dataset_id,
+          { ...query, limit: 200 },
+          { sessionless: true },
+          { signal: controller.signal },
+        );
+        if (!alive || controller.signal.aborted) return;
+        const parsed = extractAntennaModesFromEigenPayload({ modes: page?.items ?? [] });
+        setNativeEigenModes({ sourceId: pinnedSourceId, modes: parsed });
+      })
+      .catch(() => {
+        if (!alive || controller.signal.aborted) return;
+        setNativeEigenModes({ sourceId: pinnedSourceId, modes: [] });
+      });
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [activeSource]);
 
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
@@ -33,6 +109,11 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
   const fitModel = useResonanceSelector((s) => s.fitModel);
   const fitChannel = useResonanceSelector((s) => s.fitChannel);
   const cursorWindowGHz = useResonanceSelector((s) => s.cursorWindowGHz);
+
+  const scopedNativeModes =
+    activeSource && nativeEigenModes.sourceId === activeSource.id && nativeEigenModes.modes.length > 0
+      ? nativeEigenModes.modes
+      : undefined;
 
   const bundle = useMemo(
     () => {
@@ -49,6 +130,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         fitModel,
         fitChannel,
         cursorWindowGHz,
+        ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
       });
     },
     [
@@ -62,6 +144,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       fitModel,
       material,
       registryRev,
+      scopedNativeModes,
       useAntennaReweighting,
     ],
   );
@@ -122,6 +205,7 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.resonance.toggle-analytic-guides",
       title: "Toggle Analytic Kittel & Gilbert Guides",
+      shortTitle: "Analytic Guides",
       group: "analysis.resonance",
       category: "Analyze",
       scope: "workspace",
@@ -134,6 +218,7 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.resonance.toggle-fit-model",
       title: "Switch Lorentzian / Dyson Peak Fit",
+      shortTitle: "Lorentz / Dyson",
       group: "analysis.resonance",
       category: "Analyze",
       scope: "workspace",

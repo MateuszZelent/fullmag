@@ -636,21 +636,48 @@ fn annotate_hysteresis_points_with_scope(
     run_scope: Option<(&str, Option<&str>)>,
 ) -> Vec<HysteresisPointSchema> {
     let branch_segments = infer_hysteresis_branch_segments(&points);
+    let inferred_virgin = is_inferred_virgin_branch_segments(&branch_segments);
     let mut branch_ids_by_point: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    let mut primary_branch_by_point: BTreeMap<usize, (String, String, u32)> = BTreeMap::new();
+    let mut primary_branch_by_point: BTreeMap<usize, (String, String, u32, String, String)> =
+        BTreeMap::new();
 
     for (branch_index, direction, branch_points) in branch_segments {
-        let branch_id = branch_id_for_direction(direction).to_string();
-        let branch_role = branch_role_for_direction(direction).to_string();
-        for point in branch_points {
+        let is_virgin_seg = inferred_virgin && branch_index == 0;
+        let branch_id = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            branch_id_for_direction(direction).to_string()
+        };
+        let branch_role = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            branch_role_for_direction(direction).to_string()
+        };
+        let segment_id = if is_virgin_seg {
+            "virgin_0".to_string()
+        } else {
+            format!("{branch_role}_{branch_index}")
+        };
+        let loop_id = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            "major_loop_0".to_string()
+        };
+        let last_pos = branch_points.len().saturating_sub(1);
+        for (pos, point) in branch_points.into_iter().enumerate() {
             branch_ids_by_point
                 .entry(point.point_id)
                 .or_default()
                 .insert(branch_id.clone());
+            if is_virgin_seg && pos == last_pos {
+                continue;
+            }
             primary_branch_by_point.entry(point.point_id).or_insert((
                 branch_id.clone(),
                 branch_role.clone(),
                 branch_index,
+                segment_id.clone(),
+                loop_id.clone(),
             ));
         }
     }
@@ -664,7 +691,7 @@ fn annotate_hysteresis_points_with_scope(
                 point.branch_ids = Some(branch_ids.iter().cloned().collect());
             }
         }
-        if let Some((branch_id, branch_role, branch_index)) =
+        if let Some((branch_id, branch_role, branch_index, segment_id, loop_id)) =
             primary_branch_by_point.get(&point.point_id)
         {
             if point.branch_id.is_none() {
@@ -672,6 +699,12 @@ fn annotate_hysteresis_points_with_scope(
             }
             if point.protocol_role.is_none() {
                 point.protocol_role = Some(branch_role.clone());
+            }
+            if point.segment_id.is_none() {
+                point.segment_id = Some(segment_id.clone());
+            }
+            if point.loop_id.is_none() {
+                point.loop_id = Some(loop_id.clone());
             }
             if point.branch_index.is_none() {
                 point.branch_index = Some(*branch_index);
@@ -1489,21 +1522,92 @@ fn infer_hysteresis_branch_segments(
     branches
 }
 
+fn is_virgin_point_schema(point: &HysteresisPointSchema) -> bool {
+    point
+        .protocol_role
+        .as_deref()
+        .is_some_and(|role| role.to_ascii_lowercase().contains("virgin") || role.eq_ignore_ascii_case("initial"))
+        || point
+            .segment_id
+            .as_deref()
+            .is_some_and(|seg| seg.to_ascii_lowercase().starts_with("virgin") || seg.to_ascii_lowercase().starts_with("initial"))
+        || point
+            .branch_id
+            .as_deref()
+            .is_some_and(|bid| bid.to_ascii_lowercase().contains("virgin") || bid.to_ascii_lowercase().contains("initial"))
+}
+
+fn is_inferred_virgin_branch_segments(
+    segments: &[(u32, i32, Vec<HysteresisPointSchema>)],
+) -> bool {
+    if segments.len() < 3 {
+        return false;
+    }
+    let (_, dir0, pts0) = &segments[0];
+    let (_, dir1, pts1) = &segments[1];
+    let (_, dir2, pts2) = &segments[2];
+    if *dir0 == 0 || *dir1 != -*dir0 || *dir2 != *dir0 || pts0.len() < 2 || pts1.len() < 2 || pts2.len() < 2 {
+        return false;
+    }
+    let max_abs = segments
+        .iter()
+        .flat_map(|(_, _, pts)| pts.iter().map(|p| p.field_value_m_t.abs()))
+        .fold(0.0_f64, f64::max);
+    if max_abs <= 1e-12 {
+        return false;
+    }
+    let h_start = pts0.first().map(|p| p.field_value_m_t).unwrap_or(0.0);
+    let h_peak1 = pts0.last().map(|p| p.field_value_m_t).unwrap_or(0.0);
+    let h_peak2 = pts1.last().map(|p| p.field_value_m_t).unwrap_or(0.0);
+    let h_end = pts2.last().map(|p| p.field_value_m_t).unwrap_or(0.0);
+    h_start.abs() <= 0.05 * max_abs
+        && h_peak1.abs() >= 0.8 * max_abs
+        && h_peak1 * h_peak2 < 0.0
+        && (h_end - h_peak1).abs() <= 0.25 * (h_peak1 - h_peak2).abs()
+}
+
 fn build_branch_schema(
     branch_index: u32,
     direction: i32,
     mut points: Vec<HysteresisPointSchema>,
     stage_id: Option<&str>,
 ) -> HysteresisBranchSchema {
-    let branch_id = branch_id_for_direction(direction).to_string();
-    let branch_role = branch_role_for_direction(direction).to_string();
+    let explicit_virgin = points.iter().take(points.len().saturating_sub(1).max(1)).any(is_virgin_point_schema);
+    let branch_id = if explicit_virgin {
+        "virgin".to_string()
+    } else {
+        branch_id_for_direction(direction).to_string()
+    };
+    let branch_role = if explicit_virgin {
+        "virgin".to_string()
+    } else {
+        branch_role_for_direction(direction).to_string()
+    };
+    let default_segment_id = if explicit_virgin {
+        "virgin_0".to_string()
+    } else {
+        format!("{branch_role}_{branch_index}")
+    };
+    let default_loop_id = if explicit_virgin {
+        "virgin".to_string()
+    } else {
+        "major_loop_0".to_string()
+    };
     for point in &mut points {
         point.branch_id = Some(branch_id.clone());
-        point.protocol_role = Some(branch_role.clone());
         point.branch_index = Some(branch_index);
-        if point.branch_ids.is_none() {
-            point.branch_ids = Some(vec![branch_id.clone()]);
+        if explicit_virgin || !is_virgin_point_schema(point) {
+            point.protocol_role = Some(branch_role.clone());
+        } else {
+            point.protocol_role = Some(branch_role.clone());
         }
+        if point.segment_id.is_none() {
+            point.segment_id = Some(default_segment_id.clone());
+        }
+        if point.loop_id.is_none() {
+            point.loop_id = Some(default_loop_id.clone());
+        }
+        point.branch_ids = Some(vec![branch_id.clone()]);
         if let Some(snapshot_id) = point.snapshot_id.clone() {
             annotate_hysteresis_snapshot_refs(point, &snapshot_id, FsPath::new(""), stage_id);
         }

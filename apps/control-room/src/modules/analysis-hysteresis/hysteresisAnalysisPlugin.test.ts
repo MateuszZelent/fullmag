@@ -28,11 +28,13 @@ import {
   buildCompareMetricsDeltas,
   buildHysteresisLoopChartOption,
   buildHysteresisResultFieldRef,
+  computeExtendedHysteresisPhysics,
   computeLoopMetricsSummary,
   convertFieldFromMt,
   DEFAULT_HYSTERESIS_VIEW_SETTINGS,
   discoverHysteresisStagesFromDatasets,
   exportHysteresisPointsCsv,
+  extractMajorLoopPoints,
   formatFieldWithUnit,
   generateHysteresisPythonScript,
   getActiveHysteresisViewStore,
@@ -614,6 +616,168 @@ describe("analysis-hysteresis sessionless model & #82 fix", () => {
     } finally {
       analysisContextStore.reset();
     }
+  });
+
+  it("separates virgin curves, finds true 99% saturation field, computes extended physics, and never plots frequency-domain bundles onto M(H)", () => {
+    const loopWithVirginAndOversweep: HysteresisPointSchema[] = [
+      // Virgin branch starting at H=0, M=0 (must NOT corrupt major loop M_r or H_c!)
+      { point_id: 0, field_value_mT: 0, m_parallel: 0, m_oop: 0, m_ip: 0, m_avg: [0, 0, 0], branch_id: "virgin", status: "converged" },
+      { point_id: 1, field_value_mT: 60, m_parallel: 0.7, m_oop: 0, m_ip: 0.7, m_avg: [0.7, 0, 0], branch_id: "virgin", status: "converged" },
+      // Major descending branch over-swept to 500 mT but already saturated at 120 mT
+      { point_id: 2, field_value_mT: 500, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 3, field_value_mT: 120, m_parallel: 0.995, m_oop: 0, m_ip: 0.995, m_avg: [0.995, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 4, field_value_mT: 0, m_parallel: 0.8, m_oop: 0, m_ip: 0.8, m_avg: [0.8, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 5, field_value_mT: -30, m_parallel: -0.2, m_oop: 0, m_ip: 0.2, m_avg: [-0.2, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 6, field_value_mT: -500, m_parallel: -1.0, m_oop: 0, m_ip: 1.0, m_avg: [-1, 0, 0], branch_id: "descending", status: "converged" },
+      // Major ascending branch (exchange-biased: switches at +16 mT instead of +24 mT)
+      { point_id: 7, field_value_mT: 0, m_parallel: -0.8, m_oop: 0, m_ip: 0.8, m_avg: [-0.8, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 8, field_value_mT: 20, m_parallel: 0.2, m_oop: 0, m_ip: 0.2, m_avg: [0.2, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 9, field_value_mT: 500, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], branch_id: "ascending", status: "converged" },
+    ];
+
+    const summary = computeLoopMetricsSummary(null, loopWithVirginAndOversweep, "mT");
+    // True 99% saturation field is 120 mT (NOT max sweep endpoint 500 mT!)
+    expect(summary[4]?.formattedValue).toBe("120.0\u2009mT");
+    // Major remanence is +0.800 (NOT corrupted to 0.000 by virgin branch!)
+    expect(summary[2]?.formattedValue).toBe("0.800");
+
+    const ext = computeExtendedHysteresisPhysics(null, loopWithVirginAndOversweep);
+    expect(ext.squareness).toBeCloseTo(0.8, 3);
+    // H_c- = -24 mT, H_c+ = +16 mT => H_eb = -4 mT, H_c = 20 mT
+    expect(ext.exchangeBiasMt).toBeCloseTo(-4.0, 2);
+    expect(ext.intrinsicCoercivityMt).toBeCloseTo(20.0, 2);
+    expect(ext.loopAreaMt).toBeGreaterThan(0);
+    expect(ext.maxDiffSusceptibilityPerT).toBeGreaterThan(10);
+
+    // Passing a frequency-domain folder_overlay_bundle must NOT plot GHz/PSD traces onto M(H)
+    const option = buildHysteresisLoopChartOption({
+      stageData: {
+        runId: "r1",
+        stageId: "hyst",
+        revision: 1,
+        points: loopWithVirginAndOversweep,
+        branches: [],
+        minorLoops: [],
+        metrics: null,
+        warnings: [],
+      },
+      settings: DEFAULT_HYSTERESIS_VIEW_SETTINGS,
+      palette: TEST_PALETTE,
+      overlayBundle: {
+        kind: "folder_overlay_bundle",
+        sweepParamName: "H",
+        sweepParamUnit: "mT",
+        series: [
+          {
+            label: "FMR 10 GHz",
+            memberPath: "/a.zarr",
+            cacheKey: "k1",
+            paramValue: 100,
+            frequenciesHz: [10e9, 12e9],
+            psd: [0.5, 1.0],
+            chiReal: [0, 0],
+            chiImag: [0.5, 1.0],
+          },
+        ],
+      },
+    });
+    const seriesIds = ((option.series ?? []) as Array<{ id?: string }>).map((s) => s.id ?? "");
+    expect(seriesIds.some((id) => id.startsWith("bundle:"))).toBe(false);
+  });
+
+  it("rejects open/unsaturated paths for H_sat, S, and loopArea, handles strongly shifted exchange bias and untagged virgin+major loops, and checks revision coherence", async () => {
+    // 1. Open unsaturated ramp: [-80, -40, 0, +80] mT with m = [-0.5, -0.4, -0.3, -0.1]
+    const openUnsaturated: HysteresisPointSchema[] = [
+      { point_id: 0, field_value_mT: -80, m_parallel: -0.5, m_oop: 0, m_ip: 0.5, m_avg: [-0.5, 0, 0], status: "converged" },
+      { point_id: 1, field_value_mT: -40, m_parallel: -0.4, m_oop: 0, m_ip: 0.4, m_avg: [-0.4, 0, 0], status: "converged" },
+      { point_id: 2, field_value_mT: 0, m_parallel: -0.3, m_oop: 0, m_ip: 0.3, m_avg: [-0.3, 0, 0], status: "converged" },
+      { point_id: 3, field_value_mT: 80, m_parallel: -0.1, m_oop: 0, m_ip: 0.1, m_avg: [-0.1, 0, 0], status: "converged" },
+    ];
+    const openExt = computeExtendedHysteresisPhysics(null, openUnsaturated);
+    expect(openExt.squareness).toBeNull();
+    expect(openExt.loopAreaMt).toBeNull();
+    expect(openExt.isClosedLoop).toBe(false);
+    expect(openExt.energyLossJPerM3).toBeNull();
+
+    // saturation_preparation_field_mT alone must NOT fabricate physical H_sat on an unsaturated curve
+    const openCards = computeLoopMetricsSummary(
+      { saturation_preparation_field_mT: 500, saturation_status: "not_evaluated" } as unknown as NonNullable<HysteresisStageData["metrics"]>,
+      openUnsaturated,
+      "mT",
+    );
+    expect(openCards.find((c) => c.id === "hsat")?.formattedValue).toBe("—");
+
+    // 2. Strongly exchange-biased closed loop where BOTH coercive fields are positive (+25 mT descending, +55 mT ascending)
+    const shiftedBiasLoop: HysteresisPointSchema[] = [
+      { point_id: 0, field_value_mT: 150, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], status: "converged" },
+      { point_id: 1, field_value_mT: 100, m_parallel: 0.995, m_oop: 0, m_ip: 0.995, m_avg: [0.995, 0, 0], status: "converged" },
+      { point_id: 2, field_value_mT: 40, m_parallel: 0.6, m_oop: 0, m_ip: 0.6, m_avg: [0.6, 0, 0], status: "converged" },
+      { point_id: 3, field_value_mT: 10, m_parallel: -0.6, m_oop: 0, m_ip: 0.6, m_avg: [-0.6, 0, 0], status: "converged" }, // crosses 0 at +25 mT (descending)
+      { point_id: 4, field_value_mT: -100, m_parallel: -1.0, m_oop: 0, m_ip: 1.0, m_avg: [-1, 0, 0], status: "converged" },
+      { point_id: 5, field_value_mT: 40, m_parallel: -0.6, m_oop: 0, m_ip: 0.6, m_avg: [-0.6, 0, 0], status: "converged" },
+      { point_id: 6, field_value_mT: 70, m_parallel: 0.6, m_oop: 0, m_ip: 0.6, m_avg: [0.6, 0, 0], status: "converged" }, // crosses 0 at +55 mT (ascending)
+      { point_id: 7, field_value_mT: 150, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], status: "converged" },
+    ];
+    const shiftedExt = computeExtendedHysteresisPhysics(null, shiftedBiasLoop, { msApm: 800e3 });
+    expect(shiftedExt.isClosedLoop).toBe(true);
+    expect(shiftedExt.intrinsicCoercivityMt).toBeCloseTo(15.0, 4);
+    expect(shiftedExt.exchangeBiasMt).toBeCloseTo(40.0, 4);
+    expect(shiftedExt.loopAreaMt).toBeGreaterThan(0);
+    expect(shiftedExt.energyLossJPerM3).toBeCloseTo(shiftedExt.loopAreaMt! * 1e-3 * 800e3, 2);
+
+    // 3. Untagged 3-segment virgin-then-major loop (both ascending legs tagged "ascending" without "virgin")
+    const untaggedVirginMajor: HysteresisPointSchema[] = [
+      { point_id: 0, field_value_mT: 0, m_parallel: 0.0, m_oop: 0, m_ip: 0, m_avg: [0, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 1, field_value_mT: 50, m_parallel: 0.6, m_oop: 0, m_ip: 0.6, m_avg: [0.6, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 2, field_value_mT: 100, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 3, field_value_mT: 0, m_parallel: 0.8, m_oop: 0, m_ip: 0.8, m_avg: [0.8, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 4, field_value_mT: -20, m_parallel: -0.2, m_oop: 0, m_ip: 0.2, m_avg: [-0.2, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 5, field_value_mT: -100, m_parallel: -1.0, m_oop: 0, m_ip: 1.0, m_avg: [-1, 0, 0], branch_id: "descending", status: "converged" },
+      { point_id: 6, field_value_mT: 0, m_parallel: -0.8, m_oop: 0, m_ip: 0.8, m_avg: [-0.8, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 7, field_value_mT: 20, m_parallel: 0.2, m_oop: 0, m_ip: 0.2, m_avg: [0.2, 0, 0], branch_id: "ascending", status: "converged" },
+      { point_id: 8, field_value_mT: 100, m_parallel: 1.0, m_oop: 0, m_ip: 1.0, m_avg: [1, 0, 0], branch_id: "ascending", status: "converged" },
+    ];
+    const majorOnly = extractMajorLoopPoints(untaggedVirginMajor);
+    expect(majorOnly[0]?.point_id).toBe(2);
+    expect(majorOnly.length).toBe(7);
+    const virginExt = computeExtendedHysteresisPhysics(null, untaggedVirginMajor);
+    expect(virginExt.isClosedLoop).toBe(true);
+    expect(virginExt.squareness).toBeCloseTo(0.8, 4);
+
+    // 4. Revision coherence check across the 4 independent hysteresis fetches
+    const staleFetcher = vi.fn(async <T,>(req: RunScopedHysteresisRequest): Promise<T> => {
+      if (req.endpoint === "points") {
+        return { points: SAMPLE_POINTS, revision: 10, stage_id: req.stageId, stage_index: 0 } as unknown as T;
+      }
+      if (req.endpoint === "metrics") {
+        // Stale revision 9! Must be discarded instead of combined with rev-10 points!
+        return {
+          metrics: { H_c_plus: 999, loop_area: 999 },
+          revision: 9,
+          stage_id: req.stageId,
+          stage_index: 0,
+        } as unknown as T;
+      }
+      if (req.endpoint === "branches") {
+        return { branches: [], revision: 10, stage_id: req.stageId, stage_index: 0 } as unknown as T;
+      }
+      return { minor_loops: [{ loop_id: "m1", points: [] }], revision: 8, stage_id: req.stageId, stage_index: 0 } as unknown as T;
+    });
+    const coherent = await loadSessionlessHysteresisStage(
+      {
+        runId: "r-rev",
+        stageId: "hyst",
+        discretization: "fdm",
+        sourceId: "saved-run:r-rev",
+        sourceLabel: "Rev Test",
+      },
+      { fetchHysteresis: staleFetcher },
+    );
+    expect(coherent.revision).toBe(10);
+    expect(coherent.revisionConsistent).toBe(false);
+    expect(coherent.metrics).toBeNull();
+    expect(coherent.minorLoops).toEqual([]);
+    expect(coherent.warnings.some((w) => w.includes("revision 9"))).toBe(true);
   });
 
   it("enforces strict modularity, zero live-chart Follow/Pause leaks, and zero visual/API hygiene violations", () => {

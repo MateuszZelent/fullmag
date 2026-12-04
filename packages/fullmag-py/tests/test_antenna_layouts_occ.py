@@ -14,7 +14,8 @@ from fullmag.model.geometry import (
     Path3DWaypoint,
     PiecewisePath3DLayout,
 )
-from fullmag.runtime.script_builder import _export_geometry_descriptor, _render_geometry_expr
+from fullmag.runtime.script_builder.domains.geometry_materials import _render_geometry_expr
+from fullmag.runtime.script_builder.extractors.extract_geometry import _export_geometry_descriptor
 
 
 def test_meander_inductive_loop_and_piecewise_path_layouts_validate_and_serialize() -> None:

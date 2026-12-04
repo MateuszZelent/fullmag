@@ -17,7 +17,7 @@ from pathlib import Path
 import fullmag as fm
 from fullmag.antennas import rebuild_terms_ir
 from fullmag.model.mask_function import register_script_source
-from fullmag.runtime.script_builder import (
+from fullmag.runtime.script_builder.domains.antennas_fields import (
     _canonical_function_ir,
     _library_call_runs,
     _render_mask_function_def,

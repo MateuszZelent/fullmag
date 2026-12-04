@@ -33,6 +33,7 @@ import {
   extractMagnetizationTargetInputFromSelection,
   resolveMagnetizationTextureTarget,
 } from "@/shared/domain/magnetization-texture/targetResolver";
+import { sceneAllowsCanonicalScriptSync } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
 import {
   requestTextureInspectorTab,
   runActiveTextureFitCharacteristicSize,
@@ -110,9 +111,11 @@ function sceneRevision(context: CommandContext): number | null {
 async function syncScriptBestEffort(
   context: CommandContext,
   sessionScopeKey?: string,
+  scene?: SceneResource | null,
 ): Promise<void> {
   const syncFn = context.api?.model?.syncAuthoringScript;
   if (typeof syncFn !== "function") return;
+  if (scene !== undefined && !sceneAllowsCanonicalScriptSync(scene)) return;
   try {
     await syncFn({}, sessionScopeKey ? { sessionScopeKey } : undefined);
   } catch {
@@ -255,7 +258,7 @@ async function executeAtomicMagnetizationApply(
     }
     invalidateAuthoringMutationDependents(context.resources, "magnetization", revision);
   }
-  await syncScriptBestEffort(context, sessionScopeKey);
+  await syncScriptBestEffort(context, sessionScopeKey, response.committed_scene);
   const obsoleteAfterSync = obsoleteSessionResult(context);
   if (obsoleteAfterSync) return obsoleteAfterSync;
 

@@ -274,6 +274,7 @@ try {
     catalog_revision: variant.revision,
     name: variant.name,
     kind: variant.kind,
+    ...(variant.material_class ? { material_class: variant.material_class } : {}),
     properties: variant.properties,
     references: variant.references,
     version: { family: "permalloy", version: versionKey, source_project: "Material browser " + token + " A" },

@@ -48,7 +48,7 @@ SOURCE_PATHS = (
     "packages/fullmag-py/src/fullmag/model/_incomplete.py",
     "packages/fullmag-py/src/fullmag/model/problem.py",
     "packages/fullmag-py/src/fullmag/runtime/helper.py",
-    "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+    "packages/fullmag-py/src/fullmag/runtime/script_builder/__init__.py",
     "packages/fullmag-py/src/fullmag/runtime/scene_document.py",
     "packages/fullmag-py/src/fullmag/model/study.py",
     "packages/fullmag-py/src/fullmag/world.py",
@@ -100,14 +100,43 @@ SOURCE_PATHS = (
 )
 
 
+SOURCE_PACKAGE_DIRS = (
+    "packages/fullmag-py/src/fullmag/runtime/script_builder",
+)
+
+
 def source_identity(repo: Path) -> str:
     digest = hashlib.sha256()
+    seen: set[str] = set()
     for relative in SOURCE_PATHS:
         path = repo / relative
         if path.is_symlink() or not path.is_file():
             raise storage.StorageError(f"Invalid handoff check source: {relative}")
+        seen.add(relative)
         digest.update(relative.encode("utf-8") + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
+    for relative_dir in SOURCE_PACKAGE_DIRS:
+        package_dir = repo / relative_dir
+        if package_dir.is_symlink() or not package_dir.is_dir():
+            raise storage.StorageError(f"Invalid handoff check source package: {relative_dir}")
+        sources = sorted(
+            path
+            for path in package_dir.rglob("*.py")
+            if "__pycache__" not in path.parts
+        )
+        if not sources:
+            raise storage.StorageError(f"Empty handoff check source package: {relative_dir}")
+        for path in sources:
+            if path.is_symlink() or not path.is_file():
+                raise storage.StorageError(
+                    f"Invalid handoff check source: {path.relative_to(repo).as_posix()}"
+                )
+            relative = path.relative_to(repo).as_posix()
+            if relative in seen:
+                continue
+            seen.add(relative)
+            digest.update(relative.encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 

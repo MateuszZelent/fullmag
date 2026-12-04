@@ -40,6 +40,60 @@ MPI_Comm select_mumps_comm_for_size(int local_n) {
 }
 #endif
 
+// Vanishing rigid virtual work can result from opposing torques in different elements.
+// A gauge must annihilate every unconstrained test direction, including the tangents of a roller.
+bool verify_rotational_null_actions(const mfem::SparseMatrix &krot,
+    const std::vector<MechanicalConnectedComponent> &components, const NodalRotationConstraintPlan &plan,
+    std::string &error)
+{
+    const int *offsets = krot.HostReadI(), *columns = krot.HostReadJ();
+    const double *values = krot.HostReadData();
+    std::vector<uint8_t> constrained(krot.Height(), 0u);
+    for (int dof : plan.rotated_ess_dofs) constrained[dof] = 1u;
+    std::vector<double> row_norm(krot.Height(), 0.0);
+    for (const auto &component : components) {
+        if (component.rbm_basis_m_orthonormal.empty()) continue;
+        double component_norm = 0.0;
+        for (int row : component.vector_dof_indices) {
+            for (int p = offsets[row]; p < offsets[row + 1]; ++p) row_norm[row] += std::abs(values[p]);
+            component_norm = std::max(component_norm, row_norm[row]);
+        }
+        const double roundoff = 128 * std::numeric_limits<double>::epsilon() * component_norm;
+        for (const auto &mode : component.rbm_basis_m_orthonormal) {
+            double max_mode = 0.0;
+            for (int dof : component.vector_dof_indices) max_mode = std::max(max_mode, std::abs(mode[dof]));
+            for (int node : component.scalar_dof_indices) {
+                Vec3 action{};
+                for (int axis = 0; axis < 3; ++axis) {
+                    const int row = 3 * node + axis;
+                    for (int p = offsets[row]; p < offsets[row + 1]; ++p) action[axis] += values[p] * mode[columns[p]];
+                }
+                const auto frame = plan.node_rotations.find(node);
+                for (int axis = 0; axis < 3; ++axis) {
+                    const int dof = 3 * node + axis;
+                    if (constrained[dof]) continue;
+                    double residual = action[axis], bound = row_norm[dof];
+                    if (frame != plan.node_rotations.end()) {
+                        residual = bound = 0.0;
+                        for (int j = 0; j < 3; ++j) {
+                            const double basis = frame->second[j][axis];
+                            residual += basis * action[j];
+                            bound += std::abs(basis) * row_norm[3 * node + j];
+                        }
+                    }
+                    const double tolerance = (1e-10 * bound + roundoff) * max_mode;
+                    if (!std::isfinite(residual) || !std::isfinite(tolerance) || std::abs(residual) > tolerance) {
+                        error = "quasistatic static Hessian: zero rigid curvature with nonzero stiffness action on component " +
+                                std::to_string(component.component_id);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // Extract a dense submatrix for a component's vector DOFs.
 void extract_component_dense_matrix(
     const mfem::SparseMatrix &global_mat,
@@ -1226,6 +1280,10 @@ bool QuasistaticMechanicsSolver::solve_for_load(
         }
     }
 
+    NodalRotationConstraintPlan roller_plan;
+    if (!build_oblique_roller_rotation_plan(n_vdofs, constraints_, roller_plan, error)) return false;
+    if (k_rot_opt && !verify_rotational_null_actions(*k_rot_opt, mesh_space_->components, roller_plan, error)) return false;
+
     // 1. Strict per-component Fredholm compatibility check BEFORE any projection or solve!
     const mfem::Vector &m_lump = ops_->lumped_mass();
     int total_rbms = 0;
@@ -1270,12 +1328,6 @@ bool QuasistaticMechanicsSolver::solve_for_load(
 
     out_u_mech.SetSize(n_vdofs);
     out_u_mech = 0.0;
-
-    // 2. Build local nodal rotation plan for oblique RollerSymmetry constraints (exact n . u = 0).
-    NodalRotationConstraintPlan roller_plan;
-    if (!build_oblique_roller_rotation_plan(n_vdofs, constraints_, roller_plan, error)) {
-        return false;
-    }
 
     const bool is_direct_hpc =
         (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect ||

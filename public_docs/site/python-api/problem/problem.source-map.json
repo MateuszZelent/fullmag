@@ -476,6 +476,16 @@
         "problem_ir": "magnetoelastic_modules"
       },
       {
+        "python": "Problem.solids",
+        "type": "Sequence[NonMagneticSolid]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "backend_support": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "problem_ir": "physics_objects"
+      },
+      {
         "python": "Problem.acoustic_drives",
         "type": "Sequence[AcousticDrive]",
         "default": "()",

@@ -1,6 +1,6 @@
 /*
  * FEM CPU elastodynamics time integrators implementation:
- * Explicit Central Difference (-D_L V^{n+1/2}) and mass-scaled Generalized-alpha
+ * Explicit Central Difference with the assembled damping matrix and mass-scaled Generalized-alpha
  * with stiffness filter, cubic Hermite interpolation, and transaction rollback.
  */
 
@@ -10,14 +10,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <unordered_map>
 
 #if FULLMAG_HAS_MFEM_STACK
 
 namespace fullmag::fem {
 namespace {
-
-constexpr double kCentralDiffCflSafety = 0.95;
 
 #ifdef MFEM_USE_MPI
 MPI_Comm select_dynamic_mumps_comm(int local_n) {
@@ -187,7 +186,11 @@ bool GeneralizedAlphaStepper::initialize(
     mumps_dyn_valid_ = false;
     resolved_solver_label_ = is_explicit() ? "explicit_lumped_mass" : policy_.label;
 
-    dt_cfl_s_ = estimate_spectral_cfl_dt();
+    if (is_explicit()) {
+        if (!ops.central_difference_limit(dt_cfl_s_, has_damping_remainder_, error)) return false;
+    } else {
+        dt_cfl_s_ = estimate_spectral_cfl_dt();
+    }
     enforce_essential_bcs_on_state();
     return true;
 }
@@ -394,9 +397,9 @@ bool GeneralizedAlphaStepper::initialize_acceleration(
 
     if (is_explicit()) {
         const mfem::Vector &m_l = ops_->lumped_mass();
-        const mfem::Vector &d_l = ops_->lumped_damping();
+        ops_->damping_matrix().Mult(v_, tmp);
         for (int i = 0; i < n; ++i) {
-            a_(i) = (r0(i) - d_l(i) * v_(i)) / m_l(i);
+            a_(i) = (r0(i) - tmp(i)) / m_l(i);
         }
     } else {
         ops_->damping_matrix().Mult(v_, tmp);
@@ -469,6 +472,13 @@ bool GeneralizedAlphaStepper::advance_step(
         error = "GeneralizedAlphaStepper requires finite positive dt_s";
         return false;
     }
+    if (is_explicit() && dt_s > dt_cfl_s_) {
+        std::ostringstream message;
+        message << "central_difference_cfl_violation: requested dt=" << dt_s
+                << " s exceeds CFL limit " << dt_cfl_s_ << " s";
+        error = message.str();
+        return false;
+    }
     if (!initialized_accel_) {
         if (!initialize_acceleration(
                 t_next_s - dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, error)) {
@@ -481,19 +491,11 @@ bool GeneralizedAlphaStepper::advance_step(
     mfem::Vector v_prev(v_);
 
     if (is_explicit()) {
-        // Explicit Central Difference CFL fail-closed guard.
-        if (std::isfinite(dt_cfl_s_) && dt_s > kCentralDiffCflSafety * dt_cfl_s_) {
-            error =
-                "central_difference_cfl_violation: requested dt=" + std::to_string(dt_s) +
-                " s exceeds stability limit 0.95*dt_CFL=" +
-                std::to_string(kCentralDiffCflSafety * dt_cfl_s_) + " s";
-            return false;
-        }
-
-        // Exact centered-velocity leapfrog with -D_L V^{n+1/2}:
+        // Drift with the half-step velocity. The force uses the complete damping matrix D:
         //   V^{n+1/2} = V^n + 0.5 * dt * A^n
         //   U^{n+1}   = U^n + dt * V^{n+1/2}
-        //   (M_L + 0.5 * dt * D_L) A^{n+1} = f^{n+1} - K U^{n+1} - D_L V^{n+1/2}
+        //   p = (M_L + s D_L)^-1 (f - K U - D V_half), s = dt/2
+        //   A^{n+1} = p - s (M_L + s D_L)^-1 (D-D_L) p
         //   V^{n+1}   = V^{n+1/2} + 0.5 * dt * A^{n+1}
         std::vector<uint8_t> ess_mask(static_cast<size_t>(n), 0u);
         for (int d : constraints_.essential_dofs) {
@@ -543,19 +545,24 @@ bool GeneralizedAlphaStepper::advance_step(
             ku += kru;
         }
 
-        const mfem::Vector &m_l = ops_->lumped_mass();
-        const mfem::Vector &d_l = ops_->lumped_damping();
+        const mfem::Vector &mass = ops_->lumped_mass();
+        const double half_dt = 0.5 * dt_s;
+        mfem::Vector damping_force(n);
+        if (has_damping_remainder_) ops_->damping_matrix().Mult(v_half, damping_force);
         for (int i = 0; i < n; ++i) {
-            if (ess_mask[static_cast<size_t>(i)] != 0u) {
-                a_(i) = 0.0;
-                v_(i) = 0.0;
-            } else {
-                const double rhs_i = f_next(i) - ku(i) - d_l(i) * v_half(i);
-                const double denom = m_l(i) + 0.5 * dt_s * d_l(i);
-                a_(i) = rhs_i / denom;
-                v_(i) = v_half(i) + 0.5 * dt_s * a_(i);
+            const double drag = has_damping_remainder_ ? damping_force(i) : ops_->central_difference_diagonal(i) * v_half(i);
+            a_(i) = ess_mask[i] ? 0.0 : (f_next(i) - ku(i) - drag) / (mass(i) + half_dt * ops_->central_difference_diagonal(i));
+        }
+        if (has_damping_remainder_) {
+            if (!roller_plan_.node_roller_normals.empty()) project_vector_oblique_rollers(roller_plan_, a_);
+            ops_->damping_matrix().Mult(a_, damping_force);
+            for (int i = 0; i < n; ++i) {
+                if (!ess_mask[i]) {
+                    a_(i) -= half_dt * (damping_force(i) - ops_->central_difference_diagonal(i) * a_(i)) / (mass(i) + half_dt * ops_->central_difference_diagonal(i));
+                }
             }
         }
+        for (int i = 0; i < n; ++i) v_(i) = v_half(i) + half_dt * a_(i);
         enforce_essential_bcs_on_state();
         f_prev_ = f_next;
 

@@ -64,6 +64,7 @@ import {
   ANALYSIS_HYSTERESIS_STAGE_SETTLE_TRACE_PATH,
   ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
   API_CONTRACT_VERSION_HEADER,
+  SCRIPT_AUTHORING_PIN_HEADER,
   DATA_FIELD_AVAILABILITY_PATH,
   DATA_FIELDS_PATH,
   DATA_FROZEN_SPINS_RESOLVED_MASK_PATH,
@@ -206,6 +207,12 @@ import {
   MODEL_OERSTED_FIELD_PATH,
   MODEL_OERSTED_FIELDS_PATH,
   MODEL_SCRIPT_PATH,
+  MODEL_SCRIPT_ANALYZE_PATH,
+  MODEL_SCRIPT_APPLY_PATH,
+  MODEL_SCRIPT_BIND_PATH,
+  MODEL_SCRIPT_PATCH_PATH,
+  MODEL_SCRIPT_RESTORE_PATH,
+  MODEL_SCRIPT_SAVE_PATH,
   MODEL_STUDY_PATH,
   MODEL_TRANSACTIONS_PATH,
   MODEL_SYNCS_PATH,
@@ -248,6 +255,7 @@ import {
   PROJECT_BATCH_CASES_PATH,
   PROJECT_BATCH_COMMANDS_PATH,
   PLATFORM_CAPABILITIES_PATH,
+  PLATFORM_DSL_SCHEMA_PATH,
   PLATFORM_GPUS_PATH,
   PLATFORM_GPUS_RECOMMEND_PATH,
   PLATFORM_OUTPUT_STORAGE_PATH,
@@ -325,6 +333,7 @@ import type {
   BinaryResourceResult,
   AuthoringTransactionRequest,
   AuthoringTransactionResponse,
+  MaterialClass,
   MagnetizationApplyTarget,
   CheckpointCreateRequest,
   CheckpointCreateResponse,
@@ -561,6 +570,20 @@ import type {
   OerstedFieldCommitResource,
   SpinAuthoringDeleteRequest,
   PhysicsGraphResource,
+  DslSchemaResource,
+  ScriptAnalyzeRequest,
+  ScriptAnalyzeResponse,
+  ScriptApplyRequest,
+  ScriptApplyResponse,
+  ScriptBindRequest,
+  ScriptBindResponse,
+  ScriptDiskConflictErrorPayload,
+  ScriptPatchRequest,
+  ScriptPatchResponse,
+  ScriptRestoreRequest,
+  ScriptRestoreResponse,
+  ScriptSaveRequest,
+  ScriptSaveResponse,
   ScriptSyncRequest,
   ScriptSyncResponse,
   ScriptSourceResponse,
@@ -1230,16 +1253,157 @@ interface ControlRoomApiOptions {
   requestIdFactory?: () => string;
 }
 
+export interface ScriptApplyOptions extends RequestOptions {
+  /** Optional desktop/Tauri authoring pin forwarded in `x-fullmag-authoring-pin`. */
+  readonly authoringPin?: string | null;
+  /** Optional local compute operator capability forwarded in `x-fullmag-authoring-pin` and `Authorization`. */
+  readonly operatorCapability?: string | null;
+}
+
+export interface BeforeModelMutationContext {
+  readonly method: "POST" | "PATCH" | "PUT" | "DELETE";
+  readonly path: OpenApiV2Path;
+  readonly body?: unknown;
+  readonly params?: Record<string, unknown>;
+}
+
+export type BeforeModelMutationDecision = "proceed" | "abort";
+
+export type BeforeModelMutationGuard = (
+  context: BeforeModelMutationContext,
+) => BeforeModelMutationDecision | Promise<BeforeModelMutationDecision>;
+
+export class ModelMutationCancelledError extends Error {
+  readonly code = "model_mutation_cancelled" as const;
+  readonly method: BeforeModelMutationContext["method"];
+  readonly path: OpenApiV2Path;
+
+  constructor(context: BeforeModelMutationContext, message?: string) {
+    super(
+      message ??
+        `Model mutation cancelled by No-Divergence Fence before ${context.method} ${context.path}.`,
+    );
+    this.name = "ModelMutationCancelledError";
+    this.method = context.method;
+    this.path = context.path;
+  }
+}
+
+export function isModelMutationCancelledError(
+  error: unknown,
+): error is ModelMutationCancelledError {
+  return (
+    error instanceof ModelMutationCancelledError ||
+    (typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "model_mutation_cancelled")
+  );
+}
+
+const MODEL_MUTATION_GUARD_PREFIX = MODEL_SCRIPT_PATH.slice(
+  0,
+  MODEL_SCRIPT_PATH.lastIndexOf("/") + 1,
+);
+const MESHING_MUTATION_GUARD_PREFIX = MESHING_SUMMARY_PATH.slice(
+  0,
+  MESHING_SUMMARY_PATH.lastIndexOf("/") + 1,
+);
+
+const NON_MUTATING_MODEL_PATHS = new Set<string>([
+  MODEL_TRANSPORT_VALIDATION_PATH,
+  MODEL_READY_ANTENNA_TERMS_PATH,
+  MODEL_FROZEN_SPINS_PREVIEWS_PATH,
+]);
+
+/**
+ * Returns true for mutating requests targeting `/v2/sessions/current/model/...`
+ * or `/v2/sessions/current/meshing/...`, strictly excluding
+ * `/v2/sessions/current/model/script`, `/v2/sessions/current/model/script/*`,
+ * and non-mutating validation/preview POST routes under `/model/*`.
+ */
+export function isGuardedModelMutationPath(path: string): boolean {
+  if (
+    path === MODEL_SCRIPT_PATH ||
+    path.startsWith(`${MODEL_SCRIPT_PATH}/`) ||
+    NON_MUTATING_MODEL_PATHS.has(path)
+  ) {
+    return false;
+  }
+  return (
+    path.startsWith(MODEL_MUTATION_GUARD_PREFIX) ||
+    path.startsWith(MESHING_MUTATION_GUARD_PREFIX)
+  );
+}
+
+function scriptAuthoringHeaders(
+  options?: ScriptApplyOptions,
+): Record<string, string> | undefined {
+  const headers: Record<string, string> = {};
+  if (options?.authoringPin) {
+    headers[SCRIPT_AUTHORING_PIN_HEADER] = options.authoringPin;
+  }
+  if (options?.operatorCapability) {
+    if (!headers[SCRIPT_AUTHORING_PIN_HEADER]) {
+      headers[SCRIPT_AUTHORING_PIN_HEADER] = options.operatorCapability;
+    }
+    headers.Authorization = `Bearer ${options.operatorCapability}`;
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
 export class ControlRoomApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
     readonly requestId: string | null = null,
     readonly code: string | null = null,
+    readonly details: Readonly<Record<string, unknown>> | null = null,
   ) {
     super(message);
     this.name = "ControlRoomApiError";
   }
+}
+
+export function isScriptDiskConflictError(
+  error: unknown,
+): error is ControlRoomApiError & { readonly details: ScriptDiskConflictErrorPayload } {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "script_disk_conflict" &&
+    error.details !== null &&
+    typeof error.details.actual_disk_sha256 === "string" &&
+    typeof error.details.disk_source === "string"
+  );
+}
+
+export function isScriptPathReadOnlyError(error: unknown): boolean {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 403 &&
+    error.code === "script_path_read_only_in_container"
+  );
+}
+
+export function isScriptSceneUnpatchedConflictError(
+  error: unknown,
+): error is ControlRoomApiError {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "script_scene_unpatched_conflict"
+  );
+}
+
+export function isScriptRestoreHistoryExpiredError(
+  error: unknown,
+): error is ControlRoomApiError {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "script_restore_history_expired"
+  );
 }
 
 function isHeldStudyRetirementPending(error: unknown): boolean {
@@ -1264,6 +1428,21 @@ export class ControlRoomApi {
   private readonly transport: OpenApiV2Transport;
   private readonly fieldMaterializationRequests = new Map<string, Promise<void>>();
   private readonly meshFreshnessRequests = new Map<string, Promise<boolean>>();
+  private readonly beforeModelMutationGuards = new Set<BeforeModelMutationGuard>();
+  private cachedDslSchema: { readonly etag: string; readonly data: DslSchemaResource } | null =
+    null;
+
+  /**
+   * Registers a workspace-level guard invoked before mutating REST calls to
+   * `/v2/sessions/current/model/*` (excluding `/model/script/*`) and
+   * `/v2/sessions/current/meshing/*` (ADR 0091 No-Divergence Fence).
+   */
+  registerBeforeModelMutationGuard(guard: BeforeModelMutationGuard): () => void {
+    this.beforeModelMutationGuards.add(guard);
+    return () => {
+      this.beforeModelMutationGuards.delete(guard);
+    };
+  }
 
   readonly sessions = {
     previews: {
@@ -1449,6 +1628,28 @@ export class ControlRoomApi {
         PLATFORM_CAPABILITIES_PATH,
         options,
       ),
+    dslSchema: async (options?: RequestOptions): Promise<DslSchemaResource> => {
+      const cached = this.cachedDslSchema;
+      const headers: Record<string, string> = {
+        ...sessionScopeHeaders(options ?? {}),
+        ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
+      };
+      const result = await this.transport.GET(PLATFORM_DSL_SCHEMA_PATH as never, {
+        cache: "no-store",
+        headers,
+        signal: options?.signal,
+      } as never);
+      this.requireApiInstanceCurrent();
+      if (result.response?.status === 304 && cached) {
+        return cached.data;
+      }
+      const data = readOpenApiResult<DslSchemaResource>(result);
+      const etag = result.response?.headers.get("etag");
+      if (etag) {
+        this.cachedDslSchema = { etag, data };
+      }
+      return data;
+    },
     gpus: (options?: RequestOptions) =>
       this.requestJson<PlatformGpuInventoryResource>(
         PLATFORM_GPUS_PATH,
@@ -3194,12 +3395,17 @@ export class ControlRoomApi {
       properties: MaterialPropertiesResource,
       references: MaterialReferenceResource[] = [],
       options?: AuthoringWriteOptions,
-      asset?: { source?: SceneMaterialSource | null; assignToObjectId?: string },
+      asset?: {
+        source?: SceneMaterialSource | null;
+        assignToObjectId?: string;
+        materialClass?: MaterialClass;
+      },
     ) =>
       this.model.commitTransaction(
         {
           ...baseRevisionPayload(options),
           kind: "create_material",
+          ...(asset?.materialClass ? { material_class: asset.materialClass } : {}),
           ...(asset?.source ? { source: asset.source } : {}),
           ...(asset?.assignToObjectId ? { assign_to_object_id: asset.assignToObjectId } : {}),
           material_id: materialId,
@@ -3469,8 +3675,70 @@ export class ControlRoomApi {
       this.requestJson<ModelReadinessResource>(MODEL_READINESS_PATH, options),
     physicsGraph: (options?: RequestOptions) =>
       this.requestJson<PhysicsGraphResource>(MODEL_PHYSICS_GRAPH_PATH, options),
+    getScript: (options?: RequestOptions) =>
+      this.requestJson<ScriptSourceResponse>(MODEL_SCRIPT_PATH, options),
     authoringScript: (options?: RequestOptions) =>
       this.requestJson<ScriptSourceResponse>(MODEL_SCRIPT_PATH, options),
+    analyzeScript: (
+      request: ScriptAnalyzeRequest,
+      options?: RequestOptions,
+    ) =>
+      this.postJson<ScriptAnalyzeResponse, ScriptAnalyzeRequest>(
+        MODEL_SCRIPT_ANALYZE_PATH,
+        request,
+        options,
+      ),
+    patchScript: (
+      request: ScriptPatchRequest,
+      options?: RequestOptions,
+    ) =>
+      this.postJson<ScriptPatchResponse, ScriptPatchRequest>(
+        MODEL_SCRIPT_PATCH_PATH,
+        request,
+        options,
+      ),
+    applyScript: (
+      request: ScriptApplyRequest,
+      options?: ScriptApplyOptions,
+    ) =>
+      this.postJson<ScriptApplyResponse, ScriptApplyRequest>(
+        MODEL_SCRIPT_APPLY_PATH,
+        request,
+        options,
+        undefined,
+        scriptAuthoringHeaders(options),
+      ),
+    bindScript: (
+      request: ScriptBindRequest,
+      options?: ScriptApplyOptions,
+    ) =>
+      this.postJson<ScriptBindResponse, ScriptBindRequest>(
+        MODEL_SCRIPT_BIND_PATH,
+        request,
+        options,
+        undefined,
+        scriptAuthoringHeaders(options),
+      ),
+    saveScript: (
+      request: ScriptSaveRequest,
+      options?: RequestOptions,
+    ) =>
+      this.postJson<ScriptSaveResponse, ScriptSaveRequest>(
+        MODEL_SCRIPT_SAVE_PATH,
+        request,
+        options,
+      ),
+    restoreScript: (
+      request: ScriptRestoreRequest,
+      options?: ScriptApplyOptions,
+    ) =>
+      this.postJson<ScriptRestoreResponse, ScriptRestoreRequest>(
+        MODEL_SCRIPT_RESTORE_PATH,
+        request,
+        options,
+        undefined,
+        scriptAuthoringHeaders(options),
+      ),
     syncAuthoringScript: (
       request: ScriptSyncRequest,
       options?: RequestOptions,
@@ -4417,6 +4685,23 @@ export class ControlRoomApi {
     }
   }
 
+  private async assertBeforeModelMutationAllowed(
+    context: BeforeModelMutationContext,
+  ): Promise<void> {
+    if (
+      this.beforeModelMutationGuards.size === 0 ||
+      !isGuardedModelMutationPath(context.path)
+    ) {
+      return;
+    }
+    for (const guard of [...this.beforeModelMutationGuards]) {
+      const decision = await guard(context);
+      if (decision === "abort") {
+        throw new ModelMutationCancelledError(context);
+      }
+    }
+  }
+
   private async postJson<TResponse, TBody>(
     path: OpenApiV2Path,
     body: TBody,
@@ -4424,6 +4709,12 @@ export class ControlRoomApi {
     params?: Record<string, unknown>,
     additionalHeaders?: Record<string, string>,
   ): Promise<TResponse> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "POST",
+      path,
+      body,
+      params,
+    });
     const result = await this.transport.POST(path as never, {
       body,
       cache: "no-store",
@@ -4441,6 +4732,12 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "PATCH",
+      path,
+      body,
+      params,
+    });
     const result = await this.transport.PATCH(path as never, {
       body,
       cache: "no-store",
@@ -4458,6 +4755,12 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<JsonResponseIdentity<TResponse>> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "PATCH",
+      path,
+      body,
+      params,
+    });
     const result = await this.transport.PATCH(path as never, {
       body,
       cache: "no-store",
@@ -4479,6 +4782,12 @@ export class ControlRoomApi {
     params?: Record<string, unknown>,
     additionalHeaders: Readonly<Record<string, string>> = {},
   ): Promise<TResponse> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "PUT",
+      path,
+      body,
+      params,
+    });
     const result = await this.transport.PUT(path as never, {
       body,
       cache: "no-store",
@@ -4495,6 +4804,11 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "DELETE",
+      path,
+      params,
+    });
     const result = await this.transport.DELETE(path as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -4511,6 +4825,12 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
+    await this.assertBeforeModelMutationAllowed({
+      method: "DELETE",
+      path,
+      body,
+      params,
+    });
     const result = await this.transport.DELETE(path as never, {
       body,
       cache: "no-store",
@@ -5301,11 +5621,14 @@ export class ControlRoomApi {
     init: RequestInit | undefined,
   ): Promise<Response> {
     const request = await normalizeFetchInput(input, init);
+    const acceptedStatuses = new Headers(request.init.headers).has("if-none-match")
+      ? new Set([304])
+      : new Set<number>();
     return this.executeFetchRequest(
       request.url,
       request.method,
       request.init,
-      new Set(),
+      acceptedStatuses,
       false,
     );
   }
@@ -5956,6 +6279,7 @@ function readOpenApiResult<T>(result: {
       response.status,
       response.headers.get("x-request-id"),
       apiError.code,
+      apiError.details,
     );
   }
 
@@ -5964,43 +6288,44 @@ function readOpenApiResult<T>(result: {
 
 interface ParsedOpenApiError {
   code: string | null;
+  details: Readonly<Record<string, unknown>> | null;
   message: string;
 }
 
 function parseOpenApiError(error: unknown, status?: number): ParsedOpenApiError {
   if (error == null) {
-    return { code: null, message: "Request failed" };
+    return { code: null, details: null, message: "Request failed" };
   }
 
   if (error instanceof ArrayBuffer) {
     const text = new TextDecoder().decode(error);
     if (!text) {
-      return { code: null, message: "Request failed" };
+      return { code: null, details: null, message: "Request failed" };
     }
     try {
       return parseOpenApiError(JSON.parse(text), status);
     } catch {
-      return { code: null, message: formatPlainErrorBody(status ?? 0, text) };
+      return { code: null, details: null, message: formatPlainErrorBody(status ?? 0, text) };
     }
   }
 
   if (typeof error === "string") {
-    return { code: null, message: formatPlainErrorBody(status ?? 0, error) };
+    return { code: null, details: null, message: formatPlainErrorBody(status ?? 0, error) };
   }
 
-  if (typeof error === "object") {
+  if (typeof error === "object" && !Array.isArray(error)) {
     const record = error as Record<string, unknown>;
     const code = typeof record.code === "string" ? record.code : null;
     if (typeof record.message === "string") {
-      return { code, message: record.message };
+      return { code, details: record, message: record.message };
     }
     if (typeof record.error === "string") {
-      return { code, message: record.error };
+      return { code, details: record, message: record.error };
     }
-    return { code, message: "Request failed" };
+    return { code, details: record, message: "Request failed" };
   }
 
-  return { code: null, message: "Request failed" };
+  return { code: null, details: null, message: "Request failed" };
 }
 
 function formatOpenApiError(error: unknown): string {

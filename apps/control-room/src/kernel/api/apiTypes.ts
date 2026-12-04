@@ -459,6 +459,13 @@ export type RunPerformanceResource =
   components["schemas"]["RunPerformanceResource"];
 export type SolverProfileResource =
   components["schemas"]["SolverProfileResource"];
+export type MaterialClass = components["schemas"]["MaterialClass"];
+export type MaterialElasticSymmetry =
+  components["schemas"]["MaterialElasticSymmetry"];
+export type MaterialMagnetoelasticKind =
+  components["schemas"]["MaterialMagnetoelasticKind"];
+export type MaterialAnisotropyReference =
+  components["schemas"]["MaterialAnisotropyReference"];
 export type MaterialPatchRequest =
   components["schemas"]["MaterialPatchRequest"];
 export type MaterialPropertiesResource =
@@ -786,6 +793,7 @@ export type AuthoringTransactionRequest =
     })
   | (BaseAuthoringTransaction & {
       kind: "create_material";
+      material_class?: MaterialClass;
       source?: SceneMaterialSource | null;
       assign_to_object_id?: string | null;
       material_id: string;
@@ -1029,9 +1037,30 @@ export type ScriptSyncResponse = components["schemas"]["ScriptSyncResponse"] & {
   scene_revision?: number | null;
   fidelity?: ScriptExportFidelity;
 };
-export type ScriptSourceResponse = components["schemas"]["ScriptSourceResponse"] & {
-  canonical?: boolean;
-};
+export type ScriptSourceResponse = components["schemas"]["ScriptSourceResponse"];
+export type DslSchemaResource = components["schemas"]["DslSchema"];
+export type ScriptAnalysisResource = components["schemas"]["ScriptAnalysis"];
+export type ScriptAnalyzeRequest = components["schemas"]["ScriptAnalyzeRequest"];
+export type ScriptAnalyzeResponse = components["schemas"]["ScriptAnalyzeResponse"];
+export type ScriptBindRequest = components["schemas"]["ScriptBindRequest"];
+export type ScriptBindResponse = components["schemas"]["ScriptBindResponse"];
+export type ScriptPatchRequest = components["schemas"]["ScriptPatchRequest"];
+export type ScriptPatchResponse = components["schemas"]["ScriptPatchResponse"];
+export type ScriptExecutionConsent = components["schemas"]["ScriptExecutionConsent"];
+export type ScriptApplyRequest = components["schemas"]["ScriptApplyRequest"];
+export type ScriptApplyResponse = components["schemas"]["ScriptApplyResponse"];
+export type ScriptSaveTarget = components["schemas"]["ScriptSaveTarget"];
+export type ScriptSaveRequest = components["schemas"]["ScriptSaveRequest"];
+export type ScriptSaveResponse = components["schemas"]["ScriptSaveResponse"];
+export type ScriptDiskConflictErrorPayload = components["schemas"]["ScriptDiskConflictError"];
+export type ScriptRestoreRequest = components["schemas"]["ScriptRestoreRequest"];
+export type ScriptRestoreResponse = components["schemas"]["ScriptRestoreResponse"];
+export type ScriptEntityBindingResource = components["schemas"]["ScriptEntityBinding"];
+export type ScriptDiskWritePolicy = components["schemas"]["DiskWritePolicy"];
+export type DeleteImpactPreviewResource = components["schemas"]["DeleteImpactPreview"];
+export type DeleteReferenceHitResource = components["schemas"]["DeleteReferenceHit"];
+export type SurgicalPatchResultResource = components["schemas"]["SurgicalPatchResult"];
+export type ProposedTargetPath = components["schemas"]["ProposedTargetPath"];
 export type SessionExportResponse =
   components["schemas"]["SessionExportResponse"];
 export type SessionImportCommitRequest =

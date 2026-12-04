@@ -33,7 +33,7 @@ use crate::schedules::{advance_due_schedules, is_due, OutputSchedule};
 use crate::solver_profile::{current_thread_cpu_time_ns, elapsed_current_thread_cpu_ns};
 use crate::types::{ExecutionProvenance, RelaxationControllerPolicyProvenance};
 #[cfg(feature = "fem-native")]
-use crate::types::{FieldSnapshot, LiveStepConsumer, RunError, StepAction, StepStats, StepUpdate};
+use crate::types::{LiveStepConsumer, RunError, StepAction, StepStats, StepUpdate};
 
 #[cfg(feature = "fem-native")]
 use super::preview::FemPreviewHandoff;
@@ -189,6 +189,7 @@ pub(crate) fn execute_llg_overdamped(
     field_schedules: &mut [OutputSchedule],
     mut last_preview_revision: Option<u64>,
 ) -> Result<LlgOverdampedExecution, RunError> {
+    let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut latest_stats: Option<StepStats> = None;
     let mut current_time = plan.time_stage.start_time_s;
     let mut backend_completion: Option<fullmag_ir::StageCompletionIR> = None;
@@ -663,44 +664,19 @@ pub(crate) fn execute_llg_overdamped(
             break;
         }
 
-        let due_field_names = field_schedules
-            .iter()
+        let regular = field_schedules.iter()
             .filter(|schedule| is_due(stats.time, schedule.next_time))
-            .map(|schedule| schedule.name.clone())
-            .collect::<Vec<_>>();
-        for name in due_field_names {
-            let metrics = if engine == FemEngine::CpuNative
-                && super::snapshots::is_antenna_field_snapshot(&name)
-            {
-                artifacts.record_field_snapshot(super::snapshots::build_antenna_field_snapshot(
-                    plan, &name, stats.step, stats.time, stats.dt,
-                )?)?
-            } else if backend.has_cpu_mechanics()
-                && super::snapshots::is_mechanics_field_snapshot(&name)
-            {
-                artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
-                    backend, &name, stats.step, stats.time, stats.dt,
-                )?)?
-            } else if artifacts.is_streaming() {
-                let snapshot =
-                    backend.begin_field_snapshot(&name, stats.step, stats.time, stats.dt)?;
-                artifacts.record_native_fem_field_snapshot(snapshot)?
-            } else {
-                let values =
-                    super::snapshots::copy_native_fem_field_snapshot(backend, &name, node_count)?;
-                artifacts.record_field_snapshot(FieldSnapshot {
-                    name,
-                    step: stats.step,
-                    time: stats.time,
-                    solver_dt: stats.dt,
-                    component_count: 3,
-                    component_order: "xyz".into(),
-                    location: "sample".into(),
-                    scope: "full".into(),
-                    revision: stats.step.saturating_add(1),
-                    values: FieldSnapshot::flatten_vec3(values),
-                })?
-            };
+            .map(|schedule| schedule.name.as_str());
+        let due = if separate_field_schedules {
+            let accepted = artifacts.due_accepted_step_fields(stats.step, false);
+            super::snapshots::field_sample_targets(regular, accepted, true).into_iter().collect::<Vec<_>>()
+        } else {
+            regular.map(|name| (name.to_owned(), crate::artifact_pipeline::FieldSampleTargets::RegularAndStage)).collect()
+        };
+        for (name, targets) in due {
+            let metrics = super::snapshots::record_field_sample(
+                backend, engine, plan, artifacts, node_count, name, &stats, targets,
+            )?;
             apply_artifact_enqueue_metrics(&mut stats, metrics);
         }
         advance_due_schedules(field_schedules, stats.time);

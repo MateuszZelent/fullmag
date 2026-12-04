@@ -1,7 +1,7 @@
 import unittest
 
 import fullmag as fm
-from fullmag.runtime.script_builder import _render_solved_antenna_drive_expr
+from fullmag.runtime.script_builder.domains.antennas_fields import _render_solved_antenna_drive_expr
 
 
 class AntennaBandwidthContractTests(unittest.TestCase):

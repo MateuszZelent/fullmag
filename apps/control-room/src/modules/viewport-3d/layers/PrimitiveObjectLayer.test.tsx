@@ -707,4 +707,14 @@ describe("PrimitiveObjectLayer geometry resources", () => {
       ),
     ).toBe(true);
   });
+
+  it("uses closed-solid FrontSide culling when opaque and uncut, plus two-pass transparency", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("./PrimitiveObjectLayer.tsx", import.meta.url)),
+      "utf8",
+    );
+    expect(source).toContain("closedSolid:");
+    expect(source).toContain("surfaceMaterialPolicyPropsFront(opacity)");
+    expect(source).toContain("RENDER_POLICIES.contextSurfaceFront.renderOrder");
+  });
 });

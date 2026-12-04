@@ -11,12 +11,13 @@ describe("control room module registry", () => {
       module.slots.includes("viewport-main"),
     );
 
-    expect(centerModules.map((module) => [module.id, module.title])).toEqual(
-      expect.arrayContaining([
-        ["live-charts", "Live Charts"],
-        ["analysis-plots", "Analyze"],
-      ]),
-    );
+    expect(centerModules.map((module) => [module.id, module.title])).toEqual([
+      ["viewport-3d", "3D Viewport"],
+      ["field-map", "2D View"],
+      ["live-charts", "Live Charts"],
+      ["analysis-plots", "Analyze"],
+      ["script-editor", "Script"],
+    ]);
     expect(
       ALL_MODULES.find((module) => module.id === "live-charts")?.contributes
         ?.commands?.map((command) => command.id),
@@ -59,11 +60,21 @@ describe("control room module registry", () => {
     }
   });
 
-  it("keeps Live Charts when 3D is disabled", () => {
+  it("keeps Live Charts and Script Editor when 3D is disabled", () => {
+    const ids = resolveControlRoomModules({ disableViewport3D: true }).map(
+      (module) => module.id,
+    );
+    expect(ids).toContain("live-charts");
+    expect(ids).toContain("script-editor");
     expect(
-      resolveControlRoomModules({ disableViewport3D: true }).map(
-        (module) => module.id,
-      ),
-    ).toContain("live-charts");
+      ALL_MODULES.find((module) => module.id === "script-editor")?.contributes
+        ?.commands?.map((command) => command.id),
+    ).toEqual([
+      "script-editor.open",
+      "script-editor.toggle-wrap",
+      "script-editor.toggle-diff",
+      "script-editor.apply",
+      "script-editor.save",
+    ]);
   });
 });

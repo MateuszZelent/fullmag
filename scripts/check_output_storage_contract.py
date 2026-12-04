@@ -20,12 +20,14 @@ from fullmag.runtime.loader import load_problem_from_script
 from fullmag.runtime.scene_document import build_scene_document_from_builder
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
-    _render_output_storage,
-    _render_scene_stage_autosave_suffix,
-    _render_stage_autosave,
     export_builder_draft,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.domains.outputs_monitors import (
+    _render_scene_stage_autosave_suffix,
+    _render_stage_autosave,
+)
+from fullmag.runtime.script_builder.domains.runtime_solver import _render_output_storage
 
 
 def require(condition: bool, message: str) -> None:
@@ -105,12 +107,21 @@ def check_literal_stage_times() -> None:
 def main() -> None:
     check_default_field_quantities()
     check_literal_stage_times()
+    script_builder_dir = REPO / "packages/fullmag-py/src/fullmag/runtime/script_builder"
+    script_builder_sources = tuple(
+        sorted(
+            path
+            for path in script_builder_dir.rglob("*.py")
+            if "__pycache__" not in path.parts
+        )
+    )
+    require(bool(script_builder_sources), "script_builder package has no Python source files")
     python_sources = (
         REPO / "packages/fullmag-py/src/fullmag/model/output_storage.py",
         REPO / "packages/fullmag-py/src/fullmag/runtime/output_storage_lowering.py",
         REPO / "packages/fullmag-py/src/fullmag/runtime/scene_document.py",
         REPO / "packages/fullmag-py/src/fullmag/runtime/scene_document_ir.py",
-        REPO / "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+        *script_builder_sources,
         REPO / "packages/fullmag-py/src/fullmag/runtime/loader.py",
         REPO / "packages/fullmag-py/src/fullmag/runtime/cli.py",
         REPO / "packages/fullmag-py/src/fullmag/runtime/simulation.py",

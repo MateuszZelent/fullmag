@@ -8717,6 +8717,37 @@ int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
     const fullmag_fem_magnon_polaron_ext_v1 *ext,
     fullmag_fem_magnon_polaron_result_v1 *out
 ) {
+    return fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(desc, ext, out, nullptr);
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots
+) {
+    return fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(desc, ext, out, out_max_cudss_pivots, nullptr, 0, nullptr);
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity, double *out_tracking_omega_ref_rad_s
+) {
+    return fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(desc, ext, out, out_max_cudss_pivots,
+        out_branch_ids, branch_id_capacity, out_tracking_omega_ref_rad_s, nullptr, nullptr, 0);
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity, double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity
+) {
     if (desc == nullptr || out == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received null desc or out");
@@ -8755,13 +8786,31 @@ int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
             "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received null required output buffer");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    const uint64_t branch_slots = uint64_t{std::max(1u, desc->k_point_count)} * std::max(1u, desc->requested_mode_count);
+    if ((out_branch_ids && (desc->freq_count || branch_id_capacity < branch_slots ||
+            branch_slots > std::numeric_limits<size_t>::max() / sizeof(uint32_t))) ||
+        (!out_branch_ids && (branch_id_capacity || out_tracking_omega_ref_rad_s))) {
+        fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled magnon-polaron branch output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    double *susceptibility = nullptr;
     if (ext != nullptr) {
         if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
-            ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1)) {
+            (ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) &&
+             ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1))) {
             fullmag_fem_set_handle_error(
                 desc->backend_handle,
                 "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received unsupported ext abi_version or struct_size");
             return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size == sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1)) {
+            const auto *fields = reinterpret_cast<const fullmag_fem_magnon_polaron_ext_susceptibility_v1 *>(ext);
+            susceptibility = fields->out_susceptibility;
+            if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
+                (susceptibility && (!desc->freq_count || fields->susceptibility_double_count < 22ull * desc->freq_count))) {
+                fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled susceptibility output buffer");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
         }
     }
 #if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
@@ -8798,7 +8847,8 @@ int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
             ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
             ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
             ext != nullptr ? ext->out_mode_count_found : nullptr,
-            error)) {
+            out_strain, out_stress, tensor_capacity,
+            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s, susceptibility)) {
         fullmag_fem_set_handle_error(desc->backend_handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }

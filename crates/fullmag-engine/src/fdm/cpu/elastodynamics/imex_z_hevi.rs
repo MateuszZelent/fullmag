@@ -1015,7 +1015,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_x.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th_v = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1028,7 +1028,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_y.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th_v = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1041,7 +1041,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_z.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th_v = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1069,7 +1069,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_x.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th2 = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1086,7 +1086,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_y.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th2 = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1103,7 +1103,7 @@ pub fn step_imex_z_hevi_src(
         for (i, info) in grid.faces_z.iter().enumerate() {
             if info.active && !info.is_dirichlet {
                 let th2 = thermal.half_kick_velocity_impulse(
-                    info.rayleigh_damping,
+                    info.thermal_mass_damping,
                     info.mass,
                     dt,
                     step_id,
@@ -1172,14 +1172,14 @@ pub fn step_imex_z_hevi_src(
     for (i, info) in grid.faces_x.iter().enumerate() {
         if info.active && !info.is_dirichlet {
             let th_dv = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
                 1,
                 i as u64,
             ) + thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
@@ -1195,14 +1195,14 @@ pub fn step_imex_z_hevi_src(
     for (i, info) in grid.faces_y.iter().enumerate() {
         if info.active && !info.is_dirichlet {
             let th_dv = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
                 1,
                 off_y + i as u64,
             ) + thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
@@ -1218,14 +1218,14 @@ pub fn step_imex_z_hevi_src(
     for (i, info) in grid.faces_z.iter().enumerate() {
         if info.active && !info.is_dirichlet {
             let th_dv = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
                 1,
                 off_z + i as u64,
             ) + thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,

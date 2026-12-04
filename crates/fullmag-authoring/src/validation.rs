@@ -465,6 +465,27 @@ fn validate_scene_document_with_mode(
                 object.id, object.material_ref
             )));
         }
+        if !object.material_ref.trim().is_empty() {
+            if let Some(material) = scene
+                .materials
+                .iter()
+                .find(|entry| entry.id == object.material_ref)
+            {
+                crate::validate_scene_object_role_material_class(
+                    &object.role,
+                    material.material_class,
+                )
+                .map_err(|reason| {
+                    SceneDocumentValidationError::new(format!(
+                        "object '{}' (role='{}') references incompatible material '{}' (material_class='{}'): {reason}",
+                        object.id,
+                        object.role,
+                        material.id,
+                        material.material_class.as_str()
+                    ))
+                })?;
+            }
+        }
         let magnetization_ref = object
             .magnetization_ref
             .as_ref()
@@ -536,7 +557,11 @@ fn validate_scene_mechanics(
     if ferromagnet_object_ids.is_empty() && !scene.elasticity_modules.is_empty() {
         // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic state, interactions,
         // antennas, transports, and non-solid elasticity targets.
-        if !scene.materials.is_empty() {
+        let has_magnetic_material = scene.materials.iter().any(|material| {
+            material.material_class != crate::MaterialClass::ElasticSolid
+                || material.properties.has_magnetic_fields()
+        });
+        if has_magnetic_material {
             errors.push("elastic_only scene forbids magnetic materials".to_string());
         }
         if !scene.magnetization_assets.is_empty() {
@@ -4158,6 +4183,171 @@ fn validate_study_pipeline_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elastic_only_scene_accepts_elastic_solid_material_and_rejects_magnetic_materials() {
+        let base_json = serde_json::json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "substrate",
+                "name": "GGG Substrate",
+                "role": "solid",
+                "material_ref": "mat:ggg",
+                "geometry": {"geometry_kind": "box", "geometry_params": {"size": [1e-6, 1e-6, 1e-7]}}
+            }],
+            "materials": [{
+                "id": "mat:ggg",
+                "name": "GGG",
+                "material_class": "elastic_solid",
+                "properties": {
+                    "density_kg_m3": 7080.0,
+                    "elastic_symmetry": "cubic",
+                    "c11_pa": 285.7e9,
+                    "c12_pa": 114.9e9,
+                    "c44_pa": 90.2e9
+                }
+            }],
+            "elasticity_modules": [{
+                "id": "substrate_elasticity",
+                "object_id": "substrate",
+                "density_kg_m3": 7080.0,
+                "stiffness": {"symmetry": "cubic", "c11_pa": 285.7e9, "c12_pa": 114.9e9, "c44_pa": 90.2e9},
+                "damping": {"kind": "none"},
+                "thermal_bath_enabled": false
+            }],
+            "study": {
+                "exchange_enabled": false,
+                "demag_enabled": false
+            }
+        });
+        let valid_scene: SceneDocument = serde_json::from_value(base_json.clone()).unwrap();
+        validate_scene_document(&valid_scene).expect("elastic_only with ElasticSolid material should pass");
+
+        // Ferromagnet material in elastic_only scene must fail closed (both unassigned and assigned).
+        let mut unassigned_ferro_json = base_json.clone();
+        unassigned_ferro_json["materials"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "mat:stray_ferro",
+                "name": "Stray Py",
+                "material_class": "ferromagnet",
+                "properties": { "Ms": 800000.0, "Aex": 1.3e-11, "alpha": 0.01 }
+            }));
+        let unassigned_ferro_scene: SceneDocument =
+            serde_json::from_value(unassigned_ferro_json).unwrap();
+        let err = validate_scene_document(&unassigned_ferro_scene).unwrap_err();
+        assert!(
+            err.message.contains("elastic_only scene forbids magnetic materials"),
+            "{}",
+            err.message
+        );
+
+        let mut ferro_json = base_json.clone();
+        ferro_json["materials"][0]["material_class"] = serde_json::json!("ferromagnet");
+        let ferro_scene: SceneDocument = serde_json::from_value(ferro_json).unwrap();
+        let err = validate_scene_document(&ferro_scene).unwrap_err();
+        assert!(
+            err.message.contains("incompatible material"),
+            "{}",
+            err.message
+        );
+
+        // ElasticSolid material contaminated with magnetic field Ms must also fail closed.
+        let mut contaminated_json = base_json;
+        contaminated_json["materials"][0]["properties"]["Ms"] = serde_json::json!(140000.0);
+        let contaminated_scene: SceneDocument = serde_json::from_value(contaminated_json).unwrap();
+        let err = validate_scene_document(&contaminated_scene).unwrap_err();
+        assert!(err.message.contains("elastic_only scene forbids magnetic materials"), "{}", err.message);
+    }
+
+    #[test]
+    fn hybrid_scene_enforces_object_role_vs_material_class_and_allows_legacy_conductor_ferromagnet() {
+        let base_json = serde_json::json!({
+            "version": "scene.v2",
+            "objects": [
+                {
+                    "id": "film",
+                    "name": "YIG Film",
+                    "role": "magnet",
+                    "material_ref": "mat:yig",
+                    "magnetization_ref": "mag:uniform",
+                    "geometry": {"geometry_kind": "box", "geometry_params": {"size": [1e-6, 1e-6, 1e-8]}}
+                },
+                {
+                    "id": "substrate",
+                    "name": "GGG Substrate",
+                    "role": "solid",
+                    "material_ref": "mat:ggg",
+                    "geometry": {"geometry_kind": "box", "geometry_params": {"size": [1e-6, 1e-6, 1e-7]}}
+                },
+                {
+                    "id": "lead",
+                    "name": "Copper Lead",
+                    "role": "conductor",
+                    "material_ref": "mat:cu_legacy",
+                    "geometry": {"geometry_kind": "box", "geometry_params": {"size": [1e-6, 1e-6, 2e-8]}}
+                }
+            ],
+            "materials": [
+                {
+                    "id": "mat:yig",
+                    "name": "YIG",
+                    "material_class": "magnetoelastic",
+                    "properties": {
+                        "Ms": 140000.0, "Aex": 3.7e-12, "alpha": 0.0001,
+                        "density_kg_m3": 5170.0, "elastic_symmetry": "cubic",
+                        "c11_pa": 269.0e9, "c12_pa": 107.7e9, "c44_pa": 76.4e9,
+                        "magnetoelastic_kind": "cubic", "b1_j_m3": 0.348e6, "b2_j_m3": 0.696e6
+                    }
+                },
+                {
+                    "id": "mat:ggg",
+                    "name": "GGG",
+                    "material_class": "elastic_solid",
+                    "properties": {
+                        "density_kg_m3": 7080.0, "elastic_symmetry": "cubic",
+                        "c11_pa": 285.7e9, "c12_pa": 114.9e9, "c44_pa": 90.2e9
+                    }
+                },
+                {
+                    "id": "mat:cu_legacy",
+                    "name": "Cu Legacy",
+                    "properties": { "alpha": 0.01 }
+                }
+            ],
+            "magnetization_assets": [{
+                "id": "mag:uniform",
+                "name": "Uniform",
+                "kind": "uniform",
+                "value": [1.0, 0.0, 0.0]
+            }]
+        });
+        let valid: SceneDocument = serde_json::from_value(base_json.clone()).unwrap();
+        validate_scene_document(&valid).expect("valid hybrid magnet+solid+conductor scene should pass");
+
+        // Magnet referencing elastic_solid must fail closed.
+        let mut bad_magnet = base_json.clone();
+        bad_magnet["objects"][0]["material_ref"] = serde_json::json!("mat:ggg");
+        let err = validate_scene_document(&serde_json::from_value(bad_magnet).unwrap()).unwrap_err();
+        assert!(err.message.contains("elastic_solid material assignment requires a solid object"), "{}", err.message);
+
+        // Solid referencing magnetoelastic or ferromagnet must fail closed.
+        for mat_ref in ["mat:yig", "mat:cu_legacy"] {
+            let mut bad_solid = base_json.clone();
+            bad_solid["objects"][1]["material_ref"] = serde_json::json!(mat_ref);
+            let err = validate_scene_document(&serde_json::from_value(bad_solid).unwrap()).unwrap_err();
+            assert!(err.message.contains("incompatible material"), "{mat_ref}: {}", err.message);
+        }
+
+        // Conductor referencing elastic_solid or magnetoelastic must fail closed.
+        for mat_ref in ["mat:ggg", "mat:yig"] {
+            let mut bad_conductor = base_json.clone();
+            bad_conductor["objects"][2]["material_ref"] = serde_json::json!(mat_ref);
+            let err = validate_scene_document(&serde_json::from_value(bad_conductor).unwrap()).unwrap_err();
+            assert!(err.message.contains("incompatible material"), "{mat_ref}: {}", err.message);
+        }
+    }
 
     #[test]
     fn stage_execution_intent_validates_flat_and_nested_payloads() {

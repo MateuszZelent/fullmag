@@ -659,3 +659,218 @@ function compareTargetViews(
   }
   return left.target.id.localeCompare(right.target.id);
 }
+
+function fdmVisualSettingsEquivalent(
+  left: VisualizationTargetSettings,
+  right: VisualizationTargetSettings,
+): boolean {
+  return (
+    left.visible === right.visible &&
+    left.shaderVisible === right.shaderVisible &&
+    left.surfaceOpacityPercent === right.surfaceOpacityPercent &&
+    left.surfaceColorSource === right.surfaceColorSource &&
+    left.shaderColorMode === right.shaderColorMode &&
+    left.shaderMonoColor === right.shaderMonoColor &&
+    left.surfaceProjectionMode === right.surfaceProjectionMode &&
+    left.activeQuantityId === right.activeQuantityId &&
+    left.scalarColorPalette === right.scalarColorPalette &&
+    left.scalarRangePolicy?.mode === right.scalarRangePolicy?.mode &&
+    left.scalarRangePolicy?.min === right.scalarRangePolicy?.min &&
+    left.scalarRangePolicy?.max === right.scalarRangePolicy?.max &&
+    left.wireframeVisible === right.wireframeVisible &&
+    left.wireframeOpacityPercent === right.wireframeOpacityPercent &&
+    left.wireframeColor === right.wireframeColor &&
+    left.wireframeGeometryScope === right.wireframeGeometryScope &&
+    left.pointsVisible === right.pointsVisible &&
+    left.pointOpacityPercent === right.pointOpacityPercent &&
+    left.pointColor === right.pointColor &&
+    left.vectorsVisible === right.vectorsVisible &&
+    left.vectorColorMode === right.vectorColorMode &&
+    left.vectorMonoColor === right.vectorMonoColor &&
+    left.vectorAlphaPercent === right.vectorAlphaPercent &&
+    left.vectorThickness === right.vectorThickness &&
+    left.vectorBudget === right.vectorBudget &&
+    left.vectorLengthScale === right.vectorLengthScale &&
+    left.vectorCenteringEnabled === right.vectorCenteringEnabled &&
+    left.vectorSurfaceOffsetEnabled === right.vectorSurfaceOffsetEnabled &&
+    left.vectorSurfaceOffsetScale === right.vectorSurfaceOffsetScale &&
+    left.boundsVisible === right.boundsVisible &&
+    left.boundsOpacityPercent === right.boundsOpacityPercent &&
+    left.geometryScope === right.geometryScope
+  );
+}
+
+function fdmSurfaceColorsCompatible(
+  regionColors: ScalarColorBuffer | null,
+  ownerColors: ScalarColorBuffer | null,
+): boolean {
+  if (!regionColors && !ownerColors) return true;
+  if (!regionColors || !ownerColors) return false;
+  return (
+    regionColors.quantityId === ownerColors.quantityId &&
+    regionColors.colorMode === ownerColors.colorMode &&
+    regionColors.colorPalette === ownerColors.colorPalette &&
+    regionColors.complexRepresentation === ownerColors.complexRepresentation &&
+    regionColors.complexPhaseRad === ownerColors.complexPhaseRad &&
+    regionColors.amplitudeScale === ownerColors.amplitudeScale &&
+    regionColors.range.min === ownerColors.range.min &&
+    regionColors.range.max === ownerColors.range.max
+  );
+}
+
+function filterUint32Ordinals(
+  ordinals: Uint32Array,
+  excluded: ReadonlySet<number>,
+): { keptPositions: number[]; values: Uint32Array } {
+  const kept: number[] = [];
+  const keptPositions: number[] = [];
+  for (let index = 0; index < ordinals.length; index += 1) {
+    const ordinal = ordinals[index] ?? 0;
+    if (excluded.has(ordinal)) continue;
+    kept.push(ordinal);
+    keptPositions.push(index);
+  }
+  return { keptPositions, values: Uint32Array.from(kept) };
+}
+
+function compactSurfaceColorBufferForKeptPositions(
+  buffer: ScalarColorBuffer | null,
+  expectedLength: number,
+  keptPositions: readonly number[],
+): ScalarColorBuffer | null {
+  if (!buffer) return null;
+  if (buffer.colors.length !== expectedLength * 3) return buffer;
+  const nextColors = new Float32Array(keptPositions.length * 3);
+  for (let i = 0; i < keptPositions.length; i += 1) {
+    const src = (keptPositions[i] ?? 0) * 3;
+    const dst = i * 3;
+    nextColors[dst] = buffer.colors[src] ?? 0;
+    nextColors[dst + 1] = buffer.colors[src + 1] ?? 0;
+    nextColors[dst + 2] = buffer.colors[src + 2] ?? 0;
+  }
+  return {
+    ...buffer,
+    colors: nextColors,
+  };
+}
+
+/**
+ * Partitions FDM render views so no cell ordinal is ever drawn twice by both
+ * an `object:<id>` owner carrier and its child `region:<id>:*` carriers.
+ *
+ * - Child regions with visual settings and color buffers identical to their
+ *   visible owner are folded into the owner draw (avoiding 100% coplanar overlap).
+ * - Child regions that override visibility, opacity, color, quantity, or overlays
+ *   are subtracted from the owner's rendered ordinals (with owner `surfaceColors`
+ *   compacted to match) and rendered independently when visible.
+ */
+export function partitionRenderedFdmTargetViews<
+  T extends Viewport3DFdmTargetRenderView,
+>(views: readonly T[]): readonly T[] {
+  if (views.length <= 1) return views;
+
+  const ownerById = new Map<string, T>();
+  const regionsByOwnerId = new Map<string, T[]>();
+
+  for (const view of views) {
+    if (view.target.kind === "region") {
+      const list = regionsByOwnerId.get(view.ownerTarget.id) ?? [];
+      list.push(view);
+      regionsByOwnerId.set(view.ownerTarget.id, list);
+    } else {
+      ownerById.set(view.target.id, view);
+    }
+  }
+
+  if (regionsByOwnerId.size === 0) return views;
+
+  const result: T[] = [];
+
+  for (const view of views) {
+    if (view.target.kind === "region") continue;
+    const regions = regionsByOwnerId.get(view.target.id);
+    if (!regions?.length) {
+      result.push(view);
+      continue;
+    }
+
+    const subtractedOrdinals = new Set<number>();
+    const separateRegions: T[] = [];
+
+    for (const regionView of regions) {
+      const sameAsOwner =
+        view.settings.visible &&
+        fdmVisualSettingsEquivalent(regionView.settings, view.settings) &&
+        fdmSurfaceColorsCompatible(regionView.surfaceColors, view.surfaceColors);
+      if (sameAsOwner) {
+        continue;
+      }
+      for (let i = 0; i < regionView.instanceOrdinals.length; i += 1) {
+        subtractedOrdinals.add(regionView.instanceOrdinals[i] ?? 0);
+      }
+      if (regionView.settings.visible) {
+        separateRegions.push(regionView);
+      }
+    }
+
+    if (view.settings.visible) {
+      if (subtractedOrdinals.size === 0) {
+        result.push(view);
+      } else {
+        const filteredInstances = filterUint32Ordinals(
+          view.instanceOrdinals,
+          subtractedOrdinals,
+        );
+        if (filteredInstances.values.length > 0) {
+          const filteredSurface = filterUint32Ordinals(
+            view.surfaceInstanceOrdinals,
+            subtractedOrdinals,
+          );
+          const filteredCellIndices = new Uint32Array(
+            filteredInstances.keptPositions.length,
+          );
+          for (let i = 0; i < filteredInstances.keptPositions.length; i += 1) {
+            filteredCellIndices[i] =
+              view.cellIndices[filteredInstances.keptPositions[i] ?? 0] ?? 0;
+          }
+          const surfaceAligned =
+            view.settings.geometryScope === "surface" &&
+            view.surfaceColors?.colors.length ===
+              view.surfaceInstanceOrdinals.length * 3;
+          const compactedSurfaceColors = surfaceAligned
+            ? compactSurfaceColorBufferForKeptPositions(
+                view.surfaceColors,
+                view.surfaceInstanceOrdinals.length,
+                filteredSurface.keptPositions,
+              )
+            : compactSurfaceColorBufferForKeptPositions(
+                view.surfaceColors,
+                view.instanceOrdinals.length,
+                filteredInstances.keptPositions,
+              );
+          result.push({
+            ...view,
+            cellIndices: filteredCellIndices,
+            instanceOrdinals: filteredInstances.values,
+            surfaceColors: compactedSurfaceColors,
+            surfaceInstanceOrdinals: filteredSurface.values,
+          });
+        }
+      }
+    }
+
+    for (const regionView of separateRegions) {
+      result.push(regionView);
+    }
+  }
+
+  // Preserve orphan region views whose owner wasn't present in `views`.
+  for (const [ownerId, regions] of regionsByOwnerId.entries()) {
+    if (ownerById.has(ownerId)) continue;
+    for (const regionView of regions) {
+      if (regionView.settings.visible) result.push(regionView);
+    }
+  }
+
+  return result;
+}

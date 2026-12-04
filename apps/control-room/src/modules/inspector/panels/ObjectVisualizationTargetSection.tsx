@@ -25,7 +25,15 @@ import {
   SegmentedControl,
 } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
 import { controlVariants } from "@/shared/ui/controlVariants";
 import { cn } from "@/shared/utils/className";
@@ -71,6 +79,7 @@ import {
   resolveVisualizationVectorBudgetValues,
   resolveVisualizationVectorScopeForTarget,
   geometryScopeDisplayPatch,
+  groupVisualizationQuantityItems,
   quantitySourcePatch,
   regionVisualizationCarrierSupportsFieldMeta,
   regionVisualizationFieldWarning,
@@ -1020,6 +1029,7 @@ function viewportRenderedRangeScopeKind(
 export function VisualizationQuantitySection({
   acDcActive = true,
   conductor,
+  elasticSolid = false,
   executionRequired = false,
   fieldCatalog,
   fieldCatalogLoading,
@@ -1036,6 +1046,7 @@ export function VisualizationQuantitySection({
 }: {
   acDcActive?: boolean;
   conductor?: boolean;
+  elasticSolid?: boolean;
   executionRequired?: boolean;
   fieldCatalog: FieldCatalogResource | null;
   fieldCatalogLoading: boolean;
@@ -1060,7 +1071,9 @@ export function VisualizationQuantitySection({
     authoredMagnetizationAvailable,
     conductor,
     acDcActive,
+    elasticSolid,
   );
+  const groupedQuantityItems = groupVisualizationQuantityItems(quantityItems, quantityCatalog);
   const { selectedValue, summary, status } = visualizationQuantitySelectionState({
     activeQuantityId: settings.activeQuantityId, items: quantityItems,
     loading: fieldCatalogLoading, error: fieldCatalogError, executionRequired,
@@ -1110,11 +1123,22 @@ export function VisualizationQuantitySection({
           <SelectValue placeholder={summary}>{summary}</SelectValue>
         </SelectTrigger>
         <SelectContent>
-          {quantityItems.map((quantity) => (
-            <SelectItem disabled={quantity.disabled} key={quantity.value} value={quantity.value}>
-              {quantity.label}
-            </SelectItem>
-          ))}
+          {groupedQuantityItems.length > 1
+            ? groupedQuantityItems.map((group) => (
+                <SelectGroup key={group.group}>
+                  <SelectLabel>{group.label}</SelectLabel>
+                  {group.items.map((quantity) => (
+                    <SelectItem disabled={quantity.disabled} key={quantity.value} value={quantity.value}>
+                      {quantity.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              ))
+            : quantityItems.map((quantity) => (
+                <SelectItem disabled={quantity.disabled} key={quantity.value} value={quantity.value}>
+                  {quantity.label}
+                </SelectItem>
+              ))}
         </SelectContent>
       </Select>
       <p id={quantityFeedbackId} role={fieldCatalogError ? "alert" : "status"} className="fm-quantity-source-help m-0 text-fm-help leading-snug text-fm-muted">

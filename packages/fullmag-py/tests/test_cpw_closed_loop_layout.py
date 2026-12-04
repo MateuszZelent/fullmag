@@ -2,7 +2,7 @@
 import unittest
 
 import fullmag as fm
-from fullmag.runtime.script_builder import _render_shape_expression
+from fullmag.runtime.script_builder.domains.geometry_materials import _render_shape_expression
 
 
 def layout_options():

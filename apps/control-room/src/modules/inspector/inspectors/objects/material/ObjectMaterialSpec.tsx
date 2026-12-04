@@ -20,6 +20,7 @@ import { MaterialLibraryDialog } from "@/kernel/layout/MaterialLibraryDialog";
 import {
   publishCommittedSceneResource,
   resolveMaterialResourceKey,
+  resolveObjectInteractionResourceKey,
   useMaterialResource,
   useObjectInteractionResource,
   useSceneResource,
@@ -27,14 +28,20 @@ import {
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useSessionScopedResourceKey } from "@/kernel/resources/useSessionScopedResourceKey";
 import type { KernelApi } from "@/kernel/types";
-import type { MaterialCatalogSelection } from "@/shared/domain/material/materialLibrary";
+import {
+  resolveMaterialClass,
+  type MaterialCatalogSelection,
+} from "@/shared/domain/material/materialLibrary";
+import {
+  isElasticSolidRole,
+  isMagneticRole,
+} from "@/shared/domain/physics/objectMagneticModel";
 
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import {
   buildObjectSelection,
   buildRootSelection,
   fallbackRevision,
-  MU0_SI,
   SpecInspectorHost,
 } from "../../../panels/model-roots/SpecInspectorHost";
 import {
@@ -48,8 +55,6 @@ import {
 } from "../../../panels/ObjectMaterialPanelModel";
 import type {
   InspectorActionContext,
-  InspectorFact,
-  InspectorNotice,
   InspectorSpec,
 } from "../../../template";
 import {
@@ -61,15 +66,19 @@ import { buildMaterialSpecSections } from "./materialSections";
 import {
   buildBaselineMaterialDraft,
   buildConstitutiveMergePatch,
-  classifyUniaxialAnisotropyRegime,
-  computeExchangeLengthMeters,
   errorMessage,
   isRevisionConflictError,
+  resolveDraftMaterialClass,
   resolveMaterialPropertiesFromDraft,
   type RevisionConflictState,
   suggestNewMaterialId,
   type UnifiedObjectMaterialDraft,
 } from "./materialShared";
+import {
+  buildMaterialHeaderFacts,
+  buildMaterialHeaderNotices,
+  buildSessionMaterialOptions,
+} from "./ObjectMaterialHeaderFacts";
 
 /* ── Session-scoped History Context Hook ── */
 
@@ -145,17 +154,26 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
   );
   const activeSceneMatId = normalizeMaterialRef(sceneObj?.material_ref ?? "");
   const role = sceneObj?.role?.trim().toLowerCase() ?? "magnet";
-  const isMagneticBody =
-    role !== "conductor" &&
-    role !== "auxiliary" &&
-    role !== "spacer_dielectric" &&
-    role !== "antenna";
+  const isElasticSolidBody = isElasticSolidRole(role);
+  const isMagneticBody = isMagneticRole(role);
 
   const materialResource = useMaterialResource(activeSceneMatId);
+  const hasUniaxialInStack = useMemo(() => {
+    const stack = sceneObj?.physics_stack;
+    if (!Array.isArray(stack)) return false;
+    return stack.some((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      return (
+        String((entry as Record<string, unknown>).kind ?? "")
+          .trim()
+          .toLowerCase() === "uniaxial_anisotropy"
+      );
+    });
+  }, [sceneObj?.physics_stack]);
   const uniaxialResource = useObjectInteractionResource(
     objectId || null,
     "uniaxial_anisotropy",
-    { enabled: Boolean(objectId) && isMagneticBody },
+    { enabled: Boolean(objectId) && isMagneticBody && hasUniaxialInStack },
   );
 
   const resolvedMaterialResource = useMemo<MaterialResource | null>(() => {
@@ -177,8 +195,10 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     if (!activeSceneMatId) return undefined;
     const rawFromScene = scene.data?.materials?.find((m) => m.id === activeSceneMatId);
     if (resolvedMaterialResource) {
+      const materialClass = resolveMaterialClass(resolvedMaterialResource ?? rawFromScene);
       return {
         id: resolvedMaterialResource.id,
+        ...(materialClass !== "ferromagnet" ? { material_class: materialClass } : {}),
         name: resolvedMaterialResource.name,
         properties: {
           ...(rawFromScene?.properties ?? {}),
@@ -223,15 +243,11 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
 
   const sessionMaterials = useMemo(
     () =>
-      (scene.data?.materials ?? []).map((mat) => ({
-        id: mat.id,
-        label: mat.name || mat.id,
-        subtitle:
-          typeof mat.properties?.Ms === "number"
-            ? `Ms = ${(mat.properties.Ms / 1e3).toFixed(0)} kA/m \u00b7 \u03b1 = ${mat.properties.alpha}`
-            : `\u03b1 = ${mat.properties?.alpha ?? 0}`,
-      })),
-    [scene.data?.materials],
+      buildSessionMaterialOptions(scene.data?.materials, {
+        targetRole: role,
+        activeMaterialId: activeSceneMatId,
+      }),
+    [activeSceneMatId, role, scene.data?.materials],
   );
 
   const handleRefreshAndRebase = useCallback(() => {
@@ -239,8 +255,10 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     setActivationErrors([]);
     void scene.refetch?.();
     void materialResource.refetch?.();
-    void uniaxialResource.refetch?.();
-  }, [materialResource, scene, uniaxialResource]);
+    if (hasUniaxialInStack) {
+      void uniaxialResource.refetch?.();
+    }
+  }, [hasUniaxialInStack, materialResource, scene, uniaxialResource]);
 
   const handleRetryFailedAssignment = useCallback(
     async (ctx: InspectorActionContext<UnifiedObjectMaterialDraft>) => {
@@ -315,6 +333,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     async (ctx: InspectorActionContext<UnifiedObjectMaterialDraft>) => {
       if (!objectId) return;
       const draftProperties = resolveMaterialPropertiesFromDraft(ctx.draft, baseline);
+      const draftMaterialClass = resolveDraftMaterialClass(ctx.draft);
       const baseAsset = resolvedMaterialResource
         ? independentMaterialAsset(resolvedMaterialResource)
         : {
@@ -322,6 +341,9 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
               `mat-${objectId}`,
               existingMaterialIds,
             ),
+            ...(draftMaterialClass !== "ferromagnet"
+              ? { materialClass: draftMaterialClass }
+              : {}),
             name: `${ctx.draft.materialName} (${ctx.draft.objectName})`,
             properties: draftProperties,
             references: [] as MaterialReferenceResource[],
@@ -329,6 +351,9 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           };
       const clonedAsset = {
         ...baseAsset,
+        ...(draftMaterialClass !== "ferromagnet"
+          ? { materialClass: draftMaterialClass }
+          : {}),
         properties: draftProperties,
       };
       const historyContext = makeHistoryContext();
@@ -366,7 +391,9 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
 
             let latestScene: SceneResource;
             let latestRevision: number;
-            if (ctx.draft.isMagneticBody && initialRevision !== null) {
+            const supportsAtomicAssign =
+              ctx.draft.isMagneticBody || ctx.draft.isElasticSolidBody;
+            if (supportsAtomicAssign && initialRevision !== null) {
               const assigned = await createMaterialAssetThenAssign(
                 kernel.api,
                 objectId,
@@ -377,7 +404,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
               );
               latestScene = assigned.assigned;
               latestRevision = assigned.created.scene_revision;
-            } else if (ctx.draft.isMagneticBody) {
+            } else if (supportsAtomicAssign) {
               const created = await kernel.api.model.createMaterial(
                 clonedAsset.materialId,
                 clonedAsset.name,
@@ -386,6 +413,9 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 authoringWriteOptions(initialRevision, sessionScopeKey),
                 {
                   ...(clonedAsset.source ? { source: clonedAsset.source } : {}),
+                  ...(clonedAsset.materialClass && clonedAsset.materialClass !== "ferromagnet"
+                    ? { materialClass: clonedAsset.materialClass }
+                    : {}),
                   assignToObjectId: objectId,
                 },
               );
@@ -521,7 +551,8 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           `Use material ${asset.name}`,
           async ({ baseRevision }) => {
             const initialRevision = baseRevision ?? scene.data?.revision ?? null;
-            if (isMagneticBody && initialRevision !== null) {
+            const supportsAtomicAssign = isMagneticBody || isElasticSolidBody;
+            if (supportsAtomicAssign && initialRevision !== null) {
               const assigned = await createMaterialAssetThenAssign(
                 kernel.api,
                 objectId,
@@ -535,7 +566,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 scene_revision: assigned.created.scene_revision,
               };
             }
-            if (isMagneticBody) {
+            if (supportsAtomicAssign) {
               const created = await kernel.api.model.createMaterial(
                 asset.materialId,
                 asset.name,
@@ -544,6 +575,9 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 authoringWriteOptions(initialRevision, sessionScopeKey),
                 {
                   ...(asset.source ? { source: asset.source } : {}),
+                  ...(asset.materialClass && asset.materialClass !== "ferromagnet"
+                    ? { materialClass: asset.materialClass }
+                    : {}),
                   assignToObjectId: objectId,
                 },
               );
@@ -605,6 +639,12 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(resolveMaterialResourceKey(asset.materialId), rev);
+        if (isElasticSolidBody) {
+          kernel.resources.invalidate(
+            resolveObjectInteractionResourceKey(objectId, "elasticity"),
+            rev,
+          );
+        }
         if (activeSceneMatId) {
           kernel.resources.invalidate(
             resolveMaterialResourceKey(activeSceneMatId),
@@ -630,6 +670,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     },
     [
       activeSceneMatId,
+      isElasticSolidBody,
       isMagneticBody,
       kernel.api,
       kernel.resources,
@@ -687,93 +728,18 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 ? { tone: "info", label: `Shared (${draft.sharedWithObjects.length})` }
                 : { tone: "ok", label: "Assigned" },
       },
-      facts: (draft): readonly InspectorFact[] => {
-        const lex =
-          draft.msSet && draft.aexSet
-            ? computeExchangeLengthMeters(draft.ms, draft.aex)
-            : null;
-        return [
-          {
-            id: "bsat",
-            label: "\u03bc\u2080Ms",
-            value:
-              draft.msSet && draft.ms > 0
-                ? `${((MU0_SI * draft.ms) * 1e3).toFixed(0)} mT`
-                : null,
-          },
-          {
-            id: "lex",
-            label: "Exchange l_ex",
-            value: lex !== null ? `${(lex * 1e9).toFixed(2)} nm` : null,
-            tone: "info",
-          },
-          {
-            id: "alpha",
-            label: "Damping \u03b1",
-            value: draft.isMagneticBody ? String(Number(draft.alpha.toPrecision(4))) : null,
-          },
-          {
-            id: "ku",
-            label: "Anisotropy",
-            value: draft.uniaxialEnabled
-              ? classifyUniaxialAnisotropyRegime(draft.ku1, draft.ku2).label
-              : null,
-          },
-        ];
-      },
-      notices: (draft): readonly InspectorNotice<UnifiedObjectMaterialDraft>[] => {
-        const list: InspectorNotice<UnifiedObjectMaterialDraft>[] = [];
-        if (activationErrors.length > 0) {
-          list.push({
-            id: "material-physics-activation-errors",
-            tone: "err",
-            title: "Material saved, but physics module activation failed",
-            text: activationErrors
-              .map((item) => `${item.label}: ${item.message}`)
-              .join(" · "),
-          });
-        }
-        if (conflictState) {
-          list.push({
-            id: "material-revision-conflict",
-            tone: "err",
-            title: "Scene revision conflict (HTTP 409)",
-            text: `${conflictState.message} Refresh and rebase onto the latest scene revision (${scene.data?.revision ?? "current"}) to apply your staged edits safely.`,
-            quickFix: conflictState.pendingAssignmentError
-              ? {
-                  label: "Retry Assignment",
-                  onApply: (ctx) => handleRetryFailedAssignment(ctx),
-                }
-              : {
-                  label: "Refresh & Rebase",
-                  onApply: () => handleRefreshAndRebase(),
-                },
-          });
-        }
-        if (draft.sharedWithObjects.length > 1 && !draft.pendingNewMaterial && draft.materialId) {
-          list.push({
-            id: "shared-material-guard",
-            tone: "warn",
-            title: `Shared across ${draft.sharedWithObjects.length} objects`,
-            text: `Editing "${draft.materialName}" updates constants on: ${draft.sharedWithObjects.join(", ")}. Duplicate and unlink to isolate this object.`,
-            quickFix: {
-              label: "Duplicate & Unlink",
-              onApply: (ctx) => handleDuplicateAndUnlink(ctx),
-            },
-          });
-        }
-        if (!draft.materialId && !draft.pendingNewMaterial) {
-          list.push({
-            id: "material-unassigned",
-            tone: "info",
-            title: baseline.materialId ? "Material will be unassigned on Apply" : "No material bound yet",
-            text: baseline.materialId
-              ? "Click Apply to clear material_ref on this object, or click Create Custom / Assign from Library to create a new material."
-              : "Pick a reference material from the library or click Apply to create and bind a dedicated material.",
-          });
-        }
-        return list;
-      },
+      facts: buildMaterialHeaderFacts,
+      notices: (draft) =>
+        buildMaterialHeaderNotices({
+          draft,
+          baseline,
+          sceneRevision: scene.data?.revision,
+          activationErrors,
+          conflictState,
+          onRetryFailedAssignment: handleRetryFailedAssignment,
+          onRefreshAndRebase: handleRefreshAndRebase,
+          onDuplicateAndUnlink: handleDuplicateAndUnlink,
+        }),
       sections: buildMaterialSpecSections({
         baseline,
         sceneData: scene.data,
@@ -869,6 +835,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
       <MaterialLibraryDialog
         modelMaterial={dialogModelMaterial}
         open={catalogOpen}
+        targetObjectRole={sceneObj?.role}
         onOpenChange={setCatalogOpen}
         onUseMaterial={
           objectId && baseline.exists ? handleUseCatalogMaterial : undefined

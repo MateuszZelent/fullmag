@@ -14,10 +14,10 @@ from fullmag.runtime.scene_document import (
     build_scene_document_from_builder,
 )
 from fullmag.runtime.script_builder import (
-    _render_current_modules,
     export_builder_draft,
     rewrite_loaded_problem_script,
 )
+from fullmag.runtime.script_builder.domains.transport_spin import _render_current_modules
 
 
 def _base_problem(**kwargs) -> fm.Problem:
@@ -551,7 +551,7 @@ class CurrentTransportTests(unittest.TestCase):
                 fm.Box(size=(50e-9, 100e-9, 5e-9), name="center_microstrip")
             ],
         )
-        from fullmag.runtime.script_builder import _render_field_drives
+        from fullmag.runtime.script_builder.domains.antennas_fields import _render_field_drives
 
         rendered = "\n".join(
             _render_field_drives(problem, overrides={}, surface="flat")
@@ -692,7 +692,7 @@ class CurrentTransportTests(unittest.TestCase):
                 ),
             ],
         )
-        from fullmag.runtime.script_builder import _render_spin_torques
+        from fullmag.runtime.script_builder.domains.transport_spin import _render_spin_torques
 
         lines = _render_spin_torques(problem, surface="flat")
         rendered = "\n".join(lines)
@@ -719,7 +719,7 @@ class CurrentTransportTests(unittest.TestCase):
                 ),
             ],
         )
-        from fullmag.runtime.script_builder import _export_spin_torque_entry
+        from fullmag.runtime.script_builder.extractors.extract_physics import _export_spin_torque_entry
 
         entries = [_export_spin_torque_entry(m) for m in problem.spin_torques]
         self.assertEqual(len(entries), 2)

@@ -91,11 +91,7 @@ bool build_context_from_plan(
     if (!validate_supported_physics_topology(ctx, plan, error)) {
         return false;
     }
-    const bool is_elastic_only =
-        plan.initial_magnetization_len == 0u &&
-        plan.enable_exchange == 0u &&
-        plan.enable_demag == 0u &&
-        plan.material.saturation_magnetisation == 0.0;
+    const bool is_elastic_only = is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled);
     if (is_elastic_only) {
         ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(ctx.mesh.n_elements), 0u);
         ctx.mesh.magnetic_node_mask.assign(static_cast<size_t>(ctx.mesh.n_nodes), 0u);

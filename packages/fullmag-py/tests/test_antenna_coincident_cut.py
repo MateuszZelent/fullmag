@@ -99,7 +99,8 @@ class CoincidentCutTests(unittest.TestCase):
             fm.StructuredCurrentClosure("two",value.source_cuts*2,schema_version="structured_current_closure.v2")
 
     def test_exported_geometry_and_transport_execute_to_same_canonical_intent(self):
-        from fullmag.runtime.script_builder import _render_antenna_layout_expr, _render_current_transport_payload
+        from fullmag.runtime.script_builder.domains.antennas_fields import _render_antenna_layout_expr
+        from fullmag.runtime.script_builder.domains.transport_spin import _render_current_transport_payload
         from fullmag.runtime.scene_document import _decode_current_transport
         geometry=loop_geometry()
         expression=_render_antenna_layout_expr("microstrip",geometry.to_ir(),name="loop")

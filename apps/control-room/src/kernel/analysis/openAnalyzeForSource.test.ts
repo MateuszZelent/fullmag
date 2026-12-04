@@ -177,6 +177,45 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     });
     expect(fileCaps.availableDatasets).toContain("time_trajectory");
     expect(fileCaps.supportedModules).toContain("analysis.postprocess");
+
+    // ActiveStudySourceAdapter must NEVER assign foreign-run trajectories to active run-A
+    const scopedAdapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => ({
+        items: [],
+        revision: "1",
+        run_id: "run-A",
+        schema_version: "1",
+        status: "ready",
+        total_count: 0,
+      }),
+      listSessionTrajectories: async () => ({
+        trajectories: [
+          {
+            path: "/project/run-A/traj.zarr",
+            name: "traj.zarr",
+            format: "zarr_v3",
+            size_bytes: 1024,
+            source: "project",
+          },
+          {
+            path: "/project/run-B/traj.zarr",
+            name: "traj.zarr",
+            format: "zarr_v3",
+            size_bytes: 1024,
+            source: "project",
+          },
+        ],
+      }),
+    });
+    const activeA = await scopedAdapters.listDatasets({
+      kind: "active-study",
+      id: "active-study:sess-1:run-A",
+      sessionId: "sess-1",
+      runId: "run-A",
+      status: "running",
+      label: "Run A",
+    });
+    expect(activeA.map((d) => d.provenance?.path)).toEqual(["/project/run-A/traj.zarr"]);
   });
 
   it("pre-seeds 7 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {

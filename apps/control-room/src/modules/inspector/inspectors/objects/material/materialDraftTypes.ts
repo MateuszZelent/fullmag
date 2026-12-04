@@ -1,0 +1,80 @@
+import type {
+  MaterialAnisotropyReference,
+  MaterialClass,
+  MaterialElasticSymmetry,
+  MaterialMagnetoelasticKind,
+} from "@/kernel/api/apiTypes";
+
+import type { MaterialAssignmentAfterCreateError } from "../../../panels/ObjectMaterialPanelModel";
+
+/* ── Unified Material Draft Model ── */
+
+export interface UnifiedObjectMaterialDraft {
+  objectId: string;
+  objectName: string;
+  exists: boolean;
+  isMagneticBody: boolean;
+  isElasticSolidBody: boolean;
+  materialClass: MaterialClass;
+  materialId: string | null;
+  newMaterialId: string;
+  materialName: string;
+  pendingNewMaterial: boolean;
+  sharedWithObjects: readonly string[];
+  // Intrinsic magnetic & LLG (with nullable presence flags)
+  msSet: boolean;
+  ms: number;
+  aexSet: boolean;
+  aex: number;
+  alpha: number;
+  gamma: number;
+  landeG: number;
+  // Uniaxial anisotropy (with P0 Ku2!)
+  uniaxialEnabled: boolean;
+  ku1: number;
+  ku2: number;
+  uniaxialAxis: readonly [number, number, number];
+  // Cubic anisotropy
+  cubicEnabled: boolean;
+  kc1: number;
+  kc2: number;
+  kc3: number;
+  cubicAxis1: readonly [number, number, number];
+  cubicAxis2: readonly [number, number, number];
+  // Chiral DMI (with explicit 0 vs unset null presence flags)
+  dindSet: boolean;
+  dind: number;
+  dbulkSet: boolean;
+  dbulk: number;
+  // Electrical, mechanical & magnetoelastic
+  sigma: number;
+  density: number;
+  elasticityEnabled: boolean;
+  elasticSymmetry: MaterialElasticSymmetry;
+  youngsModulusPa: number;
+  poissonsRatio: number;
+  c11: number;
+  c12: number;
+  c44: number;
+  c13: number;
+  c33: number;
+  c14: number;
+  mechanicalDampingEta: number;
+  magnetoelasticEnabled: boolean;
+  magnetoelasticKind: MaterialMagnetoelasticKind;
+  lambdaS: number;
+  b1: number;
+  b2: number;
+  b3: number;
+  b4: number;
+  anisotropyReference: MaterialAnisotropyReference;
+  includeLatticeRotation: boolean;
+  // Explicit opt-in physics module activation on Apply (default false, ADR 0086)
+  activateRequiredPhysics: boolean;
+}
+
+export interface RevisionConflictState {
+  readonly message: string;
+  readonly conflictedRevision: number | null;
+  readonly pendingAssignmentError: MaterialAssignmentAfterCreateError | null;
+}

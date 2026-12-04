@@ -1,4 +1,5 @@
 import { MeshStandardMaterial, type BufferGeometry, type ShaderMaterial, type ShaderMaterialParameters } from "three";
+import { VIEWPORT_3D_TRIM_VERTEX_BODY_GLSL } from "./viewport3dTrimShader";
 
 export interface Viewport3DFieldPresentation {
   roughness: number;
@@ -46,10 +47,10 @@ export class Viewport3DFieldPresentationMaterial extends MeshStandardMaterial {
         .replace("#include <clipping_planes_fragment>", "");
       shader.vertexShader = shader.vertexShader
         .replace("#include <common>", `#include <common>\n${vertex.declarations}`)
-        .replace("#include <begin_vertex>", `#include <begin_vertex>\n${projection}`);
+        .replace("#include <begin_vertex>", `#include <begin_vertex>\n${projection}\n${VIEWPORT_3D_TRIM_VERTEX_BODY_GLSL}`);
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", `#include <common>\n${fragment.declarations}`)
-        .replace("#include <color_fragment>", `#include <color_fragment>\n{\n${color}\n  diffuseColor.rgb *= srgbToLinearVec3(base);\n}`);
+        .replace("#include <color_fragment>", `#include <color_fragment>\n{\n${color}\n  diffuseColor.rgb *= srgbToLinearVec3(base);\n  fmEvaluateTrimAndPeel(diffuseColor.rgb, diffuseColor.a);\n}`);
     };
   }
 

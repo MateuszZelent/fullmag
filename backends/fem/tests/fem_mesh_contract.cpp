@@ -79,12 +79,14 @@ static_assert(sizeof(fullmag_fem_plan_desc_v4) == 1672u, "canonical marker v4 AB
 
 namespace {
 
-void check(bool condition, const char *message) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", message);
-        std::exit(1);
-    }
-}
+// Validators can reallocate the error string. Evaluate the message only after the call.
+#define check(condition, message) \
+    do { \
+        if (!(condition)) { \
+            std::fprintf(stderr, "FAIL %s:%d: %s: %s\n", __FILE__, __LINE__, #condition, (message)); \
+            std::exit(1); \
+        } \
+    } while (false)
 
 struct MeshBuffers {
     std::vector<double> nodes_xyz{
@@ -493,6 +495,123 @@ void native_physics_gate_accepts_disconnected_prism_and_tet_magnetic_bodies() {
     }
 }
 
+void native_physics_gate_admits_elastic_only_solids_and_air_pyramids() {
+    MeshBuffers source;
+    source.cell_markers = {7u, 8u, 0u, 9u};  // solid tet, solid prism, air pyramid, solid hex
+    source.periodic_node_pairs.clear();
+    source.periodic_boundary_pair_markers.clear();
+    // The four cells are spatially separated, so every cell face is an exterior facet.
+    source.facet_types.clear();
+    source.facet_offsets = {0u};
+    source.facet_nodes.clear();
+    for (size_t cell = 0; cell < source.cell_types.size(); ++cell) {
+        fullmag::fem::ElementTopology topology{};
+        check(fullmag::fem::element_topology(source.cell_types[cell], topology),
+              "unknown fixture cell");
+        const auto &faces = topology.faces;
+        for (size_t face = 0; face < faces.entity_count; ++face) {
+            const auto begin = faces.offsets[face];
+            const auto end = faces.offsets[face + 1u];
+            source.facet_types.push_back(
+                end - begin == 3 ? FULLMAG_FEM_FACET_TRI3 : FULLMAG_FEM_FACET_QUAD4);
+            for (size_t i = begin; i < end; ++i) {
+                const auto local_vertex = faces.nodes[i];
+                source.facet_nodes.push_back(source.cell_nodes[source.cell_offsets[cell] + local_vertex]);
+            }
+            source.facet_offsets.push_back(static_cast<uint32_t>(source.facet_nodes.size()));
+        }
+    }
+    const size_t face_count = source.facet_types.size();
+    source.facet_roles.assign(face_count, FULLMAG_FEM_FACET_ROLE_EXTERIOR);
+    source.facet_markers.assign(face_count, 1u);
+    source.facet_global_ordinals.resize(face_count);
+    for (size_t i = 0; i < face_count; ++i) {
+        source.facet_global_ordinals[i] = i;
+    }
+    fullmag::fem::Context ctx;
+    std::string error;
+    check(fullmag::fem::initialize_mesh_plan_fields(ctx, source.desc(), error),
+          "mixed solid/air mesh must import");
+
+    // Rust creates the context before attaching mechanics. Its placeholder material
+    // has zero Ms/A/alpha, no magnetic state and the usual gyromagnetic ratio.
+    fullmag_fem_plan_desc plan{};
+    plan.mesh = source.desc();
+    plan.fe_order = 1u;
+    plan.hmax = 1.0;
+    plan.dt_seconds = 1e-12;
+    plan.integrator = FULLMAG_FEM_INTEGRATOR_HEUN;
+    plan.material.gyromagnetic_ratio = 2.211e5;
+    plan.has_precession_enabled = 1;
+    plan.precession_enabled = 1;
+    plan.precision = FULLMAG_FEM_PRECISION_DOUBLE;
+    for (const char *device : {"cpu", "cuda"}) {
+        plan.mfem_device_string = device;
+        check(fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
+              "elastic solid markers must not require magnetic ownership");
+        check(fullmag::fem::validate_supported_physics_topology(ctx, plan, error),
+              "elastic solid hex/prism/tet and air pyramid must be admitted");
+    }
+    auto coupled = qualified_mixed_operator_plan(source);
+    coupled.has_magnetoelastic = 1;
+    check(fullmag::fem::validate_supported_physics_topology(ctx, coupled, error),
+          "the existing magnetoelastic topology must still be admitted");
+
+    fullmag_fem_mixed_body_certificate_v2 invalid_certificate{};
+    check(!fullmag::fem::validate_mixed_body_certificate_v2(plan, &invalid_certificate, error),
+          "a supplied invalid certificate must still be rejected");
+    const auto rejects_magnetic_hex = [&](const fullmag_fem_plan_desc &magnetic) {
+        check(!fullmag::fem::validate_supported_physics_topology(ctx, magnetic, error),
+              "magnetic data must not admit solid hexes through elastic-only scope");
+        check(!fullmag::fem::validate_mixed_body_certificate_v2(
+                  magnetic, nullptr, error, nullptr, ctx.dmi.rotated_interfacial_enabled),
+              "magnetic prism/tet bodies still require an ownership certificate");
+    };
+    auto field_only = plan;
+    field_only.has_external_field = 1;
+    field_only.external_field_am[0] = 100.0;
+    rejects_magnetic_hex(field_only);
+
+    auto regional = plan;
+    auto drive = qualified_global_uniform_sinc_drive();
+    regional.regional_field_drives = &drive;
+    regional.regional_field_drive_count = 1u;
+    rejects_magnetic_hex(regional);
+
+    auto spatial_ms = plan;
+    source.ms_field.assign(ctx.mesh.n_nodes, 8e5);
+    spatial_ms.ms_field = source.ms_field.data();
+    spatial_ms.ms_field_len = source.ms_field.size();
+    rejects_magnetic_hex(spatial_ms);
+
+    auto with_m = plan;
+    std::vector<double> m(3u * ctx.mesh.n_nodes, 0.0);
+    for (size_t i = 0; i < m.size(); i += 3u) {
+        m[i] = 1.0;
+    }
+    with_m.initial_magnetization_xyz = m.data();
+    with_m.initial_magnetization_len = m.size();
+    rejects_magnetic_hex(with_m);
+    ctx.dmi.rotated_interfacial_enabled = true;
+    rejects_magnetic_hex(plan);
+    ctx.dmi.rotated_interfacial_enabled = false;
+
+    auto single = plan;
+    single.precision = FULLMAG_FEM_PRECISION_SINGLE;
+    check(!fullmag::fem::validate_supported_physics_topology(ctx, single, error),
+          "single-precision elastic hex must be rejected");
+    auto unknown_device = plan;
+    unknown_device.mfem_device_string = "auto";
+    check(!fullmag::fem::validate_supported_physics_topology(ctx, unknown_device, error),
+          "elastic hex needs an explicit CPU or CUDA device");
+    source.cell_markers[2] = 9u;
+    plan.mesh = source.desc();
+    check(fullmag::fem::initialize_mesh_plan_fields(ctx, plan.mesh, error),
+          "a positive pyramid marker is structurally valid");
+    check(!fullmag::fem::validate_supported_physics_topology(ctx, plan, error),
+          "a pyramid with an elastic material marker must be rejected");
+}
+
 void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     MeshBuffers source = qualified_mixed_operator_mesh();
     source.cell_types = {
@@ -504,7 +623,7 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     source.cell_nodes = {
         0u, 1u, 2u, 3u,
         4u, 5u, 6u, 7u,
-        10u, 11u, 12u, 13u,
+        10u, 11u, 12u, 14u,  // use the pyramid apex for the air tet
     };
     source.cell_global_ordinals = {100u, 101u, 102u};
     source.cell_markers = {7u, 11u, 0u};
@@ -529,6 +648,12 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     check(
         fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
         error.c_str());
+
+    source.cell_nodes.back() = 13u;  // the four base vertices are coplanar
+    plan.mesh = source.desc();
+    check(!fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
+          "a flat air tetrahedron must still fail mesh validation");
+    check(error.find("non-positive Jacobian") != std::string::npos, error.c_str());
 }
 
 void native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact() {
@@ -947,6 +1072,8 @@ void element_family_tables_cover_all_supported_cells() {
     check(!fullmag::fem::element_topology(99u, topology), "unknown cell topology rejects");
 }
 
+#undef check
+
 } // namespace
 
 int main() {
@@ -956,6 +1083,7 @@ int main() {
     native_physics_gate_accepts_only_qualified_explicit_cpu_or_cuda_mixed_p1_operator_scope();
     native_physics_gate_accepts_body_owned_nodal_material_fields();
     native_physics_gate_accepts_disconnected_prism_and_tet_magnetic_bodies();
+    native_physics_gate_admits_elastic_only_solids_and_air_pyramids();
     native_mixed_body_certificate_preserves_legacy_multibody_tet_lane();
     native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact();
     native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain();

@@ -276,7 +276,10 @@ describe("Unified WorkspaceShell session mode & static shell/inspector contracts
   it("enforces Wave 2 Task 8 shell, live-isolation, Inspector, and CSS MWG invariants", () => {
     const fieldMap = readSrc("modules/field-map/FieldMapModule.tsx");
     expect(fieldMap).toContain("useLayoutSelector");
-    expect(fieldMap).toContain('layoutState.viewportCompanion?.moduleId === "field-map"');
+    expect(fieldMap).toContain('isCenterModuleVisible(state, "field-map")');
+    expect(readSrc("kernel/layout/layoutTypes.ts")).toContain(
+      "layout.viewportCompanion?.moduleId === moduleId",
+    );
     expect(fieldMap).toContain("<PlanarToolbar />");
     expect(fieldMap).not.toContain('layout.get().activeViewportMainModuleId === "field-map"');
 

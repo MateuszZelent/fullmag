@@ -2878,31 +2878,10 @@ fn axis_set_label(axes: &BTreeSet<usize>) -> String {
         .join(",")
 }
 
-fn study_mechanics(problem: &ProblemIR) -> Option<&fullmag_ir::MechanicsIR> {
-    match &problem.study {
-        fullmag_ir::StudyIR::TimeEvolution { dynamics, .. }
-        | fullmag_ir::StudyIR::Eigenmodes { dynamics, .. }
-        | fullmag_ir::StudyIR::FrequencyResponse { dynamics, .. } => match dynamics {
-            fullmag_ir::DynamicsIR::Llg { mechanics, .. } => mechanics.as_ref(),
-        },
-        fullmag_ir::StudyIR::Relaxation { dynamics, .. } => {
-            dynamics.as_ref().and_then(|dynamics| {
-                let fullmag_ir::DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
-            })
-        }
-        fullmag_ir::StudyIR::Hysteresis { .. }
-        | fullmag_ir::StudyIR::IvSweep { .. }
-        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
-        | fullmag_ir::StudyIR::RfFrequencySweep { .. }
-        | fullmag_ir::StudyIR::FieldOnly { .. }
-        | fullmag_ir::StudyIR::AntennaFieldSolve { .. } => None,
-    }
-}
-
 fn resolve_fem_magnetoelastic_plan(
     problem: &ProblemIR,
 ) -> Result<Option<(FemMagnetoelasticPlanIR, FemMechanicalPlanIR)>, PlanError> {
+    if problem.study.disables_mechanics() { return Ok(None); }
     let mut terms = problem.energy_terms.iter().filter_map(|term| {
         if let EnergyTermIR::Magnetoelastic { body, law, .. } = term {
             Some((body.as_str(), law.as_str()))
@@ -2922,7 +2901,7 @@ fn resolve_fem_magnetoelastic_plan(
         });
     }
 
-    match study_mechanics(problem) {
+    match problem.study.mechanics() {
         Some(fullmag_ir::MechanicsIR::QuasistaticElasticity { .. }) => {
             return Err(PlanError {
                 reasons: vec![
@@ -2939,6 +2918,7 @@ fn resolve_fem_magnetoelastic_plan(
                 ],
             });
         }
+        Some(fullmag_ir::MechanicsIR::Disabled) => return Ok(None),
         Some(fullmag_ir::MechanicsIR::PrescribedStrain) | None => {}
     }
 
@@ -3822,6 +3802,138 @@ pub fn damping_on_geometry_mesh(
     Ok(resolved.alpha_field.unwrap_or_else(|| vec![resolved.damping; mesh.nodes.len()]))
 }
 
+/// FEM carries one magnetic cubic frame. The stress-free correction may activate a
+/// previously isotropic region, so check the frame after adding each object's shift.
+fn apply_fem_stress_free_reference(
+    problem: &ProblemIR,
+    material: &mut fullmag_ir::MaterialIR,
+    lowered: &crate::mechanics::FemMechanicsLoweringOutput,
+) -> Result<(), PlanError> {
+    if lowered.delta_kc1_by_object.is_empty() {
+        return Ok(());
+    }
+    let mut frame = None;
+    for (index, magnet) in problem.magnets.iter().enumerate() {
+        let owner = magnet.object_id.as_deref().unwrap_or(&magnet.name);
+        let shift = lowered.delta_kc1_by_object.get(owner)
+            .or_else(|| lowered.delta_kc1_by_object.get(&magnet.name)).copied().unwrap_or(0.0);
+        if index == 0 && shift != 0.0 {
+            material.cubic_anisotropy_kc1 = Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + shift);
+        }
+        let Some(source) = problem.materials.iter().find(|m| m.name == magnet.material) else { continue };
+        if shift == 0.0 && !has_active_cubic_anisotropy(source) { continue; }
+        let axes = lowered.cubic_axes_by_object.get(owner)
+            .or_else(|| lowered.cubic_axes_by_object.get(&magnet.name)).copied().unwrap_or([
+                source.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
+                source.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
+            ]);
+        let triad = crate::mechanics::cubic_axis_triad(axes);
+        if let Some(first) = frame {
+            if !crate::mechanics::triads_equivalent_under_cubic_symmetry(first, triad) {
+                return Err(PlanError { reasons: vec![format!(
+                    "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: FEM object '{}' requires a different cubic frame after the stress-free correction", magnet.name
+                )] });
+            }
+        } else {
+            material.cubic_anisotropy_axis1 = Some(triad[0]);
+            material.cubic_anisotropy_axis2 = Some(triad[1]);
+            frame = Some(triad);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the five anisotropy coefficients on parent vertices. Source arrays may span
+/// the parent mesh or the owning material's vertices in ascending parent index order.
+/// A stress-free shift belongs to the owner and is added after selecting its Kc1 value.
+pub(super) fn pack_fem_nodal_anisotropy(
+    problem: &ProblemIR,
+    mesh: &fullmag_ir::MeshIR,
+    segments: &[fullmag_ir::FemObjectSegmentIR],
+    material: &mut fullmag_ir::MaterialIR,
+    reference_shifts: Option<&BTreeMap<String, f64>>,
+) -> Result<(), PlanError> {
+    let n = mesh.nodes.len();
+    if n == 0 || problem.magnets.is_empty() {
+        return Ok(());
+    }
+    let any_shift = reference_shifts.is_some_and(|shifts| !shifts.is_empty());
+    let has_coefficients = problem.materials.iter().any(|m| {
+        coefficients(m).into_iter().any(|(scalar, field)| field.is_some() || scalar != 0.0)
+    });
+    if !any_shift && !has_coefficients {
+        return Ok(());
+    }
+    let mut owners = BTreeMap::new();
+    for (index, magnet) in problem.magnets.iter().enumerate() {
+        owners.insert(magnet.name.as_str(), index);
+        if let Some(id) = magnet.object_id.as_deref() {
+            owners.insert(id, index);
+        }
+    }
+    let mut vertices_by_magnet = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for segment in segments {
+        if let Some(owner) = owners.get(segment.object_id.as_str()) {
+            vertices_by_magnet.entry(*owner).or_default().extend(segment_element_node_indices(mesh, segment)?);
+        }
+    }
+    if segments.is_empty() && problem.magnets.len() == 1 {
+        vertices_by_magnet.insert(0, (0..n).collect());
+    }
+    fn coefficients(m: &fullmag_ir::MaterialIR) -> [(f64, Option<&[f64]>); 5] {
+        [
+            (m.uniaxial_anisotropy.unwrap_or(0.0), m.ku_field.as_deref()),
+            (m.uniaxial_anisotropy_k2.unwrap_or(0.0), m.ku2_field.as_deref()),
+            (m.cubic_anisotropy_kc1.unwrap_or(0.0), m.kc1_field.as_deref()),
+            (m.cubic_anisotropy_kc2.unwrap_or(0.0), m.kc2_field.as_deref()),
+            (m.cubic_anisotropy_kc3.unwrap_or(0.0), m.kc3_field.as_deref()),
+        ]
+    }
+    let defaults = coefficients(material);
+    let mut packed = defaults.map(|(scalar, field)| match field {
+        Some(values) if values.len() == n => values.to_vec(),
+        _ => vec![scalar; n],
+    });
+    let names = ["ku_field", "ku2_field", "kc1_field", "kc2_field", "kc3_field"];
+    for (owner, vertices) in vertices_by_magnet {
+        let magnet = &problem.magnets[owner];
+        let Some(source) = problem.materials.iter().find(|m| m.name == magnet.material) else {
+            return Err(PlanError { reasons: vec![format!("missing FEM material '{}' for '{}'", magnet.material, magnet.name)] });
+        };
+        let shift = reference_shifts.and_then(|shifts| {
+            magnet.object_id.as_deref().and_then(|id| shifts.get(id)).or_else(|| shifts.get(&magnet.name))
+        }).copied().unwrap_or(0.0);
+        for (i, (scalar, field)) in coefficients(source).into_iter().enumerate() {
+            if let Some(values) = field {
+                if values.len() != n && values.len() != vertices.len() {
+                    return Err(PlanError { reasons: vec![format!(
+                        "material '{}' {} contains {} values, expected {} parent vertices or {} vertices of '{}'",
+                        source.name, names[i], values.len(), n, vertices.len(), magnet.name
+                    )] });
+                }
+            }
+            for (local, &parent) in vertices.iter().enumerate() {
+                let value = field.map_or(scalar, |v| v[if v.len() == n { parent } else { local }]);
+                let resolved = if i == 2 { value + shift } else { value };
+                if !resolved.is_finite() {
+                    return Err(PlanError { reasons: vec![format!(
+                        "material '{}' {} is non-finite at FEM parent vertex {}", source.name, names[i], parent
+                    )] });
+                }
+                packed[i][parent] = resolved;
+            }
+        }
+    }
+    let [ku1, ku2, kc1, kc2, kc3] = packed;
+    let reference = defaults.map(|(value, _)| value);
+    material.ku_field = values_differ(&ku1, reference[0]).then_some(ku1);
+    material.ku2_field = values_differ(&ku2, reference[1]).then_some(ku2);
+    material.kc1_field = values_differ(&kc1, reference[2]).then_some(kc1);
+    material.kc2_field = values_differ(&kc2, reference[3]).then_some(kc2);
+    material.kc3_field = values_differ(&kc3, reference[4]).then_some(kc3);
+    Ok(())
+}
+
 fn build_region_material_fields(
     problem: &ProblemIR,
     base_material: &fullmag_ir::MaterialIR,
@@ -3844,12 +3956,7 @@ fn build_region_material_fields(
     let mut ms_values = vec![base_material.saturation_magnetisation; node_count];
     let mut a_values = vec![base_material.exchange_stiffness; node_count];
     let mut alpha_values = vec![base_material.damping; node_count];
-    let mut ku_values = vec![base_material.uniaxial_anisotropy.unwrap_or(0.0); node_count];
-    let mut ku2_values = vec![base_material.uniaxial_anisotropy_k2.unwrap_or(0.0); node_count];
     let mut anisotropy_axis_values = vec![base_axis; node_count];
-    let mut kc1_values = vec![base_material.cubic_anisotropy_kc1.unwrap_or(0.0); node_count];
-    let mut kc2_values = vec![base_material.cubic_anisotropy_kc2.unwrap_or(0.0); node_count];
-    let mut kc3_values = vec![base_material.cubic_anisotropy_kc3.unwrap_or(0.0); node_count];
     let mut dind_values = vec![base_material.interfacial_dmi.unwrap_or(0.0); node_count];
     let mut dbulk_values = vec![base_material.bulk_dmi.unwrap_or(0.0); node_count];
 
@@ -3938,12 +4045,7 @@ fn build_region_material_fields(
             ms_values[index] = ms_resolved[i];
             a_values[index] = aex_resolved[i];
             alpha_values[index] = alpha_resolved[i];
-            ku_values[index] = region_material.uniaxial_anisotropy.unwrap_or(0.0);
-            ku2_values[index] = region_material.uniaxial_anisotropy_k2.unwrap_or(0.0);
             anisotropy_axis_values[index] = region_axis;
-            kc1_values[index] = region_material.cubic_anisotropy_kc1.unwrap_or(0.0);
-            kc2_values[index] = region_material.cubic_anisotropy_kc2.unwrap_or(0.0);
-            kc3_values[index] = region_material.cubic_anisotropy_kc3.unwrap_or(0.0);
             dind_values[index] = region_material.interfacial_dmi.unwrap_or(0.0);
             dbulk_values[index] = region_material.bulk_dmi.unwrap_or(0.0);
         }
@@ -3955,28 +4057,7 @@ fn build_region_material_fields(
         values_differ(&a_values, base_material.exchange_stiffness).then_some(a_values);
     material.alpha_field =
         values_differ(&alpha_values, base_material.damping).then_some(alpha_values);
-    material.ku_field = values_differ(&ku_values, base_material.uniaxial_anisotropy.unwrap_or(0.0))
-        .then_some(ku_values);
-    material.ku2_field = values_differ(
-        &ku2_values,
-        base_material.uniaxial_anisotropy_k2.unwrap_or(0.0),
-    )
-    .then_some(ku2_values);
-    material.kc1_field = values_differ(
-        &kc1_values,
-        base_material.cubic_anisotropy_kc1.unwrap_or(0.0),
-    )
-    .then_some(kc1_values);
-    material.kc2_field = values_differ(
-        &kc2_values,
-        base_material.cubic_anisotropy_kc2.unwrap_or(0.0),
-    )
-    .then_some(kc2_values);
-    material.kc3_field = values_differ(
-        &kc3_values,
-        base_material.cubic_anisotropy_kc3.unwrap_or(0.0),
-    )
-    .then_some(kc3_values);
+    pack_fem_nodal_anisotropy(problem, mesh, object_segments, &mut material, None)?;
     material.dind_field = values_differ(&dind_values, base_material.interfacial_dmi.unwrap_or(0.0))
         .then_some(dind_values);
     material.dbulk_field =
@@ -4713,7 +4794,7 @@ pub(crate) fn plan_fem(
                 );
             }
             fullmag_ir::EnergyTermIR::Magnetoelastic { .. } => {
-                if has_magnetoelastic {
+                if has_magnetoelastic && !problem.study.disables_mechanics() {
                     errors.push("Magnetoelastic is declared more than once".to_string());
                 }
                 has_magnetoelastic = true;
@@ -4802,8 +4883,8 @@ pub(crate) fn plan_fem(
         false,
         rotated_interfacial_dmi.is_some(),
         true,
-        has_any_mechanics,
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        has_any_mechanics && !problem.study.disables_mechanics(),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         problem
             .energy_terms
             .iter()
@@ -5438,36 +5519,15 @@ pub(crate) fn plan_fem(
             fem_hints.order,
             false,
         )?;
-        if let Some(first_magnet) = problem.magnets.first() {
-            let delta_kc1 = first_magnet
-                .object_id
-                .as_deref()
-                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
-                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
-                .unwrap_or(0.0);
-            if delta_kc1 != 0.0 {
-                material.cubic_anisotropy_kc1 =
-                    Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
-                if let Some(axes) = first_magnet
-                    .object_id
-                    .as_deref()
-                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
-                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
-                {
-                    if material.cubic_anisotropy_axis1.is_none() {
-                        material.cubic_anisotropy_axis1 = Some(axes[0]);
-                    }
-                    if material.cubic_anisotropy_axis2.is_none() {
-                        material.cubic_anisotropy_axis2 = Some(axes[1]);
-                    }
-                }
-            }
-        }
+        apply_fem_stress_free_reference(problem, &mut material, &lowered)?;
         for rm in &mut region_materials {
             if let Some(&delta_kc1) = lowered.delta_kc1_by_object.get(rm.object_id.as_str()) {
                 if delta_kc1 != 0.0 {
                     rm.material.cubic_anisotropy_kc1 =
                         Some(rm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                    if let Some(values) = &mut rm.material.kc1_field {
+                        for value in values { *value += delta_kc1; }
+                    }
                     if let Some(&axes) = lowered.cubic_axes_by_object.get(rm.object_id.as_str()) {
                         if rm.material.cubic_anisotropy_axis1.is_none() {
                             rm.material.cubic_anisotropy_axis1 = Some(axes[0]);
@@ -5478,6 +5538,9 @@ pub(crate) fn plan_fem(
                     }
                 }
             }
+        }
+        if !lowered.delta_kc1_by_object.is_empty() {
+            pack_fem_nodal_anisotropy(problem, &mesh, &object_segments, &mut material, Some(&lowered.delta_kc1_by_object))?;
         }
         (lowered.magnetoelastic, lowered.mechanics)
     } else {
@@ -7193,33 +7256,11 @@ fn plan_fem_eigen_with_mechanics_proxy(
             fem_hints.order,
             true,
         )?;
-        if let Some(first_magnet) = problem.magnets.first() {
-            let delta_kc1 = first_magnet
-                .object_id
-                .as_deref()
-                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
-                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
-                .unwrap_or(0.0);
-            if delta_kc1 != 0.0 {
-                material.cubic_anisotropy_kc1 =
-                    Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
-                if let Some(axes) = first_magnet
-                    .object_id
-                    .as_deref()
-                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
-                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
-                {
-                    if material.cubic_anisotropy_axis1.is_none() {
-                        material.cubic_anisotropy_axis1 = Some(axes[0]);
-                    }
-                    if material.cubic_anisotropy_axis2.is_none() {
-                        material.cubic_anisotropy_axis2 = Some(axes[1]);
-                    }
-                }
-            }
-        }
+        apply_fem_stress_free_reference(problem, &mut material, &lowered)?;
+        pack_fem_nodal_anisotropy(problem, &mesh, &object_segments, &mut material, Some(&lowered.delta_kc1_by_object))?;
         lowered.mechanics
     } else {
+        pack_fem_nodal_anisotropy(problem, &mesh, &object_segments, &mut material, None)?;
         None
     };
 
@@ -7571,31 +7612,8 @@ pub(crate) fn plan_fem_frequency_response(
             eigen.fe_order,
             true,
         )?;
-        if let Some(first_magnet) = problem.magnets.first() {
-            let delta_kc1 = first_magnet
-                .object_id
-                .as_deref()
-                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
-                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
-                .unwrap_or(0.0);
-            if delta_kc1 != 0.0 {
-                eigen.material.cubic_anisotropy_kc1 =
-                    Some(eigen.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
-                if let Some(axes) = first_magnet
-                    .object_id
-                    .as_deref()
-                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
-                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
-                {
-                    if eigen.material.cubic_anisotropy_axis1.is_none() {
-                        eigen.material.cubic_anisotropy_axis1 = Some(axes[0]);
-                    }
-                    if eigen.material.cubic_anisotropy_axis2.is_none() {
-                        eigen.material.cubic_anisotropy_axis2 = Some(axes[1]);
-                    }
-                }
-            }
-        }
+        apply_fem_stress_free_reference(problem, &mut eigen.material, &lowered)?;
+        pack_fem_nodal_anisotropy(problem, &eigen.mesh, &eigen.object_segments, &mut eigen.material, Some(&lowered.delta_kc1_by_object))?;
         lowered.mechanics
     } else {
         None

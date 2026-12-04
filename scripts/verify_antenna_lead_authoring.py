@@ -58,7 +58,9 @@ class LeadAuthoringChecks(unittest.TestCase):
     def test_decoder_and_script_expression_round_trip_with_default_layers(self):
         import fullmag as fm
         from fullmag.runtime.scene_document import _decode_external_lead_preparation, _decode_current_transport
-        from fullmag.runtime.script_builder import _render_external_lead_preparation_payload
+        from fullmag.runtime.script_builder.domains.transport_spin import (
+            _render_external_lead_preparation_payload,
+        )
 
         raw = json.loads(json.dumps(self.intent().to_ir()))
         raw["extensions"][0].pop("layers")
@@ -178,7 +180,10 @@ class LeadAuthoringChecks(unittest.TestCase):
         from fullmag.runtime.loader import load_problem_from_script
         from fullmag.runtime.scene_document import build_scene_document_from_builder
         from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
-        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script, _render_current_transport_payload
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+        from fullmag.runtime.script_builder.domains.transport_spin import (
+            _render_current_transport_payload,
+        )
 
         fragment = _render_current_transport_payload(self.transport().to_ir(), surface="flat")
         source = (

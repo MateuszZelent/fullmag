@@ -441,3 +441,303 @@ fn draft_source_project_validates_blank_and_utf8_byte_length() {
     );
     assert_eq!(saved.catalog_revision, 2);
 }
+
+#[test]
+fn all_ten_builtin_entries_validate_and_satisfy_ir_born_stability() {
+    let entries = builtin_entries();
+    assert_eq!(entries.len(), 10);
+    let ids = entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "builtin:permalloy",
+            "builtin:cofeb",
+            "builtin:yig",
+            "builtin:nickel",
+            "builtin:iron",
+            "builtin:ggg",
+            "builtin:sio2",
+            "builtin:silicon",
+            "builtin:aluminum",
+            "builtin:yz_linbo3",
+        ]
+    );
+    for (index, entry) in entries.iter().enumerate() {
+        validate_entry(entry).unwrap_or_else(|e| panic!("entry {} failed: {e}", entry.id));
+        let snapshot = entry.source_snapshot();
+        validate_material_source(&snapshot)
+            .unwrap_or_else(|e| panic!("snapshot {} failed: {e}", entry.id));
+        let expected_class = if index < 5 {
+            MaterialClass::Magnetoelastic
+        } else {
+            MaterialClass::ElasticSolid
+        };
+        assert_eq!(entry.material_class, expected_class, "{}", entry.id);
+        let wire = serde_json::to_value(entry).unwrap();
+        assert_eq!(wire["material_class"], expected_class.as_str());
+
+        fullmag_authoring::validate_material_mechanics_against_ir(
+            expected_class,
+            &snapshot.properties,
+            "body",
+        )
+        .unwrap_or_else(|e| panic!("{} IR validation failed: {e}", entry.id));
+    }
+}
+
+#[test]
+fn elastic_solid_and_magnetoelastic_crud_and_publish_lifecycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite3");
+    let mut store = MaterialLibraryStore::open(&path).unwrap();
+
+    // Elastic solid omits alpha, Ms, Aex and succeeds at deserialize, create, update, and publish.
+    let elastic_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:quartz_sub",
+        "name": "Custom Fused Silica",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 2200.0,
+            "elastic_symmetry": "isotropic",
+            "youngs_modulus_pa": 73.0e9,
+            "poissons_ratio": 0.17,
+            "mechanical_damping_eta_m_per_s": 50.0
+        },
+        "references": [{"label": "Handbook", "url": "https://example.org/sio2"}]
+    }))
+    .unwrap();
+    let created = store.create_with_revision(elastic_req).unwrap();
+    assert_eq!(created.material.material_class, MaterialClass::ElasticSolid);
+    assert!(created.material.properties.alpha.is_none());
+    assert!(created.material.properties.ms.is_none());
+
+    let published = store
+        .publish(MaterialVersionPublishRequest {
+            material_id: created.material.id.clone(),
+            base_revision: created.material.revision,
+            family: "sio2".into(),
+            version: "lab_wafer".into(),
+            display_name: "SiO2 Lab Wafer".into(),
+            source_project: None,
+        })
+        .unwrap();
+    assert_eq!(
+        published.published.source.material_class,
+        MaterialClass::ElasticSolid
+    );
+    assert_eq!(
+        published.published.original.as_ref().unwrap().catalog_id,
+        "builtin:sio2"
+    );
+
+    // Direct publish of a builtin elastic_solid (builtin:yz_linbo3) also succeeds.
+    let pub_linbo3 = store
+        .publish(MaterialVersionPublishRequest {
+            material_id: "builtin:yz_linbo3".into(),
+            base_revision: 1,
+            family: "yz_linbo3".into(),
+            version: "saw_v1".into(),
+            display_name: "YZ-LiNbO3 SAW v1".into(),
+            source_project: None,
+        })
+        .unwrap();
+    assert_eq!(
+        pub_linbo3.published.source.material_class,
+        MaterialClass::ElasticSolid
+    );
+    assert_eq!(pub_linbo3.published.source.properties.c14_pa, Some(9.0e9));
+
+    // Magnetoelastic custom entry CRUD & publish.
+    let mel_req: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:yig_strained",
+        "name": "Strained YIG",
+        "material_class": "magnetoelastic",
+        "properties": {
+            "Ms": 145000.0,
+            "Aex": 3.8e-12,
+            "alpha": 0.00015,
+            "density_kg_m3": 5170.0,
+            "elastic_symmetry": "cubic",
+            "c11_pa": 269.0e9,
+            "c12_pa": 107.7e9,
+            "c44_pa": 76.4e9,
+            "magnetoelastic_kind": "cubic",
+            "b1_j_m3": 0.35e6,
+            "b2_j_m3": 0.70e6,
+            "anisotropy_reference": "clamped",
+            "include_lattice_rotation": true
+        }
+    }))
+    .unwrap();
+    let mel_saved = store.create_with_revision(mel_req).unwrap();
+    assert_eq!(
+        mel_saved.material.material_class,
+        MaterialClass::Magnetoelastic
+    );
+    let mel_pub = store
+        .publish(MaterialVersionPublishRequest {
+            material_id: mel_saved.material.id.clone(),
+            base_revision: mel_saved.material.revision,
+            family: "yig".into(),
+            version: "strained_v1".into(),
+            display_name: "Strained YIG v1".into(),
+            source_project: None,
+        })
+        .unwrap();
+    assert_eq!(
+        mel_pub.published.source.material_class,
+        MaterialClass::Magnetoelastic
+    );
+    assert_eq!(
+        mel_pub.published.original.as_ref().unwrap().material_class,
+        MaterialClass::Magnetoelastic
+    );
+
+    drop(store);
+    let versions = read_published_material_versions_at(&path).unwrap();
+    assert_eq!(versions.len(), 3);
+}
+
+#[test]
+fn rejects_born_unstable_and_cross_class_catalog_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = MaterialLibraryStore::open(&directory.path().join("library.sqlite3")).unwrap();
+
+    // Unstable cubic stiffness on elastic_solid.
+    let bad_born: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_born",
+        "name": "Unstable",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 5000.0,
+            "elastic_symmetry": "cubic",
+            "c11_pa": 100.0e9,
+            "c12_pa": 120.0e9,
+            "c44_pa": 50.0e9
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        store.create_with_revision(bad_born),
+        Err(MaterialLibraryError::Invalid(_))
+    ));
+
+    // Magnetic field on elastic_solid rejected.
+    let elastic_with_ms: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_elastic",
+        "name": "Elastic with Ms",
+        "material_class": "elastic_solid",
+        "properties": {
+            "Ms": 140000.0,
+            "density_kg_m3": 7080.0,
+            "elastic_symmetry": "cubic",
+            "c11_pa": 285.7e9,
+            "c12_pa": 114.9e9,
+            "c44_pa": 90.2e9
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        store.create_with_revision(elastic_with_ms),
+        Err(MaterialLibraryError::Invalid(_))
+    ));
+
+    // Mechanical field on ferromagnet rejected.
+    let ferro_with_rho: MaterialLibraryWriteRequest = serde_json::from_value(json!({
+        "id": "custom:bad_ferro",
+        "name": "Ferro with density",
+        "material_class": "ferromagnet",
+        "properties": {
+            "Ms": 800000.0,
+            "Aex": 1.3e-11,
+            "alpha": 0.01,
+            "density_kg_m3": 8700.0
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        store.create_with_revision(ferro_with_rho),
+        Err(MaterialLibraryError::Invalid(_))
+    ));
+}
+
+#[test]
+fn decodes_legacy_v2_sqlite_rows_without_material_class_and_keeps_user_version_2() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy_v2.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    conn.execute_batch(SCHEMA_V2_SQL).unwrap();
+    conn.execute("UPDATE catalog_state SET revision=4", [])
+        .unwrap();
+    let legacy_entry = json!({
+        "id": "custom:legacy_yig",
+        "revision": 2,
+        "name": "Legacy YIG Draft",
+        "summary": null,
+        "kind": "custom",
+        "properties": {"Ms": 140000.0, "Aex": 3.7e-12, "alpha": 0.0001, "Dind": null, "Dbulk": null},
+        "references": [],
+        "source": null
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO material_entries VALUES('custom:legacy_yig', 2, ?1)",
+        [&legacy_entry],
+    )
+    .unwrap();
+    let legacy_published = json!({
+        "source": {
+            "catalog_id": "custom:published:yig:legacy_v1",
+            "catalog_revision": 3,
+            "name": "Legacy YIG v1",
+            "kind": "modified",
+            "properties": {"Ms": 141000.0, "Aex": 3.7e-12, "alpha": 0.0001, "Dind": null, "Dbulk": null},
+            "references": [],
+            "version": {"family": "yig", "version": "legacy_v1"}
+        },
+        "original": {
+            "catalog_id": "builtin:yig",
+            "catalog_revision": 1,
+            "name": "YIG",
+            "kind": "builtin",
+            "properties": {"Ms": 140000.0, "Aex": 3.7e-12, "alpha": 0.0001, "Dind": null, "Dbulk": null},
+            "references": [{"label": "Reference", "url": "https://doi.org/10.1109/TMAG.1988.194098"}]
+        },
+        "display_name": "Legacy YIG v1",
+        "archived": false,
+        "revision": 4
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO published_material_versions VALUES('yig', 'legacy_v1', 4, ?1)",
+        [&legacy_published],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = MaterialLibraryStore::open(&path).unwrap();
+    assert_eq!(
+        database_identity(&store.connection).unwrap(),
+        (APPLICATION_ID, 2)
+    );
+    let catalog = store.list().unwrap();
+    assert_eq!(catalog.entries.len(), 11);
+    let loaded = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "custom:legacy_yig")
+        .unwrap();
+    assert_eq!(loaded.material_class, MaterialClass::Ferromagnet);
+    assert_eq!(catalog.versions.len(), 1);
+    assert_eq!(
+        catalog.versions[0].source.material_class,
+        MaterialClass::Ferromagnet
+    );
+    assert_eq!(
+        catalog.versions[0].original.as_ref().unwrap().material_class,
+        MaterialClass::Ferromagnet
+    );
+}

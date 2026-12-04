@@ -286,6 +286,7 @@ pub(crate) fn validate_plan_scope(
     let BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan else {
         bail!("expected a FEM frequency-response plan");
     };
+    fullmag_runner::validate_accepted_frequency_response_physics(plan)?;
     if problem.backend_policy.requested_backend != BackendTarget::Fem
         || problem.backend_policy.execution_precision != ExecutionPrecision::Double
         || problem.validation_profile.execution_mode != ExecutionMode::Strict

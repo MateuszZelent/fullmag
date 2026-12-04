@@ -12,9 +12,11 @@ describe("createCommandContext session ownership", () => {
       subscribe: () => () => {},
     });
     const objectEditSession = {};
-    const kernel = { commands, objectEditSession } as never;
+    const modules = { forSlot: () => [] };
+    const kernel = { commands, modules, objectEditSession } as never;
     const context = createCommandContext("ribbon", kernel);
     expect(context.objectEditSession).toBe(objectEditSession);
+    expect(context.modules).toBe(modules);
     expect(context.isCurrentSessionScope?.()).toBe(true);
     scope = "session=b&epoch=2";
     expect(context.sessionScopeKey).toBe("session=a&epoch=1");
