@@ -316,6 +316,14 @@ wykonanie w runtime wymagają oddzielnych dowodów.
 
 - The equilibrium is accepted on the same mesh, material state, geometry and
   boundary topology as the linearization.
+- In the CPU Relax-to-Eigen handoff, the native and independent P1 exchange
+  operators can produce different floating-point residuals for spatially
+  constant magnetization, where the exact exchange field vanishes. When the
+  maximum absolute component in both exchange fields is at most
+  $10^{-6}\,\mathrm{A/m}$, `fem/eigen_equilibrium.rs` uses the existing
+  $10^{-6}\,\mathrm{A/m}$ field certificate floor in the exchange comparison.
+  The static handoff comparison also applies its relative term. The Floquet
+  solve and the relaxation convergence criterion have separate checks.
 - A 3D full Bloch cell uses ordinary gradients and complex phase constraints
   on both magnetic and magnetostatic fields. It never also uses $D_{\mathbf k}$.
 - The waveguide envelope requires translational invariance along its axis and
