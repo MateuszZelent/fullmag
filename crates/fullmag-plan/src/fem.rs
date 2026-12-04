@@ -4913,10 +4913,11 @@ pub(crate) fn plan_fem(
             tb.enabled && tb.barrier_formulation == fullmag_ir::TunnelBarrierFormulationIR::BrokenH1Robin
         });
     let has_fem_mtj_circuit_rf = has_fem_mtj_tunnel_transport
-        && problem
-            .external_circuits
-            .iter()
-            .any(|circ| circ.enabled && circ.rf_power_dbm.is_some());
+        && (matches!(problem.study, fullmag_ir::StudyIR::RfFrequencySweep { .. })
+            || problem
+                .external_circuits
+                .iter()
+                .any(|circ| circ.enabled && circ.rf_power_dbm.is_some()));
     let has_fem_mtj_oersted = has_fem_mtj_tunnel_transport
         && (problem.energy_terms.iter().any(|term| {
             matches!(
@@ -4967,7 +4968,7 @@ pub(crate) fn plan_fem(
         !problem.spin_transport_modules.is_empty(),
         has_fem_mtj_tunnel_transport,
         has_fem_mtj_circuit_rf,
-        false,
+        has_fem_mtj_tunnel_transport,
         &mut errors,
     );
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
@@ -5145,23 +5146,6 @@ pub(crate) fn plan_fem(
     let n_elements = mesh.cell_count();
     let mesh_name = mesh.mesh_name.clone();
     let domain_mesh_mode = resolved_domain_mesh_mode_for_report(&mesh, mesh_build_report.as_ref());
-    if enable_demag
-        && mesh_build_report
-            .as_ref()
-            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
-            .is_some_and(|cert| {
-                cert.body_separation_pairs
-                    .iter()
-                    .any(|pair| pair.contact_state == "touching_split_interface")
-            })
-    {
-        return Err(PlanError {
-            reasons: vec![
-                "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface requires scalar-potential tie reduction for H1 magnetostatic continuity; fallback=none"
-                    .to_string(),
-            ],
-        });
-    }
     let mut periodic_mesh_certificate_v6 = None;
     if !requested_static_pbc && !mesh.periodic_node_pairs.is_empty() {
         return Err(PlanError {
@@ -5460,6 +5444,38 @@ pub(crate) fn plan_fem(
         None
     };
     validate_fem_demag_accuracy_contract(problem, &mesh, resolved_demag_realization)?;
+    if enable_demag {
+        if let Some(cert_v3) = mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .filter(|cert| {
+                cert.body_separation_pairs
+                    .iter()
+                    .any(|pair| pair.contact_state == "touching_split_interface")
+            })
+        {
+            let is_airbox = matches!(
+                resolved_demag_realization,
+                Some(
+                    fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                        | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                )
+            );
+            let has_ties = !cert_v3.scalar_potential_tie_pairs.is_empty();
+            if runtime_requests_cuda(problem)
+                || !is_airbox
+                || !has_ties
+                || !mesh.periodic_node_pairs.is_empty()
+            {
+                return Err(PlanError {
+                    reasons: vec![
+                        "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface demag requires FEM CPU FP64 Airbox (PoissonRobin/PoissonDirichlet) with non-empty scalar_potential_tie_pairs and non-periodic mesh; fallback=none"
+                            .to_string(),
+                    ],
+                });
+            }
+        }
+    }
     let air_box_config =
         build_air_box_config(problem, &mesh, resolved_demag_realization).map_err(|reason| {
             PlanError {

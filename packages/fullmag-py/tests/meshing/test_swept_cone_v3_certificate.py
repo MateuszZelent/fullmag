@@ -647,3 +647,62 @@ def test_gmsh_2d_frustum_cone_and_conforming_pyramid_tet_airbox() -> None:
     assert cert.coincident_interface_face_count == 0
     assert cert.transition_shell_interface_tri3_count > 0
     assert all(val >= 0.1 for val in cert.scaled_jacobian_p05_by_family.values())
+
+
+def test_touching_split_interface_with_conforming_airbox() -> None:
+    gmsh = pytest.importorskip("gmsh")
+    if str(getattr(gmsh, "__version__", "unknown")) != "4.15.2":
+        pytest.skip(f"qualified Gmsh 4.15.2 required; found {getattr(gmsh, '__version__', 'unknown')}")
+
+    split_specs = [
+        CoaxialStackLayerSpec(
+            object_id="rl",
+            z_bottom_m=0.0,
+            z_top_m=3.0e-9,
+            radius_bottom_m=80e-9,
+            radius_top_m=80e-9,
+            n_layers=1,
+            body_marker=1,
+            material_marker=1,
+            material_values=_material(1.2e6),
+        ),
+        CoaxialStackLayerSpec(
+            object_id="fl",
+            z_bottom_m=3.0e-9,
+            z_top_m=7.0e-9,
+            radius_bottom_m=80e-9,
+            radius_top_m=76e-9,
+            n_layers=1,
+            body_marker=2,
+            material_marker=2,
+            material_values=_material(0.8e6),
+            contact_with_below="touching_split_interface",
+            bottom_interface_name="Gamma_split",
+        ),
+    ]
+    split_air_mesh = generate_swept_frustum_stack_mesh(
+        split_specs,
+        hmax=55e-9,
+        airbox=AirboxOptions(size=(460e-9, 460e-9, 220e-9), boundary_marker=99, grading_ratio=1.5),
+        use_gmsh_2d=True,
+    )
+    split_air_mesh.validate_strict(require_positive_orientation=True)
+    cert = split_air_mesh.mixed_layer_topology_certificate
+    assert isinstance(cert, MixedLayerTopologyCertificateV3)
+    assert cert.strategy == MIXED_V3_STRATEGY_SHARED_AIRBOX
+    assert set(split_air_mesh.cell_types.tolist()) == {"prism6", "pyramid5", "tet4"}
+    assert cert.nonconforming_face_count == 0
+    assert cert.orphan_face_count == 0
+    assert cert.nonmanifold_face_count == 0
+    assert cert.coincident_interface_face_count == 0
+    pair = cert.body_pair_contact("rl", "fl")
+    assert pair is not None
+    assert pair.contact_state == "touching_split_interface"
+    assert pair.shared_node_count == 0
+    assert len(cert.scalar_potential_tie_pairs) > 0
+    assert cert.scalar_potential_tie_pairs_digest == _mixed_v3_scalar_tie_pairs_digest(
+        cert.scalar_potential_tie_pairs
+    )
+    for u, v in cert.scalar_potential_tie_pairs:
+        assert u != v
+        assert np.allclose(split_air_mesh.nodes[u], split_air_mesh.nodes[v], atol=1e-18)

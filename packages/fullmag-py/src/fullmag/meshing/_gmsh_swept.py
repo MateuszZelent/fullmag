@@ -133,6 +133,7 @@ from ._gmsh_airbox import (
     _add_partitioned_transition_shell_geo,
     _add_conforming_swept_box_airbox_geo,
     _add_conforming_frustum_stack_airbox_gmsh,
+    _tie_pair_canonical_map,
     _attach_mixed_layer_topology_certificate,
     _gmsh_cell_parts_in_extraction_order,
     _gmsh_cell_family_counts_for_entities,
@@ -8166,6 +8167,22 @@ def attach_mixed_p1_certificate_v3(
             for fp in iface.facet_pairs:
                 split_ordinals.add(int(fp.minus_facet_global_ordinal))
                 split_ordinals.add(int(fp.plus_facet_global_ordinal))
+    if has_airbox and scalar_potential_tie_pairs:
+        tie_nodes = {int(u) for raw_a, raw_b in scalar_potential_tie_pairs for u in (raw_a, raw_b)}
+        for fo in range(mesh.n_boundary_faces):
+            if (
+                str(mesh.facet_types[fo]) == "quad4"
+                and str(mesh.facet_roles[fo]) == "material_interface"
+                and int(mesh.boundary_markers[fo]) == int(interface_marker)
+            ):
+                fnodes = mesh.facet_node_ids(fo)
+                if any(int(v) in tie_nodes for v in fnodes.tolist()):
+                    g_ord = (
+                        int(mesh.facet_global_ordinals[fo])
+                        if fo < len(mesh.facet_global_ordinals)
+                        else fo
+                    )
+                    split_ordinals.add(g_ord)
 
     conformity, actual_shell_faces = _mixed_v3_conformity_counts(
         mesh,
@@ -8779,9 +8796,30 @@ def generate_swept_frustum_stack_mesh(
 
     # Assemble volume cells & outer lateral/airbox facets.
     if airbox is not None:
-        # Only magnetic lateral quads cross magnetic/air (marker!=0 vs marker=0).
-        mag_lat_quads = all_lat_quads[all_lat_is_mag]
-        append_facets("quad4", "material_interface", int(interface_marker), mag_lat_quads)
+        tie_canon = _tie_pair_canonical_map(tie_pairs)
+        lat_facets: list[list[int]] = []
+        seen_lat_keys: set[tuple[int, int, int, int]] = set()
+        for q_raw, is_mag_val in zip(all_lat_quads.tolist(), all_lat_is_mag.tolist(), strict=True):
+            q = [int(v) for v in q_raw]
+            cq = [tie_canon.get(v, v) for v in q]
+            if cq != q:
+                for cand in (q, cq):
+                    k = (min(cand), sorted(cand)[1], sorted(cand)[2], max(cand))
+                    if k not in seen_lat_keys:
+                        seen_lat_keys.add(k)
+                        lat_facets.append(cand)
+            elif bool(is_mag_val):
+                k = (min(q), sorted(q)[1], sorted(q)[2], max(q))
+                if k not in seen_lat_keys:
+                    seen_lat_keys.add(k)
+                    lat_facets.append(q)
+        if lat_facets:
+            append_facets(
+                "quad4",
+                "material_interface",
+                int(interface_marker),
+                np.asarray(lat_facets, dtype=np.int32),
+            )
         air_result = _add_conforming_frustum_stack_airbox_gmsh(
             pillar_nodes=pillar_nodes,
             pillar_bottom_cap_tris=bot_tris,
@@ -8792,6 +8830,7 @@ def generate_swept_frustum_stack_mesh(
             tetrahedral_algorithm_3d=req_algo_3d,
             optimizer=opt_name,
             optimizer_iterations=opt_iters,
+            tie_pairs=tie_pairs,
         )
         final_nodes = air_result["nodes"]
         pyr_cells = air_result["pyramid_cells"]

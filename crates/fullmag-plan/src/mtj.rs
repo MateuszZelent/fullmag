@@ -330,25 +330,78 @@ fn prescribed_fem_tunnel_terminal_potentials_v(problem: &ProblemIR) -> Result<(f
     ))
 }
 
-fn is_fem_m22c_supported_integrator(problem: &ProblemIR) -> bool {
+fn is_fem_m22_coupled_study(study: &StudyIR) -> bool {
     matches!(
-        &problem.study,
-        StudyIR::TimeEvolution {
-            dynamics: DynamicsIR::Llg { integrator, .. },
-            ..
-        } if matches!(
-            integrator.to_ascii_lowercase().as_str(),
-            "rk4"
-                | "rk45"
-                | "rk45_dp54"
-                | "dp54"
-                | "dormand_prince"
-                | "rk23"
-                | "rk23_bs"
-                | "heun"
-                | "euler"
-        )
+        study,
+        StudyIR::TimeEvolution { .. }
+            | StudyIR::Hysteresis { .. }
+            | StudyIR::IvSweep { .. }
+            | StudyIR::BiasCurrentSweep { .. }
+            | StudyIR::RfFrequencySweep { .. }
     )
+}
+
+fn is_fem_m22c_supported_integrator(problem: &ProblemIR) -> bool {
+    let Some(DynamicsIR::Llg { integrator, .. }) = problem.study.optional_dynamics() else {
+        return false;
+    };
+    let normalized = integrator.to_ascii_lowercase();
+    let explicit_rk = matches!(
+        normalized.as_str(),
+        "rk4"
+            | "rk45"
+            | "rk45_dp54"
+            | "dp54"
+            | "dormand_prince"
+            | "rk23"
+            | "rk23_bs"
+            | "heun"
+            | "euler"
+    );
+    explicit_rk
+        || (normalized == "auto"
+            && is_fem_m22_coupled_study(&problem.study)
+            && !matches!(problem.study, StudyIR::TimeEvolution { .. }))
+}
+
+fn implicit_hysteresis_4t_probe(
+    barrier_id: String,
+    dc_bias_current: f64,
+) -> ResolvedFdmExternalCircuitIR {
+    let (dc_source_kind, dc_bias_si) = if dc_bias_current != 0.0 {
+        (MtjDcSourceKindIR::Current, dc_bias_current)
+    } else {
+        (MtjDcSourceKindIR::None, 0.0)
+    };
+    ResolvedFdmExternalCircuitIR {
+        id: "__implicit_4t_probe__".to_string(),
+        topology: ExternalCircuitTopologyIR::FourTerminal,
+        tunnel_barrier_index: 0,
+        tunnel_barrier_id: barrier_id,
+        top_terminal_id: "top".to_string(),
+        bottom_terminal_id: "bottom".to_string(),
+        dc_source_kind,
+        dc_bias_si,
+        dc_envelope: None,
+        rf_enabled: false,
+        z0_ohm: 50.0,
+        rf_power_dbm: None,
+        rf_v_th_peak_v: 0.0,
+        rf_frequency_hz: 0.0,
+        rf_phase_rad: 0.0,
+        r_series_ohm: 0.0,
+        r_shunt_ohm: None,
+        c_pad_f: 0.0,
+        l_field_line_h: 0.0,
+        bias_tee_c_f: None,
+        bias_tee_l_h: None,
+        ideal_bias_tee: true,
+        r_load_ohm: None,
+        field_line_ext_current_a: None,
+        field_line_ext_envelope: None,
+        newton_tol_v: 1.0e-12,
+        newton_max_iters: 24,
+    }
 }
 
 fn resolve_v3_object_id<'a>(
@@ -626,23 +679,29 @@ pub fn validate_mtj_problem_legality(
             if resolved_backend == BackendTarget::Fem
                 && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
             {
-                let has_split_coincident_pair = cert_v3.is_some_and(|c| {
-                    c.interface_markers
-                        .iter()
-                        .any(|m| m.pairing_kind == "split_coincident_pair")
+                let has_coupled_pair = cert_v3.is_some_and(|c| {
+                    c.interface_markers.iter().any(|m| {
+                        matches!(
+                            m.pairing_kind.as_str(),
+                            "split_coincident_pair" | "matched_facet_pair"
+                        )
+                    })
                 });
                 if forced_gpu {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM GPU broken_h1_robin requires Milestone 2.2e; M2.2c supports FEM CPU FP64 only",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM GPU broken_h1_robin requires Milestone 2.2e; M2.2d-2 supports FEM CPU FP64 only",
                         tb.id
+                    ));
+                    errors.push(format!(
+                        "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM broken_h1_robin without GPU lane support",
                     ));
                 } else if enabled_fem_broken_h1_count > 1
                     || !is_fem_m2_1_fp64
-                    || !matches!(problem.study, StudyIR::TimeEvolution { .. })
-                    || !has_split_coincident_pair
+                    || !is_fem_m22_coupled_study(&problem.study)
+                    || !has_coupled_pair
                 {
                     errors.push(format!(
-                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 CPU TimeEvolution with a single split_coincident_pair barrier and v3 certificate",
+                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 CPU TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
                         tb.id
                     ));
                 } else {
@@ -654,11 +713,21 @@ pub fn validate_mtj_problem_legality(
                     }
                     if !is_fem_m22c_supported_integrator(problem) {
                         errors.push(format!(
-                            "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM M2.2c requires an explicit RK integrator (rk4, rk45, rk23, heun, euler)",
+                            "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM broken_h1_robin requires an explicit RK integrator (rk4, rk45, rk23, heun, euler; auto for hysteresis/sweeps)",
                             tb.id
                         ));
                     }
-                    if !problem.external_circuits.iter().any(|c| c.enabled) {
+                    let has_implicit_hyst_probe = matches!(
+                        &problem.study,
+                        StudyIR::Hysteresis {
+                            record_electrical,
+                            dc_bias_current,
+                            ..
+                        } if *record_electrical || *dc_bias_current != 0.0
+                    );
+                    if !problem.external_circuits.iter().any(|c| c.enabled)
+                        && !has_implicit_hyst_probe
+                    {
                         if let Err(reason) = prescribed_fem_tunnel_terminal_potentials_v(problem) {
                             errors.push(reason);
                         }
@@ -932,10 +1001,10 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
             if resolved_backend == BackendTarget::Fem {
-                let is_fem_cpu_fp64_te = !forced_gpu
+                let is_fem_cpu_fp64_coupled = !forced_gpu
                     && is_fem_m2_1_fp64
                     && enabled_fem_broken_h1_count == 1
-                    && matches!(problem.study, StudyIR::TimeEvolution { .. });
+                    && is_fem_m22_coupled_study(&problem.study);
                 let has_broken_h1_target = enabled_barrier_ids
                     .get(circ.tunnel_barrier_id.as_str())
                     .is_some_and(|tb| {
@@ -958,13 +1027,13 @@ pub fn validate_mtj_problem_legality(
                     && !problem.solved_antenna_drives.is_empty());
                 if uses_solved_antenna {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM in M2.2d-1 (use analytic_strip)",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM in M2.2d (use analytic_strip)",
                         circ.id
                     ));
                 }
-                if !is_fem_cpu_fp64_te || !has_broken_h1_target {
+                if !is_fem_cpu_fp64_coupled || !has_broken_h1_target {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 CPU TimeEvolution with a single broken_h1_robin barrier in M2.2d-1",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 CPU TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin barrier in M2.2d-2",
                         circ.id
                     ));
                     if forced_gpu {
@@ -1020,9 +1089,9 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
             if *record_electrical || *dc_bias_current != 0.0 || circuit_id.is_some() {
-                if !is_multilayer_fdm_fp64 {
+                if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires multilayer FDM FP64 in Milestone 1.2",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires multilayer FDM FP64 or FEM CPU FP64",
                     ));
                     if forced_gpu {
                         errors.push(format!(
@@ -1072,9 +1141,9 @@ pub fn validate_mtj_problem_legality(
             stop_on_breakdown_ratio,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 {
+            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires multilayer FDM FP64 in Milestone 1.2",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires multilayer FDM FP64 or FEM CPU FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1112,9 +1181,9 @@ pub fn validate_mtj_problem_legality(
             circuit_id,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 {
+            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires multilayer FDM FP64 in Milestone 1.2",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires multilayer FDM FP64 or FEM CPU FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1162,9 +1231,9 @@ pub fn validate_mtj_problem_legality(
             average_cycles,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 {
+            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires multilayer FDM FP64 in Milestone 1.2",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires multilayer FDM FP64 or FEM CPU FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1335,24 +1404,27 @@ pub fn validate_mtj_problem_legality(
                     && valid_thickness
                     && ipma.tunnel_barrier_id.is_none()
                     && has_prescribed_voltage;
-                let has_split_pair = cert_v3.is_some_and(|c| {
-                    c.interface_markers
-                        .iter()
-                        .any(|m| m.pairing_kind == "split_coincident_pair")
+                let has_coupled_pair = cert_v3.is_some_and(|c| {
+                    c.interface_markers.iter().any(|m| {
+                        matches!(
+                            m.pairing_kind.as_str(),
+                            "split_coincident_pair" | "matched_facet_pair"
+                        )
+                    })
                 });
                 let m22c_dynamic_vcma_ok = is_fem_m2_1_fp64
                     && !forced_gpu
                     && valid_thickness
-                    && matches!(problem.study, StudyIR::TimeEvolution { .. })
+                    && is_fem_m22_coupled_study(&problem.study)
                     && !has_prescribed_voltage
-                    && has_split_pair
+                    && has_coupled_pair
                     && bound_tb.is_some_and(|tb| {
                         tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
                     })
                     && target_matches_barrier;
                 if !m21_static_vcma_ok && !m22c_dynamic_vcma_ok {
                     errors.push(format!(
-                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or M2.2c FEM CPU dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split interface",
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or M2.2d FEM CPU dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split/matched interface",
                         ipma.id
                     ));
                 }
@@ -2301,43 +2373,16 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 }),
             };
             if needs_implicit_probe {
-                let (dc_source_kind, dc_bias_si) = match &problem.study {
+                let dc_bias = match &problem.study {
                     StudyIR::Hysteresis {
                         dc_bias_current, ..
-                    } if *dc_bias_current != 0.0 => {
-                        (MtjDcSourceKindIR::Current, *dc_bias_current)
-                    }
-                    _ => (MtjDcSourceKindIR::None, 0.0),
+                    } => *dc_bias_current,
+                    _ => 0.0,
                 };
-                resolved_circuit = Some(ResolvedFdmExternalCircuitIR {
-                    id: "__implicit_4t_probe__".to_string(),
-                    topology: ExternalCircuitTopologyIR::FourTerminal,
-                    tunnel_barrier_index: 0,
-                    tunnel_barrier_id: resolved_barriers[0].id.clone(),
-                    top_terminal_id: "top".to_string(),
-                    bottom_terminal_id: "bottom".to_string(),
-                    dc_source_kind,
-                    dc_bias_si,
-                    dc_envelope: None,
-                    rf_enabled: false,
-                    z0_ohm: 50.0,
-                    rf_power_dbm: None,
-                    rf_v_th_peak_v: 0.0,
-                    rf_frequency_hz: 0.0,
-                    rf_phase_rad: 0.0,
-                    r_series_ohm: 0.0,
-                    r_shunt_ohm: None,
-                    c_pad_f: 0.0,
-                    l_field_line_h: 0.0,
-                    bias_tee_c_f: None,
-                    bias_tee_l_h: None,
-                    ideal_bias_tee: true,
-                    r_load_ohm: None,
-                    field_line_ext_current_a: None,
-                    field_line_ext_envelope: None,
-                    newton_tol_v: 1.0e-12,
-                    newton_max_iters: 24,
-                });
+                resolved_circuit = Some(implicit_hysteresis_4t_probe(
+                    resolved_barriers[0].id.clone(),
+                    dc_bias,
+                ));
             }
         }
 
@@ -3313,10 +3358,13 @@ pub fn resolve_fem_mtj_tunnel_transport(
         resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
             .map_err(|err| PlanError { reasons: vec![err] })?;
 
-    if marker.pairing_kind != "split_coincident_pair" {
+    if !matches!(
+        marker.pairing_kind.as_str(),
+        "split_coincident_pair" | "matched_facet_pair"
+    ) {
         return Err(PlanError {
             reasons: vec![format!(
-                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' (requires split_coincident_pair for broken-H1 Robin FEM)",
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' (requires split_coincident_pair or matched_facet_pair for broken-H1 Robin FEM)",
                 tb.id, marker.marker_name, marker.pairing_kind
             )],
         });
@@ -3552,12 +3600,22 @@ pub fn resolve_fem_mtj_tunnel_transport(
             )],
         });
     }
+    let implicit_hyst_probe = match &problem.study {
+        StudyIR::Hysteresis {
+            record_electrical,
+            dc_bias_current,
+            ..
+        } if *record_electrical || *dc_bias_current != 0.0 => Some(*dc_bias_current),
+        _ => None,
+    };
     let (external_circuit, field_line_basis) = if let Some(circ) = active_circuits.first() {
         let (rc, fl) = build_resolved_external_circuit_and_field_line(problem, circ, 0, true)
             .map_err(|reason| PlanError {
                 reasons: vec![reason],
             })?;
         (Some(rc), fl)
+    } else if let Some(dc_bias) = implicit_hyst_probe {
+        (Some(implicit_hysteresis_4t_probe(tb.id.clone(), dc_bias)), None)
     } else {
         (None, None)
     };
@@ -5095,7 +5153,27 @@ mod tests {
             reaction_on_reference: true,
             enabled: true,
         });
-        let err = plan(&with_barrier).expect_err("FEM broken-H1 must stay fail-closed in M2.1");
+        with_barrier.problem_meta.runtime_metadata.insert(
+            "mtj_terminal_potentials_v".to_string(),
+            serde_json::json!({"minus_v": -0.05, "plus_v": 0.05}),
+        );
+        plan(&with_barrier).expect("FEM broken-H1 matched_facet_pair must plan in M2.2d-2");
+
+        let mut relax_barrier = with_barrier.clone();
+        relax_barrier.study = StudyIR::Relaxation {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+            dynamics: Some(with_barrier.study.dynamics().clone()),
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(1.0),
+                energy_tolerance_j: None,
+                max_steps: Some(10),
+                max_relaxation_time_s: None,
+            },
+            sampling: with_barrier.study.sampling().clone(),
+            mechanics: None,
+        };
+        let err = plan(&relax_barrier)
+            .expect_err("FEM broken-H1 Relaxation must remain fail-closed");
         assert!(
             err.reasons
                 .iter()
@@ -5240,11 +5318,21 @@ mod tests {
                 marker.pairing_kind = "matched_facet_pair".to_string();
             }
         }
+        resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect("matched_facet_pair must resolve cleanly in M2.2d-2")
+            .expect("expected Some(ResolvedFemMtjTransportIR)");
+
+        for marker in &mut cert.interface_markers {
+            if marker.marker_name == "Gamma_Ru" {
+                marker.pairing_kind = "conformal_shared".to_string();
+            }
+        }
         let err = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
-            .expect_err("matched_facet_pair must be rejected");
+            .expect_err("conformal_shared must be rejected");
         assert!(
             err.reasons.iter().any(|r| {
-                r.contains(ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) && r.contains("split_coincident_pair")
+                r.contains(ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED)
+                    && r.contains("not a paired interface")
             }),
             "unexpected error: {:?}",
             err.reasons
@@ -5821,16 +5909,21 @@ mod tests {
             bias_tee_c: Some(1.0e-12),
             bias_tee_l: Some(1.0e-9),
             r_load: None,
-            field_line_drive: if topo == ExternalCircuitTopologyIR::FourTerminal {
-                None
-            } else {
-                Some(serde_json::json!({
+            field_line_drive: match topo {
+                ExternalCircuitTopologyIR::FourTerminal => None,
+                ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => Some(serde_json::json!({
                     "kind": "analytic_strip",
                     "width_m": 200.0e-9,
                     "height_m": 80.0e-9,
                     "direction": [1.0, 0.0, 0.0],
-                    "current_a": if topo == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine { 1.0e-3 } else { 0.0 }
-                }))
+                    "current_a": 1.0e-3
+                })),
+                ExternalCircuitTopologyIR::SeriesRectenna => Some(serde_json::json!({
+                    "kind": "analytic_strip",
+                    "width_m": 200.0e-9,
+                    "height_m": 80.0e-9,
+                    "direction": [1.0, 0.0, 0.0]
+                })),
             },
             enabled: true,
         };
@@ -5959,27 +6052,110 @@ mod tests {
             err_ant.reasons
         );
 
-        // 6. Rejects FEM IvSweep with ExternalCircuit.
+        // 6. Unlocks FEM CPU IvSweep, BiasCurrentSweep, RfFrequencySweep, electrical Hysteresis,
+        // and rejects forced GPU without CPU fallback.
         let mut iv = circuit_base_problem();
         iv.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
         iv.study = StudyIR::IvSweep {
             schema_version: "mtj_iv_sweep_stage.v1".to_string(),
             mode: IvSweepModeIR::Voltage,
-            schedule: vec![0.1],
+            schedule: vec![0.1, 0.2],
             circuit_id: Some("circ_fem".to_string()),
             settle_policy: "damped_llg_steady_state".to_string(),
             stop_on_breakdown_ratio: 0.9,
             record_per_layer_magnetization: false,
             sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
         };
-        let err_iv = plan(&iv).expect_err("FEM IvSweep must fail closed in M2.2d-1");
+        plan(&iv).expect("FEM CPU IvSweep must plan in M2.2d-2");
+
+        let mut iv_gpu = iv.clone();
+        iv_gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+        iv_gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let err_iv_gpu = plan(&iv_gpu).expect_err("FEM GPU IvSweep must fail closed");
         assert!(
-            err_iv
+            err_iv_gpu
                 .reasons
                 .iter()
-                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
-            err_iv.reasons
+                .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+            "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
+            err_iv_gpu.reasons
+        );
+
+        let mut bias = circuit_base_problem();
+        bias.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::TwoTerminalWithFieldLine));
+        bias.study = StudyIR::BiasCurrentSweep {
+            schema_version: "mtj_bias_current_sweep_stage.v1".to_string(),
+            circuit_id: Some("circ_fem".to_string()),
+            currents_a: vec![1.0e-3, 2.0e-3],
+            transient_discard_s: 1.0e-12,
+            window_duration_s: 2.0e-12,
+            record_psd: false,
+            record_vortex_core: false,
+            sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
+        };
+        plan(&bias).expect("FEM CPU BiasCurrentSweep must plan in M2.2d-2");
+
+        let mut rf = circuit_base_problem();
+        rf.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::SeriesRectenna));
+        rf.study = StudyIR::RfFrequencySweep {
+            schema_version: "mtj_rf_frequency_sweep_stage.v1".to_string(),
+            circuit_id: Some("circ_fem".to_string()),
+            frequencies_hz: vec![1.0e9, 2.0e9],
+            rf_power_dbm: fullmag_ir::RfPowerSpecIR::Scalar(-10.0),
+            field_vector_t: None,
+            field_schedule_t: None,
+            dc_bias_current: 0.0,
+            transient_cycles: 1,
+            average_cycles: 1,
+            lockin_demodulation: true,
+            record_spatial_fft_snapshots: false,
+            sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
+        };
+        plan(&rf).expect("FEM CPU RfFrequencySweep must plan in M2.2d-2");
+
+        // Electrical Hysteresis without an explicit ExternalCircuit synthesizes __implicit_4t_probe__.
+        let mut hyst = circuit_base_problem();
+        hyst.study = StudyIR::Hysteresis {
+            field_min_mT: Some(-5.0),
+            field_max_mT: Some(5.0),
+            field_step_mT: Some(10.0),
+            field_values_mT: None,
+            field_unit_provenance: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            orientation: None,
+            measurement_axis: fullmag_ir::MeasurementAxisIR::field_axis(),
+            angular_family: None,
+            initial_protocol: "as_authored".to_string(),
+            initial_state_ref: None,
+            saturation: None,
+            branch_mode: "virgin_curve".to_string(),
+            settle_pipeline: None,
+            storage: None,
+            field_schedule: None,
+            schedule_refinements: None,
+            adaptive_refinement: None,
+            minor_loops: None,
+            record_electrical: true,
+            per_layer_magnetization: false,
+            dc_bias_current: 0.0,
+            circuit_id: None,
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: Vec::new(),
+            },
+        };
+        let planned_hyst = plan(&hyst).expect("FEM CPU electrical Hysteresis must synthesize implicit 4T probe");
+        let fullmag_ir::BackendPlanIR::Fem(fem_hyst) = planned_hyst.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_hyst = fem_hyst.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(
+            tr_hyst.external_circuit.as_ref().map(|c| c.id.as_str()),
+            Some("__implicit_4t_probe__")
         );
     }
 }

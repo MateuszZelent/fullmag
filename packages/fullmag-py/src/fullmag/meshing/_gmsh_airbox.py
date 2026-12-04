@@ -3,6 +3,7 @@ from __future__ import annotations
 from ._stl_shells import ShellTopology
 from ._gmsh_stl_shells import shell_surface_loops, StlTopologyError
 
+from collections.abc import Sequence
 import itertools
 import math
 import warnings
@@ -1917,6 +1918,32 @@ def _extract_airbox_mesh_data(
     )
 
 
+def _tie_pair_canonical_map(tie_pairs: Sequence[tuple[int, int]] | None) -> dict[int, int]:
+    """Return union-find minimum-index representative map for coincident tie pairs."""
+    if not tie_pairs:
+        return {}
+    parent: dict[int, int] = {}
+
+    def find_root(node: int) -> int:
+        cur = node
+        while parent[cur] != cur:
+            parent[cur] = parent[parent[cur]]
+            cur = parent[cur]
+        return cur
+
+    for raw_a, raw_b in tie_pairs:
+        a = int(raw_a)
+        b = int(raw_b)
+        parent.setdefault(a, a)
+        parent.setdefault(b, b)
+        ra = find_root(a)
+        rb = find_root(b)
+        if ra != rb:
+            lo, hi = (ra, rb) if ra < rb else (rb, ra)
+            parent[hi] = lo
+    return {node: find_root(node) for node in parent}
+
+
 def _add_conforming_frustum_stack_airbox_gmsh(
     *,
     pillar_nodes: np.ndarray,
@@ -1928,6 +1955,7 @@ def _add_conforming_frustum_stack_airbox_gmsh(
     tetrahedral_algorithm_3d: int = 1,
     optimizer: str | None = None,
     optimizer_iterations: int = 0,
+    tie_pairs: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Wrap a swept frustum/cylinder pillar with conforming pyramid5 + tet4 airbox.
 
@@ -1949,6 +1977,20 @@ def _add_conforming_frustum_stack_airbox_gmsh(
     bot_tris = np.asarray(pillar_bottom_cap_tris, dtype=np.int32).reshape((-1, 3))
     top_tris = np.asarray(pillar_top_cap_tris, dtype=np.int32).reshape((-1, 3))
     lat_quads = np.asarray(pillar_lateral_quads, dtype=np.int32).reshape((-1, 4))
+    tie_canon = _tie_pair_canonical_map(tie_pairs)
+    if tie_canon:
+        bot_tris = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in tri] for tri in bot_tris.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 3))
+        top_tris = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in tri] for tri in top_tris.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 3))
+        lat_quads = np.asarray(
+            [[tie_canon.get(int(v), int(v)) for v in quad] for quad in lat_quads.tolist()],
+            dtype=np.int32,
+        ).reshape((-1, 4))
     if len(nodes_arr) == 0 or len(bot_tris) == 0 or len(top_tris) == 0 or len(lat_quads) == 0:
         raise ValueError("swept frustum stack airbox requires non-empty pillar surface mesh")
 

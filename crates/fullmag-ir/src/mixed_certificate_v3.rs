@@ -1813,7 +1813,7 @@ pub fn validate_mixed_layer_topology_certificate_v3_against_mesh(
             Some(if a <= b { (a, b) } else { (b, a) })
         })
         .collect::<BTreeSet<_>>();
-    let split_facet_ordinals = certificate
+    let mut split_facet_ordinals = certificate
         .interface_markers
         .iter()
         .filter(|m| m.pairing_kind == "split_coincident_pair")
@@ -1823,6 +1823,31 @@ pub fn validate_mixed_layer_topology_certificate_v3_against_mesh(
                 .flat_map(|p| [p.minus_facet_global_ordinal, p.plus_facet_global_ordinal])
         })
         .collect::<BTreeSet<_>>();
+    if certificate.has_airbox() && !certificate.scalar_potential_tie_pairs.is_empty() {
+        let tie_nodes: BTreeSet<u32> = certificate
+            .scalar_potential_tie_pairs
+            .iter()
+            .flat_map(|&[a, b]| [a, b])
+            .collect();
+        for ordinal in 0..mesh.facets.types.len() {
+            if mesh.facets.types[ordinal] == FemFacetTypeIR::Quad4
+                && mesh.facets.roles[ordinal] == FemFacetRoleIR::MaterialInterface
+                && mesh.boundary_markers[ordinal] == certificate.interface_marker
+                && mesh
+                    .facets
+                    .item_nodes(ordinal)
+                    .is_some_and(|nodes| nodes.iter().any(|v| tie_nodes.contains(v)))
+            {
+                let go = mesh
+                    .facets
+                    .global_ordinals
+                    .get(ordinal)
+                    .copied()
+                    .unwrap_or(ordinal as u64);
+                split_facet_ordinals.insert(go);
+            }
+        }
+    }
 
     let mut nonconforming = 0u64;
     let mut orphan = 0u64;

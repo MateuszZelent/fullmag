@@ -22191,24 +22191,235 @@ mod mtj_m21_audit_plan_tests {
 
     #[test]
     fn fem_touching_split_interface_with_demag_fails_closed() {
-        let td_err = plan(&build_two_body_v3_problem(
-            StackMode::TouchingSplit,
-            Some(fullmag_ir::RequestedFemDemagIR::PoissonRobin),
-        ))
-        .expect_err("touching_split_interface with TimeEvolution demag must fail closed");
+        // Helper: extend build_two_body_v3_problem(TouchingSplit, ...) into a shared-airbox mesh
+        // with marker-0 air prism + exterior:2 outer faces and recomputed v3 digests.
+        let s = 1.0e-8;
+        let make_split_airbox = |demag: fullmag_ir::RequestedFemDemagIR| {
+            let mut ir = build_two_body_v3_problem(StackMode::TouchingSplit, Some(demag));
+            let assets = ir.geometry_assets.as_mut().unwrap();
+            let domain = assets.fem_domain_mesh_asset.as_mut().unwrap();
+            let mesh = domain.mesh.as_mut().unwrap();
+            mesh.nodes.extend_from_slice(&[
+                [0.0, 0.0, s],
+                [s, 0.0, s],
+                [0.0, s, s],
+                [0.0, 0.0, -s],
+                [0.5 * s, -s, 0.33 * s],
+            ]);
+
+            let tet_specs: [([u32; 4], fullmag_ir::FemCellMeshPartIR); 4] = [
+                ([9, 10, 11, 12], fullmag_ir::FemCellMeshPartIR::TransitionAir),
+                ([10, 11, 12, 13], fullmag_ir::FemCellMeshPartIR::TransitionAir),
+                ([11, 12, 13, 14], fullmag_ir::FemCellMeshPartIR::FarAir),
+                ([0, 1, 2, 15], fullmag_ir::FemCellMeshPartIR::FarAir),
+            ];
+            let mut air_vol = 0.0_f64;
+            let mut tet_j = Vec::new();
+            let mut tet_sj = Vec::new();
+            for (mut tet, part) in tet_specs {
+                let mut pts: Vec<[f64; 3]> = tet.iter().map(|&n| mesh.nodes[n as usize]).collect();
+                if fullmag_ir::cell_jacobian_determinants(fullmag_ir::FemCellTypeIR::Tet4, &pts)[0] <= 0.0 {
+                    tet.swap(2, 3);
+                    pts = tet.iter().map(|&n| mesh.nodes[n as usize]).collect();
+                }
+                tet_j.extend(fullmag_ir::cell_jacobian_determinants(fullmag_ir::FemCellTypeIR::Tet4, &pts));
+                tet_sj.extend(fullmag_ir::cell_scaled_jacobians(fullmag_ir::FemCellTypeIR::Tet4, &pts));
+                air_vol += fullmag_ir::cell_volume(fullmag_ir::FemCellTypeIR::Tet4, &pts).unwrap();
+                mesh.cells.types.push(fullmag_ir::FemCellTypeIR::Tet4);
+                mesh.cells.nodes.extend_from_slice(&tet);
+                let next_off = mesh.cells.offsets.last().copied().unwrap() + 4;
+                mesh.cells.offsets.push(next_off);
+                let next_ord = mesh.cells.global_ordinals.len() as u64;
+                mesh.cells.global_ordinals.push(next_ord);
+                mesh.cells.mesh_parts.push(part);
+                mesh.element_markers.push(0);
+            }
+
+            let mut pyr = [6u32, 7, 10, 9, 16];
+            let mut pyr_pts: Vec<[f64; 3]> = pyr.iter().map(|&n| mesh.nodes[n as usize]).collect();
+            let mut pyr_j = fullmag_ir::cell_jacobian_determinants(fullmag_ir::FemCellTypeIR::Pyramid5, &pyr_pts);
+            if pyr_j.iter().any(|&v| v <= 0.0) {
+                pyr.swap(1, 3);
+                pyr_pts = pyr.iter().map(|&n| mesh.nodes[n as usize]).collect();
+                pyr_j = fullmag_ir::cell_jacobian_determinants(fullmag_ir::FemCellTypeIR::Pyramid5, &pyr_pts);
+            }
+            let mut pyr_sj = fullmag_ir::cell_scaled_jacobians(fullmag_ir::FemCellTypeIR::Pyramid5, &pyr_pts);
+            air_vol += fullmag_ir::cell_volume(fullmag_ir::FemCellTypeIR::Pyramid5, &pyr_pts).unwrap();
+            mesh.cells.types.push(fullmag_ir::FemCellTypeIR::Pyramid5);
+            mesh.cells.nodes.extend_from_slice(&pyr);
+            let pyr_off = mesh.cells.offsets.last().copied().unwrap() + 5;
+            mesh.cells.offsets.push(pyr_off);
+            let pyr_ord = mesh.cells.global_ordinals.len() as u64;
+            mesh.cells.global_ordinals.push(pyr_ord);
+            mesh.cells.mesh_parts.push(fullmag_ir::FemCellMeshPartIR::TransitionAir);
+            mesh.element_markers.push(0);
+
+            // Turn top of RL [9, 10, 11] (facet 3) and lateral RL quad [6, 7, 10, 9] (facet 7)
+            // from Exterior(2) into MaterialInterface(10), and add 14 exterior(2) Tri3 faces on air outer boundary.
+            mesh.facets.roles[3] = fullmag_ir::FemFacetRoleIR::MaterialInterface;
+            mesh.boundary_markers[3] = 10;
+            mesh.facets.roles[7] = fullmag_ir::FemFacetRoleIR::MaterialInterface;
+            mesh.boundary_markers[7] = 10;
+            for fnodes in [
+                [12u32, 13, 14],
+                [9, 10, 12],
+                [10, 12, 13],
+                [10, 11, 13],
+                [11, 13, 14],
+                [9, 11, 12],
+                [11, 12, 14],
+                [0, 1, 15],
+                [1, 2, 15],
+                [0, 2, 15],
+                [6, 7, 16],
+                [7, 10, 16],
+                [10, 9, 16],
+                [9, 6, 16],
+            ] {
+                mesh.facets.types.push(fullmag_ir::FemFacetTypeIR::Tri3);
+                mesh.facets.roles.push(fullmag_ir::FemFacetRoleIR::Exterior);
+                mesh.facets.nodes.extend_from_slice(&fnodes);
+                let next_fo = mesh.facets.nodes.len() as u32;
+                mesh.facets.offsets.push(next_fo);
+                let next_ford = mesh.facets.global_ordinals.len() as u64;
+                mesh.facets.global_ordinals.push(next_ford);
+                mesh.boundary_markers.push(2);
+            }
+
+            let new_topo = mesh.mixed_topology_fingerprint_v3().unwrap();
+            let tet_jmin = tet_j.iter().copied().min_by(f64::total_cmp).unwrap();
+            let pyr_jmin = pyr_j.iter().copied().min_by(f64::total_cmp).unwrap();
+            let p05_of = |vals: &mut Vec<f64>| -> (f64, f64) {
+                vals.sort_by(f64::total_cmp);
+                let smin = vals[0];
+                let pos = (vals.len() - 1) as f64 * 0.05;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let w = pos - lo as f64;
+                (smin, vals[lo] * (1.0 - w) + vals[hi] * w)
+            };
+            let (tet_sjmin, tet_sjp05) = p05_of(&mut tet_sj);
+            let (pyr_sjmin, pyr_sjp05) = p05_of(&mut pyr_sj);
+
+            let cert = domain
+                .build_report
+                .as_mut()
+                .unwrap()
+                .mixed_layer_topology_certificate_v3
+                .as_mut()
+                .unwrap();
+            cert.strategy = fullmag_ir::MIXED_V3_STRATEGY_SHARED_AIRBOX.to_string();
+            cert.topology_fingerprint = new_topo.clone();
+            for region in &mut cert.magnetic_regions {
+                if let Some(ref mut sweep) = region.exact_sweep {
+                    sweep.topology_fingerprint = new_topo.clone();
+                }
+            }
+            cert.deterministic_inputs = fullmag_ir::mixed_v3_deterministic_inputs(
+                fullmag_ir::MIXED_V3_STRATEGY_SHARED_AIRBOX,
+                1,
+                1,
+                1,
+                None,
+                0,
+            );
+            cert.cell_family_counts_by_marker
+                .insert("0".to_string(), BTreeMap::from([("pyramid5".to_string(), 1), ("tet4".to_string(), 4)]));
+            cert.cell_family_counts_by_part
+                .insert("transition_air".to_string(), BTreeMap::from([("pyramid5".to_string(), 1), ("tet4".to_string(), 2)]));
+            cert.cell_family_counts_by_part
+                .insert("far_air".to_string(), BTreeMap::from([("tet4".to_string(), 2)]));
+            cert.facet_family_counts_by_role_marker
+                .insert("exterior:2".to_string(), BTreeMap::from([("quad4".to_string(), 5), ("tri3".to_string(), 14)]));
+            cert.facet_family_counts_by_role_marker
+                .insert("material_interface:10".to_string(), BTreeMap::from([("quad4".to_string(), 1), ("tri3".to_string(), 1)]));
+            cert.jacobian_minima_m3_by_family.insert("tet4".to_string(), tet_jmin);
+            cert.jacobian_minima_m3_by_family.insert("pyramid5".to_string(), pyr_jmin);
+            cert.scaled_jacobian_minima_by_family.insert("tet4".to_string(), tet_sjmin);
+            cert.scaled_jacobian_minima_by_family.insert("pyramid5".to_string(), pyr_sjmin);
+            cert.scaled_jacobian_p05_by_family.insert("tet4".to_string(), tet_sjp05);
+            cert.scaled_jacobian_p05_by_family.insert("pyramid5".to_string(), pyr_sjp05);
+            cert.airbox_bounds_min_m = [0.0, -s, -s];
+            cert.airbox_bounds_max_m = [s, s, s];
+            cert.air_volume_m3 = air_vol;
+            cert.shared_domain_volume_m3 = cert.magnetic_volume_m3 + air_vol;
+            cert.expected_shared_domain_volume_m3 = cert.shared_domain_volume_m3;
+            cert.transition_shell_thickness_m = 0.54 * s;
+            cert.transition_shell_interface_tri3_count = 1;
+            for (idx, field) in cert.body_material_fields.iter_mut().enumerate() {
+                let marker = cert.magnetic_regions[idx].body_marker;
+                field.field_digest = fullmag_ir::mixed_v3_body_material_field_digest(
+                    field, "v3", &new_topo, marker, marker,
+                )
+                .unwrap();
+            }
+            cert.certificate_digest = fullmag_ir::mixed_v3_certificate_digest(cert).unwrap();
+            ir
+        };
+
+        // 1. CPU Airbox (PoissonRobin / PoissonDirichlet) with non-empty tie_pairs succeeds.
+        for demag in [
+            fullmag_ir::RequestedFemDemagIR::PoissonRobin,
+            fullmag_ir::RequestedFemDemagIR::PoissonDirichlet,
+        ] {
+            let ok = plan(&make_split_airbox(demag))
+                .expect("touching_split_interface with FEM CPU Airbox and tie_pairs must plan");
+            assert!(matches!(ok.backend_plan, BackendPlanIR::Fem(_)));
+        }
+
+        // 2. Forced GPU must fail closed without CPU fallback.
+        let mut gpu = make_split_airbox(fullmag_ir::RequestedFemDemagIR::PoissonRobin);
+        gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+        gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let gpu_err = plan(&gpu).expect_err("touching_split_interface on forced GPU must fail closed");
         assert!(
-            td_err
+            gpu_err
                 .reasons
                 .iter()
                 .any(|r| r.contains("fem_mtj_touching_split_interface_demag_unsupported")),
-            "unexpected reasons: {:?}",
-            td_err.reasons
+            "unexpected GPU reasons: {:?}",
+            gpu_err.reasons
         );
 
-        let mut eig_demag = build_two_body_v3_problem(
-            StackMode::TouchingSplit,
-            Some(fullmag_ir::RequestedFemDemagIR::PoissonRobin),
+        // 3. FredkinKoehler with touching_split_interface must fail closed.
+        let fk_err = plan(&make_split_airbox(fullmag_ir::RequestedFemDemagIR::FredkinKoehler))
+            .expect_err("touching_split_interface with FredkinKoehler must fail closed");
+        assert!(
+            fk_err.reasons.iter().any(|r| {
+                r.contains("fem_mtj_touching_split_interface_demag_unsupported")
+                    || r.contains("fem_mixed_p1_v3_scope_rejected")
+            }),
+            "unexpected FK reasons: {:?}",
+            fk_err.reasons
         );
+
+        // 4. Empty tie_pairs must fail closed.
+        let mut empty_ties = make_split_airbox(fullmag_ir::RequestedFemDemagIR::PoissonRobin);
+        if let Some(assets) = empty_ties.geometry_assets.as_mut() {
+            if let Some(domain) = assets.fem_domain_mesh_asset.as_mut() {
+                if let Some(report) = domain.build_report.as_mut() {
+                    if let Some(cert) = report.mixed_layer_topology_certificate_v3.as_mut() {
+                        cert.scalar_potential_tie_pairs.clear();
+                        cert.scalar_potential_tie_pairs_digest = None;
+                    }
+                }
+            }
+        }
+        let tie_err = plan(&empty_ties).expect_err("touching_split_interface with empty tie_pairs must fail closed");
+        assert!(
+            tie_err.reasons.iter().any(|r| {
+                r.contains("fem_mtj_touching_split_interface_demag_unsupported")
+                    || r.contains("scalar_potential_tie_pair")
+            }),
+            "unexpected empty-tie reasons: {:?}",
+            tie_err.reasons
+        );
+
+        // 5. Eigenmodes with include_demag=true continues to fail closed.
+        let mut eig_demag = make_split_airbox(fullmag_ir::RequestedFemDemagIR::PoissonRobin);
         eig_demag.study = fullmag_ir::StudyIR::Eigenmodes {
             dynamics: eig_demag.study.dynamics().clone(),
             operator: fullmag_ir::EigenOperatorConfigIR {

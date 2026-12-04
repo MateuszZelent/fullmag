@@ -2860,12 +2860,10 @@ fn mixed_p1_v3_scope_failed_predicates(
         fullmag_ir::StudyIR::Eigenmodes { operator, .. } => {
             matches!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
         }
-        fullmag_ir::StudyIR::Hysteresis {
-            record_electrical,
-            dc_bias_current,
-            circuit_id,
-            ..
-        } => !*record_electrical && *dc_bias_current == 0.0 && circuit_id.is_none(),
+        fullmag_ir::StudyIR::Hysteresis { .. }
+        | fullmag_ir::StudyIR::IvSweep { .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { .. } => true,
         _ => false,
     };
 
