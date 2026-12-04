@@ -34,6 +34,7 @@ import { useSessionScopedResourceKey } from "@/kernel/resources/useSessionScoped
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { KernelApi } from "@/kernel/types";
 
+import { canonicalScriptSyncPendingReason } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
 import { syncAuthoringScriptBestEffort } from "../ObjectMagneticTexturePanelViewModel";
 import {
   clampObjectRegionDraftShapeToOwnerBounds,
@@ -393,7 +394,6 @@ export async function executeRegionMutationWithHistory<T>({
       return mutation(preparation, writeOpts);
     },
     undefined,
-    { expectedSceneRevision: numericSceneRev },
   );
 
   return result;
@@ -411,7 +411,7 @@ export async function finalizeRegionAuthoringCommit({
   kernel: KernelApi;
   sceneRevision?: number | string | null;
   sessionScopeKey: string | null;
-}): Promise<void> {
+}): Promise<string | null> {
   const numericRev = toNumericRevision(sceneRevision) ?? toNumericRevision(fallbackRev);
   const resolvedRev = fallbackRevision(numericRev);
   const sceneKey = readOptionalLifecycleExport<string>("SCENE_RESOURCE_KEY");
@@ -440,12 +440,14 @@ export async function finalizeRegionAuthoringCommit({
   }
 
   if (typeof kernel.api.model?.syncAuthoringScript === "function") {
-    await syncAuthoringScriptBestEffort(
+    // Script synchronization is best-effort; do not extend the committed Inspector ACK.
+    void syncAuthoringScriptBestEffort(
       kernel.api,
       sessionScopeKey,
       committedScene,
     );
   }
+  return canonicalScriptSyncPendingReason(committedScene);
 }
 
 /* ── Shape Modes, Starters, `ownerBounds`, & Lossless Round-Trip ── */

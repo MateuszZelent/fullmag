@@ -3268,6 +3268,87 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
     }
 
     #[tokio::test]
+    async fn patch_object_insert_emits_custom_region_name() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let base_scene = crate::router_v2::tests::sample_scene_document();
+        let mut target_scene = base_scene.clone();
+        target_scene.revision = base_scene.revision + 1;
+
+        let mut added = base_scene.objects[0].clone();
+        added.id = "region_named_added".to_string();
+        added.name = "added_layer".to_string();
+        added.region_name = Some("custom_core".to_string());
+        added.transform = Default::default();
+        added.magnetization_ref = None;
+        added.region_overrides.clear();
+        added.physics_stack.clear();
+        added.object_mesh = None;
+        added.mesh_override = None;
+        added.regions.clear();
+        added.allocated_region_ids.clear();
+        added.material_parameter_fields.clear();
+        added.absorbing_boundary = None;
+        target_scene.objects.push(added);
+
+        let source = "import fullmag as fm\nstudy = fm.study('insert_region_name')\nfilm = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name='film')\nfilm.Ms = 800e3\n";
+        let source_sha = crate::script::sha256_hex(source.as_bytes());
+        let base_rev = base_scene.revision;
+        let target_rev = target_scene.revision;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.record_scene_history(base_scene.clone());
+            snapshot.record_scene_history(target_scene.clone());
+            snapshot.scene_document = Some(target_scene);
+            snapshot.script_revision = 1;
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: source.to_string(),
+                source_sha256: source_sha.clone(),
+                disk_sha256_at_apply: None,
+                scene_revision: base_rev,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+                generated_canonical: false,
+            });
+        }
+
+        let app = build_v2_router().with_state(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "base_scene_revision": base_rev,
+                            "target_scene_revision": target_rev,
+                            "source": source,
+                            "source_sha256": source_sha,
+                            "mode": "preview",
+                            "ops": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["result"]["unpatchable"].as_array().unwrap().len(), 0);
+        let patched = body["result"]["patched_source"]
+            .as_str()
+            .expect("custom region name should produce a surgical script patch");
+        assert!(
+            patched.contains("added_layer.region_name = \"custom_core\""),
+            "custom region name was lost from the inserted object: {patched}"
+        );
+    }
+
+    #[tokio::test]
     async fn patch_object_insert_fails_closed_on_unemitted_non_default_fields() {
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let base_scene = crate::router_v2::tests::sample_scene_document();

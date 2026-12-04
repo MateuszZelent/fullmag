@@ -20,6 +20,7 @@ import {
   useSceneResource,
 } from "@/kernel/resources/geometryLifecycleResources";
 import { useActiveLaneCapabilities } from "@/kernel/resources/useActiveLaneCapabilities";
+import { canonicalScriptSyncPendingReason } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { Badge } from "@/shared/ui/Badge";
 import type { InspectorPanelProps } from "../../../inspectorTypes";
@@ -95,6 +96,10 @@ export function ObjectRegionOverviewInspectorPanel({ selection }: InspectorPanel
   const activeLane = useActiveLaneCapabilities();
   const sessionScopeKey = useRegionSessionScopeKey(kernel);
   const [buildPending, setBuildPending] = useState(false);
+  const scriptSyncPendingReason = useMemo(
+    () => canonicalScriptSyncPendingReason(scene.data),
+    [scene.data],
+  );
 
   const { objectId, regionId } = extractSelectionTarget(selection);
   const sceneObj = useMemo(
@@ -883,5 +888,13 @@ export function ObjectRegionOverviewInspectorPanel({ selection }: InspectorPanel
     ],
   );
 
-  return <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />;
+  return (
+    <SpecInspectorHost baseline={baseline} selection={selection} spec={spec}>
+      {scriptSyncPendingReason ? (
+        <p className="px-3 py-2 text-xs text-[var(--fm-text-muted)]" role="status">
+          {scriptSyncPendingReason}
+        </p>
+      ) : null}
+    </SpecInspectorHost>
+  );
 }

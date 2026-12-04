@@ -22,6 +22,7 @@ import {
 } from "@/kernel/resources/geometryLifecycleResources";
 import { useActiveLaneCapabilities } from "@/kernel/resources/useActiveLaneCapabilities";
 import {
+  selectionRefEquals,
   visualizationTargetIdForSceneObject,
   type Selection,
 } from "@/kernel/selection/selectionTypes";
@@ -110,6 +111,7 @@ export function RegionsCollectionInspectorPanel({ selection }: InspectorPanelPro
   const [pendingDelete, setPendingDelete] = useState<RegionPrecedenceItem | null>(null);
   const [starterName, setStarterName] = useState("");
   const [starterPriorityText, setStarterPriorityText] = useState("0");
+  const [scriptSyncNotice, setScriptSyncNotice] = useState<string | null>(null);
 
   const { objectId } = extractSelectionTarget(selection);
   const sceneObj = useMemo(
@@ -312,6 +314,8 @@ export function RegionsCollectionInspectorPanel({ selection }: InspectorPanelPro
         starterKind,
       });
 
+      const initiatingSelection = kernel.selection.get() ?? selection;
+      const existingRegionIds = new Set(items.map((item) => item.id));
       const tx = await executeRegionMutationWithHistory({
         kernel,
         label: `Create region ${payload.name}`,
@@ -322,20 +326,52 @@ export function RegionsCollectionInspectorPanel({ selection }: InspectorPanelPro
           kernel.api.model.createObjectRegion(objectId, payload, writeOpts),
       });
 
-      await finalizeRegionAuthoringCommit({
+      const syncNotice = await finalizeRegionAuthoringCommit({
         committedScene: tx.committed_scene,
         fallbackRev: scene.data?.revision,
         kernel,
         sceneRevision: tx.scene_revision,
         sessionScopeKey,
       });
+      setScriptSyncNotice(syncNotice);
       setStarterName("");
-      selectNode(
-        buildRegionSelection(objectId, payload.region_id ?? "", "object.region", payload.name),
+      const committedObject = tx.committed_scene?.objects?.find((obj) => obj.id === objectId);
+      const createdRegions = (committedObject?.regions ?? []).filter(
+        (region) =>
+          typeof region.region_id === "string" && !existingRegionIds.has(region.region_id),
       );
+      const matchingRegions = createdRegions.filter(
+        (region) =>
+          region.name === payload.name &&
+          region.priority === payload.priority &&
+          region.shape.kind === payload.shape.kind,
+      );
+      const createdRegion = matchingRegions.length === 1
+        ? matchingRegions[0]
+        : createdRegions.length === 1
+          ? createdRegions[0]
+          : undefined;
+      const createdRegionId =
+        typeof createdRegion?.region_id === "string" ? createdRegion.region_id : null;
+      const currentSelection = kernel.selection.get() ?? selection;
+      const selectionUnchanged =
+        currentSelection.kind === initiatingSelection.kind &&
+        currentSelection.nodeId === initiatingSelection.nodeId &&
+        currentSelection.objectId === initiatingSelection.objectId &&
+        selectionRefEquals(currentSelection.ref, initiatingSelection.ref);
+      if (createdRegion && createdRegionId !== null && selectionUnchanged) {
+        selectNode(
+          buildRegionSelection(
+            objectId,
+            createdRegionId,
+            "object.region",
+            createdRegion.name,
+          ),
+        );
+      }
     },
     [
-      items.length,
+      items,
       kernel,
       objectId,
       ownerBounds,
@@ -787,6 +823,11 @@ export function RegionsCollectionInspectorPanel({ selection }: InspectorPanelPro
 
   return (
     <SpecInspectorHost baseline={baseline} selection={selection} spec={spec}>
+      {scriptSyncNotice ? (
+        <p className="px-3 py-2 text-xs text-[var(--fm-text-muted)]" role="status">
+          {scriptSyncNotice}
+        </p>
+      ) : null}
       <AlertDialog
         open={pendingDelete !== null}
         onOpenChange={(open) => {

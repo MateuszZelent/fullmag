@@ -21,6 +21,7 @@ import {
   serializeRegionMaterialTransition,
   serializeRegionScalarFieldParam,
   serializeRegionShapeState,
+  finalizeRegionAuthoringCommit,
 } from "./regionInspectorHelpers";
 import {
   assignDescendingPrecedencePriorities,
@@ -291,6 +292,9 @@ function buildDefaultSceneData() {
 const mocks = vi.hoisted(() => ({
   activeLane: { lane: null as "fem" | "fdm" | null },
   sceneData: null as unknown as ReturnType<typeof buildDefaultSceneData>,
+  apiSceneData: null as ReturnType<typeof buildDefaultSceneData> | null,
+  selectionState: null as unknown,
+  selectionSet: vi.fn(),
   diagnosticsData: {
     diagnostics: [] as Record<string, unknown>[],
     scene_revision: 31,
@@ -334,7 +338,7 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => {
     useKernel: () => ({
       api: {
         model: {
-          scene: vi.fn().mockResolvedValue(mocks.sceneData),
+          scene: vi.fn().mockImplementation(() => Promise.resolve(mocks.apiSceneData ?? mocks.sceneData)),
           commitTransaction: mocks.commitTransaction,
           createObjectRegion: mocks.createObjectRegion,
           patchObjectRegion: mocks.patchObjectRegion,
@@ -360,7 +364,10 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => {
         setPanelVisible: vi.fn(),
       },
       resources: { invalidate: vi.fn() },
-      selection: { get: () => null, set: vi.fn() },
+      selection: {
+        get: () => mocks.selectionState,
+        set: (...args: unknown[]) => mocks.selectionSet(...args),
+      },
       visualization: mocks.vizController,
       visualizationSync: {
         getSnapshot: () => ({ lastRemoteRevision: 5, version: 1 }),
@@ -531,6 +538,14 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
   }),
 }));
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice D Parity)", () => {
   let mounted: ReturnType<typeof mountWave4TestElement> | null = null;
 
@@ -539,6 +554,9 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     mounted = null;
     mocks.activeLane = { lane: null };
     mocks.sceneData = buildDefaultSceneData();
+    mocks.apiSceneData = null;
+    mocks.selectionState = null;
+    mocks.selectionSet.mockClear();
     mocks.diagnosticsData = { diagnostics: [], scene_revision: 31 };
     mocks.materialFieldsData = { fields: [] };
     mocks.fdmDomainData = null;
@@ -607,6 +625,204 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
         ref: { type: "scene-object", objectId: "film", regionId: "reg:via-ref" },
       }),
     ).toEqual({ objectId: "film", regionId: "reg:via-ref" });
+  });
+
+  it("selects the canonical region id and explains pending script sync without a magnetization texture", async () => {
+    const regionsSel: Selection = {
+      kind: "object.regions",
+      label: "Regions",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:regions",
+      objectId: "film",
+      ref: null,
+    };
+    mocks.selectionState = regionsSel;
+    const committedScene = structuredClone(mocks.sceneData);
+    committedScene.revision = 32;
+    committedScene.objects[0]!.regions!.push({
+      region_id: "film:r3",
+      name: "Region 3",
+      enabled: true,
+      frame: "object",
+      priority: 0,
+      realization_policy: "inherit",
+      shape: { kind: "sphere", center: [0, 0, 0], radius: 5e-9 },
+    });
+    mocks.createObjectRegion.mockResolvedValueOnce({
+      committed_scene: committedScene,
+      scene_revision: 32,
+    });
+
+    mounted = mountWave4TestElement(<RegionsCollectionInspectorPanel selection={regionsSel} />);
+    const sphereStarter = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Sphere Sub-volume")),
+    );
+    await act(async () => {
+      sphereStarter?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.selectionSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nodeId: "model:object:film:regions:film:r3",
+        ref: expect.objectContaining({ regionId: "film:r3" }),
+      }),
+      "inspector",
+    );
+    expect(mounted.host.textContent).toContain(
+      "Canonical script sync is pending until each magnetic object has a valid magnetization texture.",
+    );
+  });
+
+  it("does not let a delayed create ACK replace a newer user selection", async () => {
+    const regionsSel: Selection = {
+      kind: "object.regions",
+      label: "Regions",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:regions",
+      objectId: "film",
+      ref: null,
+    };
+    mocks.selectionState = regionsSel;
+    const createAck = deferred<{
+      committed_scene: ReturnType<typeof buildDefaultSceneData>;
+      scene_revision: number;
+    }>();
+    mocks.createObjectRegion.mockReturnValueOnce(createAck.promise);
+
+    mounted = mountWave4TestElement(<RegionsCollectionInspectorPanel selection={regionsSel} />);
+    const sphereStarter = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Sphere Sub-volume")),
+    );
+    await act(async () => {
+      sphereStarter?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(mocks.createObjectRegion).toHaveBeenCalledTimes(1);
+
+    mocks.selectionState = {
+      kind: "object.region.texture",
+      label: "Magnetic Texture",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:regions:reg-core:texture",
+      objectId: "film",
+      ref: {
+        type: "scene-object",
+        kind: "object.region.texture",
+        nodeId: "model:object:film:regions:reg-core:texture",
+        objectId: "film",
+        regionId: "reg-core",
+      },
+    };
+    const committedScene = structuredClone(mocks.sceneData);
+    committedScene.revision = 32;
+    committedScene.objects[0]!.regions!.push({
+      region_id: "film:r3",
+      name: "Region 3",
+      enabled: true,
+      frame: "object",
+      priority: 0,
+      realization_policy: "inherit",
+      shape: { kind: "sphere", center: [0, 0, 0], radius: 5e-9 },
+    });
+    await act(async () => {
+      createAck.resolve({ committed_scene: committedScene, scene_revision: 32 });
+      await createAck.promise;
+      await Promise.resolve();
+    });
+
+    expect(mocks.selectionSet).not.toHaveBeenCalled();
+  });
+
+  it("uses the authoritative SceneDocument revision when the visible resource is stale", async () => {
+    const regionsSel: Selection = {
+      kind: "object.regions",
+      label: "Regions",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:regions",
+      objectId: "film",
+      ref: null,
+    };
+    const latestScene = structuredClone(mocks.sceneData);
+    latestScene.revision = 32;
+    mocks.apiSceneData = latestScene;
+    const committedScene = structuredClone(latestScene);
+    committedScene.revision = 33;
+    mocks.createObjectRegion.mockResolvedValueOnce({
+      committed_scene: committedScene,
+      scene_revision: 33,
+    });
+
+    mounted = mountWave4TestElement(<RegionsCollectionInspectorPanel selection={regionsSel} />);
+    const sphereStarter = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Sphere Sub-volume")),
+    );
+    await act(async () => {
+      sphereStarter?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.createObjectRegion).toHaveBeenCalledWith(
+      "film",
+      expect.any(Object),
+      expect.objectContaining({ baseRevision: 32, sessionScopeKey: "s1" }),
+    );
+  });
+
+  it("does not keep a committed regional material save pending on script sync", async () => {
+    let resolveSync!: (value: Record<string, never>) => void;
+    const syncPending = new Promise<Record<string, never>>((resolve) => {
+      resolveSync = resolve;
+    });
+    mocks.syncAuthoringScript.mockReturnValueOnce(syncPending);
+    const committedScene = {
+      revision: 32,
+      objects: [{ id: "film", role: "magnet", magnetization_ref: "mag:film:uniform" }],
+      magnetization_assets: [{ id: "mag:film:uniform" }],
+    } as unknown as ReturnType<typeof buildDefaultSceneData>;
+    const kernel = {
+      api: {
+        model: { syncAuthoringScript: mocks.syncAuthoringScript },
+        resourceCacheScope: null,
+      },
+      resources: { invalidate: vi.fn() },
+    };
+
+    let finalized = false;
+    const finalizePromise = finalizeRegionAuthoringCommit({
+      committedScene,
+      fallbackRev: 32,
+      kernel: kernel as never,
+      sceneRevision: 32,
+      sessionScopeKey: "s1",
+    }).then(() => { finalized = true; });
+    await Promise.resolve();
+    expect(finalized).toBe(true);
+    resolveSync({});
+    await finalizePromise;
+    expect(mocks.syncAuthoringScript).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the missing-texture sync reason visible after opening a region", () => {
+    const regionSel: Selection = {
+      kind: "object.region",
+      label: "Skyrmion Core",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:regions:reg-core",
+      objectId: "film",
+      ref: {
+        type: "scene-object",
+        kind: "object.region",
+        nodeId: "model:object:film:regions:reg-core",
+        objectId: "film",
+        regionId: "reg-core",
+      },
+    };
+    mounted = mountWave4TestElement(<ObjectRegionOverviewInspectorPanel selection={regionSel} />);
+    expect(mounted.host.textContent).toContain(
+      "Canonical script sync is pending until each magnetic object has a valid magnetization texture.",
+    );
   });
 
   it("renders RegionsCollection, RegionOverview, RegionMaterialOverrides (with Reset to Inherited & Ku2), and RegionMesh with history", async () => {
