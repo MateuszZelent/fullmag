@@ -636,7 +636,7 @@ async fn submit_live_command_with_optional_transition<'a>(
         crate::router_v2::handlers::simulation::commands::complete_accepted_compute_preparation_in_snapshot(
             &mut next,
             &command_for_admission.command_id,
-            crate::session::unix_time_millis_now(),
+            u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX),
         );
         *snapshot = next;
         Ok(Some((AcceptedLiveExecution {

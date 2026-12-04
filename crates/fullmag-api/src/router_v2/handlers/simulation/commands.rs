@@ -319,10 +319,11 @@ async fn submit_new_structured_command(
             .await;
         }
         if crate::live_accepted_execution::docker_api_only_runtime() && command.kind == "stop" {
-            if has_active_unbound_accepted_compute(
-                &state.current_command_ledger.lock().await,
-                None,
-            ) {
+            let compute_preparation_in_progress = {
+                let ledger = state.current_command_ledger.lock().await;
+                has_active_unbound_accepted_compute(&*ledger, None)
+            };
+            if compute_preparation_in_progress {
                 return Err(ApiError::conflict_with_code(
                     "accepted_compute_preparation_not_cancellable",
                     "Accepted Compute preparation cannot be cancelled while its blocking scene export is running. Stop becomes available only after the RunIntent has been published.",
@@ -398,7 +399,7 @@ async fn submit_new_structured_command(
                     transition_guard,
                 )
                 .await?;
-            if let Some((accepted, _admission_snapshot)) = accepted_result {
+            if let Some((accepted, admission_snapshot)) = accepted_result {
                 command.execution_binding = Some(CommandExecutionBinding {
                     requested_target: command.target.take(),
                     run_id: accepted.run_id.clone(),
@@ -1593,6 +1594,8 @@ pub(crate) fn complete_accepted_compute_preparation_in_snapshot(
     command_id: &str,
     completed_at_unix_ms: u64,
 ) -> bool {
+    use crate::types::SimulationPreparationLogEntrySnapshot;
+
     let Some(preparation) = snapshot.simulation_preparation.as_mut() else {
         return false;
     };
@@ -1715,7 +1718,7 @@ pub(crate) async fn fail_accepted_compute_preparation_under_transition(
         let failed = accepted_compute_preparation_failure(
             &preparation,
             error,
-            crate::session::unix_time_millis_now(),
+            u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX),
         );
         if crate::session::apply_current_live_snapshot(
             snapshot,
@@ -1934,7 +1937,8 @@ pub(crate) async fn reserve_accepted_compute_preparation_under_transition(
         );
     }
 
-    let started_at_unix_ms = crate::session::unix_time_millis_now();
+    let started_at_unix_ms =
+        u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX);
     let realtime_snapshot = async {
         let mut current = state.current_live_state.write().await;
         match current.as_mut() {
