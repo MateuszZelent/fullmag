@@ -3000,7 +3000,17 @@ fn validate_and_check_mixed_v3_runtime_scope(
             fullmag_ir::EnergyTermIR::Zeeman { .. }
             | fullmag_ir::EnergyTermIR::InterfacialDmi { .. }
             | fullmag_ir::EnergyTermIR::BulkDmi { .. }
-            | fullmag_ir::EnergyTermIR::RotatedInterfacialDmi { .. } => {}
+            | fullmag_ir::EnergyTermIR::RotatedInterfacialDmi { .. }
+            | fullmag_ir::EnergyTermIR::OerstedCylinder { .. } => {}
+            fullmag_ir::EnergyTermIR::OerstedField {
+                model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
+                ..
+            } if fem_plan.is_some_and(|fem| {
+                fem.mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .is_some_and(|t| t.oersted.enabled)
+            }) => {}
             _ => energy_supported = false,
         }
     }

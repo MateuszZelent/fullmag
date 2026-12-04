@@ -18,14 +18,14 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "ExternalCircuit native stage-coupled DAE and simultaneous pillar-Oersted plus SolvedAntennaDrive superposition are planned_contract (Milestone 2 target); AntennaFieldSolve exists separately as semantic_only and plan_fem restricts OerstedCylinder XOR OerstedField."
+      "status": "implemented_partial",
+      "reason": "M2.2d-1 FEM CPU FP64 TimeEvolution stage-coupled ExternalCircuit DAE (FourTerminal, TwoTerminalWithFieldLine, SeriesRectenna), broken-H1 tangent conductance, dynamic 3D pillar + AnalyticStrip Oersted superposition, RF lock-in observables, scalars.csv electrical columns, and mtj/electrical_final.v1.json are implemented and verified against FDM M1.2 CPU; SolvedAntennaDrive basis, split-interface demag, FEM sweeps (M2.2d-2), and conservative Relaxation remain fail-closed."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "unsupported",
-      "reason": "ExternalCircuit native CUDA stage-coupled DAE, FEM GPU transport, and GPU Oersted/antenna superposition are planned_contract (Milestone 2 target)."
+      "reason": "ExternalCircuit native CUDA stage-coupled DAE, FEM GPU transport, and GPU Oersted/antenna superposition remain planned_contract (Milestone 2.2e target; forced GPU fails closed without CPU fallback)."
     }
   ],
   "equations": [
@@ -37,27 +37,27 @@
     {
       "id": "eq-1030-junction-kcl",
       "symbols": ["C_p", "V_junc", "t", "G_MTJ", "m", "R_p", "I_tot"],
-      "sources": ["plan-circuit-dae", "src-equipotential-terminal"]
+      "sources": ["plan-circuit-dae", "src-equipotential-terminal", "fem-cpu-circuit-bridge"]
     },
     {
       "id": "eq-1030-series-kvl",
       "symbols": ["V_node", "V_junc", "R_s", "I_tot", "L_FL", "t"],
-      "sources": ["plan-circuit-dae", "src-voltage-electrode"]
+      "sources": ["plan-circuit-dae", "src-voltage-electrode", "fem-cpu-circuit-bridge"]
     },
     {
       "id": "eq-1030-bias-tee-dae",
       "symbols": ["I_tot", "I_dc", "I_rf", "v_s", "Z_0", "V_C", "V_node", "C_tee", "L_tee", "V_dc_port", "t"],
-      "sources": ["plan-circuit-dae"]
+      "sources": ["plan-circuit-dae", "fem-cpu-circuit-bridge"]
     },
     {
       "id": "eq-1030-dc-port-source",
       "symbols": ["V_dc_port", "R_load", "I_bias", "I_dc", "V_bias", "t"],
-      "sources": ["plan-circuit-dae"]
+      "sources": ["plan-circuit-dae", "fem-cpu-circuit-bridge"]
     },
     {
       "id": "eq-1030-ideal-bias-tee",
       "symbols": ["I_rf", "T", "V_C", "V_node", "V_DC", "I_dc", "I_bias", "R_load", "V_bias"],
-      "sources": ["plan-circuit-dae"]
+      "sources": ["plan-circuit-dae", "fem-cpu-circuit-bridge"]
     },
     {
       "id": "eq-1030-small-signal-impedance",
@@ -77,17 +77,17 @@
     {
       "id": "eq-1030-oersted-superposition",
       "symbols": ["H_oe_tot", "H_oe_pillar", "I_FL", "h_FL", "I_FL_ext", "I_tot", "r", "t"],
-      "sources": ["plan-rectenna-oersted", "src-solved-antenna-drive", "src-stage-oersted", "src-rt0-projection"]
+      "sources": ["plan-rectenna-oersted", "src-solved-antenna-drive", "src-stage-oersted", "src-rt0-projection", "fem-cpu-pillar-oersted", "runner-fem-circuit-config"]
     },
     {
       "id": "eq-1030-field-line-strip",
       "symbols": ["h_FL_y", "H_FL_y", "I_FL", "w", "h", "B_FL_y", "mu_0"],
-      "sources": ["plan-rectenna-oersted", "src-microstrip-antenna", "src-antenna-stage"]
+      "sources": ["plan-rectenna-oersted", "src-microstrip-antenna", "src-antenna-stage", "runner-fem-circuit-config"]
     },
     {
       "id": "eq-1030-stage-implicit-update",
       "symbols": ["M_ckt", "y_state", "delta_t_s", "F_ckt", "m", "t_n", "t_ns"],
-      "sources": ["plan-circuit-stage-step", "src-oersted-cylinder"]
+      "sources": ["plan-circuit-stage-step", "src-oersted-cylinder", "fem-cpu-circuit-bridge", "fem-cpu-configure-circuit-api", "fem-cpu-query-electrical-api", "fem-sys-circuit-config", "test-fem-m22d1-parity"]
     }
   ],
   "symbols": [
@@ -353,6 +353,55 @@
       "symbol": "solve_weighted_rt0_projection",
       "responsibility": "Conservative divergence-free H(div) current reconstruction for Oersted.",
       "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fem-cpu-circuit-bridge",
+      "path": "backends/fem/cpu/mfem/transport/mtj_circuit_bridge.cpp",
+      "symbol": "MtjCircuitBridge::solve_stage",
+      "responsibility": "FEM CPU implicit trapezoidal/BDF1 stage-coupled circuit DAE bridge.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-configure-circuit-api",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp",
+      "symbol": "fullmag_fem_mtj_configure_circuit_v1",
+      "responsibility": "C ABI entrypoint configuring FEM CPU ExternalCircuit DAE and dynamic Oersted superposition.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-query-electrical-api",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp",
+      "symbol": "fullmag_fem_mtj_query_electrical_observables_v1",
+      "responsibility": "C ABI query for FEM CPU circuit stage state, electrical scalars, and spin-diode lock-in.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-pillar-oersted",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin.cpp",
+      "symbol": "compute_pillar_oersted",
+      "responsibility": "3D Biot-Savart pillar Oersted evaluation with optional semi-infinite z lead closure.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-sys-circuit-config",
+      "path": "crates/fullmag-fem-sys/src/mtj_transport.rs",
+      "symbol": "fullmag_fem_mtj_circuit_config_v1",
+      "responsibility": "C ABI FFI layout for FEM MTJ external circuit and Oersted configuration.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "runner-fem-circuit-config",
+      "path": "crates/fullmag-runner/src/native_fem/mtj_transport.rs",
+      "symbol": "configure_from_plan",
+      "responsibility": "FEM runner lowering for ExternalCircuit, AnalyticStrip field line, and dynamic Oersted.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22d1-parity",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2d_fem_circuit_oersted.rs",
+      "symbol": "fem_m22d1_external_circuit_topologies_match_fdm_m12_cpu_parity",
+      "responsibility": "FEM CPU vs FDM M1.2 CPU parity gate across 4T, 2T+FL, and SeriesRectenna topologies.",
+      "evidence_status": "contract_test"
     },
     {
       "id": "plan-rf-matching",

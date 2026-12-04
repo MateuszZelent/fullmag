@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1) and M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, and FEM vs FDM parity gates) are implemented and verified. ExternalCircuit DAE (M2.3), dynamic pillar Oersted, Tier-2 drift-diffusion, and FEM GPU remain fail-closed."
+      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1), M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, FEM vs FDM parity gates), and M2.2d-1 stage-coupled ExternalCircuit DAE (exact broken-H1 tangent conductance, MtjCircuitBridge, dynamic 3D pillar Biot-Savart + AnalyticStrip Oersted superposition, electrical/spin-diode observables, and mtj/electrical_final.v1.json) are implemented and verified. Split-interface demag & FEM sweeps (M2.2d-2), SolvedAntennaDrive field-line basis, Tier-2 drift-diffusion, and FEM GPU (M2.2e) remain fail-closed."
     },
     {
       "solver": "FEM",
@@ -226,7 +226,35 @@
       "id": "runner-fem-tunnel-transport",
       "path": "crates/fullmag-runner/src/native_fem/mtj_transport.rs",
       "symbol": "configure_from_plan",
-      "responsibility": "M2.2c Rust runner lowering for coupled FEM CPU broken-H1 tunnel transport.",
+      "responsibility": "M2.2c/M2.2d-1 Rust runner lowering for coupled FEM CPU broken-H1 tunnel transport, ExternalCircuit, and Oersted.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-configure-circuit-api",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp",
+      "symbol": "fullmag_fem_mtj_configure_circuit_v1",
+      "responsibility": "M2.2d-1 C ABI configuration for FEM CPU ExternalCircuit DAE and dynamic Oersted.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-circuit-bridge",
+      "path": "backends/fem/cpu/mfem/transport/mtj_circuit_bridge.cpp",
+      "symbol": "MtjCircuitBridge::solve_stage",
+      "responsibility": "M2.2d-1 FEM CPU implicit trapezoidal/BDF1 stage-coupled circuit DAE bridge.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-cpu-pillar-oersted",
+      "path": "backends/fem/cpu/mfem/transport/tunnel_barrier_robin.cpp",
+      "symbol": "compute_pillar_oersted",
+      "responsibility": "M2.2d-1 3D Biot-Savart pillar Oersted evaluation with semi-infinite lead closure.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22d1-oersted",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2d_fem_circuit_oersted.rs",
+      "symbol": "fem_m22d1_pillar_oersted_is_nonvariational_and_reverses_with_polarity",
+      "responsibility": "M2.2d-1 non-variational energy invariance and polarity-reversal gate for FEM pillar Oersted.",
       "evidence_status": "contract_test"
     },
     {
@@ -290,7 +318,7 @@
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "contract-m2-2c-interface-stt"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "fem-cpu-configure-circuit-api", "fem-cpu-circuit-bridge", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
@@ -300,7 +328,7 @@
     {
       "id": "eq-1020-dynamic-oersted",
       "symbols": ["H_oe", "J_c", "Omega_c", "dSdV", "V_bd", "Gamma_mgo", "dPhi"],
-      "sources": ["fem-cpu-rt0-oersted", "contract-pillar-oersted"]
+      "sources": ["fem-cpu-rt0-oersted", "fem-cpu-pillar-oersted", "test-fem-m22d1-oersted", "contract-pillar-oersted"]
     }
   ],
   "public_api": {
