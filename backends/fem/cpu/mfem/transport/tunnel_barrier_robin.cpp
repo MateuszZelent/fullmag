@@ -165,7 +165,8 @@ void assemble_robin_terms(
                     (mm[0] * mp[0] + mm[1] * mp[1] + mm[2] * mp[2]) / (norm_m * norm_p);
             }
 
-            const double delta_phi = (phi_or_null != nullptr) ? (phi_p - phi_m) : 0.0;
+            // Canonical potential drop across the barrier: dPhi = Phi^- - Phi^+.
+            const double delta_phi = (phi_or_null != nullptr) ? (phi_m - phi_p) : 0.0;
             const BdrConductanceEval bdr = eval_bdr_conductance(
                 barrier.g_p_s_per_m2,
                 barrier.g_ap_s_per_m2,
@@ -178,8 +179,8 @@ void assemble_robin_terms(
                 delta_phi);
 
             if (phi_or_null != nullptr) {
-                // Physical sign: current flows minus -> plus when Phi^- > Phi^+ (-delta_phi > 0).
-                integrals.current_a += wq_area * bdr.g_chord * (-delta_phi);
+                // Physical sign: current flows minus -> plus when delta_phi = Phi^- - Phi^+ > 0.
+                integrals.current_a += wq_area * bdr.g_chord * delta_phi;
                 weighted_delta_phi_sum += wq_area * delta_phi;
                 integrals.max_abs_delta_phi_v =
                     std::max(integrals.max_abs_delta_phi_v, std::abs(delta_phi));
@@ -188,8 +189,8 @@ void assemble_robin_terms(
             if (residual_out != nullptr && phi_or_null != nullptr) {
                 const double flux_wq = wq_area * bdr.g_chord * delta_phi;
                 for (size_t a = 0u; a < 3u; ++a) {
-                    (*residual_out)[static_cast<int>(m_tri[a])] -= flux_wq * lam[a];
-                    (*residual_out)[static_cast<int>(p_tri[a])] += flux_wq * lam[a];
+                    (*residual_out)[static_cast<int>(m_tri[a])] += flux_wq * lam[a];
+                    (*residual_out)[static_cast<int>(p_tri[a])] -= flux_wq * lam[a];
                 }
             }
 

@@ -238,7 +238,7 @@ fn eval_bdr_chord_ref(
 }
 
 fn bisection_1d_bdr(
-    v_plus_minus_minus: f64,
+    v_minus_minus_plus: f64,
     r_series: f64,
     area: f64,
     g_p: f64,
@@ -253,10 +253,10 @@ fn bisection_1d_bdr(
     let res = |dphi: f64| -> f64 {
         let g = eval_bdr_chord_ref(g_p, g_ap, v_half, c1_p, c2_p, c1_ap, c2_ap, cos_theta, dphi);
         let cur = area * g * dphi;
-        cur * r_series + dphi - v_plus_minus_minus
+        cur * r_series + dphi - v_minus_minus_plus
     };
-    let mut lo = v_plus_minus_minus.min(0.0) - 0.1;
-    let mut hi = v_plus_minus_minus.max(0.0) + 0.1;
+    let mut lo = v_minus_minus_plus.min(0.0) - 0.1;
+    let mut hi = v_minus_minus_plus.max(0.0) + 0.1;
     assert!(res(lo) < 0.0 && res(hi) > 0.0);
     for _ in 0..120 {
         let mid = 0.5 * (lo + hi);
@@ -336,33 +336,34 @@ fn mtj_m2_2a_rust_nonlinear_bdr_and_v_half_matches_bisection() {
     let node_m = uniform_angle_node_m(theta);
     let r_series = f.l1 / (f.sigma1 * f.area) + f.l2 / (f.sigma2 * f.area);
 
-    let v_minus = 0.0;
-    let v_plus = 0.48;
-    let res = solve_fem_mtj_tunnel_transport_cpu(&f.mesh, &transport, &node_m, v_minus, v_plus)
-        .expect("nonlinear BDR CPU Robin oracle solve should succeed");
-    assert!(res.converged);
-    assert!(res.newton_iterations >= 1);
-    assert!(res.flux_balance_rel_error <= 1.0e-9);
+    for (v_minus, v_plus) in [(0.0, 0.48), (0.48, 0.0)] {
+        let res =
+            solve_fem_mtj_tunnel_transport_cpu(&f.mesh, &transport, &node_m, v_minus, v_plus)
+                .expect("nonlinear BDR CPU Robin oracle solve should succeed");
+        assert!(res.converged);
+        assert!(res.newton_iterations >= 1);
+        assert!(res.flux_balance_rel_error <= 1.0e-9);
 
-    let dphi_ref = bisection_1d_bdr(
-        v_plus - v_minus,
-        r_series,
-        f.area,
-        g_p,
-        g_ap,
-        v_half,
-        c1_p,
-        c2_p,
-        c1_ap,
-        c2_ap,
-        cos_theta,
-    );
-    let g_ref = eval_bdr_chord_ref(
-        g_p, g_ap, v_half, c1_p, c2_p, c1_ap, c2_ap, cos_theta, dphi_ref,
-    );
-    let current_ref = -f.area * g_ref * dphi_ref;
-    assert_rel_near(res.mean_delta_phi_v, dphi_ref, 1.0e-8, "nonlinear BDR dPhi");
-    assert_rel_near(res.current_a, current_ref, 1.0e-8, "nonlinear BDR current");
+        let dphi_ref = bisection_1d_bdr(
+            v_minus - v_plus,
+            r_series,
+            f.area,
+            g_p,
+            g_ap,
+            v_half,
+            c1_p,
+            c2_p,
+            c1_ap,
+            c2_ap,
+            cos_theta,
+        );
+        let g_ref = eval_bdr_chord_ref(
+            g_p, g_ap, v_half, c1_p, c2_p, c1_ap, c2_ap, cos_theta, dphi_ref,
+        );
+        let current_ref = f.area * g_ref * dphi_ref;
+        assert_rel_near(res.mean_delta_phi_v, dphi_ref, 1.0e-8, "nonlinear BDR dPhi");
+        assert_rel_near(res.current_a, current_ref, 1.0e-8, "nonlinear BDR current");
+    }
 }
 
 #[test]

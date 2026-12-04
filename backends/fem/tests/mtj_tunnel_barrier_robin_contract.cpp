@@ -308,7 +308,7 @@ void run_solve(
 }
 
 double solve_1d_bisection_delta_phi(
-    double v_applied_plus_minus_minus,
+    double v_applied_minus_minus_plus,
     double r_series,
     double area,
     const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
@@ -326,10 +326,10 @@ double solve_1d_bisection_delta_phi(
             cos_theta,
             dphi);
         const double current = area * ev.g_chord * dphi;
-        return current * r_series + dphi - v_applied_plus_minus_minus;
+        return current * r_series + dphi - v_applied_minus_minus_plus;
     };
-    double lo = std::min(0.0, v_applied_plus_minus_minus) - 0.1;
-    double hi = std::max(0.0, v_applied_plus_minus_minus) + 0.1;
+    double lo = std::min(0.0, v_applied_minus_minus_plus) - 0.1;
+    double hi = std::max(0.0, v_applied_minus_minus_plus) + 0.1;
     check(residual(lo) < 0.0 && residual(hi) > 0.0, "bisection bracket failed");
     for (int iter = 0; iter < 120; ++iter) {
         const double mid = 0.5 * (lo + hi);
@@ -407,33 +407,35 @@ void test_nonlinear_bdr_and_v_half_vs_bisection()
             fullmag_fem_tunnel_robin_result_v1 res{};
             run_solve(f, b_bdr, vm, vp, phi, res);
 
-            const double dphi_ref = solve_1d_bisection_delta_phi(vp - vm, r_series, f.area, b_bdr, 1.0);
+            const double dphi_ref = solve_1d_bisection_delta_phi(vm - vp, r_series, f.area, b_bdr, 1.0);
             const auto ev = fullmag::fem::transport::eval_bdr_conductance(
                 g_p, g_ap, 0.0, 0.40, 1.20, 0.25, 0.80, 1.0, dphi_ref);
-            const double cur_ref = -f.area * ev.g_chord * dphi_ref; // int g*(Phi- - Phi+)
+            const double cur_ref = f.area * ev.g_chord * dphi_ref; // int g*(Phi- - Phi+)
             check_near_rel(res.mean_delta_phi_v, dphi_ref, 1.0e-8, 1.0e-15, "nonlinear BDR dphi");
             check_near_rel(res.current_a, cur_ref, 1.0e-8, 1.0e-20, "nonlinear BDR current");
             check(res.newton_iterations >= 1u, "nonlinear BDR should execute Newton iterations");
         }
     }
 
-    // Case 2: Lorentzian v_half > 0 + polynomial BDR at 60 deg.
+    // Case 2: Lorentzian v_half > 0 + polynomial BDR at 60 deg, both polarities.
     {
         const double theta = 3.14159265358979323846 / 3.0;
         const double cos_theta = std::cos(theta);
         set_uniform_angle_magnetization(f, theta);
         const auto b_vh = make_barrier_desc(g_p, g_ap, 0.35, 0.20, 0.90, 0.10, 0.50);
 
-        std::vector<double> phi;
-        fullmag_fem_tunnel_robin_result_v1 res{};
-        run_solve(f, b_vh, 0.0, 0.50, phi, res);
+        for (const auto &[vm, vp] : std::array<std::pair<double, double>, 2>{{{0.0, 0.50}, {0.50, 0.0}}}) {
+            std::vector<double> phi;
+            fullmag_fem_tunnel_robin_result_v1 res{};
+            run_solve(f, b_vh, vm, vp, phi, res);
 
-        const double dphi_ref = solve_1d_bisection_delta_phi(0.50, r_series, f.area, b_vh, cos_theta);
-        const auto ev = fullmag::fem::transport::eval_bdr_conductance(
-            g_p, g_ap, 0.35, 0.20, 0.90, 0.10, 0.50, cos_theta, dphi_ref);
-        const double cur_ref = -f.area * ev.g_chord * dphi_ref;
-        check_near_rel(res.mean_delta_phi_v, dphi_ref, 1.0e-8, 1.0e-15, "v_half BDR dphi");
-        check_near_rel(res.current_a, cur_ref, 1.0e-8, 1.0e-20, "v_half BDR current");
+            const double dphi_ref = solve_1d_bisection_delta_phi(vm - vp, r_series, f.area, b_vh, cos_theta);
+            const auto ev = fullmag::fem::transport::eval_bdr_conductance(
+                g_p, g_ap, 0.35, 0.20, 0.90, 0.10, 0.50, cos_theta, dphi_ref);
+            const double cur_ref = f.area * ev.g_chord * dphi_ref;
+            check_near_rel(res.mean_delta_phi_v, dphi_ref, 1.0e-8, 1.0e-15, "v_half BDR dphi");
+            check_near_rel(res.current_a, cur_ref, 1.0e-8, 1.0e-20, "v_half BDR current");
+        }
     }
 }
 

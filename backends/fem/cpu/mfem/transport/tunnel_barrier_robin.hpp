@@ -29,7 +29,7 @@ struct TunnelBarrierRobinSolution {
  * (`fem_charge_tunnel_broken_h1_robin.v1` / `fem_charge_tunnel_robin_hypre_cpu_v1`).
  *
  * Solves -div(sigma grad Phi) = 0 on split subdomain-P1 H1 space with nonlinear
- * Brinkman-Dynes-Rowell tunnel jump J = g(theta, dPhi) * dPhi (dPhi = Phi+ - Phi-)
+ * Brinkman-Dynes-Rowell tunnel jump J = g(theta, dPhi) * dPhi (dPhi = Phi- - Phi+)
  * on coincident paired facets via Picard SPD initialization and damped Newton-Raphson
  * using hypre PCG + BoomerAMG without CPU/PETSc/serial fallback.
  */

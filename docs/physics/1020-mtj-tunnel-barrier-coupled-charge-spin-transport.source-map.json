@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "unsupported",
-      "reason": "Public coupled BrokenH1Robin LLG/STT execution remains fail-closed (ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) until Milestone 2.2c; SteadyTransportOracle admits TransparentConformingH1 only, while M2.2a specifies the standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1)."
+      "reason": "Public coupled BrokenH1Robin LLG/STT execution remains fail-closed (ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) until Milestone 2.2c runtime integration and parity gates land; SteadyTransportOracle admits TransparentConformingH1 only, while M2.2a specifies the standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1) and M2.2c specifies coupled TunnelBarrierRobinSession, dynamic BarrierVoltageView, and Dunavant-6 / DG0-W_i interface_stt stage transport."
     },
     {
       "solver": "FEM",
@@ -209,6 +209,13 @@
       "evidence_status": "contract_test"
     },
     {
+      "id": "contract-m2-2c-interface-stt",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-m2-2c-interface-stt",
+      "responsibility": "M2.2c coupled FEM CPU broken-H1 Robin stage transport, VCMA view update, and Dunavant-6 / DG0-W_i interface STT specification.",
+      "evidence_status": "planned_contract"
+    },
+    {
       "id": "contract-tier2-dd",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-drift-diffusion-tier2-contract",
@@ -257,12 +264,12 @@
     {
       "id": "eq-1020-interface-flux-llg",
       "symbols": ["test_v", "T_sl", "dSdV", "Gamma_mgo", "gamma_e", "Ms_alpha", "tau_surf", "m_vecs"],
-      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "contract-torkance-stt"]
+      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "contract-torkance-stt", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "contract-m2-2c-interface-stt"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
