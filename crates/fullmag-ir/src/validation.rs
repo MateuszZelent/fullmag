@@ -4591,7 +4591,7 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         .enumerate()
         .map(|(index, bc)| {
             let mut cloned = bc.clone();
-            let mut resolve_surface = |surface: &mut String, pointer: String| {
+            let resolve_surface = |surface: &mut String, pointer: String, errors: &mut Vec<String>| {
                 if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
                     let owner_t = owner_prefix.trim();
                     let face_t = face_suffix.trim();
@@ -4613,7 +4613,7 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                 | crate::ElectricBoundaryConditionIR::Grounded { surface }
                 | crate::ElectricBoundaryConditionIR::OpenCircuit { surface }
                 | crate::ElectricBoundaryConditionIR::FloatingElectrode { surface, .. } => {
-                    resolve_surface(surface, format!("electric_bcs[{index}].surface"));
+                    resolve_surface(surface, format!("electric_bcs[{index}].surface"), errors);
                 }
                 crate::ElectricBoundaryConditionIR::IdtVoltageDrive {
                     object_id,
@@ -4631,7 +4631,7 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                         }
                         Err(_) => {}
                     }
-                    resolve_surface(surface, format!("electric_bcs[{index}].surface"));
+                    resolve_surface(surface, format!("electric_bcs[{index}].surface"), errors);
                 }
             }
             cloned
