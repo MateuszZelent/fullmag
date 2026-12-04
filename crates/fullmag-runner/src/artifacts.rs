@@ -13111,6 +13111,7 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14034,6 +14035,7 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14949,6 +14951,9 @@ mod tests {
                         b2: 0.696e6,
                     }),
                     include_lattice_rotation: false,
+                    include_shape_rotation: false,
+                    shape_normal: [0.0, 0.0, 1.0],
+                    include_barnett_gyromagnetic: false,
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
@@ -14974,6 +14979,9 @@ mod tests {
                     nu_eff: 0.287,
                     magnetostriction_law: None,
                     include_lattice_rotation: false,
+                    include_shape_rotation: false,
+                    shape_normal: [0.0, 0.0, 1.0],
+                    include_barnett_gyromagnetic: false,
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
@@ -14985,6 +14993,8 @@ mod tests {
             resolved_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::Auto,
             use_mitc6_ans_eas: false,
             use_b_bar_sri: false,
+            use_taylor_hood_p2_p1: false,
+            displacement_order: 1,
             exclude_air_elements: true,
             free_component_count: 1,
             expected_rbm_nullspace_dim: 3,

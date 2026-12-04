@@ -76,6 +76,19 @@
         "source-fem-harmonic-stress",
         "source-py-fd-stage"
       ]
+    },
+    {
+      "id": "eq-mp-barnett-shape-blocks",
+      "symbols": ["L_B_mp", "D_rot_mp", "D_qu_barnett", "K_uu_shape_mp"],
+      "sources": [
+        "source-fem-mp-pencil-3d",
+        "source-fem-mp-gpu-cudss",
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-harmonic-balance-3d",
+        "source-fdm-spectral-gpu",
+        "source-g9-spectral-barnett",
+        "source-g10-spectral-shape"
+      ]
     }
   ],
   "symbols": [
@@ -90,7 +103,10 @@
     {"id": "df_mp", "latex": "$\\Delta f_{\\text{mp}}$", "meaning": "magnon–polaron anticrossing frequency gap", "si_unit": "$\\mathrm{Hz}$"},
     {"id": "chi_ph", "latex": "$\\chi_{\\text{ph}}^{(n)}$", "meaning": "dimensionless phonon participation hybridization index", "si_unit": "$1$"},
     {"id": "M_track", "latex": "$\\mathcal{M}_{\\text{track}}$", "meaning": "dimensionally uniform branch-tracking energy metric", "si_unit": "$\\mathrm{J}$"},
-    {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
+    {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"},
+    {"id": "D_rot_mp", "latex": "$\\mathcal{D}^{\\text{rot}}$", "meaning": "Hermitian PSD Barnett/EdH rotational Gilbert damping block", "si_unit": "$\\mathrm{J\\,s}, \\mathrm{N\\,s}, \\mathrm{N\\,s\\,m^{-1}}$"},
+    {"id": "D_qu_barnett", "latex": "$D_{qu}^{\\text{Barnett}}$", "meaning": "Barnett/EdH spin-lattice dissipative cross-coupling block", "si_unit": "$\\mathrm{N\\,s}$"},
+    {"id": "K_uu_shape_mp", "latex": "$K_{uu}^{\\text{shape}}$", "meaning": "conservative Nanson shape-rotation mechanical stiffness block", "si_unit": "$\\mathrm{N\\,m^{-1}}$"}
   ],
   "sources": [
     {
@@ -242,6 +258,18 @@
       "path": "crates/fullmag-runner/src/fdm/spectral.rs",
       "symbol": "execute_fdm_coupled_eigen",
       "responsibility": "Production FDM CPU/GPU runner wiring for FdmEigenPlanIR and FdmFrequencyResponsePlanIR (routing via fullmag_fdm_solve_floquet_1d_ext_v1 and fullmag_fdm_solve_harmonic_balance_3d_v1; frozen v1 stub fullmag_fdm_solve_floquet_1d_v1 returns UNSUPPORTED), canonical Voigt b_iso, strict EquilibriumMechanicalStateIR & fail-closed validation, m_complex extraction on fdm_base.grid, and absorbed_power_density in W/m^3."
+    },
+    {
+      "id": "source-g9-spectral-barnett",
+      "path": "examples/validation/magnetoelastic_g9_barnett_edh.py",
+      "symbol": "run_g9",
+      "responsibility": "Gate G9c frequency-domain Barnett/EdH cross-susceptibility and 1D-z Floquet rotational damping validation."
+    },
+    {
+      "id": "source-g10-spectral-shape",
+      "path": "examples/validation/magnetoelastic_g10_shape_rotation.py",
+      "symbol": "run_g10",
+      "responsibility": "Gate G10b/G10c Nanson shape-rotation spectral Goldstone cancellation and Xu et al. chiral SAW nonreciprocity validation."
     }
   ],
   "public_api": {

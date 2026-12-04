@@ -640,6 +640,24 @@ bool compute_rhs_into(
             ctx.enable_exchange ? 1 : 0);
     }
 
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (!elastodynamics::elasto_add_barnett_torque_multilayer_fp64(ctx, stage, stream)) {
+            context_end_compute_stream_work(ctx, operation);
+            return false;
+        }
+        if (ctx.elasto_ws != nullptr && ctx.elasto_ws->has_any_barnett &&
+            ctx.elasto_ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
+            ctx.elasto_ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED &&
+            ctx.elasto_ws->d_cell_dm_dt != nullptr) {
+            if (!elastodynamics::elasto_push_multilayer_field_to_mech(
+                    ctx, stage, ctx.elasto_ws->d_cell_dm_dt, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+            ctx.elasto_ws->has_dm_dt = true;
+        }
+    }
+
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         set_cuda_error(ctx, operation, err);

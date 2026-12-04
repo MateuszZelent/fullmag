@@ -1350,7 +1350,76 @@ class MagnetoelasticCoupling:
     include_rotation: bool = True
     include_shape_rotation: bool = False
     include_barnett_field: bool = False
+    shape_normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
     anisotropy_reference: AnisotropyReference = "stress_free"
+
+    def __init__(
+        self,
+        *,
+        kind: MagnetoelasticKind = "cubic",
+        name: str | None = None,
+        B1: float | None = None,
+        B2: float | None = None,
+        B3: float | None = None,
+        B4: float | None = None,
+        lambda_100: float | None = None,
+        lambda_111: float | None = None,
+        lambda_s: float | None = None,
+        include_rotation: bool = True,
+        include_shape_rotation: bool = False,
+        include_barnett_field: bool | None = None,
+        include_barnett_gyromagnetic: bool | None = None,
+        shape_normal: Sequence[float] = (0.0, 0.0, 1.0),
+        anisotropy_reference: AnisotropyReference = "stress_free",
+    ) -> None:
+        if include_barnett_field is not None and not isinstance(include_barnett_field, bool):
+            raise TypeError("include_barnett_field must be a bool")
+        if include_barnett_gyromagnetic is not None and not isinstance(
+            include_barnett_gyromagnetic, bool
+        ):
+            raise TypeError("include_barnett_gyromagnetic must be a bool")
+        if (
+            include_barnett_field is not None
+            and include_barnett_gyromagnetic is not None
+            and include_barnett_field != include_barnett_gyromagnetic
+        ):
+            raise ValueError(
+                "conflicting include_barnett_field and include_barnett_gyromagnetic; "
+                "specify only one or pass matching boolean values"
+            )
+        resolved_barnett = (
+            include_barnett_field
+            if include_barnett_field is not None
+            else (False if include_barnett_gyromagnetic is None else include_barnett_gyromagnetic)
+        )
+
+        nx, ny, nz = as_vector3(shape_normal, "shape_normal")
+        sn_norm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if not math.isfinite(sn_norm) or sn_norm <= 1.0e-12:
+            raise ValueError(
+                "shape_normal must be a finite 3D vector with Euclidean norm > 1e-12"
+            )
+        resolved_shape_normal = (nx / sn_norm, ny / sn_norm, nz / sn_norm)
+
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "B1", B1)
+        object.__setattr__(self, "B2", B2)
+        object.__setattr__(self, "B3", B3)
+        object.__setattr__(self, "B4", B4)
+        object.__setattr__(self, "lambda_100", lambda_100)
+        object.__setattr__(self, "lambda_111", lambda_111)
+        object.__setattr__(self, "lambda_s", lambda_s)
+        object.__setattr__(self, "include_rotation", include_rotation)
+        object.__setattr__(self, "include_shape_rotation", include_shape_rotation)
+        object.__setattr__(self, "include_barnett_field", resolved_barnett)
+        object.__setattr__(self, "shape_normal", resolved_shape_normal)
+        object.__setattr__(self, "anisotropy_reference", anisotropy_reference)
+        self.__post_init__()
+
+    @property
+    def include_barnett_gyromagnetic(self) -> bool:
+        return self.include_barnett_field
 
     def __post_init__(self) -> None:
         kind = str(self.kind).strip().lower()
@@ -1543,6 +1612,7 @@ class MagnetoelasticCoupling:
             "law": self.resolve_law_ir(elasticity, default_name=f"{oid}_mel"),
             "include_lattice_rotation": self.include_rotation,
             "include_shape_rotation": self.include_shape_rotation,
+            "shape_normal": list(self.shape_normal),
             "include_barnett_gyromagnetic": self.include_barnett_field,
             "anisotropy_reference": self.anisotropy_reference,
         }
@@ -1558,11 +1628,15 @@ class MagnetoelasticCoupling:
             raise ValueError("magnetoelastic_module.law must be an object")
         kind = str(law.get("kind") or "").strip().lower()
         law_name = str(law.get("name") or f"{object_id}_mel")
+        raw_shape_normal = raw.get("shape_normal")
         common: dict[str, object] = {
             "kind": kind,
             "name": law_name,
             "include_rotation": bool(raw.get("include_lattice_rotation", True)),
             "include_shape_rotation": bool(raw.get("include_shape_rotation", False)),
+            "shape_normal": (
+                (0.0, 0.0, 1.0) if raw_shape_normal is None else raw_shape_normal
+            ),
             "include_barnett_field": bool(raw.get("include_barnett_gyromagnetic", False)),
             "anisotropy_reference": str(raw.get("anisotropy_reference", "stress_free")),
         }
@@ -1588,7 +1662,9 @@ class MagnetoelasticCoupling:
         name: str | None = None,
         include_rotation: bool = True,
         include_shape_rotation: bool = False,
-        include_barnett_field: bool = False,
+        include_barnett_field: bool | None = None,
+        include_barnett_gyromagnetic: bool | None = None,
+        shape_normal: Sequence[float] = (0.0, 0.0, 1.0),
         anisotropy_reference: AnisotropyReference = "stress_free",
     ) -> MagnetoelasticCoupling:
         return cls(
@@ -1598,6 +1674,8 @@ class MagnetoelasticCoupling:
             include_rotation=include_rotation,
             include_shape_rotation=include_shape_rotation,
             include_barnett_field=include_barnett_field,
+            include_barnett_gyromagnetic=include_barnett_gyromagnetic,
+            shape_normal=shape_normal,
             anisotropy_reference=anisotropy_reference,
         )
 
@@ -1612,7 +1690,9 @@ class MagnetoelasticCoupling:
         name: str | None = None,
         include_rotation: bool = True,
         include_shape_rotation: bool = False,
-        include_barnett_field: bool = False,
+        include_barnett_field: bool | None = None,
+        include_barnett_gyromagnetic: bool | None = None,
+        shape_normal: Sequence[float] = (0.0, 0.0, 1.0),
         anisotropy_reference: AnisotropyReference = "stress_free",
     ) -> MagnetoelasticCoupling:
         return cls(
@@ -1625,6 +1705,8 @@ class MagnetoelasticCoupling:
             include_rotation=include_rotation,
             include_shape_rotation=include_shape_rotation,
             include_barnett_field=include_barnett_field,
+            include_barnett_gyromagnetic=include_barnett_gyromagnetic,
+            shape_normal=shape_normal,
             anisotropy_reference=anisotropy_reference,
         )
 
@@ -1639,7 +1721,9 @@ class MagnetoelasticCoupling:
         name: str | None = None,
         include_rotation: bool = True,
         include_shape_rotation: bool = False,
-        include_barnett_field: bool = False,
+        include_barnett_field: bool | None = None,
+        include_barnett_gyromagnetic: bool | None = None,
+        shape_normal: Sequence[float] = (0.0, 0.0, 1.0),
         anisotropy_reference: AnisotropyReference = "stress_free",
     ) -> MagnetoelasticCoupling:
         return cls(
@@ -1652,6 +1736,8 @@ class MagnetoelasticCoupling:
             include_rotation=include_rotation,
             include_shape_rotation=include_shape_rotation,
             include_barnett_field=include_barnett_field,
+            include_barnett_gyromagnetic=include_barnett_gyromagnetic,
+            shape_normal=shape_normal,
             anisotropy_reference=anisotropy_reference,
         )
 
@@ -1709,6 +1795,7 @@ class ObjectMagnetoelasticModule:
                 "law": dict(self.resolved_law),
                 "include_lattice_rotation": self.coupling.include_rotation,
                 "include_shape_rotation": self.coupling.include_shape_rotation,
+                "shape_normal": list(self.coupling.shape_normal),
                 "include_barnett_gyromagnetic": self.coupling.include_barnett_field,
                 "anisotropy_reference": self.coupling.anisotropy_reference,
             }
@@ -2861,6 +2948,8 @@ class MagnetoelasticMaterial:
         include_rotation: bool | None = None,
         include_shape_rotation: bool | None = None,
         include_barnett_field: bool | None = None,
+        include_barnett_gyromagnetic: bool | None = None,
+        shape_normal: Sequence[float] | None = None,
     ) -> None:
         from fullmag.model.structure import Material
 
@@ -2913,6 +3002,8 @@ class MagnetoelasticMaterial:
             ("include_rotation", include_rotation),
             ("include_shape_rotation", include_shape_rotation),
             ("include_barnett_field", include_barnett_field),
+            ("include_barnett_gyromagnetic", include_barnett_gyromagnetic),
+            ("shape_normal", shape_normal),
         )
         flat_provided = [k for k, v in flat_items if v is not None]
 
@@ -3044,7 +3135,9 @@ class MagnetoelasticMaterial:
                 lambda_111=lambda_111,
                 include_rotation=True if include_rotation is None else include_rotation,
                 include_shape_rotation=False if include_shape_rotation is None else include_shape_rotation,
-                include_barnett_field=False if include_barnett_field is None else include_barnett_field,
+                include_barnett_field=include_barnett_field,
+                include_barnett_gyromagnetic=include_barnett_gyromagnetic,
+                shape_normal=(0.0, 0.0, 1.0) if shape_normal is None else shape_normal,
                 anisotropy_reference="stress_free" if anisotropy_reference is None else anisotropy_reference,
             )
 

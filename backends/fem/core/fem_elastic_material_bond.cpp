@@ -14,6 +14,7 @@ namespace fullmag::fem {
 namespace {
 
 constexpr double kOneThird = 1.0 / 3.0;
+constexpr double kMu0 = 1.25663706143591729538e-6; // 4*pi*1e-7 H/m
 
 inline Vec3 mat3_vec(const Mat3 &a, const Vec3 &v) noexcept {
     return {
@@ -456,6 +457,16 @@ bool import_elastic_region_material(
         mat.c_l_m_s,
         mat.c_t_m_s);
 
+    mat.has_volumetric_split = compute_volumetric_deviatoric_split(
+        mat.c_lab,
+        mat.mu_eff_pa,
+        mat.lambda_split_pa,
+        mat.c_red_lab);
+    if (!mat.has_volumetric_split) {
+        error = "FEM elastic region failed volumetric-deviatoric split (C_lab must be strictly SPD)";
+        return false;
+    }
+
     mat.b1_j_m3 = desc.b_mel_constants_pa[0];
     mat.b2_j_m3 = desc.b_mel_constants_pa[1];
     mat.b3_j_m3 = desc.b_mel_constants_pa[2];
@@ -793,6 +804,219 @@ MelcherRotationalPointEval evaluate_melcher_rotational_coupling(
             theta_x_hd1m[p] + d3_term[p];
         out.neg_de_rot_dm[p] = -de_dm_p;
     }
+    return out;
+}
+
+bool compute_volumetric_deviatoric_split(
+    const Mat6 &c_lab,
+    double mu_eff_pa,
+    double &out_lambda_split_pa,
+    Mat6 &out_c_red_lab)
+{
+    out_lambda_split_pa = 0.0;
+    out_c_red_lab = {};
+    Mat6 c_inv{};
+    if (!invert_symmetric_6x6(c_lab, c_inv)) {
+        return false;
+    }
+    double m_tr_c_inv_m_tr = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            m_tr_c_inv_m_tr += c_inv[i][j];
+        }
+    }
+    if (!std::isfinite(m_tr_c_inv_m_tr) || !(m_tr_c_inv_m_tr > 0.0)) {
+        return false;
+    }
+    const double kappa_reuss = 1.0 / m_tr_c_inv_m_tr;
+    if (!std::isfinite(kappa_reuss) || !(kappa_reuss > 0.0)) {
+        return false;
+    }
+
+    auto subtract_bulk = [&](double lam) -> Mat6 {
+        Mat6 c_red = c_lab;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                c_red[i][j] -= lam;
+            }
+        }
+        return c_red;
+    };
+
+    auto min_eig_phys = [&](const Mat6 &m) -> double {
+        std::array<double, 6> evals{};
+        Mat6 evecs{};
+        const double scale = symmetric_eigen_6x6(m, evals, evecs);
+        double emin = evals[0];
+        for (int i = 1; i < 6; ++i) {
+            emin = std::min(emin, evals[i]);
+        }
+        return scale * emin;
+    };
+
+    const double lam_cand = kappa_reuss - (2.0 / 3.0) * mu_eff_pa;
+    double lam_split = 0.5 * kappa_reuss;
+    if (lam_cand > 0.0) {
+        const Mat6 cand_red = subtract_bulk(lam_cand);
+        if (min_eig_phys(cand_red) >= 0.05 * mu_eff_pa) {
+            lam_split = lam_cand;
+        }
+    }
+
+    const Mat6 c_red = subtract_bulk(lam_split);
+    if (!(min_eig_phys(c_red) > 0.0)) {
+        return false;
+    }
+    out_lambda_split_pa = lam_split;
+    out_c_red_lab = c_red;
+    return true;
+}
+
+ShapeRotationPointEval evaluate_shape_rotation_coupling(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Mat3 &disp_grad_lab)
+{
+    ShapeRotationPointEval out{};
+    if (!mat.is_ferromagnet || !mat.include_shape_rotation || !(mat.ms_a_m > 0.0)) {
+        return out;
+    }
+
+    const Vec3 &n0 = mat.shape_normal_lab;
+    const double e_d = kMu0 * mat.ms_a_m * mat.ms_a_m;
+
+    // g_n = G^T * n0  => g_n[j] = sum_i G[i][j] * n0[i]
+    const Vec3 g_n{
+        disp_grad_lab[0][0] * n0[0] + disp_grad_lab[1][0] * n0[1] + disp_grad_lab[2][0] * n0[2],
+        disp_grad_lab[0][1] * n0[0] + disp_grad_lab[1][1] * n0[1] + disp_grad_lab[2][1] * n0[2],
+        disp_grad_lab[0][2] * n0[0] + disp_grad_lab[1][2] * n0[1] + disp_grad_lab[2][2] * n0[2],
+    };
+    const double gn_dot_n0 = dot3(g_n, n0);
+    // s = -P_perp (G^T n0) = -(g_n - (g_n . n0) n0)
+    const Vec3 s{
+        -(g_n[0] - gn_dot_n0 * n0[0]),
+        -(g_n[1] - gn_dot_n0 * n0[1]),
+        -(g_n[2] - gn_dot_n0 * n0[2]),
+    };
+
+    const double m_n = dot3(m_lab, n0);
+    const Vec3 m_perp{
+        m_lab[0] - m_n * n0[0],
+        m_lab[1] - m_n * n0[1],
+        m_lab[2] - m_n * n0[2],
+    };
+    const double m_s = dot3(m_lab, s);
+    const double s2 = dot3(s, s);
+
+    // Energy density consistently truncated to O(||s||^2):
+    //   e_shape^def = mu0*Ms^2 * [ m_n*(m.s) + 0.5*((m.s)^2 - m_n^2 * ||s||^2) ]
+    out.energy_density_j_m3 = e_d * (m_n * m_s + 0.5 * (m_s * m_s - m_n * m_n * s2));
+
+    // Exact negative derivative -d(e_shape^def)/dm:
+    //   -mu0*Ms^2 * [ (m.s - m_n*||s||^2) n0 + (m_n + m.s) s ]
+    const double c_n0 = m_s - m_n * s2;
+    const double c_s = m_n + m_s;
+    for (int i = 0; i < 3; ++i) {
+        out.neg_de_shape_dm[i] = -e_d * (c_n0 * n0[i] + c_s * s[i]);
+    }
+
+    // Conjugate tilt traction p_shape = d(e_shape^def)/ds = mu0*Ms^2 * [(m_n + m.s) m_perp - m_n^2 s]
+    // First-order (s = 0) traction p_shape^(1) = mu0*Ms^2 * m_n * m_perp
+    Vec3 p_shape{};
+    Vec3 p_shape_first{};
+    for (int j = 0; j < 3; ++j) {
+        p_shape_first[j] = e_d * (m_n * m_perp[j]);
+        p_shape[j] = e_d * (c_s * m_perp[j] - (m_n * m_n) * s[j]);
+    }
+
+    // Asymmetric stresses: sigma_ij = -n0_i * p_j
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out.sigma_shape[i][j] = -n0[i] * p_shape[j];
+            out.sigma_shape_first[i][j] = -n0[i] * p_shape_first[j];
+        }
+    }
+    // Symmetric Voigt part [xx, yy, zz, yz, xz, xy] and antisymmetric 3x3 part
+    out.sigma_shape_sym_voigt = {
+        out.sigma_shape[0][0],
+        out.sigma_shape[1][1],
+        out.sigma_shape[2][2],
+        0.5 * (out.sigma_shape[1][2] + out.sigma_shape[2][1]),
+        0.5 * (out.sigma_shape[0][2] + out.sigma_shape[2][0]),
+        0.5 * (out.sigma_shape[0][1] + out.sigma_shape[1][0]),
+    };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out.sigma_shape_rot[i][j] = 0.5 * (out.sigma_shape[i][j] - out.sigma_shape[j][i]);
+        }
+    }
+
+    // Second-order tangent stiffness K_ss^shape(m) = mu0*Ms^2 * (m_perp m_perp^T - m_n^2 P_perp)
+    const double mn2 = m_n * m_n;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const double p_perp_ij = ((i == j) ? 1.0 : 0.0) - n0[i] * n0[j];
+            out.k_ss_shape[i][j] = e_d * (m_perp[i] * m_perp[j] - mn2 * p_perp_ij);
+        }
+    }
+    return out;
+}
+
+Vec3 evaluate_barnett_direct_torque(
+    const Vec3 &m_lab,
+    const Vec3 &omega_lat_rad_s,
+    double alpha_llg) noexcept
+{
+    if (!(alpha_llg > 0.0) || !std::isfinite(alpha_llg)) {
+        return {0.0, 0.0, 0.0};
+    }
+    const double inv_denom = 1.0 / (1.0 + alpha_llg * alpha_llg);
+    const Vec3 m_x_om = cross3(m_lab, omega_lat_rad_s);
+    const Vec3 m_x_m_x_om = cross3(m_lab, m_x_om);
+    const double c1 = alpha_llg * inv_denom;
+    const double c2 = (alpha_llg * alpha_llg) * inv_denom;
+    return {
+        c1 * m_x_m_x_om[0] - c2 * m_x_om[0],
+        c1 * m_x_m_x_om[1] - c2 * m_x_om[1],
+        c1 * m_x_m_x_om[2] - c2 * m_x_om[2],
+    };
+}
+
+BarnettEdhPointEval evaluate_barnett_edh_stress(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Vec3 &dm_dt_lab,
+    const Vec3 &omega_lat_rad_s,
+    double alpha_override) noexcept
+{
+    BarnettEdhPointEval out{};
+    if (!mat.is_ferromagnet || !mat.include_barnett_gyromagnetic ||
+        !(mat.ms_a_m > 0.0) || !(mat.gamma0_m_a_s > 0.0)) {
+        return out;
+    }
+    const double alpha = (alpha_override >= 0.0) ? alpha_override : mat.alpha_llg;
+    if (!(alpha > 0.0) || !std::isfinite(alpha)) {
+        return out;
+    }
+    const double coeff = (alpha * kMu0 * mat.ms_a_m) / mat.gamma0_m_a_s;
+    // m x dm/dt
+    const Vec3 m_x_dmdt = cross3(m_lab, dm_dt_lab);
+    // m x (Omega x m) = Omega * (m.m) - m * (m.Omega) = Omega_perp (exact for |m|=1; use cross3 directly for exactness)
+    const Vec3 om_x_m = cross3(omega_lat_rad_s, m_lab);
+    const Vec3 m_x_om_x_m = cross3(m_lab, om_x_m);
+    for (int k = 0; k < 3; ++k) {
+        out.tau_edh_spin[k] = coeff * m_x_dmdt[k];
+        out.tau_edh_total[k] = coeff * (m_x_dmdt[k] - m_x_om_x_m[k]);
+    }
+    // sigma_EdH_ij = +0.5 * eps_ijk * tau_EdH_k
+    const Vec3 &t = out.tau_edh_total;
+    out.sigma_edh = {{
+        {0.0, +0.5 * t[2], -0.5 * t[1]},
+        {-0.5 * t[2], 0.0, +0.5 * t[0]},
+        {+0.5 * t[1], -0.5 * t[0], 0.0},
+    }};
+    // [yz, xz, xy] = [sigma_12, sigma_02, sigma_01]
+    out.sigma_edh_3 = {out.sigma_edh[1][2], out.sigma_edh[0][2], out.sigma_edh[0][1]};
     return out;
 }
 

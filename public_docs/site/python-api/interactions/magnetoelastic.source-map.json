@@ -1,33 +1,33 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/magnetoelastic.md",
-    "reviewed_revision": "9a857a0afdce4c58b718f64f3a09eea3689b9b6a",
-    "reviewed_at": "2026-12-03"
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Bidirectional quasistatics, elastodynamics, and elastic_only evidence. The G5 FEM spectral probe and G6 FEM GPU inertia test provide separate modal evidence. G6's coupled driven response was measured on FDM."
+      "reason": "Bidirectional quasistatics, elastodynamics, Taylor-Hood P2/P1 (nu_eff >= 0.499), Barnett/EdH, Nanson shape rotation, coupled HBAR FrequencyResponse (PARDISO mtype=13), G5 spectral probe, 4-rank MPI G8, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "Bidirectional quasistatics, elastodynamics, and elastic_only evidence. The G5 FEM spectral probe and G6 FEM GPU inertia test provide separate modal evidence. G6's coupled driven response was measured on FDM."
+      "reason": "Bidirectional quasistatics, elastodynamics, Taylor-Hood P2/P1 cuDSS (nu_eff >= 0.499), Barnett/EdH, Nanson shape rotation, coupled HBAR FrequencyResponse (cuDSS CUDSS_C_64F), G5 spectral probe, G6 Sylvester inertia, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Virieux, Lebedev4, IMEX-z, quasistatics, 1D-z Floquet, 3D Harmonic Balance, and elastic_only verified against G1-G8."
+      "reason": "Virieux, Lebedev4, IMEX-z, quasistatics, staggered mixed u-p (nu_eff >= 0.499), Barnett/EdH, Nanson shape rotation, 1D-z Floquet, 3D Harmonic Balance, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "CUDA 3.5D Virieux/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER."
+      "reason": "CUDA 3.5D Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (nu_eff >= 0.499), Barnett/EdH, Nanson shape rotation, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     }
   ],
   "equations": [],

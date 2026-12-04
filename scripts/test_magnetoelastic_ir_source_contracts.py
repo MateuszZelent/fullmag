@@ -17,6 +17,9 @@ NEW_QUANTITY_VARIANTS = (
     ("OmegaRot", "omega_rot"),
     ("SigmaRot", "sigma_rot"),
     ("ModeHybridizationIndex", "mode_hybridization_index"),
+    ("Pressure", "pressure"),
+    ("OmegaLatDot", "omega_lat_dot"),
+    ("SigmaEdh", "sigma_edh"),
 )
 
 VOIGT_6_PROJECTION_VARIANTS = (
@@ -59,7 +62,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         dataset_rs = read_text("crates/fullmag-api/src/schemas/materialized_dataset.rs")
         runner_q_rs = read_text("crates/fullmag-runner/src/quantities.rs")
 
-        self.assertIn("const CATALOG: [QuantitySpec; 77] = [", catalog_rs)
+        self.assertIn("const CATALOG: [QuantitySpec; 80] = [", catalog_rs)
         for variant, wire_name in NEW_QUANTITY_VARIANTS:
             self.assertRegex(id_rs, rf"\b{variant}\b", f"id.rs missing variant {variant}")
             self.assertIn(f'"{wire_name}"', id_rs, f"id.rs missing wire name {wire_name}")

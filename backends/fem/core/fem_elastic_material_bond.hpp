@@ -90,6 +90,20 @@ struct ElasticRegionMaterial {
         return kc1_j_m3 != 0.0 || kc2_j_m3 != 0.0 || kc3_j_m3 != 0.0;
     }
 
+    // v2.1 magnetoelastic physics extensions (all default false => bit-exact v2.0 behavior).
+    bool include_barnett_gyromagnetic = false;
+    double gamma0_m_a_s = 0.0; // Gilbert gyromagnetic ratio gamma_0 = mu_0 * |gamma_e| [m/(A s)]
+    double alpha_llg = 0.0;    // Region Gilbert damping alpha (overridden per-node when spatially varying)
+
+    bool include_shape_rotation = false;
+    Vec3 shape_normal_lab{0.0, 0.0, 1.0}; // Unit reference outward normal n_0 in lab coordinates
+
+    // v2.1 Taylor-Hood exact volumetric-deviatoric split: C_lab = C_red_lab + lambda_split * m_tr m_tr^T
+    // with C_red_lab strictly SPD (computed for every imported elastic region).
+    double lambda_split_pa = 0.0;
+    Mat6 c_red_lab{};
+    bool has_volumetric_split = false;
+
     // Optional per-object sponge ABL damping profile(s) (added to eta_m in ABL layer).
     struct SpongeAblProfile {
         double eta_max_per_s = 0.0;
@@ -116,6 +130,66 @@ struct MelcherRotationalPointEval {
     // e_rot^(2) = 0.5 * theta^T * K_rot_theta * theta.
     Mat3 k_rot_theta{};
 };
+
+struct ShapeRotationPointEval {
+    double energy_density_j_m3 = 0.0;
+    // Asymmetric 3x3 Nanson shape-rotation stress sigma_shape_ij = -n0_i * p_shape_j [Pa].
+    Mat3 sigma_shape{};
+    // First-order (s = 0) asymmetric stress sigma_shape^(1)_ij = -n0_i * p_shape^(1)_j [Pa] for RHS.
+    Mat3 sigma_shape_first{};
+    // Symmetric Voigt part [xx, yy, zz, yz, xz, xy] and antisymmetric 3x3 part of sigma_shape.
+    Vec6 sigma_shape_sym_voigt{};
+    Mat3 sigma_shape_rot{};
+    // Exact derivative -d(e_shape^def)/dm [J/m^3] (divide by mu0*Ms for H_mel^shape [A/m]).
+    Vec3 neg_de_shape_dm{0.0, 0.0, 0.0};
+    // Symmetric 3x3 tangent stiffness K_ss^shape(m) = mu0*Ms^2 * (m_perp m_perp^T - m_n^2 P_perp) [J/m^3].
+    Mat3 k_ss_shape{};
+};
+
+struct BarnettEdhPointEval {
+    // Reciprocal Einstein-de Haas torque vector tau_EdH = (alpha*mu0*Ms/gamma0) * [m x (dm/dt - Omega x m)] [N/m^2 = Pa]
+    Vec3 tau_edh_total{0.0, 0.0, 0.0};
+    // Spin-only part tau_EdH^spin = (alpha*mu0*Ms/gamma0) * (m x dm/dt) [Pa]
+    Vec3 tau_edh_spin{0.0, 0.0, 0.0};
+    // Antisymmetric 3x3 stress sigma_EdH_ij = +0.5 * eps_ijk * tau_EdH_k [Pa]
+    Mat3 sigma_edh{};
+    // Voigt-like antisymmetric triple [yz, xz, xy] = [sigma_12, sigma_02, sigma_01] [Pa]
+    Vec3 sigma_edh_3{0.0, 0.0, 0.0};
+};
+
+/// Compute exact isotropic + anisotropic volumetric-deviatoric split
+/// C_lab = C_red_lab + lambda_split * m_tr m_tr^T with C_red_lab strictly SPD (v2.1 Pillar 3).
+bool compute_volumetric_deviatoric_split(
+    const Mat6 &c_lab,
+    double mu_eff_pa,
+    double &out_lambda_split_pa,
+    Mat6 &out_c_red_lab);
+
+/// Evaluate exact Nanson surface-tilt shape-rotation energy, field derivative, asymmetric stress,
+/// and 3x3 tangent stiffness K_ss^shape(m) consistently truncated to O(||s||^2) (v2.1 Pillar 2).
+/// disp_grad_lab[i][j] = du_i / dx_j.
+ShapeRotationPointEval evaluate_shape_rotation_coupling(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Mat3 &disp_grad_lab);
+
+/// Inertial lab-frame exact direct Barnett gyromagnetic LLG torque (v2.1 Pillar 1):
+///   tau_Barnett(m, Omega, alpha) = (1/(1+alpha^2)) * [alpha * m x (m x Omega) - alpha^2 * (m x Omega)] [1/s].
+/// Vanishes identically at alpha == 0 and satisfies m . tau_Barnett == 0.
+Vec3 evaluate_barnett_direct_torque(
+    const Vec3 &m_lab,
+    const Vec3 &omega_lat_rad_s,
+    double alpha_llg) noexcept;
+
+/// Evaluate reciprocal Einstein-de Haas antisymmetric dissipative stress (v2.1 Pillar 1):
+///   sigma_EdH_ij = +(alpha*mu0*Ms / (2*gamma0)) * eps_ijk * [m x (dm/dt - Omega x m)]_k.
+/// Pass alpha_override >= 0 to use a spatially varying nodal alpha; otherwise mat.alpha_llg is used.
+BarnettEdhPointEval evaluate_barnett_edh_stress(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Vec3 &dm_dt_lab,
+    const Vec3 &omega_lat_rad_s,
+    double alpha_override = -1.0) noexcept;
 
 /// Build the 6x6 stress Bond rotation matrix M_sigma(R) for R in SO(3)
 /// (docs/physics/0700-shared-magnetoelastic-semantics.md §2.2).

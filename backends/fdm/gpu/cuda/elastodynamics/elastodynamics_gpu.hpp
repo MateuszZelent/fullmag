@@ -108,6 +108,13 @@ enum MelLawKindId : uint8_t {
     kMelHexagonal = 3,
 };
 
+/* ── Stiffness operator mode (Full / Reduced C_red for mixed u-p / Augmented-Lagrangian C_AL) ── */
+enum ElasticStiffnessModeId : uint8_t {
+    kStiffFull = 0,
+    kStiffReduced = 1,
+    kStiffAugmentedLagrangian = 2,
+};
+
 /* ── Extended cell-reconstructed mechanical field IDs for snapshot readback ── */
 enum MechFieldSnapshotId : uint32_t {
     kMechFieldU = 0,          /* 3 components (m) */
@@ -120,12 +127,17 @@ enum MechFieldSnapshotId : uint32_t {
     kMechFieldOmegaRot = 7,   /* 3 components [omega_yz, omega_xz, omega_xy] */
     kMechFieldSigmaRot = 8,   /* 3 components [sigma_rot_yz, sigma_rot_xz, sigma_rot_xy] */
     kMechFieldHMel = 9,       /* 3 components on magnetic grid (single-grid or concatenated multilayer) [A/m] */
+    kMechFieldOmegaLatDot = FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, /* 11: cell-avg 0.5*curl(v) [rad/s], 3/cell */
+    kMechFieldSigmaEdh = FULLMAG_FDM_MECH_FIELD_SIGMA_EDH,        /* 12: cell-avg sigma_EdH [yz,xz,xy] [Pa], 3/cell */
+    kMechFieldPressure = FULLMAG_FDM_MECH_FIELD_PRESSURE,         /* 13: mixed u-p cell pressure p_c [Pa], 1/cell */
 };
 
 /* ── Device material table entry (1-based indexed; 0 = air/void) ── */
 struct DeviceElasticMaterial {
     double c_voigt[6][6];
     double delta_c_anis[6][6];
+    double c_red[6][6];          /* v2.1 volumetric-deviatoric split: C - lambda_split * m_tr m_tr^T */
+    double c_al[6][6];           /* v2.1 HHT augmented-Lagrangian stiffness: C_red + gamma_al * m_tr m_tr^T */
     double eta_voigt[6][6];
     double delta_eta_anis[6][6];
     double crystal_rot[3][3];
@@ -158,6 +170,13 @@ struct DeviceElasticMaterial {
     double c1[3];
     double c2[3];
     double c3[3];
+    /* v2.1 magnetoelastic physics parameters */
+    double lambda_split;
+    double mu_eff;
+    double gamma_al;
+    double shape_normal[3];      /* unit reference surface normal n0 */
+    double gamma0_m_a_s;         /* Gilbert gamma_0 [m/(A*s)] */
+    double alpha_llg;            /* Gilbert damping alpha */
     uint32_t material_id;
     uint8_t mel_law_kind;
     uint8_t has_kv;
@@ -168,8 +187,9 @@ struct DeviceElasticMaterial {
     uint8_t has_uniaxial;
     uint8_t has_cubic;
     uint8_t thermal_bath;
-    uint8_t has_aniso_coupling; /* non-zero off-block C_{ij} */
-    uint8_t pad0[2];
+    uint8_t has_aniso_coupling;  /* non-zero off-block C_{ij} */
+    uint8_t include_barnett;     /* v2.1 Pillar 1: Barnett/EdH rotational coupling */
+    uint8_t include_shape_rotation; /* v2.1 Pillar 2: Nanson surface-tilt shape anisotropy */
 };
 
 /* ── Staggered face metadata (active face arrays indexed by ix, iy, iz) ── */
@@ -385,10 +405,14 @@ struct DeviceRbmNullspace {
     bool has_any = false;
 };
 
-/* ── cuDSS Direct SPD Solver (`elastic_cudss_solver.cu`) ── */
+/* ── cuDSS Direct SPD / Mixed u-p Saddle-Point Solver (`elastic_cudss_solver.cu`) ── */
 struct FdmElasticCudssSolver {
     bool initialized = false;
-    uint32_t n_dof = 0;
+    bool is_mixed_up = false;
+    uint32_t n_dof = 0;       /* displacement DOF count N_u */
+    uint32_t n_p_dof = 0;     /* pressure cell DOF count N_p (active cells when is_mixed_up) */
+    uint32_t n_tot_dof = 0;   /* N_u (SPD) or N_u + N_p (mixed u-p) */
+    double alpha_p = 1.0;     /* pressure scaling mu_ref / h_ref */
     uint64_t nnz_lower = 0;
     uint64_t estimated_vram_bytes = 0;
     cudssHandle_t handle = nullptr;
@@ -409,6 +433,17 @@ struct FdmElasticCudssSolver {
     double *d_rhs = nullptr;
     double *d_sol = nullptr;
     double *d_res_scratch = nullptr;
+    /* Mixed u-p cell<->pressure DOF maps and saddle-point GMRES refinement scratch (all setup-allocated!) */
+    int32_t *d_p_idx_to_cell = nullptr;
+    int32_t *d_cell_to_p_idx = nullptr;
+    double *d_mixed_b = nullptr;
+    double *d_mixed_x = nullptr;
+    double *d_mixed_r = nullptr;
+    double *d_mixed_ax = nullptr;
+    uint32_t gmres_restart = 20u;
+    double *d_gmres_v = nullptr;
+    double *d_gmres_z = nullptr;
+    double *d_gmres_w = nullptr;
     /* Pre-created device-side events for zero-stall non-blocking stream handoff */
     cudaEvent_t ev_pre = nullptr;
     cudaEvent_t ev_post = nullptr;
@@ -539,6 +574,12 @@ struct FdmImplicitHhtWorkspace {
     double *d_tmp_ux = nullptr, *d_tmp_uy = nullptr, *d_tmp_uz = nullptr;
     double *d_tmp_vx = nullptr, *d_tmp_vy = nullptr, *d_tmp_vz = nullptr;
     double *d_tmp_fx = nullptr, *d_tmp_fy = nullptr, *d_tmp_fz = nullptr;
+    /* v2.1 Augmented-Lagrangian Uzawa mixed u-p scratch (setup-allocated when needed) */
+    double *d_p_prev = nullptr;
+    double *d_p_work = nullptr;
+    double *d_p_stress_shift = nullptr;
+    double *d_p_reduce = nullptr;
+    double *d_f0_x = nullptr, *d_f0_y = nullptr, *d_f0_z = nullptr;
 };
 
 /* ── Master GPU Elastodynamics Workspace owned by Context ── */
@@ -554,6 +595,15 @@ struct ElastodynamicsDeviceWorkspace {
     bool has_any_kv = false;
     bool has_any_aniso_coupling = false;
     bool has_omega_air = false;
+    /* v2.1 magnetoelastic physics flags */
+    bool use_mixed_up_incompressible = false;
+    bool has_any_barnett = false;
+    bool has_any_shape_rotation = false;
+    bool cell_pressure_valid = false;
+    bool cell_pressure_valid_pre = false;
+    bool cell_pressure_valid_pred = false;
+    bool has_dm_dt = false;
+    bool has_dm_dt_end = false;
     bool thermal_bath_active = false;
     uint64_t thermal_seed = 0;
     double temperature_k = 0.0;
@@ -711,6 +761,16 @@ struct ElastodynamicsDeviceWorkspace {
     double *d_edge_omega[3]{};
     double *d_edge_sigma_sym[3]{};
     double *d_edge_sigma_rot[3]{};
+    /* v2.1 pre-allocated device buffers (Barnett/EdH, mixed u-p pressure) */
+    double *d_cell_omega_lat = nullptr;      /* 3 * n_cells: cell-avg 0.5*curl(v) [rad/s] */
+    double *d_cell_sigma_edh = nullptr;      /* 3 * n_cells: cell-avg sigma_EdH [yz,xz,xy] [Pa] */
+    double *d_cell_pressure = nullptr;       /* n_cells: mixed u-p pressure p_c [Pa] */
+    double *d_cell_pressure_pre = nullptr;   /* n_cells: pre-step rollback copy */
+    double *d_cell_pressure_pred = nullptr;  /* n_cells: Hermite predictor copy */
+    double *d_cell_dm_dt = nullptr;          /* 3 * magnetic_sample_count: stage/start dm/dt */
+    double *d_cell_dm_dt_end = nullptr;      /* 3 * magnetic_sample_count: substep end dm/dt */
+    double *d_edge_omega_dot[3]{};           /* n_edges[fam]: velocity edge rotation rate */
+    uint32_t *d_barnett_sample_mech_cell = nullptr; /* magnetic_sample_count: sample k -> mech cell c (multilayer Barnett pull) */
 
     /* Single-grid magnetic H_mel buffers (fused inside demag_fp64 / demag_fp32) */
     void *d_mag_h_mel_x = nullptr;
@@ -879,11 +939,19 @@ bool elasto_bind_workspace(
     Context &ctx,
     const fullmag_fdm_elastodynamics_desc_v1 &desc,
     const ElastodynamicsExtendedBinding *ext);
+bool elasto_set_v21_physics_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc);
 void elasto_free_workspace(Context &ctx);
 bool elasto_push_magnetization_to_mech(
     Context &ctx,
     const DeviceVectorField &m_single,
     double *d_m_mech_out,
+    cudaStream_t stream);
+bool elasto_push_multilayer_field_to_mech(
+    Context &ctx,
+    DeviceVectorField DeviceMultilayerLayer::*field,
+    double *d_out,
     cudaStream_t stream);
 bool elasto_push_multilayer_m_to_mech(
     Context &ctx,
@@ -919,6 +987,37 @@ bool context_ensure_coupled_elasto_rollback_graph(Context &ctx);
 bool context_launch_coupled_elasto_rollback_graph(Context &ctx, cudaStream_t stream);
 
 /* 2. verlet_3p5d_fp64.cu */
+bool elasto_compute_cell_omega_lat_fp64(
+    Context &ctx,
+    const double *vx,
+    const double *vy,
+    const double *vz,
+    const double *ghost_edot,
+    double *d_out_omega_lat,
+    cudaStream_t stream);
+bool elasto_compute_cell_sigma_edh_fp64(
+    Context &ctx,
+    const double *d_m_mech,
+    const double *d_dm_dt,
+    const double *d_omega_lat,
+    double *d_out_sigma_edh,
+    cudaStream_t stream);
+bool elasto_add_barnett_torque_fp64(
+    Context &ctx,
+    const DeviceVectorField &m_field,
+    DeviceVectorField &rhs_out,
+    cudaStream_t stream);
+bool elasto_add_barnett_torque_multilayer_layer_fp64(
+    Context &ctx,
+    size_t layer_idx,
+    const DeviceVectorField &m_field,
+    DeviceVectorField &rhs_out,
+    bool recompute_omega_lat,
+    cudaStream_t stream);
+bool elasto_add_barnett_torque_multilayer_fp64(
+    Context &ctx,
+    DeviceVectorField DeviceMultilayerLayer::*stage,
+    cudaStream_t stream);
 bool elasto_evaluate_forces_fp64(
     Context &ctx,
     const double *d_m_mech,
@@ -926,14 +1025,20 @@ bool elasto_evaluate_forces_fp64(
     double dt_step,
     bool update_bdf2_hist,
     bool advance_pml,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    ElasticStiffnessModeId stiff_mode = kStiffFull,
+    const double *d_cell_p_shift = nullptr,
+    const double *d_dm_dt_override = nullptr);
 bool elasto_solve_boundary_ghost_shear_fp64(
     Context &ctx,
     const double *d_m_mech,
     double time_s,
     double dt_step,
     bool update_bdf2_hist,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    ElasticStiffnessModeId stiff_mode = kStiffFull,
+    const double *d_cell_sigma_edh = nullptr,
+    const double *d_cell_p_shift = nullptr);
 bool elasto_solve_boundary_ghost_closure_ex(
     Context &ctx,
     const double *ux,
@@ -953,7 +1058,10 @@ bool elasto_solve_boundary_ghost_closure_ex(
     bool has_dyn_traction,
     bool has_cell_drive,
     double *ghost_eps_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    ElasticStiffnessModeId stiff_mode = kStiffFull,
+    const double *d_cell_sigma_edh = nullptr,
+    const double *d_cell_p_shift = nullptr);
 bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream);
 bool elasto_eval_pure_viscous_forces_fp64(
     Context &ctx,
@@ -1004,6 +1112,17 @@ bool elasto_eval_cubic_hermite_m(
     const double *d_h_dm1,
     double theta,
     double *d_m_out,
+    cudaStream_t stream);
+bool elasto_eval_cubic_hermite_m_and_dm_dt(
+    Context &ctx,
+    const double *d_m0,
+    const double *d_h_dm0,
+    const double *d_m1,
+    const double *d_h_dm1,
+    double theta,
+    double h_step,
+    double *d_m_out,
+    double *d_dm_dt_out,
     cudaStream_t stream);
 
 /* 3. verlet_3p5d_fp32.cu */
@@ -1146,13 +1265,15 @@ bool elasto_apply_stiffness_matvec_ex(
     double *d_y_dof,
     double linear_viscous_ratio,
     cudaStream_t stream,
-    bool with_rotation = true);
+    bool with_rotation = true,
+    ElasticStiffnessModeId stiff_mode = kStiffFull);
 bool elasto_assemble_quasistatic_rhs(
     Context &ctx,
     const double *d_m_mech,
     double time_s,
     double *d_rhs_dof,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    ElasticStiffnessModeId stiff_mode = kStiffFull);
 bool elasto_scatter_dof_to_padded_u(
     Context &ctx,
     const double *d_x_dof,
@@ -1340,6 +1461,135 @@ __host__ __device__ inline void eval_rotational_mel_device(
         return;
     }
     mel::rotational_mel(mat, m_lab, omega_vec, e_rot_out, sig_rot_out, de_dm_out);
+}
+
+/* Exact PR 2 (v2.1 Pillar 2) Nanson surface-tilt shape-anisotropy coupling
+ * truncated consistently to O(||s||^2), using mel::vacuum_permeability (4*pi*1e-7)
+ * for < 1e-14 4-lane parity with Rust reference, CPU HPC, and FEM.
+ *
+ * Outputs:
+ *   e_shape_out: energy density [J/m^3]
+ *   sig_sym_out: symmetric Voigt Cauchy stress [xx, yy, zz, yz, xz, xy] [Pa]
+ *   sig_rot_out: antisymmetric Cauchy stress [yz, xz, xy] [Pa]
+ *   h_shape_out: effective field contribution [A/m] (= -(de_shape/dm)/(mu0*ms))
+ */
+__host__ __device__ inline void eval_shape_rotation_sample_device(
+    const DeviceElasticMaterial &mat,
+    double ms,
+    const double m_lab[3],
+    const double e_voigt_lab[6], /* [exx, eyy, ezz, 2*eyz, 2*exz, 2*exy] */
+    const double omega_vec[3],   /* [omega_yz, omega_xz, omega_xy] */
+    bool linear_homogeneous_only,
+    double &e_shape_out,
+    double sig_sym_out[6],
+    double sig_rot_out[3],
+    double h_shape_out[3])
+{
+    e_shape_out = 0.0;
+    for (int j = 0; j < 6; ++j) sig_sym_out[j] = 0.0;
+    for (int j = 0; j < 3; ++j) sig_rot_out[j] = h_shape_out[j] = 0.0;
+    if (!mat.include_shape_rotation || !mat.is_magnetic || ms <= 0.0) return;
+
+    const double n0[3] = {mat.shape_normal[0], mat.shape_normal[1], mat.shape_normal[2]};
+    /* Displacement gradient G_{ij} = du_i/dx_j = eps_{ij} + omega_{ij}
+     * with omega_pq = 0.5*(d_q u_p - d_p u_q) => G_{pq} = eps_{pq} + omega_pq, G_{qp} = eps_{pq} - omega_pq. */
+    const double g00 = e_voigt_lab[0];
+    const double g11 = e_voigt_lab[1];
+    const double g22 = e_voigt_lab[2];
+    const double g12 = 0.5 * e_voigt_lab[3] + omega_vec[0];
+    const double g21 = 0.5 * e_voigt_lab[3] - omega_vec[0];
+    const double g02 = 0.5 * e_voigt_lab[4] + omega_vec[1];
+    const double g20 = 0.5 * e_voigt_lab[4] - omega_vec[1];
+    const double g01 = 0.5 * e_voigt_lab[5] + omega_vec[2];
+    const double g10 = 0.5 * e_voigt_lab[5] - omega_vec[2];
+
+    /* gtn_j = sum_i G_{ij} * n0_i */
+    const double gtn[3] = {
+        g00 * n0[0] + g10 * n0[1] + g20 * n0[2],
+        g01 * n0[0] + g11 * n0[1] + g21 * n0[2],
+        g02 * n0[0] + g12 * n0[1] + g22 * n0[2],
+    };
+    const double gtn_n = gtn[0] * n0[0] + gtn[1] * n0[1] + gtn[2] * n0[2];
+    const double s[3] = {
+        -(gtn[0] - gtn_n * n0[0]),
+        -(gtn[1] - gtn_n * n0[1]),
+        -(gtn[2] - gtn_n * n0[2]),
+    };
+
+    const double m_n = m_lab[0] * n0[0] + m_lab[1] * n0[1] + m_lab[2] * n0[2];
+    const double m_s = m_lab[0] * s[0] + m_lab[1] * s[1] + m_lab[2] * s[2];
+    const double s_sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+    const double m_perp[3] = {
+        m_lab[0] - m_n * n0[0],
+        m_lab[1] - m_n * n0[1],
+        m_lab[2] - m_n * n0[2],
+    };
+
+    const double pref = mel::vacuum_permeability * ms * ms;
+    const double mn_coeff = linear_homogeneous_only ? m_s : (m_n + m_s);
+    const double p_shape[3] = {
+        pref * (mn_coeff * m_perp[0] - m_n * m_n * s[0]),
+        pref * (mn_coeff * m_perp[1] - m_n * m_n * s[1]),
+        pref * (mn_coeff * m_perp[2] - m_n * m_n * s[2]),
+    };
+
+    /* Asymmetric Cauchy stress sigma_{ij} = -n0_i * p_shape_j decomposed into
+     * symmetric Voigt [xx,yy,zz,yz,xz,xy] and antisymmetric [yz,xz,xy]. */
+    sig_sym_out[0] = -n0[0] * p_shape[0];
+    sig_sym_out[1] = -n0[1] * p_shape[1];
+    sig_sym_out[2] = -n0[2] * p_shape[2];
+    sig_sym_out[3] = -0.5 * (n0[1] * p_shape[2] + n0[2] * p_shape[1]);
+    sig_sym_out[4] = -0.5 * (n0[0] * p_shape[2] + n0[2] * p_shape[0]);
+    sig_sym_out[5] = -0.5 * (n0[0] * p_shape[1] + n0[1] * p_shape[0]);
+
+    sig_rot_out[0] = -0.5 * (n0[1] * p_shape[2] - n0[2] * p_shape[1]); /* yz */
+    sig_rot_out[1] = -0.5 * (n0[0] * p_shape[2] - n0[2] * p_shape[0]); /* xz */
+    sig_rot_out[2] = -0.5 * (n0[0] * p_shape[1] - n0[1] * p_shape[0]); /* xy */
+
+    if (!linear_homogeneous_only) {
+        e_shape_out = pref * (m_n * m_s + 0.5 * (m_s * m_s - m_n * m_n * s_sq));
+        const double c_n0 = m_s - m_n * s_sq;
+        const double c_s = m_n + m_s;
+        h_shape_out[0] = -ms * (c_n0 * n0[0] + c_s * s[0]);
+        h_shape_out[1] = -ms * (c_n0 * n0[1] + c_s * s[1]);
+        h_shape_out[2] = -ms * (c_n0 * n0[2] + c_s * s[2]);
+    }
+}
+
+__host__ __device__ inline void eval_shape_rotation_cell_device(
+    const DeviceElasticMaterial &mat,
+    MagneticQuadrature q,
+    uint64_t c,
+    const double *spins,
+    const double e_voigt_lab[6],
+    const double omega_vec[3],
+    bool linear_homogeneous_only,
+    double &e_shape_out,
+    double sig_sym_out[6],
+    double sig_rot_out[3],
+    double *sample_field_accum /* nullable; if non-null, adds h_shape into sample_field_accum[3*k+0..2] */)
+{
+    e_shape_out = 0.0;
+    for (int j = 0; j < 6; ++j) sig_sym_out[j] = 0.0;
+    for (int j = 0; j < 3; ++j) sig_rot_out[j] = 0.0;
+    if (!spins || !mat.include_shape_rotation || !mat.is_magnetic) return;
+
+    for (uint64_t k = q.begin(c); k < q.end(c); ++k) {
+        const auto *sample = q.samples ? q.samples + k : nullptr;
+        const double ms = sample ? sample->ms : mat.ms;
+        if (ms <= 0.0) continue;
+        const double w = sample ? sample->cell_weight : 1.0;
+        double es = 0.0, ssym[6]{}, srot[3]{}, hs[3]{};
+        eval_shape_rotation_sample_device(
+            mat, ms, spins + 3u * k, e_voigt_lab, omega_vec, linear_homogeneous_only,
+            es, ssym, srot, hs);
+        e_shape_out += w * es;
+        for (int j = 0; j < 6; ++j) sig_sym_out[j] += w * ssym[j];
+        for (int j = 0; j < 3; ++j) sig_rot_out[j] += w * srot[j];
+        if (sample_field_accum != nullptr && !linear_homogeneous_only) {
+            for (int j = 0; j < 3; ++j) sample_field_accum[3u * k + j] += hs[j];
+        }
+    }
 }
 
 /* L-stable scalar BDF2 / BDF1 viscoelastic free-surface closure (03:483-484). */

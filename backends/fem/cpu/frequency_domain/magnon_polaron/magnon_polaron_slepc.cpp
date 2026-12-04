@@ -2965,7 +2965,8 @@ bool execute_coupled_magnon_polaron_api(
     uint32_t *out_mode_count_found,
     double *out_strain, double *out_stress, uint64_t tensor_capacity,
     std::string &error, int32_t *out_max_cudss_pivots,
-    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility)
+    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -2994,6 +2995,22 @@ bool execute_coupled_magnon_polaron_api(
         mech_desc.struct_size != sizeof(fullmag_fem_mechanics_desc_v1)) {
         error = "fullmag_fem_solve_coupled_magnon_polaron: mechanics descriptor ABI version/size mismatch";
         return false;
+    }
+
+    if (v21 != nullptr) {
+        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: v21 mechanics extension ABI version/size mismatch";
+            return false;
+        }
+        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: v21 region_physics pointer is null with non-zero count";
+            return false;
+        }
+        if (v21->use_taylor_hood_p2_p1 != 0u) {
+            error = "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 is unsupported in coupled FEM frequency-domain spectral solver";
+            return false;
+        }
     }
 
     const bool tensor_fields = out_strain || out_stress;
@@ -3047,6 +3064,15 @@ bool execute_coupled_magnon_polaron_api(
             ctx_mag_markers.insert(ctx.mesh.cell_markers[e]);
         }
     }
+    std::set<uint32_t> v21_fm_markers;
+    if (v21 != nullptr && v21->region_physics != nullptr) {
+        for (uint64_t ri = 0; ri < v21->region_physics_count; ++ri) {
+            const auto &rp = v21->region_physics[ri];
+            if (rp.include_barnett_gyromagnetic != 0u || rp.include_shape_rotation != 0u) {
+                v21_fm_markers.insert(rp.cell_marker);
+            }
+        }
+    }
 
     std::vector<uint32_t> mech_markers;
     std::set<uint32_t> fm_markers;
@@ -3057,7 +3083,8 @@ bool execute_coupled_magnon_polaron_api(
         const bool has_b = (rd.b_mel_constants_pa[0] != 0.0 || rd.b_mel_constants_pa[1] != 0.0 ||
                             rd.b_mel_constants_pa[2] != 0.0 || rd.b_mel_constants_pa[3] != 0.0);
         const bool is_fm = (ctx_mag_markers.find(rd.cell_marker) != ctx_mag_markers.end()) ||
-                           has_b || (rd.include_lattice_rotation != 0u);
+                           has_b || (rd.include_lattice_rotation != 0u) ||
+                           (v21_fm_markers.find(rd.cell_marker) != v21_fm_markers.end());
         ElasticRegionMaterial mat{};
         if (!import_elastic_region_material(
                 rd, is_fm, default_ms, default_ku1, default_ku2, default_ea, default_kc1, mat, error)) {
@@ -3072,6 +3099,46 @@ bool execute_coupled_magnon_polaron_api(
             fm_markers.insert(mat.element_marker);
         }
         materials.push_back(std::move(mat));
+    }
+
+    if (v21 != nullptr && v21->region_physics_count > 0u) {
+        const double plan_gamma0 = (ctx.material_fields.material.gyromagnetic_ratio > 0.0)
+            ? ctx.material_fields.material.gyromagnetic_ratio
+            : 2.211e5;
+        const double plan_alpha = ctx.material_fields.material.damping;
+        for (uint64_t ri = 0; ri < v21->region_physics_count; ++ri) {
+            const auto &rp = v21->region_physics[ri];
+            auto it = std::find_if(materials.begin(), materials.end(), [&](const ElasticRegionMaterial &m) {
+                return m.element_marker == rp.cell_marker;
+            });
+            if (it == materials.end()) {
+                error = "fullmag_fem_solve_coupled_magnon_polaron: v21 region_physics references unknown cell_marker " +
+                        std::to_string(rp.cell_marker);
+                return false;
+            }
+            ElasticRegionMaterial &mat = *it;
+            mat.include_barnett_gyromagnetic = (rp.include_barnett_gyromagnetic != 0u);
+            mat.include_shape_rotation = (rp.include_shape_rotation != 0u);
+            mat.gamma0_m_a_s = plan_gamma0;
+            mat.alpha_llg = plan_alpha;
+
+            const double nx = rp.shape_normal_lab[0];
+            const double ny = rp.shape_normal_lab[1];
+            const double nz = rp.shape_normal_lab[2];
+            const bool finite_n = std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz);
+            const double n_norm = finite_n ? std::sqrt(nx * nx + ny * ny + nz * nz) : 0.0;
+            if (mat.include_shape_rotation) {
+                if (!finite_n || !(n_norm > 1.0e-12)) {
+                    error = "fullmag_fem_solve_coupled_magnon_polaron: v21 shape_normal_lab must be finite with norm > 1e-12 when include_shape_rotation is enabled";
+                    return false;
+                }
+                mat.shape_normal_lab = {nx / n_norm, ny / n_norm, nz / n_norm};
+            } else if (finite_n && n_norm > 1.0e-12) {
+                mat.shape_normal_lab = {nx / n_norm, ny / n_norm, nz / n_norm};
+            } else {
+                mat.shape_normal_lab = {0.0, 0.0, 1.0};
+            }
+        }
     }
 
     // 2. Build MechanicalSubMeshSpace and resolve mechanical boundary conditions (P1 only, checked above)

@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/elastic-materials.md",
-    "reviewed_revision": "fc0e4e97cd4a7d09a47068096b7ec81972d8bffd",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
     "reviewed_at": "2026-12-04"
   },
   "backend_matrix": [
@@ -9,25 +9,25 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, and elastic_only verified in FP64 across G1-G8 and 4-rank MPI G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 across G1-G11 and 4-rank MPI G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, damping, Taylor-Hood P2/P1 cuDSS for nu_eff >= 0.499 (G11), and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, Virieux/Lebedev/IMEX-z, damping, and elastic_only verified in FP64 against G1-G8."
+      "reason": "7-class Elasticity/ElasticMaterial, Bond rotation, Virieux/Lebedev/IMEX-z, staggered mixed u-p for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 against G1-G11."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G8."
+      "reason": "CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS for nu_eff >= 0.499 (G11), damping, and elastic_only verified in FP64 on RTX 4080 SUPER against G1-G11."
     }
   ],
   "equations": [],

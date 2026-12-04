@@ -289,6 +289,11 @@ def _render_magnetoelastic_expr(payload: Mapping[str, object]) -> str:
         parts.append("include_rotation=False")
     if payload.get("include_shape_rotation") is True:
         parts.append("include_shape_rotation=True")
+    shape_normal = payload.get("shape_normal")
+    if isinstance(shape_normal, Sequence) and len(shape_normal) == 3:
+        sn = (float(shape_normal[0]), float(shape_normal[1]), float(shape_normal[2]))
+        if abs(sn[0]) > 1.0e-15 or abs(sn[1]) > 1.0e-15 or abs(sn[2] - 1.0) > 1.0e-15:
+            parts.append(f"shape_normal={_render_vec3_exact(sn)}")
     if payload.get("include_barnett_gyromagnetic") is True:
         parts.append("include_barnett_field=True")
     ref = str(payload.get("anisotropy_reference") or "stress_free")
