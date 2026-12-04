@@ -8,6 +8,7 @@ import vm from "node:vm";
 const paths = {
   adapter: "src/modules/explorer/builders/sceneModelTreeAdapter.ts",
   "@/kernel/selection/selectionTypes": "src/kernel/selection/selectionTypes.ts",
+  "@/shared/domain/physics/mechanicsAuthoring": "src/shared/domain/physics/mechanicsAuthoring.ts",
   "@/shared/domain/physics/objectMagneticModel": "src/shared/domain/physics/objectMagneticModel.ts",
   "@/shared/domain/physics/torqueUnits": "src/shared/domain/physics/torqueUnits.ts",
   "@/shared/domain/study/stageExecutionIdentity": "src/shared/domain/study/stageExecutionIdentity.ts",
@@ -147,5 +148,30 @@ const duplicateIds = inspect({ objects: [
 assert.equal(duplicateIds.objects.length, 2);
 assert.equal(kind(duplicateIds.physicsInteractions, "interfacial_dmi").objectCount, 2);
 assert.equal(kind(duplicateIds.physicsInteractions, "interfacial_dmi").enabledCount, 1);
+
+const mechanicsAndAcoustics = inspect({
+  objects: [magnet("yig")],
+  mechanical_bcs: [
+    { kind: "clamped", surface: "yig:z-" },
+    { kind: "periodic", pair_id: "x_pair" },
+  ],
+  acoustic_drives: [
+    {
+      kind: "picosecond_laser_strain",
+      drive_id: "laser_top",
+      object_id: "yig",
+      surface: "z+",
+      sigma_peak_pa: 1e8,
+      absorption_depth_m: 20e-9,
+      t0_s: 10e-12,
+      tau_rise_s: 1e-12,
+      tau_cool_s: 50e-12,
+    },
+  ],
+});
+assert.equal(mechanicsAndAcoustics.mechanicalBcs.length, 2);
+assert.equal(mechanicsAndAcoustics.mechanicalBcs[0].kind, "clamped");
+assert.equal(mechanicsAndAcoustics.acousticDrives.length, 1);
+assert.equal(mechanicsAndAcoustics.acousticDrives[0].driveId, "laser_top");
 
 console.log(JSON.stringify({ check: "explorer-physics-reporting", cases, passed: true, emitted_code: false, solver_execution: false }));
