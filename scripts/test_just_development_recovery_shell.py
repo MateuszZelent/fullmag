@@ -565,6 +565,30 @@ class DevelopmentRecoveryShellTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(result.stdout)
 
+    def test_stop_failed_resume_diagnostic_completion_pins_dispatch(self):
+        repo = Path(__file__).resolve().parents[1]
+        source = '/selected/worktree with spaces'
+        base_args = [source, 'd' * 32, '4' * 32, 'a' * 64]
+        stop_attempt, receipt_sha, plan_sha = '9' * 32, 'f' * 64, 'b' * 64
+        for args, expected_tail in (
+            ([*base_args, 'false', '', stop_attempt, receipt_sha],
+             [b'--complete-stop-attempt', stop_attempt.encode(), b'--receipt-sha256', receipt_sha.encode()]),
+            ([*base_args, 'true', plan_sha, stop_attempt, receipt_sha],
+             [b'--apply', b'--expected-plan-sha256', plan_sha.encode(),
+              b'--complete-stop-attempt', stop_attempt.encode(), b'--receipt-sha256', receipt_sha.encode()]),
+        ):
+            dry = subprocess.run(
+                ['just', '--justfile', str(repo / 'justfile'), '--dry-run',
+                 'docker-dev-stop-failed-resume-diagnostic', *args],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            result = self.dispatch(dry.stderr.strip(), marker='  *"scripts/docker_dev.py"*)\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = result.stdout.split(b'\0')[:-1]
+            self.assertEqual(argv[4], b'stop-failed-resume-diagnostic')
+            self.assertEqual(argv[-len(expected_tail):], expected_tail)
+
 
 if __name__ == '__main__':
     unittest.main()

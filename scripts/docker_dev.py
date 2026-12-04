@@ -2579,8 +2579,30 @@ def _parser() -> argparse.ArgumentParser:
     failed_diag_quarantine.add_argument("--attempt", required=True)
     failed_diag_quarantine.add_argument("--config-sha256", required=True)
     failed_diag_quarantine.add_argument("--recovery-id", required=True)
+    failed_diag_quarantine.add_argument("--resume-attempt")
     failed_diag_quarantine.add_argument("--apply", action="store_true")
     failed_diag_quarantine.add_argument("--expected-plan-sha256")
+    reconcile_resume_final = subparsers.add_parser(
+        "reconcile-resume-finalization",
+        help="finalize an interrupted failed-confirmed resume after receipt publication; preserve active runtime",
+    )
+    reconcile_resume_final.add_argument("--source-root", type=Path, required=True)
+    reconcile_resume_final.add_argument("--attempt", required=True)
+    reconcile_resume_final.add_argument("--receipt-sha256", required=True)
+    reconcile_resume_final.add_argument("--apply", action="store_true")
+    reconcile_resume_final.add_argument("--expected-plan-sha256")
+    stop_failed_resume_diag = subparsers.add_parser(
+        "stop-failed-resume-diagnostic",
+        help="stop a startup-fenced failed-resume diagnostic container pair cleanly while preserving runtime data",
+    )
+    stop_failed_resume_diag.add_argument("--source-root", type=Path, required=True)
+    stop_failed_resume_diag.add_argument("--attempt", required=True)
+    stop_failed_resume_diag.add_argument("--resume-attempt", required=True)
+    stop_failed_resume_diag.add_argument("--config-sha256", required=True)
+    stop_failed_resume_diag.add_argument("--apply", action="store_true")
+    stop_failed_resume_diag.add_argument("--expected-plan-sha256")
+    stop_failed_resume_diag.add_argument("--complete-stop-attempt")
+    stop_failed_resume_diag.add_argument("--receipt-sha256")
     completed_cache = subparsers.add_parser(
         "reconcile-completed-cache",
         help="reconcile one omitted private package volume after completed worktree retirement",
@@ -3303,6 +3325,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "quarantine-failed-diagnostic":
             from docker_volume_failed_diagnostic_quarantine import run
             print(json.dumps(run(args), ensure_ascii=False, sort_keys=True))
+        elif args.action == "reconcile-resume-finalization":
+            from docker_volume_resume_finalization_interrupted import reconcile
+            reconcile(args)
+        elif args.action == "stop-failed-resume-diagnostic":
+            from docker_volume_stop_failed_resume_diagnostic import stop_failed_resume_diagnostic
+            stop_failed_resume_diagnostic(args)
         elif args.action == "reconcile-completed-cache":
             from docker_completed_cache_reconcile import run, CompletedCacheReconcileError
             if not args.apply and args.expected_plan_sha256 is not None:

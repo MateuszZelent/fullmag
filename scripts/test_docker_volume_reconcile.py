@@ -726,6 +726,39 @@ class CertificateMountRefusalDispatch(unittest.TestCase):
         validate.assert_called_once_with(control, root, request, {}, {}, Path("/state"))
         self.assertEqual(result, {"pinned": True})
 
+    def test_stop_failed_resume_completion_uses_failure_only_cas(self):
+        control = type("Control", (), {"path": staticmethod(lambda path: "/control/" + path)})()
+        attempt = "9" * 32
+        root = "stop-failed-resume-diagnostic/attempts/" + attempt
+        request = {
+            "schema": recovery.STOP_FAILED_RESUME_COMPLETION_SCHEMA,
+            "attempt": attempt,
+            "unknown_receipt_sha256": "e" * 64,
+        }
+        script = recovery.commit_script(
+            control,
+            root,
+            request,
+            root + "/reconciliation/journal",
+            "a" * 64,
+            request["unknown_receipt_sha256"],
+            phase="stop-failed-resume-diagnostic",
+            publish_verified=False,
+        )
+        self.assertIn("/control/stop-failed-resume-diagnostic/current.json", script)
+        self.assertIn("/control/stop-failed-resume-diagnostic/attempts/" + attempt + "/terminal.json", script)
+        with self.assertRaises(recovery.BuildControlError):
+            recovery.commit_script(
+                control,
+                root,
+                request,
+                "journal",
+                "a" * 64,
+                request["unknown_receipt_sha256"],
+                phase="stop-failed-resume-diagnostic",
+                publish_verified=True,
+            )
+
 
 class CgroupCpuEnableRace(unittest.TestCase):
     @staticmethod

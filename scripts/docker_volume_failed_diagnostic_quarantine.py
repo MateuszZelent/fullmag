@@ -41,11 +41,21 @@ SCHEMA = "fullmag.docker-failed-diagnostic-quarantine.v1"
 STATE = "failed-diagnostic-quarantined-not-drained"
 SCOPE = "stopped-failed-diagnostic-empty-store"
 DIAGNOSTIC_ERROR_PREFIX = "Runtime startup failed; diagnostic API retained:"
+RESUME_DIAGNOSTIC_ERROR_PREFIX = (
+    "Runtime admission failed; services retained: runtime service ownership was not confirmed:"
+)
+ALLOWED_EMPTY_STORE_BOOTSTRAP_FILES = frozenset({
+    "WRITER.lock",
+    "WRITER.owner.json",
+    "scheduler_pools/docker-all.compute.resources.json",
+    "scheduler_pools/docker-all.preparation.preparation-resources.json",
+})
 HEX = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
-ALLOWED_STOPPED_EXIT_CODES = frozenset({0, 143, 255})
+# Graceful SIGTERM of the startup-fenced failed-diagnostic backend returns 1 (entrypoint.py).
+ALLOWED_STOPPED_EXIT_CODES = frozenset({0, 1, 143, 255})
 ALLOWED_EMPTY_STORE_DIRS = frozenset({
     "runtime-services",
     "temp",
@@ -104,7 +114,7 @@ def assert_no_replay(receipt: Mapping[str, object], request_id: str) -> None:
 
 
 def _validate_empty_store_snapshot(snapshot: object) -> dict[str, object]:
-    """Require an empty session store: zero files and only approved empty dirs."""
+    """Require an empty session store: zero runs and only approved empty dirs/bootstrap metadata."""
     require(
         isinstance(snapshot, dict) and set(snapshot) == {"directories", "files"},
         "retained session store snapshot is malformed",
@@ -117,18 +127,26 @@ def _validate_empty_store_snapshot(snapshot: object) -> dict[str, object]:
         "retained session store has an unapproved directory",
     )
     require(
-        isinstance(files, dict) and not files,
+        isinstance(files, dict)
+        and all(
+            isinstance(key, str)
+            and key in ALLOWED_EMPTY_STORE_BOOTSTRAP_FILES
+            and isinstance(value, str)
+            and SHA.fullmatch(value) is not None
+            for key, value in files.items()
+        ),
         "retained session store is not empty; files or accepted runs exist",
     )
-    return {"directories": directories, "files": {}}
+    return {"directories": directories, "files": dict(sorted(files.items()))}
 
 
-def _inspect_empty_store(root: Path) -> dict[str, object]:
+def _inspect_empty_store(root: Path, *, allow_bootstrap_metadata: bool = False) -> dict[str, object]:
     require(
         not root.is_symlink() and root.is_dir() and root.resolve(strict=True) == root,
         "retained session store root is linked or missing",
     )
     directories: set[str] = set()
+    files: dict[str, str] = {}
     for parent, dirnames, filenames in os.walk(root, followlinks=False):
         parent_path = Path(parent)
         for name in dirnames:
@@ -144,12 +162,44 @@ def _inspect_empty_store(root: Path) -> dict[str, object]:
             )
             directories.add(rel)
         if filenames:
-            first = (parent_path / sorted(filenames)[0]).relative_to(root).as_posix()
-            require(
-                False,
-                "retained session store is not empty; found file: " + first,
-            )
-    return _validate_empty_store_snapshot({"directories": sorted(directories), "files": {}})
+            if not allow_bootstrap_metadata:
+                first = (parent_path / sorted(filenames)[0]).relative_to(root).as_posix()
+                require(
+                    False,
+                    "retained session store is not empty; found file: " + first,
+                )
+            for name in sorted(filenames):
+                child = parent_path / name
+                require(
+                    not child.is_symlink() and child.is_file(),
+                    "retained session store contains a linked or non-regular file",
+                )
+                rel = child.relative_to(root).as_posix()
+                require(
+                    rel in ALLOWED_EMPTY_STORE_BOOTSTRAP_FILES,
+                    "retained session store is not empty; found file: " + rel,
+                )
+                info = child.stat(follow_symlinks=False)
+                require(
+                    info.st_nlink == 1 and info.st_size <= 1024 * 1024,
+                    "retained session store bootstrap metadata is unbounded or linked: " + rel,
+                )
+                raw = child.read_bytes()
+                if rel == "WRITER.owner.json":
+                    owner = _strict_json(raw, "retained store writer owner")
+                    require(
+                        owner.get("schema") == "fullmag.writer.v1" and owner.get("released") is True,
+                        "retained session store writer owner is still active",
+                    )
+                elif rel.startswith("scheduler_pools/"):
+                    pool = _strict_json(raw, "retained scheduler pool metadata")
+                    require(
+                        pool.get("schema_version")
+                        in {"scheduler_resource_pool.v1", "preparation_resource_pool.v1"},
+                        "retained scheduler pool metadata is invalid",
+                    )
+                files[rel] = digest(raw)
+    return _validate_empty_store_snapshot({"directories": sorted(directories), "files": files})
 
 
 def _ledger_binding(compose: Mapping[str, object], control) -> tuple[str, str]:
@@ -372,7 +422,11 @@ def _resume_collect(args, control):
         and digest(host.read_owned_regular(state / host.OWNER_NAME)) == plan["host_owner_sha256"],
         "published recovery host certificate drift",
     )
-    require(_inspect_empty_store(store) == plan["retained_store_snapshot"], "published recovery store drift")
+    require(
+        _inspect_empty_store(store, allow_bootstrap_metadata=(plan.get("resume_attempt") is not None))
+        == plan["retained_store_snapshot"],
+        "published recovery store drift",
+    )
     raw = _root(control)
     pair = _observe_survivors(plan, allow_absent=True)
     inventory = _inventory(
@@ -422,6 +476,12 @@ def collect(args) -> dict[str, object]:
         and SHA.fullmatch(args.config_sha256 or "") is not None,
         "recovery-id, attempt, and config-sha256 must be valid lowercase hex digests",
     )
+    resume_attempt = getattr(args, "resume_attempt", None)
+    if resume_attempt is not None:
+        require(
+            HEX.fullmatch(resume_attempt) is not None,
+            "resume-attempt must be a valid lowercase hex digest",
+        )
     retirement = (control.namespace_registry or {}).get("retirement", {})
     if retirement.get("schema") == SCHEMA:
         return _resume_collect(args, control)
@@ -438,6 +498,11 @@ def collect(args) -> dict[str, object]:
         "toolchain/verified.json",
         *HISTORICAL_RUNTIME_PINS,
     ]
+    if resume_attempt is not None:
+        paths.extend([
+            "resume/current.json",
+            "resume/attempts/" + resume_attempt + "/terminal.json",
+        ])
     documents = _documents(control, paths)
     require(documents[REGISTRY_PATH] is None, "a namespace registry already exists for this group")
     require(documents["active"] is None, "an active operation lease exists; reconcile it first")
@@ -450,19 +515,63 @@ def collect(args) -> dict[str, object]:
     )
     terminal = _strict_json(documents[dev + "/terminal.json"], "failed development terminal")
     compose = _strict_json(documents[dev + "/compose.json"], "retained Compose configuration")
-    require(
-        terminal.get("schema") == "fullmag.docker-build-operation.v1"
-        and terminal.get("phase") == "development"
-        and terminal.get("state") == "failed-confirmed"
-        and terminal.get("attempt") == args.attempt
-        and terminal.get("compose_project") == control.project
-        and terminal.get("control_volume") == control.volume
-        and terminal.get("config_sha256") == args.config_sha256
-        and terminal.get("inputs", {}).get("source_root") == str(selected)
-        and isinstance(terminal.get("error"), str)
-        and terminal["error"].startswith(DIAGNOSTIC_ERROR_PREFIX),
-        "selected development attempt is not a failed-confirmed diagnostic API retention",
-    )
+    if resume_attempt is None:
+        require(
+            terminal.get("schema") == "fullmag.docker-build-operation.v1"
+            and terminal.get("phase") == "development"
+            and terminal.get("state") == "failed-confirmed"
+            and terminal.get("attempt") == args.attempt
+            and terminal.get("compose_project") == control.project
+            and terminal.get("control_volume") == control.volume
+            and terminal.get("config_sha256") == args.config_sha256
+            and terminal.get("inputs", {}).get("source_root") == str(selected)
+            and isinstance(terminal.get("error"), str)
+            and terminal["error"].startswith(DIAGNOSTIC_ERROR_PREFIX),
+            "selected development attempt is not a failed-confirmed diagnostic API retention",
+        )
+        diagnostic_receipt = terminal
+        expected_ids = {
+            "backend": terminal.get("backend_container"),
+            "frontend": terminal.get("frontend_container"),
+        }
+    else:
+        require(
+            terminal.get("schema") == "fullmag.docker-build-operation.v1"
+            and terminal.get("phase") == "development"
+            and terminal.get("state") in {"succeeded", "failed-confirmed"}
+            and terminal.get("attempt") == args.attempt
+            and terminal.get("compose_project") == control.project
+            and terminal.get("control_volume") == control.volume
+            and terminal.get("config_sha256") in (None, args.config_sha256)
+            and terminal.get("inputs", {}).get("source_root") == str(selected),
+            "selected development attempt differs from failed-resume parent",
+        )
+        resume_rel = "resume/attempts/" + resume_attempt + "/terminal.json"
+        require(documents[resume_rel] is not None, "failed resume terminal.json is missing")
+        diagnostic_receipt = _strict_json(documents[resume_rel], "failed resume terminal")
+        require(
+            diagnostic_receipt.get("schema") == "fullmag.docker-build-operation.v1"
+            and diagnostic_receipt.get("phase") == "resume"
+            and diagnostic_receipt.get("state") == "failed-confirmed"
+            and diagnostic_receipt.get("attempt") == resume_attempt
+            and diagnostic_receipt.get("inputs", {}).get("attempt") == args.attempt
+            and diagnostic_receipt.get("inputs", {}).get("source_root") == str(selected)
+            and diagnostic_receipt.get("config_sha256") == args.config_sha256
+            and diagnostic_receipt.get("compose_project") == control.project
+            and diagnostic_receipt.get("control_volume") == control.volume
+            and diagnostic_receipt.get("state_root") == terminal.get("state_root")
+            and isinstance(diagnostic_receipt.get("error"), str)
+            and diagnostic_receipt["error"].startswith(RESUME_DIAGNOSTIC_ERROR_PREFIX),
+            "selected resume attempt is not a failed-confirmed runtime-admission diagnostic retention",
+        )
+        expected_ids = {
+            "backend": diagnostic_receipt.get("backend_container"),
+            "frontend": diagnostic_receipt.get("frontend_container"),
+        }
+        for service in ("backend", "frontend"):
+            recorded = terminal.get(service + "_container")
+            if recorded is not None:
+                require(recorded == expected_ids[service], "parent development container differs: " + service)
     require(
         compose.get("name") == control.project
         and isinstance(compose.get("services"), Mapping)
@@ -471,15 +580,29 @@ def collect(args) -> dict[str, object]:
         "retained Compose project, services, or config SHA-256 differs",
     )
 
-    expected_ids = {
-        "backend": terminal.get("backend_container"),
-        "frontend": terminal.get("frontend_container"),
-    }
     require(
         all(isinstance(value, str) and CONTAINER_ID.fullmatch(value) is not None for value in expected_ids.values())
         and expected_ids["backend"] != expected_ids["frontend"],
         "failed development terminal does not pin two distinct container IDs",
     )
+    if resume_attempt is not None:
+        stop_rel = "verification/stop-failed-resume-diagnostic-" + expected_ids["backend"] + ".json"
+        stop_docs = _documents(control, [stop_rel])
+        require(stop_docs[stop_rel] is not None, "failed-resume diagnostic stop journal is missing")
+        stop_doc = _strict_json(stop_docs[stop_rel], "failed-resume diagnostic stop journal")
+        require(
+            stop_doc.get("state") == "stopped-confirmed"
+            and stop_doc.get("backend_container_id") == expected_ids["backend"]
+            and stop_doc.get("frontend_container_id") == expected_ids["frontend"]
+            and stop_doc.get("attempt") == args.attempt
+            and stop_doc.get("resume_attempt") == resume_attempt
+            and stop_doc.get("compose_project") == control.project
+            and stop_doc.get("stopped_backend") is True
+            and stop_doc.get("stopped_frontend") is True
+            and stop_doc.get("native_owner_drained") is False,
+            "failed-resume diagnostic stop journal does not prove stopped containers",
+        )
+        documents.update(stop_docs)
     actual_ids = {service: _single_compose_id(compose, service) for service in ("backend", "frontend")}
     require(actual_ids == expected_ids, "Compose container IDs differ from failed development terminal")
     rows = json.loads(docker_capture("inspect", *actual_ids.values()).stdout)
@@ -510,13 +633,13 @@ def collect(args) -> dict[str, object]:
             row,
             service,
             img_rows[0]["Config"],
-            expected_started_at=terminal.get("backend_started_at") if service == "backend" else None,
+            expected_started_at=diagnostic_receipt.get("backend_started_at") if service == "backend" else None,
             allow_legacy_frontend=True,
         )
-    backend_image = terminal.get("inputs", {}).get("image_id")
+    backend_image = diagnostic_receipt.get("inputs", {}).get("image_id")
     require(
         pair["backend"]["Image"] == backend_image
-        and pair["backend"]["State"]["StartedAt"] == terminal.get("backend_started_at"),
+        and pair["backend"]["State"]["StartedAt"] == diagnostic_receipt.get("backend_started_at"),
         "backend incarnation differs from failed development receipt",
     )
 
@@ -527,7 +650,7 @@ def collect(args) -> dict[str, object]:
         "retained state root is outside managed docker-volume-dev storage",
     )
     store = state / "runs/docker-all/session-store"
-    store_snapshot = _inspect_empty_store(store)
+    store_snapshot = _inspect_empty_store(store, allow_bootstrap_metadata=(resume_attempt is not None))
 
     engine = docker_capture("info", "--format", "{{.ID}}").stdout.decode("utf-8", "strict").strip()
     require(bool(engine), "Docker engine identity is unavailable")
@@ -628,6 +751,8 @@ def collect(args) -> dict[str, object]:
         "old_request_id": None,
         "retired_request_ids": [],
     }
+    if resume_attempt is not None:
+        plan["resume_attempt"] = resume_attempt
     return {
         "plan": plan,
         "plan_sha256": digest(canonical(plan)),
@@ -688,21 +813,37 @@ for rel in ('runtime-control/runtime-services/OWNER.lock',
     lock(root / rel, required=False)
 for rel in ('ledger/WRITER.lock', 'ledger/HOST_INVENTORY_OWNER.lock'):
     lock(ledger / rel, required=False)
+lock(store / 'WRITER.lock', required=False)
 
 def verify_store():
     if store.is_symlink() or not store.is_dir() or store.resolve() != store:
         raise RuntimeError('unsafe retained store root')
     dirs = []
+    expected_files = p['retained_store_snapshot']['files']
+    observed_files = {}
     for parent, dirnames, filenames in os.walk(store, followlinks=False):
         for name in dirnames:
             child = P(parent) / name
             if child.is_symlink() or not child.is_dir():
                 raise RuntimeError('linked store directory')
             dirs.append(child.relative_to(store).as_posix())
-        if filenames:
-            raise RuntimeError('retained store is no longer empty')
+        for name in filenames:
+            if not expected_files:
+                raise RuntimeError('retained store is no longer empty')
+            child = P(parent) / name
+            if child.is_symlink() or not child.is_file():
+                raise RuntimeError('unsafe retained store metadata entry')
+            rel = child.relative_to(store).as_posix()
+            if rel not in expected_files:
+                raise RuntimeError('retained store contains unexpected file: ' + rel)
+            raw_bytes = read(child)
+            observed_files[rel] = hashlib.sha256(raw_bytes).hexdigest()
+            if rel == 'WRITER.owner.json' and json.loads(raw_bytes).get('released') is not True:
+                raise RuntimeError('retained store writer is active')
     if sorted(dirs) != p['retained_store_snapshot']['directories']:
         raise RuntimeError('retained store directories changed')
+    if observed_files != expected_files:
+        raise RuntimeError('retained store metadata drift')
 
 def verify_ledger():
     ev = p['ledger_evidence']

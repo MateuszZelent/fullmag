@@ -82,6 +82,12 @@ class QualificationTests(unittest.TestCase):
             base, container_id=cid, service="backend", project="fullmag-master", image_id=img
         )
 
+        diag_exit_one = json.loads(json.dumps(base))
+        diag_exit_one["State"]["ExitCode"] = 1
+        recovery._validate_stopped_diagnostic_container(
+            diag_exit_one, container_id=cid, service="backend", project="fullmag-master", image_id=img
+        )
+
         running = json.loads(json.dumps(base))
         running["State"]["Running"] = True
         with self.assertRaises(BuildControlError):
@@ -432,6 +438,63 @@ class NamespaceResolutionAndLedgerTests(unittest.TestCase):
         docs["development/current.json"]["backend_container"] = "b" * 64
         with self.assertRaisesRegex(BuildControlError, "Previous group ledger record is missing"):
             relocation.admit_migrated_ledger(control, {}, daemon_sha)
+
+    def test_empty_store_allows_released_bootstrap_metadata_when_opted_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "session-store"
+            (store / "runtime-services").mkdir(parents=True)
+            (store / "scheduler_pools").mkdir(parents=True)
+            (store / "runs").mkdir(parents=True)
+            (store / "WRITER.lock").write_bytes(b"")
+            (store / "WRITER.owner.json").write_bytes(
+                canonical({"schema": "fullmag.writer.v1", "released": True}) + b"\n"
+            )
+            (store / "scheduler_pools" / "docker-all.compute.resources.json").write_bytes(
+                canonical({"schema_version": "scheduler_resource_pool.v1"}) + b"\n"
+            )
+            (store / "scheduler_pools" / "docker-all.preparation.preparation-resources.json").write_bytes(
+                canonical({"schema_version": "preparation_resource_pool.v1"}) + b"\n"
+            )
+
+            with self.assertRaisesRegex(BuildControlError, "not empty"):
+                recovery._inspect_empty_store(store)
+
+            snapshot = recovery._inspect_empty_store(store, allow_bootstrap_metadata=True)
+            self.assertEqual(
+                set(snapshot["files"]),
+                {
+                    "WRITER.lock",
+                    "WRITER.owner.json",
+                    "scheduler_pools/docker-all.compute.resources.json",
+                    "scheduler_pools/docker-all.preparation.preparation-resources.json",
+                },
+            )
+            self.assertEqual(recovery._validate_empty_store_snapshot(snapshot), snapshot)
+
+            (store / "WRITER.owner.json").write_bytes(
+                canonical({"schema": "fullmag.writer.v1", "released": False}) + b"\n"
+            )
+            with self.assertRaisesRegex(BuildControlError, "writer owner is still active"):
+                recovery._inspect_empty_store(store, allow_bootstrap_metadata=True)
+
+            (store / "WRITER.owner.json").write_bytes(
+                canonical({"schema": "fullmag.writer.v1", "released": True}) + b"\n"
+            )
+            (store / "runs" / "unexpected.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(BuildControlError, "not empty"):
+                recovery._inspect_empty_store(store, allow_bootstrap_metadata=True)
+
+    def test_resolve_accepts_failed_resume_receipt_with_bootstrap_metadata_files(self):
+        control, registry, registry_raw, receipt, observed = self._fixture()
+        receipt["resume_attempt"] = "9" * 32
+        receipt["retained_store_snapshot"]["files"] = {"WRITER.lock": "a" * 64}
+        registry["receipt_sha256"] = _sha(canonical(receipt) + b"\n")
+        registry_raw = canonical(registry)
+        with patch.object(recovery, "_documents", return_value=observed), patch.object(
+            recovery, "_control_raw", return_value=registry_raw
+        ):
+            recovery.resolve_failed_diagnostic_namespace(control, registry, registry_raw, receipt)
+        self.assertEqual(control.namespace, "namespaces/" + "3" * 32)
 
 
 if __name__ == "__main__":

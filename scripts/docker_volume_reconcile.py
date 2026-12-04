@@ -23,6 +23,8 @@ MOUNT_REFUSAL_SCHEMA = "fullmag.docker-resume-certificate-mount-refusal.v1"
 ACTIVATION_PREFLIGHT_SCHEMA = "fullmag.docker-activation-preflight-reconciliation.v1"
 TOOLCHAIN_CANCELED_SCHEMA = "fullmag.docker-toolchain-canceled-reconciliation.v1"
 INTERRUPTED_IDLE_RESTART_SCHEMA = "fullmag.docker-idle-restart-interrupted-reconciliation.v1"
+INTERRUPTED_RESUME_FINALIZATION_SCHEMA = "fullmag.docker-resume-finalization-interrupted.v1"
+STOP_FAILED_RESUME_COMPLETION_SCHEMA = "fullmag.docker-stop-failed-resume-completion.v1"
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -319,8 +321,14 @@ def commit_script(control, root, request, journal_relative, result_sha, current_
     toolchain = (phase == "toolchain" and publish_verified is False
                  and request.get("schema") == TOOLCHAIN_CANCELED_SCHEMA)
     resume_failure = phase == "resume" and not publish_verified and request.get("schema") in (
-        FRONTEND_FROZEN_SCHEMA, LAYOUT_REFUSAL_SCHEMA, MOUNT_REFUSAL_SCHEMA)
+        FRONTEND_FROZEN_SCHEMA, LAYOUT_REFUSAL_SCHEMA, MOUNT_REFUSAL_SCHEMA,
+        INTERRUPTED_RESUME_FINALIZATION_SCHEMA)
     schema = request.get("schema")
+    stop_failed_resume = (
+        phase == "stop-failed-resume-diagnostic"
+        and publish_verified is False
+        and schema == STOP_FAILED_RESUME_COMPLETION_SCHEMA
+    )
     recovery_failure_schema = "fullmag.retained-recovery-failed-build-reconciliation.v1"
     resume_preflight_schema = "fullmag.docker-resume-preflight-failure.v1"
     gsg_prestart_schema = "fullmag.gsg-prestart-input-failure.v1"
@@ -328,7 +336,8 @@ def commit_script(control, root, request, journal_relative, result_sha, current_
                         and schema == recovery_failure_schema)
     resume_preflight = phase == "resume" and publish_verified is False and schema == resume_preflight_schema
     gsg_prestart = phase == "gsg-mesh-preparation" and publish_verified is False and schema == gsg_prestart_schema
-    require(activation or toolchain or resume_failure or recovery_failure or resume_preflight or gsg_prestart
+    require(activation or toolchain or resume_failure or stop_failed_resume or recovery_failure
+            or resume_preflight or gsg_prestart
             or (phase, publish_verified) in (("iteration", True), ("iteration", False), ("boris-reference", False)),
             "Closed reconciliation phase required")
     iteration_failures = (FAILED_BUILD_SCHEMA, PRESTART_SCHEMA, TERMINAL_PRESTART_SCHEMA,
@@ -337,6 +346,7 @@ def commit_script(control, root, request, journal_relative, result_sha, current_
             "Failure-only publication requires its explicit schema")
     require(not publish_verified or schema not in (
         *iteration_failures, FRONTEND_FROZEN_SCHEMA, LAYOUT_REFUSAL_SCHEMA, MOUNT_REFUSAL_SCHEMA,
+        INTERRUPTED_RESUME_FINALIZATION_SCHEMA, STOP_FAILED_RESUME_COMPLETION_SCHEMA,
         recovery_failure_schema, resume_preflight_schema, gsg_prestart_schema,
     ),
             "A failed iteration cannot publish a verified success")
