@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "unsupported",
-      "reason": "SteadyTransportOracle admits TransparentConformingH1 only; broken-H1 Robin MgO jump (Formulation 2A), nonlinear chord g(theta,V), and InterfaceCppSTT await Milestone 2."
+      "reason": "Public coupled BrokenH1Robin LLG/STT execution remains fail-closed (ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) until Milestone 2.2c; SteadyTransportOracle admits TransparentConformingH1 only, while M2.2a specifies the standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1)."
     },
     {
       "solver": "FEM",
@@ -188,6 +188,13 @@
       "evidence_status": "planned_contract"
     },
     {
+      "id": "contract-m2-2a-robin-oracle",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-m2-2a-robin-charge-oracle",
+      "responsibility": "M2.2a CPU standalone broken-H1 Robin steady charge oracle specification (fem_charge_tunnel_broken_h1_robin.v1).",
+      "evidence_status": "planned_contract"
+    },
+    {
       "id": "contract-tier2-dd",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-drift-diffusion-tier2-contract",
@@ -241,7 +248,7 @@
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
