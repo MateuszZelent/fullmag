@@ -1,7 +1,7 @@
 """Preserve nonzero-k authoring options through canonical stage materialization."""
 import ast
 import pytest
-from fullmag.runtime.script_builder import _render_scene_stage_bootstrap
+from fullmag.runtime.script_builder.domains.stages import _render_scene_stage_bootstrap
 
 
 def test_eigen_capture_preserves_solver_controls_and_separate_floquet_kind():

@@ -213,7 +213,7 @@ class StructuredCurrentClosureTests(unittest.TestCase):
         canonical = rebuilt["current_modules"][0]
         self.assertEqual(canonical["structured_current_closure"], _closed_geometry().to_ir())
         self.assertNotIn("face_index", str(canonical))
-        rendered = script_builder._render_current_transport_payload(  # type: ignore[attr-defined]
+        rendered = script_builder.domains.transport_spin._render_current_transport_payload(  # type: ignore[attr-defined]
             canonical,
             surface="fm",
         )

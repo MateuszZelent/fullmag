@@ -199,6 +199,7 @@ const mocks = vi.hoisted(() => ({
   sceneRefetch: vi.fn(),
   materialRefetch: vi.fn(),
   uniaxialRefetch: vi.fn(),
+  useObjectInteractionResource: vi.fn(),
   sessionIdentity: {
     sessionId: "s1",
     sessionEpoch: "e1",
@@ -286,12 +287,19 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
     error: null,
     refetch: mocks.materialRefetch,
   }),
-  useObjectInteractionResource: () => ({
-    data: null,
-    status: "idle",
-    error: null,
-    refetch: mocks.uniaxialRefetch,
-  }),
+  useObjectInteractionResource: (
+    objectId: string | null,
+    kind: string,
+    options?: { readonly enabled?: boolean },
+  ) => {
+    mocks.useObjectInteractionResource(objectId, kind, options);
+    return {
+      data: null,
+      status: "idle",
+      error: null,
+      refetch: mocks.uniaxialRefetch,
+    };
+  },
 }));
 
 vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
@@ -2002,5 +2010,30 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
         activeMaterialId: "mat:py",
       }).map((o) => o.id),
     ).toEqual(["mat:py", "mat:ggg"]);
+  });
+
+  it("gates optional uniaxial_anisotropy interaction GET on physics_stack membership to prevent spurious 404s", () => {
+    mocks.useObjectInteractionResource.mockClear();
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("disk-b")} />,
+    );
+    expect(mocks.useObjectInteractionResource).toHaveBeenCalledWith(
+      "disk-b",
+      "uniaxial_anisotropy",
+      { enabled: false },
+    );
+
+    mounted.unmount();
+    mounted = null;
+    mocks.useObjectInteractionResource.mockClear();
+
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
+    );
+    expect(mocks.useObjectInteractionResource).toHaveBeenCalledWith(
+      "disk-a",
+      "uniaxial_anisotropy",
+      { enabled: true },
+    );
   });
 }, 25_000);

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from fullmag.init.preset_eval import evaluate_preset_texture
-from fullmag.runtime.script_builder import _render_texture_factory_call
+from fullmag.runtime.script_builder.domains.geometry_materials import _render_texture_factory_call
 from fullmag.init.textures import texture
 
 

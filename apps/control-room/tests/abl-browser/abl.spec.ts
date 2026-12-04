@@ -333,9 +333,9 @@ test("ABL editor updates the live FDM damping field and canonical script", async
       const calls = source.split("\n").filter((line: string) => line.includes(".alpha.absorbing_boundary("));
       expect(calls).toHaveLength(layer ? 1 : 0);
       if (layer) {
-        expect(calls[0]).toContain("layers=[");
-        expect(source).toContain("expression='u**3'");
-        expect(source).toContain("geometry=fm.AbsorbingGeometry.faces(faces=['x-'])");
+        expect(source).toContain("layers=[");
+        expect(source).toMatch(/expression=["']u\*\*3["']/);
+        expect(source).toMatch(/geometry=fm\.AbsorbingGeometry\.faces\(faces=\[["']x-["']\]\)/);
       }
       await writeFile(info.outputPath(step + "-export.py"), source);
     }

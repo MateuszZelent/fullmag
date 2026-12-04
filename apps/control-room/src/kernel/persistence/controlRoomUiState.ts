@@ -1,11 +1,15 @@
 import type { JsonObject, JsonValue } from "../api/apiTypes";
 import type { CommandContext } from "../commands/commandTypes";
+import { isAnalyzeViewportModule } from "../layout/LayoutController";
 import {
   DEFAULT_LAYOUT,
+  VIEWPORT_MAIN_MODULE_IDS,
   type BottomPanelTabId,
   type LayoutState,
   type PanelPosition,
   type RibbonTabId,
+  type ViewportCompanion,
+  type ViewportCompanionPlacement,
 } from "../layout/layoutTypes";
 import {
   restoreWorkspaceLayout,
@@ -55,6 +59,11 @@ const BOTTOM_PANEL_TABS: readonly BottomPanelTabId[] = [
   "telemetry",
 ];
 
+const VIEWPORT_COMPANION_PLACEMENTS: readonly ViewportCompanionPlacement[] = [
+  "beside",
+  "below",
+];
+
 export function exportControlRoomUiState(
   context: Pick<CommandContext, "layout">,
 ): JsonObject {
@@ -87,8 +96,12 @@ export function applyControlRoomUiState(
   }
 }
 
-function layoutStateToJson(state: LayoutState): JsonObject {
-  return {
+export function layoutStateToJson(state: LayoutState): JsonObject {
+  const companion = sanitizeViewportCompanion(
+    state.viewportCompanion ?? null,
+    state.activeViewportMainModuleId,
+  );
+  const serialized: JsonObject = {
     activeBottomPanelTab: state.activeBottomPanelTab,
     activeModuleTab: state.activeModuleTab,
     activeViewportMainModuleId: state.activeViewportMainModuleId,
@@ -99,9 +112,22 @@ function layoutStateToJson(state: LayoutState): JsonObject {
       right: state.panelVisible.right,
     },
   };
+  if (companion) {
+    serialized.viewportCompanion = companion.reversed
+      ? {
+          moduleId: companion.moduleId,
+          placement: companion.placement,
+          reversed: true,
+        }
+      : {
+          moduleId: companion.moduleId,
+          placement: companion.placement,
+        };
+  }
+  return serialized;
 }
 
-function readLayoutState(record: JsonObject | null): LayoutState | null {
+export function readLayoutState(record: JsonObject | null): LayoutState | null {
   if (!record) return null;
 
   const activeModuleTab = readRibbonTab(record.activeModuleTab);
@@ -113,12 +139,18 @@ function readLayoutState(record: JsonObject | null): LayoutState | null {
   const focusedSlot = readFocusedSlot(record.focusedSlot);
   if (!activeModuleTab || !panelVisible) return null;
 
+  const viewportCompanion = readViewportCompanion(
+    record.viewportCompanion,
+    activeViewportMainModuleId,
+  );
+
   return {
     activeBottomPanelTab,
     activeModuleTab,
     activeViewportMainModuleId,
     focusedSlot,
     panelVisible,
+    viewportCompanion,
   };
 }
 
@@ -160,9 +192,66 @@ function readFocusedSlot(value: JsonValue | undefined): SlotId | null {
 }
 
 function readModuleId(value: JsonValue | undefined): ModuleId | null {
-  return typeof value === "string" && value.trim().length > 0
-    ? value
-    : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readViewportCompanion(
+  value: JsonValue | undefined,
+  activeViewportMainModuleId: ModuleId,
+): ViewportCompanion | null {
+  const record = asRecord(value);
+  if (!record) return null;
+
+  const moduleId = readModuleId(record.moduleId);
+  if (!moduleId) return null;
+  if (
+    typeof record.placement !== "string" ||
+    !VIEWPORT_COMPANION_PLACEMENTS.includes(
+      record.placement as ViewportCompanionPlacement,
+    )
+  ) {
+    return null;
+  }
+  if (record.reversed !== undefined && typeof record.reversed !== "boolean") {
+    return null;
+  }
+
+  return sanitizeViewportCompanion(
+    {
+      moduleId,
+      placement: record.placement as ViewportCompanionPlacement,
+      reversed: record.reversed,
+    },
+    activeViewportMainModuleId,
+  );
+}
+
+function sanitizeViewportCompanion(
+  companion: ViewportCompanion | null,
+  activeViewportMainModuleId: ModuleId,
+): ViewportCompanion | null {
+  if (!companion) return null;
+  const moduleId = companion.moduleId.trim();
+  const activeId = activeViewportMainModuleId.trim();
+  if (
+    moduleId.length === 0 ||
+    moduleId === activeId ||
+    isAnalyzeViewportModule(activeId) ||
+    isAnalyzeViewportModule(moduleId) ||
+    !isKnownViewportMainModuleId(moduleId) ||
+    !VIEWPORT_COMPANION_PLACEMENTS.includes(companion.placement)
+  ) {
+    return null;
+  }
+  return companion.reversed
+    ? { moduleId, placement: companion.placement, reversed: true }
+    : { moduleId, placement: companion.placement };
+}
+
+function isKnownViewportMainModuleId(moduleId: ModuleId): boolean {
+  return (VIEWPORT_MAIN_MODULE_IDS as readonly string[]).includes(moduleId);
 }
 
 function readWorkspaceLayoutSnapshot(): JsonObject | null {

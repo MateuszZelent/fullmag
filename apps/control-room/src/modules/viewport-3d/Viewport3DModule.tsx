@@ -1188,6 +1188,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   visualizationDebugSource,
   ...sceneProps
 }: Viewport3DFrameProps) {
+  const viewportCommandState = useViewport3DCommandState();
   const inspectorDestination = useViewport3DInspectorDestination();
   const onViewCommand = useCallback((id: string) => {
     void kernel.commands.execute(id, { source: "inspector", layout: kernel.layout, selection: kernel.selection, cameraRegistry: kernel.cameraRegistry });
@@ -1948,6 +1949,10 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
         sceneProps.frozenSpinsOverlayModel?.source ?? "none"
       }
       data-inspect-enabled={sceneProps.inspectEnabled ? "true" : "false"}
+      data-trim-mode={viewportCommandState.widgets.trim.mode}
+      data-dynamic-peel-enabled={
+        viewportCommandState.widgets.dynamicCameraPeel.enabled ? "true" : "false"
+      }
       data-primitive-object-count={sceneProps.primitiveModel?.objects.length ?? 0}
       data-primitive-object-ids={primitiveObjectIds}
       data-primitive-object-kinds={sceneProps.primitiveModel?.objects
@@ -1973,6 +1978,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     >
       <div className="fm-viewport-3d__hud" role="group" aria-label="3D view controls">
         <Viewport3DToolbar
+          hasSelectedObject={Boolean(sceneProps.selectedObjectId)}
           onCommand={onViewCommand}
           projection={sceneProps.cameraProjection}
           qualityProfileId={canvasContextProfileId}

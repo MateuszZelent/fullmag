@@ -3506,7 +3506,7 @@ pub async fn commit_authoring_transaction(
                 check_base_scene_revision(&current_scene, base_revision)?;
                 scene_document.revision = current_scene.revision;
             }
-            let committed = crate::commit_current_live_scene_document_for_context(
+            let committed = crate::commit_current_live_replaced_scene_document_for_context(
                 &state,
                 &request_context,
                 scene_document,

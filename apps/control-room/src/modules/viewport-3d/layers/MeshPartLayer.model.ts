@@ -670,3 +670,98 @@ export function resolveMeshPartWireframeEdgeIndices(
 
   return partModel.edgeIndices;
 }
+
+function canonicalTriangleKey(a: number, b: number, c: number): string {
+  let lo = a;
+  let mid = b;
+  let hi = c;
+  if (lo > mid) {
+    const tmp = lo;
+    lo = mid;
+    mid = tmp;
+  }
+  if (mid > hi) {
+    const tmp = mid;
+    mid = hi;
+    hi = tmp;
+  }
+  if (lo > mid) {
+    const tmp = lo;
+    lo = mid;
+    mid = tmp;
+  }
+  return `${lo}:${mid}:${hi}`;
+}
+
+export interface SharedFemInterfaceFaceKeys {
+  /** Coplanar interface triangles shared by 2+ visible opaque magnetic parts (strictly internal when uncut). */
+  readonly opaqueToOpaque: ReadonlySet<string>;
+  /** All triangles rendered by at least one visible opaque magnetic part (for suppressing transparent coplanar overlaps). */
+  readonly opaqueSurfaceFaces: ReadonlySet<string>;
+}
+
+export function buildSharedFemInterfaceFaceKeys(
+  parts: readonly {
+    readonly opaque: boolean;
+    readonly partId: string;
+    readonly surfaceIndices: Uint32Array | null;
+  }[],
+): SharedFemInterfaceFaceKeys {
+  const opaqueToOpaque = new Set<string>();
+  const opaqueSurfaceFaces = new Set<string>();
+  if (parts.length < 2) {
+    return { opaqueSurfaceFaces, opaqueToOpaque };
+  }
+
+  const firstOpaqueOwner = new Map<string, string>();
+  for (const part of parts) {
+    if (!part.opaque || !part.surfaceIndices?.length) continue;
+    const indices = part.surfaceIndices;
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const a = indices[i] ?? 0;
+      const b = indices[i + 1] ?? 0;
+      const c = indices[i + 2] ?? 0;
+      if (a === b || b === c || c === a) continue;
+      const key = canonicalTriangleKey(a, b, c);
+      opaqueSurfaceFaces.add(key);
+      const owner = firstOpaqueOwner.get(key);
+      if (owner === undefined) {
+        firstOpaqueOwner.set(key, part.partId);
+      } else if (owner !== part.partId) {
+        opaqueToOpaque.add(key);
+      }
+    }
+  }
+
+  return { opaqueSurfaceFaces, opaqueToOpaque };
+}
+
+/**
+ * Replaces triangles matching `suppressedFaceKeys` with degenerate `(a, a, a)`
+ * triangles so GPU rasterization discards coplanar bilayer interface overlaps
+ * while preserving exact triangle count, `faceIndex` picking alignment, and
+ * expanded vertex buffer sizes.
+ */
+export function suppressSharedFemInterfaceTriangles(
+  surfaceIndices: Uint32Array,
+  suppressedFaceKeys: ReadonlySet<string> | null | undefined,
+): Uint32Array {
+  if (!suppressedFaceKeys?.size || surfaceIndices.length < 3) {
+    return surfaceIndices;
+  }
+  let copy: Uint32Array | null = null;
+  for (let i = 0; i + 2 < surfaceIndices.length; i += 3) {
+    const a = surfaceIndices[i] ?? 0;
+    const b = surfaceIndices[i + 1] ?? 0;
+    const c = surfaceIndices[i + 2] ?? 0;
+    if (a === b || b === c || c === a) continue;
+    if (!suppressedFaceKeys.has(canonicalTriangleKey(a, b, c))) continue;
+    if (!copy) {
+      copy = Uint32Array.from(surfaceIndices);
+    }
+    copy[i] = a;
+    copy[i + 1] = a;
+    copy[i + 2] = a;
+  }
+  return copy ?? surfaceIndices;
+}

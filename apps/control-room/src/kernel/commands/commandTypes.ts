@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
 import type { RuntimeCommandPrecondition } from "../api/apiTypes";
 import type { LayoutController } from "../layout/LayoutController";
+import type { ModuleRegistry } from "../module/ModuleRegistry";
 import type { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import type { SelectionController } from "../selection/SelectionController";
 import type { AnalysisFieldOverlayController } from "../visualization/AnalysisFieldOverlayController";
@@ -48,6 +49,7 @@ export interface CommandContext {
   /** Original scene, mesh and run behind a compound Build + Study request. */
   meshBuildPin?: Pick<RuntimeCommandPrecondition, "scene_revision" | "mesh_revision" | "current_run">;
   layout?: LayoutController;
+  modules?: ModuleRegistry;
   objectMoveTool?: ObjectMoveToolController;
   projectDocument?: ProjectDocumentController;
   resourceData?: Readonly<Record<string, unknown>>;

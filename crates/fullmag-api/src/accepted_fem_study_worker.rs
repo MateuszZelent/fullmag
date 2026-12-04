@@ -641,6 +641,11 @@ pub(crate) fn validate_declared_outputs(outputs: &[StudyOutputPort]) -> Result<(
             StudyPortDataKind::State if output.port_id == "final_state" => {
                 final_state = true;
             }
+            StudyPortDataKind::State
+                if fullmag_session::repository_path::validate_store_id(&output.port_id).is_ok() =>
+            {
+                // Aliased post-stage SaveState checkpoint port (e.g. MuMax3 `add_save_state`).
+            }
             StudyPortDataKind::Scalar if output.port_id == "total_energy" => {}
             _ => bail!(
                 "accepted FEM CPU study output `{}` is outside final_state/total_energy contract",
@@ -780,6 +785,43 @@ mod source_contract_tests {
         let source = include_str!("accepted_fem_study_worker.rs");
         assert!(source.contains("StudyPortDataKind::State if output.port_id == \"final_state\""));
         assert!(source.contains("StudyPortDataKind::Scalar if output.port_id == \"total_energy\""));
+    }
+
+    #[test]
+    fn validate_declared_outputs_accepts_aliased_save_state_ports_and_rejects_invalid_store_ids() {
+        use super::validate_declared_outputs;
+        use fullmag_authoring::{StudyOutputPort, StudyPortDataKind};
+
+        let port = |port_id: &str, data_kind: StudyPortDataKind| StudyOutputPort {
+            port_id: port_id.to_string(),
+            data_kind,
+        };
+        assert!(validate_declared_outputs(&[
+            port("final_state", StudyPortDataKind::State),
+            port("m_final", StudyPortDataKind::State),
+        ])
+        .is_ok());
+        assert!(validate_declared_outputs(&[
+            port("final_state", StudyPortDataKind::State),
+            port("m_final", StudyPortDataKind::State),
+            port("total_energy", StudyPortDataKind::Scalar),
+        ])
+        .is_ok());
+        // Missing final_state -> error.
+        assert!(validate_declared_outputs(&[port("m_final", StudyPortDataKind::State)]).is_err());
+        // Duplicate aliased SaveState port -> error.
+        assert!(validate_declared_outputs(&[
+            port("final_state", StudyPortDataKind::State),
+            port("m_final", StudyPortDataKind::State),
+            port("m_final", StudyPortDataKind::State),
+        ])
+        .is_err());
+        // Path-like non-store-id port -> error.
+        assert!(validate_declared_outputs(&[
+            port("final_state", StudyPortDataKind::State),
+            port("states/m0.ovf", StudyPortDataKind::State),
+        ])
+        .is_err());
     }
 
     #[test]

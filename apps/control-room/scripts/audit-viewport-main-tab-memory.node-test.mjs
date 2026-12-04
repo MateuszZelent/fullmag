@@ -26,6 +26,7 @@ test("audits every registered heavy center tab and the 3D-only lifecycle signals
     "field-map",
     "analysis-plots",
     "live-charts",
+    "script-editor",
   ]) {
     assert.match(script, new RegExp(moduleId));
   }

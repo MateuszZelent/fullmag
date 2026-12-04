@@ -705,7 +705,11 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
         api.resourceCacheScope,
       );
       invalidateAuthoringMutationDependents(resources, "magnetization", revision);
-      const syncWarning = await syncAuthoringScriptBestEffort(api, sessionScopeKey);
+      const syncWarning = await syncAuthoringScriptBestEffort(
+        api,
+        sessionScopeKey,
+        response.committed_scene,
+      );
       if (!historyContext.isCurrentSessionScope()) return false;
 
       const receipt = response.magnetization_apply;

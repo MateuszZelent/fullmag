@@ -5,6 +5,7 @@ import {
   Box,
   Compass,
   Database,
+  FileCode2,
   LineChart,
   ListChecks,
   type LucideIcon,
@@ -22,4 +23,5 @@ export const EXPLORER_TABS: ReadonlyArray<{ id: ExplorerTabId; label: string; ic
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "helper", label: "Helper", icon: Compass },
   { id: "errors", label: "Errors", icon: AlertOctagon },
+  { id: "script-outline", label: "Outline", icon: FileCode2 },
 ];

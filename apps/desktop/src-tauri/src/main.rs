@@ -119,6 +119,7 @@ fn main() {
             script_run::python_interpreter_status,
             script_run::python_interpreter_set,
             script_save::script_save_new,
+            script_save::script_save_and_bind,
         ])
         .run(tauri::generate_context!())
         .expect("error while running fullmag-ui");

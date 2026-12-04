@@ -82,7 +82,7 @@ def test_bound_source_cannot_be_reinterpreted_as_an_analytic_primitive():
 def test_imported_units_survive_both_canonical_script_render_paths(scale, units, expected):
     import fullmag as fm
     from pathlib import Path
-    from fullmag.runtime.script_builder import (
+    from fullmag.runtime.script_builder.domains.geometry_materials import (
         _render_shape_expression, _render_geometry_expr_from_override,
     )
     params = {"source": "not-read.stl", "scale": scale, "units": units}

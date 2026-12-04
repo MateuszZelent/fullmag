@@ -4,8 +4,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from numbers import Real
-from typing import Literal, TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
+from fullmag._schema_meta import ParamMeta
 from fullmag._validation import (
     as_vector3,
     infer_geometry_format,
@@ -2040,11 +2041,23 @@ class Box(_GeometryOps):
 
     def __init__(
         self,
-        size_or_x: tuple[float, float, float] | float | None = None,
-        y: float | None = None,
-        z: float | None = None,
+        size_or_x: Annotated[
+            tuple[float, float, float] | float | None,
+            ParamMeta(unit="m", min=0.0, exclusive_min=True, group="dimensions"),
+        ] = None,
+        y: Annotated[
+            float | None,
+            ParamMeta(unit="m", min=0.0, exclusive_min=True, group="dimensions"),
+        ] = None,
+        z: Annotated[
+            float | None,
+            ParamMeta(unit="m", min=0.0, exclusive_min=True, group="dimensions"),
+        ] = None,
         *,
-        size: tuple[float, float, float] | None = None,
+        size: Annotated[
+            tuple[float, float, float] | None,
+            ParamMeta(unit="m", min=0.0, exclusive_min=True, group="dimensions"),
+        ] = None,
         name: str = "box",
     ) -> None:
         # Support both Box(size=(dx,dy,dz)) and Box(dx, dy, dz)
@@ -2723,9 +2736,9 @@ class ArrayAxisSpec:
     pitch_m: float = 0.0
     relative_factor: float = 1.0
     gap_m: float = 0.0
-    step_translation_extra_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    step_rotation_euler_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    step_scale_factor: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    step_translation_extra_m: Annotated[tuple[float, float, float], ParamMeta(unit="m")] = (0.0, 0.0, 0.0)
+    step_rotation_euler_deg: Annotated[tuple[float, float, float], ParamMeta(unit="deg")] = (0.0, 0.0, 0.0)
+    step_scale_factor: Annotated[tuple[float, float, float], ParamMeta(unit="1")] = (1.0, 1.0, 1.0)
 
     def __init__(
         self,
@@ -2734,12 +2747,12 @@ class ArrayAxisSpec:
         count: int = 1,
         direction: str = "positive",
         spacing_mode: str = "lattice_step",
-        pitch_m: float = 0.0,
-        relative_factor: float = 1.0,
-        gap_m: float = 0.0,
-        step_translation_extra_m: Sequence[float] = (0.0, 0.0, 0.0),
-        step_rotation_euler_deg: Sequence[float] = (0.0, 0.0, 0.0),
-        step_scale_factor: Sequence[float] = (1.0, 1.0, 1.0),
+        pitch_m: Annotated[float, ParamMeta(unit="m")] = 0.0,
+        relative_factor: Annotated[float, ParamMeta(unit="1")] = 1.0,
+        gap_m: Annotated[float, ParamMeta(unit="m")] = 0.0,
+        step_translation_extra_m: Annotated[Sequence[float], ParamMeta(unit="m")] = (0.0, 0.0, 0.0),
+        step_rotation_euler_deg: Annotated[Sequence[float], ParamMeta(unit="deg")] = (0.0, 0.0, 0.0),
+        step_scale_factor: Annotated[Sequence[float], ParamMeta(unit="1")] = (1.0, 1.0, 1.0),
     ) -> None:
         axis_norm = str(axis).strip().lower()
         if axis_norm not in {"x", "y", "z"}:

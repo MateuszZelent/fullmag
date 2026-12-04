@@ -7,7 +7,7 @@ import { SavedFieldMap } from "./SavedFieldMap";
 import { useSavedFieldPresentation } from "@/kernel/visualization/useObjectVisualization";
 
 import { useKernel } from "@/kernel/KernelContext";
-import { useLayoutSelector } from "@/kernel/layout/useLayout";
+import { isCenterModuleVisible, useLayoutSelector } from "@/kernel/layout/useLayout";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { decodeFieldVector } from "@/kernel/api/codecs";
 import { normalizeTensorProjection } from "@/kernel/api/tensorFieldProjection";
@@ -159,10 +159,8 @@ function useFieldMapModuleController() {
   const [compositionFrame, setCompositionFrame] = useState<PlanarCompositionFrame | null>(null);
   const [renderEvidence, setRenderEvidence] =
     useState<PlanarRenderEvidence | null>(null);
-  const active = useLayoutSelector(
-    (layoutState) =>
-      layoutState.activeViewportMainModuleId === "field-map" ||
-      layoutState.viewportCompanion?.moduleId === "field-map",
+  const active = useLayoutSelector((state) =>
+    isCenterModuleVisible(state, "field-map"),
   );
   const visualization = useVisualizationStateResource({ enabled: active });
   const canonicalPlanar = visualization.data?.planar;

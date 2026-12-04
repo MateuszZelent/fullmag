@@ -15,7 +15,7 @@ from fullmag.runtime.scene_document import (
     build_builder_from_scene_document,
     build_scene_document_from_builder,
 )
-from fullmag.runtime.script_builder import _render_preset_texture_expr
+from fullmag.runtime.script_builder.domains.geometry_materials import _render_preset_texture_expr
 
 
 def test_clamp_modes_repeat_mirror_and_background_evaluate_accurately() -> None:

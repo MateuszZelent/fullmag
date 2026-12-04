@@ -1,0 +1,4272 @@
+"""StatementIR emitter and canonical renderer for all study stages and multi-stage sequencing."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import copy
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+from fullmag.runtime.script_builder.authoring_doc import (
+    AuthoringDoc,
+    normalize_adaptive_timestep_fields,
+    normalize_region_vars_mapping,
+)
+from fullmag.runtime.script_builder.domains.antennas_fields import (
+    _ANTENNA_SCENE_COLLECTIONS,
+    _MaskAntennaRenderer,
+    _render_add_mask_field_drive_lines,
+    _render_antenna_field_solve_definition_expr,
+    _render_antenna_projection_expr,
+    _render_antenna_spectrum_request_expr,
+    _render_regional_field_drive_expr,
+    _render_regional_field_drive_payload_expr,
+    _render_solved_antenna_drive_expr,
+    _render_update_mask_field_drive_line,
+)
+from fullmag.runtime.script_builder.domains.geometry_materials import (
+    _magnet_variable_names,
+    _render_initial_magnetization,
+    _render_study_magnetization_initializer,
+    _safe_identifier,
+    _scene_float_sequence,
+    _unique_identifier,
+)
+from fullmag.runtime.script_builder.domains.mechanics import (
+    _render_equilibrium_mechanics_expr,
+)
+from fullmag.runtime.script_builder.domains.outputs_monitors import (
+    _apply_autosave_output_action,
+    _has_scene_stage_content,
+    _py_sampling_period,
+    _reject_unrendered_scene_nested_fields,
+    _render_outputs,
+    _render_scene_relax_table_autosave_suffix,
+    _render_scene_sampling_outputs,
+    _render_scene_stage_autosave_suffix,
+    _render_stage_autosave,
+    _render_table_autosave_policy,
+    _requested_sampling_period_from_ir,
+    _stage_autosave_with_override,
+    _sync_stage_output_snapshot,
+    _table_autosave_from_override,
+)
+from fullmag.runtime.script_builder.domains.runtime_solver import (
+    _advanced_policy_with_overrides,
+    _max_error_policy_with_overrides,
+    _non_negative_int,
+    _override_external_field,
+    _override_number,
+    _override_string,
+    _positive_int,
+    _py_tuple3,
+    _python_keyword_args,
+    _python_literal,
+    _render_execution_intent,
+    _render_solver_call,
+    _surface_call,
+    _validate_adaptive_snapshot,
+)
+from fullmag.runtime.script_builder.render import register_domain_emitter
+from fullmag.runtime.script_builder.statement_ir import (
+    AssignStmt,
+    CallStmt,
+    CommentBanner,
+    DEFAULT_STYLE,
+    MethodChainStmt,
+    RawExpr,
+    StatementMeta,
+    StatementNode,
+    SurfaceKind,
+    format_float_roundtrip,
+    format_literal,
+    format_number,
+    format_string,
+)
+
+if TYPE_CHECKING:
+    from fullmag.model.problem import Problem
+    from fullmag.runtime.loader import LoadedStage
+
+try:
+    from fullmag.runtime.script_builder.extractors import (
+        _finite_number,
+        _has_captured_uniform_field,
+        _material_dmi_mirror_matches,
+        _normalize_mapping,
+        _number_or_none,
+        _problem_external_field,
+        _run_damping,
+        _spin_wave_bc_payload,
+        _staged_mask_payloads,
+        _study_table_autosave,
+        _text_value,
+        _with_run_damping,
+    )
+    from fullmag.init.magnetization import SampledMagnetization, UniformMagnetization
+    from fullmag.model.antenna import RegionalFieldDrive
+    from fullmag.model.dynamics import AdaptiveTimestep
+    from fullmag.model.eigen import serialize_k_sampling
+    from fullmag.model.energy import (
+        BulkDMI,
+        CubicAnisotropy,
+        Demag,
+        Exchange,
+        InterfacialDMI,
+        Magnetoelastic,
+        OerstedCylinder,
+        OerstedField,
+        RotatedInterfacialDMI,
+        ThermalNoise,
+        UniaxialAnisotropy,
+        Zeeman,
+    )
+    from fullmag.runtime.execution_intent import (
+        EXECUTION_INTENT_KEYS,
+        validate_execution_intent_fields,
+    )
+    from fullmag.model.study import (
+        AntennaFieldSolve,
+        Eigenmodes,
+        FieldOnly,
+        FiniteKResponseAnalysis,
+        FrequencyResponse,
+        Hysteresis,
+        Relaxation,
+        TableAutosave,
+        TimeEvolution,
+    )
+except ModuleNotFoundError:
+    EXECUTION_INTENT_KEYS = frozenset({"interactive_session_requested", "wait_for_solve"})
+
+    def validate_execution_intent_fields(
+        source: Mapping[str, object], *, context: str = "stage"
+    ) -> dict[str, bool]:
+        result: dict[str, bool] = {}
+        for key in EXECUTION_INTENT_KEYS:
+            if key in source:
+                val = source[key]
+                if not isinstance(val, bool):
+                    raise ValueError(f"{context}.{key} must be a bool")
+                result[key] = val
+        return result
+    def _normalize_mapping(value: object) -> dict[str, object]:
+        return dict(value) if isinstance(value, Mapping) else {}
+
+    def _number_or_none(value: object) -> float | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            num = float(value)
+            return num if math.isfinite(num) else None
+        if isinstance(value, str) and value.strip():
+            try:
+                num = float(value.strip())
+            except ValueError:
+                return None
+            return num if math.isfinite(num) else None
+        return None
+
+    def _finite_number(value: object) -> float | None:
+        return _number_or_none(value)
+
+    def _text_value(value: object) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    def _spin_wave_bc_payload(value: object) -> object:
+        return value
+
+    def serialize_k_sampling(value: object) -> object:
+        return value if isinstance(value, Mapping) else None
+
+
+def _py_repr(value: str) -> str:
+    return format_string(value, style=DEFAULT_STYLE)
+
+
+def _py_number(value: float) -> str:
+    return format_number(value, exact=False, context="numeric literal")
+
+
+def _py_float_roundtrip(value: float) -> str:
+    return format_float_roundtrip(value)
+
+
+def _py_literal(value: object) -> str:
+    return format_literal(
+        value,
+        style=DEFAULT_STYLE,
+        float_mode="compact",
+        allow_none=True,
+        context="canonical rewrite",
+    )
+
+
+def _study_magnetization_assignments(value: object) -> list[dict[str, object]]:
+    batch = _normalize_mapping(value)
+    assignments = batch.get("assignments")
+    if (
+        set(batch) != {"schema_version", "assignments"}
+        or batch["schema_version"] != "fullmag.magnetization-assignments.v1"
+        or not isinstance(assignments, list)
+        or not assignments
+    ):
+        raise ValueError("invalid study magnetization assignment batch")
+    for assignment in assignments:
+        if (
+            not isinstance(assignment, dict)
+            or set(assignment) != {"object_id", "region_id", "initializer"}
+            or not isinstance(assignment["object_id"], str)
+            or not assignment["object_id"].strip()
+            or (assignment["region_id"] is not None
+                and (not isinstance(assignment["region_id"], str) or not assignment["region_id"].strip()))
+            or (assignment["initializer"] is not None and not isinstance(assignment["initializer"], dict))
+        ):
+            raise ValueError("invalid study magnetization assignment")
+    return assignments
+
+
+def _render_study_magnetization_assignment(
+    object_id: str,
+    region_id: str | None,
+    initializer: dict[str, object] | None,
+    *,
+    magnet_vars: Mapping[str, str],
+    region_vars: Mapping[tuple[str, str], str],
+) -> str:
+    magnet_var = magnet_vars.get(object_id)
+    if magnet_var is None:
+        raise ValueError(f"unknown magnetization assignment object {object_id!r}")
+    if region_id is None and initializer is None:
+        return f"{magnet_var}.m.clear()"
+    target = f"{magnet_var}.m"
+    if region_id is not None:
+        region_var = region_vars.get((object_id, region_id))
+        if region_var is None:
+            raise ValueError(f"unknown magnetization assignment region {object_id!r}/{region_id!r}")
+        target = f"{region_var}.texture"
+    expression = "None" if initializer is None else _render_study_magnetization_initializer(initializer)
+    return f"{target} = {expression}"
+
+
+def _scene_antenna_stage_sequence(builder: Mapping[str, object]) -> list[dict[str, object]]:
+    """Bind ordered authored actions to their canonical collection inventory."""
+    inventory: dict[str, dict[str, dict[str, object]]] = {}
+    for collection in _ANTENNA_SCENE_COLLECTIONS:
+        entries = builder.get(collection, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{collection} must be a list")
+        indexed: dict[str, dict[str, object]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+                raise ValueError(f"{collection} requires objects with nonempty ids")
+            if entry["id"] in indexed:
+                raise ValueError(f"duplicate {collection} id {entry['id']!r}")
+            indexed[entry["id"]] = entry
+        inventory[collection] = indexed
+    stages = builder.get("stages") or []
+    pipeline = builder.get("study_pipeline")
+    if isinstance(pipeline, Mapping):
+        stages = []
+        pending_assignments: list[dict[str, object]] = []
+
+        def visit(nodes: object) -> None:
+            if not isinstance(nodes, list):
+                raise ValueError("study_pipeline.nodes/children must be a list")
+            for node in nodes:
+                if not isinstance(node, Mapping):
+                    raise ValueError("study_pipeline nodes must be objects")
+                enabled = node.get("enabled", True)
+                if not isinstance(enabled, bool):
+                    raise ValueError("study_pipeline node enabled must be a boolean")
+                node_kind = node.get("node_kind")
+                if node_kind == "group":
+                    if enabled:
+                        visit(node.get("children", []))
+                elif node_kind == "primitive":
+                    payload = node.get("payload")
+                    if not isinstance(payload, Mapping):
+                        if not enabled:
+                            continue
+                        raise ValueError("primitive pipeline node requires payload")
+                    stage = dict(payload)
+                    physical = node.get("stage_kind") in {"run", "relax"}
+                    for key in ("magnetization_assignments", "stage_magnetization_assignments"):
+                        if key not in stage:
+                            continue
+                        if pipeline.get("version") != "study_pipeline.v2" or not physical:
+                            raise ValueError("magnetization assignments require a v2 Run or Relax node")
+                        assignments = _study_magnetization_assignments(stage[key])
+                        if key == "magnetization_assignments":
+                            pending_assignments.extend(assignments)
+                            del stage[key]
+                    if not enabled:
+                        continue
+                    if "external_field" in stage and (not physical or node.get("source") != "script_imported"):
+                        raise ValueError("stage external_field requires a script-imported Run or Relax")
+                    if physical and pending_assignments:
+                        stage["magnetization_assignments"] = {
+                            "schema_version": "fullmag.magnetization-assignments.v1",
+                            "assignments": pending_assignments.copy(),
+                        }
+                        pending_assignments.clear()
+                    stage["kind"] = node["stage_kind"]
+                    stage.setdefault("stage_id", node["id"])
+                    stages.append(stage)
+                elif enabled:
+                    raise ValueError("scene pipeline requires the shared study pipeline materializer")
+        visit(pipeline.get("nodes"))
+    consumed = {collection: set() for collection in _ANTENNA_SCENE_COLLECTIONS}
+    def bind(stage: dict[str, object], field: str, collection: str, identifier: object) -> dict[str, object]:
+        embedded = stage.get(field)
+        if isinstance(embedded, Mapping):
+            identifier = embedded.get("id")
+        item = inventory[collection].get(identifier) if isinstance(identifier, str) else None
+        if item is None:
+            raise ValueError(f"dangling {collection} reference {identifier!r}")
+        if embedded is not None and embedded != item:
+            raise ValueError(f"conflicting {collection} payload {identifier!r}")
+        if identifier in consumed[collection] and collection != "antenna_target_projections":
+            raise ValueError(f"duplicate {collection} action {identifier!r}")
+        consumed[collection].add(identifier)
+        stage[field] = item
+        return item
+    result = []
+    for raw_stage in stages:
+        if not isinstance(raw_stage, Mapping):
+            raise ValueError("scene stages must be objects")
+        stage = dict(raw_stage)
+        kind = stage.get("kind")
+        if kind == "antenna_field_solve":
+            definition = bind(stage, "definition", "antenna_field_solve_stages", stage.get("stage_id"))
+            if "port_mode_ids" in stage and stage["port_mode_ids"] != definition["port_mode_ids"]:
+                raise ValueError("conflicting antenna solve port_mode_ids")
+        elif kind == "antenna_source_spectrum":
+            bind(stage, "request", "antenna_spectrum_requests", stage.get("stage_id"))
+        elif kind == "add_solved_antenna_drive":
+            drive = bind(stage, "drive", "solved_antenna_drives", stage.get("stage_id"))
+            bind(stage, "projection", "antenna_target_projections", drive["projection_ref"])
+        result.append(stage)
+    return result
+
+
+def _enabled_scene_stages(stages: list[object]) -> list[object]:
+    enabled: list[object] = []
+    for index, stage in enumerate(stages):
+        if not isinstance(stage, Mapping):
+            raise ValueError(f"SceneDocument stages[{index}] must be an object")
+        flag = stage.get("enabled", True)
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"SceneDocument stages[{index}].enabled must be a boolean"
+            )
+        # For these commands the flag is the value being assigned. Their
+        # pipeline node has its own enable flag, checked during traversal.
+        if flag or stage.get("kind") in {
+            "set_spin_torque_enabled", "table_autosave", "autosave", "fft_response",
+        }:
+            enabled.append(stage)
+    return enabled
+
+
+def _rendered_external_field(
+    base_field: list[float] | None, overrides: Mapping[str, object],
+) -> tuple[list[float] | None, bool]:
+    explicit_override = _override_external_field(overrides.get("external_field"))
+    if explicit_override is not None:
+        return list(explicit_override), True
+    if "external_field" in overrides and overrides["external_field"] is None:
+        return None, True
+    return base_field, False
+
+
+def _pipeline_external_fields(nodes: object) -> dict[str, list[float] | None]:
+    fields = {}
+    if not isinstance(nodes, list):
+        return fields
+    for node in nodes:
+        if not isinstance(node, Mapping) or not node.get("enabled", True):
+            continue
+        if node.get("node_kind") == "group":
+            fields.update(_pipeline_external_fields(node.get("children")))
+        elif node.get("node_kind") == "primitive":
+            payload = node.get("payload")
+            if not isinstance(payload, Mapping) or "external_field" not in payload:
+                continue
+            if node.get("source") != "script_imported" or node.get("stage_kind") not in {"run", "relax"}:
+                raise ValueError("stage external_field requires a script-imported Run or Relax")
+            stage_id = payload.get("stage_id", node.get("id"))
+            if isinstance(stage_id, str):
+                fields[stage_id] = _parse_stage_external_field(payload["external_field"])
+    return fields
+
+
+def _external_field_stage_overrides(
+    stages: Sequence[LoadedStage], base_field: list[float] | None,
+    pipeline: object, explicit_field_override: bool,
+) -> dict[int, list[float] | None]:
+    if isinstance(pipeline, Mapping):
+        fields = _pipeline_external_fields(pipeline.get("nodes"))
+        result = {}
+        for index, stage in enumerate(stages):
+            if _has_captured_uniform_field(stage):
+                kind = "relax" if isinstance(stage.problem.study, Relaxation) else "run"
+                stage_id = stage.stage_id or f"stage_{index + 1}_{kind}"
+                if stage_id in fields:
+                    result[index] = fields[stage_id]
+        return result
+    if explicit_field_override:
+        return {}
+    return {
+        index: field
+        for index, stage in enumerate(stages)
+        if _has_captured_uniform_field(stage)
+        and (field := _problem_external_field(stage.problem)) != base_field
+    }
+
+
+def _parse_stage_external_field(value: object) -> list[float] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 3
+        or any(type(component) not in (float, int) or not math.isfinite(component) for component in value)
+    ):
+        raise ValueError("stage external_field must be a 3-component finite vector in tesla")
+    return [float(component) for component in value]
+
+
+def _render_external_field_call(field: list[float], surface: str) -> str:
+    values = ", ".join(_py_float_roundtrip(component) for component in field)
+    return f"{_surface_call(surface, 'b_ext')}({values})"
+
+
+def _render_external_field_change(
+    lines: list[str], active: list[float] | None, field: list[float] | None, surface: str,
+) -> list[float] | None:
+    if active != field:
+        if field is None:
+            raise ValueError("canonical Python DSL cannot clear the external field after it has been set")
+        lines.append(_render_external_field_call(field, surface))
+    return field
+
+
+def _render_relax_adaptive_policy_args(policy: AdaptiveTimestep) -> list[str]:
+    if policy._tolerance_mode == "max_error":
+        args: list[str] = []
+        if policy.dt_initial is not None:
+            args.append(f"dt_initial={_py_number(policy.dt_initial)}")
+        args.extend(
+            [
+                f"max_err={_py_number(policy.atol)}",
+                f"dt_min={_py_number(policy.dt_min)}",
+            ]
+        )
+        if policy.dt_max is not None:
+            args.append(f"dt_max={_py_number(policy.dt_max)}")
+        return args
+
+    adaptive_parts = [
+        f"atol={_py_number(policy.atol)}",
+        f"rtol={_py_number(policy.rtol)}",
+        "dt_initial="
+        + ("None" if policy.dt_initial is None else _py_number(policy.dt_initial)),
+        f"dt_min={_py_number(policy.dt_min)}",
+        "dt_max=" + ("None" if policy.dt_max is None else _py_number(policy.dt_max)),
+        f"safety={_py_number(policy.safety)}",
+        f"growth_limit={_py_number(policy.growth_limit)}",
+        f"shrink_limit={_py_number(policy.shrink_limit)}",
+    ]
+    if policy.max_spin_rotation is not None:
+        adaptive_parts.append(
+            f"max_spin_rotation={_py_number(policy.max_spin_rotation)}"
+        )
+    if policy.norm_tolerance is not None:
+        adaptive_parts.append(f"norm_tolerance={_py_number(policy.norm_tolerance)}")
+    return [
+        "adaptive_timestep=fm.AdaptiveTimestep("
+        + ", ".join(adaptive_parts)
+        + ")"
+    ]
+
+
+def _render_stages(
+    stages: Sequence[LoadedStage],
+    *,
+    overrides: dict[str, object],
+    surface: str,
+    magnet_vars: dict[str, str],
+    initial_outputs: Sequence[object],
+    initial_table: TableAutosave | None,
+    base_damping: Mapping[str, float],
+    stage_fields: Mapping[int, list[float] | None],
+    base_field: list[float] | None,
+    initial_field: list[float] | None,
+    magnet_names: dict[str, str],
+    region_vars: dict[tuple[str, str], str],
+    source_root: Path,
+    mask_renderer: "_MaskAntennaRenderer | None" = None,
+    source_preparation_assets=None,
+    stage_level_constraints: Sequence[Mapping[str, object]] = (),
+    selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
+) -> list[str]:
+    if not stages:
+        return []
+    if mask_renderer is None:
+        mask_renderer = _MaskAntennaRenderer(
+            reserved_names={"study", "fm", *magnet_vars.values(), *region_vars.values()},
+            source_root=source_root,
+        )
+    solver_override = _normalize_mapping(overrides.get("solver"))
+    stage_overrides = overrides.get("stages")
+    is_study_surface = surface == "study"
+    active_outputs = list(initial_outputs)
+    table_override = _table_autosave_from_override(overrides.get("table_autosave"))
+    inherits_table = True
+    lines = ["# Stages" if is_study_surface else "# Run"]
+    magnet_vars_by_id = {
+        object_id: magnet_vars[name]
+        for object_id, name in magnet_names.items()
+        if name in magnet_vars
+    }
+    previous_dynamics_signature: dict[str, object] | None = None
+    active_field = initial_field
+    for index, stage in enumerate(stages):
+        stage_override = _stage_override_for(stage_overrides, index=index, stage=stage)
+        lines.extend(_render_execution_intent(stage.problem.runtime_metadata, overrides=stage_override, surface=surface))
+        for assignment in stage.magnetization_assignments:
+            initializer = assignment.initializer
+            if isinstance(initializer, SampledMagnetization) and initializer.source_path and assignment.region_id is None:
+                magnet_var = magnet_vars[magnet_names[assignment.object_id]]
+                rendered = _render_initial_magnetization(
+                    initializer, magnet_var=magnet_var, source_root=source_root
+                )
+                lines.extend(rendered if isinstance(rendered, list) else [rendered])
+                continue
+            lines.append(_render_study_magnetization_assignment(
+                assignment.object_id, assignment.region_id,
+                initializer.to_ir() if initializer is not None else None,
+                magnet_vars=magnet_vars_by_id, region_vars=region_vars,
+            ))
+        if is_study_surface and stage.problem.study is not None:
+            output_lines, active_outputs = _sync_stage_output_snapshot(
+                active_outputs,
+                stage,
+                magnet_vars,
+                surface=surface,
+            )
+            lines.extend(output_lines)
+        if stage.action is not None:
+            action_kind = str(stage.action.get("kind") if isinstance(stage.action, dict) else "").strip().lower()
+            if action_kind == "table_autosave":
+                inherits_table = False
+            if action_kind == "antenna_field_solve":
+                if not is_study_surface:
+                    raise ValueError("antenna_field_solve action requires the study API surface")
+                definition = _normalize_mapping(stage.action.get("definition"))
+                if not definition:
+                    raise ValueError("antenna_field_solve action requires its definition")
+                lines.append(
+                    "study.stages.add_antenna_field_solve("
+                    f"id={_py_literal(definition['id'])}, "
+                    f"definition={_render_antenna_field_solve_definition_expr(definition, source_preparation_assets=source_preparation_assets)})"
+                )
+                continue
+            if action_kind == "antenna_source_spectrum":
+                if not is_study_surface:
+                    raise ValueError("antenna_source_spectrum action requires the study API surface")
+                request = _normalize_mapping(stage.action.get("request"))
+                if not request:
+                    raise ValueError("antenna_source_spectrum action requires its request")
+                lines.append(
+                    "study.add_antenna_spectrum_request("
+                    f"request={_render_antenna_spectrum_request_expr(request)})"
+                )
+                continue
+            if action_kind == "add_solved_antenna_drive":
+                if not is_study_surface:
+                    raise ValueError("add_solved_antenna_drive requires the study API surface")
+                projection = _normalize_mapping(stage.action.get("projection"))
+                drive = _normalize_mapping(stage.action.get("drive"))
+                if not projection or not drive:
+                    raise ValueError("add_solved_antenna_drive requires projection and drive")
+                lines.append(
+                    "study.add_solved_antenna_drive("
+                    f"drive={_render_solved_antenna_drive_expr(drive)}, "
+                    f"projection={_render_antenna_projection_expr(projection)})"
+                )
+                continue
+            if action_kind == "save_state":
+                artifact_name = str(stage.action.get("artifact_name") or "state_snapshot")
+                call_parts = [f"artifact_name={_py_repr(artifact_name)}"]
+                action_format = _text_value(stage.action.get("format"))
+                action_dataset = _text_value(stage.action.get("dataset"))
+                if action_format:
+                    call_parts.append(f"format={_py_repr(action_format)}")
+                if action_dataset:
+                    call_parts.append(f"dataset={_py_repr(action_dataset)}")
+                if is_study_surface:
+                    stage_spec = f"fm.save_state_stage({', '.join(call_parts)})"
+                    stage_id_arg = (
+                        f", stage_id={_py_repr(stage.stage_id)}"
+                        if stage.stage_id is not None
+                        else ""
+                    )
+                    lines.append(
+                        f"study.stages.add_stage({stage_spec}{stage_id_arg})"
+                    )
+                continue
+            if action_kind == "load_state":
+                if not is_study_surface:
+                    raise ValueError("load_state action requires the study API surface")
+                call_parts = []
+                artifact_name = _text_value(stage.action.get("artifact_name"))
+                state_path = _text_value(stage.action.get("state_path"))
+                if artifact_name:
+                    call_parts.append(f"artifact_name={_py_repr(artifact_name)}")
+                if state_path:
+                    call_parts.append(f"state_path={_py_repr(state_path)}")
+                for key in ("format", "dataset"):
+                    value = _text_value(stage.action.get(key))
+                    if value:
+                        call_parts.append(f"{key}={_py_repr(value)}")
+                sample_index = stage.action.get("sample_index")
+                if sample_index is not None:
+                    call_parts.append(f"sample_index={int(sample_index)}")
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.add_load_state({', '.join(call_parts)})")
+                continue
+            if action_kind == "set_transport_current":
+                if not is_study_surface:
+                    raise ValueError(
+                        "set_transport_current action requires the study API surface"
+                    )
+                module_id = _text_value(stage.action.get("module_id"))
+                values = stage.action.get("terminal_outward_current_density_Apm2")
+                if not module_id or not isinstance(values, dict):
+                    raise ValueError(
+                        "set_transport_current action requires module_id and terminal current mapping"
+                    )
+                call_parts = [
+                    f"module_id={_py_repr(module_id)}",
+                    "terminal_outward_current_density_Apm2=" + _py_literal(values),
+                ]
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(
+                    f"study.stages.set_transport_current({', '.join(call_parts)})"
+                )
+                continue
+            if action_kind == "set_spin_torque_enabled":
+                if not is_study_surface:
+                    raise ValueError(
+                        "set_spin_torque_enabled action requires the study API surface"
+                    )
+                module_id = _text_value(stage.action.get("module_id"))
+                enabled = stage.action.get("enabled")
+                if not module_id or not isinstance(enabled, bool):
+                    raise ValueError(
+                        "set_spin_torque_enabled action requires module_id and bool enabled"
+                    )
+                call_parts = [
+                    f"module_id={_py_repr(module_id)}",
+                    f"enabled={enabled!r}",
+                ]
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(
+                    f"study.stages.set_spin_torque_enabled({', '.join(call_parts)})"
+                )
+                continue
+            if action_kind == "change_device":
+                action_device = _text_value(stage.action.get("device")) or "auto"
+                if is_study_surface:
+                    lines.append(f"study.stages.change_device({_py_repr(action_device)})")
+                continue
+            if action_kind == "add_field_drive":
+                drive = stage.action.get("drive")
+                if isinstance(drive, RegionalFieldDrive):
+                    drive_expr = _render_regional_field_drive_expr(drive)
+                elif isinstance(drive, dict):
+                    drive_expr = _render_regional_field_drive_payload_expr(drive)
+                else:
+                    raise TypeError("add_field_drive action requires a RegionalFieldDrive")
+                if not is_study_surface:
+                    raise ValueError("add_field_drive action requires the study API surface")
+                call_parts = [drive_expr]
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.add_field_drive({', '.join(call_parts)})")
+                continue
+            if action_kind == "add_mask_field_drive":
+                if not is_study_surface:
+                    raise ValueError("add_mask_field_drive action requires the study API surface")
+                lines.extend(
+                    _render_add_mask_field_drive_lines(
+                        mask_renderer,
+                        _staged_mask_payloads([stage.action])[0],
+                        stage.stage_id,
+                    )
+                )
+                continue
+            if action_kind == "update_mask_field_drive":
+                if not is_study_surface:
+                    raise ValueError("update_mask_field_drive action requires the study API surface")
+                lines.append(
+                    _render_update_mask_field_drive_line(mask_renderer, stage.action, stage.stage_id)
+                )
+                continue
+            if action_kind == "remove_field_drive":
+                if not is_study_surface:
+                    raise ValueError("remove_field_drive action requires the study API surface")
+                drive_id = _text_value(stage.action.get("drive_id"))
+                if not drive_id:
+                    raise ValueError("remove_field_drive action requires drive_id")
+                mask_renderer.remove(drive_id)
+                call_parts = [_py_repr(drive_id)]
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.remove_field_drive({', '.join(call_parts)})")
+                continue
+            if action_kind == "table_autosave":
+                if not is_study_surface:
+                    raise ValueError("table_autosave action requires the study API surface")
+                call_parts: list[str] = []
+                if bool(stage.action.get("enabled", True)):
+                    table = _normalize_mapping(stage.action.get("table_autosave"))
+                    sample_period = _requested_sampling_period_from_ir(table, "sample_period_s")
+                    if sample_period is None:
+                        raise ValueError("enabled table_autosave action requires a sampling cadence")
+                    call_parts.append(_py_sampling_period(sample_period))
+                    quantities = table.get("quantities")
+                    if isinstance(quantities, list):
+                        call_parts.append(f"quantities={_py_literal(quantities)}")
+                else:
+                    call_parts.append("enabled=False")
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.tableautosave({', '.join(call_parts)})")
+                continue
+            if action_kind == "autosave":
+                if not is_study_surface:
+                    raise ValueError("autosave action requires the study API surface")
+                call_parts = []
+                enabled = bool(stage.action.get("enabled", True))
+                quantity = _text_value(stage.action.get("quantity")) or None
+                output_name = None
+                output_kind = None
+                every = None
+                if enabled:
+                    output = _normalize_mapping(stage.action.get("output"))
+                    output_name = _text_value(output.get("name")) or quantity
+                    output_kind = output.get("kind")
+                    every = _requested_sampling_period_from_ir(output, "every_seconds")
+                    if not output_name or every is None:
+                        raise ValueError("enabled autosave action requires output name and cadence")
+                    call_parts.extend(
+                        [
+                            _py_repr(output_name),
+                            f"every={_py_sampling_period(every)}",
+                        ]
+                    )
+                else:
+                    if quantity:
+                        call_parts.append(_py_repr(quantity))
+                    call_parts.append("enabled=False")
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.autosave({', '.join(call_parts)})")
+                active_outputs = _apply_autosave_output_action(
+                    active_outputs,
+                    enabled=enabled,
+                    quantity=quantity,
+                    output_name=output_name,
+                    output_kind=output_kind,
+                    every=every,
+                )
+                continue
+            if action_kind == "fft_response":
+                if not is_study_surface:
+                    raise ValueError("fft_response action requires the study API surface")
+                call_parts = []
+                if bool(stage.action.get("enabled", True)):
+                    request = _normalize_mapping(stage.action.get("request"))
+                    analysis = request.get("analysis", "gamma")
+                    if analysis == "finite_k":
+                        allowed = {
+                            "schema_version", "analysis", "response_component",
+                            "probe_count", "analysis_x_min_m", "analysis_x_max_m",
+                        }
+                        if set(request) - allowed:
+                            raise ValueError("unsupported finite-k request keys cannot be exported losslessly")
+                        if request.get("schema_version", "spin_wave_response.request.v1") != "spin_wave_response.request.v1":
+                            raise ValueError("unsupported finite-k request schema_version")
+                        model = FiniteKResponseAnalysis(
+                            **{key: value for key, value in request.items() if key not in {"schema_version", "analysis"}}
+                        )
+                        args = [
+                            f"{key}={_py_literal(value)}"
+                            for key, value in model.to_runtime_metadata().items()
+                            if key not in {"schema_version", "analysis"}
+                        ]
+                        call_parts.append(f"fm.FiniteKResponseAnalysis({', '.join(args)})")
+                    elif analysis == "gamma":
+                        call_parts.append(
+                            _py_repr(str(request.get("response_component") or "my"))
+                        )
+                        detrend = str(request.get("detrend") or "linear")
+                        window = str(request.get("window") or "hann")
+                        floor = float(request.get("susceptibility_floor_fraction", 1e-6))
+                        if detrend != "linear":
+                            call_parts.append(f"detrend={_py_repr(detrend)}")
+                        if window != "hann":
+                            call_parts.append(f"window={_py_repr(window)}")
+                        if floor != 1e-6:
+                            call_parts.append(
+                                f"susceptibility_floor_fraction={_py_number(floor)}"
+                            )
+                    else:
+                        raise ValueError(f"unsupported FFT response analysis '{analysis}'")
+                else:
+                    call_parts.append("enabled=False")
+                if stage.stage_id is not None:
+                    call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                lines.append(f"study.stages.fft_response({', '.join(call_parts)})")
+                continue
+            continue
+        if stage.problem.study is None:
+            continue
+        study = stage.problem.study
+        active_field = _render_external_field_change(
+            lines, active_field, stage_fields.get(index, base_field), surface,
+        )
+        if isinstance(study, Hysteresis):
+            if not is_study_surface:
+                raise ValueError("canonical hysteresis rewrite requires the study API surface")
+            lines.append(
+                f"study.stages.add_hysteresis_sweep({', '.join(_render_hysteresis_stage_args(study))})"
+            )
+            continue
+        if isinstance(study, (FieldOnly, AntennaFieldSolve)):
+            continue
+        stage_dynamics = stage.problem.study.dynamics
+        dynamics_signature = (
+            stage_dynamics.to_ir() if stage_dynamics is not None else None
+        )
+        if (previous_dynamics_signature is not None and dynamics_signature != previous_dynamics_signature) or (
+            isinstance(study, TimeEvolution) and "adaptive_timestep" in stage_override
+        ):
+            if stage_dynamics is not None:
+                stage_solver_override = dict(solver_override)
+                timestep_policy_keys = (
+                    "fixed_timestep",
+                    "adaptive_timestep",
+                    "dt_initial",
+                    "dt_min",
+                    "dt_max",
+                    "max_err",
+                )
+                has_stage_fixed_policy = (
+                    _number_or_none(stage_override.get("fixed_timestep"))
+                    is not None
+                )
+                has_stage_adaptive_policy = isinstance(
+                    stage_override.get("adaptive_timestep"), dict
+                )
+                has_stage_convenience_policy = any(
+                    _number_or_none(stage_override.get(key)) is not None
+                    for key in ("dt_initial", "dt_min", "dt_max", "max_err")
+                )
+                # A stage policy replaces the inherited study policy as one
+                # choice. Keep conflicting stage-authored choices intact so
+                # _render_solver_call still rejects them as ambiguous.
+                if has_stage_fixed_policy and not (
+                    has_stage_adaptive_policy or has_stage_convenience_policy
+                ):
+                    for key in timestep_policy_keys:
+                        if key != "fixed_timestep":
+                            stage_solver_override.pop(key, None)
+                elif has_stage_adaptive_policy and not (
+                    has_stage_fixed_policy or has_stage_convenience_policy
+                ):
+                    for key in timestep_policy_keys:
+                        if key != "adaptive_timestep":
+                            stage_solver_override.pop(key, None)
+                elif has_stage_convenience_policy and not (
+                    has_stage_fixed_policy or has_stage_adaptive_policy
+                ):
+                    for key in timestep_policy_keys:
+                        if key not in {"dt_initial", "dt_min", "dt_max", "max_err"}:
+                            stage_solver_override.pop(key, None)
+                elif "adaptive_timestep" in stage_override and stage_override["adaptive_timestep"] is None:
+                    for key in timestep_policy_keys:
+                        stage_solver_override.pop(key, None)
+                for key in (
+                    "integrator",
+                    "fixed_timestep",
+                    "demag_interval_s",
+                    "adaptive_timestep",
+                    "dt_initial",
+                    "dt_min",
+                    "dt_max",
+                    "max_err",
+                ):
+                    if key in stage_override:
+                        stage_solver_override[key] = stage_override[key]
+                lines.append(
+                    _render_solver_call(
+                        stage_dynamics,
+                        stage_solver_override,
+                        surface=surface,
+                    )
+                )
+        previous_dynamics_signature = dynamics_signature
+
+        if isinstance(study, Eigenmodes):
+            raw_count = stage_override.get("eigen_count")
+            if raw_count in (None, ""):
+                count = study.count
+            else:
+                count = _positive_int(raw_count)
+                if count is None:
+                    raise ValueError("canonical rewrite received an invalid eigen_count")
+            target = _override_string(stage_override, "eigen_target", study.target) or study.target
+            operator = _override_string(stage_override, "eigen_operator", study.operator) or study.operator
+            include_demag_ov = stage_override.get("eigen_include_demag")
+            include_demag = bool(include_demag_ov) if isinstance(include_demag_ov, bool) else study.include_demag
+            equilibrium_source = _override_string(stage_override, "eigen_equilibrium_source", study.equilibrium_source) or study.equilibrium_source
+            normalization = _override_string(stage_override, "eigen_normalization", study.normalization) or study.normalization
+            damping_policy = _override_string(stage_override, "eigen_damping_policy", study.damping_policy) or study.damping_policy
+            call_parts = [
+                f"count={count}",
+                f"target={_py_repr(target)}",
+            ]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            target_frequency = _override_number(stage_override, "eigen_target_frequency", study.target_frequency)
+            if target_frequency is not None:
+                call_parts.append(f"target_frequency={_py_number(target_frequency)}")
+            frequency_min = _override_number(stage_override, "eigen_frequency_min", study.frequency_min)
+            if frequency_min is not None:
+                call_parts.append(f"frequency_min={_py_number(frequency_min)}")
+            frequency_max = _override_number(stage_override, "eigen_frequency_max", study.frequency_max)
+            if frequency_max is not None:
+                call_parts.append(f"frequency_max={_py_number(frequency_max)}")
+            if operator != "linearized_llg":
+                call_parts.append(f"operator={_py_repr(operator)}")
+            call_parts.append(f"include_demag={include_demag!r}")
+            call_parts.append(f"equilibrium_source={_py_repr(equilibrium_source)}")
+            equilibrium_artifact = _override_string(stage_override, "eigen_equilibrium_artifact", study.equilibrium_artifact)
+            if equilibrium_artifact is not None:
+                call_parts.append(f"equilibrium_artifact={_py_repr(equilibrium_artifact)}")
+            call_parts.append(f"normalization={_py_repr(normalization)}")
+            call_parts.append(f"damping_policy={_py_repr(damping_policy)}")
+            spin_wave_bc_config = stage_override.get("eigen_spin_wave_bc_config")
+            if isinstance(spin_wave_bc_config, dict):
+                spin_wave_bc = dict(spin_wave_bc_config)
+                spin_wave_bc_kind = _override_string(
+                    stage_override,
+                    "eigen_spin_wave_bc",
+                    spin_wave_bc.get("kind"),
+                )
+                if spin_wave_bc_kind:
+                    spin_wave_bc["kind"] = spin_wave_bc_kind
+            else:
+                spin_wave_bc = (
+                    _override_string(stage_override, "eigen_spin_wave_bc", None)
+                    or study.spin_wave_bc
+                )
+            if spin_wave_bc != "free":
+                call_parts.append(f"bc={_render_spin_wave_bc_expr(spin_wave_bc)}")
+            magnetostatic_bc = _override_string(
+                stage_override, "eigen_magnetostatic_bc", study.magnetostatic_bc
+            ) or study.magnetostatic_bc
+            if magnetostatic_bc != "open":
+                call_parts.append(f"magnetostatic_bc={_py_repr(magnetostatic_bc)}")
+            solver_policy = study.solver_policy
+            solver_rtol = _override_number(
+                stage_override,
+                "eigen_solver_rtol",
+                solver_policy.residual_tolerance if solver_policy is not None else None,
+            )
+            if solver_rtol is not None:
+                call_parts.append(f"solver_rtol={_py_number(solver_rtol)}")
+            solver_max_outer_iterations = _override_int(
+                stage_override,
+                "eigen_solver_max_outer_iterations",
+                solver_policy.max_outer_iterations if solver_policy is not None else None,
+            )
+            if solver_max_outer_iterations is not None:
+                call_parts.append(
+                    f"solver_max_outer_iterations={solver_max_outer_iterations}"
+                )
+            solver_max_linear_iterations = _override_int(
+                stage_override,
+                "eigen_solver_max_linear_iterations",
+                solver_policy.max_linear_iterations if solver_policy is not None else None,
+            )
+            if solver_max_linear_iterations is not None:
+                call_parts.append(
+                    f"solver_max_linear_iterations={solver_max_linear_iterations}"
+                )
+            k_path_raw = _override_string(stage_override, "eigen_k_path", None)
+            k_path_expr = _render_stage_k_path_expr(
+                k_path_raw
+            )
+            if k_path_raw is not None and k_path_raw.strip() and k_path_expr is None:
+                raise ValueError("canonical rewrite received an invalid eigen_k_path")
+            k_vector_raw = _override_string(stage_override, "eigen_k_vector", None)
+            if k_path_expr is not None and k_vector_raw is not None and k_vector_raw.strip():
+                raise ValueError(
+                    "canonical rewrite cannot set both eigen_k_path and eigen_k_vector"
+                )
+            if k_path_expr is not None:
+                call_parts.append(f"k_sampling={k_path_expr}")
+            elif k_vector_raw is not None and k_vector_raw.strip():
+                components = [component.strip() for component in k_vector_raw.split(",")]
+                if len(components) != 3:
+                    raise ValueError("canonical rewrite received an invalid eigen_k_vector")
+                try:
+                    parsed = tuple(float(component) for component in components)
+                except ValueError as exc:
+                    raise ValueError(
+                        "canonical rewrite received an invalid eigen_k_vector"
+                    ) from exc
+                if not all(math.isfinite(component) for component in parsed):
+                    raise ValueError("canonical rewrite received an invalid eigen_k_vector")
+                call_parts.append(f"k_vector={parsed!r}")
+            elif study.k_vector is not None:
+                call_parts.append(f"k_vector={study.k_vector!r}")
+            elif study.k_sampling is not None:
+                k_sampling_expr = _render_k_sampling_expr(study.k_sampling)
+                if k_sampling_expr is not None:
+                    call_parts.append(f"k_sampling={k_sampling_expr}")
+            if study.bias_field_sweep is not None:
+                sweep = study.bias_field_sweep
+                call_parts.append(
+                    "bias_field_sweep=fm.BiasFieldSweep("
+                    f"samples_a_per_m={_py_bias_field_sweep_samples_literal(sweep.samples_a_per_m)}, "
+                    f"equilibrium_policy={_py_repr(sweep.equilibrium_policy)}, "
+                    f"continuation_seed={_py_repr(sweep.continuation_seed)})"
+                )
+            eigen_include_mech_ov = stage_override.get("eigen_include_mechanics")
+            eigen_include_mech = (
+                bool(eigen_include_mech_ov)
+                if isinstance(eigen_include_mech_ov, bool)
+                else study.include_mechanics
+            )
+            if eigen_include_mech:
+                call_parts.append("include_mechanics=True")
+            eigen_eq_mech_ov = stage_override.get("eigen_equilibrium_mechanics")
+            eigen_eq_mech = (
+                eigen_eq_mech_ov
+                if isinstance(eigen_eq_mech_ov, Mapping)
+                else (
+                    study.equilibrium_mechanics.to_ir()
+                    if study.equilibrium_mechanics is not None
+                    else None
+                )
+            )
+            if isinstance(eigen_eq_mech, Mapping):
+                call_parts.append(
+                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(eigen_eq_mech)}"
+                )
+            eigen_mech_damp = _override_string(
+                stage_override,
+                "eigen_mechanical_damping_policy",
+                study.mechanical_damping_policy,
+            )
+            if eigen_mech_damp is not None:
+                call_parts.append(f"mechanical_damping_policy={_py_repr(eigen_mech_damp)}")
+            if is_study_surface:
+                lines.append(f"study.stages.add_eigenmodes({', '.join(call_parts)})")
+            else:
+                lines.append(f"{_surface_call(surface, 'eigenmodes')}({', '.join(call_parts)})")
+            continue
+        if isinstance(study, FrequencyResponse):
+            frequency_values = ", ".join(_py_number(float(freq)) for freq in study.frequencies_hz)
+            call_parts = [f"frequencies_hz=[{frequency_values}]"]
+            if study.excitation_field_au_per_m != (0.0, 0.0, 1.0):
+                call_parts.append(
+                    f"excitation_field_au_per_m={_py_tuple3(study.excitation_field_au_per_m)}"
+                )
+            if abs(study.excitation_phase_rad) > 1e-15:
+                call_parts.append(f"excitation_phase_rad={_py_number(study.excitation_phase_rad)}")
+            call_parts.append(f"include_demag={study.include_demag!r}")
+            equilibrium_source = _override_string(stage_override, "frequency_equilibrium_source", study.equilibrium_source) or study.equilibrium_source
+            equilibrium_artifact = _override_string(stage_override, "frequency_equilibrium_artifact", study.equilibrium_artifact)
+            if equilibrium_source != "provided":
+                call_parts.append(f"equilibrium_source={_py_repr(equilibrium_source)}")
+            if equilibrium_artifact is not None:
+                call_parts.append(f"equilibrium_artifact={_py_repr(equilibrium_artifact)}")
+            if study.normalization != "unit_l2":
+                call_parts.append(f"normalization={_py_repr(study.normalization)}")
+            if study.damping_policy != "ignore":
+                call_parts.append(f"damping_policy={_py_repr(study.damping_policy)}")
+            if study.spin_wave_bc != "free":
+                call_parts.append(f"bc={_render_spin_wave_bc_expr(study.spin_wave_bc)}")
+            if study.magnetostatic_bc != "open":
+                call_parts.append(f"magnetostatic_bc={_py_repr(study.magnetostatic_bc)}")
+            if study.solver_policy is not None:
+                if study.solver_policy.method is not None:
+                    call_parts.append(
+                        f"solver_method={_py_repr(study.solver_policy.method)}"
+                    )
+                if study.solver_policy.preconditioner is not None:
+                    call_parts.append(
+                        f"solver_preconditioner={_py_repr(study.solver_policy.preconditioner)}"
+                    )
+                if study.solver_policy.max_iterations is not None:
+                    call_parts.append(
+                        f"solver_max_iterations={study.solver_policy.max_iterations}"
+                    )
+                if study.solver_policy.restart_iterations is not None:
+                    call_parts.append(
+                        f"solver_restart_iterations={study.solver_policy.restart_iterations}"
+                    )
+                if study.solver_policy.rtol is not None:
+                    call_parts.append(f"solver_rtol={_py_number(study.solver_policy.rtol)}")
+            if study.k_vector is not None:
+                call_parts.append(f"k_vector={study.k_vector!r}")
+            freq_include_mech_ov = stage_override.get("frequency_include_mechanics")
+            freq_include_mech = (
+                bool(freq_include_mech_ov)
+                if isinstance(freq_include_mech_ov, bool)
+                else study.include_mechanics
+            )
+            if freq_include_mech:
+                call_parts.append("include_mechanics=True")
+            freq_eq_mech_ov = stage_override.get("frequency_equilibrium_mechanics")
+            freq_eq_mech = (
+                freq_eq_mech_ov
+                if isinstance(freq_eq_mech_ov, Mapping)
+                else (
+                    study.equilibrium_mechanics.to_ir()
+                    if study.equilibrium_mechanics is not None
+                    else None
+                )
+            )
+            if isinstance(freq_eq_mech, Mapping):
+                call_parts.append(
+                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(freq_eq_mech)}"
+                )
+            freq_mech_damp = _override_string(
+                stage_override,
+                "frequency_mechanical_damping_policy",
+                study.mechanical_damping_policy,
+            )
+            if freq_mech_damp is not None:
+                call_parts.append(f"mechanical_damping_policy={_py_repr(freq_mech_damp)}")
+            if is_study_surface:
+                lines.append(f"study.stages.add_frequency_response({', '.join(call_parts)})")
+            else:
+                lines.append(f"{_surface_call(surface, 'frequency_response')}({', '.join(call_parts)})")
+            continue
+
+        if isinstance(study, Relaxation):
+            relax_override = _normalize_mapping(solver_override.get("relax"))
+            algorithm = (
+                _override_string(stage_override, "relax_algorithm", None)
+                or _override_string(relax_override, "algorithm", study.algorithm)
+                or study.algorithm
+            )
+            relax_solver = _override_string(stage_override, "integrator", None)
+            if study.dynamics is not None:
+                relax_solver = relax_solver or study.dynamics.integrator
+            relax_fixed_timestep = _override_number(
+                stage_override,
+                "fixed_timestep",
+                study.dynamics.fixed_timestep if study.dynamics is not None else None,
+            )
+            has_stage_adaptive_override = "adaptive_timestep" in stage_override
+            stage_adaptive_override = _normalize_mapping(
+                stage_override.get("adaptive_timestep")
+            )
+            stage_adaptive_policy: AdaptiveTimestep | None = None
+            if stage_adaptive_override:
+                if stage_adaptive_override.get("tolerance_mode") == "max_error":
+                    stage_adaptive_policy = _max_error_policy_with_overrides(
+                        None,
+                        {
+                            "max_err": stage_adaptive_override.get("atol"),
+                            "dt_initial": stage_adaptive_override.get("dt_initial"),
+                            "dt_min": stage_adaptive_override.get("dt_min"),
+                            "dt_max": stage_adaptive_override.get("dt_max"),
+                        },
+                    )
+                else:
+                    stage_adaptive_policy = _advanced_policy_with_overrides(
+                        None, stage_adaptive_override
+                    )
+            if stage_adaptive_policy is not None:
+                relax_fixed_timestep = None
+            torque_tolerance = _override_number(
+                stage_override,
+                "torque_tolerance",
+                _override_number(
+                    relax_override,
+                    "torque_tolerance",
+                    study.torque_tolerance,
+                ),
+            )
+            energy_tolerance = _override_number(
+                stage_override,
+                "energy_tolerance",
+                _override_number(
+                    relax_override,
+                    "energy_tolerance",
+                    study.energy_tolerance,
+                ),
+            )
+            max_steps = _override_int(
+                stage_override,
+                "max_steps",
+                _override_int(relax_override, "max_steps", study.max_steps),
+            )
+            max_relaxation_time_s = _override_number(
+                stage_override,
+                "max_relaxation_time_s",
+                _override_number(
+                    relax_override,
+                    "max_relaxation_time_s",
+                    study.stop.max_relaxation_time_s,
+                ),
+            )
+            torque_tolerance_argument = (
+                "tolA" if study.torque_tolerance_unit == "A/m" else "tolT"
+            )
+            torque_tolerance_value = (
+                None
+                if torque_tolerance is None
+                else torque_tolerance
+                if study.torque_tolerance_unit == "A/m"
+                else torque_tolerance * 4.0e-7 * math.pi
+            )
+            call_parts = [f"algorithm={_py_repr(algorithm)}"]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            needs_stop_object = (
+                torque_tolerance is None
+                or max_steps is None
+                or max_relaxation_time_s is not None
+            )
+            if needs_stop_object:
+                if torque_tolerance is not None:
+                    call_parts.append(
+                        f"{torque_tolerance_argument}="
+                        f"{_py_number(torque_tolerance_value)}"
+                    )
+                stop_parts: list[str] = []
+                stop_parts.append(
+                    "torque_tolerance_apm=None"
+                    if torque_tolerance is None
+                    else f"torque_tolerance_apm={_py_number(torque_tolerance)}"
+                )
+                if energy_tolerance is not None:
+                    stop_parts.append(
+                        f"energy_tolerance_j={_py_number(energy_tolerance)}"
+                    )
+                stop_parts.append(
+                    "max_steps=None" if max_steps is None else f"max_steps={max_steps}"
+                )
+                if max_relaxation_time_s is not None:
+                    stop_parts.append(
+                        "max_relaxation_time_s="
+                        f"{_py_number(max_relaxation_time_s)}"
+                    )
+                call_parts.append(f"stop=fm.RelaxStop({', '.join(stop_parts)})")
+            else:
+                call_parts.append(
+                    f"{torque_tolerance_argument}="
+                    f"{_py_number(torque_tolerance_value)}"
+                )  # type: ignore[operator]
+                call_parts.append(f"max_steps={max_steps}")
+                if energy_tolerance is not None:
+                    call_parts.append(
+                        f"energy_tolerance={_py_number(energy_tolerance)}"
+                    )
+            if algorithm == "llg_overdamped":
+                relax_alpha = _finite_number(stage_override.get("relax_alpha"))
+                if relax_alpha is not None:
+                    call_parts.append(f"relax_alpha={_py_number(relax_alpha)}")
+                refresh = study.dynamics.field_refresh if study.dynamics is not None else None
+                if refresh is not None and refresh.demag_interval_s is not None:
+                    call_parts.append(
+                        f"field_refresh=fm.FieldRefreshPolicy(demag_interval_s={_py_number(refresh.demag_interval_s)})"
+                    )
+                if relax_solver and relax_solver not in {"auto", "rk23"}:
+                    call_parts.append(f"solver={_py_repr(relax_solver)}")
+                if relax_fixed_timestep is not None:
+                    call_parts.append(f"dt={_py_number(relax_fixed_timestep)}")
+                if stage_adaptive_policy is not None:
+                    call_parts.extend(
+                        _render_relax_adaptive_policy_args(stage_adaptive_policy)
+                    )
+                elif (
+                    not has_stage_adaptive_override
+                    and relax_fixed_timestep is None
+                    and study.dynamics is not None
+                    and study.dynamics.adaptive_timestep is not None
+                    and study.dynamics.adaptive_timestep._dt_min_explicit
+                    and study.dynamics.adaptive_timestep.dt_max is not None
+                ):
+                    call_parts.extend(
+                        _render_relax_adaptive_policy_args(
+                            study.dynamics.adaptive_timestep
+                        )
+                    )
+            relax_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            relax_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
+            relax_mech_solver = _override_string(
+                stage_override, "mechanical_solver", study.mechanical_solver
+            ) or study.mechanical_solver
+            if relax_mechanics is not None:
+                call_parts.append(f"mechanics={_py_repr(relax_mechanics)}")
+                if relax_elastic_rtol is not None and relax_elastic_rtol != 1e-10:
+                    call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
+            if relax_mech_solver != "auto":
+                call_parts.append(f"mechanical_solver={_py_repr(relax_mech_solver)}")
+            if is_study_surface:
+                if stage_level_constraints or isinstance(stage_override.get("constraints"), list):
+                    from fullmag.runtime.script_builder.render import render_expression
+
+                    relax_constraints = _stage_constraints_for(
+                        stage_override,
+                        stage_id=stage.stage_id,
+                        stage_level_constraints=stage_level_constraints,
+                        selections_by_id=selections_by_id,
+                        meta=StatementMeta(
+                            domain="stages",
+                            stage_id=stage.stage_id,
+                            surface="study",
+                        ),
+                    )
+                    if relax_constraints:
+                        rendered_constraints = ", ".join(
+                            "\n".join(render_expression(expr, style=DEFAULT_STYLE))
+                            for expr in relax_constraints
+                        )
+                        call_parts.append(f"constraints=[{rendered_constraints}]")
+                relax_call = f"study.stages.add_relax({', '.join(call_parts)})"
+                if stage.table_autosave is not None:
+                    table = stage.table_autosave
+                    table_parts = [f"every_steps={table.every_steps}"]
+                    if table.quantities is not None:
+                        table_parts.append(
+                            f"quantities={_py_literal(list(table.quantities))}"
+                        )
+                    if table.table_id != "default":
+                        table_parts.append(f"table_id={_py_repr(table.table_id)}")
+                    relax_call += f".tableautosave({', '.join(table_parts)})"
+                relax_autosave = _stage_autosave_with_override(stage_override, stage.autosave)
+                if relax_autosave is not None:
+                    relax_call += _render_stage_autosave(relax_autosave)
+                lines.append(relax_call)
+            else:
+                lines.append(f"{_surface_call(surface, 'relax')}({', '.join(call_parts)})")
+            continue
+
+        until_seconds = _override_number(
+            stage_override,
+            "until_seconds",
+            stage.default_until_seconds,
+        )
+        if until_seconds is None:
+            raise ValueError(
+                "canonical rewrite requires DEFAULT_UNTIL for time-evolution scripts"
+            )
+        # Reproduce non-action sampling changes between Runs without inserting
+        # configuration stages into the authored pipeline.
+        stage_table = _study_table_autosave(study)
+        inherits_table = inherits_table and stage_table == initial_table
+        if inherits_table and table_override is not None:
+            stage_table = table_override
+        if stage_table is not None:
+            lines.extend(_render_table_autosave_policy(stage_table, surface=surface))
+        else:
+            lines.append(f"{_surface_call(surface, 'tableautosave')}(enabled=False)")
+        if not is_study_surface:
+            lines.append(f"{_surface_call(surface, 'clear_outputs')}()")
+            lines.extend(_render_outputs(stage.problem, _magnet_variable_names(stage.problem, overrides=overrides), surface=surface))
+        if is_study_surface:
+            run_parts: list[str] = []
+            if stage.stage_id is not None:
+                run_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+            run_parts.append(f"until={_py_number(until_seconds)}")
+            run_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            run_mech_scheme = (
+                _override_string(stage_override, "mechanical_scheme", study.mechanical_scheme)
+                or study.mechanical_scheme
+            )
+            run_mech_solver = (
+                _override_string(stage_override, "mechanical_solver", study.mechanical_solver)
+                or study.mechanical_solver
+            )
+            run_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
+            run_mech_dt = _override_number(stage_override, "mechanical_dt", study.mechanical_dt)
+            if run_mechanics is not None:
+                run_parts.append(f"mechanics={_py_repr(run_mechanics)}")
+                if run_mechanics == "quasistatic" and run_elastic_rtol is not None and run_elastic_rtol != 1e-10:
+                    run_parts.append(f"elastic_rtol={_py_float_roundtrip(run_elastic_rtol)}")
+            if run_mech_scheme != "auto":
+                run_parts.append(f"mechanical_scheme={_py_repr(run_mech_scheme)}")
+            if run_mech_solver != "auto":
+                run_parts.append(f"mechanical_solver={_py_repr(run_mech_solver)}")
+            if run_mech_dt is not None:
+                run_parts.append(f"mechanical_dt={_py_float_roundtrip(run_mech_dt)}")
+            if stage_level_constraints or isinstance(stage_override.get("constraints"), list):
+                from fullmag.runtime.script_builder.render import render_expression
+
+                run_constraints = _stage_constraints_for(
+                    stage_override,
+                    stage_id=stage.stage_id,
+                    stage_level_constraints=stage_level_constraints,
+                    selections_by_id=selections_by_id,
+                    meta=StatementMeta(
+                        domain="stages",
+                        stage_id=stage.stage_id,
+                        surface="study",
+                    ),
+                )
+                if run_constraints:
+                    rendered_constraints = ", ".join(
+                        "\n".join(render_expression(expr, style=DEFAULT_STYLE))
+                        for expr in run_constraints
+                    )
+                    run_parts.append(f"constraints=[{rendered_constraints}]")
+            run_call = f"study.stages.add_run({', '.join(run_parts)})"
+            run_autosave = _stage_autosave_with_override(stage_override, stage.autosave)
+            if run_autosave is not None:
+                run_call += _render_stage_autosave(run_autosave)
+        else:
+            run_call = f"{_surface_call(surface, 'run')}({_py_number(until_seconds)})"
+        lines.extend(_with_run_damping(
+            [run_call], _run_damping(stage, base_damping), magnet_vars_by_id
+        ))
+    _render_external_field_change(lines, active_field, base_field, surface)
+    return lines
+
+
+def _render_hysteresis_stage_args(study: Hysteresis) -> list[str]:
+    return _render_hysteresis_payload_args(study.to_ir())
+
+
+def _render_hysteresis_payload_args(payload: Mapping[str, object]) -> list[str]:
+    args: list[str] = []
+    for key in ("field_min_mT", "field_max_mT", "field_step_mT"):
+        if key in payload:
+            args.append(f"{key}={_py_number(float(payload[key]))}")
+    if "field_values_mT" in payload:
+        args.append(f"field_values_mT={_py_literal(payload['field_values_mT'])}")
+    if "direction" in payload:
+        args.append(f"direction={_py_literal(payload['direction'])}")
+    if "orientation" in payload:
+        args.append(f"orientation={_render_hysteresis_orientation(payload['orientation'])}")
+    args.append(f"measurement_axis={_render_hysteresis_measurement_axis(payload['measurement_axis'])}")
+    if "angular_family" in payload:
+        args.append(f"angular_family={_render_hysteresis_angular_family(payload['angular_family'])}")
+    args.append(f"initial_protocol={_py_repr(str(payload['initial_protocol']))}")
+    if "initial_state_ref" in payload:
+        args.append(f"initial_state_ref={_py_repr(str(payload['initial_state_ref']))}")
+    if "saturation" in payload:
+        args.append(f"saturation={_render_hysteresis_saturation(payload['saturation'])}")
+    args.append(f"branch_mode={_py_repr(str(payload['branch_mode']))}")
+    if "settle_pipeline" in payload:
+        args.append(f"settle_pipeline={_render_hysteresis_settle_pipeline(payload['settle_pipeline'])}")
+    if "storage" in payload:
+        args.append(f"storage={_render_hysteresis_storage(payload['storage'])}")
+    if "field_schedule" in payload:
+        args.append(f"field_schedule={_render_hysteresis_field_schedule(payload['field_schedule'])}")
+    if "schedule_refinements" in payload:
+        args.append(
+            f"schedule_refinements={_render_hysteresis_field_windows(payload['schedule_refinements'])}"
+        )
+    if "adaptive_refinement" in payload:
+        args.append(
+            f"adaptive_refinement={_render_hysteresis_adaptive_refinement(payload['adaptive_refinement'])}"
+        )
+    if "minor_loops" in payload:
+        args.append(f"minor_loops={_render_hysteresis_minor_loops(payload['minor_loops'])}")
+    return args
+
+
+def _render_hysteresis_orientation(value: object) -> str:
+    payload = _normalize_mapping(value)
+    kind = str(payload.get("kind") or "")
+    if kind == "preset":
+        return f"fm.FieldOrientation.preset({_py_repr(str(payload.get('preset_name') or ''))})"
+    if kind == "sample":
+        return (
+            "fm.FieldOrientation.sample("
+            f"theta_deg={_py_number(float(payload.get('theta', 0.0)))}, "
+            f"phi_deg={_py_number(float(payload.get('phi', 0.0)))})"
+        )
+    if kind == "global":
+        return f"fm.FieldOrientation.global_vector({_py_literal(payload.get('vector'))})"
+    raise ValueError(f"unsupported hysteresis field orientation kind {kind!r}")
+
+
+def _render_hysteresis_adaptive_refinement(value: object) -> str:
+    payload = _normalize_mapping(value)
+    kwargs = [
+        f"enabled={_py_literal(bool(payload.get('enabled', True)))}",
+        f"max_passes={int(payload.get('max_passes', 1))}",
+        f"max_insertions_per_pass={int(payload.get('max_insertions_per_pass', 16))}",
+        f"dm_dh_threshold_per_mT={_py_number(float(payload.get('dm_dh_threshold_per_mT', 0.02)))}",
+        f"max_step_mT={_py_number(float(payload.get('max_step_mT', 5.0)))}",
+        f"min_step_mT={_py_number(float(payload.get('min_step_mT', 0.1)))}",
+        f"include_zero_crossings={_py_literal(bool(payload.get('include_zero_crossings', True)))}",
+        f"include_high_susceptibility={_py_literal(bool(payload.get('include_high_susceptibility', True)))}",
+        f"include_in_metrics={_py_literal(bool(payload.get('include_in_metrics', False)))}",
+    ]
+    return "fm.AdaptiveRefinement(" + ", ".join(kwargs) + ")"
+
+
+def _render_hysteresis_angular_family(value: object) -> str:
+    payload = _normalize_mapping(value)
+    variants = payload.get("variants")
+    if not isinstance(variants, list):
+        raise ValueError("hysteresis angular_family variants must be a list")
+    args = [
+        "variants=[" + ", ".join(_render_hysteresis_angular_variant(variant) for variant in variants) + "]",
+        f"family_id={_py_repr(str(payload.get('family_id') or 'angular_family'))}",
+    ]
+    if payload.get("label"):
+        args.append(f"label={_py_repr(str(payload.get('label')))}")
+    return "fm.HysteresisAngularFamily(" + ", ".join(args) + ")"
+
+
+def _render_hysteresis_angular_variant(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"variant_id={_py_repr(str(payload.get('variant_id') or ''))}",
+        f"orientation={_render_hysteresis_orientation(payload.get('orientation'))}",
+    ]
+    if payload.get("label"):
+        args.append(f"label={_py_repr(str(payload.get('label')))}")
+    if "measurement_axis" in payload:
+        args.append(
+            f"measurement_axis={_render_hysteresis_measurement_axis(payload['measurement_axis'])}"
+        )
+    return "fm.HysteresisAngularVariant(" + ", ".join(args) + ")"
+
+
+def _render_hysteresis_measurement_axis(value: object) -> str:
+    if isinstance(value, str):
+        return _py_repr(value)
+    if isinstance(value, Mapping):
+        payload = dict(value)
+        kind = payload.get("kind")
+        if kind == "custom":
+            return f"fm.MeasurementAxis.custom({_py_literal(payload.get('vector'))})"
+    raise ValueError(f"unsupported hysteresis measurement axis {value!r}")
+
+
+def _render_hysteresis_saturation(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"mode={_py_repr(str(payload.get('mode') or 'auto'))}",
+        f"max_field_mT={_py_number(float(payload.get('max_field_mT', 300.0)))}",
+        f"susceptibility_threshold={_py_number(float(payload.get('susceptibility_threshold', 1e-3)))}",
+        f"transverse_threshold={_py_number(float(payload.get('transverse_threshold', 1e-2)))}",
+        f"on_failure={_py_repr(str(payload.get('on_failure') or 'continue_with_warning'))}",
+    ]
+    return f"fm.SaturationProbe({', '.join(args)})"
+
+
+def _render_hysteresis_storage(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"scalar_history={_py_literal(bool(payload.get('scalar_history', True)))}",
+        f"magnetization={_py_repr(str(payload.get('magnetization') or 'selected'))}",
+        f"every_n={int(payload.get('every_n', 5))}",
+        f"key_events={_py_literal(bool(payload.get('key_events', True)))}",
+        f"key_event_threshold_dm={_py_number(float(payload.get('key_event_threshold_dm', 0.02)))}",
+    ]
+    return f"fm.HysteresisStorage({', '.join(args)})"
+
+
+def _render_hysteresis_settle_pipeline(value: object) -> str:
+    payload = _normalize_mapping(value)
+    kind = str(payload.get("kind") or "")
+    if kind == "sequence":
+        steps = payload.get("steps")
+        if not isinstance(steps, list):
+            raise ValueError("hysteresis settle pipeline sequence requires steps")
+        rendered = ", ".join(_render_hysteresis_settle_step(step) for step in steps)
+        return f"fm.SettlePipeline([{rendered}])"
+    if kind == "tree":
+        default = _render_hysteresis_settle_step(payload.get("default"))
+        branches = payload.get("branches")
+        if not isinstance(branches, list):
+            raise ValueError("hysteresis settle tree requires branches")
+        rendered_branches = ", ".join(_render_hysteresis_settle_branch(branch) for branch in branches)
+        return f"fm.SettleTree(default={default}, branches=[{rendered_branches}])"
+    raise ValueError(f"unsupported hysteresis settle pipeline kind {kind!r}")
+
+
+def _render_hysteresis_settle_branch(value: object) -> str:
+    payload = _normalize_mapping(value)
+    return (
+        "fm.SettleBranch("
+        f"when={_py_repr(str(payload.get('when') or ''))}, "
+        f"run={_render_hysteresis_settle_step(payload.get('run'))})"
+    )
+
+
+def _render_hysteresis_settle_step(value: object) -> str:
+    payload = _normalize_mapping(value)
+    kind = str(payload.get("kind") or "")
+    class_name = {
+        "relax": "RelaxStep",
+        "minimize": "MinimizeStep",
+        "dynamics_settle": "DynamicsSettleStep",
+    }.get(kind)
+    if class_name is None:
+        raise ValueError(f"unsupported hysteresis settle step kind {kind!r}")
+    args: list[str] = []
+    for key in (
+        "method",
+        "alpha",
+        "torque_tolerance",
+        "energy_tolerance",
+        "damping",
+        "max_steps",
+        "applies_to",
+        "stop_criteria",
+        "timestep_s",
+        "max_pseudotime_s",
+        "max_physical_time_s",
+        "on_non_convergence",
+        "retry_timestep_scale",
+        "retry_max_attempts",
+    ):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if isinstance(value, str):
+            args.append(f"{key}={_py_repr(value)}")
+        elif isinstance(value, bool):
+            args.append(f"{key}={_py_literal(value)}")
+        elif isinstance(value, int):
+            args.append(f"{key}={value}")
+        elif isinstance(value, float):
+            args.append(f"{key}={_py_number(value)}")
+        elif value is not None:
+            args.append(f"{key}={_py_literal(value)}")
+    return f"fm.{class_name}({', '.join(args)})"
+
+
+def _render_hysteresis_field_schedule(value: object) -> str:
+    payload = _normalize_mapping(value)
+    segments = payload.get("segments")
+    if not isinstance(segments, list):
+        raise ValueError("hysteresis field schedule requires segments")
+    rendered = ", ".join(_render_hysteresis_field_segment(segment) for segment in segments)
+    return f"fm.PiecewiseFieldSchedule.mT([{rendered}])"
+
+
+def _render_hysteresis_field_segment(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"start={_py_number(float(payload.get('start', 0.0)))}",
+        f"stop={_py_number(float(payload.get('stop', 0.0)))}",
+        f"step={_py_number(float(payload.get('step', 0.0)))}",
+        f"segment_id={_py_repr(str(payload.get('segment_id') or ''))}",
+        f"label={_py_repr(str(payload.get('label') or ''))}",
+        f"endpoint_policy={_py_repr(str(payload.get('endpoint_policy') or 'include_stop'))}",
+        f"reason={_py_repr(str(payload.get('reason') or ''))}",
+    ]
+    return f"fm.FieldSegment({', '.join(args)})"
+
+
+def _render_hysteresis_field_windows(value: object) -> str:
+    if not isinstance(value, list):
+        raise ValueError("hysteresis schedule_refinements must be a list")
+    return "[" + ", ".join(_render_hysteresis_field_window(window) for window in value) + "]"
+
+
+def _render_hysteresis_field_window(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"center_mT={_py_number(float(payload.get('center_mT', 0.0)))}",
+        f"half_width_mT={_py_number(float(payload.get('half_width_mT', 0.0)))}",
+        f"step_mT={_py_number(float(payload.get('step_mT', 0.0)))}",
+        f"reason={_py_repr(str(payload.get('reason') or ''))}",
+    ]
+    if payload.get("priority") is not None:
+        args.append(f"priority={int(payload['priority'])}")
+    return f"fm.FieldWindow({', '.join(args)})"
+
+
+def _render_hysteresis_minor_loops(value: object) -> str:
+    if not isinstance(value, list):
+        raise ValueError("hysteresis minor_loops must be a list")
+    return "[" + ", ".join(_render_hysteresis_minor_loop(loop) for loop in value) + "]"
+
+
+def _render_hysteresis_minor_loop(value: object) -> str:
+    payload = _normalize_mapping(value)
+    args = [
+        f"reversal_mT={_py_number(float(payload.get('reversal_mT', 0.0)))}",
+        f"return_mT={_py_number(float(payload.get('return_mT', 0.0)))}",
+    ]
+    intermediate_fields = payload.get("intermediate_fields_mT")
+    if intermediate_fields:
+        if not isinstance(intermediate_fields, list):
+            raise ValueError("hysteresis minor loop intermediate_fields_mT must be a list")
+        args.append(
+            "intermediate_fields_mT=["
+            + ", ".join(_py_number(float(field)) for field in intermediate_fields)
+            + "]"
+        )
+    if payload.get("continuation_policy") not in (None, "branch_only"):
+        args.append(f"continuation_policy={_py_repr(str(payload['continuation_policy']))}")
+    return (
+        "fm.MinorLoop("
+        + ", ".join(args)
+        + ")"
+    )
+
+
+def _stage_override_for(
+    raw_stage_overrides: object,
+    *,
+    index: int,
+    stage: LoadedStage,
+) -> dict[str, object]:
+    if not isinstance(raw_stage_overrides, list):
+        return {}
+    if index >= len(raw_stage_overrides):
+        return {}
+    override = _normalize_mapping(raw_stage_overrides[index])
+    if not override:
+        return {}
+    if isinstance(stage.action, dict):
+        action_kind = str(stage.action.get("kind") or "").strip().lower()
+        if action_kind in {
+            "save_state",
+            "load_state",
+            "set_transport_current",
+            "set_spin_torque_enabled",
+            "export",
+            "change_device",
+            "add_field_drive",
+            "antenna_field_solve",
+            "antenna_source_spectrum",
+            "add_solved_antenna_drive",
+            "remove_field_drive",
+            "table_autosave",
+            "autosave",
+            "fft_response",
+        }:
+            expected_kind = action_kind
+        else:
+            expected_kind = "run"
+    else:
+        if isinstance(stage.problem.study, Relaxation):
+            expected_kind = "relax"
+        elif isinstance(stage.problem.study, Eigenmodes):
+            expected_kind = "eigenmodes"
+        elif isinstance(stage.problem.study, FrequencyResponse):
+            expected_kind = "frequency_response"
+        else:
+            expected_kind = "run"
+    override_kind = override.get("kind")
+    if isinstance(override_kind, str) and override_kind and override_kind != expected_kind:
+        return {}
+    return override
+
+
+def _override_int(overrides: dict[str, object], key: str, fallback: int | None) -> int | None:
+    if key not in overrides:
+        return fallback
+    value = overrides.get(key)
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(float(stripped))
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _render_stage_k_path_expr(value: str | None) -> str | None:
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    point_part, _, option_part = raw.partition("|")
+    points: list[tuple[str, tuple[float, float, float]]] = []
+    for item in point_part.split(";"):
+        entry = item.strip()
+        if not entry:
+            continue
+        label, sep, vector_text = entry.partition(":")
+        if not sep:
+            label = f"k{len(points)}"
+            vector_text = entry
+        components = [part.strip() for part in vector_text.split(",")]
+        if len(components) != 3:
+            return None
+        try:
+            vector = tuple(float(component) for component in components)
+        except ValueError:
+            return None
+        points.append((label.strip() or f"k{len(points)}", vector))  # type: ignore[arg-type]
+    if len(points) < 2:
+        return None
+
+    samples: list[int] = []
+    closed = False
+    for option in option_part.split(";"):
+        key, sep, option_value = option.strip().partition("=")
+        option_key = key.strip().lower()
+        if sep and option_key in {"samples", "samples_per_segment"}:
+            try:
+                samples = [max(1, int(part.strip())) for part in option_value.split(",") if part.strip()]
+            except ValueError:
+                return None
+        elif sep and option_key == "closed":
+            closed_value = option_value.strip().lower()
+            if closed_value in {"1", "true", "yes"}:
+                closed = True
+            elif closed_value not in {"0", "false", "no"}:
+                return None
+    segment_count = len(points) if closed else len(points) - 1
+    if not samples:
+        samples = [41] * segment_count
+    elif len(samples) == 1 and segment_count > 1:
+        samples = samples * segment_count
+    elif len(samples) != segment_count:
+        return None
+
+    rendered_points = ", ".join(
+        f"fm.KPoint({_py_repr(label)}, {_py_tuple3(vector)})"
+        for label, vector in points
+    )
+    return (
+        f"fm.KPath(points=[{rendered_points}], "
+        f"samples_per_segment={samples!r}"
+        f"{', closed=True' if closed else ''})"
+    )
+
+
+def _render_k_sampling_expr(value: object | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        payload: dict[str, object] | None = dict(value)
+    else:
+        try:
+            raw_payload = serialize_k_sampling(value)
+        except ValueError:
+            return None
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else None
+    if payload is None:
+        return None
+    if payload.get("kind") == "single":
+        k_vector = payload.get("k_vector")
+        if not isinstance(k_vector, (list, tuple)) or len(k_vector) != 3:
+            return None
+        return _py_tuple3(k_vector)
+    if payload.get("kind") == "path":
+        points = payload.get("points")
+        samples = payload.get("samples_per_segment")
+        if not isinstance(points, (list, tuple)) or not isinstance(samples, (list, tuple)):
+            return None
+        rendered_points: list[str] = []
+        for point in points:
+            if not isinstance(point, Mapping):
+                return None
+            k_vector = point.get("k_vector")
+            if not isinstance(k_vector, (list, tuple)) or len(k_vector) != 3:
+                return None
+            rendered_points.append(
+                f"fm.KPoint({_py_literal(point.get('label'))}, {_py_tuple3(k_vector)})"
+            )
+        args = [
+            f"points=[{', '.join(rendered_points)}]",
+            f"samples_per_segment={list(samples)!r}",
+        ]
+        if payload.get("closed") is True:
+            args.append("closed=True")
+        return f"fm.KPath({', '.join(args)})"
+    return None
+
+
+def _py_bias_field_sweep_samples_literal(samples: Sequence[Sequence[float]]) -> str:
+    return "[" + ", ".join(
+        "(" + ", ".join(format_float_roundtrip(component) for component in sample) + ")"
+        for sample in samples
+    ) + "]"
+
+
+def _render_spin_wave_bc_expr(value: object) -> str:
+    payload = _spin_wave_bc_payload(value)
+    if isinstance(payload, str):
+        return _py_repr(payload)
+    pair_ids = payload.get("pair_ids")
+    if payload.get("kind") == "periodic" and isinstance(pair_ids, list):
+        return f"fm.PeriodicBC({_py_literal(pair_ids)})"
+    if payload.get("kind") == "floquet" and isinstance(pair_ids, list):
+        args = [_py_literal(pair_ids)]
+        phase_convention = payload.get("phase_convention")
+        if phase_convention not in {None, "exp_minus_i_k_dot_delta_r"}:
+            args.append(f"phase_convention={_py_repr(str(phase_convention))}")
+        return f"fm.FloquetBC({', '.join(args)})"
+    return _py_literal(payload)
+
+
+def _validate_stage_compatibility(
+    stages: Sequence[LoadedStage], *, base_field: list[float] | None,
+    explicit_field_override: bool,
+) -> None:
+    solver_stages = [stage for stage in stages if stage.action is None]
+    if len(solver_stages) <= 1:
+        return
+    if not explicit_field_override and any(
+        not _has_captured_uniform_field(stage) and _problem_external_field(stage.problem) != base_field
+        for stage in solver_stages
+    ):
+        raise ValueError("canonical rewrite supports stage-local external fields only for Run or Relax")
+    baseline = _stage_signature(solver_stages[0].problem, ignore_uniform_field=True)
+    for stage in solver_stages[1:]:
+        signature = _stage_signature(stage.problem, ignore_uniform_field=True)
+        if stage.magnetization_assignments:
+            names = {
+                magnet.object_id or magnet.name: magnet.name for magnet in stage.problem.magnets
+            }
+            magnetization_by_name = {
+                names[assignment.object_id]: (
+                    assignment.initializer or UniformMagnetization((1, 0, 0))
+                ).to_ir()
+                for assignment in stage.magnetization_assignments
+                if assignment.region_id is None
+            }
+            baseline = {
+                **baseline,
+                "magnets": [
+                    {**magnet, "initial_magnetization": magnetization_by_name[magnet["name"]]}
+                    if magnet["name"] in magnetization_by_name else magnet
+                    for magnet in cast(list[dict[str, object]], baseline["magnets"])
+                ],
+            }
+        if signature != baseline:
+            raise ValueError(
+                "canonical rewrite does not yet support stage-local geometry or material mutations"
+            )
+
+
+def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) -> dict[str, object]:
+    runtime_metadata = _normalize_mapping(problem.runtime_metadata)
+    elasticity_by_object = {
+        module.object_id: module.elasticity
+        for module in problem.elasticity_modules
+    }
+    return {
+        "name": problem.name,
+        "runtime": problem.runtime.to_runtime_metadata(),
+        "geometries": [
+            *[_geometry_signature(magnet.geometry) for magnet in problem.magnets],
+            *[_geometry_signature(geometry) for geometry in problem.auxiliary_geometries],
+        ],
+        "auxiliary_geometry_roles": dict(problem.auxiliary_geometry_roles),
+        "auxiliary_geometry_names": dict(problem.auxiliary_geometry_names),
+        "auxiliary_geometry_object_ids": {
+            name: problem.auxiliary_geometry_object_ids.get(name, name)
+            for name in problem.auxiliary_geometry_roles
+        },
+        "materials": [_material_signature(magnet) for magnet in problem.magnets],
+        "magnets": [
+            {
+                "name": magnet.name,
+                "geometry": magnet.geometry.geometry_name,
+                "initial_magnetization": magnet.m0.to_ir() if magnet.m0 is not None else None,
+            }
+            for magnet in problem.magnets
+        ],
+        "energy_terms": [
+            term.to_ir()
+            for term in problem.energy
+            if not (ignore_uniform_field and isinstance(term, Zeeman))
+        ],
+        "current_modules": _stage_current_module_signatures(problem),
+        "spin_torque_modules": [module.to_ir_module() for module in problem.spin_torques],
+        "elasticity_modules": [module.to_ir() for module in problem.elasticity_modules],
+        "magnetoelastic_modules": [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in problem.magnetoelastic_modules
+        ],
+        "acoustic_drives": [drive.to_ir() for drive in problem.acoustic_drives],
+        "mechanical_bcs": [bc.to_ir() for bc in problem.mechanical_bcs],
+        "excitation_analysis": problem.excitation_analysis.to_ir()
+        if problem.excitation_analysis is not None
+        else None,
+        "discretization": problem.discretization.to_ir() if problem.discretization else None,
+        "mesh_workflow": runtime_metadata.get("mesh_workflow"),
+        "output_storage": runtime_metadata.get("output_storage"),
+        "domain_frame": runtime_metadata.get("domain_frame"),
+        "study_universe": runtime_metadata.get("study_universe"),
+    }
+
+
+def _stage_current_module_signatures(problem: Problem) -> list[dict[str, object]]:
+    """Compare transport structure while ignoring declared stage drive values.
+
+    ``study.stages.set_transport_current`` is an explicit workflow action.  Its
+    boundary values therefore belong to the stage action stream, not to the
+    immutable geometry/material signature used by canonical script rewriting.
+    """
+    signatures: list[dict[str, object]] = []
+    for module in problem.current_modules:
+        payload = copy.deepcopy(module.to_ir())
+        if payload.get("model") in {"ohmic_poisson", "magnetoresistive_poisson"}:
+            boundaries = payload.get("boundaries")
+            if isinstance(boundaries, list):
+                for boundary in boundaries:
+                    if isinstance(boundary, dict) and "outward_current_density_Apm2" in boundary:
+                        boundary["outward_current_density_Apm2"] = "<stage-current>"
+        signatures.append(payload)
+    return signatures
+
+
+def _geometry_signature(geometry: object) -> dict[str, object]:
+    if hasattr(geometry, "to_ir"):
+        return geometry.to_ir()
+    raise ValueError(f"unsupported geometry signature kind: {type(geometry).__name__}")
+
+
+def _material_signature(magnet) -> dict[str, object]:
+    material = dict(magnet.material.to_ir())
+    # Flat relax stages temporarily rewrite damping to the relaxation alpha, but
+    # the canonical script still expresses that as fm.relax(...), not as a
+    # stage-local material mutation. Ignore alpha here so ordinary relax->run
+    # sequences remain rewriteable.
+    material.pop("damping", None)
+    return material
+
+
+def _validate_energy_terms(
+    problem: Problem,
+    *,
+    overrides: Mapping[str, object] | None = None,
+) -> None:
+    exchange_count = 0
+    demag_count = 0
+    zeeman_count = 0
+    interfacial_dmi_count = 0
+    bulk_dmi_count = 0
+    rotated_dmi_count = 0
+    rotated_override_present = overrides is not None and "rotated_interfacial_dmi" in overrides
+    material_dind_present = False
+    material_dbulk_present = False
+    material_dmi_field_present = False
+    for magnet in problem.magnets:
+        material = magnet.material
+        material_dind_present |= material.Dind is not None
+        material_dbulk_present |= material.Dbulk is not None
+        material_dmi_field_present |= (
+            (material.Dind_field is not None and len(material.Dind_field) > 0)
+            or (material.Dbulk_field is not None and len(material.Dbulk_field) > 0)
+        )
+    if material_dmi_field_present:
+        raise ValueError(
+            "canonical flat-script rewrite does not support spatial material DMI fields"
+        )
+    for term in problem.energy:
+        if isinstance(term, Exchange):
+            exchange_count += 1
+            continue
+        if isinstance(term, Zeeman):
+            zeeman_count += 1
+            continue
+        if isinstance(term, InterfacialDMI):
+            # Presence is part of the IR contract even when D=0.  Keep the
+            # authored no-op, but reject a channel combination that the
+            # planner would reject after this script is serialized.
+            interfacial_dmi_count += 1
+            continue
+        if isinstance(term, RotatedInterfacialDMI):
+            # A rotated-DMI override replaces the authored term during
+            # canonical rendering, so validate the effective term set rather
+            # than counting the shadowed base value as well.
+            if rotated_override_present:
+                continue
+            rotated_dmi_count += 1
+            continue
+        if isinstance(term, Demag):
+            demag_count += 1
+            if term.realization not in {
+                None,
+                "auto",
+                "poisson_dirichlet",
+                "poisson_robin",
+                # Legacy aliases still accepted by Demag class:
+                "poisson_airbox",
+                "airbox_dirichlet",
+                "airbox_robin",
+            }:
+                raise ValueError(
+                    "canonical flat-script rewrite does not yet support explicit demag realizations"
+                )
+            continue
+        if isinstance(term, BulkDMI):
+            bulk_dmi_count += 1
+            continue
+        if isinstance(term, (OerstedCylinder, OerstedField, Magnetoelastic, UniaxialAnisotropy, CubicAnisotropy, ThermalNoise)):
+            continue
+        raise ValueError(
+            f"canonical flat-script rewrite does not yet support energy term {type(term).__name__}"
+        )
+    if rotated_override_present:
+        override_d = _number_or_none(overrides.get("rotated_interfacial_dmi"))
+        if override_d is not None:
+            rotated_dmi_count += 1
+        effective_rotated_dmi_present = override_d is not None
+    else:
+        effective_rotated_dmi_present = rotated_dmi_count > 0
+    if (material_dind_present or material_dbulk_present) and effective_rotated_dmi_present:
+        raise ValueError(
+            "canonical flat-script rewrite does not support mixed conventional and rotated DMI terms"
+        )
+    explicit_interfacial_terms = [
+        term for term in problem.energy if isinstance(term, InterfacialDMI)
+    ]
+    explicit_bulk_terms = [term for term in problem.energy if isinstance(term, BulkDMI)]
+    if (
+        material_dind_present
+        and explicit_interfacial_terms
+        and not _material_dmi_mirror_matches(
+            problem,
+            parameter="Dind",
+            explicit_value=explicit_interfacial_terms[0].D,
+        )
+    ):
+        raise ValueError(
+            "canonical flat-script rewrite does not support combining explicit and material interfacial DMI"
+        )
+    if (
+        material_dbulk_present
+        and explicit_bulk_terms
+        and not _material_dmi_mirror_matches(
+            problem,
+            parameter="Dbulk",
+            explicit_value=explicit_bulk_terms[0].D,
+        )
+    ):
+        raise ValueError(
+            "canonical flat-script rewrite does not support combining explicit and material bulk DMI"
+        )
+    if exchange_count > 1 or demag_count > 1:
+        raise ValueError(
+            "canonical flat-script rewrite currently supports at most one exchange term and one demag term"
+        )
+    if (interfacial_dmi_count or bulk_dmi_count) and rotated_dmi_count:
+        raise ValueError(
+            "canonical flat-script rewrite does not support mixed conventional and rotated DMI terms"
+        )
+    if (
+        zeeman_count > 1
+        or interfacial_dmi_count > 1
+        or bulk_dmi_count > 1
+        or rotated_dmi_count > 1
+    ):
+        raise ValueError(
+            "canonical flat-script rewrite does not yet support multiple Zeeman or DMI terms"
+        )
+
+
+def _builder_source_kind(entrypoint_kind: str) -> str:
+    if entrypoint_kind.startswith("flat_"):
+        return "flat_script"
+    if entrypoint_kind == "build":
+        return "build_function"
+    if entrypoint_kind == "problem":
+        return "problem_object"
+    if entrypoint_kind.startswith("interactive_"):
+        return "interactive_command"
+    return "problem_model"
+
+
+def _render_stage_autosave_dict_suffix(autosave: Mapping[str, object]) -> CallStmt | None:
+    """Build a `.autosave(fm.StageAutosave(...))` MethodChain CallStmt from a plain dict."""
+    parts: list[tuple[str, object]] = []
+    target = str(autosave.get("target") or "main")
+    if target != "main":
+        parts.append(("target", target))
+    layout = str(autosave.get("layout") or "continuous")
+    if layout != "continuous":
+        parts.append(("layout", layout))
+    fmt = str(autosave.get("format") or "zarr")
+    if fmt != "zarr":
+        parts.append(("format", fmt))
+    raw_table = autosave.get("table")
+    if isinstance(raw_table, Mapping):
+        t_parts: list[tuple[str, object]] = []
+        if isinstance(raw_table.get("every_steps"), int) and not isinstance(raw_table.get("every_steps"), bool):
+            t_parts.append(("every_steps", raw_table["every_steps"]))
+        else:
+            sp = _requested_sampling_period_from_ir(raw_table, "sample_period_s")
+            if sp is not None:
+                t_parts.append(("t_sampl", sp))
+        if isinstance(raw_table.get("quantities"), list):
+            t_parts.append(("quantities", list(raw_table["quantities"])))
+        if isinstance(raw_table.get("expressions"), list) and raw_table["expressions"]:
+            t_parts.append(("expressions", list(raw_table["expressions"])))
+        if str(raw_table.get("table_id") or "default") != "default":
+            t_parts.append(("table_id", str(raw_table["table_id"])))
+        if t_parts:
+            parts.append(
+                (
+                    "table",
+                    CallStmt(
+                        callee="fm.TableAutosave",
+                        kwargs=tuple(t_parts),
+                        meta=StatementMeta(domain="stages"),
+                    ),
+                )
+            )
+    raw_fields = autosave.get("fields")
+    if isinstance(raw_fields, list) and raw_fields:
+        field_calls: list[CallStmt] = []
+        for rf in raw_fields:
+            if not isinstance(rf, Mapping):
+                continue
+            qty = str(rf.get("quantity") or "")
+            if qty == "magnetization":
+                qty = "m"
+            es = _positive_int(rf.get("every_steps"))
+            ev = _requested_sampling_period_from_ir(rf, "every_seconds")
+            if not qty or (es is None and ev is None):
+                continue
+            cadence_kw = ("every_steps", es) if es is not None else ("every", ev)
+            field_calls.append(
+                CallStmt(
+                    callee="fm.FieldAutosave",
+                    args=(qty,),
+                    kwargs=(cadence_kw,),
+                    meta=StatementMeta(domain="stages"),
+                )
+            )
+        if field_calls:
+            parts.append(("fields", field_calls))
+    if not parts:
+        return None
+    return CallStmt(
+        callee="autosave",
+        args=(
+            CallStmt(
+                callee="fm.StageAutosave",
+                kwargs=tuple(parts),
+                meta=StatementMeta(domain="stages"),
+            ),
+        ),
+        meta=StatementMeta(domain="stages"),
+    )
+
+
+_TIMESTEP_POLICY_SOLVER_KEYS: frozenset[str] = frozenset(
+    {"fixed_timestep", "adaptive_timestep", "max_err", "dt_initial", "dt_min", "dt_max"}
+)
+_ADAPTIVE_CAPABLE_INTEGRATORS: frozenset[str] = frozenset({"auto", "rk23", "rk45"})
+
+
+def _normalize_solver_dict(solver: object) -> dict[str, object]:
+    if not isinstance(solver, Mapping):
+        return {}
+    normalized: dict[str, object] = {}
+    integrator = solver.get("integrator")
+    if isinstance(integrator, str) and integrator.strip():
+        normalized["integrator"] = integrator.strip()
+    fixed_dt = _number_or_none(solver.get("fixed_timestep", solver.get("fix_dt", solver.get("dt"))))
+    adaptive = solver.get("adaptive_timestep")
+    if fixed_dt is not None:
+        normalized["fixed_timestep"] = fixed_dt
+    elif isinstance(adaptive, Mapping) and adaptive:
+        if adaptive.get("_restore_default") is True:
+            normalized["adaptive_timestep"] = {"_restore_default": True}
+        else:
+            norm_adapt: dict[str, object] = dict(
+                normalize_adaptive_timestep_fields(
+                    adaptive, context="stage.solver.adaptive_timestep"
+                )
+            )
+            mode = adaptive.get("tolerance_mode")
+            if isinstance(mode, str) and mode.strip():
+                norm_adapt["tolerance_mode"] = mode.strip()
+            if norm_adapt:
+                normalized["adaptive_timestep"] = norm_adapt
+    else:
+        max_err = _number_or_none(solver.get("max_err", solver.get("max_error")))
+        if max_err is not None:
+            normalized["max_err"] = max_err
+        for key in ("dt_initial", "dt_min", "dt_max"):
+            val = _number_or_none(solver.get(key))
+            if val is not None:
+                normalized[key] = val
+    gamma = _number_or_none(solver.get("gamma"))
+    if gamma is not None:
+        normalized["gamma"] = gamma
+    g_val = _number_or_none(solver.get("g"))
+    if g_val is not None:
+        normalized["g"] = g_val
+    demag_interval = _number_or_none(solver.get("demag_interval_s"))
+    if demag_interval is not None:
+        normalized["demag_interval_s"] = demag_interval
+    return normalized
+
+
+def _solver_signature(solver: Mapping[str, object]) -> str | None:
+    if not solver:
+        return None
+    return repr(sorted(solver.items()))
+
+
+def _solver_transition_dict(
+    active_solver: Mapping[str, object],
+    desired_solver: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Build the minimal solver dict needed to transition from ``active_solver`` to ``desired_solver``.
+
+    Handles transitions back to an empty/default ``base_solver`` after a stage set
+    a local ``fixed_timestep`` or ``integrator``, emitting an explicit
+    ``integrator="auto", adaptive_timestep=fm.AdaptiveTimestep()`` restoration so
+    ``fix_dt`` never leaks into subsequent stages.
+    """
+    if _solver_signature(desired_solver) == _solver_signature(active_solver):
+        return None
+    effective = dict(desired_solver)
+    active_had_integrator = "integrator" in active_solver
+    if active_had_integrator and "integrator" not in effective:
+        effective["integrator"] = "auto"
+    active_had_policy = any(k in active_solver for k in _TIMESTEP_POLICY_SOLVER_KEYS)
+    desired_has_policy = any(k in effective for k in _TIMESTEP_POLICY_SOLVER_KEYS)
+    if active_had_policy and not desired_has_policy:
+        effective_integrator = str(effective.get("integrator") or "auto")
+        if effective_integrator in _ADAPTIVE_CAPABLE_INTEGRATORS:
+            effective["adaptive_timestep"] = {"_restore_default": True}
+    return effective or None
+
+
+def _render_stage_solver_dict(
+    solver: Mapping[str, object],
+    *,
+    root: str,
+    meta: StatementMeta,
+) -> CallStmt | None:
+    normalized = _normalize_solver_dict(solver)
+    if not normalized:
+        return None
+    kwargs: list[tuple[str, object]] = []
+    if "integrator" in normalized:
+        kwargs.append(("integrator", normalized["integrator"]))
+    if "fixed_timestep" in normalized:
+        kwargs.append(("fix_dt", normalized["fixed_timestep"]))
+    elif isinstance(normalized.get("adaptive_timestep"), Mapping):
+        adaptive = normalized["adaptive_timestep"]
+        if adaptive.get("_restore_default") is True:
+            kwargs.append(
+                (
+                    "adaptive_timestep",
+                    CallStmt(callee="fm.AdaptiveTimestep", meta=meta),
+                )
+            )
+        else:
+            mode = adaptive.get("tolerance_mode")
+            norm_nums = normalize_adaptive_timestep_fields(
+                adaptive, context="stage.solver.adaptive_timestep"
+            )
+            if mode == "max_error":
+                atol = norm_nums.get("atol")
+                if atol is not None:
+                    kwargs.append(("max_err", atol))
+                for key in ("dt_initial", "dt_min", "dt_max"):
+                    val = norm_nums.get(key)
+                    if val is not None:
+                        kwargs.append((key, val))
+            else:
+                adapt_kw = tuple(norm_nums.items())
+                if adapt_kw:
+                    kwargs.append(
+                        (
+                            "adaptive_timestep",
+                            CallStmt(callee="fm.AdaptiveTimestep", kwargs=adapt_kw, meta=meta),
+                        )
+                    )
+    else:
+        for key in ("max_err", "dt_initial", "dt_min", "dt_max"):
+            if key in normalized:
+                kwargs.append((key, normalized[key]))
+    for key in ("gamma", "g", "demag_interval_s"):
+        if key in normalized:
+            kwargs.append((key, normalized[key]))
+    if not kwargs:
+        return None
+    return CallStmt(callee=f"{root}.solver", kwargs=tuple(kwargs), meta=meta)
+
+
+def _stage_constraints_for(
+    stage: Mapping[str, object],
+    *,
+    stage_id: str | None,
+    stage_level_constraints: Sequence[Mapping[str, object]],
+    meta: StatementMeta,
+    selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
+) -> list[CallStmt]:
+    from .outputs_monitors import _render_frozen_spins_expr, _unwrap_frozen_spins_stage_ids
+
+    matched: list[CallStmt] = []
+    seen_ids: set[str] = set()
+    raw_local = stage.get("constraints")
+    if isinstance(raw_local, Sequence) and not isinstance(raw_local, (str, bytes)):
+        for entry in raw_local:
+            if isinstance(entry, Mapping):
+                cid = str(entry.get("id") or "")
+                if cid:
+                    seen_ids.add(cid)
+                matched.append(
+                    _render_frozen_spins_expr(
+                        entry,
+                        meta=meta,
+                        include_stage_ids=False,
+                        selections_by_id=selections_by_id,
+                    )
+                )
+    for entry in stage_level_constraints:
+        cid = str(entry.get("id") or "")
+        if cid and cid in seen_ids:
+            continue
+        act_stage_ids = _unwrap_frozen_spins_stage_ids(entry)
+        if act_stage_ids is None or (stage_id is not None and stage_id in act_stage_ids):
+            if cid:
+                seen_ids.add(cid)
+            matched.append(
+                _render_frozen_spins_expr(
+                    entry,
+                    meta=meta,
+                    include_stage_ids=False,
+                    selections_by_id=selections_by_id,
+                )
+            )
+    return matched
+
+
+def emit_stages(
+    doc_or_payload: AuthoringDoc | Mapping[str, object],
+    surface: SurfaceKind = "study",
+) -> list[StatementNode]:
+    """Emit typed StatementIR nodes for ordered multi-stage workflows (Review Focus #5)."""
+    base_field: list[float] | None = None
+    base_solver: dict[str, object] = {}
+    magnet_vars: dict[str, str] = {}
+    magnet_vars_by_id: dict[str, str] = {}
+    base_alpha_by_id: dict[str, float] = {}
+    region_vars: dict[tuple[str, str], str] = {}
+    stage_level_constraints: list[dict[str, object]] = []
+    selections_by_id: dict[str, dict[str, object]] = {}
+    source_root = Path(".")
+    source_preparation_assets = None
+
+    if isinstance(doc_or_payload, AuthoringDoc):
+        stages = list(doc_or_payload.stages)
+        raw_bf = doc_or_payload.runtime.get("external_field")
+        base_field = _parse_stage_external_field(raw_bf) if raw_bf is not None else None
+        base_solver = _normalize_solver_dict(doc_or_payload.solver)
+        raw_sels = doc_or_payload.outputs.get("selections")
+        if isinstance(raw_sels, Sequence) and not isinstance(raw_sels, (str, bytes)):
+            for sel in raw_sels:
+                if (
+                    isinstance(sel, Mapping)
+                    and isinstance(sel.get("id"), str)
+                    and isinstance(sel.get("expression"), Mapping)
+                ):
+                    selections_by_id[str(sel["id"])] = dict(sel["expression"])  # type: ignore[arg-type]
+        materials_map = doc_or_payload.materials if isinstance(doc_or_payload.materials, Mapping) else {}
+        used_vars: set[str] = set()
+        for obj in doc_or_payload.objects:
+            obj_name = str(obj.get("name") or obj.get("id") or "body")
+            obj_id = str(obj.get("id") or obj.get("object_id") or obj_name)
+            var_name = _unique_identifier(_safe_identifier(obj_name), used_vars)
+            used_vars.add(var_name)
+            magnet_vars[obj_name] = var_name
+            magnet_vars_by_id[obj_id] = var_name
+            mat = obj.get("material")
+            mat_props: Mapping[str, object] | None = mat if isinstance(mat, Mapping) else None
+            if mat_props is None:
+                mat_ref = obj.get("material_ref")
+                if isinstance(mat_ref, str) and mat_ref in materials_map:
+                    ref_entry = materials_map[mat_ref]
+                    if isinstance(ref_entry, Mapping):
+                        props = ref_entry.get("properties")
+                        mat_props = props if isinstance(props, Mapping) else ref_entry
+            if isinstance(mat_props, Mapping):
+                a_val = _number_or_none(mat_props.get("alpha"))
+                if a_val is not None:
+                    base_alpha_by_id[obj_id] = a_val
+            raw_regs = obj.get("regions") if obj.get("regions") is not None else obj.get("object_regions")
+            if isinstance(raw_regs, Sequence) and not isinstance(raw_regs, (str, bytes)):
+                for reg in raw_regs:
+                    if not isinstance(reg, Mapping):
+                        continue
+                    rid = str(reg.get("region_id") or reg.get("id") or "")
+                    rname = str(reg.get("name") or (rid.rsplit(":", 1)[-1] if rid else "region"))
+                    rvar = _unique_identifier(f"{var_name}_{_safe_identifier(rname)}", used_vars)
+                    used_vars.add(rvar)
+                    if rid:
+                        region_vars[(obj_id, rid)] = rvar
+        raw_constraints = doc_or_payload.outputs.get("magnetization_constraints")
+        if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, (str, bytes)):
+            from .outputs_monitors import _constraint_capable_stage_ids, _unwrap_frozen_spins_stage_ids
+
+            emitted_stage_ids = _constraint_capable_stage_ids(stages)
+            for entry in raw_constraints:
+                if not isinstance(entry, Mapping):
+                    continue
+                if str(entry.get("kind") or "frozen_spins").strip().lower() != "frozen_spins":
+                    continue
+                if isinstance(entry.get("region_var"), str) and str(entry["region_var"]).strip():
+                    continue
+                sel = entry.get("selector")
+                if (
+                    isinstance(sel, Mapping)
+                    and sel.get("kind") == "in_region"
+                    and (str(sel.get("object_id") or ""), str(sel.get("region_id") or "")) in region_vars
+                ):
+                    continue
+                if (
+                    entry.get("object_id")
+                    and entry.get("region_id")
+                    and (str(entry["object_id"]), str(entry["region_id"])) in region_vars
+                ):
+                    continue
+                act_stage_ids = _unwrap_frozen_spins_stage_ids(entry)
+                if (
+                    act_stage_ids is None
+                    or not act_stage_ids
+                    or not all(sid in emitted_stage_ids for sid in act_stage_ids)
+                ):
+                    # Handled by emit_outputs_monitors via study.add(fm.FrozenSpins(...))
+                    # so all_stages and non-constraint-stage constraints are preserved verbatim.
+                    continue
+                stage_level_constraints.append(dict(entry))
+    else:
+        payload = _normalize_mapping(doc_or_payload)
+        raw_stages = payload.get("stages")
+        stages = [dict(s) for s in raw_stages if isinstance(s, Mapping)] if isinstance(raw_stages, Sequence) and not isinstance(raw_stages, (str, bytes)) else []
+        raw_bf = payload.get("base_field", payload.get("external_field"))
+        base_field = _parse_stage_external_field(raw_bf) if raw_bf is not None else None
+        base_solver = _normalize_solver_dict(payload.get("base_solver", payload.get("solver")))
+        raw_mv = payload.get("magnet_vars")
+        if isinstance(raw_mv, Mapping):
+            magnet_vars = {str(k): str(v) for k, v in raw_mv.items()}
+        raw_mvid = payload.get("magnet_vars_by_id")
+        if isinstance(raw_mvid, Mapping):
+            magnet_vars_by_id = {str(k): str(v) for k, v in raw_mvid.items()}
+        else:
+            magnet_vars_by_id = dict(magnet_vars)
+        region_vars = normalize_region_vars_mapping(payload.get("region_vars"))
+        raw_sels = payload.get("selections")
+        if isinstance(raw_sels, Sequence) and not isinstance(raw_sels, (str, bytes)):
+            for sel in raw_sels:
+                if (
+                    isinstance(sel, Mapping)
+                    and isinstance(sel.get("id"), str)
+                    and isinstance(sel.get("expression"), Mapping)
+                ):
+                    selections_by_id[str(sel["id"])] = dict(sel["expression"])  # type: ignore[arg-type]
+        raw_p_constraints = payload.get("magnetization_constraints")
+        if isinstance(raw_p_constraints, Sequence) and not isinstance(raw_p_constraints, (str, bytes)):
+            for entry in raw_p_constraints:
+                if isinstance(entry, Mapping):
+                    stage_level_constraints.append(dict(entry))
+        raw_alpha = payload.get("base_alpha_by_id")
+        if isinstance(raw_alpha, Mapping):
+            for k, v in raw_alpha.items():
+                num = _number_or_none(v)
+                if num is not None:
+                    base_alpha_by_id[str(k)] = num
+        raw_root = payload.get("source_root")
+        if isinstance(raw_root, (str, Path)) and str(raw_root).strip():
+            source_root = Path(raw_root)
+        source_preparation_assets = payload.get("source_preparation_assets")
+
+    if not stages:
+        return []
+
+    is_study = surface == "study"
+    root = "study" if is_study else "fm"
+    enabled = _enabled_scene_stages(stages)
+    if not enabled:
+        return []
+
+    header_meta = StatementMeta(domain="stages", field_path="stages", surface=surface)
+    statements: list[StatementNode] = [
+        CommentBanner(text="Stages" if is_study else "Run", blank_before=True, meta=header_meta)
+    ]
+
+    if not isinstance(doc_or_payload, AuthoringDoc) and is_study and stage_level_constraints:
+        from .outputs_monitors import _render_frozen_spins_expr, _unwrap_frozen_spins_stage_ids
+
+        remaining_stage_constraints: list[dict[str, object]] = []
+        for entry in stage_level_constraints:
+            if _unwrap_frozen_spins_stage_ids(entry) is None:
+                c_meta = StatementMeta(
+                    domain="stages",
+                    entity_id=str(entry.get("id") or "") or None,
+                    field_path="outputs.magnetization_constraints",
+                    surface=surface,
+                )
+                statements.append(
+                    CallStmt(
+                        callee="study.add",
+                        args=(
+                            _render_frozen_spins_expr(
+                                entry,
+                                meta=c_meta,
+                                include_stage_ids=False,
+                                selections_by_id=selections_by_id,
+                            ),
+                        ),
+                        meta=c_meta,
+                    )
+                )
+            else:
+                remaining_stage_constraints.append(entry)
+        stage_level_constraints = remaining_stage_constraints
+
+    defer_base_field = any(
+        isinstance(st, Mapping) and "external_field" in st and st["external_field"] is None
+        for st in enabled
+    )
+    active_field: list[float] | None = None if defer_base_field else base_field
+    active_solver: dict[str, object] = dict(base_solver)
+
+    for index, raw_stage in enumerate(enabled):
+        stage = dict(raw_stage)
+        kind = str(stage.get("kind") or "relax").strip().lower()
+        if kind == "relaxation":
+            kind = "relax"
+        elif kind == "time_evolution":
+            kind = "run"
+        stage_id_raw = stage.get("stage_id") or stage.get("id")
+        stage_id = str(stage_id_raw) if isinstance(stage_id_raw, str) and stage_id_raw.strip() else None
+        meta = StatementMeta(domain="stages", stage_id=stage_id, field_path=f"stages[{index}]", surface=surface)
+
+        # 1. Stage-local magnetization reassignments BEFORE stage execution
+        raw_assignments = stage.get("magnetization_assignments")
+        assignments_list: list[Mapping[str, object]] = []
+        if isinstance(raw_assignments, Mapping) and isinstance(raw_assignments.get("assignments"), list):
+            assignments_list = [a for a in raw_assignments["assignments"] if isinstance(a, Mapping)]
+        elif isinstance(raw_assignments, list):
+            assignments_list = [a for a in raw_assignments if isinstance(a, Mapping)]
+        for assignment in assignments_list:
+            oid = str(assignment.get("object_id") or "")
+            rid = assignment.get("region_id")
+            init_val = assignment.get("initializer")
+            rendered_assign = _render_study_magnetization_assignment(
+                oid,
+                str(rid) if isinstance(rid, str) else None,
+                dict(init_val) if isinstance(init_val, Mapping) else None,
+                magnet_vars=magnet_vars_by_id,
+                region_vars=region_vars,
+            )
+            if " = " in rendered_assign:
+                lhs, _, rhs = rendered_assign.partition(" = ")
+                statements.append(AssignStmt(target=lhs, value=RawExpr(rhs), meta=meta))
+            else:
+                statements.append(CallStmt(callee=rendered_assign.rstrip("()"), meta=meta))
+
+        is_physical = kind in {"relax", "run", "minimize", "eigenmodes", "frequency_response", "hysteresis"}
+
+        # 2. Stage-local external field transition BEFORE physical stages
+        if is_physical:
+            desired_field = (
+                _parse_stage_external_field(stage["external_field"])
+                if "external_field" in stage
+                else base_field
+            )
+            if active_field != desired_field:
+                if desired_field is None:
+                    raise ValueError("canonical Python DSL cannot clear the external field after it has been set")
+                statements.append(
+                    CallStmt(
+                        callee=f"{root}.b_ext",
+                        args=tuple(desired_field),
+                        meta=StatementMeta(domain="stages", stage_id=stage_id, field_path="external_field", surface=surface),
+                    )
+                )
+                active_field = desired_field
+
+        # 3. Stage-local solver transition BEFORE physical stages (restores base_solver if omitted)
+        if is_physical:
+            raw_stage_solver = stage.get("solver")
+            if isinstance(raw_stage_solver, Mapping) and raw_stage_solver:
+                desired_solver = _normalize_solver_dict(raw_stage_solver)
+            elif kind != "relax" and any(
+                stage.get(k) is not None
+                for k in ("integrator", "fixed_timestep", "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err", "gamma", "g", "demag_interval_s")
+            ):
+                desired_solver = _normalize_solver_dict(stage)
+            else:
+                desired_solver = base_solver
+            transition_solver = _solver_transition_dict(active_solver, desired_solver)
+            if transition_solver is not None:
+                solver_stmt = _render_stage_solver_dict(transition_solver, root=root, meta=meta)
+                if solver_stmt is not None:
+                    statements.append(solver_stmt)
+                active_solver = dict(desired_solver)
+
+        # 4. Stage actions (study surface)
+        if kind == "antenna_field_solve":
+            if not is_study:
+                raise ValueError("antenna_field_solve action requires the study API surface")
+            definition = _normalize_mapping(stage.get("definition"))
+            if not definition:
+                raise ValueError("antenna_field_solve action requires its definition")
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_antenna_field_solve",
+                    kwargs=(
+                        ("id", str(definition["id"])),
+                        ("definition", RawExpr(_render_antenna_field_solve_definition_expr(definition, source_preparation_assets=source_preparation_assets))),
+                    ),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "antenna_source_spectrum":
+            if not is_study:
+                raise ValueError("antenna_source_spectrum action requires the study API surface")
+            req = _normalize_mapping(stage.get("request"))
+            statements.append(
+                CallStmt(
+                    callee="study.add_antenna_spectrum_request",
+                    kwargs=(("request", RawExpr(_render_antenna_spectrum_request_expr(req))),),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "add_solved_antenna_drive":
+            if not is_study:
+                raise ValueError("add_solved_antenna_drive requires the study API surface")
+            proj = _normalize_mapping(stage.get("projection"))
+            drv = _normalize_mapping(stage.get("drive"))
+            statements.append(
+                CallStmt(
+                    callee="study.add_solved_antenna_drive",
+                    kwargs=(
+                        ("drive", RawExpr(_render_solved_antenna_drive_expr(drv))),
+                        ("projection", RawExpr(_render_antenna_projection_expr(proj))),
+                    ),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "save_state":
+            if not is_study:
+                continue
+            artifact_name = str(stage.get("artifact_name") or "state_snapshot")
+            spec_kwargs: list[tuple[str, object]] = [("artifact_name", artifact_name)]
+            for key in ("format", "dataset"):
+                val = _text_value(stage.get(key))
+                if val:
+                    spec_kwargs.append((key, val))
+            add_kwargs: list[tuple[str, object]] = [("stage_id", stage_id)] if stage_id is not None else []
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_stage",
+                    args=(CallStmt(callee="fm.save_state_stage", kwargs=tuple(spec_kwargs), meta=meta),),
+                    kwargs=tuple(add_kwargs),
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "load_state":
+            if not is_study:
+                raise ValueError("load_state action requires the study API surface")
+            ls_kwargs: list[tuple[str, object]] = []
+            for key in ("artifact_name", "state_path", "format", "dataset"):
+                val = _text_value(stage.get(key))
+                if val:
+                    ls_kwargs.append((key, val))
+            if stage.get("sample_index") is not None:
+                ls_kwargs.append(("sample_index", int(stage["sample_index"])))  # type: ignore[arg-type]
+            if stage_id is not None:
+                ls_kwargs.append(("stage_id", stage_id))
+            statements.append(CallStmt(callee="study.stages.add_load_state", kwargs=tuple(ls_kwargs), meta=meta))
+            continue
+        if kind == "set_transport_current":
+            if not is_study:
+                raise ValueError("set_transport_current action requires the study API surface")
+            tc_kwargs: list[tuple[str, object]] = [
+                ("module_id", str(stage["module_id"])),
+                ("terminal_outward_current_density_Apm2", dict(stage["terminal_outward_current_density_Apm2"])),  # type: ignore[arg-type]
+            ]
+            if stage_id is not None:
+                tc_kwargs.append(("stage_id", stage_id))
+            statements.append(CallStmt(callee="study.stages.set_transport_current", kwargs=tuple(tc_kwargs), meta=meta))
+            continue
+        if kind == "set_spin_torque_enabled":
+            if not is_study:
+                raise ValueError("set_spin_torque_enabled action requires the study API surface")
+            st_kwargs: list[tuple[str, object]] = [
+                ("module_id", str(stage["module_id"])),
+                ("enabled", bool(stage["enabled"])),
+            ]
+            if stage_id is not None:
+                st_kwargs.append(("stage_id", stage_id))
+            statements.append(CallStmt(callee="study.stages.set_spin_torque_enabled", kwargs=tuple(st_kwargs), meta=meta))
+            continue
+        if kind == "change_device":
+            if is_study:
+                statements.append(
+                    CallStmt(
+                        callee="study.stages.change_device",
+                        args=(_text_value(stage.get("device")) or "auto",),
+                        meta=meta,
+                    )
+                )
+            continue
+        if kind == "remove_field_drive":
+            if not is_study:
+                raise ValueError("remove_field_drive action requires the study API surface")
+            rm_kwargs = (("stage_id", stage_id),) if stage_id is not None else ()
+            statements.append(
+                CallStmt(
+                    callee="study.stages.remove_field_drive",
+                    args=(str(stage["drive_id"]),),
+                    kwargs=rm_kwargs,
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "add_field_drive":
+            if not is_study:
+                raise ValueError("add_field_drive action requires the study API surface")
+            drv = _normalize_mapping(stage.get("drive"))
+            add_kwargs = (("stage_id", stage_id),) if stage_id is not None else ()
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_field_drive",
+                    args=(RawExpr(_render_regional_field_drive_payload_expr(drv)),),
+                    kwargs=add_kwargs,
+                    meta=meta,
+                )
+            )
+            continue
+        if kind == "table_autosave":
+            if not is_study:
+                raise ValueError("table_autosave action requires the study API surface")
+            ta_args: list[object] = []
+            ta_kwargs: list[tuple[str, object]] = []
+            if bool(stage.get("enabled", True)):
+                tbl = _normalize_mapping(stage.get("table_autosave"))
+                sp = _requested_sampling_period_from_ir(tbl, "sample_period_s")
+                if sp is not None:
+                    ta_args.append(sp)
+                if isinstance(tbl.get("quantities"), list):
+                    ta_kwargs.append(("quantities", list(tbl["quantities"])))
+            else:
+                ta_kwargs.append(("enabled", False))
+            if stage_id is not None:
+                ta_kwargs.append(("stage_id", stage_id))
+            statements.append(CallStmt(callee="study.stages.tableautosave", args=tuple(ta_args), kwargs=tuple(ta_kwargs), meta=meta))
+            continue
+        if kind == "autosave":
+            if not is_study:
+                raise ValueError("autosave action requires the study API surface")
+            au_args: list[object] = []
+            au_kwargs: list[tuple[str, object]] = []
+            if bool(stage.get("enabled", True)):
+                out_map = _normalize_mapping(stage.get("output"))
+                qname = _text_value(out_map.get("name")) or _text_value(stage.get("quantity"))
+                ev = _requested_sampling_period_from_ir(out_map, "every_seconds")
+                if qname:
+                    au_args.append(qname)
+                if ev is not None:
+                    au_kwargs.append(("every", ev))
+            else:
+                if _text_value(stage.get("quantity")):
+                    au_args.append(_text_value(stage.get("quantity")))
+                au_kwargs.append(("enabled", False))
+            if stage_id is not None:
+                au_kwargs.append(("stage_id", stage_id))
+            statements.append(CallStmt(callee="study.stages.autosave", args=tuple(au_args), kwargs=tuple(au_kwargs), meta=meta))
+            continue
+
+        # 5. Physical stages
+        if kind == "hysteresis":
+            if not is_study:
+                raise ValueError("canonical hysteresis rewrite requires the study API surface")
+            h_args = _render_hysteresis_payload_args(stage)
+            statements.append(
+                CallStmt(
+                    callee="study.stages.add_hysteresis_sweep",
+                    args=(RawExpr(", ".join(h_args)),) if h_args else (),
+                    meta=meta,
+                )
+            )
+            continue
+
+        if kind == "eigenmodes":
+            e_kwargs: list[tuple[str, object]] = []
+            if is_study and stage_id is not None:
+                e_kwargs.append(("stage_id", stage_id))
+            e_kwargs.append(("count", int(stage.get("count", stage.get("eigen_count", 10)))))
+            e_kwargs.append(("target", str(stage.get("target") or stage.get("eigen_target") or "lowest")))
+            for target_k, source_keys in (
+                ("target_frequency", ("target_frequency", "eigen_target_frequency")),
+                ("frequency_min", ("frequency_min", "eigen_frequency_min")),
+                ("frequency_max", ("frequency_max", "eigen_frequency_max")),
+            ):
+                for sk in source_keys:
+                    val = _number_or_none(stage.get(sk))
+                    if val is not None:
+                        e_kwargs.append((target_k, val))
+                        break
+            op = stage.get("operator") or stage.get("eigen_operator")
+            if op not in (None, "linearized_llg"):
+                e_kwargs.append(("operator", str(op)))
+            inc_demag = stage.get("include_demag", stage.get("eigen_include_demag"))
+            if isinstance(inc_demag, bool):
+                e_kwargs.append(("include_demag", inc_demag))
+            for key, alias in (
+                ("equilibrium_source", "eigen_equilibrium_source"),
+                ("equilibrium_artifact", "eigen_equilibrium_artifact"),
+                ("normalization", "eigen_normalization"),
+                ("damping_policy", "eigen_damping_policy"),
+                ("magnetostatic_bc", "eigen_magnetostatic_bc"),
+            ):
+                val = stage.get(key) if stage.get(key) is not None else stage.get(alias)
+                if val is not None:
+                    e_kwargs.append((key, str(val)))
+            raw_kvec = stage.get("k_vector") if stage.get("k_vector") is not None else stage.get("eigen_k_vector")
+            if isinstance(raw_kvec, Sequence) and not isinstance(raw_kvec, (str, bytes)) and len(raw_kvec) == 3:
+                e_kwargs.append(("k_vector", tuple(float(c) for c in raw_kvec)))
+            raw_ksamp = stage.get("k_sampling")
+            if raw_ksamp is not None:
+                ks_expr = _render_k_sampling_expr(raw_ksamp)
+                if ks_expr is not None:
+                    e_kwargs.append(("k_sampling", RawExpr(ks_expr)))
+            elif stage.get("eigen_k_path") not in (None, ""):
+                kp_expr = _render_stage_k_path_expr(stage["eigen_k_path"])
+                if kp_expr is not None:
+                    e_kwargs.append(("k_sampling", RawExpr(kp_expr)))
+            raw_sweep = stage.get("bias_field_sweep") or stage.get("eigen_bias_field_sweep")
+            if isinstance(raw_sweep, Mapping) and raw_sweep:
+                samples = raw_sweep.get("samples_a_per_m") or raw_sweep.get("samples")
+                if samples:
+                    sweep_parts = [f"samples_a_per_m={_py_bias_field_sweep_samples_literal(samples)}"]
+                    if raw_sweep.get("equilibrium_policy") is not None:
+                        sweep_parts.append(f"equilibrium_policy={_py_repr(str(raw_sweep['equilibrium_policy']))}")
+                    if raw_sweep.get("continuation_seed") is not None:
+                        sweep_parts.append(f"continuation_seed={_py_repr(str(raw_sweep['continuation_seed']))}")
+                    e_kwargs.append(("bias_field_sweep", RawExpr(f"fm.BiasFieldSweep({', '.join(sweep_parts)})")))
+            raw_bc = (
+                stage.get("bc")
+                if stage.get("bc") is not None
+                else (stage.get("eigen_spin_wave_bc_config") or stage.get("eigen_spin_wave_bc"))
+            )
+            if raw_bc not in (None, "", "free"):
+                e_kwargs.append(("bc", RawExpr(_render_spin_wave_bc_expr(raw_bc))))
+            for tk, sks in (
+                ("solver_rtol", ("solver_rtol", "eigen_solver_rtol", "eigen_solver_residual_tolerance")),
+                ("solver_max_outer_iterations", ("solver_max_outer_iterations", "eigen_solver_max_outer_iterations")),
+                ("solver_max_linear_iterations", ("solver_max_linear_iterations", "eigen_solver_max_linear_iterations")),
+            ):
+                for sk in sks:
+                    raw_sv = stage.get(sk)
+                    if raw_sv is not None:
+                        val = _number_or_none(raw_sv) if tk == "solver_rtol" else _positive_int(raw_sv)
+                        if val is not None:
+                            e_kwargs.append((tk, val))
+                            break
+            if stage.get("include_mechanics") is True or stage.get("eigen_include_mechanics") is True:
+                e_kwargs.append(("include_mechanics", True))
+            eq_mech = stage.get("equilibrium_mechanics") or stage.get("eigen_equilibrium_mechanics")
+            if isinstance(eq_mech, Mapping):
+                e_kwargs.append(("equilibrium_mechanics", RawExpr(_render_equilibrium_mechanics_expr(eq_mech))))
+            mech_damp = _text_value(stage.get("mechanical_damping_policy") or stage.get("eigen_mechanical_damping_policy"))
+            if mech_damp:
+                e_kwargs.append(("mechanical_damping_policy", mech_damp))
+            callee = "study.stages.add_eigenmodes" if is_study else "fm.eigenmodes"
+            statements.append(CallStmt(callee=callee, kwargs=tuple(e_kwargs), meta=meta))
+            continue
+
+        if kind == "frequency_response":
+            raw_freqs = stage.get("frequencies_hz") or stage.get("frequency_values_hz") or []
+            freqs = [float(f) for f in raw_freqs]  # type: ignore[union-attr]
+            fr_kwargs: list[tuple[str, object]] = [("frequencies_hz", freqs)]
+            exc = stage.get("excitation_field_au_per_m") or stage.get("frequency_excitation_field_au_per_m")
+            if isinstance(exc, Sequence) and not isinstance(exc, (str, bytes)) and len(exc) == 3:
+                fr_kwargs.append(("excitation_field_au_per_m", tuple(float(c) for c in exc)))
+            exc_phase = _number_or_none(stage.get("excitation_phase_rad", stage.get("frequency_excitation_phase_rad")))
+            if exc_phase is not None:
+                fr_kwargs.append(("excitation_phase_rad", exc_phase))
+            obs = _text_value(stage.get("observable") or stage.get("frequency_observable"))
+            if obs:
+                fr_kwargs.append(("observable", obs))
+            inc_demag = stage.get("include_demag", stage.get("frequency_include_demag"))
+            if isinstance(inc_demag, bool):
+                fr_kwargs.append(("include_demag", inc_demag))
+            for key, alias in (
+                ("equilibrium_source", "frequency_equilibrium_source"),
+                ("equilibrium_artifact", "frequency_equilibrium_artifact"),
+                ("normalization", "frequency_normalization"),
+                ("damping_policy", "frequency_damping_policy"),
+                ("magnetostatic_bc", "frequency_magnetostatic_bc"),
+                ("solver_method", "frequency_solver_method"),
+                ("solver_preconditioner", "frequency_solver_preconditioner"),
+            ):
+                val = stage.get(key) if stage.get(key) is not None else stage.get(alias)
+                if val is not None:
+                    fr_kwargs.append((key, str(val)))
+            fr_rtol = _number_or_none(stage.get("solver_rtol", stage.get("frequency_solver_rtol")))
+            if fr_rtol is not None:
+                fr_kwargs.append(("solver_rtol", fr_rtol))
+            fr_max_iter = _positive_int(stage.get("solver_max_iterations", stage.get("frequency_solver_max_iterations")))
+            if fr_max_iter is not None:
+                fr_kwargs.append(("solver_max_iterations", fr_max_iter))
+            fr_restart = _positive_int(stage.get("solver_restart_iterations", stage.get("frequency_solver_restart_iterations")))
+            if fr_restart is not None:
+                fr_kwargs.append(("solver_restart_iterations", fr_restart))
+            raw_kvec = stage.get("k_vector") if stage.get("k_vector") is not None else stage.get("frequency_k_vector")
+            if isinstance(raw_kvec, Sequence) and not isinstance(raw_kvec, (str, bytes)) and len(raw_kvec) == 3:
+                fr_kwargs.append(("k_vector", tuple(float(c) for c in raw_kvec)))
+            raw_ksamp = stage.get("k_sampling")
+            if raw_ksamp is not None:
+                ks_expr = _render_k_sampling_expr(raw_ksamp)
+                if ks_expr is not None:
+                    fr_kwargs.append(("k_sampling", RawExpr(ks_expr)))
+            elif stage.get("frequency_k_path") not in (None, ""):
+                kp_expr = _render_stage_k_path_expr(stage["frequency_k_path"])
+                if kp_expr is not None:
+                    fr_kwargs.append(("k_sampling", RawExpr(kp_expr)))
+            raw_bc = (
+                stage.get("bc")
+                if stage.get("bc") is not None
+                else (stage.get("frequency_spin_wave_bc_config") or stage.get("frequency_spin_wave_bc"))
+            )
+            if raw_bc not in (None, "", "free"):
+                fr_kwargs.append(("bc", RawExpr(_render_spin_wave_bc_expr(raw_bc))))
+            if stage.get("include_mechanics") is True or stage.get("frequency_include_mechanics") is True:
+                fr_kwargs.append(("include_mechanics", True))
+            eq_mech = stage.get("equilibrium_mechanics") or stage.get("frequency_equilibrium_mechanics")
+            if isinstance(eq_mech, Mapping):
+                fr_kwargs.append(("equilibrium_mechanics", RawExpr(_render_equilibrium_mechanics_expr(eq_mech))))
+            mech_damp = _text_value(stage.get("mechanical_damping_policy") or stage.get("frequency_mechanical_damping_policy"))
+            if mech_damp:
+                fr_kwargs.append(("mechanical_damping_policy", mech_damp))
+            callee = "study.stages.add_frequency_response" if is_study else "fm.frequency_response"
+            statements.append(CallStmt(callee=callee, kwargs=tuple(fr_kwargs), meta=meta))
+            continue
+
+        if kind == "minimize":
+            m_kwargs: list[tuple[str, object]] = []
+            if is_study and stage_id is not None:
+                m_kwargs.append(("stage_id", stage_id))
+            if stage.get("method") is not None:
+                m_kwargs.append(("method", str(stage["method"])))
+            tol = _number_or_none(stage.get("torque_tolerance", stage.get("tol")))
+            if tol is not None:
+                m_kwargs.append(("tolA", tol))
+            max_steps = _positive_int(stage.get("max_steps"))
+            if max_steps is not None:
+                m_kwargs.append(("max_steps", max_steps))
+            e_tol = _number_or_none(stage.get("energy_tolerance"))
+            if e_tol is not None:
+                m_kwargs.append(("energy_tolerance", e_tol))
+            if is_study:
+                m_constraints = _stage_constraints_for(
+                    stage,
+                    stage_id=stage_id,
+                    stage_level_constraints=stage_level_constraints,
+                    selections_by_id=selections_by_id,
+                    meta=meta,
+                )
+                if m_constraints:
+                    m_kwargs.append(("constraints", m_constraints))
+            callee = "study.stages.add_minimize" if is_study else "fm.minimize"
+            statements.append(CallStmt(callee=callee, kwargs=tuple(m_kwargs), meta=meta))
+            continue
+
+        if kind == "relax":
+            r_kwargs: list[tuple[str, object]] = []
+            if is_study and stage_id is not None:
+                r_kwargs.append(("stage_id", stage_id))
+            algorithm = str(stage.get("algorithm") or stage.get("relax_algorithm") or "llg_overdamped")
+            r_kwargs.append(("algorithm", algorithm))
+            raw_stop = stage.get("stop")
+            if isinstance(raw_stop, Mapping) and raw_stop:
+                stop_kw: list[tuple[str, object]] = []
+                for sk in ("torque_tolerance_apm", "energy_tolerance_j", "max_steps", "max_relaxation_time_s"):
+                    if raw_stop.get(sk) is not None:
+                        stop_kw.append((sk, raw_stop[sk]))
+                if stop_kw:
+                    r_kwargs.append(("stop", CallStmt(callee="fm.RelaxStop", kwargs=tuple(stop_kw), meta=meta)))
+            else:
+                tol = _number_or_none(stage.get("torque_tolerance_apm", stage.get("torque_tolerance", stage.get("tol"))))
+                if tol is not None:
+                    r_kwargs.append(("tolA", tol))
+                max_steps = _positive_int(stage.get("max_steps"))
+                if max_steps is not None:
+                    r_kwargs.append(("max_steps", max_steps))
+                e_tol = _number_or_none(stage.get("energy_tolerance_j", stage.get("energy_tolerance")))
+                if e_tol is not None:
+                    r_kwargs.append(("energy_tolerance", e_tol))
+                max_rt = _number_or_none(
+                    stage.get("max_relaxation_time_s", stage.get("max_physical_time_s", stage.get("max_pseudotime_s")))
+                )
+                if max_rt is not None:
+                    r_kwargs.append(("max_relaxation_time_s", max_rt))
+            relax_alpha = _number_or_none(stage.get("relax_alpha"))
+            if relax_alpha is not None:
+                r_kwargs.append(("relax_alpha", relax_alpha))
+            r_solver = stage.get("integrator") or (stage.get("solver") if isinstance(stage.get("solver"), str) else None)
+            if isinstance(r_solver, str) and r_solver.strip() and r_solver != "auto":
+                r_kwargs.append(("solver", r_solver.strip()))
+            r_dt = _number_or_none(stage.get("fixed_timestep", stage.get("dt")))
+            if r_dt is not None:
+                r_kwargs.append(("dt", r_dt))
+            else:
+                r_adapt = stage.get("adaptive_timestep")
+                if isinstance(r_adapt, Mapping) and r_adapt and is_study:
+                    a_kw = tuple(
+                        normalize_adaptive_timestep_fields(
+                            r_adapt, context="stage.relax.adaptive_timestep"
+                        ).items()
+                    )
+                    if a_kw:
+                        r_kwargs.append(("adaptive_timestep", CallStmt(callee="fm.AdaptiveTimestep", kwargs=a_kw, meta=meta)))
+                else:
+                    r_max_err = _number_or_none(stage.get("max_error", stage.get("max_err")))
+                    if r_max_err is not None:
+                        r_kwargs.append(("max_error", r_max_err))
+                    for k in ("dt_initial", "dt_min", "dt_max"):
+                        if k == "dt_initial" and not is_study:
+                            continue
+                        val = _number_or_none(stage.get(k))
+                        if val is not None:
+                            r_kwargs.append((k, val))
+            r_demag_iv = _number_or_none(stage.get("demag_interval_s"))
+            if r_demag_iv is None and isinstance(stage.get("field_refresh"), Mapping):
+                r_demag_iv = _number_or_none(stage["field_refresh"].get("demag_interval_s"))  # type: ignore[index]
+            if r_demag_iv is not None:
+                r_kwargs.append(
+                    ("field_refresh", CallStmt(callee="fm.FieldRefreshPolicy", kwargs=(("demag_interval_s", r_demag_iv),), meta=meta))
+                )
+            mechanics = stage.get("mechanics")
+            if isinstance(mechanics, str) and mechanics:
+                r_kwargs.append(("mechanics", mechanics))
+            r_el_rtol = _number_or_none(stage.get("elastic_rtol"))
+            if r_el_rtol is not None and is_study:
+                r_kwargs.append(("elastic_rtol", r_el_rtol))
+            r_mech_solver = _text_value(stage.get("mechanical_solver"))
+            if r_mech_solver and r_mech_solver != "auto" and is_study:
+                r_kwargs.append(("mechanical_solver", r_mech_solver))
+            if is_study:
+                r_constraints = _stage_constraints_for(
+                    stage,
+                    stage_id=stage_id,
+                    stage_level_constraints=stage_level_constraints,
+                    selections_by_id=selections_by_id,
+                    meta=meta,
+                )
+                if r_constraints:
+                    r_kwargs.append(("constraints", r_constraints))
+            base_call = CallStmt(
+                callee="study.stages.add_relax" if is_study else "fm.relax",
+                kwargs=tuple(r_kwargs),
+                meta=meta,
+            )
+            chain_calls: list[CallStmt] = []
+            if is_study:
+                raw_tbl = stage.get("table_autosave")
+                if isinstance(raw_tbl, Mapping):
+                    es = _positive_int(raw_tbl.get("every_steps"))
+                    if es is not None:
+                        t_kw: list[tuple[str, object]] = [("every_steps", es)]
+                        if isinstance(raw_tbl.get("quantities"), list):
+                            t_kw.append(("quantities", list(raw_tbl["quantities"])))
+                        if str(raw_tbl.get("table_id") or "default") != "default":
+                            t_kw.append(("table_id", str(raw_tbl["table_id"])))
+                        chain_calls.append(CallStmt(callee="tableautosave", kwargs=tuple(t_kw), meta=meta))
+                raw_au = stage.get("autosave")
+                if isinstance(raw_au, Mapping):
+                    au_call = _render_stage_autosave_dict_suffix(raw_au)
+                    if au_call is not None:
+                        chain_calls.append(au_call)
+            if chain_calls:
+                statements.append(MethodChainStmt(base=base_call, calls=tuple(chain_calls), meta=meta))
+            else:
+                statements.append(base_call)
+            continue
+
+        # Default: run (time evolution)
+        until = _number_or_none(stage.get("until_seconds", stage.get("until")))
+        if until is None:
+            raise ValueError("run stage requires finite until_seconds")
+        damping_overrides = stage.get("gilbert_damping_by_object")
+        damping_restore: list[tuple[str, float]] = []
+        if isinstance(damping_overrides, Mapping):
+            for oid, raw_alpha in damping_overrides.items():
+                var_name = magnet_vars_by_id.get(str(oid))
+                alpha_val = _number_or_none(raw_alpha)
+                if var_name is not None and alpha_val is not None:
+                    statements.append(AssignStmt(target=f"{var_name}.alpha", value=alpha_val, meta=meta))
+                    if str(oid) in base_alpha_by_id:
+                        damping_restore.append((var_name, base_alpha_by_id[str(oid)]))
+
+        if is_study:
+            run_kwargs: list[tuple[str, object]] = []
+            if stage_id is not None:
+                run_kwargs.append(("stage_id", stage_id))
+            run_kwargs.append(("until", until))
+            mechanics = stage.get("mechanics")
+            if isinstance(mechanics, str) and mechanics:
+                run_kwargs.append(("mechanics", mechanics))
+            mech_scheme = _text_value(stage.get("mechanical_scheme"))
+            if mech_scheme and mech_scheme != "auto":
+                run_kwargs.append(("mechanical_scheme", mech_scheme))
+            mech_solver = _text_value(stage.get("mechanical_solver"))
+            if mech_solver and mech_solver != "auto":
+                run_kwargs.append(("mechanical_solver", mech_solver))
+            el_rtol = _number_or_none(stage.get("elastic_rtol"))
+            if el_rtol is not None and mechanics == "quasistatic":
+                run_kwargs.append(("elastic_rtol", el_rtol))
+            mech_dt = _number_or_none(stage.get("mechanical_dt"))
+            if mech_dt is not None:
+                run_kwargs.append(("mechanical_dt", mech_dt))
+            run_constraints = _stage_constraints_for(
+                stage,
+                stage_id=stage_id,
+                stage_level_constraints=stage_level_constraints,
+                selections_by_id=selections_by_id,
+                meta=meta,
+            )
+            if run_constraints:
+                run_kwargs.append(("constraints", run_constraints))
+            base_call = CallStmt(callee="study.stages.add_run", kwargs=tuple(run_kwargs), meta=meta)
+            chain_calls = []
+            raw_au = stage.get("autosave")
+            if isinstance(raw_au, Mapping):
+                au_call = _render_stage_autosave_dict_suffix(raw_au)
+                if au_call is not None:
+                    chain_calls.append(au_call)
+            if chain_calls:
+                statements.append(MethodChainStmt(base=base_call, calls=tuple(chain_calls), meta=meta))
+            else:
+                statements.append(base_call)
+        else:
+            statements.append(CallStmt(callee="fm.run", args=(until,), meta=meta))
+
+        for var_name, orig_alpha in damping_restore:
+            statements.append(AssignStmt(target=f"{var_name}.alpha", value=orig_alpha, meta=meta))
+
+    # Restore base_field at the end of the sequence if any stage mutated b_ext
+    if active_field != base_field and base_field is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.b_ext",
+                args=tuple(base_field),
+                meta=StatementMeta(domain="stages", field_path="external_field", surface=surface),
+            )
+        )
+
+    # Restore base_solver at the end of the sequence if any stage mutated solver
+    end_transition = _solver_transition_dict(active_solver, base_solver)
+    if end_transition is not None:
+        restore_stmt = _render_stage_solver_dict(
+            end_transition,
+            root=root,
+            meta=StatementMeta(domain="stages", field_path="solver", surface=surface),
+        )
+        if restore_stmt is not None:
+            statements.append(restore_stmt)
+
+    return statements
+
+
+class _RawExpression:
+    """Python source that ``_python_literal`` must emit verbatim."""
+
+    def __init__(self, source: str) -> None:
+        self._source = source
+
+    def __repr__(self) -> str:
+        return self._source
+
+
+def _reject_unrendered_scene_stage_fields(
+    stage: Mapping[str, object],
+    *,
+    kind: str,
+    rendered_fields: set[str],
+) -> None:
+    validate_execution_intent_fields(stage, context=f"SceneDocument {kind} stage")
+    common_fields = {"kind", "entrypoint_kind", "stage_id", *EXECUTION_INTENT_KEYS}
+    unsupported = sorted(
+        key
+        for key, value in stage.items()
+        if key not in common_fields | rendered_fields
+        and _has_scene_stage_content(value)
+        and not (value is False and key.startswith(("eigen_", "frequency_")))
+        and not (key == "enabled" and value is True)
+    )
+    if unsupported:
+        names = ", ".join(unsupported)
+        raise ValueError(f"scene_document_{kind}_stage_unrendered_fields: {names}")
+
+
+def _scene_solver_keyword_args(source: Mapping[str, object]) -> list[str]:
+    _validate_adaptive_snapshot(source.get("adaptive_timestep"))
+    args: list[str] = []
+    integrator = source.get("integrator")
+    if isinstance(integrator, str) and integrator.strip():
+        args.append(f"integrator={_python_literal(integrator)}")
+    for source_key, target_key in (
+        ("fixed_timestep", "fix_dt"),
+        ("dt_initial", "dt_initial"),
+        ("dt_min", "dt_min"),
+        ("dt_max", "dt_max"),
+        ("max_err", "max_err"),
+        ("max_error", "max_error"),
+        ("demag_interval_s", "demag_interval_s"),
+        ("gamma", "gamma"),
+        ("g", "g"),
+    ):
+        value = _finite_number(source.get(source_key))
+        if value is not None:
+            args.append(f"{target_key}={_python_literal(value)}")
+    adaptive = source.get("adaptive_timestep")
+    if isinstance(adaptive, Mapping) and adaptive:
+        mode = adaptive.get("tolerance_mode")
+        if mode == "max_error":
+            max_err = _finite_number(adaptive.get("atol"))
+            if max_err is None:
+                raise ValueError("SceneDocument adaptive_timestep max_error requires atol")
+            args.append(f"max_err={_python_literal(max_err)}")
+            for key in ("dt_initial", "dt_min", "dt_max"):
+                number = _finite_number(adaptive.get(key))
+                if number is not None:
+                    args.append(f"{key}={_python_literal(number)}")
+        elif mode in {None, "advanced"}:
+            fields = (
+                "atol",
+                "rtol",
+                "dt_initial",
+                "dt_min",
+                "dt_max",
+                "safety",
+                "growth_limit",
+                "shrink_limit",
+                "max_spin_rotation",
+                "norm_tolerance",
+            )
+            adaptive_args = [
+                f"{key}={_python_literal(adaptive[key])}"
+                for key in fields
+                if key in adaptive
+            ]
+            if not adaptive_args:
+                raise ValueError("SceneDocument adaptive_timestep is empty")
+            args.append(
+                "adaptive_timestep=fm.AdaptiveTimestep(" + ", ".join(adaptive_args) + ")"
+            )
+        else:
+            raise ValueError(
+                f"SceneDocument adaptive_timestep mode {mode!r} is unsupported"
+            )
+    return args
+
+
+def _render_scene_solver_call(source: Mapping[str, object]) -> str | None:
+    args = _scene_solver_keyword_args(source)
+    return f"study.solver({', '.join(args)})" if args else None
+
+
+def _without_default_hysteresis_sampling(
+    stage: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Drop ``sampling`` when it is exactly what ``add_hysteresis_sweep`` adds itself."""
+    sampling = stage.get("sampling")
+    default_outputs = [
+        {"kind": "field", "name": "m", "every_seconds": 1e-12},
+        {"kind": "scalar", "name": "E_total", "every_seconds": 1e-12},
+    ]
+    if (
+        isinstance(sampling, Mapping)
+        and sampling.get("outputs") == default_outputs
+        and all(
+            key == "outputs" or not _has_scene_stage_content(value)
+            for key, value in sampling.items()
+        )
+    ):
+        return {key: value for key, value in stage.items() if key != "sampling"}
+    return stage
+
+
+def _scene_relax_uses_llg(stage: Mapping[str, object]) -> bool:
+    return (
+        stage.get("algorithm") or stage.get("relax_algorithm") or "llg_overdamped"
+    ) == "llg_overdamped"
+
+
+def _relax_stage_timestep_kwargs(
+    stage: Mapping[str, object], solver: object
+) -> dict[str, object]:
+    solver_map = solver if isinstance(solver, Mapping) else {}
+    result: dict[str, object] = {}
+    integrator = stage.get("integrator") or stage.get("solver")
+    if (
+        isinstance(integrator, str)
+        and integrator.strip()
+        and integrator != "auto"
+        and integrator != solver_map.get("integrator")
+    ):
+        result["solver"] = integrator
+    for source in (stage, solver_map):
+        fixed = _finite_number(source.get("fixed_timestep"))
+        if fixed is None:
+            fixed = _finite_number(source.get("dt"))
+        if fixed is not None:
+            result["dt"] = fixed
+            return result
+        advanced = source.get("adaptive_timestep")
+        if isinstance(advanced, Mapping):
+            mode = advanced.get("tolerance_mode")
+            numbers = {
+                key: _finite_number(advanced.get(key))
+                for key in (
+                    "atol", "rtol", "dt_initial", "dt_min", "dt_max", "safety",
+                    "growth_limit", "shrink_limit", "max_spin_rotation", "norm_tolerance",
+                )
+            }
+            if mode == "max_error" and numbers["atol"] is not None:
+                result["max_err"] = numbers["atol"]
+                for key in ("dt_initial", "dt_min", "dt_max"):
+                    if numbers[key] is not None:
+                        result[key] = numbers[key]
+            elif numbers["atol"] is not None and numbers["rtol"] is not None:
+                result["adaptive_timestep"] = _RawExpression(
+                    "fm.AdaptiveTimestep("
+                    + ", ".join(
+                        f"{key}={_python_literal(value)}"
+                        for key, value in numbers.items()
+                        if value is not None
+                    )
+                    + ")"
+                )
+            else:
+                continue
+            return result
+        max_err = _finite_number(source.get("max_err"))
+        if max_err is None:
+            max_err = _finite_number(source.get("max_error"))
+        if max_err is not None:
+            result["max_err"] = max_err
+            for key in ("dt_initial", "dt_min", "dt_max"):
+                value = _finite_number(source.get(key))
+                if value is not None:
+                    result[key] = value
+            return result
+    return result
+
+
+def _scene_relax_stage_kwargs(
+    stage: Mapping[str, object],
+    *,
+    solver: object,
+) -> dict[str, object]:
+    kwargs: dict[str, object] = {}
+    stage_id = stage.get("stage_id")
+    if isinstance(stage_id, str) and stage_id.strip():
+        kwargs["stage_id"] = stage_id
+    algorithm = stage.get("algorithm") or stage.get("relax_algorithm")
+    if isinstance(algorithm, str) and algorithm.strip():
+        kwargs["algorithm"] = algorithm
+    tolerance = _finite_number(stage.get("torque_tolerance_apm"))
+    if tolerance is None:
+        tolerance = _finite_number(stage.get("torque_tolerance"))
+    if tolerance is None:
+        tolerance = _finite_number(stage.get("tol"))
+    if tolerance is not None:
+        kwargs["tolA"] = tolerance
+    energy_tolerance = _finite_number(stage.get("energy_tolerance_j"))
+    if energy_tolerance is None:
+        energy_tolerance = _finite_number(stage.get("energy_tolerance"))
+    if energy_tolerance is not None:
+        kwargs["energy_tolerance"] = energy_tolerance
+    max_steps = _positive_int(stage.get("max_steps"))
+    if max_steps is not None:
+        kwargs["max_steps"] = max_steps
+    max_relaxation_time_s = _finite_number(stage.get("max_relaxation_time_s"))
+    if max_relaxation_time_s is None:
+        max_relaxation_time_s = _finite_number(stage.get("max_physical_time_s"))
+    if max_relaxation_time_s is None:
+        max_relaxation_time_s = _finite_number(stage.get("max_pseudotime_s"))
+    if max_relaxation_time_s is not None:
+        kwargs["max_relaxation_time_s"] = max_relaxation_time_s
+    relax_alpha = _finite_number(stage.get("relax_alpha"))
+    if relax_alpha is not None:
+        kwargs["relax_alpha"] = relax_alpha
+    refresh = stage.get("field_refresh")
+    if refresh is not None and (
+        not isinstance(refresh, Mapping) or set(refresh) - {"demag_interval_s"}
+    ):
+        raise ValueError("Relax field_refresh supports only demag_interval_s")
+    nested_interval = (
+        _finite_number(refresh.get("demag_interval_s"))
+        if isinstance(refresh, Mapping)
+        else None
+    )
+    demag_interval = _finite_number(stage.get("demag_interval_s"))
+    if (
+        nested_interval is not None
+        and demag_interval is not None
+        and nested_interval != demag_interval
+    ):
+        raise ValueError("Relax demag_interval_s conflicts with field_refresh")
+    if demag_interval is None:
+        demag_interval = nested_interval
+    if demag_interval is not None:
+        kwargs["field_refresh"] = _RawExpression(
+            f"fm.FieldRefreshPolicy(demag_interval_s={_py_number(demag_interval)})"
+        )
+    kwargs.update(
+        _relax_stage_timestep_kwargs(stage, solver if _scene_relax_uses_llg(stage) else {})
+    )
+    relax_mechanics = _text_value(stage.get("mechanics"))
+    if relax_mechanics:
+        kwargs["mechanics"] = relax_mechanics
+    relax_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
+    if relax_elastic_rtol is not None:
+        kwargs["elastic_rtol"] = relax_elastic_rtol
+    relax_mech_solver = _text_value(stage.get("mechanical_solver"))
+    if relax_mech_solver and relax_mech_solver != "auto":
+        kwargs["mechanical_solver"] = relax_mech_solver
+    return kwargs
+
+
+def _render_scene_stage_bootstrap(
+    stage: Mapping[str, object],
+    *,
+    index: int,
+    solver: object,
+    magnet_vars: dict[str, str],
+    mask_renderer: "_MaskAntennaRenderer | None" = None,
+    source_preparation_assets=None,
+) -> list[str]:
+    """Compatibility helper retained until Plan D retires direct test imports."""
+    kind = str(stage.get("kind") or "relax").strip().lower()
+    stage_id_value = stage.get("stage_id")
+    stage_id = (
+        stage_id_value.strip()
+        if isinstance(stage_id_value, str) and stage_id_value.strip()
+        else None
+    )
+    stage_id_arg = {"stage_id": stage_id} if stage_id is not None else {}
+
+    if kind == "antenna_field_solve":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"definition", "port_mode_ids"}
+        )
+        definition = stage["definition"]
+        return [
+            f"study.stages.add_antenna_field_solve(id={_py_literal(definition['id'])}, "  # type: ignore[index]
+            f"definition={_render_antenna_field_solve_definition_expr(definition, source_preparation_assets=source_preparation_assets)})"  # type: ignore[arg-type]
+        ]
+    if kind == "antenna_source_spectrum":
+        _reject_unrendered_scene_stage_fields(stage, kind=kind, rendered_fields={"request"})
+        return [
+            f"study.add_antenna_spectrum_request(request={_render_antenna_spectrum_request_expr(stage['request'])})"  # type: ignore[arg-type]
+        ]
+    if kind == "add_solved_antenna_drive":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"drive", "projection"}
+        )
+        return [
+            f"study.add_solved_antenna_drive(drive={_render_solved_antenna_drive_expr(stage['drive'])}, "  # type: ignore[arg-type]
+            f"projection={_render_antenna_projection_expr(stage['projection'])})"  # type: ignore[arg-type]
+        ]
+
+    if kind == "relax":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "until_seconds", "algorithm", "relax_algorithm", "torque_tolerance",
+                "torque_tolerance_apm", "tol", "energy_tolerance", "energy_tolerance_j",
+                "max_steps", "max_relaxation_time_s", "max_pseudotime_s",
+                "max_physical_time_s", "relax_alpha", "integrator", "solver",
+                "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
+                "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
+                "gamma", "g", "autosave", "table_autosave", "mechanics",
+                "elastic_rtol", "mechanical_solver",
+            },
+        )
+        kwargs = _scene_relax_stage_kwargs(stage, solver=solver)
+        if stage_id is not None:
+            kwargs["stage_id"] = stage_id
+        call = f"study.stages.add_relax({_python_keyword_args(kwargs)})"
+        call += _render_scene_relax_table_autosave_suffix(
+            stage.get("table_autosave"), kind=kind, index=index
+        )
+        call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
+        return [call]
+
+    if kind == "run":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "until_seconds", "integrator", "fixed_timestep", "adaptive_timestep",
+                "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
+                "gamma", "g", "autosave", "sampling", "mechanics",
+                "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
+            },
+        )
+        until_seconds = _finite_number(stage.get("until_seconds"))
+        if until_seconds is None or until_seconds <= 0.0:
+            raise ValueError(
+                f"SceneDocument stages[{index}] run requires positive until_seconds"
+            )
+        solver_call = _render_scene_solver_call(stage)
+        solver_lines = [solver_call] if solver_call is not None else []
+        kwargs = {"until": until_seconds, **stage_id_arg}
+        run_mechanics = _text_value(stage.get("mechanics"))
+        if run_mechanics:
+            kwargs["mechanics"] = run_mechanics
+        run_mech_scheme = _text_value(stage.get("mechanical_scheme"))
+        if run_mech_scheme and run_mech_scheme != "auto":
+            kwargs["mechanical_scheme"] = run_mech_scheme
+        run_mech_solver = _text_value(stage.get("mechanical_solver"))
+        if run_mech_solver and run_mech_solver != "auto":
+            kwargs["mechanical_solver"] = run_mech_solver
+        run_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
+        if run_elastic_rtol is not None and run_mechanics == "quasistatic":
+            kwargs["elastic_rtol"] = run_elastic_rtol
+        run_mech_dt = _finite_number(stage.get("mechanical_dt"))
+        if run_mech_dt is not None:
+            kwargs["mechanical_dt"] = run_mech_dt
+        run_call = f"study.stages.add_run({_python_keyword_args(kwargs)})"
+        run_call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
+        return [
+            *solver_lines,
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
+            run_call,
+        ]
+
+    if kind == "minimize":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "algorithm", "relax_algorithm", "torque_tolerance", "energy_tolerance",
+                "max_steps", "max_relaxation_time_s", "integrator", "fixed_timestep",
+                "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err",
+                "demag_interval_s", "gamma", "g", "autosave", "table_autosave",
+                "mechanics", "elastic_rtol", "mechanical_solver",
+            },
+        )
+        kwargs = _scene_relax_stage_kwargs(stage, solver=solver)
+        kwargs["algorithm"] = "projected_gradient_bb"
+        if stage_id is not None:
+            kwargs["stage_id"] = stage_id
+        call = f"study.stages.add_relax({_python_keyword_args(kwargs)})"
+        call += _render_scene_relax_table_autosave_suffix(
+            stage.get("table_autosave"), kind=kind, index=index
+        )
+        call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
+        return [call]
+
+    if kind == "eigenmodes":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "integrator", "fixed_timestep", "demag_interval_s", "gamma", "g",
+                "eigen_count", "eigen_solver_rtol", "eigen_solver_residual_tolerance",
+                "eigen_solver_max_outer_iterations", "max_outer_iterations",
+                "eigen_solver_max_linear_iterations", "max_linear_iterations",
+                "eigen_target", "eigen_target_frequency", "eigen_frequency_min",
+                "eigen_frequency_max", "eigen_operator", "eigen_include_demag",
+                "eigen_equilibrium_source", "eigen_equilibrium_artifact",
+                "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
+                "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
+                "eigen_magnetostatic_bc", "eigen_bias_field_sweep",
+                "eigen_include_mechanics", "eigen_equilibrium_mechanics",
+                "eigen_mechanical_damping_policy",
+            },
+        )
+        raw_count = stage.get("eigen_count")
+        count = 10 if raw_count in (None, "") else _positive_int(raw_count)
+        if count is None:
+            raise ValueError(f"SceneDocument eigenmodes stage {index} has invalid eigen_count.")
+        kwargs = {
+            "count": count,
+            "target": _text_value(stage.get("eigen_target")) or "lowest",
+            "operator": _text_value(stage.get("eigen_operator")) or "linearized_llg",
+            "include_demag": stage.get("eigen_include_demag", True),
+            "equilibrium_source": _text_value(stage.get("eigen_equilibrium_source")) or "relax",
+            "normalization": _text_value(stage.get("eigen_normalization")) or "unit_l2",
+            "damping_policy": _text_value(stage.get("eigen_damping_policy")) or "ignore",
+            "magnetostatic_bc": _text_value(stage.get("eigen_magnetostatic_bc")) or "open",
+        }
+        for target, source in (
+            ("target_frequency", "eigen_target_frequency"),
+            ("frequency_min", "eigen_frequency_min"),
+            ("frequency_max", "eigen_frequency_max"),
+        ):
+            value = _finite_number(stage.get(source))
+            if stage.get(source) not in (None, ""):
+                if value is None:
+                    raise ValueError(
+                        f"SceneDocument eigenmodes stage {index} has invalid {source}."
+                    )
+                kwargs[target] = value
+        equilibrium_artifact = _text_value(stage.get("eigen_equilibrium_artifact"))
+        if equilibrium_artifact:
+            kwargs["equilibrium_artifact"] = equilibrium_artifact
+        if stage.get("eigen_include_mechanics") is True:
+            kwargs["include_mechanics"] = True
+        eigen_mech_damp = _text_value(stage.get("eigen_mechanical_damping_policy"))
+        if eigen_mech_damp:
+            kwargs["mechanical_damping_policy"] = eigen_mech_damp
+        eigen_eq_mech = stage.get("eigen_equilibrium_mechanics")
+        if isinstance(eigen_eq_mech, Mapping):
+            kwargs["equilibrium_mechanics"] = _RawExpression(
+                _render_equilibrium_mechanics_expr(eigen_eq_mech)
+            )
+        for field, key, aliases in (
+            ("solver_rtol", "eigen_solver_rtol", ("eigen_solver_residual_tolerance",)),
+            ("solver_max_outer_iterations", "eigen_solver_max_outer_iterations", ("max_outer_iterations",)),
+            ("solver_max_linear_iterations", "eigen_solver_max_linear_iterations", ("max_linear_iterations",)),
+        ):
+            raw_value = stage.get(key)
+            if raw_value in (None, ""):
+                for alias in aliases:
+                    raw_value = stage.get(alias)
+                    if raw_value not in (None, ""):
+                        break
+            if raw_value in (None, ""):
+                continue
+            value = _finite_number(raw_value) if field == "solver_rtol" else _positive_int(raw_value)
+            if value is None:
+                raise ValueError(f"SceneDocument eigenmodes stage {index} has invalid {key}.")
+            kwargs[field] = value
+        raw_vector = stage.get("eigen_k_vector")
+        if isinstance(raw_vector, str):
+            raw_vector = (
+                [item.strip() for item in raw_vector.split(",")]
+                if raw_vector.strip()
+                else None
+            )
+        k_vector = _scene_float_sequence(raw_vector, count=3)
+        if raw_vector not in (None, "") and k_vector is None:
+            raise ValueError(
+                f"SceneDocument eigenmodes stage {index} has invalid eigen_k_vector."
+            )
+        if k_vector is not None:
+            kwargs["k_vector"] = k_vector
+        if stage.get("eigen_bias_field_sweep") not in (None, "", {}, []):
+            raise ValueError(
+                "SceneDocument eigenmodes bias_field_sweep requires the typed canonical renderer"
+            )
+        raw_k_path = stage.get("eigen_k_path")
+        if raw_k_path not in (None, "") and k_vector is not None:
+            raise ValueError(
+                f"SceneDocument eigenmodes stage {index} cannot set both eigen_k_path and eigen_k_vector."
+            )
+        rendered_k_path = (
+            _render_stage_k_path_expr(str(raw_k_path))
+            if raw_k_path not in (None, "")
+            else None
+        )
+        if raw_k_path not in (None, "") and rendered_k_path is None:
+            raise ValueError("SceneDocument eigenmodes k_path is invalid")
+        call_parts = [f"{key}={_python_literal(value)}" for key, value in kwargs.items()]
+        if rendered_k_path is not None:
+            call_parts.append(f"k_sampling={rendered_k_path}")
+        raw_bc = stage.get("eigen_spin_wave_bc_config")
+        bc = dict(raw_bc) if isinstance(raw_bc, Mapping) else stage.get("eigen_spin_wave_bc")
+        if isinstance(bc, dict) and isinstance(stage.get("eigen_spin_wave_bc"), str):
+            bc["kind"] = stage["eigen_spin_wave_bc"]
+        if isinstance(bc, (str, Mapping)) and bc:
+            call_parts.append(f"bc={_render_spin_wave_bc_expr(bc)}")
+        spec = f"fm.eigenmodes_stage({', '.join(call_parts)})"
+        solver_call = _render_scene_solver_call(stage)
+        solver_lines = [solver_call] if solver_call is not None else []
+        if stage_id is not None:
+            return [
+                *solver_lines,
+                f"study.stages.add_stage({spec}, stage_id={_python_literal(stage_id)})",
+            ]
+        return [*solver_lines, f"study.stages.add_stage({spec})"]
+
+    if kind == "frequency_response":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "integrator", "fixed_timestep", "demag_interval_s", "gamma", "g",
+                "frequency_values_hz", "frequencies_hz",
+                "frequency_excitation_field_au_per_m", "frequency_excitation_phase_rad",
+                "frequency_solver_rtol", "frequency_include_demag", "frequency_observable",
+                "frequency_equilibrium_source", "frequency_equilibrium_artifact",
+                "frequency_normalization", "frequency_damping_policy",
+                "frequency_magnetostatic_bc", "frequency_solver_method",
+                "frequency_solver_preconditioner", "frequency_solver_max_iterations",
+                "frequency_solver_restart_iterations", "frequency_k_vector",
+                "frequency_k_path", "frequency_spin_wave_bc_config",
+                "frequency_spin_wave_bc", "frequency_include_mechanics",
+                "frequency_equilibrium_mechanics", "frequency_mechanical_damping_policy",
+            },
+        )
+        frequencies = _scene_float_sequence(
+            stage.get("frequency_values_hz") or stage.get("frequencies_hz")
+        )
+        if not frequencies:
+            raise ValueError(
+                f"SceneDocument stages[{index}] frequency_response requires frequencies"
+            )
+        kwargs = {"frequencies_hz": frequencies}
+        excitation = _scene_float_sequence(
+            stage.get("frequency_excitation_field_au_per_m"), count=3
+        )
+        if excitation is not None:
+            kwargs["excitation_field_au_per_m"] = excitation
+        for target, source in (
+            ("excitation_phase_rad", "frequency_excitation_phase_rad"),
+            ("solver_rtol", "frequency_solver_rtol"),
+        ):
+            value = _finite_number(stage.get(source))
+            if value is not None:
+                kwargs[target] = value
+        for target, source in (
+            ("include_demag", "frequency_include_demag"),
+            ("observable", "frequency_observable"),
+            ("equilibrium_source", "frequency_equilibrium_source"),
+            ("equilibrium_artifact", "frequency_equilibrium_artifact"),
+            ("normalization", "frequency_normalization"),
+            ("damping_policy", "frequency_damping_policy"),
+            ("magnetostatic_bc", "frequency_magnetostatic_bc"),
+            ("solver_method", "frequency_solver_method"),
+            ("solver_preconditioner", "frequency_solver_preconditioner"),
+        ):
+            value = stage.get(source)
+            if value not in (None, ""):
+                kwargs[target] = value
+        if stage.get("frequency_include_mechanics") is True:
+            kwargs["include_mechanics"] = True
+        freq_mech_damp = _text_value(stage.get("frequency_mechanical_damping_policy"))
+        if freq_mech_damp:
+            kwargs["mechanical_damping_policy"] = freq_mech_damp
+        freq_eq_mech = stage.get("frequency_equilibrium_mechanics")
+        if isinstance(freq_eq_mech, Mapping):
+            kwargs["equilibrium_mechanics"] = _RawExpression(
+                _render_equilibrium_mechanics_expr(freq_eq_mech)
+            )
+        max_iterations = _positive_int(stage.get("frequency_solver_max_iterations"))
+        if max_iterations is not None:
+            kwargs["solver_max_iterations"] = max_iterations
+        restart_iterations = _positive_int(stage.get("frequency_solver_restart_iterations"))
+        if restart_iterations is not None:
+            kwargs["solver_restart_iterations"] = restart_iterations
+        k_vector = _scene_float_sequence(stage.get("frequency_k_vector"), count=3)
+        if k_vector is not None:
+            kwargs["k_vector"] = k_vector
+        raw_k_path = stage.get("frequency_k_path")
+        rendered_k_path = (
+            _render_stage_k_path_expr(str(raw_k_path))
+            if raw_k_path not in (None, "")
+            else None
+        )
+        if raw_k_path not in (None, "") and rendered_k_path is None:
+            raise ValueError("SceneDocument frequency_response k_path is invalid")
+        call_parts = [f"{key}={_python_literal(value)}" for key, value in kwargs.items()]
+        if rendered_k_path is not None:
+            call_parts.append(f"k_sampling={rendered_k_path}")
+        bc = stage.get("frequency_spin_wave_bc_config") or stage.get("frequency_spin_wave_bc")
+        if isinstance(bc, (str, Mapping)) and bc:
+            call_parts.append(f"bc={_render_spin_wave_bc_expr(bc)}")
+        spec = f"fm.frequency_response_stage({', '.join(call_parts)})"
+        solver_call = _render_scene_solver_call(stage)
+        solver_lines = [solver_call] if solver_call is not None else []
+        if stage_id is not None:
+            return [
+                *solver_lines,
+                f"study.stages.add_stage({spec}, stage_id={_python_literal(stage_id)})",
+            ]
+        return [*solver_lines, f"study.stages.add_stage({spec})"]
+
+    if kind == "hysteresis":
+        _reject_unrendered_scene_stage_fields(
+            _without_default_hysteresis_sampling(stage),
+            kind=kind,
+            rendered_fields={
+                "field_unit_provenance", "integrator", "fixed_timestep",
+                "demag_interval_s", "gamma", "g", "field_min_mT", "field_max_mT",
+                "field_step_mT", "field_values_mT", "direction", "measurement_axis",
+                "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
+                "angular_family", "saturation", "settle_pipeline", "storage",
+                "field_schedule", "schedule_refinements", "adaptive_refinement",
+                "minor_loops",
+            },
+        )
+        kwargs = {}
+        for key in ("field_min_mT", "field_max_mT", "field_step_mT"):
+            value = _finite_number(stage.get(key))
+            if value is not None:
+                kwargs[key] = value
+        field_values = _scene_float_sequence(stage.get("field_values_mT"))
+        if field_values:
+            kwargs["field_values_mT"] = field_values
+        direction = _scene_float_sequence(stage.get("direction"), count=3)
+        if direction is not None:
+            kwargs["direction"] = direction
+        for key, default in (
+            ("measurement_axis", "field_axis"),
+            ("initial_protocol", "positive_saturation"),
+            ("initial_state_ref", None),
+            ("branch_mode", "major_loop"),
+        ):
+            value = stage.get(key, default)
+            if value not in (None, ""):
+                kwargs[key] = value
+        unsupported = (
+            "orientation", "angular_family", "saturation", "settle_pipeline",
+            "storage", "field_schedule", "schedule_refinements",
+            "adaptive_refinement", "minor_loops",
+        )
+        hysteresis_args = _python_keyword_args(kwargs)
+        if any(stage.get(key) not in (None, "", [], {}) for key in unsupported):
+            hysteresis_args = ", ".join(_render_hysteresis_payload_args(stage))
+        if stage_id is not None and not stage_id.startswith("hysteresis-"):
+            raise ValueError(
+                "SceneDocument hysteresis stage IDs must use the public generated form"
+            )
+        solver_call = _render_scene_solver_call(stage)
+        return [
+            *([solver_call] if solver_call is not None else []),
+            f"study.stages.add_hysteresis_sweep({hysteresis_args})",
+        ]
+
+    if kind == "save_state":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"artifact_name", "format", "dataset"}
+        )
+        kwargs = {}
+        artifact_name = stage.get("artifact_name")
+        if isinstance(artifact_name, str) and artifact_name.strip():
+            kwargs["artifact_name"] = artifact_name
+        for key in ("format", "dataset"):
+            value = stage.get(key)
+            if isinstance(value, str) and value.strip():
+                kwargs[key] = value
+        spec = f"fm.save_state_stage({_python_keyword_args(kwargs)})"
+        if stage_id is not None:
+            return [f"study.stages.add_stage({spec}, stage_id={_python_literal(stage_id)})"]
+        return [f"study.stages.add_stage({spec})"]
+
+    if kind == "load_state":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={"artifact_name", "state_path", "format", "dataset", "sample_index"},
+        )
+        kwargs = dict(stage_id_arg)
+        for key in ("artifact_name", "state_path", "format", "dataset"):
+            value = stage.get(key)
+            if isinstance(value, str) and value.strip():
+                kwargs[key] = value
+        sample_index = _non_negative_int(stage.get("sample_index"))
+        if sample_index is not None:
+            kwargs["sample_index"] = sample_index
+        return [f"study.stages.add_load_state({_python_keyword_args(kwargs)})"]
+
+    if kind == "set_transport_current":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={"module_id", "terminal_outward_current_density_Apm2"},
+        )
+        module_id = _text_value(stage.get("module_id"))
+        values = stage.get("terminal_outward_current_density_Apm2")
+        if not module_id or not isinstance(values, Mapping):
+            raise ValueError(
+                f"SceneDocument stages[{index}] set_transport_current requires a module and current map"
+            )
+        kwargs = {
+            "module_id": module_id,
+            "terminal_outward_current_density_Apm2": dict(values),
+            **stage_id_arg,
+        }
+        return [f"study.stages.set_transport_current({_python_keyword_args(kwargs)})"]
+
+    if kind == "set_spin_torque_enabled":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"module_id", "enabled"}
+        )
+        module_id = _text_value(stage.get("module_id"))
+        enabled = stage.get("enabled")
+        if not module_id or not isinstance(enabled, bool):
+            raise ValueError(
+                f"SceneDocument stages[{index}] set_spin_torque_enabled requires module_id and bool enabled"
+            )
+        kwargs = {"module_id": module_id, "enabled": enabled, **stage_id_arg}
+        return [f"study.stages.set_spin_torque_enabled({_python_keyword_args(kwargs)})"]
+
+    if kind == "add_field_drive":
+        _reject_unrendered_scene_stage_fields(stage, kind=kind, rendered_fields={"drive"})
+        drive = stage.get("drive")
+        if not isinstance(drive, Mapping):
+            raise ValueError(f"SceneDocument stages[{index}] add_field_drive requires drive")
+        expression = _render_regional_field_drive_payload_expr(dict(drive))
+        stage_id_arg_text = f", stage_id={_python_literal(stage_id)}" if stage_id is not None else ""
+        return [f"study.stages.add_field_drive({expression}{stage_id_arg_text})"]
+
+    if kind in {"add_mask_field_drive", "update_mask_field_drive"}:
+        if mask_renderer is None:
+            raise ValueError(
+                f"SceneDocument stages[{index}] {kind} needs the mask antenna renderer"
+            )
+        if kind == "add_mask_field_drive":
+            _reject_unrendered_scene_stage_fields(stage, kind=kind, rendered_fields={"drive"})
+            if not isinstance(stage.get("drive"), Mapping):
+                raise ValueError(
+                    f"SceneDocument stages[{index}] add_mask_field_drive requires drive"
+                )
+            return _render_add_mask_field_drive_lines(
+                mask_renderer, dict(stage["drive"]), stage_id  # type: ignore[arg-type]
+            )
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={"drive_id", "term", "mask_parameters", "time_parameters"},
+        )
+        return [_render_update_mask_field_drive_line(mask_renderer, stage, stage_id)]
+
+    if kind == "remove_field_drive":
+        _reject_unrendered_scene_stage_fields(stage, kind=kind, rendered_fields={"drive_id"})
+        drive_id = _text_value(stage.get("drive_id"))
+        if not drive_id:
+            raise ValueError(f"SceneDocument stages[{index}] remove_field_drive requires drive_id")
+        if mask_renderer is not None:
+            mask_renderer.remove(drive_id)
+        stage_id_arg_text = f", stage_id={_python_literal(stage_id)}" if stage_id is not None else ""
+        return [f"study.stages.remove_field_drive({_python_literal(drive_id)}{stage_id_arg_text})"]
+
+    if kind == "table_autosave":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"enabled", "table_autosave"}
+        )
+        enabled = stage.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("SceneDocument table_autosave enabled must be boolean")
+        if enabled:
+            table = stage.get("table_autosave")
+            if not isinstance(table, Mapping):
+                raise ValueError(f"SceneDocument stages[{index}] table_autosave requires settings")
+            _reject_unrendered_scene_nested_fields(
+                table,
+                context="table_autosave",
+                rendered_fields={
+                    "kind", "table_id", "every_steps", "sample_period_s",
+                    "sample_period_policy", "resolved_sample_period_s", "quantities",
+                },
+            )
+            if table.get("table_id", "default") != "default":
+                raise ValueError(
+                    "SceneDocument table_autosave custom table_id is not represented by the public scene DSL"
+                )
+            every_steps = _positive_int(table.get("every_steps"))
+            period = _requested_sampling_period_from_ir(dict(table), "sample_period_s")
+            call_parts = []
+            if every_steps is not None:
+                call_parts.append(f"every_steps={every_steps}")
+            elif period is not None:
+                call_parts.append(_py_sampling_period(period))
+            else:
+                raise ValueError(f"SceneDocument stages[{index}] table_autosave requires cadence")
+            quantities = table.get("quantities")
+            if isinstance(quantities, list):
+                call_parts.append(f"quantities={_python_literal(quantities)}")
+            if stage_id is not None:
+                call_parts.append(f"stage_id={_python_literal(stage_id)}")
+            return [f"study.stages.tableautosave({', '.join(call_parts)})"]
+        stage_id_arg_text = f", stage_id={_python_literal(stage_id)}" if stage_id is not None else ""
+        return [f"study.stages.tableautosave(enabled=False{stage_id_arg_text})"]
+
+    if kind == "autosave":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"enabled", "quantity", "output"}
+        )
+        enabled = stage.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("SceneDocument autosave enabled must be boolean")
+        quantity = _text_value(stage.get("quantity"))
+        parts: list[str] = []
+        if enabled:
+            output = stage.get("output")
+            if not isinstance(output, Mapping):
+                raise ValueError(f"SceneDocument stages[{index}] autosave requires output")
+            _reject_unrendered_scene_nested_fields(
+                output,
+                context="autosave_output",
+                rendered_fields={
+                    "kind", "name", "every_seconds", "every_steps",
+                    "sample_period_s", "sample_period_policy", "resolved_sample_period_s",
+                },
+            )
+            output_name = _text_value(output.get("name")) or quantity
+            every = _requested_sampling_period_from_ir(dict(output), "every_seconds")
+            if not output_name or every is None:
+                raise ValueError(f"SceneDocument stages[{index}] autosave requires name and cadence")
+            parts.extend([_python_literal(output_name), f"every={_py_sampling_period(every)}"])
+        else:
+            if quantity:
+                parts.append(_python_literal(quantity))
+            parts.append("enabled=False")
+        if stage_id is not None:
+            parts.append(f"stage_id={_python_literal(stage_id)}")
+        return [f"study.stages.autosave({', '.join(parts)})"]
+
+    if kind == "fft_response":
+        _reject_unrendered_scene_stage_fields(
+            stage, kind=kind, rendered_fields={"enabled", "request"}
+        )
+        enabled = stage.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("SceneDocument fft_response enabled must be boolean")
+        parts = []
+        if enabled:
+            request = stage.get("request")
+            if request is not None and not isinstance(request, Mapping):
+                raise ValueError("SceneDocument fft_response request must be an object")
+            request_map = request if isinstance(request, Mapping) else {}
+            analysis = request_map.get("analysis", "gamma")
+            if analysis == "finite_k":
+                allowed = {
+                    "schema_version", "analysis", "response_component",
+                    "probe_count", "analysis_x_min_m", "analysis_x_max_m",
+                }
+                _reject_unrendered_scene_nested_fields(
+                    request_map, context="fft_response_request", rendered_fields=allowed
+                )
+                if request_map.get("schema_version", "spin_wave_response.request.v1") != "spin_wave_response.request.v1":
+                    raise ValueError("unsupported finite-k request schema_version")
+                model = FiniteKResponseAnalysis(
+                    **{key: value for key, value in request_map.items() if key not in {"schema_version", "analysis"}}  # type: ignore[arg-type]
+                )
+                args = [
+                    f"{key}={_python_literal(value)}"
+                    for key, value in model.to_runtime_metadata().items()
+                    if key not in {"schema_version", "analysis"}
+                ]
+                parts.append(f"fm.FiniteKResponseAnalysis({', '.join(args)})")
+            elif analysis == "gamma":
+                _reject_unrendered_scene_nested_fields(
+                    request_map,
+                    context="fft_response_request",
+                    rendered_fields={
+                        "schema_version", "analysis", "response_component",
+                        "weighting", "detrend", "window", "susceptibility_floor_fraction",
+                    },
+                )
+                if request_map.get("weighting", "Ms_times_lumped_volume") != "Ms_times_lumped_volume":
+                    raise ValueError(
+                        "SceneDocument fft_response weighting is not represented by the public scene DSL"
+                    )
+                parts.append(_python_literal(str(request_map.get("response_component") or "my")))
+                for key, default in (("detrend", "linear"), ("window", "hann")):
+                    value = request_map.get(key, default)
+                    if value != default:
+                        parts.append(f"{key}={_python_literal(value)}")
+                floor = _finite_number(request_map.get("susceptibility_floor_fraction"))
+                if floor is not None and floor != 1e-6:
+                    parts.append(f"susceptibility_floor_fraction={_python_literal(floor)}")
+            else:
+                raise ValueError(f"unsupported FFT response analysis '{analysis}'")
+        else:
+            parts.append("enabled=False")
+        if stage_id is not None:
+            parts.append(f"stage_id={_python_literal(stage_id)}")
+        return [f"study.stages.fft_response({', '.join(parts)})"]
+
+    if kind == "change_device":
+        _reject_unrendered_scene_stage_fields(stage, kind=kind, rendered_fields={"device"})
+        if stage_id is not None:
+            raise ValueError(
+                "SceneDocument change_device stage IDs cannot be replayed by the public DSL"
+            )
+        device = _text_value(stage.get("device")) or "auto"
+        return [f"study.stages.change_device({_python_literal(device)})"]
+
+    raise ValueError(
+        f"SceneDocument stage kind {kind!r} cannot be captured by the canonical scene renderer"
+    )
+
+
+register_domain_emitter("stages", emit_stages)
+
+__all__ = sorted([
+    "emit_stages",
+    "_reject_unrendered_scene_stage_fields",
+    "_render_scene_stage_bootstrap",
+    "_without_default_hysteresis_sampling",
+    "_study_magnetization_assignments",
+    "_render_study_magnetization_assignment",
+    "_scene_antenna_stage_sequence",
+    "_enabled_scene_stages",
+    "_rendered_external_field",
+    "_pipeline_external_fields",
+    "_external_field_stage_overrides",
+    "_parse_stage_external_field",
+    "_render_external_field_call",
+    "_render_external_field_change",
+    "_render_relax_adaptive_policy_args",
+    "_render_stages",
+    "_render_hysteresis_stage_args",
+    "_render_hysteresis_payload_args",
+    "_render_hysteresis_orientation",
+    "_render_hysteresis_adaptive_refinement",
+    "_render_hysteresis_angular_family",
+    "_render_hysteresis_angular_variant",
+    "_render_hysteresis_measurement_axis",
+    "_render_hysteresis_saturation",
+    "_render_hysteresis_storage",
+    "_render_hysteresis_settle_pipeline",
+    "_render_hysteresis_settle_branch",
+    "_render_hysteresis_settle_step",
+    "_render_hysteresis_field_schedule",
+    "_render_hysteresis_field_segment",
+    "_render_hysteresis_field_windows",
+    "_render_hysteresis_field_window",
+    "_render_hysteresis_minor_loops",
+    "_render_hysteresis_minor_loop",
+    "_stage_override_for",
+    "_override_int",
+    "_render_stage_k_path_expr",
+    "_render_k_sampling_expr",
+    "_py_bias_field_sweep_samples_literal",
+    "_render_spin_wave_bc_expr",
+    "_validate_stage_compatibility",
+    "_stage_signature",
+    "_stage_current_module_signatures",
+    "_geometry_signature",
+    "_material_signature",
+    "_validate_energy_terms",
+    "_builder_source_kind"
+])

@@ -1,6 +1,11 @@
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
-import type { MagnetizationApplyReceipt, MagnetizationApplyTarget } from "@/kernel/api/apiTypes";
+import type {
+  MagnetizationApplyReceipt,
+  MagnetizationApplyTarget,
+  SceneResource,
+} from "@/kernel/api/apiTypes";
 import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
+import { sceneAllowsCanonicalScriptSync } from "@/shared/domain/physics/canonicalScriptSyncEligibility";
 
 import type { resolveObjectMagneticTexturePanelModel } from "./ObjectMagneticTexturePanelModel";
 
@@ -54,7 +59,11 @@ function errorMessage(error: unknown): string {
 export async function syncAuthoringScriptBestEffort(
   api: AuthoringScriptSyncApi,
   sessionScopeKey?: string | null,
+  scene?: SceneResource | null,
 ): Promise<string | null> {
+  if (scene !== undefined && !sceneAllowsCanonicalScriptSync(scene)) {
+    return null;
+  }
   try {
     if (sessionScopeKey) {
       await api.model.syncAuthoringScript({}, { sessionScopeKey });

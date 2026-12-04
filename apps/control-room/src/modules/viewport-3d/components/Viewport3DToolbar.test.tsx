@@ -96,6 +96,7 @@ vi.mock("@radix-ui/react-dropdown-menu", () => ({
   ),
 }));
 
+import { viewport3dStore } from "../viewport3dStore";
 import { Viewport3DToolbar } from "./Viewport3DToolbar";
 
 function createProps(onCommand: (id: string) => void) {
@@ -115,10 +116,12 @@ function click(element: ReturnType<typeof findElement>) {
 
 describe("Viewport3DToolbar", () => {
   beforeEach(() => {
+    viewport3dStore.resetForTest();
     resetTextureDraftBridgeForTests();
   });
 
   afterEach(() => {
+    viewport3dStore.resetForTest();
     resetTextureDraftBridgeForTests();
   });
 
@@ -326,6 +329,45 @@ describe("Viewport3DToolbar", () => {
       });
       expect(getModeBtn("viewport-mode-camera").getAttribute("data-active")).toBe("true");
       expect(getModeBtn("viewport-mode-scale").getAttribute("data-active")).toBe("false");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("reflects active 3D Trim and Dynamic Camera Peel state on toolbar trigger and camera menu", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    const root: Root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () =>
+        root.render(<Viewport3DToolbar {...createProps(() => undefined)} hasSelectedObject />),
+      );
+
+      const trimTrigger = findElement(
+        container,
+        (el) => el.getAttribute("data-testid") === "viewport-trim-trigger",
+        "trim trigger",
+      );
+      expect(trimTrigger.getAttribute("data-active")).toBe("false");
+
+      const peelMenuItem = findElement(
+        container,
+        (el) => el.getAttribute("role") === "menuitemcheckbox" && el.textContent.includes("Dynamic proximity peel"),
+        "dynamic proximity peel menu item",
+      );
+      expect(peelMenuItem.getAttribute("aria-checked")).toBe("false");
+
+      await act(async () => click(peelMenuItem));
+      expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(true);
+      expect(trimTrigger.getAttribute("data-active")).toBe("true");
+
+      await act(async () => viewport3dStore.resetDynamicCameraPeel());
+      expect(trimTrigger.getAttribute("data-active")).toBe("false");
+
+      await act(async () => viewport3dStore.applyTrimPreset("octant"));
+      expect(trimTrigger.getAttribute("data-active")).toBe("true");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

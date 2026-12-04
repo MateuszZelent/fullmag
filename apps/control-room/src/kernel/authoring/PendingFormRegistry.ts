@@ -1,4 +1,8 @@
-export type PendingFormMode = "staged" | "liveViewport" | "immediate";
+export type PendingFormMode =
+  | "staged"
+  | "liveViewport"
+  | "immediate"
+  | "scriptBuffer";
 
 export interface PendingForm {
   allowCleanApply?: boolean;
@@ -30,6 +34,9 @@ export interface PendingFormTransitionSnapshot {
   applyingOwnerCount: number;
   computeApplyingOwnerCount: number;
   computeDirtyOwnerCount: number;
+  scriptBufferApplyingOwnerCount: number;
+  scriptBufferDirtyOwnerCount: number;
+  requiresScriptBufferConfirmation: boolean;
   blockedReason: string | null;
   canApplyPendingChanges: boolean;
   dirtyOwnerCount: number;
@@ -41,6 +48,46 @@ export interface PendingFormTransitionSnapshot {
   nonStagedDirtyOwnerCount: number;
   preparing: boolean;
   registeredCount: number;
+}
+
+export type PendingFormTransitionEvaluation =
+  | { readonly status: "ready" }
+  | {
+      readonly status: "confirmation_required";
+      readonly reason: string;
+      readonly dirtyScriptBufferCount: number;
+      readonly actions: readonly ["apply_script", "discard_script_edits"];
+    }
+  | {
+      readonly status: "blocked";
+      readonly reason: string;
+    };
+
+export class PendingScriptBufferConfirmationError extends Error {
+  readonly code = "script_buffer_confirmation_required" as const;
+  readonly dirtyScriptBufferCount: number;
+  readonly actions = ["apply_script", "discard_script_edits"] as const;
+
+  constructor(dirtyScriptBufferCount: number, message?: string) {
+    super(
+      message ??
+        "Python script buffer has unapplied edits. Explicitly Apply to Scene or Discard Script Edits before leaving the workspace.",
+    );
+    this.name = "PendingScriptBufferConfirmationError";
+    this.dirtyScriptBufferCount = dirtyScriptBufferCount;
+  }
+}
+
+export function isPendingScriptBufferConfirmationError(
+  error: unknown,
+): error is PendingScriptBufferConfirmationError {
+  return (
+    error instanceof PendingScriptBufferConfirmationError ||
+    (typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "script_buffer_confirmation_required")
+  );
 }
 
 export interface PendingFormTransitionGuard {
@@ -85,17 +132,29 @@ function applyReason(form: PendingForm | null): string {
   if (form.lockReason) return form.lockReason;
   if (form.mode === "liveViewport") return "Viewport changes are applied live.";
   if (form.mode === "immediate") return "This Inspector view has no staged changes.";
-  if (!form.dirty && !form.allowCleanApply) return "There are no unapplied Inspector changes.";
+  if (!form.dirty && !form.allowCleanApply) {
+    return form.mode === "scriptBuffer"
+      ? "The Python script buffer has no unapplied edits."
+      : "There are no unapplied Inspector changes.";
+  }
   if (form.applyBlockReason) return form.applyBlockReason;
-  if (!form.valid) return "Resolve Inspector validation errors before applying.";
-  if (form.applying) return "Inspector changes are already being applied.";
+  if (!form.valid) {
+    return form.mode === "scriptBuffer"
+      ? "Resolve Python script errors before applying."
+      : "Resolve Inspector validation errors before applying.";
+  }
+  if (form.applying) {
+    return form.mode === "scriptBuffer"
+      ? "Python script edits are already being applied."
+      : "Inspector changes are already being applied.";
+  }
   return "";
 }
 
 function canApply(form: PendingForm | null): boolean {
   return Boolean(
     form &&
-      form.mode === "staged" &&
+      (form.mode === "staged" || form.mode === "scriptBuffer") &&
       (form.dirty || form.allowCleanApply) &&
       form.valid &&
       !form.applying &&
@@ -169,6 +228,12 @@ export class PendingFormRegistry {
     const computeDirtyOwnerCount = dirtyForms.filter(
       (form) => form.mode !== "liveViewport",
     ).length;
+    const scriptBufferApplyingOwnerCount = forms.filter(
+      (form) => form.mode === "scriptBuffer" && form.applying,
+    ).length;
+    const scriptBufferDirtyOwnerCount = dirtyForms.filter(
+      (form) => form.mode === "scriptBuffer",
+    ).length;
     const invalidDirtyOwnerCount = dirtyForms.filter(
       (form) => !form.valid,
     ).length;
@@ -179,7 +244,7 @@ export class PendingFormRegistry {
       (form) => Boolean(form.applyBlockReason),
     ).length;
     const nonStagedDirtyOwnerCount = dirtyForms.filter(
-      (form) => form.mode !== "staged",
+      (form) => form.mode !== "staged" && form.mode !== "scriptBuffer",
     ).length;
     const canApplyPendingChanges = Boolean(
       dirtyForms.length > 0 &&
@@ -197,6 +262,8 @@ export class PendingFormRegistry {
       blockedReason = "A workspace transition is already being prepared.";
     } else if (this.transitionGuard !== null) {
       blockedReason = "A prepared workspace transition is still active.";
+    } else if (scriptBufferApplyingOwnerCount > 0) {
+      blockedReason = "Python script edits are already being applied.";
     } else if (applyingOwnerCount > 0) {
       blockedReason = "Inspector changes are already being applied.";
     } else if (invalidDirtyOwnerCount > 0) {
@@ -207,6 +274,9 @@ export class PendingFormRegistry {
       blockedReason = dirtyForms.find((form) => form.applyBlockReason)?.applyBlockReason ?? "Inspector changes cannot be applied in their current state.";
     } else if (nonStagedDirtyOwnerCount > 0) {
       blockedReason = "Resolve live or immediate Inspector changes before continuing.";
+    } else if (scriptBufferDirtyOwnerCount > 0) {
+      blockedReason =
+        "Python script buffer has unapplied edits. Explicitly Apply to Scene or Discard Script Edits before continuing.";
     } else if (dirtyForms.length > 0) {
       blockedReason = "Choose Apply or Cancel for pending Inspector changes.";
     }
@@ -215,6 +285,9 @@ export class PendingFormRegistry {
       applyingOwnerCount,
       computeApplyingOwnerCount,
       computeDirtyOwnerCount,
+      scriptBufferApplyingOwnerCount,
+      scriptBufferDirtyOwnerCount,
+      requiresScriptBufferConfirmation: scriptBufferDirtyOwnerCount > 0,
       blockedReason,
       canApplyPendingChanges,
       dirtyOwnerCount: dirtyForms.length,
@@ -297,6 +370,51 @@ export class PendingFormRegistry {
     this.notify();
   }
 
+  /**
+   * Evaluates whether a workspace transition can proceed, requires explicit
+   * user confirmation for a dirty `scriptBuffer`, or is blocked. Never invokes
+   * `reset()` or mutates any registered form.
+   */
+  evaluateTransition(
+    options: PreparePendingFormTransitionOptions,
+  ): PendingFormTransitionEvaluation {
+    const snapshot = this.getTransitionSnapshot();
+    if (snapshot.preparing || snapshot.guarded || this.commandOwner !== null) {
+      return {
+        status: "blocked",
+        reason: "Another workspace transition is already active.",
+      };
+    }
+    if (snapshot.applyingOwnerCount > 0) {
+      return {
+        status: "blocked",
+        reason: snapshot.blockedReason ?? "Changes are already being applied.",
+      };
+    }
+    if (!options.applyPendingChanges && snapshot.scriptBufferDirtyOwnerCount > 0) {
+      return {
+        status: "confirmation_required",
+        reason:
+          "Python script buffer has unapplied edits. Explicitly Apply to Scene or Discard Script Edits before leaving the workspace.",
+        dirtyScriptBufferCount: snapshot.scriptBufferDirtyOwnerCount,
+        actions: ["apply_script", "discard_script_edits"],
+      };
+    }
+    if (!options.applyPendingChanges && snapshot.dirtyOwnerCount > 0) {
+      return {
+        status: "blocked",
+        reason: "Choose Apply or Cancel for pending Inspector changes.",
+      };
+    }
+    if (options.applyPendingChanges && snapshot.dirtyOwnerCount > 0 && !snapshot.canApplyPendingChanges) {
+      return {
+        status: "blocked",
+        reason: snapshot.blockedReason ?? "Pending changes cannot be applied in their current state.",
+      };
+    }
+    return { status: "ready" };
+  }
+
   async prepareTransition(
     options: PreparePendingFormTransitionOptions,
   ): Promise<PendingFormTransitionGuard> {
@@ -324,12 +442,24 @@ export class PendingFormRegistry {
       }
 
       const dirtyForms = initialForms.filter((entry) => entry.dirty);
+      const dirtyScriptBuffers = dirtyForms.filter(
+        (entry) => entry.mode === "scriptBuffer",
+      );
       if (dirtyForms.length > 0 && !options.applyPendingChanges) {
+        // Review Focus #3: NEVER silently reset a dirty scriptBuffer during
+        // New Problem / Open Project / Open Saved Results / session switch.
+        if (dirtyScriptBuffers.length > 0) {
+          throw new PendingScriptBufferConfirmationError(dirtyScriptBuffers.length);
+        }
         throw new Error("Choose Apply or Cancel for pending Inspector changes.");
       }
       if (options.applyPendingChanges) {
-        const ineligible = dirtyForms.find((entry) =>
-          entry.mode !== "staged" || !entry.valid || Boolean(entry.lockReason) || Boolean(entry.applyBlockReason),
+        const ineligible = dirtyForms.find(
+          (entry) =>
+            (entry.mode !== "staged" && entry.mode !== "scriptBuffer") ||
+            !entry.valid ||
+            Boolean(entry.lockReason) ||
+            Boolean(entry.applyBlockReason),
         );
         if (ineligible) {
           throw new Error(this.dirtyFormBlockReason(ineligible));
@@ -549,8 +679,14 @@ export class PendingFormRegistry {
     if (form.mode === "immediate") return "This Inspector view has no staged changes.";
     if (form.lockReason) return form.lockReason;
     if (form.applyBlockReason) return form.applyBlockReason;
-    if (!form.valid) return "Resolve Inspector validation errors before applying.";
-    return "Inspector changes cannot be applied in their current state.";
+    if (!form.valid) {
+      return form.mode === "scriptBuffer"
+        ? "Resolve Python script errors before applying."
+        : "Resolve Inspector validation errors before applying.";
+    }
+    return form.mode === "scriptBuffer"
+      ? "Python script edits cannot be applied in their current state."
+      : "Inspector changes cannot be applied in their current state.";
   }
 
   private assertPreparationCurrent(preparation: TransitionPreparation): void {
