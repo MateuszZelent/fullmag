@@ -798,3 +798,192 @@ pub fn solve_fem_mtj_tunnel_transport_cpu(
         resolved_solver,
     })
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconfigure_circuit_for_sweep(
+    handle: *mut ffi::fullmag_fem_backend,
+    circ: &ResolvedFdmExternalCircuitIR,
+    oersted_enabled: bool,
+    oersted_lead_closure: MtjOerstedLeadClosureIR,
+    lockin_window_start_s: f64,
+    lockin_window_end_s: Option<f64>,
+    v_dc_baseline_v: f64,
+) -> Result<(), RunError> {
+    let mut cfg_features = ffi::FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE;
+    if oersted_enabled {
+        cfg_features |= ffi::FULLMAG_MTJ_FEAT_MULTI_OERSTED_SUPER;
+    }
+    let closure = match oersted_lead_closure {
+        MtjOerstedLeadClosureIR::None => ffi::mtj_transport::FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE,
+        MtjOerstedLeadClosureIR::SemiInfiniteZ => {
+            ffi::mtj_transport::FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z
+        }
+    };
+    let circuit_cfg = ffi::mtj_transport::fullmag_fem_mtj_circuit_config_v1 {
+        prefix: zeroed_abi_prefix(
+            std::mem::size_of::<ffi::mtj_transport::fullmag_fem_mtj_circuit_config_v1>(),
+            cfg_features,
+        ),
+        base: build_circuit_desc(circ, ffi::FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE),
+        ideal_bias_tee: u32::from(circ.bias_tee_c_f.is_none() && circ.bias_tee_l_h.is_none()),
+        lockin_enabled: u32::from(circ.rf_enabled),
+        newton_max_iters: circ.newton_max_iters,
+        oersted_enabled: u32::from(oersted_enabled),
+        oersted_lead_closure: closure,
+        refresh_effective_fields: 1,
+        newton_tol_v: circ.newton_tol_v,
+        lockin_window_start_s,
+        lockin_window_end_s: lockin_window_end_s.unwrap_or(1.0e100),
+        fl_ext_current_a: circ.field_line_ext_current_a.unwrap_or(0.0),
+        v_dc_baseline_v,
+        dc_envelope_program: std::ptr::null(),
+        dc_envelope_program_len: 0,
+        fl_ext_program: std::ptr::null(),
+        fl_ext_program_len: 0,
+        field_line_h_basis_xyz: std::ptr::null(),
+        field_line_h_basis_len: 0,
+    };
+    let rc =
+        unsafe { ffi::mtj_transport::fullmag_fem_mtj_configure_circuit_v1(handle, &circuit_cfg) };
+    if rc != ffi::FULLMAG_FEM_OK {
+        return Err(handle_last_error(
+            handle,
+            format!("fullmag_fem_mtj_configure_circuit_v1 (sweep) failed with code {rc}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn query_electrical_summary_detail(
+    handle: *mut ffi::fullmag_fem_backend,
+) -> Result<(f64, f64, f64), RunError> {
+    let mut stage_state = zeroed_stage_state();
+    let mut obs = zeroed_electrical_observables();
+    let mut r_p_ref_ohm = 0.0_f64;
+    let rc = unsafe {
+        ffi::mtj_transport::fullmag_fem_mtj_query_electrical_observables_v1(
+            handle,
+            &mut stage_state,
+            &mut obs,
+            &mut r_p_ref_ohm,
+        )
+    };
+    if rc != ffi::FULLMAG_FEM_OK {
+        return Err(handle_last_error(
+            handle,
+            format!("fullmag_fem_mtj_query_electrical_observables_v1 failed with code {rc}"),
+        ));
+    }
+    Ok((
+        stage_state.max_barrier_voltage_v,
+        stage_state.lockin_weight_s,
+        r_p_ref_ohm,
+    ))
+}
+
+/// Polarity-agnostic FEM free-layer vortex core tracker matching FDM observable schema.
+pub(crate) fn compute_fem_vortex_core(
+    mesh: &MeshIR,
+    fl_nodes: &[usize],
+    fl_weights: &[f64],
+    m_xyz: &[[f64; 3]],
+) -> Option<fullmag_quantities::step_data::VortexCoreObservablesRow> {
+    if fl_nodes.is_empty() || fl_nodes.len() != fl_weights.len() {
+        return None;
+    }
+    let mut peak_node = None;
+    let mut max_abs_mz = -1.0_f64;
+    let mut total_w = 0.0_f64;
+    let mut x_sum = 0.0_f64;
+    let mut y_sum = 0.0_f64;
+    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
+        let p = mesh.nodes.get(nid)?;
+        let m = m_xyz.get(nid)?;
+        let abs_mz = m[2].abs();
+        if abs_mz.is_finite() && abs_mz > max_abs_mz {
+            max_abs_mz = abs_mz;
+            peak_node = Some(nid);
+        }
+        let wi = w.max(0.0);
+        total_w += wi;
+        x_sum += wi * p[0];
+        y_sum += wi * p[1];
+    }
+    let i_max = peak_node?;
+    if !max_abs_mz.is_finite() || total_w <= 0.0 {
+        return None;
+    }
+    let p_peak = mesh.nodes[i_max];
+    let polarity = if m_xyz[i_max][2] >= 0.0 { 1 } else { -1 };
+    let x_mean = x_sum / total_w;
+    let y_mean = y_sum / total_w;
+    let mut r_domain = 0.0_f64;
+    for &nid in fl_nodes {
+        let p = mesh.nodes[nid];
+        r_domain = r_domain.max((p[0] - x_mean).hypot(p[1] - y_mean));
+    }
+
+    let cluster_radius = 0.6 * r_domain.max(1.0e-9);
+    let mz_thresh = 0.5 * max_abs_mz;
+    let mut core_w_sum = 0.0_f64;
+    let mut core_x_sum = 0.0_f64;
+    let mut core_y_sum = 0.0_f64;
+    let mut core_samples: Vec<(f64, f64, f64)> = Vec::new();
+    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
+        let p = mesh.nodes[nid];
+        let m = m_xyz[nid];
+        let signed_mz = m[2] * (polarity as f64);
+        let dist_peak = (p[0] - p_peak[0]).hypot(p[1] - p_peak[1]);
+        if signed_mz > 0.0 && m[2].abs() >= mz_thresh && dist_peak <= cluster_radius {
+            let weight = w.max(1.0e-30) * m[2].powi(4);
+            core_w_sum += weight;
+            core_x_sum += weight * p[0];
+            core_y_sum += weight * p[1];
+            core_samples.push((p[0], p[1], weight));
+        }
+    }
+    let (x_c, y_c) = if core_w_sum > 0.0 {
+        (core_x_sum / core_w_sum, core_y_sum / core_w_sum)
+    } else {
+        (p_peak[0], p_peak[1])
+    };
+    let core_radius_m = if core_w_sum > 0.0 {
+        let r2_sum: f64 = core_samples
+            .iter()
+            .map(|&(x, y, wt)| wt * ((x - x_c).powi(2) + (y - y_c).powi(2)))
+            .sum();
+        (r2_sum / core_w_sum).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+
+    let multi_core_r_min = (3.0 * core_radius_m).max(15.0e-9);
+    let mut multi_core_detected = false;
+    let r_chirality_min = core_radius_m.max(5.0e-9);
+    let mut azim_sum = 0.0_f64;
+    for (&nid, &w) in fl_nodes.iter().zip(fl_weights.iter()) {
+        let p = mesh.nodes[nid];
+        let m = m_xyz[nid];
+        let dx = p[0] - x_c;
+        let dy = p[1] - y_c;
+        let r = dx.hypot(dy);
+        if r > multi_core_r_min && m[2].abs() >= 0.65 {
+            multi_core_detected = true;
+        }
+        if r > r_chirality_min {
+            let azim = (dx * m[1] - dy * m[0]) / r;
+            azim_sum += w.max(0.0) * azim;
+        }
+    }
+    let chirality = if azim_sum >= 0.0 { 1 } else { -1 };
+
+    Some(fullmag_quantities::step_data::VortexCoreObservablesRow {
+        x_m: x_c,
+        y_m: y_c,
+        polarity,
+        chirality,
+        core_radius_m,
+        core_local_energy_j: 0.0,
+        multi_core_detected,
+    })
+}

@@ -23,7 +23,7 @@ mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-mod mtj_transport;
+pub(crate) mod mtj_transport;
 mod plan;
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
@@ -4814,7 +4814,39 @@ impl NativeFemBackend {
             .as_ref()
             .map_or(std::ptr::null(), |cfg| cfg as *const _);
         let (nm_solid_markers, nm_solid_objects) = non_magnetic_solid_markers_and_objects(plan);
-        let handle = if nm_solid_markers.is_empty() {
+        let tie_pairs_flat: Vec<u32> = plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .map(|cert| {
+                cert.scalar_potential_tie_pairs
+                    .iter()
+                    .flat_map(|&[u, v]| [u, v])
+                    .collect()
+            })
+            .unwrap_or_default();
+        let handle = if !tie_pairs_flat.is_empty() {
+            if is_gpu_device {
+                return Err(RunError {
+                    message: "mtj_forced_gpu_fallback_forbidden: FEM scalar_potential_tie_pairs airbox demag requires CPU FP64 in M2.2d-2 (fallback=none)".to_string(),
+                });
+            }
+            let nm_ptr = if nm_solid_markers.is_empty() {
+                std::ptr::null()
+            } else {
+                nm_solid_markers.as_ptr()
+            };
+            unsafe {
+                ffi::fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+                    &plan_desc_v5,
+                    adaptive_ptr,
+                    nm_ptr,
+                    nm_solid_markers.len() as u64,
+                    tie_pairs_flat.as_ptr(),
+                    (tie_pairs_flat.len() / 2) as u64,
+                )
+            }
+        } else if nm_solid_markers.is_empty() {
             unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
         } else {
             unsafe {
@@ -8222,6 +8254,36 @@ impl NativeFemBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconfigure_mtj_circuit_for_sweep(
+        &mut self,
+        circ: &fullmag_ir::mtj::ResolvedFdmExternalCircuitIR,
+        oersted_enabled: bool,
+        oersted_lead_closure: fullmag_ir::mtj::MtjOerstedLeadClosureIR,
+        lockin_window_start_s: f64,
+        lockin_window_end_s: Option<f64>,
+        v_dc_baseline_v: f64,
+    ) -> Result<(), RunError> {
+        if self.is_gpu_device {
+            return Err(RunError {
+                message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ circuit reconfigure requires Milestone 2.2e (no silent CPU fallback)".to_string(),
+            });
+        }
+        mtj_transport::reconfigure_circuit_for_sweep(
+            self.handle,
+            circ,
+            oersted_enabled,
+            oersted_lead_closure,
+            lockin_window_start_s,
+            lockin_window_end_s,
+            v_dc_baseline_v,
+        )
+    }
+
+    pub(crate) fn mtj_electrical_summary_detail(&self) -> Result<(f64, f64, f64), RunError> {
+        mtj_transport::query_electrical_summary_detail(self.handle)
+    }
+
     pub fn begin_live_preview_snapshot(
         &self,
         request: &LivePreviewRequest,
@@ -9583,6 +9645,16 @@ fn persistent_fem_execution_mode(plan: &fullmag_ir::FemPlanIR) -> &'static str {
     } else {
         "all_in_gpu_legacy_sparse"
     }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn plan_requests_gpu_mfem_device(plan: &fullmag_ir::FemPlanIR) -> bool {
+    native_fem_plan_requests_gpu_mfem_device(plan)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn cpu_execution_engine_name(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    persistent_fem_execution_engine(plan)
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]

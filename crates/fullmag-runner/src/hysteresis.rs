@@ -642,25 +642,35 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             }
         }
     }
-    let mtj_electrical_active = matches!(
-        &plan.backend_plan,
-        BackendPlanIR::FdmMultilayer(ml) if ml.mtj_transport.is_some()
-    ) && (record_electrical || dc_bias_current != 0.0);
+    let mtj_electrical_active = match &plan.backend_plan {
+        BackendPlanIR::FdmMultilayer(ml) => ml.mtj_transport.is_some(),
+        BackendPlanIR::Fem(fem) => fem
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|m| m.tunnel_transport.as_ref())
+            .is_some(),
+        _ => false,
+    } && (record_electrical || dc_bias_current != 0.0);
     let track_vortex_in_hysteresis = mtj_electrical_active
         && (crate::fdm::multilayer::outputs_request_vortex_core(&sampling.outputs)
             || problem
                 .problem_meta
                 .runtime_metadata
                 .contains_key("vortex_diagnostics"));
-    let resolved_circuit_id: Option<String> = circuit_id.map(str::to_string).or_else(|| {
-        if let BackendPlanIR::FdmMultilayer(ml) = &plan.backend_plan {
-            ml.mtj_circuit
-                .as_ref()
-                .filter(|c| c.id != "__implicit_4t_probe__")
-                .map(|c| c.id.clone())
-        } else {
-            None
-        }
+    let resolved_circuit_id: Option<String> = circuit_id.map(str::to_string).or_else(|| match &plan.backend_plan {
+        BackendPlanIR::FdmMultilayer(ml) => ml
+            .mtj_circuit
+            .as_ref()
+            .filter(|c| c.id != "__implicit_4t_probe__")
+            .map(|c| c.id.clone()),
+        BackendPlanIR::Fem(fem) => fem
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|m| m.tunnel_transport.as_ref())
+            .and_then(|tr| tr.external_circuit.as_ref())
+            .filter(|c| c.id != "__implicit_4t_probe__")
+            .map(|c| c.id.clone()),
+        _ => None,
     });
     let fem_mesh_generation_id =
         fem_mesh_identity.map(|identity| identity.generation_id().to_string());
@@ -808,8 +818,8 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     }
 
     let mut mtj_runtime: Option<HysteresisMtjRuntime> = if mtj_electrical_active {
-        if let BackendPlanIR::FdmMultilayer(ref multilayer) = plan.backend_plan {
-            Some(HysteresisMtjRuntime::create(
+        match &plan.backend_plan {
+            BackendPlanIR::FdmMultilayer(ref multilayer) => Some(HysteresisMtjRuntime::create(
                 problem,
                 multilayer,
                 &current_m,
@@ -817,9 +827,17 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 dc_bias_current,
                 circuit_id,
                 track_vortex_in_hysteresis,
-            )?)
-        } else {
-            None
+            )?),
+            BackendPlanIR::Fem(ref fem_plan) => Some(HysteresisMtjRuntime::create_fem(
+                problem,
+                fem_plan,
+                &current_m,
+                settle_pipeline.as_ref(),
+                dc_bias_current,
+                circuit_id,
+                track_vortex_in_hysteresis,
+            )?),
+            _ => None,
         }
     } else {
         None
@@ -1521,6 +1539,108 @@ impl HysteresisMtjRuntime {
         })
     }
 
+    fn create_fem(
+        problem: &ProblemIR,
+        fem_plan: &fullmag_ir::FemPlanIR,
+        initial_m: &[[f64; 3]],
+        settle_pipeline: Option<&SettlePipelineIR>,
+        dc_bias_current: f64,
+        circuit_id: Option<&str>,
+        track_vortex: bool,
+    ) -> Result<Self, RunError> {
+        let base_circ = fem_plan
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|m| m.tunnel_transport.as_ref())
+            .and_then(|tr| tr.external_circuit.as_ref())
+            .cloned()
+            .ok_or_else(|| RunError {
+                message: "FEM MTJ electrical hysteresis requires a resolved ExternalCircuit in FemPlanIR".to_string(),
+            })?;
+        if let Some(cid) = circuit_id {
+            if base_circ.id != cid && base_circ.id != "__implicit_4t_probe__" {
+                return Err(RunError {
+                    message: format!(
+                        "Hysteresis requested circuit_id='{cid}' but FEM plan resolved '{}'",
+                        base_circ.id
+                    ),
+                });
+            }
+        }
+        let mut point_circuit = base_circ;
+        point_circuit.rf_enabled = false;
+        point_circuit.rf_power_dbm = None;
+        point_circuit.rf_v_th_peak_v = 0.0;
+        point_circuit.dc_envelope = None;
+        point_circuit.field_line_ext_current_a = None;
+        point_circuit.field_line_ext_envelope = None;
+        if dc_bias_current != 0.0 {
+            point_circuit.dc_source_kind = fullmag_ir::mtj::MtjDcSourceKindIR::Current;
+            point_circuit.dc_bias_si = dc_bias_current;
+        } else {
+            point_circuit.dc_source_kind = fullmag_ir::mtj::MtjDcSourceKindIR::None;
+            point_circuit.dc_bias_si = 0.0;
+        }
+
+        let planned_steps = materialize_settle_steps(settle_pipeline);
+        let single_damped = if planned_steps.len() == 1 {
+            let step = &planned_steps[0].step;
+            let control = settle_step_relaxation_control(step)?;
+            if control.algorithm == RelaxationAlgorithmIR::LlgOverdamped {
+                Some(step.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (settle_on_session, pure_damping, alpha_override, explicit_dt) =
+            if let Some(ref step) = single_damped {
+                let pure_damping = matches!(
+                    step,
+                    SettleStepIR::Relax { method, .. } if method == "llg_overdamped"
+                );
+                let alpha = match step {
+                    SettleStepIR::Relax { alpha, .. } => Some(*alpha),
+                    SettleStepIR::DynamicsSettle { damping, .. } => Some(*damping),
+                    SettleStepIR::Minimize { .. } => None,
+                };
+                let dt = settle_step_timestep_s(step);
+                (true, pure_damping, alpha, dt)
+            } else {
+                (false, false, None, None)
+            };
+
+        let mut init_fem = fem_plan.clone();
+        if let Some(ref mut mtj) = init_fem.mtj_interfaces {
+            if let Some(ref mut tr) = mtj.tunnel_transport {
+                tr.external_circuit = Some(point_circuit.clone());
+            }
+        }
+        if let Some(dt) = explicit_dt.filter(|v| v.is_finite() && *v > 0.0) {
+            init_fem.fixed_timestep = Some(dt);
+        }
+        if init_fem.initial_magnetization.len() == initial_m.len() {
+            init_fem.initial_magnetization = initial_m.to_vec();
+        }
+
+        let session = crate::mtj_sweeps::MtjSweepSession::create_fem(
+            problem,
+            &init_fem,
+            pure_damping,
+            alpha_override,
+            false,
+        )?;
+        Ok(Self {
+            session,
+            point_circuit,
+            settle_on_session,
+            single_step: single_damped,
+            track_vortex,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn settle_point(
         &mut self,
@@ -1545,13 +1665,7 @@ impl HysteresisMtjRuntime {
         let max_time_s = control.stop.max_relaxation_time_s.or_else(|| {
             (until_seconds.is_finite() && until_seconds > 0.0).then_some(until_seconds)
         });
-        let total_cells: usize = self
-            .session
-            .plan()
-            .layers
-            .iter()
-            .map(|l| l.initial_magnetization.len())
-            .sum();
+        let total_cells = self.session.total_spin_count();
 
         self.session.reconfigure_circuit(
             &self.point_circuit,
