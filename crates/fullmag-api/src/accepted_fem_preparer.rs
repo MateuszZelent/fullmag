@@ -1036,7 +1036,7 @@ mod tests {
         };
         assert!(validate_fem_eigen_relax_handoff_dependency(
             &eigen,
-            &[wrong_predecessor, eigen]
+            &[wrong_predecessor, eigen.clone()]
         )
         .unwrap_err()
         .to_string()
