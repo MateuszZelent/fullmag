@@ -229,21 +229,25 @@ pub(crate) fn session_gpu_reservation_summary(
             pending,
             Some(PendingGpuReservationReconcile::ReleaseAllForSession)
         )
-        || matches!(
-            durable_pending,
-            Some(fullmag_runner::gpu_reservations::PendingOwnerRelease {
-                keep_reservation_id: None,
-                ..
-            })
-        )
     {
         None
     } else {
-        let records = state
+        let records: Vec<GpuReservationRecord> = state
             .gpu_reservations
             .list_active_for_owner(GpuReservationOwnerKind::Session, session_id)
             .ok()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                durable_pending.as_ref().is_none_or(|p| {
+                    if !p.reservation_ids.is_empty() {
+                        !p.reservation_ids.iter().any(|id| id == &r.reservation_id)
+                    } else {
+                        p.keep_reservation_id.as_deref() == Some(r.reservation_id.as_str())
+                    }
+                })
+            })
+            .collect();
         match (pending, durable_pending) {
             (
                 Some(PendingGpuReservationReconcile::ReleaseSuperseded {
@@ -443,7 +447,7 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
                 } => Some(keep_reservation_id.clone()),
                 PendingGpuReservationReconcile::ReleaseAllForSession => None,
             };
-            state.gpu_reservations.mark_owner_release_pending(
+            let _ = state.gpu_reservations.mark_owner_release_pending(
                 GpuReservationOwnerKind::Session,
                 session_id,
                 keep_id,
@@ -458,7 +462,7 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
                 } => Some(keep_reservation_id.clone()),
                 PendingGpuReservationReconcile::ReleaseAllForSession => None,
             };
-            state.gpu_reservations.mark_owner_release_pending(
+            let _ = state.gpu_reservations.mark_owner_release_pending(
                 GpuReservationOwnerKind::Session,
                 session_id,
                 keep_id,
@@ -842,9 +846,10 @@ pub async fn put_session_gpu_reservation(
                     if rollback_failed {
                         match previous_record {
                             Some(prev) if prev.reservation_id != record.reservation_id => {
-                                state.gpu_reservations.mark_owner_release_pending(
+                                let _ = state.gpu_reservations.mark_reservations_release_pending(
                                     GpuReservationOwnerKind::Session,
                                     &session_id,
+                                    vec![record.reservation_id.clone()],
                                     Some(prev.reservation_id.clone()),
                                 );
                                 *state.pending_gpu_reservation_reconcile.write().await = Some(
@@ -855,9 +860,10 @@ pub async fn put_session_gpu_reservation(
                                 );
                             }
                             None => {
-                                state.gpu_reservations.mark_owner_release_pending(
+                                let _ = state.gpu_reservations.mark_reservations_release_pending(
                                     GpuReservationOwnerKind::Session,
                                     &session_id,
+                                    vec![record.reservation_id.clone()],
                                     None,
                                 );
                                 *state.pending_gpu_reservation_reconcile.write().await =

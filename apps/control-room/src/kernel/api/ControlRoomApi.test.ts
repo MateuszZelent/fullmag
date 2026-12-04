@@ -1,6 +1,11 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
+  getBridgedDesktopOrigin,
+  resetBridgedDesktopOriginForTests,
+} from "./apiRuntimeTarget";
+
+import {
   collectFieldVectorIdentityIssues,
   ControlRoomApi,
   ControlRoomApiError,
@@ -7541,5 +7546,133 @@ describe("session deletion scope precondition and active session generation trac
     expect(api.getActiveSessionGeneration()).toBe(2);
     api.setActiveSessionId("sess-b");
     expect(api.getActiveSessionGeneration()).toBe(3);
+  });
+
+  it("lazily resolves Tauri local_window_bridge_capability once for local bridged clients and never leaks it to remote clients", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const bridgeToken = "bridge-cap-secret-0123456789abcdef";
+    const tauriInvoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      if (
+        command === "local_window_bridge_capability" &&
+        args?.targetApiBase === "http://127.0.0.1:41234"
+      ) {
+        return bridgeToken;
+      }
+      return null;
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        __TAURI__: { core: { invoke: tauriInvoke } },
+        location: {
+          host: "127.0.0.1:41234",
+          origin: "http://127.0.0.1:41234",
+          protocol: "http:",
+        },
+      },
+    });
+    resetBridgedDesktopOriginForTests();
+
+    const localHeaders: Headers[] = [];
+    const remoteHeaders: Headers[] = [];
+    const localFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      localHeaders.push(new Headers(init?.headers));
+      return jsonResponse({ sessions: [] });
+    });
+    const remoteFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      remoteHeaders.push(new Headers(init?.headers));
+      return jsonResponse({ sessions: [] });
+    });
+
+    try {
+      const localApi = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:41234",
+        expectedApiInstance: null,
+        fetchImpl: localFetch,
+      });
+      const remoteApi = new ControlRoomApi({
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://localhost:9999",
+        credentialsMode: "include",
+        expectedApiInstance: null,
+        fetchImpl: remoteFetch,
+      });
+
+      expect(localApi.isLocalBridgeCapabilityAllowed()).toBe(true);
+      expect(remoteApi.isLocalBridgeCapabilityAllowed()).toBe(false);
+
+      // Two sequential local REST calls resolve IPC once and cache in memory.
+      await localApi.sessions.list();
+      await localApi.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(tauriInvoke).toHaveBeenCalledWith("local_window_bridge_capability", {
+        targetApiBase: "http://127.0.0.1:41234",
+      });
+      expect(localHeaders).toHaveLength(2);
+      expect(localHeaders[0]?.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(localHeaders[1]?.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(await localApi.resolveAuthToken()).toBe(bridgeToken);
+      expect(getBridgedDesktopOrigin()).toBe("http://127.0.0.1:41234");
+
+      // Remote backend client NEVER invokes Tauri IPC and sends ZERO local bridge token.
+      await remoteApi.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(remoteHeaders).toHaveLength(1);
+      expect(remoteHeaders[0]?.get("authorization")).toBeNull();
+      expect(await remoteApi.resolveAuthToken()).toBeNull();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+  });
+
+  it("handles unbridged Tauri windows cleanly when local_window_bridge_capability returns null", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const tauriInvoke = vi.fn(async () => null);
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        __TAURI__: { core: { invoke: tauriInvoke } },
+        location: {
+          host: "127.0.0.1:8081",
+          origin: "http://127.0.0.1:8081",
+          protocol: "http:",
+        },
+      },
+    });
+    resetBridgedDesktopOriginForTests();
+
+    let observedAuth: string | null = "unexpected";
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      observedAuth = new Headers(init?.headers).get("authorization");
+      return jsonResponse({ sessions: [] });
+    });
+
+    try {
+      const api = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:8081",
+        expectedApiInstance: null,
+        fetchImpl,
+      });
+      await api.sessions.list();
+      expect(tauriInvoke).toHaveBeenCalledTimes(1);
+      expect(observedAuth).toBeNull();
+      expect(getBridgedDesktopOrigin()).toBeNull();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
   });
 });

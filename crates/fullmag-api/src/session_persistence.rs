@@ -3011,7 +3011,7 @@ fn accepted_captured_script(store: &SessionStore, accepted: &fullmag_runtime_con
 }
 
 async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExportCapture>) -> Result<Vec<u8>, ApiError> {
-    let (session_id, script_path, scene_document, last_synced) = {
+    let (session_id, script_path, scene_document, applied_script, last_synced) = {
         let guard = state.current_live_state.read().await;
         let snapshot = guard
             .as_ref()
@@ -3026,6 +3026,7 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
             snapshot.session.session_id.clone(),
             PathBuf::from(&snapshot.session.script_path),
             snapshot.scene_document.clone(),
+            snapshot.applied_script.clone(),
             synced,
         )
     };
@@ -3060,12 +3061,26 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
         Ok(script)
     };
     if let Some(scene_document) = scene_document {
+        let current_scene_sha256 =
+            crate::script::canonical_scene_document_sha256(&scene_document)?;
+        if origin != crate::script::SCRIPT_ORIGIN_USER_FILE {
+            if let Some(ref applied) = applied_script {
+                if applied.generated_canonical
+                    && applied.scene_revision == scene_document.revision
+                    && !applied.unpatched_scene_drift
+                    && applied.generated_scene_sha256.as_deref()
+                        == Some(current_scene_sha256.as_str())
+                    && !applied.source.trim().is_empty()
+                {
+                    return Ok(applied.source.as_bytes().to_vec());
+                }
+            }
+        }
         let synced_matches = if let Some(ref synced) = last_synced {
             crate::script::comparable_path(&synced.path)
                 == crate::script::comparable_path(&resolved_script_path)
                 && synced.scene_revision == scene_document.revision
-                && synced.scene_sha256
-                    == crate::script::canonical_scene_document_sha256(&scene_document)?
+                && synced.scene_sha256 == current_scene_sha256
         } else {
             false
         };
@@ -3078,9 +3093,19 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
                 }
             }
         }
+        let applied_is_stale_generated = applied_script.as_ref().is_some_and(|applied| {
+            applied.generated_canonical
+                && (applied.scene_revision != scene_document.revision
+                    || applied.unpatched_scene_drift
+                    || applied
+                        .generated_scene_sha256
+                        .as_deref()
+                        .is_some_and(|sha| sha != current_scene_sha256.as_str()))
+        });
         let must_render_from_scene = !canonical
             || origin == crate::script::SCRIPT_ORIGIN_USER_FILE
-            || last_synced.is_some();
+            || last_synced.is_some()
+            || applied_is_stale_generated;
         if must_render_from_scene {
             // Unsynced `user_file` sessions, `user_file` sessions edited after a prior
             // sync, or sessions whose synced script copy no longer matches the live
@@ -4214,9 +4239,24 @@ pub(crate) async fn import_session_commit_with_context(
             *layout = persisted.workspace_layout.clone();
         }
 
+        // Require old session A's GPU reservation to be either released or durably
+        // queued with exact `reservation_ids` BEFORE clearing/replacing context A.
+        match crate::release_or_persist_session_gpu_reservations(&state, prev_id).await {
+            crate::SessionGpuReleaseOutcome::Released => {}
+            crate::SessionGpuReleaseOutcome::DurablyQueued { error } => {
+                tracing::warn!(
+                    session_id = %prev_id,
+                    error = %error.message,
+                    "GPU reservation release during session import failed; exact reservation IDs durably queued"
+                );
+            }
+            crate::SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+                return Err(error);
+            }
+        }
         // Clear and close old context A before atomically swapping A -> B in
         // the registry, cancelling A's projector, and evicting A's router cache.
-        let _ = crate::reset_current_live_session_resources_for_session(&state, Some(prev_id)).await;
+        crate::clear_current_live_session_non_gpu_resources(&state).await;
         {
             let mut old_current = state.bound_session.current_live_state.write().await;
             *old_current = None;
@@ -4235,12 +4275,23 @@ pub(crate) async fn import_session_commit_with_context(
         state.ensure_session_projector(restored.session.session_id.clone(), new_ctx);
         new_state
     } else {
+        if let Some(prev_id) = previous_session_id.as_deref() {
+            match crate::release_or_persist_session_gpu_reservations(&state, prev_id).await {
+                crate::SessionGpuReleaseOutcome::Released => {}
+                crate::SessionGpuReleaseOutcome::DurablyQueued { error } => {
+                    tracing::warn!(
+                        session_id = %prev_id,
+                        error = %error.message,
+                        "GPU reservation release during same-ID session re-import failed; exact reservation IDs durably queued"
+                    );
+                }
+                crate::SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+                    return Err(error);
+                }
+            }
+        }
         let new_epoch = state.allocate_live_session_epoch()?;
-        let _ = crate::reset_current_live_session_resources_for_session(
-            &state,
-            previous_session_id.as_deref(),
-        )
-        .await;
+        crate::clear_current_live_session_non_gpu_resources(&state).await;
         {
             let mut current = state.current_live_state.write().await;
             state.bound_session.closed_tx.send_replace(false);

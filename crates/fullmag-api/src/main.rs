@@ -5045,10 +5045,23 @@ mod authoring_grid_heartbeat_tests {
     }
 }
 
-pub(crate) async fn release_or_enqueue_session_gpu_reservations(
+#[derive(Debug)]
+pub(crate) enum SessionGpuReleaseOutcome {
+    /// All GPU leases for this session were immediately released (or it held 0 leases).
+    Released,
+    /// Immediate release failed, but a durable pending-release marker targeting
+    /// the exact active `reservation_id`s was written to the shared ledger.
+    DurablyQueued { error: ApiError },
+    /// Both immediate release AND durable pending-release persistence failed.
+    /// Callers MUST preserve session state so the operation can be retried once
+    /// storage recovers.
+    FailedNotDurable { error: ApiError },
+}
+
+pub(crate) async fn release_or_persist_session_gpu_reservations(
     state: &AppState,
     session_id: &str,
-) -> Result<(), ApiError> {
+) -> SessionGpuReleaseOutcome {
     let registry = state.gpu_reservations.clone();
     let owner_id = session_id.to_string();
     let release_result = tokio::task::spawn_blocking(move || {
@@ -5058,49 +5071,47 @@ pub(crate) async fn release_or_enqueue_session_gpu_reservations(
         )
     })
     .await;
-    match release_result {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => {
-            state.gpu_reservations.mark_owner_release_pending(
-                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-                session_id,
-                None,
-            );
-            Err(ApiError::internal(format!(
-                "failed to release GPU reservation for session '{session_id}': {err}"
-            )))
-        }
-        Err(join_err) => {
-            state.gpu_reservations.mark_owner_release_pending(
-                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-                session_id,
-                None,
-            );
-            Err(ApiError::internal(format!(
-                "GPU reservation release task failed for session '{session_id}': {join_err}"
-            )))
-        }
+    let release_error = match release_result {
+        Ok(Ok(_)) => return SessionGpuReleaseOutcome::Released,
+        Ok(Err(err)) => ApiError::internal(format!(
+            "failed to release GPU reservation for session '{session_id}': {err}"
+        )),
+        Err(join_err) => ApiError::internal(format!(
+            "GPU reservation release task failed for session '{session_id}': {join_err}"
+        )),
+    };
+
+    let registry_for_mark = state.gpu_reservations.clone();
+    let owner_for_mark = session_id.to_string();
+    let mark_result = tokio::task::spawn_blocking(move || {
+        registry_for_mark.mark_owner_release_pending(
+            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+            &owner_for_mark,
+            None,
+        )
+    })
+    .await;
+    match mark_result {
+        Ok(Ok(false)) => SessionGpuReleaseOutcome::Released,
+        Ok(Ok(true)) => SessionGpuReleaseOutcome::DurablyQueued {
+            error: release_error,
+        },
+        Ok(Err(persist_err)) => SessionGpuReleaseOutcome::FailedNotDurable {
+            error: ApiError::internal(format!(
+                "{}; additionally failed to persist durable pending release marker: {persist_err}",
+                release_error.message
+            )),
+        },
+        Err(join_err) => SessionGpuReleaseOutcome::FailedNotDurable {
+            error: ApiError::internal(format!(
+                "{}; additionally failed to execute pending release persistence task: {join_err}",
+                release_error.message
+            )),
+        },
     }
 }
 
-pub(crate) async fn reset_current_live_session_resources_for_session(
-    state: &AppState,
-    explicit_session_id: Option<&str>,
-) -> Result<(), ApiError> {
-    let outgoing_session_id = match explicit_session_id {
-        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
-        _ => state
-            .current_live_state
-            .read()
-            .await
-            .as_ref()
-            .map(|snap| snap.session.session_id.clone()),
-    };
-    let gpu_release_result = if let Some(session_id) = outgoing_session_id {
-        release_or_enqueue_session_gpu_reservations(state, &session_id).await
-    } else {
-        Ok(())
-    };
+pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppState) {
     *state.pending_gpu_reservation_reconcile.write().await = None;
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
     *state.current_display_presentation.write().await = DisplayPresentationState::default();
@@ -5148,7 +5159,33 @@ pub(crate) async fn reset_current_live_session_resources_for_session(
         .store(0, Ordering::Relaxed);
     *state.current_live_preparation_receipt.write().await = None;
     *state.last_synced_canonical_script.write().await = None;
-    gpu_release_result
+}
+
+#[allow(dead_code)]
+pub(crate) async fn reset_current_live_session_resources_for_session(
+    state: &AppState,
+    explicit_session_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let outgoing_session_id = match explicit_session_id {
+        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+        _ => state
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .map(|snap| snap.session.session_id.clone()),
+    };
+    let gpu_outcome = if let Some(session_id) = outgoing_session_id {
+        release_or_persist_session_gpu_reservations(state, &session_id).await
+    } else {
+        SessionGpuReleaseOutcome::Released
+    };
+    clear_current_live_session_non_gpu_resources(state).await;
+    match gpu_outcome {
+        SessionGpuReleaseOutcome::Released => Ok(()),
+        SessionGpuReleaseOutcome::DurablyQueued { error }
+        | SessionGpuReleaseOutcome::FailedNotDurable { error } => Err(error),
+    }
 }
 
 #[allow(dead_code)]

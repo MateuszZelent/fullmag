@@ -1069,6 +1069,11 @@ pub async fn patch_authoring_script(
                 applied.bindings = new_bindings;
                 applied.runtime_trace.clear();
                 applied.unpatched_scene_drift = false;
+                if applied.generated_canonical {
+                    applied.generated_scene_sha256 = current_scene_for_hist
+                        .as_ref()
+                        .and_then(|doc| crate::script::canonical_scene_document_sha256(doc).ok());
+                }
                 let restore_entry = current_scene_for_hist.map(|scene_doc| {
                     PairedScriptRestoreSnapshot {
                         scene_revision: target_rev,
@@ -1372,6 +1377,7 @@ pub async fn apply_authoring_script(
                     unpatched_scene_drift: false,
                     dependency_fingerprints: deps_for_commit,
                     generated_canonical: false,
+                    generated_scene_sha256: None,
                 };
                 snapshot.applied_script = Some(applied.clone());
                 snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
@@ -1935,6 +1941,10 @@ pub async fn restore_authoring_script(
             // disk_sha256_at_apply, unpatched_scene_drift — never synthesizing or clearing!).
             let mut restored_applied = restored_applied_template;
             restored_applied.scene_revision = committed_scene.revision;
+            if restored_applied.generated_canonical {
+                restored_applied.generated_scene_sha256 =
+                    crate::script::canonical_scene_document_sha256(committed_scene).ok();
+            }
             let restored_bindings = restored_applied.bindings.clone();
             let restored_disk_sha_at_apply = restored_applied.disk_sha256_at_apply.clone();
 

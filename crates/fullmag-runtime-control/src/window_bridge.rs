@@ -2,19 +2,36 @@
 //! for packaged/static Control Room launches against a Bearer-protected Fullmag API.
 //!
 //! Security guarantees:
-//! - Never puts the Bearer token in any URL, query string, or browser JS.
+//! - Never puts the real upstream Bearer token in any URL, query string, cookie,
+//!   or browser JS.
+//! - Splits window authorization into TWO independent 256-bit random secrets:
+//!   1. `static_cookie` (`fullmag_window_static_<port>=<static_secret>`):
+//!      Pre-seeded by the Rust launcher / Tauri host into the native WebView before
+//!      first navigation. Unlocks ONLY read-only `GET`/`HEAD` requests for static
+//!      UI assets (HTML/JS/CSS/fonts/images). NEVER accepted on `/v1`, `/v2`,
+//!      `/openapi.json`, `/healthz`, `/readyz`, `/metrics`, `/ws`, path traversals,
+//!      non-GET/HEAD methods, or WebSocket upgrades.
+//!   2. `api_capability_token` (NEVER stored in any cookie):
+//!      Dispensed strictly by Tauri IPC (`local_window_bridge_capability`) only
+//!      when the calling WebView window URL and requested `targetApiBase` BOTH
+//!      match this exact bridge origin (`http://127.0.0.1:<port>`). REQUIRED on
+//!      EVERY API/non-static REST request via `Authorization: Bearer <token>` and
+//!      EVERY WebSocket upgrade via
+//!      `Sec-WebSocket-Protocol: fullmag.auth.b64.<b64url_no_pad(token)>`.
+//!      Because cookies on `127.0.0.1` are shared across ports (RFC 6265 §8.5),
+//!      a second service on another `127.0.0.1` port can NEVER obtain API or WS
+//!      access to this bridge even if it receives the static cookie.
 //! - NEVER mints or refreshes `Set-Cookie` on any HTTP route (zero HTTP session
-//!   establishment). Only the Rust launcher / Tauri host receives the session
-//!   cookie via `LocalAuthorizedWindowBridge::session_cookie()` and seeds it into
-//!   the native WebView BEFORE first navigation.
-//! - Enforces strict `Host`, `Origin` (when present), `Sec-Fetch-Site` (when
-//!   present), and constant-time SHA-256 cookie validation on EVERY request
-//!   (HTML, static assets, REST `/v2/...`, and WebSocket upgrades).
+//!   establishment), and strips all bridge cookies from upstream requests AND
+//!   upstream `Set-Cookie` headers.
+//! - Enforces strict `Host`, `Origin` (when present), and exhaustive
+//!   `Sec-Fetch-Site` (when present) checks on EVERY request.
 //! - Streams upstream HTTP responses in 64 KiB chunks with no 64 MiB buffering
 //!   cap (supporting multi-hundred-MiB / 2 GiB archive downloads) while enforcing
 //!   a 128 MiB input body limit with explicit `413 Payload Too Large`.
-//! - Strips all bridge session cookies before forwarding upstream, and strips
-//!   `x-fullmag-authoring-pin` / `x-fullmag-operator-token` on non-loopback upstreams.
+//! - Enforces bounded HTTPS connect timeout, bounded HTTPS response header
+//!   timeout (`504 Gateway Timeout`), renewable idle-between-chunks timeout during
+//!   body streaming, and immediate cancellation + worker thread join on bridge drop.
 //! - On loopback `http://` upstreams, confirms unauthenticated `GET /healthz`
 //!   matches `expected_instance_id` on every newly opened upstream TCP socket
 //!   BEFORE transmitting `Authorization: Bearer` (HTTP and WebSocket upgrades).
@@ -22,49 +39,85 @@
 //!   for both HTTP streaming and full-duplex WebSocket upgrades.
 
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::verified_loopback_http::{
-    build_verified_https_client_for_host, connect_and_verify_loopback_socket, connect_loopback_tcp,
-    format_http_host_header, is_loopback_host, normalize_api_auth_host, optional_single_header,
-    parse_header_lines, validate_non_followed_redirect_status, ApiEndpoint,
-    VerifiedLoopbackHttpClient,
+    connect_and_verify_loopback_socket, connect_loopback_tcp, format_http_host_header,
+    is_loopback_host, normalize_api_auth_host, optional_single_header, parse_header_lines,
+    read_http_response_head_from_reader, validate_non_followed_redirect_status, ApiEndpoint,
+    ChunkedBodyReader, HttpBodyFraming, VerifiedLoopbackHttpClient,
 };
 
 pub const WINDOW_BRIDGE_BOOTSTRAP_SCHEMA: &str = "fullmag.window-bridge-bootstrap.v1";
 pub const WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV: &str = "FULLMAG_WINDOW_BRIDGE_BOOTSTRAP_STDIN";
 
-const WINDOW_BRIDGE_COOKIE_PREFIX: &str = "fullmag_window_bridge_session_";
+const WINDOW_BRIDGE_STATIC_COOKIE_PREFIX: &str = "fullmag_window_static_";
+const LEGACY_WINDOW_BRIDGE_COOKIE_PREFIX: &str = "fullmag_window_bridge_session_";
 const LEGACY_WINDOW_BRIDGE_COOKIE_NAME: &str = "fullmag_window_bridge_session";
+const WS_AUTH_SUBPROTOCOL_B64_PREFIX: &str = "fullmag.auth.b64.";
+const WS_AUTH_SUBPROTOCOL_ANY_PREFIX: &str = "fullmag.auth.";
 const MAX_BRIDGE_BOOTSTRAP_STDIN_BYTES: usize = 8 * 1024;
 const MAX_BRIDGE_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_BRIDGE_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
 const BRIDGE_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_HTTPS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const BRIDGE_HTTPS_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_HTTPS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BRIDGE_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_STOP_POLL_SLICE: Duration = Duration::from_millis(100);
 const MAX_TLS_RELAY_BUFFER_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowBridgeTimeouts {
+    pub https_connect: Duration,
+    pub https_header: Duration,
+    pub https_idle: Duration,
+}
+
+impl Default for WindowBridgeTimeouts {
+    fn default() -> Self {
+        Self {
+            https_connect: BRIDGE_HTTPS_CONNECT_TIMEOUT,
+            https_header: BRIDGE_HTTPS_HEADER_TIMEOUT,
+            https_idle: BRIDGE_HTTPS_IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// Private launcher-to-WebView session credential for `LocalAuthorizedWindowBridge`.
-/// Passed exclusively in-process (standalone Tauri `ApiSidecar`) or over a private
-/// `Stdio::piped()` stdin pipe (`fullmag ui` -> `fullmag-ui`); never in URL/argv/env/disk.
+/// Passed exclusively in-process (standalone Tauri `ApiSidecar` / `script_run`)
+/// or over a private `Stdio::piped()` stdin pipe (`fullmag ui` -> `fullmag-ui`);
+/// never in URL/argv/env/disk.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WindowBridgeSessionBootstrap {
     pub schema: String,
-    pub cookie_name: String,
-    pub cookie_value: String,
     pub origin: String,
+    pub static_cookie_name: String,
+    pub static_cookie_value: String,
+    pub api_capability_token: String,
+}
+
+fn is_valid_bridge_secret(secret: &str) -> bool {
+    secret.len() >= 32
+        && secret.len() <= 256
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 impl WindowBridgeSessionBootstrap {
-    /// Validate schema, port-scoped cookie name, opaque cookie secret, and
-    /// loopback `http://127.0.0.1:<port>` origin. Returns the validated bridge port.
+    /// Validate schema, port-scoped static cookie name, independent static &
+    /// API capability secrets, and loopback `http://127.0.0.1:<port>` origin.
+    /// Returns the validated bridge port.
     pub fn validate_fields(&self) -> Result<u16> {
         if self.schema != WINDOW_BRIDGE_BOOTSTRAP_SCHEMA {
             bail!(
@@ -92,18 +145,18 @@ impl WindowBridgeSessionBootstrap {
         if self.origin.trim() != canonical_origin {
             bail!("window bridge bootstrap origin is not canonical");
         }
-        let expected_cookie_name = format!("{WINDOW_BRIDGE_COOKIE_PREFIX}{port}");
-        if self.cookie_name != expected_cookie_name {
-            bail!("window bridge bootstrap cookie name does not match bridge port");
+        let expected_cookie_name = format!("{WINDOW_BRIDGE_STATIC_COOKIE_PREFIX}{port}");
+        if self.static_cookie_name != expected_cookie_name {
+            bail!("window bridge bootstrap static cookie name does not match bridge port");
         }
-        let value = self.cookie_value.as_str();
-        if value.len() < 32
-            || value.len() > 256
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            bail!("window bridge bootstrap cookie value is invalid");
+        if !is_valid_bridge_secret(&self.static_cookie_value) {
+            bail!("window bridge bootstrap static cookie value is invalid");
+        }
+        if !is_valid_bridge_secret(&self.api_capability_token) {
+            bail!("window bridge bootstrap API capability token is invalid");
+        }
+        if self.api_capability_token == self.static_cookie_value {
+            bail!("window bridge bootstrap API capability token must be distinct from static cookie");
         }
         Ok(port)
     }
@@ -127,18 +180,34 @@ impl WindowBridgeSessionBootstrap {
         Ok(())
     }
 
-    /// Format `Cookie` request header pair (`<name>=<value>`).
-    pub fn to_cookie_header_value(&self) -> String {
-        format!("{}={}", self.cookie_name, self.cookie_value)
+    /// Format `Cookie` request header pair (`<static_cookie_name>=<static_cookie_value>`)
+    /// for read-only static UI assets only.
+    pub fn to_static_cookie_header_value(&self) -> String {
+        format!("{}={}", self.static_cookie_name, self.static_cookie_value)
     }
 
-    /// Format a `Set-Cookie`-syntax string suitable for `tauri::webview::Cookie::parse`.
-    pub fn to_set_cookie_string(&self) -> Result<String> {
+    /// Format a `Set-Cookie`-syntax string suitable for `tauri::webview::Cookie::parse`
+    /// carrying ONLY the static-asset cookie (never the API/WS capability token).
+    pub fn to_static_set_cookie_string(&self) -> Result<String> {
         let _ = self.validate_fields()?;
         Ok(format!(
             "{}={}; Domain=127.0.0.1; Path=/; HttpOnly; SameSite=Strict",
-            self.cookie_name, self.cookie_value
+            self.static_cookie_name, self.static_cookie_value
         ))
+    }
+
+    /// Format `Authorization` request header value (`Bearer <api_capability_token>`)
+    /// for REST API requests against this exact bridge origin.
+    pub fn to_bearer_header_value(&self) -> String {
+        format!("Bearer {}", self.api_capability_token)
+    }
+
+    /// Format `Sec-WebSocket-Protocol` capability token
+    /// (`fullmag.auth.b64.<b64url_no_pad(api_capability_token)>`) for WebSocket upgrades.
+    pub fn to_ws_auth_subprotocol(&self) -> String {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(self.api_capability_token.as_bytes());
+        format!("{WS_AUTH_SUBPROTOCOL_B64_PREFIX}{encoded}")
     }
 
     /// Read and validate a single bootstrap JSON payload from a private reader (e.g. stdin pipe).
@@ -169,17 +238,30 @@ struct WindowBridgeState {
     upstream: ApiEndpoint,
     expected_instance_id: String,
     bearer_token: String,
-    cookie_name: String,
-    cookie_secret_sha256: [u8; 32],
+    static_cookie_name: String,
+    static_cookie_secret_sha256: [u8; 32],
+    api_capability_sha256: [u8; 32],
     loopback_client: VerifiedLoopbackHttpClient,
+    stop: Arc<AtomicBool>,
+    timeouts: WindowBridgeTimeouts,
 }
 
 pub struct LocalAuthorizedWindowBridge {
     port: u16,
-    cookie_name: String,
-    cookie_secret: String,
+    static_cookie_name: String,
+    static_cookie_secret: String,
+    api_capability_token: String,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+fn generate_256_bit_secret() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 impl LocalAuthorizedWindowBridge {
@@ -187,6 +269,20 @@ impl LocalAuthorizedWindowBridge {
         upstream: ApiEndpoint,
         expected_instance_id: String,
         bearer_token: String,
+    ) -> Result<Self> {
+        Self::start_with_timeouts(
+            upstream,
+            expected_instance_id,
+            bearer_token,
+            WindowBridgeTimeouts::default(),
+        )
+    }
+
+    pub fn start_with_timeouts(
+        upstream: ApiEndpoint,
+        expected_instance_id: String,
+        bearer_token: String,
+        timeouts: WindowBridgeTimeouts,
     ) -> Result<Self> {
         let scheme = upstream.scheme.trim().to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
@@ -220,13 +316,19 @@ impl LocalAuthorizedWindowBridge {
             bail!("kernel returned port 0 for local authorized window bridge");
         }
 
-        let cookie_name = format!("{WINDOW_BRIDGE_COOKIE_PREFIX}{port}");
-        let cookie_secret = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let cookie_secret_sha256: [u8; 32] = Sha256::digest(cookie_secret.as_bytes()).into();
+        let static_cookie_name = format!("{WINDOW_BRIDGE_STATIC_COOKIE_PREFIX}{port}");
+        let static_cookie_secret = generate_256_bit_secret();
+        let mut api_capability_token = generate_256_bit_secret();
+        while api_capability_token == static_cookie_secret {
+            api_capability_token = generate_256_bit_secret();
+        }
+        let static_cookie_secret_sha256: [u8; 32] =
+            Sha256::digest(static_cookie_secret.as_bytes()).into();
+        let api_capability_sha256: [u8; 32] =
+            Sha256::digest(api_capability_token.as_bytes()).into();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(WindowBridgeState {
             bridge_port: port,
             upstream: ApiEndpoint {
@@ -236,13 +338,16 @@ impl LocalAuthorizedWindowBridge {
             },
             expected_instance_id,
             bearer_token,
-            cookie_name: cookie_name.clone(),
-            cookie_secret_sha256,
+            static_cookie_name: static_cookie_name.clone(),
+            static_cookie_secret_sha256,
+            api_capability_sha256,
             loopback_client: VerifiedLoopbackHttpClient::new(),
+            stop: Arc::clone(&stop),
+            timeouts,
         });
 
-        let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let workers_thread = Arc::clone(&workers);
         let accept_thread = thread::Builder::new()
             .name(format!("fullmag-window-bridge-{port}"))
             .spawn(move || {
@@ -253,11 +358,18 @@ impl LocalAuthorizedWindowBridge {
                                 break;
                             }
                             let conn_state = Arc::clone(&state);
-                            let _ = thread::Builder::new()
+                            if let Ok(worker) = thread::Builder::new()
                                 .name("fullmag-window-bridge-conn".to_string())
                                 .spawn(move || {
                                     handle_bridge_connection(stream, &conn_state);
-                                });
+                                })
+                            {
+                                let mut list = workers_thread
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                list.retain(|handle| !handle.is_finished());
+                                list.push(worker);
+                            }
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => {
@@ -273,10 +385,12 @@ impl LocalAuthorizedWindowBridge {
 
         Ok(Self {
             port,
-            cookie_name,
-            cookie_secret,
+            static_cookie_name,
+            static_cookie_secret,
+            api_capability_token,
             stop,
             accept_thread: Some(accept_thread),
+            workers,
         })
     }
 
@@ -292,26 +406,27 @@ impl LocalAuthorizedWindowBridge {
         format!("http://127.0.0.1:{}/", self.port)
     }
 
-    /// Return the private pre-seeded session cookie credential strictly to the
-    /// owning Rust launcher / Tauri host process.
-    pub fn session_cookie(&self) -> WindowBridgeSessionBootstrap {
+    /// Return the private pre-seeded static cookie + origin-bound API/WS
+    /// capability credential strictly to the owning Rust launcher / Tauri host process.
+    pub fn session_bootstrap(&self) -> WindowBridgeSessionBootstrap {
         WindowBridgeSessionBootstrap {
             schema: WINDOW_BRIDGE_BOOTSTRAP_SCHEMA.to_string(),
-            cookie_name: self.cookie_name.clone(),
-            cookie_value: self.cookie_secret.clone(),
             origin: self.base_url(),
+            static_cookie_name: self.static_cookie_name.clone(),
+            static_cookie_value: self.static_cookie_secret.clone(),
+            api_capability_token: self.api_capability_token.clone(),
         }
     }
 
     /// Poll static Control Room readiness THROUGH the authorized window bridge
     /// (`GET http://127.0.0.1:<bridge_port>/`) authenticated with this bridge's
-    /// own private session cookie, with no proxy and no redirects, until `timeout`
+    /// own private static cookie, with no proxy and no redirects, until `timeout`
     /// expires so transient startup races recover cleanly while external
     /// unauthenticated `GET /` ALWAYS receives `403 Forbidden`.
     pub fn verify_static_root_ready(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let url = self.web_url();
-        let cookie_header = self.session_cookie().to_cookie_header_value();
+        let cookie_header = self.session_bootstrap().to_static_cookie_header_value();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let attempt_timeout = remaining
@@ -354,6 +469,228 @@ impl Drop for LocalAuthorizedWindowBridge {
                 let _ = handle.join();
             }
         }
+        let workers = {
+            let mut list = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *list)
+        };
+        let current = thread::current().id();
+        for worker in workers {
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimeoutMode {
+    FixedDeadline(Instant),
+    RenewableIdle {
+        idle: Duration,
+        last_progress: Instant,
+    },
+}
+
+/// Cancellable TCP I/O wrapper that enforces either a fixed deadline (e.g.
+/// HTTPS handshake + header reception) or a renewable idle timeout between
+/// chunks, while polling `stop` at `<= BRIDGE_STOP_POLL_SLICE` intervals so
+/// dropping the bridge cancels in-flight stalled I/O promptly.
+struct CancellableTcpIo<'a> {
+    tcp: TcpStream,
+    stop: &'a AtomicBool,
+    mode: TimeoutMode,
+}
+
+impl<'a> CancellableTcpIo<'a> {
+    fn new_fixed_deadline(tcp: TcpStream, stop: &'a AtomicBool, timeout: Duration) -> Self {
+        Self {
+            tcp,
+            stop,
+            mode: TimeoutMode::FixedDeadline(Instant::now() + timeout),
+        }
+    }
+
+    fn new_renewable_idle(tcp: TcpStream, stop: &'a AtomicBool, idle: Duration) -> Self {
+        Self {
+            tcp,
+            stop,
+            mode: TimeoutMode::RenewableIdle {
+                idle,
+                last_progress: Instant::now(),
+            },
+        }
+    }
+
+    fn switch_to_renewable_idle(&mut self, idle: Duration) {
+        self.mode = TimeoutMode::RenewableIdle {
+            idle,
+            last_progress: Instant::now(),
+        };
+    }
+
+    fn note_progress(&mut self) {
+        if let TimeoutMode::RenewableIdle { last_progress, .. } = &mut self.mode {
+            *last_progress = Instant::now();
+        }
+    }
+
+    fn remaining_timeout(&self) -> Option<Duration> {
+        let remaining = match self.mode {
+            TimeoutMode::FixedDeadline(deadline) => {
+                deadline.saturating_duration_since(Instant::now())
+            }
+            TimeoutMode::RenewableIdle {
+                idle,
+                last_progress,
+            } => idle.saturating_sub(last_progress.elapsed()),
+        };
+        if remaining.is_zero() {
+            None
+        } else {
+            Some(remaining)
+        }
+    }
+
+    fn tcp_mut(&mut self) -> &mut TcpStream {
+        &mut self.tcp
+    }
+
+    fn into_inner(self) -> TcpStream {
+        self.tcp
+    }
+}
+
+impl Read for CancellableTcpIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "window bridge I/O cancelled during shutdown",
+                ));
+            }
+            let Some(remaining) = self.remaining_timeout() else {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "window bridge socket read timed out",
+                ));
+            };
+            let slice = remaining
+                .min(BRIDGE_STOP_POLL_SLICE)
+                .max(Duration::from_millis(10));
+            let _ = self.tcp.set_read_timeout(Some(slice));
+            match self.tcp.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Write for CancellableTcpIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "window bridge I/O cancelled during shutdown",
+                ));
+            }
+            let Some(remaining) = self.remaining_timeout() else {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "window bridge socket write timed out",
+                ));
+            };
+            let slice = remaining
+                .min(BRIDGE_STOP_POLL_SLICE)
+                .max(Duration::from_millis(10));
+            let _ = self.tcp.set_write_timeout(Some(slice));
+            match self.tcp.write(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.note_progress();
+                    }
+                    return Ok(n);
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Wrapper around `CancellableTcpIo` for client request reading that renews its
+/// idle timer whenever bytes arrive.
+struct RenewingClientTcpIo<'a>(CancellableTcpIo<'a>);
+
+impl<'a> RenewingClientTcpIo<'a> {
+    fn new(tcp: TcpStream, stop: &'a AtomicBool, idle: Duration) -> Self {
+        Self(CancellableTcpIo::new_renewable_idle(tcp, stop, idle))
+    }
+
+    fn tcp_mut(&mut self) -> &mut TcpStream {
+        self.0.tcp_mut()
+    }
+
+    fn into_inner(self) -> TcpStream {
+        self.0.into_inner()
+    }
+}
+
+impl Read for RenewingClientTcpIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n > 0 {
+            self.0.note_progress();
+        }
+        Ok(n)
+    }
+}
+
+/// Wrapper around `rustls::StreamOwned` that renews the idle-between-chunks
+/// deadline strictly when decrypted application bytes (`n > 0`) arrive.
+struct IdleRenewingTlsStream<'a>(
+    rustls::StreamOwned<rustls::ClientConnection, CancellableTcpIo<'a>>,
+);
+
+impl<'a> IdleRenewingTlsStream<'a> {
+    fn switch_to_renewable_idle(&mut self, idle: Duration) {
+        self.0.sock.switch_to_renewable_idle(idle);
+    }
+}
+
+impl Read for IdleRenewingTlsStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n > 0 {
+            self.0.sock.note_progress();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for IdleRenewingTlsStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -363,6 +700,11 @@ fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
         diff |= left[i] ^ right[i];
     }
     diff == 0
+}
+
+fn secret_matches_sha256(candidate: &str, expected_sha256: &[u8; 32]) -> bool {
+    let digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+    constant_time_eq_32(&digest, expected_sha256)
 }
 
 fn is_allowed_bridge_host(host: &str, bridge_port: u16) -> bool {
@@ -380,7 +722,9 @@ fn is_allowed_bridge_origin(origin: &str, bridge_port: u16) -> bool {
 }
 
 fn is_window_bridge_cookie_key(key: &str) -> bool {
-    key == LEGACY_WINDOW_BRIDGE_COOKIE_NAME || key.starts_with(WINDOW_BRIDGE_COOKIE_PREFIX)
+    key == LEGACY_WINDOW_BRIDGE_COOKIE_NAME
+        || key.starts_with(LEGACY_WINDOW_BRIDGE_COOKIE_PREFIX)
+        || key.starts_with(WINDOW_BRIDGE_STATIC_COOKIE_PREFIX)
 }
 
 fn extract_bridge_cookie<'a>(headers: &'a [(String, String)], cookie_name: &str) -> Option<&'a str> {
@@ -418,6 +762,140 @@ fn strip_bridge_cookies(cookie_header: &str) -> Option<String> {
     }
 }
 
+fn extract_bearer_token(headers: &[(String, String)]) -> Option<&str> {
+    let raw = optional_single_header(headers, "authorization").ok()??;
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(token)
+}
+
+fn verify_ws_auth_subprotocol(
+    headers: &[(String, String)],
+    expected_capability_sha256: &[u8; 32],
+) -> bool {
+    let mut auth_tokens: Vec<&str> = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            continue;
+        }
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if token
+                .to_ascii_lowercase()
+                .starts_with(WS_AUTH_SUBPROTOCOL_ANY_PREFIX)
+            {
+                auth_tokens.push(token);
+            }
+        }
+    }
+    if auth_tokens.len() != 1 {
+        return false;
+    }
+    let Some(encoded) = auth_tokens[0].strip_prefix(WS_AUTH_SUBPROTOCOL_B64_PREFIX) else {
+        return false;
+    };
+    if encoded.is_empty() {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.as_bytes())
+    else {
+        return false;
+    };
+    let digest: [u8; 32] = Sha256::digest(&decoded).into();
+    constant_time_eq_32(&digest, expected_capability_sha256)
+}
+
+fn strip_ws_auth_subprotocols(value: &str) -> Option<String> {
+    let kept: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| {
+            !token.is_empty()
+                && !token
+                    .to_ascii_lowercase()
+                    .starts_with(WS_AUTH_SUBPROTOCOL_ANY_PREFIX)
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(", "))
+    }
+}
+
+fn percent_decode_static_path_strict(raw_path: &str) -> Option<String> {
+    let bytes = raw_path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == b'/'
+                || decoded == b'\\'
+                || decoded == 0
+                || decoded < 0x20
+                || decoded == 0x7f
+            {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == b'\\' || bytes[i] == 0 || bytes[i] < 0x20 || bytes[i] == 0x7f {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Returns `true` for API, health, OpenAPI, WebSocket, or ambiguous/traversal
+/// paths that MUST require `api_capability_token` and can NEVER be unlocked by
+/// `static_cookie` alone.
+fn is_bridge_api_or_sensitive_path(target: &str) -> bool {
+    let raw_path = target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    if !raw_path.starts_with('/') || raw_path.contains("//") {
+        return true;
+    }
+    let Some(decoded) = percent_decode_static_path_strict(raw_path) else {
+        return true;
+    };
+    if decoded.contains("//") {
+        return true;
+    }
+    let mut first_segment: Option<String> = None;
+    for segment in decoded.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "." || segment == ".." {
+            return true;
+        }
+        if first_segment.is_none() {
+            first_segment = Some(segment.to_ascii_lowercase());
+        }
+    }
+    matches!(
+        first_segment.as_deref(),
+        Some("v1" | "v2" | "openapi.json" | "healthz" | "readyz" | "metrics" | "ws")
+    )
+}
+
 struct ParsedClientRequestHead {
     method: String,
     target: String,
@@ -429,7 +907,7 @@ enum ClientBodyError {
     MalformedOrClosed,
 }
 
-fn read_client_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedClientRequestHead> {
+fn read_client_request_head<R: BufRead>(reader: &mut R) -> Result<ParsedClientRequestHead> {
     let mut header_buf = Vec::new();
     let mut line = Vec::new();
     loop {
@@ -476,8 +954,8 @@ fn read_client_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedC
     })
 }
 
-fn read_client_request_body(
-    reader: &mut BufReader<TcpStream>,
+fn read_client_request_body<R: BufRead>(
+    reader: &mut R,
     headers: &[(String, String)],
 ) -> std::result::Result<Vec<u8>, ClientBodyError> {
     let is_chunked = headers
@@ -562,6 +1040,7 @@ fn write_simple_json_response(
     code: &str,
     message: &str,
 ) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let body = serde_json::json!({ "code": code, "message": message }).to_string();
     let resp = format!(
         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -597,6 +1076,7 @@ fn reason_phrase(status: u16) -> &'static str {
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "OK",
     }
 }
@@ -605,12 +1085,20 @@ fn status_forbids_content_length_and_body(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 304
 }
 
-fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_nodelay(true);
+fn is_timeout_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == ErrorKind::TimedOut)
+    })
+}
 
-    let mut client_reader = BufReader::new(stream);
+fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(BRIDGE_CLIENT_IDLE_TIMEOUT));
+
+    let client_io = RenewingClientTcpIo::new(stream, &state.stop, BRIDGE_CLIENT_IDLE_TIMEOUT);
+    let mut client_reader = BufReader::new(client_io);
     let head = match read_client_request_head(&mut client_reader) {
         Ok(req) => req,
         Err(_) => return,
@@ -623,7 +1111,7 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
         .is_some_and(|host| is_allowed_bridge_host(host, state.bridge_port));
     if !host_ok {
         write_simple_json_response(
-            client_reader.get_mut(),
+            client_reader.get_mut().tcp_mut(),
             "403 Forbidden",
             "window_bridge_host_forbidden",
             "Host header does not match this local authorized window bridge",
@@ -637,7 +1125,7 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
             && !is_allowed_bridge_origin(value, state.bridge_port)
         {
             write_simple_json_response(
-                client_reader.get_mut(),
+                client_reader.get_mut().tcp_mut(),
                 "403 Forbidden",
                 "window_bridge_origin_forbidden",
                 "Cross-origin request rejected by local authorized window bridge",
@@ -657,31 +1145,13 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
             ) => {}
         Ok(Some(_)) | Err(_) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                client_reader.get_mut().tcp_mut(),
                 "403 Forbidden",
                 "window_bridge_cross_site_forbidden",
                 "Cross-site or malformed Sec-Fetch-Site request rejected by local authorized window bridge",
             );
             return;
         }
-    }
-
-    // 4. Mandatory pre-seeded per-window HttpOnly; SameSite=Strict cookie check on
-    //    EVERY request (HTML, static assets, REST, and WebSocket upgrades).
-    //    This bridge NEVER mints or refreshes Set-Cookie over HTTP.
-    let presented_cookie = extract_bridge_cookie(&head.headers, &state.cookie_name);
-    let cookie_valid = presented_cookie.is_some_and(|cookie| {
-        let digest: [u8; 32] = Sha256::digest(cookie.as_bytes()).into();
-        constant_time_eq_32(&digest, &state.cookie_secret_sha256)
-    });
-    if !cookie_valid {
-        write_simple_json_response(
-            client_reader.get_mut(),
-            "403 Forbidden",
-            "window_bridge_session_required",
-            "Pre-seeded window bridge session cookie is required for all Control Room resources",
-        );
-        return;
     }
 
     let is_ws_upgrade = head.method.eq_ignore_ascii_case("GET")
@@ -695,8 +1165,59 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
                     .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
         });
 
+    // 4. Split authorization:
+    //    - WebSocket upgrade: MUST present `api_capability_token` via
+    //      `Sec-WebSocket-Protocol: fullmag.auth.b64.<b64url_no_pad(token)>`.
+    //      `static_cookie` is NEVER sufficient for WS.
+    //    - API/sensitive paths or non-GET/HEAD methods: MUST present
+    //      `Authorization: Bearer <api_capability_token>`.
+    //      `static_cookie` is NEVER sufficient for API requests.
+    //    - Read-only static UI assets (`GET`/`HEAD` on non-API paths): accept
+    //      pre-seeded `static_cookie` OR `Authorization: Bearer <api_capability_token>`.
+    //      This bridge NEVER mints or refreshes Set-Cookie over HTTP.
     if is_ws_upgrade {
-        handle_websocket_upgrade(client_reader, &head, state);
+        if !verify_ws_auth_subprotocol(&head.headers, &state.api_capability_sha256) {
+            write_simple_json_response(
+                client_reader.get_mut().tcp_mut(),
+                "403 Forbidden",
+                "window_bridge_ws_capability_required",
+                "Origin-bound window bridge capability subprotocol is required for WebSocket upgrades",
+            );
+            return;
+        }
+        let client_leftover = client_reader.buffer().to_vec();
+        let client_stream = client_reader.into_inner().into_inner();
+        handle_websocket_upgrade(client_stream, client_leftover, &head, state);
+        return;
+    }
+
+    let bearer_valid = extract_bearer_token(&head.headers)
+        .is_some_and(|token| secret_matches_sha256(token, &state.api_capability_sha256));
+    let is_read_only_static = (head.method.eq_ignore_ascii_case("GET")
+        || head.method.eq_ignore_ascii_case("HEAD"))
+        && !is_bridge_api_or_sensitive_path(&head.target);
+
+    if is_read_only_static {
+        let static_cookie_valid = extract_bridge_cookie(&head.headers, &state.static_cookie_name)
+            .is_some_and(|cookie| {
+                secret_matches_sha256(cookie, &state.static_cookie_secret_sha256)
+            });
+        if !static_cookie_valid && !bearer_valid {
+            write_simple_json_response(
+                client_reader.get_mut().tcp_mut(),
+                "403 Forbidden",
+                "window_bridge_static_session_required",
+                "Pre-seeded window bridge static session cookie is required for Control Room assets",
+            );
+            return;
+        }
+    } else if !bearer_valid {
+        write_simple_json_response(
+            client_reader.get_mut().tcp_mut(),
+            "403 Forbidden",
+            "window_bridge_api_capability_required",
+            "Origin-bound window bridge Bearer capability is required for API requests",
+        );
         return;
     }
 
@@ -704,7 +1225,7 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
         Ok(body) => body,
         Err(ClientBodyError::PayloadTooLarge) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                client_reader.get_mut().tcp_mut(),
                 "413 Payload Too Large",
                 "window_bridge_payload_too_large",
                 "Request body exceeds 128 MiB local authorized window bridge limit",
@@ -714,7 +1235,8 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
         Err(ClientBodyError::MalformedOrClosed) => return,
     };
 
-    handle_http_forward(client_reader.get_mut(), &head, &body, state);
+    let mut client_stream = client_reader.into_inner().into_inner();
+    handle_http_forward(&mut client_stream, &head, &body, state);
 }
 
 fn should_strip_local_secret_header(lower_name: &str, upstream_is_loopback: bool) -> bool {
@@ -736,6 +1258,52 @@ fn is_bridge_set_cookie_header(lower_name: &str, value: &str) -> bool {
         .is_some_and(|(key, _)| is_window_bridge_cookie_key(key.trim()))
 }
 
+fn write_all_cancellable(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+) -> std::io::Result<()> {
+    let mut last_progress = Instant::now();
+    while !bytes.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "window bridge response write cancelled during shutdown",
+            ));
+        }
+        let remaining = idle_timeout.saturating_sub(last_progress.elapsed());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "window bridge client write timed out",
+            ));
+        }
+        let slice = remaining
+            .min(BRIDGE_STOP_POLL_SLICE)
+            .max(Duration::from_millis(10));
+        let _ = stream.set_write_timeout(Some(slice));
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "window bridge client socket closed while writing response",
+                ));
+            }
+            Ok(n) => {
+                bytes = &bytes[n..];
+                last_progress = Instant::now();
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn write_streamed_bridge_response(
     client_stream: &mut TcpStream,
     request_method: &str,
@@ -743,6 +1311,7 @@ fn write_streamed_bridge_response(
     upstream_headers: &[(String, String)],
     known_content_length: Option<u64>,
     body_reader: &mut dyn Read,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let no_body_status = status_forbids_content_length_and_body(status);
     let is_head = request_method.eq_ignore_ascii_case("HEAD");
@@ -775,8 +1344,7 @@ fn write_streamed_bridge_response(
     }
     head.push_str("Connection: close\r\n\r\n");
 
-    client_stream
-        .write_all(head.as_bytes())
+    write_all_cancellable(client_stream, head.as_bytes(), stop, BRIDGE_CLIENT_IDLE_TIMEOUT)
         .context("failed to write bridge HTTP response headers")?;
 
     if no_body_status || is_head {
@@ -787,17 +1355,40 @@ fn write_streamed_bridge_response(
     let mut buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
     let mut total_copied: u64 = 0;
     loop {
+        if stop.load(Ordering::Acquire) {
+            bail!("window bridge stopped during response streaming");
+        }
         match body_reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 total_copied = total_copied.saturating_add(n as u64);
                 if use_chunked_output {
                     let chunk_head = format!("{n:x}\r\n");
-                    client_stream.write_all(chunk_head.as_bytes())?;
-                    client_stream.write_all(&buf[..n])?;
-                    client_stream.write_all(b"\r\n")?;
+                    write_all_cancellable(
+                        client_stream,
+                        chunk_head.as_bytes(),
+                        stop,
+                        BRIDGE_CLIENT_IDLE_TIMEOUT,
+                    )?;
+                    write_all_cancellable(
+                        client_stream,
+                        &buf[..n],
+                        stop,
+                        BRIDGE_CLIENT_IDLE_TIMEOUT,
+                    )?;
+                    write_all_cancellable(
+                        client_stream,
+                        b"\r\n",
+                        stop,
+                        BRIDGE_CLIENT_IDLE_TIMEOUT,
+                    )?;
                 } else {
-                    client_stream.write_all(&buf[..n])?;
+                    write_all_cancellable(
+                        client_stream,
+                        &buf[..n],
+                        stop,
+                        BRIDGE_CLIENT_IDLE_TIMEOUT,
+                    )?;
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -812,7 +1403,12 @@ fn write_streamed_bridge_response(
             );
         }
     } else if use_chunked_output {
-        client_stream.write_all(b"0\r\n\r\n")?;
+        write_all_cancellable(
+            client_stream,
+            b"0\r\n\r\n",
+            stop,
+            BRIDGE_CLIENT_IDLE_TIMEOUT,
+        )?;
     }
 
     client_stream.flush()?;
@@ -842,6 +1438,7 @@ fn handle_http_forward(
                 | "content-length"
                 | "upgrade"
                 | "origin"
+                | "expect"
         ) || should_strip_local_secret_header(&lower, upstream_is_loopback)
         {
             continue;
@@ -858,31 +1455,35 @@ fn handle_http_forward(
     let body_slice = (!request_body.is_empty()).then_some(request_body);
     let mut response_started = false;
     let forward_res = if state.upstream.scheme == "http" {
-        state.loopback_client.send_streaming_with_redirect_policy(
-            &request.method,
-            &upstream_url,
-            &forward_headers,
-            body_slice,
-            &state.bearer_token,
-            &state.expected_instance_id,
-            BRIDGE_UPSTREAM_TIMEOUT,
-            true,
-            |status, headers, known_len, body_reader| {
-                response_started = true;
-                write_streamed_bridge_response(
-                    client_stream,
-                    &request.method,
-                    status,
-                    headers,
-                    known_len,
-                    body_reader,
-                )
-            },
-        )
+        state
+            .loopback_client
+            .send_streaming_with_redirect_policy_cancellable(
+                &request.method,
+                &upstream_url,
+                &forward_headers,
+                body_slice,
+                &state.bearer_token,
+                &state.expected_instance_id,
+                BRIDGE_UPSTREAM_TIMEOUT,
+                true,
+                Some(&state.stop),
+                |status, headers, known_len, body_reader| {
+                    response_started = true;
+                    write_streamed_bridge_response(
+                        client_stream,
+                        &request.method,
+                        status,
+                        headers,
+                        known_len,
+                        body_reader,
+                        &state.stop,
+                    )
+                },
+            )
     } else {
         send_verified_https_bridge_request_streaming(
             &request.method,
-            &upstream_url,
+            &request.target,
             &forward_headers,
             body_slice,
             state,
@@ -895,26 +1496,87 @@ fn handle_http_forward(
                     headers,
                     known_len,
                     body_reader,
+                    &state.stop,
                 )
             },
         )
     };
 
     if let Err(error) = forward_res {
-        if !response_started {
-            write_simple_json_response(
-                client_stream,
-                "502 Bad Gateway",
-                "window_bridge_upstream_failed",
-                &format!("Pinned Fullmag API verification or forwarding failed: {error}"),
-            );
+        if !response_started && !state.stop.load(Ordering::Acquire) {
+            if is_timeout_error(&error) {
+                write_simple_json_response(
+                    client_stream,
+                    "504 Gateway Timeout",
+                    "window_bridge_upstream_timeout",
+                    &format!("Pinned Fullmag API upstream timed out: {error}"),
+                );
+            } else {
+                write_simple_json_response(
+                    client_stream,
+                    "502 Bad Gateway",
+                    "window_bridge_upstream_failed",
+                    &format!("Pinned Fullmag API verification or forwarding failed: {error}"),
+                );
+            }
         }
     }
 }
 
+fn format_https_host_header(host: &str, port: u16) -> String {
+    if port == 443 {
+        crate::verified_loopback_http::format_url_host(host)
+    } else {
+        format_http_host_header(host, port)
+    }
+}
+
+fn build_upstream_https_request_bytes(
+    method: &str,
+    target: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
+    state: &WindowBridgeState,
+) -> Result<Vec<u8>> {
+    let method_upper = method.trim().to_ascii_uppercase();
+    if method_upper.is_empty()
+        || !method_upper
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("invalid HTTP method '{method}'");
+    }
+    if !target.starts_with('/') || target.contains(['\r', '\n', ' ']) {
+        bail!("invalid HTTP request target '{target}'");
+    }
+    let host_header = format_https_host_header(&state.upstream.host, state.upstream.port);
+    let mut head = format!(
+        "{method_upper} {target} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nx-fullmag-api-instance: {}\r\nConnection: close\r\n",
+        state.bearer_token, state.expected_instance_id
+    );
+    for (name, value) in extra_headers {
+        if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    let body_bytes = body.unwrap_or(&[]);
+    if !body_bytes.is_empty() || matches!(method_upper.as_str(), "POST" | "PUT" | "PATCH") {
+        head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    head.push_str("\r\n");
+
+    let mut req_bytes = head.into_bytes();
+    req_bytes.extend_from_slice(body_bytes);
+    Ok(req_bytes)
+}
+
 fn send_verified_https_bridge_request_streaming<F>(
     method: &str,
-    url: &str,
+    target: &str,
     extra_headers: &[(String, String)],
     body: Option<&[u8]>,
     state: &WindowBridgeState,
@@ -923,39 +1585,42 @@ fn send_verified_https_bridge_request_streaming<F>(
 where
     F: FnOnce(u16, &[(String, String)], Option<u64>, &mut dyn Read) -> Result<()>,
 {
-    let client = build_verified_https_client_for_host(
+    if state.stop.load(Ordering::Acquire) {
+        bail!("HTTPS window bridge request cancelled during shutdown");
+    }
+    let tls_config = build_verified_tls_client_config()
+        .context("failed to build verified TLS configuration for HTTPS window bridge")?;
+    let server_name = rustls_pki_types::ServerName::try_from(state.upstream.host.clone())
+        .map_err(|err| anyhow::anyhow!("invalid HTTPS upstream server name: {err}"))?;
+    let tls_conn = rustls::ClientConnection::new(tls_config, server_name)
+        .context("failed to create rustls ClientConnection for HTTPS window bridge")?;
+    let req_bytes = build_upstream_https_request_bytes(method, target, extra_headers, body, state)?;
+
+    let upstream_tcp = connect_upstream_tcp_for_tls_cancellable(
         &state.upstream.host,
-        BRIDGE_HTTPS_CONNECT_TIMEOUT,
-        None,
-    )
-    .context("failed to build verified HTTPS client for window bridge")?;
-    let reqwest_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
-        .with_context(|| format!("invalid HTTP method '{method}'"))?;
-    let mut req = client
-        .request(reqwest_method, url)
-        .bearer_auth(&state.bearer_token)
-        .header("x-fullmag-api-instance", &state.expected_instance_id);
-    for (name, value) in extra_headers {
-        req = req.header(name.as_str(), value.as_str());
-    }
-    if let Some(payload) = body {
-        req = req.body(payload.to_vec());
-    }
-    let mut resp = req
-        .send()
-        .with_context(|| format!("HTTPS window bridge request failed for {url}"))?;
-    let status = resp.status().as_u16();
-    let headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|val| (k.as_str().to_string(), val.trim().to_string()))
-        })
-        .collect();
-    validate_non_followed_redirect_status(status, &headers, true)?;
-    if let Some(observed) = optional_single_header(&headers, "x-fullmag-api-instance")? {
+        state.upstream.port,
+        state.timeouts.https_connect,
+        &state.stop,
+    )?;
+    let _ = upstream_tcp.set_nodelay(true);
+
+    // Phase 1: Fixed header deadline covers TLS handshake, request write, and
+    // HTTP response header reception while polling `state.stop` every <=100ms.
+    let cancellable_io =
+        CancellableTcpIo::new_fixed_deadline(upstream_tcp, &state.stop, state.timeouts.https_header);
+    let mut tls_stream =
+        IdleRenewingTlsStream(rustls::StreamOwned::new(tls_conn, cancellable_io));
+    tls_stream
+        .write_all(&req_bytes)
+        .and_then(|()| tls_stream.flush())
+        .context("failed to write verified HTTPS window bridge request")?;
+
+    let mut tls_reader = BufReader::new(tls_stream);
+    let head = read_http_response_head_from_reader(&mut tls_reader, method)
+        .context("failed reading HTTPS window bridge response headers")?;
+
+    validate_non_followed_redirect_status(head.status_code, &head.headers, true)?;
+    if let Some(observed) = optional_single_header(&head.headers, "x-fullmag-api-instance")? {
         if observed != state.expected_instance_id {
             bail!(
                 "HTTPS upstream x-fullmag-api-instance '{observed}' differs from expected '{}'",
@@ -963,22 +1628,56 @@ where
             );
         }
     }
-    let known_len = if status_forbids_content_length_and_body(status) {
-        None
-    } else if method.eq_ignore_ascii_case("HEAD") {
-        optional_single_header(&headers, "content-length")?
-            .and_then(|v| v.parse::<u64>().ok())
-    } else {
-        resp.content_length()
-    };
-    on_response(status, &headers, known_len, &mut resp)
+
+    // Phase 2: Switch to renewable idle-between-chunks timeout for response body
+    // streaming so long active downloads succeed while stalled transfers abort promptly.
+    tls_reader
+        .get_mut()
+        .switch_to_renewable_idle(state.timeouts.https_idle);
+
+    match head.framing {
+        HttpBodyFraming::NoBody => {
+            let known_head_len = if method.eq_ignore_ascii_case("HEAD") {
+                optional_single_header(&head.headers, "content-length")?
+                    .and_then(|v| v.parse::<u64>().ok())
+            } else {
+                None
+            };
+            let mut empty = std::io::empty();
+            on_response(head.status_code, &head.headers, known_head_len, &mut empty)
+        }
+        HttpBodyFraming::ContentLength(content_len) => {
+            let mut limited = (&mut tls_reader).take(content_len);
+            on_response(
+                head.status_code,
+                &head.headers,
+                Some(content_len),
+                &mut limited,
+            )
+        }
+        HttpBodyFraming::Chunked => {
+            let mut chunked = ChunkedBodyReader::new(&mut tls_reader);
+            on_response(head.status_code, &head.headers, None, &mut chunked)?;
+            if !chunked.finished_cleanly() {
+                bail!("HTTPS chunked upstream response did not terminate cleanly");
+            }
+            Ok(())
+        }
+        HttpBodyFraming::CloseDelimited => {
+            on_response(head.status_code, &head.headers, None, &mut tls_reader)
+        }
+    }
 }
 
 fn build_upstream_ws_upgrade_request(
     request: &ParsedClientRequestHead,
     state: &WindowBridgeState,
 ) -> String {
-    let host_header = format_http_host_header(&state.upstream.host, state.upstream.port);
+    let host_header = if state.upstream.scheme == "https" {
+        format_https_host_header(&state.upstream.host, state.upstream.port)
+    } else {
+        format_http_host_header(&state.upstream.host, state.upstream.port)
+    };
     let upstream_is_loopback = is_loopback_host(&state.upstream.host);
     let mut upgrade_req = format!(
         "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAuthorization: Bearer {}\r\nx-fullmag-api-instance: {}\r\n",
@@ -989,11 +1688,18 @@ fn build_upstream_ws_upgrade_request(
         if should_strip_local_secret_header(&lower, upstream_is_loopback) {
             continue;
         }
+        if lower == "sec-websocket-protocol" && !value.contains(['\r', '\n']) {
+            if let Some(stripped) = strip_ws_auth_subprotocols(value) {
+                upgrade_req.push_str("Sec-WebSocket-Protocol: ");
+                upgrade_req.push_str(&stripped);
+                upgrade_req.push_str("\r\n");
+            }
+            continue;
+        }
         if matches!(
             lower.as_str(),
             "sec-websocket-key"
                 | "sec-websocket-version"
-                | "sec-websocket-protocol"
                 | "sec-websocket-extensions"
                 | "x-fullmag-session-scope"
                 | "x-fullmag-authoring-pin"
@@ -1040,19 +1746,52 @@ fn validate_ws_upgrade_response_headers(
 }
 
 fn handle_websocket_upgrade(
-    client_reader: BufReader<TcpStream>,
+    client_stream: TcpStream,
+    client_leftover: Vec<u8>,
     request: &ParsedClientRequestHead,
     state: &WindowBridgeState,
 ) {
     if state.upstream.scheme == "https" {
-        handle_https_websocket_upgrade(client_reader, request, state);
+        handle_https_websocket_upgrade(client_stream, client_leftover, request, state);
         return;
     }
-    handle_loopback_http_websocket_upgrade(client_reader, request, state);
+    handle_loopback_http_websocket_upgrade(client_stream, client_leftover, request, state);
+}
+
+fn relay_plain_tcp_one_way(
+    mut reader: TcpStream,
+    mut writer: TcpStream,
+    stop: &AtomicBool,
+    peer_done: &AtomicBool,
+) {
+    let _ = reader.set_read_timeout(Some(BRIDGE_STOP_POLL_SLICE));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut buf = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::Acquire) || peer_done.load(Ordering::Acquire) {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    peer_done.store(true, Ordering::Release);
+    let _ = writer.shutdown(Shutdown::Write);
 }
 
 fn handle_loopback_http_websocket_upgrade(
-    mut client_reader: BufReader<TcpStream>,
+    mut client_stream: TcpStream,
+    client_leftover: Vec<u8>,
     request: &ParsedClientRequestHead,
     state: &WindowBridgeState,
 ) {
@@ -1067,7 +1806,7 @@ fn handle_loopback_http_websocket_upgrade(
         Ok(reader) => reader,
         Err(error) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                &mut client_stream,
                 "502 Bad Gateway",
                 "window_bridge_ws_identity_failed",
                 &format!(
@@ -1084,7 +1823,7 @@ fn handle_loopback_http_websocket_upgrade(
         .set_write_timeout(Some(Duration::from_secs(10)));
     let _ = upstream_reader
         .get_mut()
-        .set_read_timeout(Some(Duration::from_secs(10)));
+        .set_read_timeout(Some(BRIDGE_STOP_POLL_SLICE));
     if upstream_reader
         .get_mut()
         .write_all(upgrade_req.as_bytes())
@@ -1092,7 +1831,7 @@ fn handle_loopback_http_websocket_upgrade(
         || upstream_reader.get_mut().flush().is_err()
     {
         write_simple_json_response(
-            client_reader.get_mut(),
+            &mut client_stream,
             "502 Bad Gateway",
             "window_bridge_ws_upgrade_write_failed",
             "Failed to send WebSocket upgrade request to verified upstream",
@@ -1100,15 +1839,28 @@ fn handle_loopback_http_websocket_upgrade(
         return;
     }
 
-    // 2. Read upstream WebSocket upgrade response headers.
+    // 2. Read upstream WebSocket upgrade response headers with stop-polling slices.
+    let header_deadline = Instant::now() + Duration::from_secs(10);
     let mut resp_header_buf = Vec::new();
     let mut line = Vec::new();
     loop {
+        if state.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if Instant::now() >= header_deadline {
+            write_simple_json_response(
+                &mut client_stream,
+                "504 Gateway Timeout",
+                "window_bridge_ws_upgrade_timeout",
+                "Upstream timed out during WebSocket upgrade",
+            );
+            return;
+        }
         line.clear();
         match upstream_reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => {
+            Ok(0) => {
                 write_simple_json_response(
-                    client_reader.get_mut(),
+                    &mut client_stream,
                     "502 Bad Gateway",
                     "window_bridge_ws_upgrade_read_failed",
                     "Upstream closed connection during WebSocket upgrade",
@@ -1119,7 +1871,7 @@ fn handle_loopback_http_websocket_upgrade(
                 resp_header_buf.extend_from_slice(&line);
                 if resp_header_buf.len() > MAX_BRIDGE_REQUEST_HEADER_BYTES {
                     write_simple_json_response(
-                        client_reader.get_mut(),
+                        &mut client_stream,
                         "502 Bad Gateway",
                         "window_bridge_ws_upgrade_headers_too_large",
                         "Upstream WebSocket upgrade headers exceeded limit",
@@ -1130,6 +1882,19 @@ fn handle_loopback_http_websocket_upgrade(
                     break;
                 }
             }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    "window_bridge_ws_upgrade_read_failed",
+                    "Upstream closed connection during WebSocket upgrade",
+                );
+                return;
+            }
         }
     }
 
@@ -1138,7 +1903,7 @@ fn handle_loopback_http_websocket_upgrade(
             Ok(code) => code,
             Err(error) => {
                 write_simple_json_response(
-                    client_reader.get_mut(),
+                    &mut client_stream,
                     "502 Bad Gateway",
                     "window_bridge_ws_invalid_response",
                     &format!("{error:#}"),
@@ -1147,9 +1912,7 @@ fn handle_loopback_http_websocket_upgrade(
             }
         };
 
-    let client_leftover = client_reader.buffer().to_vec();
     let upstream_leftover = upstream_reader.buffer().to_vec();
-    let mut client_stream = client_reader.into_inner();
     let mut upstream_stream = upstream_reader.into_inner();
 
     if client_stream.write_all(&resp_header_buf).is_err() || client_stream.flush().is_err() {
@@ -1160,7 +1923,7 @@ fn handle_loopback_http_websocket_upgrade(
     }
 
     // 3. Flush any already-buffered post-upgrade bytes in both directions, then
-    //    relay raw WebSocket frames bidirectionally until either peer closes.
+    //    relay raw WebSocket frames bidirectionally with prompt shutdown cancellation.
     if !upstream_leftover.is_empty() && client_stream.write_all(&upstream_leftover).is_err() {
         return;
     }
@@ -1168,30 +1931,22 @@ fn handle_loopback_http_websocket_upgrade(
         return;
     }
 
-    let _ = client_stream.set_read_timeout(None);
-    let _ = client_stream.set_write_timeout(None);
-    let _ = upstream_stream.set_read_timeout(None);
-    let _ = upstream_stream.set_write_timeout(None);
-
-    let (Ok(mut c_read), Ok(mut u_write)) =
-        (client_stream.try_clone(), upstream_stream.try_clone())
-    else {
+    let (Ok(c_read), Ok(u_write)) = (client_stream.try_clone(), upstream_stream.try_clone()) else {
         return;
     };
 
+    let peer_done = Arc::new(AtomicBool::new(false));
+    let stop_c2u = Arc::clone(&state.stop);
+    let peer_done_c2u = Arc::clone(&peer_done);
     let c2u = thread::spawn(move || {
-        let _ = std::io::copy(&mut c_read, &mut u_write);
-        let _ = u_write.shutdown(Shutdown::Write);
+        relay_plain_tcp_one_way(c_read, u_write, &stop_c2u, &peer_done_c2u);
     });
-    let _ = std::io::copy(&mut upstream_stream, &mut client_stream);
-    let _ = client_stream.shutdown(Shutdown::Both);
-    let _ = upstream_stream.shutdown(Shutdown::Both);
+    relay_plain_tcp_one_way(upstream_stream, client_stream, &state.stop, &peer_done);
     let _ = c2u.join();
 }
 
 #[cfg(test)]
 fn decode_pem_certificates(pem: &[u8]) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>> {
-    use base64::Engine as _;
     let text = std::str::from_utf8(pem).context("test PEM certificate is not UTF-8")?;
     let mut certs = Vec::new();
     let mut in_cert = false;
@@ -1234,7 +1989,15 @@ fn build_verified_tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-fn connect_upstream_tcp_for_tls(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+fn connect_upstream_tcp_for_tls_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<TcpStream> {
+    if stop.load(Ordering::Acquire) {
+        bail!("HTTPS upstream connect cancelled during shutdown");
+    }
     if is_loopback_host(host) {
         return connect_loopback_tcp(host, port, timeout);
     }
@@ -1243,9 +2006,21 @@ fn connect_upstream_tcp_for_tls(host: &str, port: u16, timeout: Duration) -> Res
         .to_socket_addrs()
         .with_context(|| format!("failed to resolve HTTPS upstream '{normalized}:{port}'"))?
         .collect();
+    let deadline = Instant::now() + timeout;
     let mut last_err = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        if stop.load(Ordering::Acquire) {
+            bail!("HTTPS upstream connect cancelled during shutdown");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to HTTPS upstream '{host}:{port}'"),
+            )
+            .into());
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
@@ -1268,7 +2043,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn handle_https_websocket_upgrade(
-    mut client_reader: BufReader<TcpStream>,
+    mut client_stream: TcpStream,
+    client_leftover: Vec<u8>,
     request: &ParsedClientRequestHead,
     state: &WindowBridgeState,
 ) {
@@ -1276,7 +2052,7 @@ fn handle_https_websocket_upgrade(
         Ok(cfg) => cfg,
         Err(error) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                &mut client_stream,
                 "502 Bad Gateway",
                 "window_bridge_tls_config_failed",
                 &format!("Failed to initialize verified TLS configuration: {error:#}"),
@@ -1288,7 +2064,7 @@ fn handle_https_websocket_upgrade(
         Ok(name) => name,
         Err(error) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                &mut client_stream,
                 "502 Bad Gateway",
                 "window_bridge_tls_server_name_invalid",
                 &format!("Invalid TLS upstream server name: {error}"),
@@ -1300,7 +2076,7 @@ fn handle_https_websocket_upgrade(
         Ok(conn) => conn,
         Err(error) => {
             write_simple_json_response(
-                client_reader.get_mut(),
+                &mut client_stream,
                 "502 Bad Gateway",
                 "window_bridge_tls_init_failed",
                 &format!("Failed to create TLS client connection: {error}"),
@@ -1308,40 +2084,56 @@ fn handle_https_websocket_upgrade(
             return;
         }
     };
-    let mut upstream_tcp = match connect_upstream_tcp_for_tls(
+    let upstream_tcp = match connect_upstream_tcp_for_tls_cancellable(
         &state.upstream.host,
         state.upstream.port,
-        Duration::from_secs(10),
+        state.timeouts.https_connect,
+        &state.stop,
     ) {
         Ok(stream) => stream,
         Err(error) => {
-            write_simple_json_response(
-                client_reader.get_mut(),
-                "502 Bad Gateway",
-                "window_bridge_tls_connect_failed",
-                &format!("Failed to connect to HTTPS upstream for WebSocket upgrade: {error:#}"),
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                let status = if is_timeout_error(&error) {
+                    "504 Gateway Timeout"
+                } else {
+                    "502 Bad Gateway"
+                };
+                write_simple_json_response(
+                    &mut client_stream,
+                    status,
+                    "window_bridge_tls_connect_failed",
+                    &format!("Failed to connect to HTTPS upstream for WebSocket upgrade: {error:#}"),
+                );
+            }
             return;
         }
     };
-    let _ = upstream_tcp.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = upstream_tcp.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = upstream_tcp.set_nodelay(true);
 
-    // 1. Perform verified TLS handshake & transmit Bearer-authenticated WS upgrade.
+    // 1. Perform verified TLS handshake & transmit Bearer-authenticated WS upgrade
+    //    under fixed `https_header` timeout with stop-flag cancellation.
     let upgrade_req = build_upstream_ws_upgrade_request(request, state);
+    let mut cancellable_io =
+        CancellableTcpIo::new_fixed_deadline(upstream_tcp, &state.stop, state.timeouts.https_header);
     let (resp_header_bytes, upstream_leftover) = {
-        let mut tls_stream = rustls::Stream::new(&mut tls_conn, &mut upstream_tcp);
+        let mut tls_stream = rustls::Stream::new(&mut tls_conn, &mut cancellable_io);
         if let Err(error) = tls_stream
             .write_all(upgrade_req.as_bytes())
             .and_then(|()| tls_stream.flush())
         {
-            write_simple_json_response(
-                client_reader.get_mut(),
-                "502 Bad Gateway",
-                "window_bridge_tls_ws_handshake_failed",
-                &format!("TLS WebSocket upgrade handshake or write failed: {error}"),
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                let status = if error.kind() == ErrorKind::TimedOut {
+                    "504 Gateway Timeout"
+                } else {
+                    "502 Bad Gateway"
+                };
+                write_simple_json_response(
+                    &mut client_stream,
+                    status,
+                    "window_bridge_tls_ws_handshake_failed",
+                    &format!("TLS WebSocket upgrade handshake or write failed: {error}"),
+                );
+            }
             return;
         }
 
@@ -1352,7 +2144,7 @@ fn handle_https_websocket_upgrade(
             match tls_stream.read(&mut chunk) {
                 Ok(0) => {
                     write_simple_json_response(
-                        client_reader.get_mut(),
+                        &mut client_stream,
                         "502 Bad Gateway",
                         "window_bridge_tls_ws_eof",
                         "HTTPS upstream closed connection before WebSocket upgrade response",
@@ -1366,7 +2158,7 @@ fn handle_https_websocket_upgrade(
                     }
                     if raw.len() > MAX_BRIDGE_REQUEST_HEADER_BYTES {
                         write_simple_json_response(
-                            client_reader.get_mut(),
+                            &mut client_stream,
                             "502 Bad Gateway",
                             "window_bridge_tls_ws_headers_too_large",
                             "HTTPS upstream WebSocket upgrade headers exceeded limit",
@@ -1376,12 +2168,19 @@ fn handle_https_websocket_upgrade(
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    write_simple_json_response(
-                        client_reader.get_mut(),
-                        "502 Bad Gateway",
-                        "window_bridge_tls_ws_read_failed",
-                        &format!("Failed to read HTTPS WebSocket upgrade response: {err}"),
-                    );
+                    if !state.stop.load(Ordering::Acquire) {
+                        let status = if err.kind() == ErrorKind::TimedOut {
+                            "504 Gateway Timeout"
+                        } else {
+                            "502 Bad Gateway"
+                        };
+                        write_simple_json_response(
+                            &mut client_stream,
+                            status,
+                            "window_bridge_tls_ws_read_failed",
+                            &format!("Failed to read HTTPS WebSocket upgrade response: {err}"),
+                        );
+                    }
                     return;
                 }
             }
@@ -1389,6 +2188,7 @@ fn handle_https_websocket_upgrade(
         let leftover = raw.split_off(header_end);
         (raw, leftover)
     };
+    let upstream_tcp = cancellable_io.into_inner();
 
     let status_code =
         match validate_ws_upgrade_response_headers(&resp_header_bytes, &state.expected_instance_id)
@@ -1396,7 +2196,7 @@ fn handle_https_websocket_upgrade(
             Ok(code) => code,
             Err(error) => {
                 write_simple_json_response(
-                    client_reader.get_mut(),
+                    &mut client_stream,
                     "502 Bad Gateway",
                     "window_bridge_tls_ws_invalid_response",
                     &format!("{error:#}"),
@@ -1405,8 +2205,6 @@ fn handle_https_websocket_upgrade(
             }
         };
 
-    let client_leftover = client_reader.buffer().to_vec();
-    let mut client_stream = client_reader.into_inner();
     if client_stream.write_all(&resp_header_bytes).is_err() || client_stream.flush().is_err() {
         return;
     }
@@ -1414,13 +2212,14 @@ fn handle_https_websocket_upgrade(
         return;
     }
 
-    // 3. Full-duplex non-blocking TLS relay (single-thread poll loop; never clones ClientConnection).
+    // 3. Full-duplex non-blocking TLS relay with stop-flag cancellation.
     relay_client_and_tls_upstream(
         client_stream,
         upstream_tcp,
         tls_conn,
         upstream_leftover,
         client_leftover,
+        &state.stop,
     );
 }
 
@@ -1430,6 +2229,7 @@ fn relay_client_and_tls_upstream(
     mut tls: rustls::ClientConnection,
     initial_to_client: Vec<u8>,
     initial_to_upstream: Vec<u8>,
+    stop: &AtomicBool,
 ) {
     let _ = client.set_read_timeout(None);
     let _ = client.set_write_timeout(None);
@@ -1450,6 +2250,9 @@ fn relay_client_and_tls_upstream(
     let mut buf = [0u8; 8192];
 
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let mut progressed = false;
 
         // 1. Feed queued client bytes into rustls plaintext writer.
@@ -1749,13 +2552,160 @@ fn wait_relay_readiness(
 mod tests {
     use super::*;
     use crate::verified_loopback_http::{
-        DEFAULT_MAX_API_RESPONSE_BYTES, TEST_HTTPS_ROOT_CERT_PEM,
+        probe_loopback_health_matches_instance, DEFAULT_MAX_API_RESPONSE_BYTES,
+        TEST_HTTPS_ROOT_CERT_PEM,
     };
     use std::process::{Command as ProcessCommand, Stdio};
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Mutex;
 
     static TEST_TLS_ROOT_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestTlsMaterial {
+        _tempdir: tempfile::TempDir,
+        ca_cert_pem: Vec<u8>,
+        server_tls_config: Arc<rustls::ServerConfig>,
+    }
+
+    struct ResetTestCert;
+    impl Drop for ResetTestCert {
+        fn drop(&mut self) {
+            *TEST_HTTPS_ROOT_CERT_PEM
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    fn generate_test_tls_material() -> TestTlsMaterial {
+        let tempdir = tempfile::tempdir().expect("tempdir for TLS cert");
+        let ca_key_path = tempdir.path().join("ca.key.pem");
+        let ca_cert_path = tempdir.path().join("ca.cert.pem");
+        let leaf_key_path = tempdir.path().join("leaf.key.pem");
+        let leaf_csr_path = tempdir.path().join("leaf.csr.pem");
+        let leaf_ext_path = tempdir.path().join("leaf.ext");
+        let leaf_cert_path = tempdir.path().join("leaf.cert.pem");
+        let leaf_cert_der_path = tempdir.path().join("leaf.cert.der");
+        let leaf_key_der_path = tempdir.path().join("leaf.key.der");
+        assert!(ProcessCommand::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                ca_key_path.to_str().unwrap(),
+                "-out",
+                ca_cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=FullmagWindowBridgeTestCA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()));
+        assert!(ProcessCommand::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                leaf_key_path.to_str().unwrap(),
+                "-out",
+                leaf_csr_path.to_str().unwrap(),
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()));
+        std::fs::write(
+            &leaf_ext_path,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .unwrap();
+        assert!(ProcessCommand::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-in",
+                leaf_csr_path.to_str().unwrap(),
+                "-CA",
+                ca_cert_path.to_str().unwrap(),
+                "-CAkey",
+                ca_key_path.to_str().unwrap(),
+                "-CAcreateserial",
+                "-out",
+                leaf_cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-extfile",
+                leaf_ext_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()));
+        assert!(ProcessCommand::new("openssl")
+            .args([
+                "x509",
+                "-in",
+                leaf_cert_path.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                leaf_cert_der_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(ProcessCommand::new("openssl")
+            .args([
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                leaf_key_path.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                leaf_key_der_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let ca_cert_pem = std::fs::read(&ca_cert_path).unwrap();
+        let leaf_cert_der =
+            rustls_pki_types::CertificateDer::from(std::fs::read(&leaf_cert_der_path).unwrap());
+        let leaf_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+            rustls_pki_types::PrivatePkcs8KeyDer::from(
+                std::fs::read(&leaf_key_der_path).unwrap(),
+            ),
+        );
+        let server_tls_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
+            .unwrap(),
+        );
+        TestTlsMaterial {
+            _tempdir: tempdir,
+            ca_cert_pem,
+            server_tls_config,
+        }
+    }
 
     fn read_http_req_on_socket(reader: &mut BufReader<&mut TcpStream>) -> Option<String> {
         let mut head = Vec::new();
@@ -1792,7 +2742,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_never_mints_cookie_over_http_and_requires_pre_seeded_cookie_for_rest_and_ws() {
+    fn bridge_splits_static_cookie_from_api_ws_capability_and_never_leaks_secrets() {
         let uuid = "44444444-4444-4444-8444-444444444444";
         let secret = "p0-bridge-bearer-secret";
 
@@ -1806,6 +2756,10 @@ mod tests {
         let upstream_calls_srv = Arc::clone(&upstream_calls);
         let upstream_cookies = Arc::new(Mutex::new(Vec::<String>::new()));
         let upstream_cookies_srv = Arc::clone(&upstream_cookies);
+        let upstream_ws_protocols = Arc::new(Mutex::new(Vec::<String>::new()));
+        let upstream_ws_protocols_srv = Arc::clone(&upstream_ws_protocols);
+        let upstream_seen_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let upstream_seen_headers_srv = Arc::clone(&upstream_seen_headers);
 
         let server = thread::spawn(move || {
             while !stop_srv.load(Ordering::Acquire) {
@@ -1813,6 +2767,8 @@ mod tests {
                     Ok((mut stream, _)) => {
                         let upstream_calls_conn = Arc::clone(&upstream_calls_srv);
                         let upstream_cookies_conn = Arc::clone(&upstream_cookies_srv);
+                        let upstream_ws_protocols_conn = Arc::clone(&upstream_ws_protocols_srv);
+                        let upstream_seen_headers_conn = Arc::clone(&upstream_seen_headers_srv);
                         thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                             let mut reader = BufReader::new(&mut stream);
@@ -1830,9 +2786,20 @@ mod tests {
                                     continue;
                                 }
                                 upstream_calls_conn.fetch_add(1, Ordering::AcqRel);
+                                upstream_seen_headers_conn.lock().unwrap().push(req.clone());
                                 for line in req.lines().skip(1) {
-                                    if line.to_ascii_lowercase().starts_with("cookie:") {
-                                        upstream_cookies_conn.lock().unwrap().push(line.to_string());
+                                    let lower_line = line.to_ascii_lowercase();
+                                    if lower_line.starts_with("cookie:") {
+                                        upstream_cookies_conn
+                                            .lock()
+                                            .unwrap()
+                                            .push(line.to_string());
+                                    }
+                                    if lower_line.starts_with("sec-websocket-protocol:") {
+                                        upstream_ws_protocols_conn
+                                            .lock()
+                                            .unwrap()
+                                            .push(line.to_string());
                                     }
                                 }
                                 let lower = req.to_ascii_lowercase();
@@ -1849,9 +2816,10 @@ mod tests {
                                     && lower.contains("upgrade: websocket")
                                 {
                                     let upgrade_resp = format!(
-                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
+                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
                                     );
-                                    if reader.get_mut().write_all(upgrade_resp.as_bytes()).is_err() {
+                                    if reader.get_mut().write_all(upgrade_resp.as_bytes()).is_err()
+                                    {
                                         break;
                                     }
                                     let mut ping = [0u8; 4];
@@ -1904,95 +2872,133 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Unauthenticated external visits to /, /workspace/, /v2/sessions, AND WS MUST ALL get 403
+        let bootstrap = bridge.session_bootstrap();
+        assert!(bootstrap
+            .validate_for_url(&format!(
+                "{}/workspace/?fullmag_api_instance={uuid}",
+                bridge.base_url()
+            ))
+            .is_ok());
+        assert_ne!(bootstrap.static_cookie_value, bootstrap.api_capability_token);
+        let static_cookie = bootstrap.to_static_cookie_header_value();
+        let api_bearer = bootstrap.to_bearer_header_value();
+        let ws_auth_proto = bootstrap.to_ws_auth_subprotocol();
+
+        // 1. Unauthenticated visits to /, /workspace/, /v2/sessions, AND WS ALL get 403
         //    and NEVER receive Set-Cookie or reach the upstream API!
         for path in ["/", "/workspace/", "/v2/sessions"] {
             let resp = http
                 .get(format!("{}{path}", bridge.base_url()))
                 .send()
                 .expect("unauth request");
-            assert_eq!(resp.status().as_u16(), 403, "unauthenticated {path} must fail closed");
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "unauthenticated {path} must fail closed"
+            );
             assert!(
                 resp.headers().get(reqwest::header::SET_COOKIE).is_none(),
                 "bridge MUST NEVER emit Set-Cookie on {path}"
             );
         }
-        // Invalid/stale cookie on /workspace/ ALSO gets 403 and NEVER refreshes Set-Cookie!
-        let stale_cookie = format!("fullmag_window_bridge_session_{}=deadbeef", bridge.port());
-        let stale_resp = http
-            .get(format!("{}/workspace/", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &stale_cookie)
+
+        // 2. P0.1 CRITICAL: Valid static_cookie ALONE MUST return 403 for ALL API routes,
+        //    traversal attempts, percent-encoded /%762, non-GET/HEAD methods, and WS upgrades!
+        for forbidden_with_cookie_only in [
+            "/v2/sessions",
+            "/v1/legacy",
+            "/openapi.json",
+            "/healthz",
+            "/readyz",
+            "/workspace/../v2/sessions",
+            "/workspace/%2e%2e/v2/sessions",
+            "/%762/sessions",
+        ] {
+            let mut raw = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+            raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            raw.write_all(
+                format!(
+                    "GET {forbidden_with_cookie_only} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {static_cookie}\r\nConnection: close\r\n\r\n",
+                    bridge.port()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut resp_text = String::new();
+            raw.read_to_string(&mut resp_text).unwrap();
+            assert!(
+                resp_text.starts_with("HTTP/1.1 403 "),
+                "static_cookie alone MUST fail closed (403) on {forbidden_with_cookie_only}: {resp_text}"
+            );
+        }
+        // POST even on /workspace/ with static_cookie alone MUST get 403!
+        let post_static_only = http
+            .post(format!("{}/workspace/", bridge.base_url()))
+            .header(reqwest::header::COOKIE, &static_cookie)
             .send()
             .unwrap();
-        assert_eq!(stale_resp.status().as_u16(), 403);
-        assert!(stale_resp.headers().get(reqwest::header::SET_COOKIE).is_none());
+        assert_eq!(post_static_only.status().as_u16(), 403);
 
-        // Unauthenticated WS upgrade MUST get 403!
-        let mut unauth_ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
-        unauth_ws
+        // WS upgrade with valid static_cookie ONLY (no capability subprotocol) MUST get 403!
+        let mut cookie_only_ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        cookie_only_ws
             .write_all(
                 format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {static_cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\n\r\n",
                     bridge.port(),
                     bridge.port()
                 )
                 .as_bytes(),
             )
             .unwrap();
-        let mut unauth_ws_resp = String::new();
-        unauth_ws.read_to_string(&mut unauth_ws_resp).unwrap();
+        let mut cookie_only_ws_resp = String::new();
+        cookie_only_ws
+            .read_to_string(&mut cookie_only_ws_resp)
+            .unwrap();
         assert!(
-            unauth_ws_resp.starts_with("HTTP/1.1 403 "),
-            "unauth WS must return 403: {unauth_ws_resp}"
+            cookie_only_ws_resp.starts_with("HTTP/1.1 403 "),
+            "WS with static_cookie only must return 403: {cookie_only_ws_resp}"
         );
         assert_eq!(
             upstream_calls.load(Ordering::Acquire),
             0,
-            "unauthenticated clients must NEVER trigger upstream API requests"
+            "cookie-only API/WS probes must NEVER reach upstream API"
         );
 
-        // 2. Internal verify_static_root_ready authenticates with its private cookie and succeeds!
+        // 3. Static cookie unlocks read-only GET / and GET /workspace/ (and verify_static_root_ready).
         assert!(bridge.verify_static_root_ready(Duration::from_secs(5)));
-
-        // 3. Client holding the private launcher-supplied cookie succeeds for HTML, REST, and WS,
-        //    and NEVER receives Set-Cookie or leaks the bridge cookie to upstream!
-        let bootstrap = bridge.session_cookie();
-        assert!(bootstrap
-            .validate_for_url(&format!("{}/workspace/?fullmag_api_instance={uuid}", bridge.base_url()))
-            .is_ok());
-        let cookie_header = bootstrap.to_cookie_header_value();
-
         let shell_resp = http
             .get(format!("{}/workspace/", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::COOKIE, &static_cookie)
             .send()
             .unwrap();
         assert_eq!(shell_resp.status().as_u16(), 200);
         assert!(shell_resp.headers().get(reqwest::header::SET_COOKIE).is_none());
 
+        // 4. Origin-bound api_capability_token unlocks REST /v2/... (without needing any cookie!)
         let api_resp = http
             .get(format!("{}/v2/sessions", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
             .send()
             .unwrap();
         assert_eq!(api_resp.status().as_u16(), 200);
         assert!(api_resp.text().unwrap().contains("\"session_id\":\"s1\""));
 
-        // Cross-origin request with valid cookie STILL gets 403!
+        // Cross-origin request with valid api_capability_token STILL gets 403!
         let evil_origin = http
             .get(format!("{}/v2/sessions", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_header)
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
             .header(reqwest::header::ORIGIN, "https://evil.example")
             .send()
             .unwrap();
         assert_eq!(evil_origin.status().as_u16(), 403);
 
-        // Duplicate/ambiguous Sec-Fetch-Site header MUST fail closed with 403!
+        // Duplicate/ambiguous Sec-Fetch-Site header STILL gets 403!
         let mut dup_sfs = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
         dup_sfs
             .write_all(
                 format!(
-                    "GET /v2/sessions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_header}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+                    "GET /v2/sessions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {api_bearer}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
                     bridge.port()
                 )
                 .as_bytes(),
@@ -2005,7 +3011,8 @@ mod tests {
             "duplicate Sec-Fetch-Site must fail closed with 403: {dup_sfs_resp}"
         );
 
-        // Authorized WS upgrade succeeds and relays frames!
+        // 5. Authorized WS upgrade with fullmag.auth.b64.<b64url> + fullmag.live.v1 + api-instance
+        //    succeeds, relays frames, preserves fullmag.live.v1 / api-instance, and strips fullmag.auth.*!
         let mut ws_stream = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
         ws_stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -2013,7 +3020,7 @@ mod tests {
         ws_stream
             .write_all(
                 format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, fullmag.api-instance.{uuid}, {ws_auth_proto}\r\n\r\n",
                     bridge.port(),
                     bridge.port()
                 )
@@ -2044,18 +3051,39 @@ mod tests {
 
         assert!(
             upstream_cookies.lock().unwrap().is_empty(),
-            "bridge session cookie must NEVER leak to upstream API"
+            "bridge static cookie must NEVER leak to upstream API"
         );
+        let ws_protos = upstream_ws_protocols.lock().unwrap();
+        assert_eq!(ws_protos.len(), 1);
+        assert!(ws_protos[0].contains("fullmag.live.v1"));
+        assert!(ws_protos[0].contains(&format!("fullmag.api-instance.{uuid}")));
+        assert!(
+            !ws_protos[0].contains("fullmag.auth."),
+            "bridge WS auth capability subprotocol must NEVER leak upstream: {}",
+            ws_protos[0]
+        );
+        for req in upstream_seen_headers.lock().unwrap().iter() {
+            assert!(
+                !req.contains(&bootstrap.api_capability_token),
+                "bridge api_capability_token must NEVER leak upstream"
+            );
+            assert!(
+                !req.contains(&bootstrap.static_cookie_value),
+                "bridge static_cookie_value must NEVER leak upstream"
+            );
+        }
     }
 
     #[test]
-    fn bootstrap_stdin_parser_validates_origin_and_fails_closed() {
+    fn bootstrap_stdin_parser_validates_origin_independent_secrets_and_fails_closed() {
         let valid = WindowBridgeSessionBootstrap {
             schema: WINDOW_BRIDGE_BOOTSTRAP_SCHEMA.to_string(),
-            cookie_name: "fullmag_window_bridge_session_45123".to_string(),
-            cookie_value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
             origin: "http://127.0.0.1:45123".to_string(),
+            static_cookie_name: "fullmag_window_static_45123".to_string(),
+            static_cookie_value:
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            api_capability_token:
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
         };
         let payload = format!("{}\n", serde_json::to_string(&valid).unwrap());
         let parsed = WindowBridgeSessionBootstrap::parse_from_reader(payload.as_bytes())
@@ -2064,10 +3092,20 @@ mod tests {
         assert!(parsed
             .validate_for_url("http://127.0.0.1:45123/workspace/?fullmag_api_instance=11111111-1111-4111-8111-111111111111")
             .is_ok());
-        assert!(parsed
-            .to_set_cookie_string()
-            .unwrap()
-            .contains("Domain=127.0.0.1; Path=/; HttpOnly; SameSite=Strict"));
+        let set_cookie = parsed.to_static_set_cookie_string().unwrap();
+        assert!(set_cookie.contains("fullmag_window_static_45123="));
+        assert!(set_cookie.contains("Domain=127.0.0.1; Path=/; HttpOnly; SameSite=Strict"));
+        assert!(!set_cookie.contains(&valid.api_capability_token));
+
+        // Identical static cookie and API capability token MUST fail closed.
+        let mut duplicate_secret = valid.clone();
+        duplicate_secret.api_capability_token = valid.static_cookie_value.clone();
+        assert!(WindowBridgeSessionBootstrap::parse_from_reader(
+            serde_json::to_string(&duplicate_secret)
+                .unwrap()
+                .as_bytes()
+        )
+        .is_err());
 
         // Origin port mismatch fails closed.
         assert!(parsed
@@ -2091,7 +3129,7 @@ mod tests {
         .is_err());
         // Cookie name port mismatch fails closed.
         let mut bad_cookie_name = valid.clone();
-        bad_cookie_name.cookie_name = "fullmag_window_bridge_session_99999".to_string();
+        bad_cookie_name.static_cookie_name = "fullmag_window_static_99999".to_string();
         assert!(WindowBridgeSessionBootstrap::parse_from_reader(
             serde_json::to_string(&bad_cookie_name).unwrap().as_bytes()
         )
@@ -2125,13 +3163,20 @@ mod tests {
         ));
         assert!(is_bridge_set_cookie_header(
             "set-cookie",
+            "fullmag_window_static_12345=spoof; Path=/"
+        ));
+        assert!(is_bridge_set_cookie_header(
+            "set-cookie",
             "fullmag_window_bridge_session_12345=spoof; Path=/"
         ));
         assert!(is_bridge_set_cookie_header(
             "set-cookie",
             "fullmag_window_bridge_session=spoof; Path=/"
         ));
-        assert!(!is_bridge_set_cookie_header("set-cookie", "other_cookie=1; Path=/"));
+        assert!(!is_bridge_set_cookie_header(
+            "set-cookie",
+            "other_cookie=1; Path=/"
+        ));
     }
 
     #[test]
@@ -2346,7 +3391,6 @@ mod tests {
                                     break;
                                 }
                             } else if first.starts_with("GET /v2/archive-chunked ") {
-                                // Stream 66 MiB via Transfer-Encoding: chunked (just like workspace ZIP streaming!)
                                 let head = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nx-fullmag-api-instance: {uuid}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
                                 );
@@ -2420,7 +3464,7 @@ mod tests {
             secret.to_string(),
         )
         .expect("start streaming bridge");
-        let cookie_header = bridge.session_cookie().to_cookie_header_value();
+        let api_bearer = bridge.session_bootstrap().to_bearer_header_value();
 
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -2429,7 +3473,6 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Stream 66 MiB chunked archive through bridge and verify exact length + SHA-256!
         let mut expected_hasher = Sha256::new();
         let pattern_chunk = vec![0xA5u8; 64 * 1024];
         for _ in 0..(total_stream_bytes / pattern_chunk.len()) {
@@ -2440,7 +3483,7 @@ mod tests {
         for path in ["/v2/archive-chunked", "/v2/archive-fixed"] {
             let mut resp = http
                 .get(format!("{}{path}", bridge.base_url()))
-                .header(reqwest::header::COOKIE, &cookie_header)
+                .header(reqwest::header::AUTHORIZATION, &api_bearer)
                 .send()
                 .expect("stream 66 MiB response");
             assert_eq!(resp.status().as_u16(), 200, "path {path} must succeed");
@@ -2455,7 +3498,10 @@ mod tests {
                 actual_hasher.update(&buf[..n]);
                 total_read += n;
             }
-            assert_eq!(total_read, total_stream_bytes, "exact 66 MiB count for {path}");
+            assert_eq!(
+                total_read, total_stream_bytes,
+                "exact 66 MiB count for {path}"
+            );
             assert_eq!(
                 actual_hasher.finalize().as_slice(),
                 expected_sha.as_slice(),
@@ -2463,7 +3509,7 @@ mod tests {
             );
         }
 
-        // 2. Request with Content-Length > 128 MiB MUST return 413 Payload Too Large immediately!
+        // Request with Content-Length > 128 MiB MUST return 413 Payload Too Large immediately!
         let oversized = (MAX_BRIDGE_REQUEST_BODY_BYTES as u64) + 1;
         let mut raw_413 = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
         raw_413
@@ -2472,7 +3518,7 @@ mod tests {
         raw_413
             .write_all(
                 format!(
-                    "POST /v2/sessions/import HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_header}\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n",
+                    "POST /v2/sessions/import HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {api_bearer}\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n",
                     bridge.port()
                 )
                 .as_bytes(),
@@ -2563,7 +3609,9 @@ mod tests {
             secret.to_string(),
         )
         .expect("start bridge");
-        let cookie_pair = bridge.session_cookie().to_cookie_header_value();
+        let bootstrap = bridge.session_bootstrap();
+        let static_cookie = bootstrap.to_static_cookie_header_value();
+        let api_bearer = bootstrap.to_bearer_header_value();
 
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -2574,7 +3622,7 @@ mod tests {
 
         let redir_resp = http
             .get(format!("{}/workspace?x=1", bridge.base_url()))
-            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::COOKIE, &static_cookie)
             .send()
             .unwrap();
         assert_eq!(redir_resp.status().as_u16(), 307);
@@ -2591,7 +3639,7 @@ mod tests {
         raw_304
             .write_all(
                 format!(
-                    "GET /v2/etag-resource HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n",
+                    "GET /v2/etag-resource HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {api_bearer}\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n",
                     bridge.port()
                 )
                 .as_bytes(),
@@ -2599,14 +3647,17 @@ mod tests {
             .unwrap();
         let mut raw_304_resp = String::new();
         raw_304.read_to_string(&mut raw_304_resp).unwrap();
-        assert!(raw_304_resp.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{raw_304_resp}");
+        assert!(
+            raw_304_resp.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+            "{raw_304_resp}"
+        );
         assert!(!raw_304_resp.to_ascii_lowercase().contains("content-length:"));
 
         let mut raw_204 = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
         raw_204
             .write_all(
                 format!(
-                    "DELETE /v2/sessions/s1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n",
+                    "DELETE /v2/sessions/s1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {api_bearer}\r\nConnection: close\r\n\r\n",
                     bridge.port()
                 )
                 .as_bytes(),
@@ -2614,13 +3665,16 @@ mod tests {
             .unwrap();
         let mut raw_204_resp = String::new();
         raw_204.read_to_string(&mut raw_204_resp).unwrap();
-        assert!(raw_204_resp.starts_with("HTTP/1.1 204 No Content\r\n"), "{raw_204_resp}");
+        assert!(
+            raw_204_resp.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{raw_204_resp}"
+        );
         assert!(!raw_204_resp.to_ascii_lowercase().contains("content-length:"));
 
         for evil in ["/v2/evil-abs", "/v2/evil-proto-rel"] {
             assert_eq!(
                 http.get(format!("{}{evil}", bridge.base_url()))
-                    .header(reqwest::header::COOKIE, &cookie_pair)
+                    .header(reqwest::header::AUTHORIZATION, &api_bearer)
                     .send()
                     .unwrap()
                     .status()
@@ -2706,142 +3760,10 @@ mod tests {
         flaky_stop.store(true, Ordering::Release);
         flaky_server.join().unwrap();
 
-        // Part 2: Real verified TLS (rustls) WebSocket upgrade + bidirectional frame relay!
-        let tempdir = tempfile::tempdir().expect("tempdir for TLS cert");
-        let ca_key_path = tempdir.path().join("ca.key.pem");
-        let ca_cert_path = tempdir.path().join("ca.cert.pem");
-        let leaf_key_path = tempdir.path().join("leaf.key.pem");
-        let leaf_csr_path = tempdir.path().join("leaf.csr.pem");
-        let leaf_ext_path = tempdir.path().join("leaf.ext");
-        let leaf_cert_path = tempdir.path().join("leaf.cert.pem");
-        let leaf_cert_der_path = tempdir.path().join("leaf.cert.der");
-        let leaf_key_der_path = tempdir.path().join("leaf.key.der");
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-keyout",
-                ca_key_path.to_str().unwrap(),
-                "-out",
-                ca_cert_path.to_str().unwrap(),
-                "-days",
-                "1",
-                "-nodes",
-                "-subj",
-                "/CN=FullmagWindowBridgeTestCA",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-                "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()));
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "req",
-                "-newkey",
-                "rsa:2048",
-                "-keyout",
-                leaf_key_path.to_str().unwrap(),
-                "-out",
-                leaf_csr_path.to_str().unwrap(),
-                "-nodes",
-                "-subj",
-                "/CN=127.0.0.1",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()));
-        std::fs::write(
-            &leaf_ext_path,
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
-        )
-        .unwrap();
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "x509",
-                "-req",
-                "-in",
-                leaf_csr_path.to_str().unwrap(),
-                "-CA",
-                ca_cert_path.to_str().unwrap(),
-                "-CAkey",
-                ca_key_path.to_str().unwrap(),
-                "-CAcreateserial",
-                "-out",
-                leaf_cert_path.to_str().unwrap(),
-                "-days",
-                "1",
-                "-extfile",
-                leaf_ext_path.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()));
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "x509",
-                "-in",
-                leaf_cert_path.to_str().unwrap(),
-                "-outform",
-                "DER",
-                "-out",
-                leaf_cert_der_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(ProcessCommand::new("openssl")
-            .args([
-                "pkcs8",
-                "-topk8",
-                "-nocrypt",
-                "-in",
-                leaf_key_path.to_str().unwrap(),
-                "-outform",
-                "DER",
-                "-out",
-                leaf_key_der_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-
-        let ca_cert_pem = std::fs::read(&ca_cert_path).unwrap();
-        let leaf_cert_der =
-            rustls_pki_types::CertificateDer::from(std::fs::read(&leaf_cert_der_path).unwrap());
-        let leaf_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
-            rustls_pki_types::PrivatePkcs8KeyDer::from(
-                std::fs::read(&leaf_key_der_path).unwrap(),
-            ),
-        );
-        let server_tls_config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
-            .unwrap(),
-        );
-
-        struct ResetTestCert;
-        impl Drop for ResetTestCert {
-            fn drop(&mut self) {
-                *TEST_HTTPS_ROOT_CERT_PEM
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
-            }
-        }
+        // Part 2: Real verified TLS (rustls) HTTP + WebSocket upgrade + bidirectional frame relay!
+        let tls_material = generate_test_tls_material();
         let _cert_reset = ResetTestCert;
-        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = Some(ca_cert_pem);
+        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = Some(tls_material.ca_cert_pem);
 
         let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS server");
         let tls_port = tls_listener.local_addr().unwrap().port();
@@ -2850,6 +3772,7 @@ mod tests {
         let tls_stop_srv = Arc::clone(&tls_stop);
         let tls_seen_auth = Arc::new(AtomicBool::new(false));
         let tls_seen_auth_srv = Arc::clone(&tls_seen_auth);
+        let server_tls_config = Arc::clone(&tls_material.server_tls_config);
         let tls_server = thread::spawn(move || {
             while !tls_stop_srv.load(Ordering::Acquire) {
                 match tls_listener.accept() {
@@ -2897,7 +3820,7 @@ mod tests {
                                 && lower.contains("upgrade: websocket")
                             {
                                 let upgrade_resp = format!(
-                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: tls-accept\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
+                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: tls-accept\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
                                 );
                                 if tls.write_all(upgrade_resp.as_bytes()).is_err()
                                     || tls.flush().is_err()
@@ -2945,7 +3868,7 @@ mod tests {
         )
         .expect("start HTTPS window bridge");
         assert!(tls_bridge.verify_static_root_ready(Duration::from_secs(5)));
-        let cookie_pair = tls_bridge.session_cookie().to_cookie_header_value();
+        let ws_auth_proto = tls_bridge.session_bootstrap().to_ws_auth_subprotocol();
 
         let mut ws_stream =
             TcpStream::connect(("127.0.0.1", tls_bridge.port())).expect("connect TLS bridge WS");
@@ -2955,7 +3878,7 @@ mod tests {
         ws_stream
             .write_all(
                 format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, {ws_auth_proto}\r\n\r\n",
                     tls_bridge.port(),
                     tls_bridge.port()
                 )
@@ -2991,7 +3914,7 @@ mod tests {
         untrusted_ws
             .write_all(
                 format!(
-                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, {ws_auth_proto}\r\n\r\n",
                     tls_bridge.port(),
                     tls_bridge.port()
                 )
@@ -3009,13 +3932,264 @@ mod tests {
     }
 
     #[test]
-    fn standalone_sidecar_bearer_flow_prepares_authoring_and_serves_pre_seeded_bridge() {
-        // Exercises the exact P1 #7 standalone Tauri ApiSidecar startup flow:
-        // 1. Mock API requires Bearer on /v2/platform/openapi.json, /workspace/, REST, and WS,
-        //    returning 401 without Bearer (so legacy tokenless prepare_for_authoring fails!).
-        // 2. prepare_for_authoring_with_target with expected_instance_id + bearer_token succeeds!
-        // 3. LocalAuthorizedWindowBridge serves /workspace/, REST, and WS ONLY with pre-seeded cookie!
-        let uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    fn https_bridge_enforces_header_timeout_renewable_idle_and_drop_cancellation() {
+        let _lock = TEST_TLS_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let uuid = "abababab-abab-4bab-8bab-abababababab";
+        let secret = "p1-5-https-timeout-secret";
+
+        let tls_material = generate_test_tls_material();
+        let _cert_reset = ResetTestCert;
+        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = Some(tls_material.ca_cert_pem);
+
+        let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTPS timeout server");
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        tls_listener.set_nonblocking(true).unwrap();
+
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let srv_stop_bg = Arc::clone(&srv_stop);
+        let server_tls_config = Arc::clone(&tls_material.server_tls_config);
+        let drop_stall_entered = Arc::new(AtomicBool::new(false));
+        let drop_stall_entered_srv = Arc::clone(&drop_stall_entered);
+
+        let server = thread::spawn(move || {
+            while !srv_stop_bg.load(Ordering::Acquire) {
+                match tls_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let cfg = Arc::clone(&server_tls_config);
+                        let stop_conn = Arc::clone(&srv_stop_bg);
+                        let entered = Arc::clone(&drop_stall_entered_srv);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                                return;
+                            };
+                            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let header_end = loop {
+                                match tls.read(&mut buf) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&buf[..n]);
+                                        if let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break pos + 4;
+                                        }
+                                    }
+                                }
+                            };
+                            let req_head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                            let first = req_head.lines().next().unwrap_or_default();
+                            if first.starts_with("GET /v2/stall-before-headers ") {
+                                // Hold connection open past https_header without replying.
+                                let wait_until = Instant::now() + Duration::from_secs(4);
+                                while !stop_conn.load(Ordering::Acquire)
+                                    && Instant::now() < wait_until
+                                {
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                            } else if first.starts_with("GET /v2/stall-mid-body ") {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nx-fullmag-api-instance: {uuid}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+                                );
+                                if tls.write_all(head.as_bytes()).is_err() || tls.flush().is_err() {
+                                    return;
+                                }
+                                let wait_until = Instant::now() + Duration::from_secs(4);
+                                while !stop_conn.load(Ordering::Acquire)
+                                    && Instant::now() < wait_until
+                                {
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                            } else if first.starts_with("GET /v2/stall-for-drop ") {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nx-fullmag-api-instance: {uuid}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nstart\r\n"
+                                );
+                                if tls.write_all(head.as_bytes()).is_err() || tls.flush().is_err() {
+                                    return;
+                                }
+                                entered.store(true, Ordering::Release);
+                                let wait_until = Instant::now() + Duration::from_secs(10);
+                                while !stop_conn.load(Ordering::Acquire)
+                                    && Instant::now() < wait_until
+                                {
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                            } else if first.starts_with("GET /v2/slow-making-progress ") {
+                                // Stream 5 chunks spaced 140ms apart (total ~700ms > 350ms idle timeout!)
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nx-fullmag-api-instance: {uuid}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                );
+                                if tls.write_all(head.as_bytes()).is_err() || tls.flush().is_err() {
+                                    return;
+                                }
+                                for idx in 0..5 {
+                                    thread::sleep(Duration::from_millis(140));
+                                    let payload = format!("chunk-{idx}|");
+                                    let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
+                                    if tls.write_all(frame.as_bytes()).is_err()
+                                        || tls.flush().is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                let _ = tls.write_all(b"0\r\n\r\n");
+                                let _ = tls.flush();
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let timeouts = WindowBridgeTimeouts {
+            https_connect: Duration::from_secs(2),
+            https_header: Duration::from_millis(350),
+            https_idle: Duration::from_millis(350),
+        };
+        let bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: tls_port,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            timeouts,
+        )
+        .expect("start HTTPS timeout bridge");
+        let api_bearer = bridge.session_bootstrap().to_bearer_header_value();
+
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // (a) Stalled HTTPS upstream before headers -> 504 Gateway Timeout promptly.
+        let t0 = Instant::now();
+        let pre_head_resp = http
+            .get(format!("{}/v2/stall-before-headers", bridge.base_url()))
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
+            .send()
+            .expect("stall-before-headers should return 504");
+        assert_eq!(pre_head_resp.status().as_u16(), 504);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "504 header timeout took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // (b) Stalled HTTPS upstream mid-body -> aborts promptly within https_idle.
+        let t1 = Instant::now();
+        let mut mid_resp = http
+            .get(format!("{}/v2/stall-mid-body", bridge.base_url()))
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
+            .send()
+            .expect("headers should arrive before mid-body stall");
+        assert_eq!(mid_resp.status().as_u16(), 200);
+        let mut mid_body = Vec::new();
+        let mid_read_res = mid_resp.read_to_end(&mut mid_body);
+        assert!(
+            mid_read_res.is_err(),
+            "mid-body stalled chunked response must terminate with error instead of hanging"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "mid-body idle abort took too long: {:?}",
+            t1.elapsed()
+        );
+
+        // (c) Multi-chunk HTTPS transfer whose TOTAL duration (~700ms) exceeds https_idle (350ms),
+        //     while each chunk arrives within https_idle -> completes 200 OK with exact bytes!
+        let slow_resp = http
+            .get(format!("{}/v2/slow-making-progress", bridge.base_url()))
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
+            .send()
+            .expect("progressive multi-chunk HTTPS transfer must succeed");
+        assert_eq!(slow_resp.status().as_u16(), 200);
+        assert_eq!(
+            slow_resp.text().unwrap(),
+            "chunk-0|chunk-1|chunk-2|chunk-3|chunk-4|"
+        );
+
+        // (d) Dropping bridge while an HTTPS worker is stalled mid-body cancels & joins in < 1s!
+        let long_bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: tls_port,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            WindowBridgeTimeouts {
+                https_connect: Duration::from_secs(2),
+                https_header: Duration::from_secs(5),
+                https_idle: Duration::from_secs(30),
+            },
+        )
+        .expect("start long-idle HTTPS bridge");
+        let long_url = format!("{}/v2/stall-for-drop", long_bridge.base_url());
+        let long_bearer = long_bridge.session_bootstrap().to_bearer_header_value();
+        let client_handle = thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            if let Ok(mut resp) = client
+                .get(long_url)
+                .header(reqwest::header::AUTHORIZATION, long_bearer)
+                .send()
+            {
+                let mut sink = Vec::new();
+                let _ = resp.read_to_end(&mut sink);
+            }
+        });
+        let wait_enter = Instant::now() + Duration::from_secs(3);
+        while !drop_stall_entered.load(Ordering::Acquire) && Instant::now() < wait_enter {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            drop_stall_entered.load(Ordering::Acquire),
+            "in-flight HTTPS request should reach mid-body stall before drop"
+        );
+        let drop_start = Instant::now();
+        drop(long_bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "dropping bridge must cancel stalled HTTPS worker and join in < 1s, took {:?}",
+            drop_start.elapsed()
+        );
+        client_handle.join().unwrap();
+
+        drop(bridge);
+        srv_stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_sidecar_and_script_run_flows_reject_rogue_uuid_and_serve_bridged_windows() {
+        // Exercises BOTH P0.2 (standalone sidecar pre-generated UUID) AND P1.4 (script_run
+        // authenticated verify_api_identity_for_target + second bridged window):
+        // 1. Rogue listener returning a DIFFERENT valid UUID on /healthz is rejected by
+        //    probe_loopback_health_matches_instance AND prepare_for_authoring_with_target AND
+        //    verify_api_identity_for_target with ZERO Bearer ever transmitted!
+        // 2. Legitimate listener matching the pre-generated UUID requires Bearer on OpenAPI
+        //    (401 without Bearer is detected as persistent auth error), succeeds with Bearer,
+        //    and serves BOTH main and script-run LocalAuthorizedWindowBridge instances cleanly
+        //    with static cookie for /workspace/ and api_capability_token for REST & WS.
+        let expected_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let rogue_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let secret = "standalone-desktop-sidecar-bearer-secret";
         let identity = fullmag_build_info::identity();
         let openapi_body = serde_json::json!({
@@ -3034,6 +4208,85 @@ mod tests {
         })
         .to_string();
 
+        // Rogue listener returning a valid canonical UUID that does NOT match expected_uuid.
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").expect("bind rogue API");
+        let rogue_port = rogue_listener.local_addr().unwrap().port();
+        rogue_listener.set_nonblocking(true).unwrap();
+        let rogue_stop = Arc::new(AtomicBool::new(false));
+        let rogue_stop_srv = Arc::clone(&rogue_stop);
+        let rogue_saw_bearer = Arc::new(AtomicBool::new(false));
+        let rogue_saw_bearer_srv = Arc::clone(&rogue_saw_bearer);
+        let rogue_server = thread::spawn(move || {
+            while !rogue_stop_srv.load(Ordering::Acquire) {
+                match rogue_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let saw_bearer = Arc::clone(&rogue_saw_bearer_srv);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut reader = BufReader::new(&mut stream);
+                            while let Some(req) = read_http_req_on_socket(&mut reader) {
+                                if req.to_ascii_lowercase().contains("authorization:") {
+                                    saw_bearer.store(true, Ordering::Release);
+                                }
+                                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {rogue_uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        assert!(
+            !probe_loopback_health_matches_instance(
+                rogue_port,
+                expected_uuid,
+                Duration::from_secs(1)
+            ),
+            "sidecar health probe MUST reject rogue UUID instead of adopting it"
+        );
+        let rogue_target = crate::application_attach::ApiConnectionTarget::loopback_http(rogue_port)
+            .with_expected_instance_id(Some(expected_uuid.to_string()))
+            .with_bearer_token(Some(secret.to_string()));
+        let rogue_verify_err =
+            crate::runtime_service_client::verify_api_identity_for_target(&rogue_target)
+                .expect_err("verify_api_identity_for_target MUST reject rogue UUID");
+        assert!(
+            crate::runtime_service_client::is_persistent_api_auth_or_identity_error(
+                &rogue_verify_err
+            ),
+            "UUID mismatch must classify as persistent error: {rogue_verify_err:#}"
+        );
+        let rogue_root = tempfile::tempdir().unwrap();
+        let rogue_state = rogue_root.path().join(".fullmag");
+        std::fs::create_dir_all(&rogue_state).unwrap();
+        assert!(
+            crate::application_attach::prepare_for_authoring_with_target(
+                rogue_root.path(),
+                &rogue_state,
+                rogue_target,
+            )
+            .is_err(),
+            "prepare_for_authoring_with_target MUST reject rogue UUID"
+        );
+        assert!(
+            !rogue_saw_bearer.load(Ordering::Acquire),
+            "ZERO Authorization/Bearer header may ever be sent to rogue listener"
+        );
+        rogue_stop.store(true, Ordering::Release);
+        rogue_server.join().unwrap();
+
+        // Legitimate Bearer-protected API matching expected_uuid.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bearer API");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -3054,7 +4307,7 @@ mod tests {
                                 if first.starts_with("GET /healthz ") {
                                     let body = r#"{"status":"ok","service":"fullmag-api"}"#;
                                     let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                                         body.len()
                                     );
                                     if reader.get_mut().write_all(resp.as_bytes()).is_err() {
@@ -3065,17 +4318,19 @@ mod tests {
                                 let lower = req.to_ascii_lowercase();
                                 let authorized =
                                     lower.contains(&format!("authorization: bearer {secret}"))
-                                        && lower.contains(&format!("x-fullmag-api-instance: {uuid}"));
+                                        && lower.contains(&format!(
+                                            "x-fullmag-api-instance: {expected_uuid}"
+                                        ));
                                 if !authorized {
                                     let resp = format!(
-                                        "HTTP/1.1 401 Unauthorized\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                                        "HTTP/1.1 401 Unauthorized\r\nx-fullmag-api-instance: {expected_uuid}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
                                     );
                                     let _ = reader.get_mut().write_all(resp.as_bytes());
                                     break;
                                 }
                                 if first.starts_with("GET /v2/platform/openapi.json ") {
                                     let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{openapi_conn}",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {expected_uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{openapi_conn}",
                                         openapi_conn.len()
                                     );
                                     if reader.get_mut().write_all(resp.as_bytes()).is_err() {
@@ -3085,7 +4340,7 @@ mod tests {
                                     && lower.contains("upgrade: websocket")
                                 {
                                     let resp = format!(
-                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ok\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
+                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ok\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\nx-fullmag-api-instance: {expected_uuid}\r\n\r\n"
                                     );
                                     if reader.get_mut().write_all(resp.as_bytes()).is_err() {
                                         break;
@@ -3097,18 +4352,20 @@ mod tests {
                                     }
                                     break;
                                 } else if first.starts_with("POST /v2/sessions/current/model/script/bind ") {
-                                    // Verify desktop save-and-bind forwards authoring pin + scope + Bearer
-                                    // without leaking bridge cookies, and confirm upstream bridge Set-Cookie is stripped!
-                                    let has_pin = lower.contains("x-fullmag-authoring-pin: desktop-pin-77");
-                                    let has_scope = lower.contains("x-fullmag-session-scope: s1|s1@1|api:1");
-                                    let no_bridge_cookie = !lower.contains("fullmag_window_bridge_session");
-                                    let (status, body) = if has_pin && has_scope && no_bridge_cookie {
+                                    let has_pin =
+                                        lower.contains("x-fullmag-authoring-pin: desktop-pin-77");
+                                    let has_scope =
+                                        lower.contains("x-fullmag-session-scope: s1|s1@1|api:1");
+                                    let no_bridge_cookie = !lower.contains("fullmag_window_static")
+                                        && !lower.contains("fullmag_window_bridge_session");
+                                    let (status, body) = if has_pin && has_scope && no_bridge_cookie
+                                    {
                                         ("200 OK", r#"{"bound":true}"#)
                                     } else {
                                         ("400 Bad Request", r#"{"code":"missing_headers"}"#)
                                     };
                                     let resp = format!(
-                                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nSet-Cookie: fullmag_window_bridge_session_1=evil; Path=/\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nSet-Cookie: fullmag_window_static_1=evil; Path=/\r\nx-fullmag-api-instance: {expected_uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                                         body.len()
                                     );
                                     if reader.get_mut().write_all(resp.as_bytes()).is_err() {
@@ -3123,7 +4380,7 @@ mod tests {
                                         r#"{"sessions":[]}"#
                                     };
                                     let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nx-fullmag-api-instance: {expected_uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                                         body.len()
                                     );
                                     if reader.get_mut().write_all(resp.as_bytes()).is_err() {
@@ -3141,29 +4398,68 @@ mod tests {
             }
         });
 
+        assert!(probe_loopback_health_matches_instance(
+            port,
+            expected_uuid,
+            Duration::from_secs(2)
+        ));
+
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join(".fullmag");
         std::fs::create_dir_all(&state).unwrap();
 
-        // Tokenless prepare_for_authoring fails with 401 against a Bearer-protected API.
+        // Tokenless prepare_for_authoring and verify_api_identity fail with 401 (classified persistent).
         assert!(
             crate::application_attach::prepare_for_authoring(root.path(), &state, port).is_err(),
             "tokenless prepare_for_authoring must fail against Bearer-protected API"
         );
+        let unauth_err = crate::runtime_service_client::verify_api_identity(port)
+            .expect_err("tokenless verify_api_identity must fail with 401");
+        assert!(
+            crate::runtime_service_client::is_persistent_api_auth_or_identity_error(&unauth_err),
+            "401 must classify as persistent auth error: {unauth_err:#}"
+        );
 
-        // Standalone sidecar flow: target with expected_instance_id + bearer_token succeeds!
+        // Authenticated target succeeds for BOTH sidecar prepare_for_authoring_with_target
+        // AND authenticated OpenAPI identity verification (on keep-alive /healthz socket)!
         let target = crate::application_attach::ApiConnectionTarget::loopback_http(port)
-            .with_expected_instance_id(Some(uuid.to_string()))
+            .with_expected_instance_id(Some(expected_uuid.to_string()))
             .with_bearer_token(Some(secret.to_string()));
+        let (openapi_doc, doc_instance_id) =
+            crate::runtime_service_client::read_api_document_for_target(&target)
+                .expect("authenticated read_api_document_for_target must succeed");
+        assert_eq!(doc_instance_id, expected_uuid);
+        assert!(openapi_doc["paths"]["/v2/sessions/current/model/scene"].is_object());
+        let verified_id =
+            crate::runtime_service_client::verify_api_identity_for_authoring_target(&target)
+                .expect("authenticated verify_api_identity_for_authoring_target must succeed");
+        assert_eq!(verified_id, expected_uuid);
+        if identity.source_snapshot_sha256 != "unknown" {
+            assert_eq!(
+                crate::runtime_service_client::verify_api_identity_for_target(&target)
+                    .expect("authenticated verify_api_identity_for_target must succeed on stamped builds"),
+                expected_uuid
+            );
+        } else {
+            // On unstamped dev builds without FULLMAG_SOURCE_SNAPSHOT_SHA256, strict
+            // verify_api_identity_for_target rejects the unknown snapshot as persistent.
+            let snap_err = crate::runtime_service_client::verify_api_identity_for_target(&target)
+                .expect_err("unstamped build rejects unknown snapshot");
+            assert!(
+                crate::runtime_service_client::is_persistent_api_auth_or_identity_error(&snap_err)
+            );
+        }
+
         let binding = crate::application_attach::prepare_for_authoring_with_target(
             root.path(),
             &state,
             target,
         )
         .expect("prepare_for_authoring_with_target with Bearer must succeed");
-        assert_eq!(binding.api_instance_id(), uuid);
+        assert_eq!(binding.api_instance_id(), expected_uuid);
 
-        let bridge = LocalAuthorizedWindowBridge::start(
+        // Two independent bridged windows (main + script-run) work simultaneously against the API.
+        let main_bridge = LocalAuthorizedWindowBridge::start(
             ApiEndpoint {
                 scheme: "http".to_string(),
                 host: "127.0.0.1".to_string(),
@@ -3173,7 +4469,18 @@ mod tests {
             secret.to_string(),
         )
         .expect("start standalone sidecar window bridge");
-        assert!(bridge.verify_static_root_ready(Duration::from_secs(5)));
+        let script_bridge = LocalAuthorizedWindowBridge::start(
+            ApiEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            verified_id,
+            secret.to_string(),
+        )
+        .expect("start script-run window bridge");
+        assert!(main_bridge.verify_static_root_ready(Duration::from_secs(5)));
+        assert!(script_bridge.verify_static_root_ready(Duration::from_secs(5)));
 
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -3181,102 +4488,117 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let ui_url = format!(
-            "{}workspace/?fullmag_api_instance={}",
-            bridge.web_url(),
-            binding.api_instance_id()
-        );
-        let bootstrap = bridge.session_cookie();
-        bootstrap
-            .validate_for_url(&ui_url)
-            .expect("sidecar bootstrap must validate against ui_url");
 
-        // External client without pre-seeded cookie gets 403.
-        assert_eq!(http.get(&ui_url).send().unwrap().status().as_u16(), 403);
-        // Pre-seeded Tauri WebView cookie gets 200 for /workspace/, REST, and 101 for WS!
-        let cookie = bootstrap.to_cookie_header_value();
-        assert_eq!(
-            http.get(&ui_url)
-                .header(reqwest::header::COOKIE, &cookie)
+        for bridge in [&main_bridge, &script_bridge] {
+            let ui_url = format!(
+                "{}workspace/?fullmag_api_instance={expected_uuid}",
+                bridge.web_url()
+            );
+            let bootstrap = bridge.session_bootstrap();
+            bootstrap
+                .validate_for_url(&ui_url)
+                .expect("bridge bootstrap must validate against ui_url");
+
+            // External client without pre-seeded cookie gets 403.
+            assert_eq!(http.get(&ui_url).send().unwrap().status().as_u16(), 403);
+            let static_cookie = bootstrap.to_static_cookie_header_value();
+            let api_bearer = bootstrap.to_bearer_header_value();
+            let ws_auth = bootstrap.to_ws_auth_subprotocol();
+
+            // Static cookie unlocks /workspace/ ONLY; REST /v2/sessions rejects static cookie alone!
+            assert_eq!(
+                http.get(&ui_url)
+                    .header(reqwest::header::COOKIE, &static_cookie)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                200
+            );
+            assert_eq!(
+                http.get(format!("{}/v2/sessions", bridge.base_url()))
+                    .header(reqwest::header::COOKIE, &static_cookie)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            assert_eq!(
+                http.get(format!("{}/v2/sessions", bridge.base_url()))
+                    .header(reqwest::header::AUTHORIZATION, &api_bearer)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                200
+            );
+
+            // Desktop script_save_and_bind uses Authorization: Bearer <api_capability_token> (no cookie)!
+            assert_eq!(
+                http.post(format!(
+                    "{}/v2/sessions/current/model/script/bind",
+                    bridge.base_url()
+                ))
+                .header(reqwest::header::COOKIE, &static_cookie)
+                .header("X-Fullmag-Authoring-Pin", "desktop-pin-77")
+                .header("x-fullmag-session-scope", "s1|s1@1|api:1")
+                .body(r#"{"workspace_item_id":"1"}"#)
                 .send()
                 .unwrap()
                 .status()
                 .as_u16(),
-            200
-        );
-        assert_eq!(
-            http.get(format!("{}/v2/sessions", bridge.base_url()))
-                .header(reqwest::header::COOKIE, &cookie)
+                403
+            );
+            let bind_ok = http
+                .post(format!(
+                    "{}/v2/sessions/current/model/script/bind",
+                    bridge.base_url()
+                ))
+                .header(reqwest::header::AUTHORIZATION, &api_bearer)
+                .header("X-Fullmag-Authoring-Pin", "desktop-pin-77")
+                .header("x-fullmag-session-scope", "s1|s1@1|api:1")
+                .body(r#"{"workspace_item_id":"1"}"#)
                 .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
+                .unwrap();
+            assert_eq!(bind_ok.status().as_u16(), 200);
+            assert!(
+                bind_ok.headers().get(reqwest::header::SET_COOKIE).is_none(),
+                "bridge must strip upstream Set-Cookie targeting bridge cookie names"
+            );
 
-        // Desktop script_save_and_bind POST /v2/sessions/current/model/script/bind:
-        // fails closed (403) without bridge cookie, succeeds (200) WITH bridge cookie,
-        // and strips any spoofed upstream Set-Cookie targeting bridge cookie names!
-        assert_eq!(
-            http.post(format!(
-                "{}/v2/sessions/current/model/script/bind",
-                bridge.base_url()
-            ))
-            .header("X-Fullmag-Authoring-Pin", "desktop-pin-77")
-            .header("x-fullmag-session-scope", "s1|s1@1|api:1")
-            .body(r#"{"workspace_item_id":"1"}"#)
-            .send()
-            .unwrap()
-            .status()
-            .as_u16(),
-            403
-        );
-        let bind_ok = http
-            .post(format!(
-                "{}/v2/sessions/current/model/script/bind",
-                bridge.base_url()
-            ))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header("X-Fullmag-Authoring-Pin", "desktop-pin-77")
-            .header("x-fullmag-session-scope", "s1|s1@1|api:1")
-            .body(r#"{"workspace_item_id":"1"}"#)
-            .send()
-            .unwrap();
-        assert_eq!(bind_ok.status().as_u16(), 200);
-        assert!(
-            bind_ok.headers().get(reqwest::header::SET_COOKIE).is_none(),
-            "bridge must strip upstream Set-Cookie targeting bridge cookie names"
-        );
-
-        let mut ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
-        ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        ws.write_all(
-            format!(
-                "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                bridge.port(),
-                bridge.port()
+            // WS succeeds ONLY with capability subprotocol!
+            let mut ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+            ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            ws.write_all(
+                format!(
+                    "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, {ws_auth}\r\n\r\n",
+                    bridge.port(),
+                    bridge.port()
+                )
+                .as_bytes(),
             )
-            .as_bytes(),
-        )
-        .unwrap();
-        let mut ws_reader = BufReader::new(ws);
-        let mut ws_head = String::new();
-        loop {
-            let mut line = String::new();
-            assert!(ws_reader.read_line(&mut line).unwrap() > 0);
-            ws_head.push_str(&line);
-            if ws_head.ends_with("\r\n\r\n") {
-                break;
+            .unwrap();
+            let mut ws_reader = BufReader::new(ws);
+            let mut ws_head = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(ws_reader.read_line(&mut line).unwrap() > 0);
+                ws_head.push_str(&line);
+                if ws_head.ends_with("\r\n\r\n") {
+                    break;
+                }
             }
+            assert!(ws_head.starts_with("HTTP/1.1 101 "), "{ws_head}");
+            ws_reader.get_mut().write_all(b"ping").unwrap();
+            ws_reader.get_mut().flush().unwrap();
+            let mut pong = [0u8; 4];
+            ws_reader.read_exact(&mut pong).unwrap();
+            assert_eq!(&pong, b"pong");
         }
-        assert!(ws_head.starts_with("HTTP/1.1 101 "), "{ws_head}");
-        ws_reader.get_mut().write_all(b"ping").unwrap();
-        ws_reader.get_mut().flush().unwrap();
-        let mut pong = [0u8; 4];
-        ws_reader.read_exact(&mut pong).unwrap();
-        assert_eq!(&pong, b"pong");
 
-        drop(bridge);
+        drop(script_bridge);
+        drop(main_bridge);
         stop.store(true, Ordering::Release);
         server.join().unwrap();
     }

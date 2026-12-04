@@ -6,6 +6,11 @@ import type {
   PlatformCapabilitiesResource,
   SessionErrorHistoryResource,
 } from "../api/apiTypes";
+import {
+  getBridgedDesktopOrigin,
+  resetBridgedDesktopOriginForTests,
+} from "../api/apiRuntimeTarget";
+import { toBase64UrlNoPad } from "../realtime/RealtimeClient";
 import { useKernel } from "../KernelContext";
 import {
   KernelProvider,
@@ -123,6 +128,7 @@ async function settleAsyncEffects(rounds = 3): Promise<void> {
 
 describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
   afterEach(() => {
+    resetBridgedDesktopOriginForTests();
     shellProbeState.capturedKernel = null;
     sessionErrorStore.resetForTests();
     remoteBackends.resetForTests();
@@ -965,6 +971,181 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
           url: "https://hpc.example.org/backend_close/v2/sessions/remote-close-1",
         },
       ]);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("attaches local_window_bridge_capability on REST and WS only for the local bridged origin and never for a second remote backend on localhost", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const bridgeOrigin = "http://127.0.0.1:41234";
+    const remoteOrigin = "http://localhost:9999";
+    const bridgeToken = "bridge-secret-token-778899";
+
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: {
+        hash: "",
+        host: "127.0.0.1:41234",
+        hostname: "127.0.0.1",
+        href: `${bridgeOrigin}/workspace`,
+        origin: bridgeOrigin,
+        pathname: "/workspace",
+        port: "41234",
+        protocol: "http:",
+        search: "",
+      },
+    });
+
+    const tauriInvokeSpy = vi.fn(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (
+          command === "local_window_bridge_capability" &&
+          args?.targetApiBase === bridgeOrigin
+        ) {
+          return bridgeToken;
+        }
+        return null;
+      },
+    );
+    Object.defineProperty(globalThis.window, "__TAURI__", {
+      configurable: true,
+      writable: true,
+      value: { core: { invoke: tauriInvokeSpy } },
+    });
+
+    const observedSockets: Array<{
+      readonly url: string;
+      readonly protocols: string | string[] | undefined;
+    }> = [];
+    class SpyWebSocket {
+      readonly close = vi.fn();
+      addEventListener() {}
+      removeEventListener() {}
+      constructor(url: string, protocols?: string | string[]) {
+        observedSockets.push({ url, protocols });
+      }
+    }
+    vi.stubGlobal("WebSocket", SpyWebSocket);
+
+    const restCalls: Array<{
+      readonly url: string;
+      readonly authorization: string | null;
+      readonly credentials: RequestCredentials | undefined;
+    }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      restCalls.push({
+        url,
+        authorization: headers.get("authorization"),
+        credentials: init?.credentials,
+      });
+      if (url === `${bridgeOrigin}/v2/sessions`) {
+        return jsonResponse({
+          sessions: [
+            {
+              current: true,
+              name: "Local Bridged",
+              session_epoch: "local-1",
+              session_id: "local-s1",
+              status: "idle",
+            },
+          ],
+        });
+      }
+      if (url === `${bridgeOrigin}/v2/sessions/current/status`) {
+        return jsonResponse(makeLiveStatus("local-s1", "local-1"));
+      }
+      if (url === `${remoteOrigin}/v2/sessions`) {
+        return jsonResponse({
+          sessions: [
+            {
+              current: true,
+              name: "Second Localhost Backend",
+              session_epoch: "remote-1",
+              session_id: "remote-s1",
+              status: "idle",
+            },
+          ],
+        });
+      }
+      if (url === `${remoteOrigin}/v2/sessions/remote-s1/status`) {
+        return jsonResponse(makeLiveStatus("remote-s1", "remote-1"));
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const remoteConnection: RemoteBackendConnection = {
+      id: "remote-localhost-second",
+      kind: "direct",
+      label: "Second Localhost",
+      baseUrl: remoteOrigin,
+      useCredentials: true,
+      activeSessionId: "remote-s1",
+    };
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      // 1. Mount local bridged workspace kernel and confirm REST + WS both carry the exact-origin bridge token.
+      await act(async () => {
+        root.render(
+          <KernelProvider>
+            <div data-testid="local-child" />
+          </KernelProvider>,
+        );
+      });
+      await settleAsyncEffects(5);
+
+      const localRestCalls = restCalls.filter((call) => call.url.startsWith(bridgeOrigin));
+      expect(localRestCalls.length).toBeGreaterThanOrEqual(2);
+      for (const call of localRestCalls) {
+        expect(call.authorization).toBe(`Bearer ${bridgeToken}`);
+      }
+      expect(tauriInvokeSpy).toHaveBeenCalledTimes(1);
+      expect(tauriInvokeSpy).toHaveBeenCalledWith("local_window_bridge_capability", {
+        targetApiBase: bridgeOrigin,
+      });
+      expect(getBridgedDesktopOrigin()).toBe(bridgeOrigin);
+
+      const localWs = observedSockets.find((ws) =>
+        ws.url.startsWith("ws://127.0.0.1:41234/v2/sessions/local-s1/events/ws"),
+      );
+      expect(localWs).toBeDefined();
+      expect(localWs?.protocols).toEqual([
+        "fullmag.live.v1",
+        `fullmag.auth.b64.${toBase64UrlNoPad(bridgeToken)}`,
+      ]);
+
+      // 2. Mount second remote backend on http://localhost:9999 with credentials: "include".
+      tauriInvokeSpy.mockClear();
+      await act(async () => {
+        root.render(<RemoteBackendWorkspaceHost connection={remoteConnection} />);
+      });
+      await settleAsyncEffects(5);
+
+      // Remote host NEVER calls local_window_bridge_capability.
+      expect(tauriInvokeSpy).not.toHaveBeenCalled();
+
+      // Every REST call to localhost:9999 sends ZERO local bridge capability.
+      const remoteRestCalls = restCalls.filter((call) => call.url.startsWith(remoteOrigin));
+      expect(remoteRestCalls.length).toBeGreaterThanOrEqual(2);
+      for (const call of remoteRestCalls) {
+        expect(call.authorization).toBeNull();
+        expect(call.credentials).toBe("include");
+      }
+
+      // WebSocket to localhost:9999 sends ONLY fullmag.live.v1 (ZERO bridge auth subprotocol).
+      const remoteWs = observedSockets.find((ws) =>
+        ws.url.startsWith("ws://localhost:9999/v2/sessions/remote-s1/events/ws"),
+      );
+      expect(remoteWs).toBeDefined();
+      expect(remoteWs?.protocols).toBe("fullmag.live.v1");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

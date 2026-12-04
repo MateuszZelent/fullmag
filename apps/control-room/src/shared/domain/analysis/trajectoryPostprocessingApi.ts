@@ -17,7 +17,12 @@ import {
   ANALYSIS_SIDECAR_PERSISTENCE_PATH,
   WORKSPACE_BROWSE_PATH,
 } from "@/kernel/api/apiPaths";
-import { resolveControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
+import {
+  createAuthenticatedApiFetch,
+  resolveControlRoomApiBase,
+  resolveLocalWindowBridgeCapability,
+  sameControlRoomApiOrigin,
+} from "@/kernel/api/apiRuntimeTarget";
 import type {
   AnalysisResultDatasetCatalogResource,
   AnalysisResultDatasetManifestResource,
@@ -427,6 +432,10 @@ export interface TrajectoryApiTransport {
 export interface ControlRoomApiTargetLike {
   getBaseUrl(): string;
   getExpectedApiInstance(): string | null;
+  getAuthToken?(): string | null;
+  getCredentialsMode?(): RequestCredentials | undefined;
+  isLocalBridgeCapabilityAllowed?(): boolean;
+  resolveAuthToken?(): Promise<string | null>;
 }
 
 export interface TrajectoryPostprocessingClientOptions {
@@ -572,15 +581,59 @@ function createOpenApiTrajectoryTransport(
     options.api?.getBaseUrl() ??
     resolveControlRoomApiBase()
   ).replace(/\/+$/, "");
-  const expectedApiInstance = options.api?.getExpectedApiInstance() ?? null;
+  const hasExplicitRemoteOverride =
+    Boolean(options.baseUrl) &&
+    (!options.api || !sameControlRoomApiOrigin(baseUrl, options.api.getBaseUrl()));
+  const expectedApiInstance = hasExplicitRemoteOverride
+    ? null
+    : (options.api?.getExpectedApiInstance() ?? null);
   const headers: Record<string, string> = {};
   if (expectedApiInstance) {
     headers[API_INSTANCE_HEADER] = expectedApiInstance;
   }
 
+  const credentialsMode = options.api?.getCredentialsMode?.();
+  const explicitApiAuthToken =
+    !hasExplicitRemoteOverride ? (options.api?.getAuthToken?.() ?? null) : null;
+
+  const resolveAuthToken = async (): Promise<string | null> => {
+    if (options.api && !hasExplicitRemoteOverride) {
+      if (typeof options.api.resolveAuthToken === "function") {
+        return options.api.resolveAuthToken();
+      }
+      if (explicitApiAuthToken) {
+        return explicitApiAuthToken;
+      }
+      if (
+        typeof options.api.isLocalBridgeCapabilityAllowed === "function" &&
+        !options.api.isLocalBridgeCapabilityAllowed()
+      ) {
+        return null;
+      }
+      return sameControlRoomApiOrigin(baseUrl, resolveControlRoomApiBase())
+        ? resolveLocalWindowBridgeCapability(baseUrl)
+        : null;
+    }
+    if (
+      !options.baseUrl ||
+      sameControlRoomApiOrigin(baseUrl, resolveControlRoomApiBase())
+    ) {
+      return resolveLocalWindowBridgeCapability(baseUrl);
+    }
+    return null;
+  };
+
+  const authenticatedFetch = createAuthenticatedApiFetch({
+    baseUrl,
+    credentialsMode: hasExplicitRemoteOverride ? undefined : credentialsMode,
+    fetchImpl: options.fetchImpl as typeof globalThis.fetch | undefined,
+    resolveAuthToken,
+    requireExactOriginForResolvedToken: !explicitApiAuthToken,
+  });
+
   const transport: OpenApiV2Transport = createOpenApiV2Transport({
     baseUrl,
-    ...(options.fetchImpl ? { fetch: options.fetchImpl } : {}),
+    fetch: authenticatedFetch as NonNullable<OpenApiV2TransportOptions>["fetch"],
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
   });
 

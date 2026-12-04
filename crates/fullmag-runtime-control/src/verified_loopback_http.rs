@@ -14,8 +14,11 @@
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const CANCELLABLE_IO_SLICE: Duration = Duration::from_millis(250);
 
 pub const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
 pub const DEFAULT_MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -641,6 +644,171 @@ pub fn connect_loopback_tcp(host: &str, port: u16, timeout: Duration) -> Result<
         .unwrap_or_else(|| anyhow::anyhow!("no loopback address resolved for host '{host}'")))
 }
 
+/// Probe unauthenticated `GET /healthz` on loopback `127.0.0.1:<port>` and
+/// return `true` ONLY if it confirms `{"status":"ok","service":"fullmag-api"}`
+/// AND exact canonical nonzero `x-fullmag-api-instance == expected_instance_id`.
+/// Never adopts an arbitrary UUID returned by an unrelated listener on the port.
+pub fn probe_loopback_health_matches_instance(
+    port: u16,
+    expected_instance_id: &str,
+    timeout: Duration,
+) -> bool {
+    let expected = expected_instance_id.trim();
+    if port == 0 || !canonical_non_nil_uuid(expected) {
+        return false;
+    }
+    let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(&mut stream);
+    let Ok(resp) = read_http_response_from_reader(&mut reader, "GET", MAX_HEALTH_BODY_BYTES) else {
+        return false;
+    };
+    if resp.status_code != 200 {
+        return false;
+    }
+    let Ok(health_doc) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+        return false;
+    };
+    if health_doc.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+        || health_doc
+            .get("service")
+            .and_then(serde_json::Value::as_str)
+            != Some("fullmag-api")
+    {
+        return false;
+    }
+    let Ok(Some(observed)) = optional_single_header(&resp.headers, "x-fullmag-api-instance") else {
+        return false;
+    };
+    canonical_non_nil_uuid(observed) && observed == expected
+}
+
+/// Wrapper around `&mut BufReader<TcpStream>` that reads in short slices so a
+/// stalled loopback response can be cancelled promptly when `stop` becomes true
+/// while enforcing a renewable per-chunk idle timeout.
+struct CancellableLoopbackReader<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    stop: &'a AtomicBool,
+    idle_timeout: Duration,
+    last_progress: Instant,
+}
+
+impl<'a> CancellableLoopbackReader<'a> {
+    fn new(
+        reader: &'a mut BufReader<TcpStream>,
+        stop: &'a AtomicBool,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            reader,
+            stop,
+            idle_timeout,
+            last_progress: Instant::now(),
+        }
+    }
+}
+
+impl Read for CancellableLoopbackReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "loopback bridge request cancelled during shutdown",
+                ));
+            }
+            if !self.reader.buffer().is_empty() {
+                let n = self.reader.read(buf)?;
+                if n > 0 {
+                    self.last_progress = Instant::now();
+                }
+                return Ok(n);
+            }
+            let elapsed = self.last_progress.elapsed();
+            if elapsed >= self.idle_timeout {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "loopback API response timed out",
+                ));
+            }
+            let remaining = self.idle_timeout.saturating_sub(elapsed);
+            let slice = remaining
+                .min(CANCELLABLE_IO_SLICE)
+                .max(Duration::from_millis(10));
+            let _ = self.reader.get_mut().set_read_timeout(Some(slice));
+            match self.reader.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.last_progress = Instant::now();
+                    }
+                    return Ok(n);
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl BufRead for CancellableLoopbackReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "loopback bridge request cancelled during shutdown",
+                ));
+            }
+            if !self.reader.buffer().is_empty() {
+                return self.reader.fill_buf();
+            }
+            let elapsed = self.last_progress.elapsed();
+            if elapsed >= self.idle_timeout {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "loopback API response timed out",
+                ));
+            }
+            let remaining = self.idle_timeout.saturating_sub(elapsed);
+            let slice = remaining
+                .min(CANCELLABLE_IO_SLICE)
+                .max(Duration::from_millis(10));
+            let _ = self.reader.get_mut().set_read_timeout(Some(slice));
+            match self.reader.fill_buf() {
+                Ok(bytes) => {
+                    if !bytes.is_empty() {
+                        self.last_progress = Instant::now();
+                    }
+                    // Safety: reborrow via early return once buffer is populated (or EOF).
+                    return self.reader.fill_buf();
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.reader.consume(amt);
+    }
+}
+
 /// Connect directly to loopback `(host, port)` and verify `GET /healthz` on a
 /// keep-alive HTTP/1.1 connection confirms `fullmag-api` AND exact
 /// `x-fullmag-api-instance == expected_instance_id`. Returns the still-open
@@ -1050,6 +1218,37 @@ impl VerifiedLoopbackHttpClient {
     where
         F: FnOnce(u16, &[(String, String)], Option<u64>, &mut dyn Read) -> Result<()>,
     {
+        self.send_streaming_with_redirect_policy_cancellable(
+            method,
+            url,
+            extra_headers,
+            body,
+            bearer_token,
+            expected_instance_id,
+            timeout,
+            allow_safe_relative_redirects,
+            None,
+            on_response,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_streaming_with_redirect_policy_cancellable<F>(
+        &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        bearer_token: &str,
+        expected_instance_id: &str,
+        timeout: Duration,
+        allow_safe_relative_redirects: bool,
+        stop: Option<&AtomicBool>,
+        on_response: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(u16, &[(String, String)], Option<u64>, &mut dyn Read) -> Result<()>,
+    {
         let prepared = prepare_loopback_request(
             method,
             url,
@@ -1061,6 +1260,9 @@ impl VerifiedLoopbackHttpClient {
         let safe_retry = is_safe_retryable_method(&prepared.method);
 
         for attempt in 0..2 {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                bail!("loopback API request cancelled during shutdown");
+            }
             let (mut conn, was_reused) = if attempt == 0 {
                 if let Some(idle) =
                     self.checkout_idle(&prepared.host, prepared.port, &prepared.expected_instance)
@@ -1116,8 +1318,15 @@ impl VerifiedLoopbackHttpClient {
                 return Err(err).context("failed to write authenticated loopback API request");
             }
 
-            let head = match read_http_response_head_from_reader(&mut conn.reader, &prepared.method)
-            {
+            let head_result = if let Some(stop_flag) = stop {
+                let mut cancellable =
+                    CancellableLoopbackReader::new(&mut conn.reader, stop_flag, timeout);
+                read_http_response_head_from_reader(&mut cancellable, &prepared.method)
+            } else {
+                read_http_response_head_from_reader(&mut conn.reader, &prepared.method)
+            };
+
+            let head = match head_result {
                 Ok(head) => head,
                 Err(err) => {
                     // Retry a reused keep-alive socket ONLY for safe read methods
@@ -1163,22 +1372,49 @@ impl VerifiedLoopbackHttpClient {
                     !head.will_close
                 }
                 HttpBodyFraming::ContentLength(content_len) => {
-                    let mut limited = (&mut conn.reader).take(content_len);
-                    on_response(
-                        head.status_code,
-                        &head.headers,
-                        Some(content_len),
-                        &mut limited,
-                    )?;
-                    !head.will_close && limited.limit() == 0
+                    if let Some(stop_flag) = stop {
+                        let cancellable =
+                            CancellableLoopbackReader::new(&mut conn.reader, stop_flag, timeout);
+                        let mut limited = cancellable.take(content_len);
+                        on_response(
+                            head.status_code,
+                            &head.headers,
+                            Some(content_len),
+                            &mut limited,
+                        )?;
+                        !head.will_close && limited.limit() == 0
+                    } else {
+                        let mut limited = (&mut conn.reader).take(content_len);
+                        on_response(
+                            head.status_code,
+                            &head.headers,
+                            Some(content_len),
+                            &mut limited,
+                        )?;
+                        !head.will_close && limited.limit() == 0
+                    }
                 }
                 HttpBodyFraming::Chunked => {
-                    let mut chunked = ChunkedBodyReader::new(&mut conn.reader);
-                    on_response(head.status_code, &head.headers, None, &mut chunked)?;
-                    !head.will_close && chunked.finished_cleanly()
+                    if let Some(stop_flag) = stop {
+                        let mut cancellable =
+                            CancellableLoopbackReader::new(&mut conn.reader, stop_flag, timeout);
+                        let mut chunked = ChunkedBodyReader::new(&mut cancellable);
+                        on_response(head.status_code, &head.headers, None, &mut chunked)?;
+                        !head.will_close && chunked.finished_cleanly()
+                    } else {
+                        let mut chunked = ChunkedBodyReader::new(&mut conn.reader);
+                        on_response(head.status_code, &head.headers, None, &mut chunked)?;
+                        !head.will_close && chunked.finished_cleanly()
+                    }
                 }
                 HttpBodyFraming::CloseDelimited => {
-                    on_response(head.status_code, &head.headers, None, &mut conn.reader)?;
+                    if let Some(stop_flag) = stop {
+                        let mut cancellable =
+                            CancellableLoopbackReader::new(&mut conn.reader, stop_flag, timeout);
+                        on_response(head.status_code, &head.headers, None, &mut cancellable)?;
+                    } else {
+                        on_response(head.status_code, &head.headers, None, &mut conn.reader)?;
+                    }
                     false
                 }
             };

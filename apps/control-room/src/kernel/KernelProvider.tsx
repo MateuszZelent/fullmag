@@ -130,6 +130,7 @@ installPerformanceMeasureGuard();
 
 export interface KernelConnectionConfig {
   readonly allowLocalAuthoringPin?: boolean;
+  readonly allowLocalBridgeCapability?: boolean;
   readonly authToken?: string | null;
   readonly baseUrl?: string;
   readonly credentialsMode?: RequestCredentials;
@@ -166,6 +167,7 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   const isExplicitRemote = Boolean(connection?.baseUrl);
   const api = new ControlRoomApi({
     allowLocalAuthoringPin: connection?.allowLocalAuthoringPin ?? !isExplicitRemote,
+    allowLocalBridgeCapability: connection?.allowLocalBridgeCapability ?? !isExplicitRemote,
     authToken: connection?.authToken ?? null,
     baseUrl: connection?.baseUrl ?? resolveControlRoomApiBase(),
     binaryDecodeScheduler,
@@ -510,8 +512,18 @@ function RealtimeConnector({ kernel, sessionIdentity }: { kernel: KernelApi; ses
       return;
     }
 
+    const canResolveLocalBridgeToken =
+      !kernel.api.getAuthToken() &&
+      typeof kernel.api.isLocalBridgeCapabilityAllowed === "function" &&
+      kernel.api.isLocalBridgeCapabilityAllowed() &&
+      typeof kernel.api.resolveAuthToken === "function" &&
+      wsUrlMatchesApiOrigin(url, kernel.api.getBaseUrl());
+
     const client = new RealtimeClient({
       authToken: kernel.api.getAuthToken(),
+      resolveAuthToken: canResolveLocalBridgeToken
+        ? () => kernel.api.resolveAuthToken()
+        : undefined,
       beforeConnect: kernel.api.getExpectedApiInstance() ? async () => {
         try {
           await kernel.api.platform.health({ signal: AbortSignal.timeout(3000) });
@@ -544,6 +556,21 @@ function RealtimeConnector({ kernel, sessionIdentity }: { kernel: KernelApi; ses
   }, [kernel, sessionScopeKey, expectedRequestScopeEpoch, expectedSessionId]);
 
   return null;
+}
+
+function wsUrlMatchesApiOrigin(wsUrl: string, apiBaseUrl: string): boolean {
+  try {
+    const parsedWs = new URL(wsUrl);
+    const parsedApi = new URL(apiBaseUrl);
+    const expectedWsProtocol = parsedApi.protocol === "https:" ? "wss:" : "ws:";
+    return (
+      parsedWs.protocol === expectedWsProtocol &&
+      parsedWs.hostname.toLowerCase() === parsedApi.hostname.toLowerCase() &&
+      parsedWs.port === parsedApi.port
+    );
+  } catch {
+    return false;
+  }
 }
 
 function controlRoomRealtimeDisabledFromBrowser(): boolean {

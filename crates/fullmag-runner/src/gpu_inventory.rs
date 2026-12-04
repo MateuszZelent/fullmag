@@ -548,10 +548,15 @@ mod tests {
                 replace_owner_reservations: false,
             })
             .unwrap();
-        registry.mark_owner_release_pending(
-            GpuReservationOwnerKind::Session,
-            "session-retired-inventory",
-            None,
+        assert_eq!(
+            registry
+                .mark_owner_release_pending(
+                    GpuReservationOwnerKind::Session,
+                    "session-retired-inventory",
+                    None,
+                )
+                .unwrap(),
+            true
         );
 
         // Reopen from disk (simulating a separate scheduler / CLI / restarted API process).

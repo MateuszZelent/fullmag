@@ -4,8 +4,10 @@ import { useSyncExternalStore } from "react";
 
 import { ControlRoomApi, ControlRoomApiError } from "../api/ControlRoomApi";
 import {
+  awaitLocalBridgeProbe,
   normalizeControlRoomApiBase,
   parseRemoteBackendUrl,
+  subscribeBridgedDesktopOrigin,
 } from "../api/apiRuntimeTarget";
 import type { SessionListResource } from "../api/apiTypes";
 
@@ -129,6 +131,36 @@ function ensureHydrated(): void {
     snapshot = { ...snapshot, connections: stored };
   }
 }
+
+function pruneDisallowedBridgedConnections(): void {
+  if (snapshot.connections.length === 0) return;
+  const remaining = snapshot.connections.filter((conn) =>
+    parseRemoteBackendUrl(conn.baseUrl, {
+      hasAuthToken: Boolean(conn.authToken),
+      useCredentials: conn.useCredentials,
+    }).ok,
+  );
+  if (remaining.length === snapshot.connections.length) return;
+  writeSessionStorage(remaining);
+  const activeStillPresent =
+    snapshot.activeRemoteId !== null &&
+    remaining.some((conn) => conn.id === snapshot.activeRemoteId);
+  const nextActive = activeStillPresent
+    ? snapshot.activeRemoteId
+    : remaining[0]?.id ?? null;
+  const activeChanged = nextActive !== snapshot.activeRemoteId;
+  snapshot = {
+    ...snapshot,
+    connections: remaining,
+    activeRemoteId: nextActive,
+    activationGeneration: activeChanged
+      ? snapshot.activationGeneration + 1
+      : snapshot.activationGeneration,
+  };
+  emit();
+}
+
+subscribeBridgedDesktopOrigin(pruneDisallowedBridgedConnections);
 
 export function deriveRemoteBackendLabel(baseUrl: string, kind: RemoteBackendKind): string {
   const normalized = normalizeControlRoomApiBase(baseUrl) ?? baseUrl.trim();
@@ -309,7 +341,9 @@ export async function testRemoteBackendConnection(config: {
 }): Promise<RemoteBackendTestResult> {
   const startedAt = performance.now();
   const trimmedToken = config.authToken?.trim() || null;
+  const bridgedDesktopOrigin = await awaitLocalBridgeProbe();
   const parsedUrl = parseRemoteBackendUrl(config.baseUrl, {
+    bridgedDesktopOrigin,
     hasAuthToken: Boolean(trimmedToken),
     useCredentials: config.useCredentials,
   });
@@ -324,6 +358,7 @@ export async function testRemoteBackendConnection(config: {
 
   const api = new ControlRoomApi({
     allowLocalAuthoringPin: false,
+    allowLocalBridgeCapability: false,
     authToken: trimmedToken,
     baseUrl: normalized,
     credentialsMode: config.useCredentials ? "include" : undefined,

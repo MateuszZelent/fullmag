@@ -25,6 +25,52 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Default)]
 pub struct LocalComputeOperatorCapability(pub Option<String>);
 
+/// Rust-only managed registry mapping each bridged Tauri WebView window label
+/// (e.g. `"main"`, `"script-run-<id>"`) to its private `WindowBridgeSessionBootstrap`.
+/// Only the origin-bound `api_capability_token` is dispensed via
+/// `local_window_bridge_capability` when BOTH the calling window URL origin AND
+/// requested `target_api_base` origin match the registered bridge origin.
+#[derive(Debug, Default)]
+pub struct LocalWindowBridgeRegistry {
+    sessions: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap,
+        >,
+    >,
+}
+
+impl LocalWindowBridgeRegistry {
+    pub fn register(
+        &self,
+        window_label: impl Into<String>,
+        bootstrap: fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap,
+    ) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(window_label.into(), bootstrap);
+    }
+
+    pub fn remove(&self, window_label: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(window_label);
+    }
+
+    pub fn get(
+        &self,
+        window_label: &str,
+    ) -> Option<fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(window_label)
+            .cloned()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PickedTextFile {
     pub path: String,
@@ -922,6 +968,54 @@ pub fn local_compute_operator_capability(
     Ok(capability.0.clone())
 }
 
+fn resolve_local_window_bridge_capability(
+    bootstrap: Option<&fullmag_runtime_control::window_bridge::WindowBridgeSessionBootstrap>,
+    current_window_url: Option<&str>,
+    target_api_base: &str,
+) -> Result<Option<String>, String> {
+    let Some(bootstrap) = bootstrap else {
+        return Ok(None);
+    };
+    let expected_origin = normalized_api_origin(&bootstrap.origin)?;
+    let Some(current_url) = current_window_url else {
+        return Ok(None);
+    };
+    let Ok(window_origin) = normalized_api_origin(current_url) else {
+        return Ok(None);
+    };
+    if window_origin != expected_origin {
+        return Ok(None);
+    }
+    let target_origin = normalized_api_origin(target_api_base)?;
+    if target_origin != expected_origin {
+        return Err(format!(
+            "local window bridge capability refused for foreign API origin: {}",
+            target_api_base.trim()
+        ));
+    }
+    Ok(Some(bootstrap.api_capability_token.clone()))
+}
+
+/// Expose the origin-bound local window-bridge API/WS capability token ONLY to
+/// the owning bridged Tauri WebView window loaded from its exact bridge origin
+/// (`http://127.0.0.1:<port>`) and targeting that exact same `target_api_base`.
+/// Never stored in cookies or persisted to disk, and refused for any foreign
+/// origin/port (including another service on `127.0.0.1:<other_port>`).
+#[tauri::command]
+pub fn local_window_bridge_capability(
+    window: WebviewWindow,
+    bridge_registry: State<'_, LocalWindowBridgeRegistry>,
+    target_api_base: String,
+) -> Result<Option<String>, String> {
+    let bootstrap = bridge_registry.get(window.label());
+    let current_url = window.url().ok().map(|u| u.to_string());
+    resolve_local_window_bridge_capability(
+        bootstrap.as_ref(),
+        current_url.as_deref(),
+        &target_api_base,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1270,5 +1364,77 @@ mod tests {
         )
         .is_err());
         assert!(super::verify_local_sidecar_target_api_base(sidecar, Some("")).is_err());
+    }
+
+    #[test]
+    fn local_window_bridge_capability_enforces_exact_origin_and_window_binding() {
+        use fullmag_runtime_control::window_bridge::{
+            WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_SCHEMA,
+        };
+
+        let main_bootstrap = WindowBridgeSessionBootstrap {
+            schema: WINDOW_BRIDGE_BOOTSTRAP_SCHEMA.to_string(),
+            origin: "http://127.0.0.1:41234".to_string(),
+            static_cookie_name: "fullmag_window_static_41234".to_string(),
+            static_cookie_value:
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            api_capability_token:
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+        };
+        let registry = super::LocalWindowBridgeRegistry::default();
+        registry.register("main", main_bootstrap.clone());
+
+        // Unbridged window returns Ok(None).
+        assert_eq!(
+            super::resolve_local_window_bridge_capability(
+                registry.get("script-run-unregistered").as_ref(),
+                Some("http://127.0.0.1:41234/workspace/"),
+                "http://127.0.0.1:41234",
+            ),
+            Ok(None)
+        );
+
+        // Exact window origin + exact target API origin returns api_capability_token (never static cookie).
+        assert_eq!(
+            super::resolve_local_window_bridge_capability(
+                registry.get("main").as_ref(),
+                Some("http://127.0.0.1:41234/workspace/?fullmag_api_instance=11111111-1111-4111-8111-111111111111"),
+                "http://127.0.0.1:41234/",
+            ),
+            Ok(Some(main_bootstrap.api_capability_token.clone()))
+        );
+
+        // Foreign port on same loopback host (127.0.0.1:9999) or localhost MUST be refused!
+        for foreign in [
+            "http://127.0.0.1:9999",
+            "http://localhost:41234",
+            "https://127.0.0.1:41234",
+            "https://remote.example.org/backend",
+            "",
+        ] {
+            assert!(
+                super::resolve_local_window_bridge_capability(
+                    registry.get("main").as_ref(),
+                    Some("http://127.0.0.1:41234/workspace/"),
+                    foreign,
+                )
+                .is_err(),
+                "foreign target {foreign} must be refused"
+            );
+        }
+
+        // Window navigated away from bridge origin receives Ok(None).
+        assert_eq!(
+            super::resolve_local_window_bridge_capability(
+                registry.get("main").as_ref(),
+                Some("https://evil.example/"),
+                "http://127.0.0.1:41234",
+            ),
+            Ok(None)
+        );
+
+        // Removal clears the window entry cleanly.
+        registry.remove("main");
+        assert!(registry.get("main").is_none());
     }
 }

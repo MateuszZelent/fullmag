@@ -475,6 +475,21 @@ fn trusted_expected_api_instance_id() -> Result<Option<String>> {
     Ok(env_instance.or(scope_instance))
 }
 
+/// Adopt a validated canonical nonzero `FULLMAG_API_INSTANCE_ID` supplied by a
+/// launching host (e.g. Tauri `script_run`), or generate a fresh UUID v4 when
+/// unset or malformed.
+fn resolve_spawned_api_instance_id_from_raw(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty() && restart_canonical_uuid(trimmed))
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn resolve_spawned_api_instance_id_from_env() -> String {
+    let raw = std::env::var("FULLMAG_API_INSTANCE_ID").ok();
+    resolve_spawned_api_instance_id_from_raw(raw.as_deref())
+}
+
 pub(crate) fn ensure_transport_security_for_auth(scheme: &str, host: &str) -> Result<()> {
     if api_auth_token_from_env().is_some()
         && !scheme.eq_ignore_ascii_case("https")
@@ -4074,7 +4089,7 @@ pub(crate) fn bootstrap_control_plane(
         let restart_origin = development_owner
             .as_ref()
             .map(|_| format!("http://localhost:{web_port}"));
-        let expected_instance_id = uuid::Uuid::new_v4().to_string();
+        let expected_instance_id = resolve_spawned_api_instance_id_from_env();
         let mut api_child = BootstrapProcessGuard::new(ChildProcess(spawn_fullmag_api(
             &root,
             &self_exe,
@@ -4514,7 +4529,7 @@ pub(crate) fn open_in_tauri(
     let bootstrap = ready
         .window_bridge
         .as_ref()
-        .map(LocalAuthorizedWindowBridge::session_cookie);
+        .map(LocalAuthorizedWindowBridge::session_bootstrap);
     spawn_tauri_child_with_bootstrap(&ui_exe, env, bootstrap)
 }
 
@@ -4567,7 +4582,7 @@ pub(crate) fn spawn_control_room(
         api_auth_token_from_env().is_some(),
         ui_plan,
     )?;
-    let ready =
+    let mut ready =
         bootstrap_control_plane(session_id, dev_mode, requested_port, Some(live_workspace))?;
     match ui_plan {
         UiPlan::Browser | UiPlan::None => {
@@ -4579,8 +4594,11 @@ pub(crate) fn spawn_control_room(
             }
             open_in_browser(&ready)
         }
-        // The launching host opens its own window for this API.
-        UiPlan::DesktopHost => {}
+        // The launching host opens its own authenticated window bridge for this API;
+        // drop any unused CLI-owned bridge so no orphaned loopback listener remains.
+        UiPlan::DesktopHost => {
+            drop(ready.window_bridge.take());
+        }
         UiPlan::DesktopSelf => {
             let root = repo_root();
             let opened =
@@ -8836,8 +8854,8 @@ mod verified_loopback_and_window_bridge_tests {
         }
 
         // Verify Tauri env points to the bridge with FULLMAG_WINDOW_BRIDGE_BOOTSTRAP_STDIN=1
-        // and ZERO Bearer or cookie secrets anywhere in env!
-        let expected_bootstrap = bridge.session_cookie();
+        // and ZERO Bearer, static cookie, or capability secrets anywhere in env!
+        let expected_bootstrap = bridge.session_bootstrap();
         let bridge_port = bridge.port();
         let ready = ControlPlaneReady {
             api_port: port,
@@ -8857,8 +8875,12 @@ mod verified_loopback_and_window_bridge_tests {
                 "Tauri env {k} must NEVER contain Bearer secret: {v}"
             );
             assert!(
-                !v.contains(&expected_bootstrap.cookie_value),
-                "Tauri env {k} must NEVER contain window bridge cookie secret: {v}"
+                !v.contains(&expected_bootstrap.static_cookie_value),
+                "Tauri env {k} must NEVER contain window bridge static cookie secret: {v}"
+            );
+            assert!(
+                !v.contains(&expected_bootstrap.api_capability_token),
+                "Tauri env {k} must NEVER contain window bridge API capability secret: {v}"
             );
         }
         let ui_url = tauri_env
@@ -8912,11 +8934,13 @@ mod verified_loopback_and_window_bridge_tests {
                 .validate_for_url(&ui_url)
                 .expect("parsed stdin bootstrap must match FULLMAG_UI_URL origin");
 
-            // Presenting that private pre-seeded cookie grants 200 OK to /workspace/ and /v2/sessions!
-            let cookie_header = parsed.to_cookie_header_value();
+            // Presenting static cookie alone grants 200 OK ONLY to /workspace/ and 403 to /v2/sessions;
+            // /v2/sessions requires Authorization: Bearer <api_capability_token>!
+            let static_cookie_header = parsed.to_static_cookie_header_value();
+            let api_bearer_header = parsed.to_bearer_header_value();
             assert_eq!(
                 http.get(&ui_url)
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, &static_cookie_header)
                     .send()
                     .unwrap()
                     .status()
@@ -8925,7 +8949,16 @@ mod verified_loopback_and_window_bridge_tests {
             );
             assert_eq!(
                 http.get(format!("http://127.0.0.1:{bridge_port}/v2/sessions"))
-                    .header(reqwest::header::COOKIE, &cookie_header)
+                    .header(reqwest::header::COOKIE, &static_cookie_header)
+                    .send()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            assert_eq!(
+                http.get(format!("http://127.0.0.1:{bridge_port}/v2/sessions"))
+                    .header(reqwest::header::AUTHORIZATION, &api_bearer_header)
                     .send()
                     .unwrap()
                     .status()
@@ -8933,6 +8966,18 @@ mod verified_loopback_and_window_bridge_tests {
                 200
             );
         }
+
+        assert_eq!(
+            resolve_spawned_api_instance_id_from_raw(Some(valid_uuid)),
+            valid_uuid,
+            "launcher-supplied canonical UUID must be adopted when spawning fullmag-api"
+        );
+        let fallback_nil =
+            resolve_spawned_api_instance_id_from_raw(Some("00000000-0000-0000-0000-000000000000"));
+        assert!(restart_canonical_uuid(&fallback_nil));
+        assert_ne!(fallback_nil, "00000000-0000-0000-0000-000000000000");
+        let fallback_bad = resolve_spawned_api_instance_id_from_raw(Some("not-a-uuid"));
+        assert!(restart_canonical_uuid(&fallback_bad));
 
         // Verify packaged Bearer mode refuses `--ui browser` and `UiPlan::None` fail-closed!
         assert!(ensure_ui_plan_allowed_for_packaged_bearer(

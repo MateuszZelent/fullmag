@@ -65955,6 +65955,7 @@ async fn imported_fms_sync_then_material_patch_get_script_matches_fms_export_and
             unpatched_scene_drift: false,
             dependency_fingerprints: std::collections::BTreeMap::new(),
             generated_canonical: false,
+            generated_scene_sha256: None,
         });
     }
 
@@ -66003,6 +66004,1057 @@ async fn imported_fms_sync_then_material_patch_get_script_matches_fms_export_and
         get_manual_script["scene_revision"].as_u64(),
         Some(post_patch_rev),
         "manually-applied user script must report its actual applied scene_revision"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn delete_replace_and_import_preserve_session_when_both_gpu_release_and_durable_marker_fail() {
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRegistry};
+
+    const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+
+    let fake_device = GpuInventoryDevice {
+        uuid: GPU_A.to_string(),
+        host_index: 0,
+        cuda_ordinal: Some(0),
+        name: "Synthetic RTX A".to_string(),
+        pci_bus_id: "0000:01:00.0".to_string(),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 1.0,
+        utilization_memory_percent: 2.0,
+        temperature_c: Some(40.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let ledger_path = tempdir.path().join("gpu-reservations.v1.json");
+    let workspace_dir = tempdir.path().join("workspace");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir;
+        state_mut.current_command_journal_store_root = Some(tempdir.path().join("session-store"));
+        state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    }
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![fake_device]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Double Failure Session 1",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_s1.status(), StatusCode::CREATED);
+    let s1 = body_json(create_s1).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reserve_s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s1}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reserve_s1.status(), StatusCode::OK);
+
+    // 1. Fail BOTH release_by_owner AND durable pending marker persistence on DELETE:
+    //    DELETE MUST return 500 AND preserve `s1` in `live_sessions` (zero lost state!).
+    state.gpu_reservations.fail_next_release_for_test();
+    state.gpu_reservations.fail_next_pending_write_for_test();
+    let double_fail_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(double_fail_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let preserved_ctx = state
+        .get_live_session(&s1)
+        .expect("session MUST remain registered in live_sessions when durable marker write fails");
+    assert!(
+        preserved_ctx.current_live_state.read().await.is_some(),
+        "session live state MUST NOT be cleared when both release and durable marker fail"
+    );
+    let status_still_alive = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{s1}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_still_alive.status(), StatusCode::OK);
+
+    // 2. Fail BOTH release_by_owner AND durable pending marker persistence on replace:
+    //    POST /v2/sessions (replace_session_id = s1, device = cpu) MUST return 500 AND
+    //    preserve `s1` untouched in `live_sessions`!
+    state.gpu_reservations.fail_next_release_for_test();
+    state.gpu_reservations.fail_next_pending_write_for_test();
+    let double_fail_replace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Replacement CPU Session",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": s1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        double_fail_replace.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        state.get_live_session(&s1).is_some(),
+        "replaced session MUST remain registered in live_sessions when durable marker write fails"
+    );
+    assert!(
+        state
+            .get_live_session(&s1)
+            .unwrap()
+            .current_live_state
+            .read()
+            .await
+            .is_some()
+    );
+
+    // 2b. Fail BOTH release_by_owner AND durable pending marker persistence on `.fms` import
+    //     targeting `s1` with a different archived session ID (`rekeying_to_new_id`):
+    //     import MUST return 500 AND preserve `s1` untouched in `live_sessions`!
+    let seed_for_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Import Seed Session",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_for_import.status(), StatusCode::CREATED);
+    let seed_import_id = body_json(seed_for_import).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seed_script = tempdir.path().join("seed_for_import.py");
+    std::fs::write(
+        &seed_script,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"seed_for_import\")\n",
+            "study.engine(\"fem\")\n",
+            "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+            "body.Ms = 710e3\n",
+            "body.Aex = 13e-12\n",
+            "body.alpha = 0.015\n",
+            "body.m = fm.texture.uniform(1, 0, 0)\n",
+            "study.run(1e-12)\n",
+        ),
+    )
+    .unwrap();
+    {
+        let seed_ctx = state.get_live_session(&seed_import_id).unwrap();
+        let mut scene = sample_scene_document();
+        scene.scene.id = seed_import_id.clone();
+        let mut guard = seed_ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = seed_script.display().to_string();
+        snap.scene_document = Some(scene);
+    }
+    let exported_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{seed_import_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exported_seed.status(), StatusCode::OK);
+    let seed_import_fms_b64 = body_json(exported_seed).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_seed_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{seed_import_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_seed_import.status(), StatusCode::NO_CONTENT);
+
+    state.gpu_reservations.fail_next_release_for_test();
+    state.gpu_reservations.fail_next_pending_write_for_test();
+    let double_fail_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{s1}/persistence/imports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_import_fms_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        double_fail_import.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        state.get_live_session(&s1).is_some(),
+        "session targeted by failed import MUST remain registered in live_sessions when durable marker write fails"
+    );
+    assert!(
+        state
+            .get_live_session(&s1)
+            .unwrap()
+            .current_live_state
+            .read()
+            .await
+            .is_some()
+    );
+    assert!(
+        state.get_live_session(&seed_import_id).is_none(),
+        "failed import must not register the incoming session"
+    );
+
+    // 3. Once ledger storage recovers, retrying DELETE /v2/sessions/{s1} succeeds cleanly
+    //    with 204, frees GPU_A, and lets Session 2 claim GPU_A immediately!
+    let retry_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_del.status(), StatusCode::NO_CONTENT);
+    assert!(state.get_live_session(&s1).is_none());
+    assert!(state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &s1)
+        .unwrap()
+        .is_empty());
+
+    let create_s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Recovery Session 2",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_s2.status(), StatusCode::CREATED);
+    let s2 = body_json(create_s2).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let claim_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{s2}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_a.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn imported_fms_sync_patch_editor_reopen_and_second_patch_commit_succeeds_without_409() {
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-imported-fms-reopen-patch-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let user_script = user_dir.join("seed_reopen.py");
+    fs::write(
+        &user_script,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"seed_reopen_patch\")\n",
+            "study.engine(\"fem\")\n",
+            "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+            "body.Ms = 710e3\n",
+            "body.Aex = 13e-12\n",
+            "body.alpha = 0.015\n",
+            "body.m = fm.texture.uniform(1, 0, 0)\n",
+            "study.run(1e-12)\n",
+        ),
+    )
+    .unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Seed, export `.fms`, delete seed, and import `.fms`.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Seed Reopen Patch",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let seed_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let material_id = {
+        let ctx = state.get_live_session(&seed_id).unwrap();
+        let mut scene = sample_scene_document();
+        scene.revision = 1;
+        scene.scene.id = seed_id.clone();
+        scene.scene.name = "Seed Reopen Patch".to_string();
+        let mat_id = scene.materials[0].id.clone();
+        scene.materials[0].properties.ms = Some(710e3);
+        scene.materials[0].properties.alpha = Some(0.015);
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+        mat_id
+    };
+    let seed_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{seed_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_export.status(), StatusCode::OK);
+    let seed_fms_b64 = body_json(seed_export).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{seed_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_seed.status(), StatusCode::NO_CONTENT);
+
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_fms_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let imported_id = body_json(import_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Call POST /model/syncs (rev N).
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let (rev_n, script_rev_after_sync) = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        let snap = guard.as_ref().unwrap();
+        (
+            snap.applied_script.as_ref().unwrap().scene_revision,
+            snap.script_revision,
+        )
+    };
+
+    // 3. PATCH material #1 (Ms = 975e3, alpha = 0.085 -> rev N+1).
+    let patch1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": { "Ms": 975000.0, "alpha": 0.085 }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch1.status(), StatusCode::OK);
+    let rev_n1 = rev_n + 1;
+
+    // 4. Simulate editor reopen: GET /model/script MUST refresh `snapshot.applied_script`,
+    //    bump `script_revision`, and emit thin WS Script invalidation (once, idempotently!).
+    let mut ws_rx = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        ctx.current_live_realtime_events.subscribe()
+    };
+    let get1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get1_resp.status(), StatusCode::OK);
+    let get1 = body_json(get1_resp).await;
+    let get1_source = get1["source"].as_str().unwrap().to_string();
+    let get1_sha = get1["source_sha256"].as_str().unwrap().to_string();
+    let get1_script_rev = get1["script_revision"].as_u64().unwrap();
+    assert_eq!(get1["scene_revision"].as_u64(), Some(rev_n1));
+    assert!(
+        get1_script_rev > script_rev_after_sync,
+        "GET refreshing stale generated script must bump script_revision"
+    );
+    assert!(
+        ws_rx.try_recv().is_ok(),
+        "GET refreshing stale generated script must emit thin WS Script invalidation"
+    );
+    {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        let applied = guard.as_ref().unwrap().applied_script.as_ref().unwrap();
+        assert_eq!(applied.scene_revision, rev_n1);
+        assert_eq!(applied.source_sha256, get1_sha);
+    }
+
+    // Second GET at the same rev N+1 must be idempotent (no script_revision bump, no WS spam).
+    let get1_repeat = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(get1_repeat["script_revision"].as_u64(), Some(get1_script_rev));
+    assert!(
+        ws_rx.try_recv().is_err(),
+        "repeat GET on already-refreshed generated script must not re-emit WS invalidation"
+    );
+
+    // 5. PATCH material #2 (Ms = 820e3, alpha = 0.045 -> rev N+2).
+    let patch2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": { "Ms": 820000.0, "alpha": 0.045 }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch2.status(), StatusCode::OK);
+    let rev_n2 = rev_n1 + 1;
+
+    let scope_hdr = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let session_state = state.with_live_session(ctx.clone());
+        let guard = ctx.current_live_state.read().await;
+        crate::current_live_publisher_scope_header(&session_state, guard.as_ref().unwrap())
+    };
+
+    // 6. Editor sends auto POST /model/script/patch (`commit: true`) using source & rev N+1
+    //    returned by GET /model/script -> MUST succeed with 200 OK (NEVER 409!).
+    let script_patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/script/patch"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    crate::router_v2::middleware::session_scope::HEADER_NAME,
+                    scope_hdr.as_str(),
+                )
+                .body(Body::from(
+                    serde_json::json!({
+                        "mode": "preview",
+                        "source": get1_source,
+                        "base_scene_revision": rev_n1,
+                        "target_scene_revision": rev_n2,
+                        "commit": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let patch_status = script_patch_resp.status();
+    let patch_body = body_json(script_patch_resp).await;
+    assert_eq!(
+        patch_status,
+        StatusCode::OK,
+        "second edit auto /model/script/patch commit after editor reopen MUST return 200 OK (not 409): {patch_body:#}"
+    );
+    assert_eq!(patch_body["committed"], true);
+    assert_eq!(patch_body["unpatched_scene_drift"], false);
+
+    // 7. Verify GET /model/script reflects material #2 AND matches exported `.fms` ZIP byte-for-byte!
+    let get2 = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let get2_source = get2["source"].as_str().unwrap().to_string();
+    assert_eq!(get2["scene_revision"].as_u64(), Some(rev_n2));
+    assert!(
+        get2_source.contains("820000") || get2_source.contains("820e3") || get2_source.contains("8.2e5") || get2_source.contains("8.2e+05"),
+        "committed script must contain material #2 Ms=820e3: {get2_source}"
+    );
+    assert!(
+        get2_source.contains("0.045"),
+        "committed script must contain material #2 alpha=0.045: {get2_source}"
+    );
+
+    let reexport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reexport_resp.status(), StatusCode::OK);
+    let reexported_bytes = base64::engine::general_purpose::STANDARD
+        .decode(body_json(reexport_resp).await["fms_base64"].as_str().unwrap())
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(reexported_bytes)).unwrap();
+    let mut main_py = Vec::new();
+    archive
+        .by_name("project/main.py")
+        .unwrap()
+        .read_to_end(&mut main_py)
+        .unwrap();
+    assert_eq!(
+        get2_source.as_bytes(),
+        main_py.as_slice(),
+        "GET /model/script and exported `.fms` project/main.py must match byte-for-byte after patch commit"
+    );
+
+    // 8. Undo via POST /model/script/restore back to rev N+1 (recorded during GET refresh):
+    //    subsequent GET /model/script MUST NOT see a stale generated_scene_sha256 or
+    //    spuriously bump script_revision / re-emit WS invalidation!
+    let expected_script_rev_before_undo = get2["script_revision"].as_u64().unwrap();
+    let restore_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/script/restore"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    crate::router_v2::middleware::session_scope::HEADER_NAME,
+                    scope_hdr,
+                )
+                .body(Body::from(
+                    serde_json::json!({
+                        "applied_source": get1_source,
+                        "applied_source_sha256": get1_sha,
+                        "target_scene_revision": rev_n1,
+                        "expected_scene_revision": rev_n2,
+                        "expected_script_revision": expected_script_rev_before_undo
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let restore_status = restore_resp.status();
+    let restore_body = body_json(restore_resp).await;
+    assert_eq!(
+        restore_status,
+        StatusCode::OK,
+        "Undo restore back to GET-refreshed rev N+1 must succeed: {restore_body:#}"
+    );
+    let post_undo_script_rev = restore_body["script_revision"].as_u64().unwrap();
+    let post_undo_scene_rev = restore_body["scene_revision"].as_u64().unwrap();
+    // Drain the restore WS invalidation event before verifying repeat GET emits zero extra WS events.
+    while ws_rx.try_recv().is_ok() {}
+    let get_after_undo = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        get_after_undo["script_revision"].as_u64(),
+        Some(post_undo_script_rev),
+        "GET /model/script after Undo restore must not spuriously re-render or bump script_revision"
+    );
+    assert_eq!(
+        get_after_undo["scene_revision"].as_u64(),
+        Some(post_undo_scene_rev)
+    );
+    assert_eq!(get_after_undo["source"].as_str(), Some(get1_source.as_str()));
+    assert!(
+        ws_rx.try_recv().is_err(),
+        "GET /model/script after Undo restore must not emit an extra WS invalidation"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn imported_fms_public_sync_with_overrides_then_material_patch_updates_get_script_and_fms_export() {
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-imported-fms-overrides-sync-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let user_script = user_dir.join("seed_overrides.py");
+    fs::write(
+        &user_script,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"seed_overrides\")\n",
+            "study.engine(\"fem\")\n",
+            "body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name=\"body\")\n",
+            "body.Ms = 710e3\n",
+            "body.Aex = 13e-12\n",
+            "body.alpha = 0.015\n",
+            "body.m = fm.texture.uniform(1, 0, 0)\n",
+            "study.run(1e-12)\n",
+        ),
+    )
+    .unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Seed Overrides Session",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let seed_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let material_id = {
+        let ctx = state.get_live_session(&seed_id).unwrap();
+        let mut scene = sample_scene_document();
+        scene.revision = 1;
+        scene.scene.id = seed_id.clone();
+        scene.scene.name = "Seed Overrides Archive".to_string();
+        let mat_id = scene.materials[0].id.clone();
+        scene.materials[0].properties.ms = Some(710e3);
+        scene.materials[0].properties.alpha = Some(0.015);
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+        mat_id
+    };
+    let seed_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{seed_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_export.status(), StatusCode::OK);
+    let seed_fms_b64 = body_json(seed_export).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{seed_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_seed.status(), StatusCode::NO_CONTENT);
+
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_fms_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let imported_id = body_json(import_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Call public POST /model/syncs WITH explicit `overrides` on the imported `.fms` generated script.
+    let sync_overrides_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "overrides": {} }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_overrides_resp.status(), StatusCode::OK);
+    {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        assert!(
+            ctx.last_synced_canonical_script.read().await.is_some(),
+            "POST /model/syncs with overrides MUST retain last_synced_canonical_script tracking"
+        );
+    }
+
+    // Edit material after Sync-with-overrides (Ms = 910e3, alpha = 0.065).
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": { "Ms": 910000.0, "alpha": 0.065 }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let edited_rev = {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        guard.as_ref().unwrap().scene_document.as_ref().unwrap().revision
+    };
+
+    // Export `.fms` FIRST (even before GET /model/script!) to verify export itself never
+    // packages stale on-disk rev-N `project/main.py` alongside rev-(N+1) `scene_document.json`!
+    let export_before_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_before_get.status(), StatusCode::OK);
+    let exported_bytes = base64::engine::general_purpose::STANDARD
+        .decode(body_json(export_before_get).await["fms_base64"].as_str().unwrap())
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(exported_bytes)).unwrap();
+    let mut main_py = Vec::new();
+    archive
+        .by_name("project/main.py")
+        .unwrap()
+        .read_to_end(&mut main_py)
+        .unwrap();
+    let main_py_str = String::from_utf8(main_py.clone()).unwrap();
+    assert!(
+        main_py_str.contains("910000") || main_py_str.contains("910e3") || main_py_str.contains("9.1e5") || main_py_str.contains("9.1e+05"),
+        "exported `.fms` project/main.py after Sync(overrides)+PATCH must reflect Ms=910e3: {main_py_str}"
+    );
+    assert!(
+        main_py_str.contains("0.065"),
+        "exported `.fms` project/main.py after Sync(overrides)+PATCH must reflect alpha=0.065: {main_py_str}"
+    );
+
+    // GET /model/script MUST also refresh and match exported `project/main.py` byte-for-byte!
+    let get_script = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{imported_id}/model/script"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let get_source = get_script["source"].as_str().unwrap();
+    assert_eq!(get_script["canonical"], true);
+    assert_eq!(get_script["scene_revision"].as_u64(), Some(edited_rev));
+    assert_eq!(
+        get_source.as_bytes(),
+        main_py.as_slice(),
+        "GET /model/script after Sync(overrides)+PATCH must match exported `.fms` project/main.py byte-for-byte"
     );
 
     let _ = fs::remove_dir_all(&root);

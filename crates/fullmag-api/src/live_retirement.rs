@@ -1271,16 +1271,24 @@ async fn finish_current_workspace_clear(
     retired_session_id: &str,
     realtime: &crate::CurrentLiveRealtimeState,
 ) -> Result<(), ApiError> {
-    if let Err(error) =
-        crate::reset_current_live_session_resources_for_session(state, Some(retired_session_id))
-            .await
-    {
-        tracing::warn!(
-            session_id = %retired_session_id,
-            error = %error.message,
-            "GPU reservation release during retirement failed and was queued for durable reconciliation"
-        );
+    match crate::release_or_persist_session_gpu_reservations(state, retired_session_id).await {
+        crate::SessionGpuReleaseOutcome::Released => {}
+        crate::SessionGpuReleaseOutcome::DurablyQueued { error } => {
+            tracing::warn!(
+                session_id = %retired_session_id,
+                error = %error.message,
+                "GPU reservation release during retirement failed; exact reservation IDs durably queued for reconciliation"
+            );
+        }
+        crate::SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+            tracing::error!(
+                session_id = %retired_session_id,
+                error = %error.message,
+                "GPU reservation release and durable pending-release write both failed during retirement; retaining best-effort in-process fallback without compromising durable archive"
+            );
+        }
     }
+    crate::clear_current_live_session_non_gpu_resources(state).await;
     crate::publish_current_live_realtime_batch_changed(state, realtime, false, 0).await
 }
 

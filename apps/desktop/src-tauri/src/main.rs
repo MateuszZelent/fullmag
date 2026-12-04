@@ -62,7 +62,7 @@ fn main() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || script_run::reconcile_at_startup(&handle, &workspace));
             }
-            let (url, sidecar, operator_capability, window_bridge_cookie) =
+            let (url, sidecar, operator_capability, window_bridge_bootstrap) =
                 if let Some(ref url) = external_url {
                     let bootstrap = read_external_window_bridge_bootstrap(url)
                         .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
@@ -80,7 +80,7 @@ fn main() {
                     let base = sidecar.base_url();
                     let ui_url = sidecar.ui_url();
                     let operator_capability = sidecar.local_compute_operator_capability();
-                    let bootstrap = sidecar.window_bridge_cookie();
+                    let bootstrap = sidecar.window_bridge_bootstrap();
                     app.manage(AppConfig {
                         api_base: base.clone(),
                         ui_url: ui_url.clone(),
@@ -91,9 +91,11 @@ fn main() {
             app.manage(commands::LocalComputeOperatorCapability(
                 operator_capability,
             ));
-            app.manage(script_save::LocalWindowBridgeSession(
-                window_bridge_cookie.clone(),
-            ));
+            let bridge_registry = commands::LocalWindowBridgeRegistry::default();
+            if let Some(ref bootstrap) = window_bridge_bootstrap {
+                bridge_registry.register("main", bootstrap.clone());
+            }
+            app.manage(bridge_registry);
 
             let parsed_url: url::Url = url.parse().map_err(|error| {
                 Box::<dyn std::error::Error>::from(std::io::Error::new(
@@ -102,7 +104,7 @@ fn main() {
                 ))
             })?;
 
-            if let Some(bootstrap) = window_bridge_cookie {
+            if let Some(bootstrap) = window_bridge_bootstrap {
                 bootstrap
                     .validate_for_url(parsed_url.as_str())
                     .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
@@ -117,11 +119,11 @@ fn main() {
                         .center()
                         .build()?;
                 let cookie_str = bootstrap
-                    .to_set_cookie_string()
+                    .to_static_set_cookie_string()
                     .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
                 let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
                     Box::<dyn std::error::Error>::from(format!(
-                        "failed to parse window bridge session cookie: {error}"
+                        "failed to parse window bridge static cookie: {error}"
                     ))
                 })?;
                 window.set_cookie(cookie)?;
@@ -162,6 +164,7 @@ fn main() {
             commands::reveal_in_file_manager,
             commands::get_app_config,
             commands::local_compute_operator_capability,
+            commands::local_window_bridge_capability,
             workspace_commands::workspace_list,
             workspace_commands::workspace_pin,
             workspace_commands::workspace_forget,

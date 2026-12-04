@@ -1003,6 +1003,27 @@ pub fn verify_api_identity_for_target(target: &ApiConnectionTarget) -> Result<St
     Ok(instance)
 }
 
+/// Returns `true` when an error from `verify_api_identity_for_target` represents
+/// a persistent authentication, identity, contract, or build-mismatch failure
+/// that should be surfaced directly to the user instead of being silently
+/// ignored while waiting for a child process to finish starting up.
+pub fn is_persistent_api_auth_or_identity_error(error: &anyhow::Error) -> bool {
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    lower.contains("returned http 401")
+        || lower.contains("returned http 403")
+        || lower.contains("differs from expected")
+        || lower.contains("refusing to transmit bearer token")
+        || lower.contains("contract version mismatch")
+        || lower.contains("source/contract mismatch")
+        || lower.contains("did not confirm fullmag-api identity")
+        || lower.contains("redirect is not allowed")
+        || lower.contains("build identity")
+        || lower.contains("git commit")
+        || lower.contains("source snapshot")
+        || lower.contains("missing x-fullmag-api-instance")
+        || lower.contains("invalid x-fullmag-api-instance")
+}
+
 pub(crate) fn verify_api_identity_for_authoring_target(
     target: &ApiConnectionTarget,
 ) -> Result<String> {

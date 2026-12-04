@@ -791,19 +791,19 @@ pub(crate) async fn sync_current_live_script_with_request(
         }
         let (script_binding_id, binding_revision) =
             snapshot.ensure_script_binding_identity(&workspace_root);
-        if req.overrides.is_none() {
-            if let (Some(doc), Some(scene_sha256)) =
-                (snapshot.scene_document.as_ref(), scene_sha256_after)
-            {
-                *state.last_synced_canonical_script.write().await = Some(SyncedCanonicalScript {
-                    path: final_target_path.clone(),
-                    scene_revision: doc.revision,
-                    scene_sha256,
-                    script_sha256,
-                });
-            } else {
-                *state.last_synced_canonical_script.write().await = None;
-            }
+        // Track the synced canonical script's `(path, scene_revision, scene_sha256,
+        // script_sha256)` for BOTH plain Sync AND Sync with explicit `overrides` so
+        // exports at the synced revision preserve the synced bytes while any later
+        // API scene edit is detected by both `GET /model/script` and `.fms` export.
+        if let (Some(doc), Some(scene_sha256)) =
+            (snapshot.scene_document.as_ref(), scene_sha256_after.as_ref())
+        {
+            *state.last_synced_canonical_script.write().await = Some(SyncedCanonicalScript {
+                path: final_target_path.clone(),
+                scene_revision: doc.revision,
+                scene_sha256: scene_sha256.clone(),
+                script_sha256,
+            });
         } else {
             *state.last_synced_canonical_script.write().await = None;
         }
@@ -826,6 +826,7 @@ pub(crate) async fn sync_current_live_script_with_request(
                     unpatched_scene_drift: false,
                     dependency_fingerprints: std::collections::BTreeMap::new(),
                     generated_canonical: true,
+                    generated_scene_sha256: scene_sha256_after.clone(),
                 };
                 snapshot.applied_script = Some(applied.clone());
                 if let Some(hist_scene) = snapshot.scene_document.clone() {
@@ -1220,16 +1221,22 @@ fn get_current_live_script_source_inner(
             let mut effective_canonical = origin != SCRIPT_ORIGIN_USER_FILE;
             let mut effective_scene_revision = scene_revision;
             let mut effective_unpatched_scene_drift = applied.unpatched_scene_drift;
+            let mut effective_script_revision = script_revision;
+            let mut effective_script_binding_id = script_binding_id;
+            let mut effective_binding_revision = binding_revision;
+            let mut refreshed_ws_notify: Option<(String, Option<String>, u64)> = None;
 
             // For Fullmag-generated canonical snapshots (`generated_canonical == true`)
             // backed by a synced canonical script (e.g. imported `.fms` after
-            // `POST /model/syncs` or a synced generated scratch script), never return
-            // stale revision-N Python after a subsequent API scene edit while `.fms`
-            // export renders revision N+1. Manually authored user-applied scripts
-            // (`generated_canonical == false`), `user_file` scripts, and unsynced
-            // `LazyScratch` starter scripts (`last_synced == None`, where the Code
-            // Editor relies on `applied.scene_revision` to detect `SCENE_AHEAD` drift)
-            // are preserved strictly untouched.
+            // `POST /model/syncs` or a synced generated scratch script), refresh
+            // `snapshot.applied_script` atomically when the scene advances past
+            // `applied` so `GET /model/script`, subsequent `/model/script/patch`
+            // commits, and `.fms` export all agree on the same revision & hash.
+            // Manually authored user-applied scripts (`generated_canonical == false`),
+            // `user_file` scripts, and unsynced `LazyScratch` starter scripts
+            // (`last_synced == None`, where the Code Editor relies on
+            // `applied.scene_revision` to detect `SCENE_AHEAD` drift) are preserved
+            // strictly untouched.
             if applied.generated_canonical && origin == SCRIPT_ORIGIN_GENERATED {
                 if let (Some(doc), Some(synced)) = (scene_document.as_ref(), last_synced.as_ref()) {
                     let current_scene_sha256 = canonical_scene_document_sha256(doc)?;
@@ -1238,10 +1245,15 @@ fn get_current_live_script_source_inner(
                         && synced.scene_revision == doc.revision
                         && synced.scene_sha256 == current_scene_sha256
                         && synced.script_sha256 == effective_source_sha256;
-                    let applied_is_stale = applied.scene_revision != doc.revision
-                        || applied.unpatched_scene_drift
-                        || !synced_matches_scene;
-                    if applied_is_stale {
+                    let applied_matches_scene = applied.scene_revision == doc.revision
+                        && !applied.unpatched_scene_drift
+                        && match applied.generated_scene_sha256.as_deref() {
+                            Some(sha) => sha == current_scene_sha256.as_str(),
+                            None => synced_matches_scene,
+                        };
+                    if !applied_matches_scene {
+                        let prev_applied_sha = effective_source_sha256.clone();
+                        let prev_disk_sha_at_apply = applied.disk_sha256_at_apply.clone();
                         match render_canonical_scene_source_text(
                             state.repo_root.clone(),
                             workspace_root.clone(),
@@ -1258,12 +1270,107 @@ fn get_current_live_script_source_inner(
                                     &cached_schema.schema,
                                     None,
                                 );
-                                effective_source_sha256 = sha256_hex(rendered_source.as_bytes());
-                                effective_source = rendered_source;
-                                effective_bindings = analysis.bindings;
-                                effective_canonical = true;
-                                effective_scene_revision = Some(doc.revision);
-                                effective_unpatched_scene_drift = false;
+                                let rendered_sha = sha256_hex(rendered_source.as_bytes());
+                                let rendered_bindings = analysis.bindings;
+
+                                // Commit refreshed `S2_applied` atomically ONLY if the
+                                // session, scene revision/hash, and prior generated
+                                // `applied_script` still match (never clobbering a
+                                // concurrent manual `/apply` or newer scene edit).
+                                let commit_outcome = {
+                                    let mut current = state.current_live_state.write().await;
+                                    let Some(snapshot) = current.as_mut() else {
+                                        return Err(ApiError::not_found(
+                                            "no active local live workspace",
+                                        ));
+                                    };
+                                    let current_scene_matches =
+                                        snapshot.session.session_id == session_id
+                                            && snapshot.scene_document.as_ref().is_some_and(
+                                                |live_doc| {
+                                                    live_doc.revision == doc.revision
+                                                        && canonical_scene_document_sha256(live_doc)
+                                                            .is_ok_and(|sha| {
+                                                                sha == current_scene_sha256
+                                                            })
+                                                },
+                                            );
+                                    let current_applied_matches =
+                                        snapshot.applied_script.as_ref().is_some_and(|curr| {
+                                            curr.generated_canonical
+                                                && curr.source_sha256 == prev_applied_sha
+                                        });
+                                    if current_scene_matches && current_applied_matches {
+                                        snapshot.script_revision =
+                                            snapshot.script_revision.saturating_add(1).max(1);
+                                        let next_script_rev = snapshot.script_revision;
+                                        let (cur_binding_id, cur_binding_rev) = snapshot
+                                            .ensure_script_binding_identity(&workspace_root);
+                                        let refreshed_applied = AppliedScriptSnapshot {
+                                            source: rendered_source.clone(),
+                                            source_sha256: rendered_sha.clone(),
+                                            disk_sha256_at_apply: prev_disk_sha_at_apply,
+                                            scene_revision: doc.revision,
+                                            bindings: rendered_bindings.clone(),
+                                            runtime_trace: Vec::new(),
+                                            unpatched_scene_drift: false,
+                                            dependency_fingerprints:
+                                                std::collections::BTreeMap::new(),
+                                            generated_canonical: true,
+                                            generated_scene_sha256: Some(
+                                                current_scene_sha256.clone(),
+                                            ),
+                                        };
+                                        snapshot.applied_script = Some(refreshed_applied.clone());
+                                        snapshot.record_scene_history(doc.clone());
+                                        snapshot.record_script_restore_snapshot(
+                                            PairedScriptRestoreSnapshot {
+                                                scene_revision: doc.revision,
+                                                script_revision: next_script_rev,
+                                                scene_document: doc.clone(),
+                                                applied_script: refreshed_applied,
+                                                script_binding_id: cur_binding_id.clone(),
+                                                binding_revision: cur_binding_rev,
+                                            },
+                                        );
+                                        snapshot.state_version =
+                                            snapshot.state_version.wrapping_add(1);
+                                        Some((
+                                            next_script_rev,
+                                            cur_binding_id,
+                                            cur_binding_rev,
+                                            snapshot.run.as_ref().map(|r| r.run_id.clone()),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                };
+
+                                if let Some((
+                                    next_script_rev,
+                                    cur_binding_id,
+                                    cur_binding_rev,
+                                    run_id,
+                                )) = commit_outcome
+                                {
+                                    effective_source_sha256 = rendered_sha;
+                                    effective_source = rendered_source;
+                                    effective_bindings = rendered_bindings;
+                                    effective_canonical = true;
+                                    effective_scene_revision = Some(doc.revision);
+                                    effective_unpatched_scene_drift = false;
+                                    effective_script_revision = next_script_rev;
+                                    effective_script_binding_id = cur_binding_id;
+                                    effective_binding_revision = cur_binding_rev;
+                                    refreshed_ws_notify =
+                                        Some((session_id.clone(), run_id, next_script_rev));
+                                } else if allow_scene_retry {
+                                    return get_current_live_script_source_inner(state, false).await;
+                                } else {
+                                    return Err(ApiError::conflict(
+                                        "scene or script changed while refreshing canonical script",
+                                    ));
+                                }
                             }
                             Err(_) => {
                                 effective_canonical = false;
@@ -1273,6 +1380,9 @@ fn get_current_live_script_source_inner(
                         }
                     }
                 }
+            }
+            if let Some((sid, rid, rev)) = refreshed_ws_notify {
+                let _ = crate::publish_current_live_script_invalidation(state, sid, rid, rev).await;
             }
 
             let disk_write_policy = resolve_disk_write_policy(&workspace_root, &script_path, origin);
@@ -1287,10 +1397,10 @@ fn get_current_live_script_source_inner(
                 origin: origin.to_string(),
                 managed_copy_path,
                 canonical: effective_canonical,
-                script_revision,
+                script_revision: effective_script_revision,
                 scene_revision: effective_scene_revision,
-                script_binding_id,
-                binding_revision,
+                script_binding_id: effective_script_binding_id,
+                binding_revision: effective_binding_revision,
                 source_sha256: effective_source_sha256,
                 disk_sha256,
                 disk_source,
@@ -1415,6 +1525,7 @@ fn get_current_live_script_source_inner(
                         unpatched_scene_drift: false,
                         dependency_fingerprints: std::collections::BTreeMap::new(),
                         generated_canonical: true,
+                        generated_scene_sha256: None,
                     };
                     snapshot.applied_script = Some(applied.clone());
                     let hist_scene = snapshot

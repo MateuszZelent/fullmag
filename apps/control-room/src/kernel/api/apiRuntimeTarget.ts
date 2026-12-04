@@ -218,6 +218,339 @@ function configuredLocalControlRoomProxyBase(
 
 const localHostnames = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
+type WindowTauriInvokeFn = <T>(
+  command: string,
+  args?: Record<string, unknown>,
+) => Promise<T>;
+
+interface LocalBridgeProbeRecord {
+  readonly invoke: WindowTauriInvokeFn;
+  readonly origin: string;
+  status: "pending" | "bridged" | "unbridged";
+  readonly promise: Promise<string | null>;
+}
+
+let bridgedDesktopOrigin: string | null = null;
+let localBridgeProbeInvoke: WindowTauriInvokeFn | null = null;
+let localBridgeProbes = new Map<string, LocalBridgeProbeRecord>();
+let localBridgeProbeGeneration = 0;
+const bridgedDesktopOriginListeners = new Set<() => void>();
+
+function notifyBridgedDesktopOriginListeners(): void {
+  for (const listener of bridgedDesktopOriginListeners) {
+    listener();
+  }
+}
+
+export function sameControlRoomApiOrigin(a: string, b: string): boolean {
+  try {
+    const urlA = new URL(a);
+    const urlB = new URL(b);
+    return (
+      urlA.protocol === urlB.protocol &&
+      urlA.hostname.toLowerCase() === urlB.hostname.toLowerCase() &&
+      urlA.port === urlB.port
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getWindowTauriInvoke(): WindowTauriInvokeFn | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const maybeTauri = (
+    window as Window & {
+      __TAURI__?: { core?: { invoke?: WindowTauriInvokeFn } };
+    }
+  ).__TAURI__;
+  return typeof maybeTauri?.core?.invoke === "function"
+    ? maybeTauri.core.invoke
+    : null;
+}
+
+function normalizeHttpOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function detectTauriLoopbackIpOrigin(): string | null {
+  if (typeof window === "undefined" || !getWindowTauriInvoke()) {
+    return null;
+  }
+  const origin = window.location?.origin;
+  if (!origin || origin === "null") {
+    return null;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.toLowerCase() === "127.0.0.1"
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function invokeLocalBridgeCapability(
+  invoke: WindowTauriInvokeFn,
+  origin: string,
+): Promise<unknown> {
+  try {
+    return Promise.resolve(
+      invoke<unknown>("local_window_bridge_capability", {
+        targetApiBase: origin,
+      }),
+    );
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+function startLocalBridgeProbe(
+  invoke: WindowTauriInvokeFn,
+  targetApiBase: string,
+): LocalBridgeProbeRecord {
+  const origin = normalizeHttpOrigin(targetApiBase) ?? targetApiBase;
+  if (localBridgeProbeInvoke !== invoke) {
+    localBridgeProbeInvoke = invoke;
+    localBridgeProbes = new Map();
+  }
+  const existing = localBridgeProbes.get(origin);
+  if (existing) {
+    return existing;
+  }
+  const generation = localBridgeProbeGeneration;
+  const record: LocalBridgeProbeRecord = {
+    invoke,
+    origin,
+    status: "pending",
+    promise: invokeLocalBridgeCapability(invoke, origin)
+      .then((value) => {
+        const token =
+          typeof value === "string" && value.trim().length > 0
+            ? value.trim()
+            : null;
+        if (
+          generation === localBridgeProbeGeneration &&
+          localBridgeProbeInvoke === invoke &&
+          localBridgeProbes.get(origin) === record
+        ) {
+          record.status = token ? "bridged" : "unbridged";
+          if (token) {
+            setBridgedDesktopOrigin(origin);
+          } else {
+            notifyBridgedDesktopOriginListeners();
+          }
+        }
+        return token;
+      })
+      .catch(() => {
+        if (
+          generation === localBridgeProbeGeneration &&
+          localBridgeProbeInvoke === invoke &&
+          localBridgeProbes.get(origin) === record
+        ) {
+          record.status = "unbridged";
+          notifyBridgedDesktopOriginListeners();
+        }
+        return null;
+      }),
+  };
+  localBridgeProbes.set(origin, record);
+  return record;
+}
+
+/**
+ * Resolves the exact-origin Tauri `local_window_bridge_capability` token for
+ * `targetApiBase` (deduplicated per `(invoke, origin)` in memory only; never
+ * persisted to storage, cookies, or URLs).
+ */
+export function resolveLocalWindowBridgeCapability(
+  targetApiBase: string,
+): Promise<string | null> {
+  const invoke = getWindowTauriInvoke();
+  if (!invoke) {
+    return Promise.resolve(null);
+  }
+  const origin = normalizeHttpOrigin(targetApiBase);
+  if (!origin) {
+    return Promise.resolve(null);
+  }
+  try {
+    const parsed = new URL(origin);
+    if (!localHostnames.has(parsed.hostname.toLowerCase())) {
+      return Promise.resolve(null);
+    }
+  } catch {
+    return Promise.resolve(null);
+  }
+  return startLocalBridgeProbe(invoke, origin).promise;
+}
+
+/**
+ * Awaits any pending eager Tauri `127.0.0.1` bridge probe and returns the
+ * confirmed bridged desktop origin (or `null` when unbridged or outside Tauri).
+ */
+export async function awaitLocalBridgeProbe(): Promise<string | null> {
+  if (bridgedDesktopOrigin !== null) {
+    return bridgedDesktopOrigin;
+  }
+  const candidateOrigin = detectTauriLoopbackIpOrigin();
+  const invoke = getWindowTauriInvoke();
+  if (!candidateOrigin || !invoke) {
+    return null;
+  }
+  const record = startLocalBridgeProbe(invoke, candidateOrigin);
+  await record.promise;
+  return getBridgedDesktopOrigin();
+}
+
+/**
+ * Records the exact `http://127.0.0.1:<port>` origin of the active Tauri
+ * `LocalAuthorizedWindowBridge` once `local_window_bridge_capability` confirms
+ * the window is bridged. Kept strictly in memory (never persisted).
+ */
+export function setBridgedDesktopOrigin(origin: string | null): void {
+  const normalized = origin !== null ? normalizeHttpOrigin(origin) : null;
+  if (bridgedDesktopOrigin === normalized) {
+    return;
+  }
+  bridgedDesktopOrigin = normalized;
+  notifyBridgedDesktopOriginListeners();
+}
+
+/**
+ * Returns the active desktop bridge origin. Inside a Tauri window loaded on
+ * `127.0.0.1`, starts an eager `local_window_bridge_capability` probe and
+ * fails closed (returns `window.location.origin`) while the probe is pending;
+ * clears back to `null` only after the probe confirms the window is unbridged.
+ */
+export function getBridgedDesktopOrigin(): string | null {
+  if (bridgedDesktopOrigin !== null) {
+    return bridgedDesktopOrigin;
+  }
+  const candidateOrigin = detectTauriLoopbackIpOrigin();
+  const invoke = getWindowTauriInvoke();
+  if (!candidateOrigin || !invoke) {
+    return null;
+  }
+  const record = startLocalBridgeProbe(invoke, candidateOrigin);
+  if (record.status === "unbridged") {
+    return null;
+  }
+  return candidateOrigin;
+}
+
+export function subscribeBridgedDesktopOrigin(listener: () => void): () => void {
+  bridgedDesktopOriginListeners.add(listener);
+  return () => {
+    bridgedDesktopOriginListeners.delete(listener);
+  };
+}
+
+export function resetBridgedDesktopOriginForTests(): void {
+  const hadState =
+    bridgedDesktopOrigin !== null ||
+    localBridgeProbeInvoke !== null ||
+    localBridgeProbes.size > 0;
+  bridgedDesktopOrigin = null;
+  localBridgeProbeInvoke = null;
+  localBridgeProbes = new Map();
+  localBridgeProbeGeneration += 1;
+  if (hadState) {
+    notifyBridgedDesktopOriginListeners();
+  }
+}
+
+/**
+ * Wraps `fetch` for kernel/OpenAPI transports so exact-origin local bridge
+ * capability tokens (or explicit remote Bearer tokens) and credentials modes
+ * are applied consistently without calling raw `fetch` outside `src/kernel/api`.
+ */
+export function createAuthenticatedApiFetch(options: {
+  readonly baseUrl: string;
+  readonly credentialsMode?: RequestCredentials;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly resolveAuthToken: () => Promise<string | null>;
+  readonly requireExactOriginForResolvedToken?: boolean;
+}): typeof globalThis.fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const baseFetch = options.fetchImpl ?? globalThis.fetch;
+    const isRequest = typeof Request !== "undefined" && input instanceof Request;
+    const requestUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const method = init?.method ?? (isRequest ? input.method : "GET");
+    let body = init?.body;
+    if (
+      isRequest &&
+      body === undefined &&
+      method !== "GET" &&
+      method !== "HEAD" &&
+      input.body != null
+    ) {
+      body = await input.clone().arrayBuffer();
+    }
+    const headers = new Headers(isRequest ? input.headers : undefined);
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+    const token = await options.resolveAuthToken();
+    if (token && !headers.has("authorization")) {
+      const originMatches =
+        !options.requireExactOriginForResolvedToken ||
+        sameControlRoomApiOrigin(requestUrl, options.baseUrl);
+      if (originMatches) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+    }
+    const credentials =
+      init?.credentials ??
+      options.credentialsMode ??
+      (isRequest ? input.credentials : undefined);
+    if (isRequest) {
+      return baseFetch(requestUrl, {
+        ...init,
+        ...(body !== undefined ? { body } : {}),
+        cache: init?.cache ?? input.cache,
+        ...(credentials !== undefined ? { credentials } : {}),
+        headers,
+        method,
+        signal: init?.signal ?? input.signal,
+      });
+    }
+    return baseFetch(input, {
+      ...init,
+      ...(credentials !== undefined ? { credentials } : {}),
+      headers,
+    });
+  };
+}
+
+// Eagerly start the fail-closed bridge probe on Tauri 127.0.0.1 startup so
+// remote backend hydration or dialogs opened before any REST call see the guard.
+if (detectTauriLoopbackIpOrigin() !== null) {
+  getBridgedDesktopOrigin();
+}
+
 export function resolveControlRoomApiBase(
   source: ControlRoomApiRuntimeSource = defaultRuntimeSource(),
 ): string {
@@ -236,15 +569,25 @@ export type RemoteBackendUrlParseResult =
   | { readonly ok: true; readonly normalizedBaseUrl: string }
   | { readonly ok: false; readonly error: string };
 
+export interface RemoteBackendUrlParseOptions {
+  readonly hasAuthToken?: boolean;
+  readonly useCredentials?: boolean;
+  /**
+   * Optional override for the active desktop bridge origin (used in tests).
+   * Defaults to the in-memory origin recorded via `setBridgedDesktopOrigin`.
+   */
+  readonly bridgedDesktopOrigin?: string | null;
+}
+
 export function parseRemoteBackendUrl(
   raw: string,
-  options: { readonly hasAuthToken?: boolean; readonly useCredentials?: boolean } = {},
+  options: RemoteBackendUrlParseOptions = {},
 ): RemoteBackendUrlParseResult {
   const trimmed = raw.trim();
   if (!trimmed) {
     return {
       ok: false,
-      error: "Enter a valid HTTP or HTTPS backend URL (e.g. https://host/prefix or http://127.0.0.1:8081).",
+      error: "Enter a valid HTTP or HTTPS backend URL (e.g. https://host/prefix or http://localhost:8081).",
     };
   }
 
@@ -288,6 +631,25 @@ export function parseRemoteBackendUrl(
 
   const hostname = parsed.hostname.toLowerCase();
   const isLoopback = localHostnames.has(hostname);
+  const effectiveBridgedOrigin =
+    options.bridgedDesktopOrigin !== undefined
+      ? options.bridgedDesktopOrigin
+      : getBridgedDesktopOrigin();
+  if (effectiveBridgedOrigin) {
+    try {
+      const bridged = new URL(effectiveBridgedOrigin);
+      if (bridged.hostname.toLowerCase() === "127.0.0.1" && hostname === "127.0.0.1") {
+        const portSuffix = parsed.port ? `:${parsed.port}` : "";
+        const suggestedOrigin = `${parsed.protocol}//localhost${portSuffix}`;
+        return {
+          ok: false,
+          error: `Remote backends on 127.0.0.1 share WebView cookies with the local desktop bridge. Use ${suggestedOrigin} instead.`,
+        };
+      }
+    } catch {
+      // Ignore malformed bridged origin override.
+    }
+  }
   if ((options.hasAuthToken || options.useCredentials) && parsed.protocol !== "https:" && !isLoopback) {
     return {
       ok: false,
@@ -309,7 +671,7 @@ export function parseRemoteBackendUrl(
 
 export function previewRemoteSessionStatusUrl(
   apiBaseUrl: string,
-  options: { readonly hasAuthToken?: boolean; readonly useCredentials?: boolean } = {},
+  options: RemoteBackendUrlParseOptions = {},
 ): string {
   const parsed = parseRemoteBackendUrl(apiBaseUrl, options);
   if (!parsed.ok) {

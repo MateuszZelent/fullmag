@@ -1,13 +1,11 @@
 use fullmag_runtime_control::verified_loopback_http::{
-    api_auth_token_from_env, canonical_non_nil_uuid, optional_single_header,
-    read_http_response_from_reader, ApiEndpoint,
+    api_auth_token_from_env, probe_loopback_health_matches_instance, ApiEndpoint,
 };
 use fullmag_runtime_control::window_bridge::{
     LocalAuthorizedWindowBridge, WindowBridgeSessionBootstrap,
 };
 use std::ffi::OsString;
-use std::io::{BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -40,6 +38,10 @@ impl ApiSidecar {
         })?;
 
         let port = find_free_port().ok_or("no free API port available")?;
+        // Pre-generate an independent canonical nonzero API instance UUID BEFORE
+        // spawning `fullmag-api` so health checks and Bearer-authenticated calls
+        // can NEVER adopt an arbitrary UUID returned by another process on the port.
+        let expected_api_instance_id = uuid::Uuid::new_v4().to_string();
         let local_compute_operator_capability = uuid::Uuid::new_v4().simple().to_string();
         let repo_root = discover_repo_root(&api_exe);
         let web_static_dir = resolve_web_static_dir(&repo_root);
@@ -58,35 +60,18 @@ impl ApiSidecar {
             .try_clone()
             .map_err(|e| format!("failed to clone log handle: {e}"))?;
 
-        let mut cmd = Command::new(&api_exe);
-        cmd.current_dir(&repo_root)
-            .env("FULLMAG_API_PORT", port.to_string())
-            .env("FULLMAG_API_BIND_IP", "127.0.0.1")
-            .env(
-                "FULLMAG_API_CORS_ALLOWED_ORIGIN",
-                format!("http://127.0.0.1:{port}"),
-            )
-            .env(
-                "FULLMAG_LOCAL_COMPUTE_OPERATOR_TOKEN",
-                &local_compute_operator_capability,
-            )
-            .env("FULLMAG_REPO_ROOT", &repo_root)
-            .env("FULLMAG_STATE_ROOT", &state_root)
-            .stdin(Stdio::null())
+        let mut cmd = build_sidecar_api_command(
+            &api_exe,
+            &repo_root,
+            &state_root,
+            port,
+            &expected_api_instance_id,
+            &local_compute_operator_capability,
+            web_static_dir.as_deref(),
+        );
+        cmd.stdin(Stdio::null())
             .stdout(stdout_file)
             .stderr(stderr_file);
-
-        if let Some(dir) = &web_static_dir {
-            cmd.env("FULLMAG_WEB_STATIC_DIR", dir);
-        }
-
-        configure_native_library_env(&mut cmd, &repo_root, &api_exe);
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
 
         let child = cmd
             .spawn()
@@ -101,11 +86,11 @@ impl ApiSidecar {
             prepared_attach: None,
             runtime_attach: None,
         };
-        let health_instance_id = sidecar.wait_healthy()?;
+        sidecar.wait_healthy(&expected_api_instance_id)?;
         let auth_token = api_auth_token_from_env();
         let target =
             fullmag_runtime_control::application_attach::ApiConnectionTarget::loopback_http(port)
-                .with_expected_instance_id(Some(health_instance_id))
+                .with_expected_instance_id(Some(expected_api_instance_id.clone()))
                 .with_bearer_token(auth_token.clone());
         let binding =
             fullmag_runtime_control::application_attach::prepare_for_authoring_with_target(
@@ -114,7 +99,13 @@ impl ApiSidecar {
                 target,
             )
             .map_err(|error| format!("API authoring binding failed: {error:#}"))?;
-        let verified_instance_id = binding.api_instance_id().to_string();
+        if binding.api_instance_id() != expected_api_instance_id {
+            return Err(format!(
+                "API authoring binding instance '{}' did not match launcher-generated '{}'",
+                binding.api_instance_id(),
+                expected_api_instance_id
+            ));
+        }
         if let Some(token) = auth_token {
             let bridge = LocalAuthorizedWindowBridge::start(
                 ApiEndpoint {
@@ -122,7 +113,7 @@ impl ApiSidecar {
                     host: "127.0.0.1".to_string(),
                     port,
                 },
-                verified_instance_id.clone(),
+                expected_api_instance_id.clone(),
                 token,
             )
             .map_err(|error| {
@@ -135,7 +126,7 @@ impl ApiSidecar {
             }
             sidecar.window_bridge = Some(bridge);
         }
-        sidecar.api_instance_id = verified_instance_id;
+        sidecar.api_instance_id = expected_api_instance_id;
         sidecar.prepared_attach = Some(binding);
         Ok(sidecar)
     }
@@ -162,10 +153,10 @@ impl ApiSidecar {
         self.local_compute_operator_capability.clone()
     }
 
-    pub(crate) fn window_bridge_cookie(&self) -> Option<WindowBridgeSessionBootstrap> {
+    pub(crate) fn window_bridge_bootstrap(&self) -> Option<WindowBridgeSessionBootstrap> {
         self.window_bridge
             .as_ref()
-            .map(LocalAuthorizedWindowBridge::session_cookie)
+            .map(LocalAuthorizedWindowBridge::session_bootstrap)
     }
 
     pub fn ui_url(&self) -> String {
@@ -176,19 +167,23 @@ impl ApiSidecar {
         )
     }
 
-    fn wait_healthy(&mut self) -> Result<String, String> {
+    fn wait_healthy(&mut self, expected_instance_id: &str) -> Result<(), String> {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().ok().flatten() {
                 return Err(format!("fullmag-api exited early with status {status}"));
             }
-            if let Some(instance_id) = health_check_instance_id(self.port) {
-                return Ok(instance_id);
+            if probe_loopback_health_matches_instance(
+                self.port,
+                expected_instance_id,
+                Duration::from_millis(500),
+            ) {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(150));
         }
         Err(format!(
-            "fullmag-api did not become healthy with a valid x-fullmag-api-instance on :{} within {}s",
+            "fullmag-api did not become healthy with expected x-fullmag-api-instance '{expected_instance_id}' on :{} within {}s",
             self.port,
             HEALTH_TIMEOUT.as_secs()
         ))
@@ -203,6 +198,47 @@ impl Drop for ApiSidecar {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn build_sidecar_api_command(
+    api_exe: &std::path::Path,
+    repo_root: &std::path::Path,
+    state_root: &std::path::Path,
+    port: u16,
+    expected_api_instance_id: &str,
+    local_compute_operator_capability: &str,
+    web_static_dir: Option<&std::path::Path>,
+) -> Command {
+    let mut cmd = Command::new(api_exe);
+    cmd.current_dir(repo_root)
+        .env_remove("FULLMAG_API_INSTANCE_ID")
+        .env("FULLMAG_API_PORT", port.to_string())
+        .env("FULLMAG_API_BIND_IP", "127.0.0.1")
+        .env("FULLMAG_API_INSTANCE_ID", expected_api_instance_id)
+        .env(
+            "FULLMAG_API_CORS_ALLOWED_ORIGIN",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .env(
+            "FULLMAG_LOCAL_COMPUTE_OPERATOR_TOKEN",
+            local_compute_operator_capability,
+        )
+        .env("FULLMAG_REPO_ROOT", repo_root)
+        .env("FULLMAG_STATE_ROOT", state_root);
+
+    if let Some(dir) = web_static_dir {
+        cmd.env("FULLMAG_WEB_STATIC_DIR", dir);
+    }
+
+    configure_native_library_env(&mut cmd, repo_root, api_exe);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    cmd
 }
 
 fn find_api_binary() -> Option<PathBuf> {
@@ -385,6 +421,79 @@ mod tests {
 
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn sidecar_command_sets_pre_generated_api_instance_id_and_health_probe_rejects_rogue_uuid() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".fullmag");
+        let api_exe = root.path().join("fullmag-api");
+        let expected_uuid = "11111111-1111-4111-8111-111111111111";
+        let rogue_uuid = "22222222-2222-4222-8222-222222222222";
+
+        let cmd = super::build_sidecar_api_command(
+            &api_exe,
+            root.path(),
+            &state,
+            8089,
+            expected_uuid,
+            "local-op-cap",
+            None,
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "FULLMAG_API_INSTANCE_ID" && v.as_deref() == Some(expected_uuid)));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "FULLMAG_API_PORT" && v.as_deref() == Some("8089")));
+
+        // A rogue listener advertising a different canonical UUID must be rejected!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for response_uuid in [rogue_uuid, expected_uuid] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {response_uuid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        assert!(
+            !super::probe_loopback_health_matches_instance(
+                port,
+                expected_uuid,
+                Duration::from_secs(1)
+            ),
+            "rogue UUID on /healthz must be rejected instead of adopted"
+        );
+        assert!(
+            super::probe_loopback_health_matches_instance(
+                port,
+                expected_uuid,
+                Duration::from_secs(1)
+            ),
+            "matching launcher-generated UUID on /healthz must succeed"
+        );
+        server.join().unwrap();
+    }
 }
 
 fn find_free_port() -> Option<u16> {
@@ -392,39 +501,6 @@ fn find_free_port() -> Option<u16> {
         .iter()
         .copied()
         .find(|&port| TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_ok())
-}
-
-fn health_check_instance_id(port: u16) -> Option<String> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    stream
-        .write_all(
-            format!(
-                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .ok()?;
-    let mut reader = BufReader::new(&mut stream);
-    let response = read_http_response_from_reader(&mut reader, "GET", 64 * 1024).ok()?;
-    if response.status_code != 200 {
-        return None;
-    }
-    let health: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
-    if health.get("status").and_then(serde_json::Value::as_str) != Some("ok")
-        || health.get("service").and_then(serde_json::Value::as_str) != Some("fullmag-api")
-    {
-        return None;
-    }
-    let instance_id = optional_single_header(&response.headers, "x-fullmag-api-instance")
-        .ok()
-        .flatten()?;
-    if !canonical_non_nil_uuid(instance_id) {
-        return None;
-    }
-    Some(instance_id.to_string())
 }
 
 /// Set PATH / LD_LIBRARY_PATH so fullmag-api can find native shared libraries.

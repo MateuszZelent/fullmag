@@ -606,6 +606,7 @@ body.alpha = 0.01
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -1239,6 +1240,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                     unpatched_scene_drift: false,
                     dependency_fingerprints: historical_deps.clone(),
                     generated_canonical: false,
+                    generated_scene_sha256: None,
                 },
                 script_binding_id: binding_id,
                 binding_revision: binding_rev,
@@ -1255,6 +1257,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: current_deps,
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.mesh_revision
         };
@@ -1641,6 +1644,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
         let managed_resp = app
@@ -1807,6 +1811,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -1869,6 +1874,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -2111,6 +2117,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
         let empty_id_scene_map: BTreeMap<String, Value> = serde_json::to_value(&empty_id_scene)
@@ -2212,6 +2219,7 @@ body.alpha = 0.01
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -2632,6 +2640,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3125,6 +3134,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }
@@ -3311,6 +3321,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -3392,6 +3403,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
         }
 
@@ -3812,6 +3824,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 unpatched_scene_drift: false,
                 dependency_fingerprints: BTreeMap::new(),
                 generated_canonical: false,
+                generated_scene_sha256: None,
             });
             snapshot.ensure_script_binding_identity(&ws_dir);
         }

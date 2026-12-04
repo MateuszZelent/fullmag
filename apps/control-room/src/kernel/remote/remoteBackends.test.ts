@@ -6,9 +6,11 @@ import {
   joinControlRoomApiUrl,
   normalizeControlRoomApiBase,
   parseRemoteBackendUrl,
+  resetBridgedDesktopOriginForTests,
   resolveControlRoomWebSocketUrl,
   rewriteSessionScopedApiPath,
   sessionEventsWsPath,
+  setBridgedDesktopOrigin,
 } from "../api/apiRuntimeTarget";
 import { remoteBackends, testRemoteBackendConnection } from "./remoteBackends";
 
@@ -99,6 +101,7 @@ describe("ControlRoomApi multi-session, auth, and credentials support", () => {
 
 describe("remoteBackends store", () => {
   afterEach(() => {
+    resetBridgedDesktopOriginForTests();
     remoteBackends.resetForTests();
   });
 
@@ -331,6 +334,158 @@ describe("remoteBackends store", () => {
         { id: "valid-loopback", baseUrl: "http://127.0.0.1:3387" },
       ]);
     } finally {
+      remoteBackends.resetForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+  });
+
+  it("rejects 127.0.0.1 remote backends and prunes stale 127.0.0.1 entries when bridged on 127.0.0.1, while accepting localhost and https", async () => {
+    const preBridged = remoteBackends.connect({
+      kind: "direct",
+      baseUrl: "http://127.0.0.1:9999",
+      useCredentials: true,
+    });
+    const localhostConn = remoteBackends.connect({
+      kind: "direct",
+      baseUrl: "http://localhost:9999",
+      useCredentials: true,
+    });
+    expect(remoteBackends.getSnapshot().connections.map((c) => c.id)).toEqual([
+      preBridged.id,
+      localhostConn.id,
+    ]);
+
+    // Activating a desktop bridge on 127.0.0.1 immediately prunes stale 127.0.0.1 remote tabs.
+    setBridgedDesktopOrigin("http://127.0.0.1:41234");
+    expect(remoteBackends.getSnapshot().connections.map((c) => c.id)).toEqual([
+      localhostConn.id,
+    ]);
+
+    // Adding or testing another 127.0.0.1 backend is rejected with guidance to use localhost.
+    expect(() =>
+      remoteBackends.connect({
+        kind: "direct",
+        baseUrl: "http://127.0.0.1:9999",
+        useCredentials: true,
+      }),
+    ).toThrow(/http:\/\/localhost:9999/i);
+
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const testResult = await testRemoteBackendConnection({
+        baseUrl: "http://127.0.0.1:9999",
+        useCredentials: true,
+      });
+      expect(testResult.ok).toBe(false);
+      expect(testResult.error).toMatch(/http:\/\/localhost:9999/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Distinct hostnames (localhost and https://...) continue to connect cleanly.
+    const httpsConn = remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "https://hpc.example.org/backend_2",
+      useCredentials: true,
+    });
+    expect(httpsConn.baseUrl).toBe("https://hpc.example.org/backend_2");
+  });
+
+  it("rejects 127.0.0.1:9999 in a Tauri 127.0.0.1 window before any ControlRoomApi call executes, with zero fetch calls", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const store = new Map<string, string>();
+    let resolveProbe!: (token: string | null) => void;
+    const invokeMock = vi.fn((command: string, args?: Record<string, unknown>) => {
+      if (command === "local_window_bridge_capability") {
+        expect(args).toEqual({ targetApiBase: "http://127.0.0.1:41234" });
+        return new Promise<string | null>((resolve) => {
+          resolveProbe = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        location: { origin: "http://127.0.0.1:41234", hostname: "127.0.0.1", protocol: "http:" },
+        sessionStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+        __TAURI__: { core: { invoke: invokeMock } },
+      },
+    });
+
+    try {
+      resetBridgedDesktopOriginForTests();
+      remoteBackends.resetForTests();
+
+      // Pre-seed sessionStorage with both a 127.0.0.1 target and a safe localhost target.
+      store.set(
+        "fullmag.remoteBackends.v1",
+        JSON.stringify([
+          {
+            id: "unsafe-127",
+            kind: "direct",
+            label: "Unsafe 127",
+            baseUrl: "http://127.0.0.1:9999",
+            useCredentials: true,
+          },
+          {
+            id: "safe-localhost",
+            kind: "direct",
+            label: "Safe Localhost",
+            baseUrl: "http://localhost:9999",
+            useCredentials: true,
+          },
+        ]),
+      );
+
+      // Even before any ControlRoomApi call or probe resolution, hydration drops 127.0.0.1:9999.
+      expect(remoteBackends.getSnapshot().connections.map((c) => c.id)).toEqual([
+        "safe-localhost",
+      ]);
+
+      // Synchronous connect fails closed immediately.
+      expect(() =>
+        remoteBackends.connect({
+          kind: "direct",
+          baseUrl: "http://127.0.0.1:9999",
+          useCredentials: true,
+        }),
+      ).toThrow(/http:\/\/localhost:9999/i);
+
+      // testRemoteBackendConnection awaits the pending probe and rejects with 0 fetch calls.
+      const pendingTest = testRemoteBackendConnection({
+        baseUrl: "http://127.0.0.1:9999",
+        useCredentials: true,
+      });
+      await Promise.resolve();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      resolveProbe("bridge-startup-cap-token");
+      const testResult = await pendingTest;
+      expect(testResult.ok).toBe(false);
+      expect(testResult.error).toMatch(/http:\/\/localhost:9999/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      resetBridgedDesktopOriginForTests();
       remoteBackends.resetForTests();
       if (previousWindow) {
         Object.defineProperty(globalThis, "window", previousWindow);

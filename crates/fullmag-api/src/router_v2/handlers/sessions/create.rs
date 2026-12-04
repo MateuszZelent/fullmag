@@ -4,8 +4,9 @@ use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
 
 use crate::{
-    current_live_realtime_state_from_snapshot, default_current_live_state,
-    publish_current_live_realtime_batch_changed, reset_current_live_session_resources_for_session,
+    clear_current_live_session_non_gpu_resources, current_live_realtime_state_from_snapshot,
+    default_current_live_state, publish_current_live_realtime_batch_changed,
+    release_or_persist_session_gpu_reservations, SessionGpuReleaseOutcome,
     schemas::{
         authoring::SceneResource,
         sessions::{
@@ -152,8 +153,31 @@ pub async fn create(
             let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
                 || state.current_session_id().is_none();
             let old_state = state.with_live_session(old_ctx.clone());
-            let _ = reset_current_live_session_resources_for_session(&old_state, Some(&old_id))
-                .await;
+            // Confirm old session's GPU reservation is either released or durably
+            // queued with exact reservation IDs BEFORE detaching/clearing `old_ctx`.
+            match release_or_persist_session_gpu_reservations(&old_state, &old_id).await {
+                SessionGpuReleaseOutcome::Released => {}
+                SessionGpuReleaseOutcome::DurablyQueued { error } => {
+                    tracing::warn!(
+                        session_id = %old_id,
+                        error = %error.message,
+                        "GPU reservation release during session replacement failed; exact reservation IDs durably queued"
+                    );
+                }
+                SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+                    if let Some(ref acquired) = acquired_reservation {
+                        let rollback_reg = state.gpu_reservations.clone();
+                        let rollback_id = acquired.reservation_id.clone();
+                        let rollback_owner = session_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rollback_reg.release(&rollback_id, Some(&rollback_owner))
+                        })
+                        .await;
+                    }
+                    return Err(error);
+                }
+            }
+            clear_current_live_session_non_gpu_resources(&old_state).await;
             *old_ctx.current_live_state.write().await = None;
             old_ctx
                 .current_live_session_epoch
@@ -368,19 +392,27 @@ pub async fn delete_session(
         crate::ensure_current_live_request_scope(snapshot, &request_scope_epoch)?;
     }
 
-    let retired_epoch = state.allocate_live_session_epoch()?;
     let target_state = state.with_live_session(ctx.clone());
-    let release_result =
-        reset_current_live_session_resources_for_session(&target_state, Some(&session_id)).await;
+    // Require either successful release (or 0 leases) OR durable persistence of
+    // exact target `reservation_ids` BEFORE removing the session from
+    // `live_sessions` or clearing `current_live_state`.
+    let gpu_outcome = release_or_persist_session_gpu_reservations(&target_state, &session_id).await;
+    if let SessionGpuReleaseOutcome::FailedNotDurable { error } = gpu_outcome {
+        return Err(error);
+    }
+    let retired_epoch = state.allocate_live_session_epoch()?;
+    clear_current_live_session_non_gpu_resources(&target_state).await;
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .store(retired_epoch, Ordering::Release);
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
-    // Propagate any GPU reservation release failure (the durable pending owner
-    // release was already persisted outside the deleted context so either a
-    // retry of DELETE or the next GPU inventory/reserve call reconciles it).
-    release_result?;
+    // Propagate any GPU reservation release failure even when the durable
+    // pending marker was persisted so the caller knows reconciliation is
+    // pending (retrying DELETE or running GPU inventory/reserve finishes it).
+    if let SessionGpuReleaseOutcome::DurablyQueued { error } = gpu_outcome {
+        return Err(error);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

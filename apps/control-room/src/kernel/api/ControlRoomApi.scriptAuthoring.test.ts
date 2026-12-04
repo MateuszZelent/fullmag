@@ -12,6 +12,7 @@ import {
   ModelMutationCancelledError,
 } from "./ControlRoomApi";
 import { API_INSTANCE_HEADER } from "./apiInstancePin";
+import { resetBridgedDesktopOriginForTests } from "./apiRuntimeTarget";
 import {
   MESHING_OBJECT_POLICY_PATH,
   MODEL_FROZEN_SPINS_PREVIEW_ACTIVATE_PATH,
@@ -644,5 +645,119 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
     const remoteRestoreHeaders = new Headers(remoteFetch.mock.calls[2]?.[1]?.headers);
     expect(remoteRestoreHeaders.get(SCRIPT_AUTHORING_PIN_HEADER)).toBeNull();
     expect(remoteRestoreHeaders.get("authorization")).toBe(`Bearer ${remoteBearerToken}`);
+  });
+
+  it("keeps the local bridge capability token on Authorization even when operatorCapability is passed, while preserving x-fullmag-authoring-pin", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const bridgeToken = "bridge-cap-script-authoring-secret";
+    const bindResponseBody = {
+      script_binding_id: "bind-9",
+      binding_revision: 4,
+      script_revision: 2,
+      disk_sha256: "d".repeat(64),
+      disk_write_policy: "explicit_save_only",
+    };
+    const applyResponseBody = {
+      scene_revision: 9,
+      script_revision: 5,
+      script_binding_id: "bind-9",
+      binding_revision: 4,
+      source_sha256: "b".repeat(64),
+      disk_sha256: "d".repeat(64),
+      unsaved_to_disk: true,
+      disk_drift: false,
+      unpatched_scene_drift: false,
+      bindings: [],
+      dependency_fingerprints: {},
+    };
+    const applyPayload = {
+      source: "import fullmag as fm\n",
+      base_scene_revision: 8,
+      expected_script_revision: 4,
+      consent: {
+        executed_by_user: true,
+        script_sha256: "b".repeat(64),
+        script_binding_id: "bind-9",
+        binding_revision: 4,
+      },
+    };
+
+    try {
+      resetBridgedDesktopOriginForTests();
+      const bridgedInvoke = vi.fn(async (command: string) =>
+        command === "local_window_bridge_capability" ? bridgeToken : null,
+      );
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: {
+          location: { origin: "http://127.0.0.1:41234", hostname: "127.0.0.1", protocol: "http:" },
+          __TAURI__: { core: { invoke: bridgedInvoke } },
+        },
+      });
+
+      const bridgedFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(bindResponseBody))
+        .mockResolvedValueOnce(jsonResponse(applyResponseBody));
+
+      const bridgedApi = new ControlRoomApi({
+        allowLocalAuthoringPin: true,
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:41234",
+        expectedApiInstance: null,
+        fetchImpl: bridgedFetch,
+      });
+
+      await bridgedApi.model.bindScript(
+        { workspace_item_id: "9" },
+        { authoringPin: "pin-explicit", operatorCapability: "op-cap-token" },
+      );
+      const bindHeaders = new Headers(bridgedFetch.mock.calls[0]?.[1]?.headers);
+      expect(bindHeaders.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(bindHeaders.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe("pin-explicit");
+
+      await bridgedApi.model.applyScript(applyPayload, {
+        operatorCapability: "op-cap-only",
+      });
+      const applyHeaders = new Headers(bridgedFetch.mock.calls[1]?.[1]?.headers);
+      expect(applyHeaders.get("authorization")).toBe(`Bearer ${bridgeToken}`);
+      expect(applyHeaders.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe("op-cap-only");
+
+      // Unbridged local client preserves operatorCapability on Authorization as before.
+      resetBridgedDesktopOriginForTests();
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: {
+          location: { origin: "http://127.0.0.1:8081", hostname: "127.0.0.1", protocol: "http:" },
+          __TAURI__: { core: { invoke: vi.fn(async () => null) } },
+        },
+      });
+      const unbridgedFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(bindResponseBody));
+      const unbridgedApi = new ControlRoomApi({
+        allowLocalAuthoringPin: true,
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:8081",
+        expectedApiInstance: null,
+        fetchImpl: unbridgedFetch,
+      });
+      await unbridgedApi.model.bindScript(
+        { workspace_item_id: "9" },
+        { operatorCapability: "op-cap-unbridged" },
+      );
+      const unbridgedHeaders = new Headers(unbridgedFetch.mock.calls[0]?.[1]?.headers);
+      expect(unbridgedHeaders.get("authorization")).toBe("Bearer op-cap-unbridged");
+      expect(unbridgedHeaders.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe("op-cap-unbridged");
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
   });
 });

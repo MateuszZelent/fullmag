@@ -1606,6 +1606,12 @@ pub(crate) struct AppliedScriptSnapshot {
     /// canonical sync) rather than explicitly edited/applied by the user.
     #[serde(default)]
     pub generated_canonical: bool,
+    /// Canonical SHA-256 of the `SceneDocument` this `generated_canonical`
+    /// snapshot was synthesized or committed against, so `GET /model/script`
+    /// and `.fms` export can tell whether `S2_applied` already matches the live
+    /// scene without re-rendering or re-bumping `script_revision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_scene_sha256: Option<String>,
 }
 
 /// Complete server-owned historical snapshot for atomic non-executing

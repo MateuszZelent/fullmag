@@ -18,7 +18,9 @@ import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./a
 import {
   normalizeControlRoomApiBase,
   resolveControlRoomApiBase,
+  resolveLocalWindowBridgeCapability,
   rewriteSessionScopedApiPath,
+  sameControlRoomApiOrigin,
 } from "./apiRuntimeTarget";
 import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
@@ -1254,6 +1256,13 @@ export interface ControlRoomApiOptions {
    * / `x-fullmag-operator-token`). Must be `false` for remote backends.
    */
   allowLocalAuthoringPin?: boolean;
+  /**
+   * Whether this API client targets the local Tauri desktop window bridge and
+   * may lazily resolve its exact-origin `local_window_bridge_capability` token
+   * over Tauri IPC when no explicit `authToken` is configured.
+   * Must be `false` for remote backends.
+   */
+  allowLocalBridgeCapability?: boolean;
   authToken?: string | null;
   credentialsMode?: RequestCredentials;
   expectedApiInstance?: string | null;
@@ -1367,17 +1376,7 @@ function isLoopbackApiBase(baseUrl: string): boolean {
 }
 
 function sameApiOrigin(a: string, b: string): boolean {
-  try {
-    const urlA = new URL(a);
-    const urlB = new URL(b);
-    return (
-      urlA.protocol === urlB.protocol &&
-      urlA.hostname.toLowerCase() === urlB.hostname.toLowerCase() &&
-      urlA.port === urlB.port
-    );
-  } catch {
-    return false;
-  }
+  return sameControlRoomApiOrigin(a, b);
 }
 
 function resolveAllowLocalAuthoringPin(
@@ -1403,6 +1402,29 @@ function resolveAllowLocalAuthoringPin(
     return matchesLocalBase;
   }
   return isLoopbackApiBase(resolvedBaseUrl);
+}
+
+function resolveAllowLocalBridgeCapability(
+  explicit: boolean | undefined,
+  resolvedBaseUrl: string,
+  rawBaseUrl: string | undefined,
+): boolean {
+  if (explicit === false) {
+    return false;
+  }
+  if (!isLoopbackApiBase(resolvedBaseUrl)) {
+    return false;
+  }
+  if (explicit === true) {
+    return true;
+  }
+  if (rawBaseUrl === undefined) {
+    return true;
+  }
+  if (typeof window !== "undefined") {
+    return sameApiOrigin(resolvedBaseUrl, resolveControlRoomApiBase());
+  }
+  return false;
 }
 
 function scriptAuthoringHeaders(
@@ -1491,6 +1513,8 @@ export class ControlRoomApi {
   private activeSessionId: string | null;
   private activeSessionGeneration = 0;
   private readonly allowLocalAuthoringPin: boolean;
+  private readonly allowLocalBridgeCapability: boolean;
+  private localBridgeCapabilityPromise: Promise<string | null> | null = null;
   private readonly authToken: string | null;
   private readonly credentialsMode: RequestCredentials | undefined;
   private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
@@ -4656,6 +4680,7 @@ export class ControlRoomApi {
 
   constructor({
     allowLocalAuthoringPin,
+    allowLocalBridgeCapability,
     authToken = null,
     credentialsMode,
     baseUrl,
@@ -4672,6 +4697,11 @@ export class ControlRoomApi {
     this.baseUrl = resolveBaseUrl(baseUrl);
     this.allowLocalAuthoringPin = resolveAllowLocalAuthoringPin(
       allowLocalAuthoringPin,
+      this.baseUrl,
+      baseUrl,
+    );
+    this.allowLocalBridgeCapability = resolveAllowLocalBridgeCapability(
+      allowLocalBridgeCapability,
       this.baseUrl,
       baseUrl,
     );
@@ -4703,6 +4733,38 @@ export class ControlRoomApi {
 
   isLocalAuthoringPinAllowed(): boolean {
     return this.allowLocalAuthoringPin;
+  }
+
+  isLocalBridgeCapabilityAllowed(): boolean {
+    return this.allowLocalBridgeCapability;
+  }
+
+  /**
+   * Resolves the effective Bearer token for this client: returns an explicit
+   * `authToken` immediately, or (only for local bridged desktop clients)
+   * lazily queries Tauri IPC `local_window_bridge_capability` scoped to this
+   * client's exact `baseUrl` origin and caches the token in memory only.
+   */
+  resolveAuthToken(): Promise<string | null> {
+    if (this.authToken) {
+      return Promise.resolve(this.authToken);
+    }
+    return this.resolveLocalBridgeCapabilityToken();
+  }
+
+  private resolveLocalBridgeCapabilityToken(): Promise<string | null> {
+    if (!this.allowLocalBridgeCapability || this.authToken) {
+      return Promise.resolve(null);
+    }
+    if (this.localBridgeCapabilityPromise !== null) {
+      return this.localBridgeCapabilityPromise;
+    }
+    if (typeof window === "undefined" || typeof window.__TAURI__?.core?.invoke !== "function") {
+      return Promise.resolve(null);
+    }
+    const lookup = resolveLocalWindowBridgeCapability(this.baseUrl);
+    this.localBridgeCapabilityPromise = lookup;
+    return lookup;
   }
 
   getActiveSessionId(): string | null {
@@ -5809,7 +5871,17 @@ export class ControlRoomApi {
     if (this.expectedApiInstance) {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
-    if (this.authToken && !headers.has("authorization")) {
+    const bridgeToken =
+      this.authToken === null
+        ? await this.resolveLocalBridgeCapabilityToken()
+        : null;
+    if (bridgeToken && sameApiOrigin(url, this.baseUrl)) {
+      // Behind LocalAuthorizedWindowBridge, the exact-origin bridge capability
+      // must own `Authorization` so `/v2/...` requests never hit `403` even if
+      // `scriptAuthoringHeaders` also carried an `operatorCapability` (which
+      // remains forwarded in `x-fullmag-authoring-pin`).
+      headers.set("Authorization", `Bearer ${bridgeToken}`);
+    } else if (this.authToken && !headers.has("authorization")) {
       headers.set("Authorization", `Bearer ${this.authToken}`);
     }
     const requestId = this.requestIdFactory();

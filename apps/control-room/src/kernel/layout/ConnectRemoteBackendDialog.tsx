@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert } from "lucide-react";
 
 import {
+  getBridgedDesktopOrigin,
   parseRemoteBackendUrl,
   previewRemoteSessionStatusUrl,
+  subscribeBridgedDesktopOrigin,
 } from "@/kernel/api/apiRuntimeTarget";
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs } from "@/kernel/layout/instanceTabs";
@@ -97,13 +99,24 @@ export function ConnectRemoteBackendDialog({
     }
   };
 
+  const bridgedDesktopOrigin = useSyncExternalStore(
+    subscribeBridgedDesktopOrigin,
+    getBridgedDesktopOrigin,
+    () => null,
+  );
   const urlPlaceholder =
     kind === "microlab"
       ? "https://www.amucontainers.zfns.eu.org/@user/fullmag/backend_1"
-      : "http://127.0.0.1:8081";
+      : bridgedDesktopOrigin
+        ? "http://localhost:8081"
+        : "http://127.0.0.1:8081";
   const hasAuthToken = authToken.trim().length > 0;
   const parsedUrl = baseUrl.trim()
-    ? parseRemoteBackendUrl(baseUrl, { hasAuthToken, useCredentials })
+    ? parseRemoteBackendUrl(baseUrl, {
+        bridgedDesktopOrigin,
+        hasAuthToken,
+        useCredentials,
+      })
     : null;
   const urlValidationError = parsedUrl && !parsedUrl.ok ? parsedUrl.error : null;
   const suggestedLabel = baseUrl.trim() ? deriveRemoteBackendLabel(baseUrl, kind) : "";
@@ -157,7 +170,7 @@ export function ConnectRemoteBackendDialog({
               }}
             />
             <span className="break-all font-mono text-[11px] text-fm-muted">
-              REST preview: {previewRemoteSessionStatusUrl(baseUrl, { hasAuthToken, useCredentials })}
+              REST preview: {previewRemoteSessionStatusUrl(baseUrl, { bridgedDesktopOrigin, hasAuthToken, useCredentials })}
             </span>
             {urlValidationError ? (
               <span className="text-fm-xs text-red-400" role="alert">

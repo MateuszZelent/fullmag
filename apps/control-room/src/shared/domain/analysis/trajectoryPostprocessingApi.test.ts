@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { ControlRoomApi, ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { resetBridgedDesktopOriginForTests } from "@/kernel/api/apiRuntimeTarget";
 import {
   ANALYSIS_SESSIONLESS_PATHS,
   browseWorkspaceDirectory,
@@ -688,6 +689,186 @@ with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
       expect(Math.abs(parsed.pwr20 - hannRes.power_spectrum![20]!) / hannRes.power_spectrum![20]!).toBeLessThan(1e-6);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches local bridge capability Bearer auth to bridged /v2/analysis GET, POST, and binary calls without leaking to remote origins", async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const bridgeToken = "bridge-cap-analysis-token-xyz";
+    const invokeMock = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "local_window_bridge_capability") {
+        return args?.targetApiBase === "http://127.0.0.1:41234" ? bridgeToken : null;
+      }
+      return null;
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        location: {
+          host: "127.0.0.1:41234",
+          hostname: "127.0.0.1",
+          origin: "http://127.0.0.1:41234",
+          protocol: "http:",
+        },
+        __TAURI__: { core: { invoke: invokeMock } },
+      },
+    });
+
+    interface RecordedCall {
+      url: string;
+      method: string;
+      authorization: string | null;
+      credentials: RequestCredentials | undefined;
+      bodyText: string | null;
+    }
+
+    const createSpyFetch = (records: RecordedCall[]): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        let bodyText: string | null = null;
+        if (init?.body instanceof ArrayBuffer) {
+          bodyText = new TextDecoder().decode(init.body);
+        } else if (typeof init?.body === "string") {
+          bodyText = init.body;
+        }
+        records.push({
+          url,
+          method,
+          authorization: headers.get("authorization"),
+          credentials: init?.credentials,
+          bodyText,
+        });
+        if (url.includes("/samples/vector")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        if (url.includes("/scan-folder")) {
+          return new Response(
+            JSON.stringify({ root_path: "/tmp/runs", members: [], warnings: [] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ current_path: "/tmp", parent_path: "/", entries: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+    try {
+      resetBridgedDesktopOriginForTests();
+
+      // 1. Bridged local ControlRoomApi -> GET, POST, and binary GET all carry exact-origin Bearer bridge token.
+      const localRecords: RecordedCall[] = [];
+      const localApi = new ControlRoomApi({
+        allowLocalBridgeCapability: true,
+        baseUrl: "http://127.0.0.1:41234",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(localRecords),
+      });
+      const bridgedClient = createTrajectoryPostprocessingClient({
+        api: localApi,
+        fetchImpl: createSpyFetch(localRecords),
+        sessionless: true,
+      });
+
+      await bridgedClient.browseWorkspaceDirectory("/tmp");
+      await bridgedClient.scanTrajectoryFolder({ folder_path: "/tmp/runs", recursive: true });
+      const binRes = await bridgedClient.fetchRunScopedVectorField({
+        runId: "run-1",
+        quantityId: "m",
+        decode: false,
+      });
+      expect(binRes.buffer.byteLength).toBe(4);
+      expect(localRecords).toHaveLength(3);
+      expect(localRecords[0]?.method).toBe("GET");
+      expect(localRecords[0]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(localRecords[1]?.method).toBe("POST");
+      expect(localRecords[1]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(localRecords[1]?.bodyText).toContain("/tmp/runs");
+      expect(localRecords[2]?.method).toBe("GET");
+      expect(localRecords[2]?.authorization).toBe(`Bearer ${bridgeToken}`);
+
+      // 2. Standalone client (no api passed, matching local 127.0.0.1:41234 origin) also attaches bridge Bearer token.
+      const standaloneRecords: RecordedCall[] = [];
+      const standaloneClient = createTrajectoryPostprocessingClient({
+        fetchImpl: createSpyFetch(standaloneRecords),
+        sessionless: true,
+      });
+      await standaloneClient.browseWorkspaceDirectory("/tmp");
+      await standaloneClient.scanTrajectoryFolder({ folder_path: "/tmp/runs" });
+      expect(standaloneRecords).toHaveLength(2);
+      expect(standaloneRecords[0]?.authorization).toBe(`Bearer ${bridgeToken}`);
+      expect(standaloneRecords[1]?.authorization).toBe(`Bearer ${bridgeToken}`);
+
+      // 3. Remote ControlRoomApi and foreign baseUrl NEVER query or leak the local bridge token.
+      invokeMock.mockClear();
+      const remoteCookieRecords: RecordedCall[] = [];
+      const remoteCookieApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://localhost:9999",
+        credentialsMode: "include",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(remoteCookieRecords),
+      });
+      const remoteCookieClient = createTrajectoryPostprocessingClient({
+        api: remoteCookieApi,
+        fetchImpl: createSpyFetch(remoteCookieRecords),
+        sessionless: true,
+      });
+      await remoteCookieClient.browseWorkspaceDirectory("/tmp");
+      await remoteCookieClient.scanTrajectoryFolder({ folder_path: "/tmp/runs" });
+      expect(remoteCookieRecords).toHaveLength(2);
+      expect(remoteCookieRecords[0]?.authorization).toBeNull();
+      expect(remoteCookieRecords[0]?.credentials).toBe("include");
+      expect(remoteCookieRecords[1]?.authorization).toBeNull();
+      expect(remoteCookieRecords[1]?.credentials).toBe("include");
+
+      const remoteBearerRecords: RecordedCall[] = [];
+      const remoteBearerApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        authToken: "remote-bearer-token-999",
+        baseUrl: "https://hpc.example.org/backend_1",
+        expectedApiInstance: null,
+        fetchImpl: createSpyFetch(remoteBearerRecords),
+      });
+      const remoteBearerClient = createTrajectoryPostprocessingClient({
+        api: remoteBearerApi,
+        fetchImpl: createSpyFetch(remoteBearerRecords),
+        sessionless: true,
+      });
+      await remoteBearerClient.browseWorkspaceDirectory("/tmp");
+      expect(remoteBearerRecords[0]?.authorization).toBe("Bearer remote-bearer-token-999");
+
+      const foreignStandaloneRecords: RecordedCall[] = [];
+      const foreignStandaloneClient = createTrajectoryPostprocessingClient({
+        baseUrl: "http://localhost:9999",
+        fetchImpl: createSpyFetch(foreignStandaloneRecords),
+        sessionless: true,
+      });
+      await foreignStandaloneClient.browseWorkspaceDirectory("/tmp");
+      expect(foreignStandaloneRecords[0]?.authorization).toBeNull();
+      expect(invokeMock).not.toHaveBeenCalled();
+    } finally {
+      resetBridgedDesktopOriginForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
     }
   });
 });

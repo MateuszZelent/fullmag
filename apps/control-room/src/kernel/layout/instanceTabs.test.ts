@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  resetBridgedDesktopOriginForTests,
+  setBridgedDesktopOrigin,
+} from "../api/apiRuntimeTarget";
+import {
   INSTANCE_TAB_FRAME_NAME,
   INSTANCE_TABS_STORAGE_KEY,
   MAX_MOUNTED_FRAMES,
@@ -118,7 +122,9 @@ describe("instanceTabs", () => {
 });
 
 describe("instanceOrigin", () => {
-  it("keeps the page host name and protocol", () => {
+  afterEach(() => resetBridgedDesktopOriginForTests());
+
+  it("keeps the page host name and protocol when unbridged", () => {
     expect(instanceOrigin(3210, { hostname: "127.0.0.1", protocol: "http:" })).toBe(
       "http://127.0.0.1:3210",
     );
@@ -128,10 +134,31 @@ describe("instanceOrigin", () => {
     expect(instanceOrigin(3210, { hostname: "[::1]", protocol: "http:" })).toBe("http://[::1]:3210");
     expect(instanceOrigin(3210, { hostname: "::1", protocol: "http:" })).toBe("http://[::1]:3210");
   });
+
+  it("rewrites peer 127.0.0.1 instance origins to localhost when bridged on 127.0.0.1", () => {
+    setBridgedDesktopOrigin("http://127.0.0.1:41234");
+    expect(instanceOrigin(8082, { hostname: "127.0.0.1", protocol: "http:" })).toBe(
+      "http://localhost:8082",
+    );
+    // Own bridge port remains on 127.0.0.1.
+    expect(instanceOrigin(41234, { hostname: "127.0.0.1", protocol: "http:" })).toBe(
+      "http://127.0.0.1:41234",
+    );
+    // Explicit override works independently of module state.
+    expect(
+      instanceOrigin(
+        8082,
+        { hostname: "127.0.0.1", protocol: "http:" },
+        { bridgedDesktopOrigin: null },
+      ),
+    ).toBe("http://127.0.0.1:8082");
+  });
 });
 
 describe("isPeerInstancePort", () => {
-  it("keeps the parent origin out of the peer frames, including default ports", () => {
+  afterEach(() => resetBridgedDesktopOriginForTests());
+
+  it("keeps the parent origin out of the peer frames, including default ports and bridged 127.0.0.1 windows", () => {
     const secure = { hostname: "localhost", origin: "https://localhost", protocol: "https:" };
     const development = {
       hostname: "[::1]",
@@ -141,5 +168,14 @@ describe("isPeerInstancePort", () => {
     expect(isPeerInstancePort(443, secure)).toBe(false);
     expect(isPeerInstancePort(3299, development)).toBe(false);
     expect(isPeerInstancePort(3300, development)).toBe(true);
+
+    setBridgedDesktopOrigin("http://127.0.0.1:41234");
+    const bridged = {
+      hostname: "127.0.0.1",
+      origin: "http://127.0.0.1:41234",
+      protocol: "http:",
+    };
+    expect(isPeerInstancePort(41234, bridged)).toBe(false);
+    expect(isPeerInstancePort(8082, bridged)).toBe(true);
   });
 });
