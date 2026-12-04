@@ -42,7 +42,7 @@ stability conditions, and damping definitions.
   dimensionless ($1$).
 - Damping parameters use $\mathrm{s^{-1}}$ (`MassProportionalDamping.eta_m_per_s`,
   `RayleighDamping.alpha_r_per_s`), $\mathrm{s}$ (`RayleighDamping.beta_r_s`), $\mathrm{Pa\,s}$
-  (`KelvinVoigtDamping.viscosity_voigt_pa_s`, legacy `ElasticMaterial.eta_mech`), or $\mathrm{Hz}$
+  (`KelvinVoigtDamping.viscosity_voigt_pa_s`), or $\mathrm{Hz}$
   (`fQ_longitudinal`, `fQ_transverse`).
 
 (python-api-materials-elastic-materials-assumptions-and-validity)=

@@ -125,9 +125,7 @@ bare magnon frequency crosses the transverse acoustic branch at $f^* = 5.000\,\m
 ### Reproducing the `G5` spectrum
 
 The checked-in G5 script runs `fdm-spectral-probe` and `fem-magnon-polaron-probe` for the spectral
-rows below, and a separate FDM GPU time-domain FFT. Run the G5 command in
-[Reproducing the qualification scripts](#reproducing-the-qualification-scripts) with a native
-FullMag build. A magnetic FDM `Eigenmodes` stage with `include_mechanics=True` has an additional
+rows below, and a separate FDM GPU time-domain FFT. Run the G5 command below with a native FullMag build. A magnetic FDM `Eigenmodes` stage with `include_mechanics=True` has an additional
 input contract: supply a certified mechanical equilibrium through `equilibrium_mechanics`.
 
 ### Verified `G5` results across all four lanes

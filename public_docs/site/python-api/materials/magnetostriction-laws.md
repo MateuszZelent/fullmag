@@ -162,8 +162,8 @@ assert hex_ir["law"]["b4_pa"] == 1.2e6
 
 | Solver | Device | Magnetostriction law support | Qualification boundary |
 |---|---|---|---|
-| FDM | CPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 (`G1`–`G8`) |
-| FDM | GPU | Cubic, isotropic, hexagonal (`B1..B4`), Melcher $\mathcal{O}(\omega^2)$ rotation, Mode 1 & Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
+| FDM | CPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 (`G1`–`G8`) |
+| FDM | GPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
 | FEM | CPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 (`G1`–`G8` + 4-rank MPI `G8`) |
 | FEM | GPU | Cubic in legacy Mode 1. Cubic, isotropic and hexagonal (`B1..B4`) with Melcher rotation in Mode 2 | Validated in FP64 on RTX 4080 SUPER (parity $< 10^{-14}$) |
 
