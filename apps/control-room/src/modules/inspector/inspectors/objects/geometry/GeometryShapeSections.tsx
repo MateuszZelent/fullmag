@@ -15,6 +15,7 @@ import type { InspectorSectionSpec } from "../../../template";
 
 import {
   createPolygonVertexRow,
+  primitiveKindDisplayLabel,
   validateArchWaveguide,
   validateSimplePolygon,
   validateTorusRadii,
@@ -104,7 +105,7 @@ export function buildGeometryShapeSections({
       icon: Shapes,
       defaultOpen: true,
       showWhen: (d) => !d.compositeSummary,
-      summary: (d) => d.primitiveKind,
+      summary: (d) => primitiveKindDisplayLabel(d.primitiveKind),
       rows: [
         {
           key: "draftName",
@@ -149,7 +150,7 @@ export function buildGeometryShapeSections({
             },
             {
               value: "PolygonExtrusion",
-              label: "Polygon extrusion (2D contour)",
+              label: "Polygon Prism (2D contour)",
               group: "Waveguides & extrusions",
             },
             {

@@ -6,6 +6,7 @@ import type { SceneResource } from "@/kernel/api/apiTypes";
 import { defaultArrayAxisSpec } from "@/kernel/authoring/array3dModel";
 import { resolveArray3DChildBoundsMeters } from "./Array3DLatticeTableSection";
 import { computeDraftSummaryMetrics } from "./geometrySerialization";
+import { primitiveKindDisplayLabel } from "./geometryShared";
 import {
   analyzeDeleteObjectImpact,
   bakeScaleIntoDraft,
@@ -21,6 +22,38 @@ import {
 } from "./index";
 
 describe("Etap B Geometry Inspector models: BooleanNode, GeometryNode, Transform3D patch, DeleteImpact", () => {
+  it("hides dimensions for invalid primitive drafts", () => {
+    const selection = {
+      kind: "builder.primitive",
+      label: "New sphere",
+      moduleSource: "explorer" as const,
+      nodeId: "geometry:draft:sphere",
+      objectId: null,
+      ref: null,
+    };
+    const baseDraft = buildBaselineFromScene(selection, null, true);
+
+    expect(
+      computeDraftSummaryMetrics({
+        ...baseDraft,
+        primitiveKind: "Sphere",
+        radius: -1e-9,
+      }),
+    ).toEqual({ spanText: null, volumeText: null });
+    expect(
+      computeDraftSummaryMetrics({
+        ...baseDraft,
+        majorRadius: 80e-9,
+        minorRadius: 80e-9,
+        primitiveKind: "Torus",
+      }),
+    ).toEqual({ spanText: null, volumeText: null });
+  });
+
+  it("uses Polygon Prism as the shared user-facing primitive name", () => {
+    expect(primitiveKindDisplayLabel("PolygonExtrusion")).toBe("Polygon Prism");
+  });
+
   it("serializes Cone, Torus, and PolygonPrism in canonical Etap B contract format", () => {
     const baseSelection = {
       kind: "builder.primitive",

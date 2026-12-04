@@ -30,11 +30,21 @@ describe("spin-wave artifact invalidation", () => {
     const lateKey = `session=s&epoch=late|${ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH}`;
     unsubscribe.push(resources.subscribe(lateKey, () => {}));
     expect(resources.getRevision(lateKey)).toBe(17);
+    const replacementKey = `session=replacement&epoch=e|${ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH}`;
+    unsubscribe.push(resources.subscribe(replacementKey, () => {}));
+    expect(resources.getRevision(replacementKey)).not.toBe(17);
     publish("logs", 18);
     publish("artifacts", 16);
     for (const key of keys) expect(resources.getRevision(key)).toBe(17);
     publish("artifacts", 19, "r2");
     for (const key of keys) expect(resources.getRevision(key)).toBe(19);
+    expect(resources.getRevision(replacementKey)).not.toBe(19);
+    bridge.handleEvent({ type: "hello", session_id: "replacement", run_id: "other", seq: ++sequence, payload: { resource_revisions: {} } });
+    bridge.handleEvent({
+      type: "resource.batch_changed", session_id: "replacement", run_id: "other", seq: ++sequence,
+      payload: { changes: [{ resource: "artifacts", revision: 1, recommended_fetch: DATA_ARTIFACTS_PATH }] },
+    });
+    expect(resources.getRevision(replacementKey)).toBe(1);
     for (const release of unsubscribe) release();
   });
 });

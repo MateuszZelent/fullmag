@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
@@ -13,25 +14,25 @@ EXTENSION = ROOT / "public_docs/site/_extensions/documentation_changelog.py"
 WORKFLOW = ROOT / ".github/workflows/documentation.yml"
 
 
-def _git_shas(*pathspecs: str, limit: int = 40) -> list[str]:
+def _git_shas(repository: Path, *pathspecs: str, limit: int = 40) -> list[str]:
     result = subprocess.run(
         [
             "git",
             "log",
             "--first-parent",
             "--no-merges",
-            f"-{limit}",
+            f"--max-count={limit}",
             "--format=%H",
             "--",
             *pathspecs,
         ],
-        cwd=ROOT,
+        cwd=repository,
         check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
     )
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return result.stdout.splitlines()
 
 
 class DocumentationChangelogTabsContractTests(unittest.TestCase):
@@ -56,9 +57,9 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
         self.assertIn(":(exclude)**/*.md", extension)
         self.assertIn(":(exclude)**/*.rst", extension)
 
-    def test_current_history_scopes_resolve_to_different_commits(self) -> None:
-        documentation_shas = _git_shas("public_docs/site", limit=40)
-        code_shas = _git_shas(
+    def test_history_scopes_include_mixed_commits_in_both_tabs(self) -> None:
+        documentation_paths = ("public_docs/site",)
+        code_paths = (
             ".",
             ":(exclude)public_docs/site",
             ":(exclude)docs",
@@ -78,13 +79,34 @@ class DocumentationChangelogTabsContractTests(unittest.TestCase):
             ":(exclude)scripts/physics_diagrams",
             ":(exclude)scripts/generate_physics_diagrams.py",
             ":(exclude)scripts/test_public_docs_physics_diagrams.py",
-            limit=40,
         )
-        self.assertTrue(documentation_shas)
-        self.assertTrue(code_shas)
-        self.assertNotEqual(documentation_shas, code_shas)
-        self.assertTrue(set(documentation_shas) - set(code_shas))
-        self.assertTrue(set(code_shas) - set(documentation_shas))
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git = [
+                "git", "-c", "user.name=Documentation Fixture",
+                "-c", "user.email=docs-ci@example.test",
+            ]
+            subprocess.run([*git, "init", "--quiet", "--template="], cwd=repo, check=True)
+
+            def commit(message: str, *paths: str) -> str:
+                for name in paths:
+                    file = repo / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(message + "\n", encoding="utf-8")
+                subprocess.run([*git, "add", "--", *paths], cwd=repo, check=True)
+                subprocess.run([*git, "commit", "--quiet", "-m", message], cwd=repo, check=True)
+                return _git_shas(repo, ".", limit=1)[0]
+
+            docs = "public_docs/site/example.md"
+            code = "apps/control-room/src/example.ts"
+            code_sha = commit("Change the application", code)
+            docs_sha = commit("Document the application", docs)
+            self.assertEqual(_git_shas(repo, *documentation_paths), [docs_sha])
+            self.assertEqual(_git_shas(repo, *code_paths), [code_sha])
+
+            mixed_sha = commit("Change and document one behavior", code, docs)
+            self.assertEqual(_git_shas(repo, *documentation_paths), [mixed_sha, docs_sha])
+            self.assertEqual(_git_shas(repo, *code_paths), [mixed_sha, code_sha])
 
     def test_workflow_verifies_both_panels_and_directory_report(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")

@@ -4956,8 +4956,8 @@ mod tests {
 
     #[test]
     fn idle_projection_polls_on_two_mebibyte_tokio_worker_stack() {
-        // Explicitly retain the production-sized stack even if the test runner
-        // sets RUST_MIN_STACK. No environment or storage admission is changed.
+        // Keep the idle projection within the low-stack regression budget
+        // independently of the test runner's RUST_MIN_STACK.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_stack_size(2 * 1024 * 1024)

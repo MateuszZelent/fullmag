@@ -8,18 +8,30 @@ import type { KernelApi } from "../types";
  * subtrees while a session is created, which remounts the dialog, so the
  * intent lives here instead of in dialog state.
  */
-let pendingSessionId: string | null = null;
+export type DomainSetupNavigationTarget = "model" | "universe";
 
-export function requestDomainSetupNavigation(sessionId: string): void {
-  pendingSessionId = sessionId;
+let pendingRequest: {
+  sessionId: string;
+  target: DomainSetupNavigationTarget;
+} | null = null;
+
+export function requestDomainSetupNavigation(
+  sessionId: string,
+  target: DomainSetupNavigationTarget = "universe",
+): void {
+  pendingRequest = { sessionId, target };
 }
 
 export function pendingDomainSetupNavigation(): string | null {
-  return pendingSessionId;
+  return pendingRequest?.sessionId ?? null;
+}
+
+export function pendingDomainSetupNavigationTarget(): DomainSetupNavigationTarget | null {
+  return pendingRequest?.target ?? null;
 }
 
 export function cancelDomainSetupNavigation(): void {
-  pendingSessionId = null;
+  pendingRequest = null;
 }
 
 /**
@@ -32,18 +44,28 @@ export function useDomainSetupNavigation(
   scopeKey: string | null,
 ): void {
   useLayoutEffect(() => {
-    if (!sessionId || scopeKey === null || pendingSessionId !== sessionId) return;
-    pendingSessionId = null;
+    if (!sessionId || scopeKey === null || pendingRequest?.sessionId !== sessionId) return;
+    const target = pendingRequest.target;
+    pendingRequest = null;
+    kernel.layout.setActiveViewportMainModule("viewport-3d");
+    kernel.layout.setActiveTab("geometry");
+    kernel.layout.setPanelVisible("left", true);
     kernel.layout.setPanelVisible("right", true);
-    kernel.selection.set(
-      {
-        kind: "universe.root",
-        label: "Universe",
-        nodeId: "model:universe",
-        objectId: null,
-        ref: null,
-      },
-      "ribbon",
-    );
+    kernel.bus.emit("explorer:tab-requested", {
+      source: "explorer",
+      tab: "model",
+    });
+    if (target === "universe") {
+      kernel.selection.set(
+        {
+          kind: "universe.root",
+          label: "Universe",
+          nodeId: "model:universe",
+          objectId: null,
+          ref: null,
+        },
+        "ribbon",
+      );
+    }
   }, [kernel, sessionId, scopeKey]);
 }

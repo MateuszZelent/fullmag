@@ -3529,6 +3529,21 @@ def emit_geometry_materials(
             )
         )
 
+        region_name = obj.get("region_name")
+        if isinstance(region_name, str) and region_name and region_name != obj_name:
+            statements.append(
+                AssignStmt(
+                    target=f"{var_name}.region_name",
+                    value=region_name,
+                    meta=StatementMeta(
+                        domain="geometry_materials",
+                        entity_id=obj_id,
+                        field_path="region_name",
+                        surface=surface,
+                    ),
+                )
+            )
+
         mat_props: dict[str, object] = {}
         mat_ref = obj.get("material_ref")
         if isinstance(mat_ref, str) and mat_ref in materials:

@@ -195,7 +195,7 @@ export function evaluateInspectorRowError<TDraft>(
       return "Enter a finite number, for example 2.6e10.";
     }
     if (row.type === "number" && row.integer && !Number.isInteger(value)) {
-      return "Enter a whole integer value.";
+      return [row.label ?? key, "must be a whole number."].join(" ");
     }
     if (row.min !== undefined) {
       const belowMin =
@@ -236,7 +236,6 @@ interface QuantityNumberFieldProps {
   units?: readonly [UnitOption, ...UnitOption[]];
   activeUnit: UnitOption;
   unitSuffix?: string;
-  integer?: boolean;
   disabled: boolean;
   invalid: boolean;
   describedBy?: string;
@@ -254,7 +253,6 @@ function QuantityNumberField({
   units,
   activeUnit,
   unitSuffix,
-  integer,
   disabled,
   invalid,
   describedBy,
@@ -316,7 +314,7 @@ function QuantityNumberField({
         className="fm-inspector-field__input"
         disabled={disabled}
         id={id}
-        inputMode={integer ? "numeric" : "decimal"}
+        inputMode="decimal"
         spellCheck={false}
         type="text"
         value={rawText}
@@ -328,7 +326,7 @@ function QuantityNumberField({
             setLocalParseError(msg);
             onParseErrorChangeRef.current(msg);
           } else {
-            const finalSI = integer ? Math.round(parsedSI) : parsedSI;
+            const finalSI = parsedSI;
             const canonical = formatQuantityDisplay(finalSI, activeUnit.toSiFactor);
             prevSyncedRef.current = {
               formattedDisplay: canonical,
@@ -349,7 +347,7 @@ function QuantityNumberField({
           setRawText(nextText);
           const parsedSI = parseQuantityInputToSI(nextText, activeUnit.toSiFactor);
           if (parsedSI !== null) {
-            const finalSI = integer ? Math.round(parsedSI) : parsedSI;
+            const finalSI = parsedSI;
             setLocalParseError(null);
             onParseErrorChangeRef.current(null);
             if (!Object.is(finalSI, value)) {
@@ -1134,7 +1132,6 @@ export function PropertyRow<TDraft>({
           describedBy={describedBy}
           disabled={isDisabled}
           id={controlId}
-          integer={row.integer}
           invalid={showErr}
           label={row.label ?? key ?? "Number"}
           resetToken={effectiveResetToken}
