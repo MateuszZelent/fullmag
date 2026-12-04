@@ -3140,6 +3140,8 @@ class Problem:
                 "eden_el",
                 "eden_kin_el",
                 "omega_rot",
+                "pressure",
+                "omega_lat_dot",
             }
             _ELASTIC_ONLY_SCALARS = {
                 "E_el",

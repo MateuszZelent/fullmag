@@ -6815,7 +6815,7 @@
           "annotation": "MagnetoelasticKind",
           "default": "cubic",
           "default_repr": "'cubic'",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "magnetostriction symmetry family",
           "name": "kind",
           "problem_ir": "magnetoelastic_modules[].law.kind",
@@ -6826,14 +6826,14 @@
         {
           "annotation": "str | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "name": "name",
           "required": false
         },
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "first magnetoelastic constant $B_1$",
           "name": "B1",
           "problem_ir": "magnetoelastic_modules[].law.b1",
@@ -6844,7 +6844,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "second magnetoelastic constant $B_2$",
           "name": "B2",
           "problem_ir": "magnetoelastic_modules[].law.b2",
@@ -6855,7 +6855,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "third hexagonal constant $B_3$",
           "name": "B3",
           "problem_ir": "magnetoelastic_modules[].law.b3_pa",
@@ -6866,7 +6866,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "fourth hexagonal shear constant $B_4$",
           "name": "B4",
           "problem_ir": "magnetoelastic_modules[].law.b4_pa",
@@ -6877,7 +6877,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "cubic $[100]$ saturation magnetostriction",
           "name": "lambda_100",
           "problem_ir": "magnetoelastic_modules[].law.b1",
@@ -6888,7 +6888,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "cubic $[111]$ saturation magnetostriction",
           "name": "lambda_111",
           "problem_ir": "magnetoelastic_modules[].law.b2",
@@ -6899,7 +6899,7 @@
         {
           "annotation": "float | None",
           "default_repr": "None",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "isotropic saturation magnetostriction",
           "name": "lambda_s",
           "problem_ir": "magnetoelastic_modules[].law.lambda_s",
@@ -6911,7 +6911,7 @@
           "annotation": "bool",
           "default": true,
           "default_repr": "True",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "enable Melcher $\\mathcal{O}(\\omega^2)$ rotational coupling",
           "name": "include_rotation",
           "problem_ir": "magnetoelastic_modules[].include_lattice_rotation",
@@ -6923,23 +6923,41 @@
           "annotation": "bool",
           "default": false,
           "default_repr": "False",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "name": "include_shape_rotation",
           "required": false
         },
         {
-          "annotation": "bool",
-          "default": false,
-          "default_repr": "False",
-          "kind": "positional_or_keyword",
+          "annotation": "bool | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
           "name": "include_barnett_field",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "include_barnett_gyromagnetic",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float]",
+          "default": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "default_repr": "(0.0, 0.0, 1.0)",
+          "kind": "keyword_only",
+          "name": "shape_normal",
           "required": false
         },
         {
           "annotation": "AnisotropyReference",
           "default": "stress_free",
           "default_repr": "'stress_free'",
-          "kind": "positional_or_keyword",
+          "kind": "keyword_only",
           "meaning": "reference state for $K_{c1}$ renormalization",
           "name": "anisotropy_reference",
           "problem_ir": "magnetoelastic_modules[].anisotropy_reference",
@@ -23696,6 +23714,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "a11a67eaaa2752636c3204b9b6907164334591bb835a2de540b307e1c54b488e",
+  "schema_sha256": "d75d60eb052596fffc9b64ffd3d75c3b53dc6dab5ff974d80af12583f34ac7ba",
   "schema_version": "dsl_schema.v1"
 }

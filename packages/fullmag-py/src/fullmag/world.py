@@ -5083,7 +5083,17 @@ def _attach_stage_autosave(
         raise TypeError("autosave policy must be StageAutosave")
     _validate_stage_autosave_clock(stage_kind, policy)
     if not _state._magnets and any(solid._elasticity is not None for solid in _state._solids):
-        _allowed_fields = {"u", "u_dot", "eps", "sigma", "eden_el", "eden_kin_el", "omega_rot"}
+        _allowed_fields = {
+            "u",
+            "u_dot",
+            "eps",
+            "sigma",
+            "eden_el",
+            "eden_kin_el",
+            "omega_rot",
+            "pressure",
+            "omega_lat_dot",
+        }
         _allowed_scalars = {
             "E_el",
             "E_kin_el",

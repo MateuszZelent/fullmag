@@ -6295,6 +6295,7 @@ mod tests {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+            shape_normal: [0.0, 0.0, 1.0],
         });
         let restored_active = scene_document_from_script_builder(&exported);
         let active_yig = restored_active
@@ -6358,6 +6359,7 @@ mod tests {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::StressFree,
+            shape_normal: [0.0, 0.0, 1.0],
         });
 
         // Also add an unassigned pure-elastic geometry (no magnetic fields) with active elasticity.

@@ -52,6 +52,8 @@ struct SpatialMagneticFieldViews {
     const double *ea_y_node = nullptr;
     const double *ea_z_node = nullptr;
     uint32_t ea_node_len = 0u;
+    const double *alpha_node = nullptr;
+    uint32_t alpha_node_len = 0u;
 };
 
 struct MechanicalFieldSnapshotBuffers {
@@ -65,6 +67,10 @@ struct MechanicalFieldSnapshotBuffers {
     std::vector<double> eden_kin_el;   // n_mech_vertices [J/m^3]
     std::vector<double> omega_rot_3;   // 3 * n_mech_vertices ([omega_yz, omega_xz, omega_xy])
     std::vector<double> sigma_rot_3;   // 3 * n_mech_vertices ([sigma_rot_yz, sigma_rot_xz, sigma_rot_xy])
+    // v2.1 snapshot fields (append-only field_kind 9/10/11):
+    std::vector<double> pressure;        // n_mech_vertices [Pa] (field_kind 9)
+    std::vector<double> omega_lat_dot_3; // 3 * n_mech_vertices [rad/s] (field_kind 10)
+    std::vector<double> sigma_edh_3;     // 3 * n_mech_vertices [Pa] [yz, xz, xy] (field_kind 11)
 
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
@@ -127,7 +133,8 @@ public:
         const MechanicalConstraintSet &constraints,
         bool use_mitc6_ans_eas,
         bool use_b_bar_sri,
-        std::string &error);
+        std::string &error,
+        bool use_taylor_hood_p2_p1 = false);
 
     /// Attach optional views of spatially varying magnetic material fields on parent mesh
     /// (Ms_field, Ms_element_field, Ku_field, Ku2_field, Kc1_field, uniaxial_axis_*_field).
@@ -189,8 +196,32 @@ public:
         double &out_e_mel_j,
         std::string &error) const;
 
-    /// Compute elastic energy E_el = 0.5 * U^T K U and kinetic energy E_kin = 0.5 * V^T M V.
-    double compute_elastic_energy(const mfem::Vector &u_mech) const;
+    /// Project local lattice angular velocity Omega = 0.5 * curl(v) [rad/s] onto parent FM vertices
+    /// (SoA layout [Ox.., Oy.., Oz..]) for v2.1 direct Barnett LLG torque.
+    bool project_barnett_omega_lat(
+        const mfem::Vector &v_mech,
+        uint32_t n_parent_nodes,
+        double *out_omega_parent_soa,
+        std::string &error) const;
+
+    /// Assemble reciprocal Einstein-de Haas antisymmetric dissipative mechanical load vector (v2.1 Pillar 1).
+    /// When full_drag_in_lhs_damping == true, D_barnett_full is already inside damping_matrix(), so this
+    /// adds +int c * [m x dm/dt + Omega - m x (Omega x m)] . theta(w) dV.
+    /// When full_drag_in_lhs_damping == false, adds +int c * [m x (dm/dt - Omega x m)] . theta(w) dV.
+    bool assemble_barnett_edh_rhs(
+        const double *m_parent_soa,
+        const double *dm_dt_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *v_mech_opt,
+        mfem::Vector &out_f_edh,
+        bool full_drag_in_lhs_damping,
+        std::string &error) const;
+
+    /// Compute elastic energy E_el = 0.5 * U^T K U (or 0.5 * U^T A_uu U + 0.5 * P^T C_pp P for Taylor-Hood)
+    /// and kinetic energy E_kin = 0.5 * V^T M V.
+    double compute_elastic_energy(
+        const mfem::Vector &u_mech,
+        const mfem::Vector *p_mech = nullptr) const;
     double compute_kinetic_energy(const mfem::Vector &v_mech, bool use_lumped_mass = false) const;
 
     /// Reconstruct all nodal mechanical fields strictly in submesh vertex ordering
@@ -202,7 +233,9 @@ public:
         const mfem::Vector &v_mech,
         bool use_lumped_mass,
         MechanicalFieldSnapshotBuffers &out_fields,
-        std::string &error) const;
+        std::string &error,
+        const mfem::Vector *p_mech = nullptr,
+        const double *dm_dt_parent_soa = nullptr) const;
 
     /// Production MITC6/ANS + EAS-1 element stiffness computation for a single Prism6 element
     /// (also directly callable by verification probes for exact rank=12 and torsion=1/36 checks).
@@ -229,6 +262,17 @@ public:
     const mfem::SparseMatrix &damping_matrix() const { return *damp_mat_; }
     const mfem::SparseMatrix *k_rot_matrix() const { return has_any_rotation_ ? k_rot_mat_.get() : nullptr; }
     bool has_any_rotation() const noexcept { return has_any_rotation_; }
+    bool has_any_melcher_rotation() const noexcept { return has_any_melcher_rotation_; }
+    bool has_any_shape_rotation() const noexcept { return has_any_shape_rotation_; }
+    bool has_any_barnett() const noexcept { return has_any_barnett_; }
+    bool use_taylor_hood() const noexcept { return use_taylor_hood_p2_p1_; }
+    int n_p_dofs() const { return p_fespace_ ? p_fespace_->GetNDofs() : 0; }
+    const mfem::FiniteElementSpace *p_fespace() const { return p_fespace_.get(); }
+    const mfem::SparseMatrix *b_pu_matrix() const { return b_pu_mat_.get(); }
+    const mfem::SparseMatrix *c_pp_matrix() const { return c_pp_mat_.get(); }
+    double mu_ref_pa() const noexcept { return mu_ref_pa_; }
+    double h_ref_m() const noexcept { return h_ref_m_; }
+    double alpha_p_static() const noexcept { return alpha_p_static_; }
     int n_vdofs() const { return u_fespace_ ? u_fespace_->GetVSize() : 0; }
     int n_scalar_dofs() const { return u_fespace_ ? u_fespace_->GetNDofs() : 0; }
     const MechanicalSubMeshSpace *mesh_space() const noexcept { return mesh_space_; }
@@ -241,6 +285,8 @@ public:
     // Shared with CUDA setup to keep quadrature, local anisotropy and magnetic mass identical.
     int coupling_quadrature_order(const mfem::FiniteElement &fe, const ElasticRegionMaterial &mat) const;
     bool rotation_active(const ElasticRegionMaterial &mat) const noexcept;
+    bool shape_rotation_active(const ElasticRegionMaterial &mat) const noexcept;
+    bool barnett_active(const ElasticRegionMaterial &mat) const noexcept;
     double inverse_magnetic_weight(uint32_t vertex, const std::vector<double> &parent_magnetic_volumes) const noexcept;
     bool has_spatial_anisotropy_fields() const noexcept;
     ElasticRegionMaterial resolve_local_material_at_qp(
@@ -263,17 +309,28 @@ private:
     std::vector<double> magnetic_volumes_, magnetic_moments_;
     bool use_mitc6_ans_eas_ = false;
     bool use_b_bar_sri_ = false;
+    bool use_taylor_hood_p2_p1_ = false;
     bool has_any_rotation_ = false;
+    bool has_any_melcher_rotation_ = false;
+    bool has_any_shape_rotation_ = false;
+    bool has_any_barnett_ = false;
+    double mu_ref_pa_ = 0.0;
+    double h_ref_m_ = 1.0;
+    double alpha_p_static_ = 1.0;
 
     std::unique_ptr<mfem::H1_FECollection> fec_;
     std::unique_ptr<mfem::FiniteElementSpace> u_fespace_;
-    // Linear H1 space on SubMesh for exact m_h interpolation on parent vertices (p_m = 1).
+    // Linear H1 space on SubMesh for exact m_h interpolation on parent vertices (p_m = 1)
+    // and continuous P1 pressure space for Taylor-Hood [H1(P2)]^3 x H1(P1^cont).
     std::unique_ptr<mfem::H1_FECollection> m_linear_fec_;
+    std::unique_ptr<mfem::FiniteElementSpace> p_fespace_;
 
     std::unique_ptr<mfem::SparseMatrix> mass_mat_;
     std::unique_ptr<mfem::SparseMatrix> stiff_mat_;
     std::unique_ptr<mfem::SparseMatrix> damp_mat_;
     std::unique_ptr<mfem::SparseMatrix> k_rot_mat_;
+    std::unique_ptr<mfem::SparseMatrix> b_pu_mat_; // N_p x N_u: B_{a,J} = -int q_a div(N_J) dV
+    std::unique_ptr<mfem::SparseMatrix> c_pp_mat_; // N_p x N_p: C_pp_{ab} = int (1/lambda_split) q_a q_b dV
     mfem::Vector lumped_mass_;
     mfem::Vector lumped_damping_;
 };

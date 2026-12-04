@@ -295,6 +295,7 @@ impl SceneMaterialSourceProperties {
             include_shape_rotation: false,
             include_barnett_gyromagnetic: false,
             anisotropy_reference,
+            shape_normal: [0.0, 0.0, 1.0],
         })
     }
 }

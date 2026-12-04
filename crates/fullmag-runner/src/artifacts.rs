@@ -13101,6 +13101,7 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14024,6 +14025,7 @@ mod tests {
             fdm_cpu_native_hpc: None,
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
+            fem_mechanics_v21_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

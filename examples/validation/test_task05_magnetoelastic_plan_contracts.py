@@ -13,8 +13,8 @@ DSL lowering) inside the managed Docker DEV backend container to verify:
      SpectralZThomasPcg fail-closed rejection / auto routing away on free
      lateral walls or air voids Omega_air.
   3. Multi-component Fredholm rotational-torque contract (06 §1.6),
-     Tet4/Tet10 incompressibility policy (06 §3.3), deferred v2.1 flags
-     (Barnett & shape rotation), coupled eigenmodes without certified
+     Tet4/Tet10 incompressibility & v2.1 Taylor-Hood policy (06 §3.3), v2.1
+     Barnett & Nanson shape-rotation flags, coupled eigenmodes without certified
      EquilibriumMechanicalStateIR, coupled FDM/FEM spectral plan lowering,
      and forced device='gpu' fail-closed without GPU.
 """
@@ -1259,13 +1259,25 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     plan_tet10 = expect_plan_ok("Tet10 nu=0.485 B-bar SPD", ir_tet10_bbar)
     assert plan_tet10["backend_plan"]["mechanics"]["use_b_bar_sri"] is True
 
-    # - Tet10 fail-closed incompressible_taylor_hood_deferred_to_v2_1 for nu_eff >= 0.499
+    # - Tet4 / Tet10 at nu_eff >= 0.499 automatically elevates to v2.1 mixed Taylor-Hood P2/P1
     ir_tet10_extreme = _build_fem_single_body_ir(cell_kind="tet4", fe_order=2, nu=0.4995)
-    expect_plan_err(
-        "Tet10 nu=0.4995 fail-closed",
+    plan_tet10_th = expect_plan_ok(
+        "Tet10 nu=0.4995 v2.1 mixed Taylor-Hood P2/P1",
         ir_tet10_extreme,
-        "incompressible_taylor_hood_deferred_to_v2_1",
     )
+    mech_th = plan_tet10_th["backend_plan"]["mechanics"]
+    assert mech_th["use_taylor_hood_p2_p1"] is True
+    assert mech_th["displacement_order"] == 2
+    assert mech_th["use_b_bar_sri"] is False
+
+    # - Tet4 (linear magnetic mesh fe_order=1) at nu_eff >= 0.499 also elevates to Taylor-Hood P2/P1
+    ir_tet4_th = _build_fem_single_body_ir(cell_kind="tet4", fe_order=1, nu=0.4995)
+    plan_tet4_th = expect_plan_ok(
+        "Tet4 nu=0.4995 v2.1 decoupled Taylor-Hood P2/P1",
+        ir_tet4_th,
+    )
+    assert plan_tet4_th["backend_plan"]["mechanics"]["use_taylor_hood_p2_p1"] is True
+    assert plan_tet4_th["backend_plan"]["mechanics"]["displacement_order"] == 2
 
     # - Prism6 enables MITC6/ANS + EAS-1
     ir_prism6 = _build_fem_single_body_ir(cell_kind="prism6", fe_order=1, nu=0.30, mechanics="elastodynamics")
@@ -1273,12 +1285,15 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     assert plan_prism6["backend_plan"]["mechanics"]["use_mitc6_ans_eas"] is True
     assert plan_prism6["backend_plan"]["mechanics"]["exclude_air_elements"] is True
 
-    # 3(c). Deferred v2.1 flags
+    # 3(c). v2.1 Barnett/EdH and Nanson shape-rotation flags (enabled in v2.1)
     ir_barnett = _build_fem_single_body_ir(include_barnett=True)
-    expect_plan_err("Barnett deferred to v2.1", ir_barnett, "barnett_gyromagnetic_deferred_to_v2_1")
+    plan_barnett = expect_plan_ok("Barnett/EdH v2.1 enabled", ir_barnett)
+    assert plan_barnett["backend_plan"]["mechanics"]["materials_voigt_lab"][0]["include_barnett_gyromagnetic"] is True
 
     ir_shape = _build_fem_single_body_ir(include_shape=True)
-    expect_plan_err("Shape rotation deferred to v2.1", ir_shape, "shape_rotation_deferred_to_v2_1")
+    plan_shape = expect_plan_ok("Nanson shape rotation v2.1 enabled", ir_shape)
+    assert plan_shape["backend_plan"]["mechanics"]["materials_voigt_lab"][0]["include_shape_rotation"] is True
+    assert plan_shape["backend_plan"]["mechanics"]["materials_voigt_lab"][0]["shape_normal"] == [0.0, 0.0, 1.0]
 
     # 3(d). eigenmodes(include_mechanics=True) without certified EquilibriumMechanicalStateIR -> FAIL CLOSED
     fm.reset()

@@ -382,6 +382,9 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             return false;
         }
     }
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, rhs_out, stream)) {
+        return false;
+    }
     if (allow_host_boundaries && poll_interrupt(ctx)) {
         abort_step_after_interrupt(ctx);
         return false;
@@ -972,10 +975,14 @@ static void launch_coupled_dp45_step_fp64(
             if (abort_step_from_tmp(ctx)) return;
         }
 
-        /* Push m0 and h*k1 into non-aliased Hermite endpoint buffers */
+        /* Push m0 and h*k1 into non-aliased Hermite endpoint buffers (plus k1 -> d_cell_dm_dt for Barnett/EdH) */
         if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, stream) ||
             !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, stream)) {
             return;
+        }
+        if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_cell_dm_dt, stream)) return;
+            ws->has_dm_dt = true;
         }
         dp45_coupled_scale_buf_kernel<<<m3_blocks, 256u, 0, stream>>>(ws->d_hermite_h_dm0, 3u * ws->n_cells, dt);
 
@@ -1182,6 +1189,12 @@ static void launch_coupled_dp45_step_fp64(
         }
 
         if (accepted) {
+            if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr && !is_quasistatic) {
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k_fsal, ws->d_cell_dm_dt, stream)) {
+                    return;
+                }
+                ws->has_dm_dt = true;
+            }
             launch_project_frozen_fp64(ctx, stream);
             context_stage_fsal_accepted_step(ctx, dt);
             context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);

@@ -1,8 +1,8 @@
 # Coupled magnon–polaron frequency domain
 
-- Status: reference contract (v2 coupled $(k, \omega)$ eigenmodes & driven response)
+- Status: reference contract (v2.1 coupled $(k, \omega)$ eigenmodes & driven response with Barnett/EdH and Nanson shape rotation)
 - Owners: fullmag-core
-- Last updated: 2026-11-26
+- Last updated: 2026-12-04
 - Parent notes: `docs/physics/0700-shared-magnetoelastic-semantics.md`, `docs/physics/0700-frequency-domain-linearized-llg.md`
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md`
@@ -258,6 +258,50 @@ $\overline{\mathcal{E}}_{\text{ph}}^{(n)} = \frac{1}{4}(u^{(n)})^{\mathsf{H}} K_
 Branch tracking across $\mathbf{k}_m \to \mathbf{k}_{m+1}$ uses the dimensionally uniform energy
 metric $\mathcal{M}_{\text{track}}(\omega_{\text{ref}}) = \operatorname{diag}(\omega_{\text{ref}} M_{G,qq},\; \omega_{\text{ref}}^2 M_{uu})$ [$\mathrm{J}$].
 
+### 2.5 v2.1 Barnett/EdH rotational Gilbert block $\mathcal{D}^{\text{rot}}(\mathbf{k})$ and Nanson shape-rotation blocks
+
+When `include_barnett_gyromagnetic = true` with $\alpha > 0$ or `include_shape_rotation = true`
+(`0700` §§2.5–2.6), the linearized frequency-domain pencil receives two exact variational block
+extensions:
+
+```{math}
+:label: eq-mp-barnett-shape-blocks
+\begin{aligned}
+\mathcal{D}^{\text{rot}}(\mathbf{k}) &=
+\begin{bmatrix}
+D_{qq}^\alpha & D_{qu}^{\text{Barnett}}(\mathbf{k}) \\
+D_{uq}^{\text{Barnett}}(\mathbf{k}) & D_{uu}^{\text{Barnett}}(\mathbf{k})
+\end{bmatrix} \succeq \mathbf{0}, \qquad
+c_{\text{rot}} := \frac{\alpha\mu_0 M_s}{\gamma_0}, \\
+D_{qu}^{\text{Barnett}}(\mathbf{k}) &= \int_{\Omega_{\text{FM}}} c_{\text{rot}}\,T^{\mathsf{H}}\!\left(\mathbf{m}_0 \times \mathbf{B}_\theta(\mathbf{k})\right) dV, \qquad
+D_{uq}^{\text{Barnett}} = \left(D_{qu}^{\text{Barnett}}\right)^{\mathsf{H}}, \\
+D_{uu}^{\text{Barnett}}(\mathbf{k}) &= \int_{\Omega_{\text{FM}}} c_{\text{rot}}\left(\mathbf{m}_0 \times \mathbf{B}_\theta(\mathbf{k})\right)^{\mathsf{H}}\!\left(\mathbf{m}_0 \times \mathbf{B}_\theta(\mathbf{k})\right) dV, \\
+K_{qu}^{\text{shape}}(\mathbf{k})\big|_{\mathbf{s}_0 = \mathbf{0}} &= \int_{\Omega_{\text{FM}}} \mu_0 M_s^2\,T^{\mathsf{H}}\!\left(\hat{\mathbf{n}}_0\mathbf{m}_{0,\perp}^{\mathsf{T}} + m_{0,n}\mathbf{P}_\perp\right)\mathbf{B}_s(\mathbf{k})\,dV, \qquad
+K_{uu}^{\text{shape}}(\mathbf{k}) = \int_{\Omega_{\text{FM}}} \mathbf{B}_s(\mathbf{k})^{\mathsf{H}}\,\mathbf{K}_{ss}^{\text{shape}}(\mathbf{m}_0)\,\mathbf{B}_s(\mathbf{k})\,dV.
+\end{aligned}
+```
+
+- **Schur $\delta\mathbf{v}$ invariance and cross-susceptibility (`G9c`):**
+  The Hermitian positive semi-definite rotational Gilbert block $\mathcal{D}^{\text{rot}}(\mathbf{k})$
+  enters $B_{\text{mp}}$ (`-D_{qu}^{\text{Barnett}}`, `-D_{uq}^{\text{Barnett}}`, `-D_{uu}^{\text{Barnett}}`)
+  and $\mathcal{Z}_{\text{desc}}(\omega)$ (`+\mathrm{i}\omega \mathcal{D}^{\text{rot}}`) under the
+  same diagonal congruence scaling ($\widetilde{D}_{qu}^{\text{Barnett}} = \omega_{\text{ref}} E_{\text{scale}}^{-1} u_{\text{ref}} D_{qu}^{\text{Barnett}}$).
+  Because $\delta\mathbf{v}$ still couples exclusively to $\delta\mathbf{u}$ through $M_{uu}$, the
+  exact 3-block Schur elimination of $\delta\mathbf{v}$ is algebraically unchanged. On a uniform
+  ferromagnet with $\mathbf{m}_0 = \hat{\mathbf{z}}$ and FMR frequency $\omega_0 = \gamma_0 H_0$
+  driven by harmonic lattice rotation $\theta_+(\omega) = \theta_x + \mathrm{i}\theta_y$, solving
+  the coupled linear response reproduces the exact analytical cross-susceptibility
+  $m_+(\omega)/\theta_+(\omega) = \alpha\omega / (\omega_0 - \omega + \mathrm{i}\alpha\omega)$
+  (purely imaginary $-\mathrm{i}$ at $\omega = \omega_0$, with strictly non-negative absorbed power).
+  Whenever $\mathcal{D}^{\text{rot}}$ is nonzero, the pencil is non-Hermitian dissipative and
+  lossless Sylvester inertia slicing is disallowed.
+- **Conservative Nanson shape-rotation blocks (`G10b` / `G10c`):**
+  With $\mathbf{B}_s(\mathbf{k})$ mapping $\delta\mathbf{u} \mapsto \delta\mathbf{s} = -\mathbf{P}_\perp((\nabla - \mathrm{i}\mathbf{k})\delta\mathbf{u})^{\mathsf{T}}\hat{\mathbf{n}}_0$,
+  $K_{qq}^{\text{shape}}$ (when $\mathbf{s}_0 \neq \mathbf{0}$), $K_{qu}^{\text{shape}}(\mathbf{k}) = (K_{uq}^{\text{shape}}(\mathbf{k}))^{\mathsf{H}}$,
+  and $K_{uu}^{\text{shape}}(\mathbf{k})$ enter $L_{\text{mp}}(\mathbf{k})$ as purely conservative
+  Hermitian blocks, preserving lossless Sylvester inertia and exact Goldstone cancellation when
+  uniaxial PMA $K_{u1} = \frac{1}{2}\mu_0 M_s^2$ balances thin-film shape anisotropy.
+
 ---
 
 (mp-fd-symbols-and-si-units)=
@@ -277,6 +321,9 @@ metric $\mathcal{M}_{\text{track}}(\omega_{\text{ref}}) = \operatorname{diag}(\o
 | $\chi_{\text{ph}}^{(n)}$ | dimensionless phonon participation hybridization index | $1$ |
 | $\mathcal{M}_{\text{track}}$ | dimensionally uniform branch-tracking energy metric | $\mathrm{J}$ |
 | $\nu_-^{\text{Herm}}$ | lossless Hermitian Sylvester negative eigenvalue count | $1$ |
+| $\mathcal{D}^{\text{rot}}$ | Hermitian PSD Barnett/EdH rotational Gilbert damping block | $\mathrm{J\,s}, \mathrm{N\,s}, \mathrm{N\,s\,m^{-1}}$ |
+| $D_{qu}^{\text{Barnett}}$ | Barnett/EdH spin-lattice dissipative cross-coupling block | $\mathrm{N\,s}$ |
+| $K_{uu}^{\text{shape}}$ | conservative Nanson shape-rotation mechanical stiffness block | $\mathrm{N\,m^{-1}}$ |
 
 ---
 
@@ -418,7 +465,9 @@ coupled solve can consume a solver allocation or publish fields.
   unconverged `equilibrium_source`, non-positive frequency windows, inconsistent Floquet phase
   metadata, and original-descriptor residuals exceeding $\max(\epsilon_q, \epsilon_\phi, \epsilon_u) > 10^{-8}$.
 - **Unsupported combinations:** Requesting Sylvester inertia slicing with nonzero damping
-  ($\alpha > 0$ or $D_{uu} \neq 0$), requesting `fe_order = 2` (P2), scalar or spatial
+  ($\alpha > 0$, $D_{uu} \neq 0$, or active Barnett/EdH $\mathcal{D}^{\text{rot}} \neq 0$),
+  requesting `fe_order = 2` (P2) or mixed Taylor–Hood `P2/P1` in coupled FEM spectral mode
+  (`fem_coupled_spectral_taylor_hood_unsupported`), scalar or spatial
   interfacial/bulk/rotated DMI, hybrid Fredkin–Koehler FEM-BEM demagnetization, oblique
   `RollerSymmetry` / `LysmerKuhlemeyer` / `AdeCfsPml` / `SpongeAbl`, time-domain
   `PicosecondLaserStrain`, 2.5D waveguide C ABI E2E dispatch on 3D `MeshIR`, multi-$k$ or
@@ -427,14 +476,14 @@ coupled solve can consume a solver allocation or publish fields.
   boundary-correction/inter-region-exchange/legacy-prescribed-strain, or non-periodic /
   laterally non-uniform 1D-in-$z$ FDM eigenmodes fail closed with explicit capability
   diagnostics.
-- **Frozen legacy C ABI `v1` vs. extended production C ABI:** The frozen v1 stub
+- **Frozen legacy C ABI `v1` vs. append-only production C ABI (`v1` / `v21`):** The frozen v1 stub
   `fullmag_fdm_solve_floquet_1d_v1` in `backends/fdm/api/c_api.cpp` intentionally returns
   `FULLMAG_FDM_ERR_UNSUPPORTED` (preserving binary ABI layout freeze for the v1 descriptor
-  header) and directs callers to the append-only production entrypoints
-  `fullmag_fdm_solve_floquet_1d_ext_v1` (1D-in-$z$ multilayer Virieux Floquet–Bloch with full
-  anisotropy, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, dynamic viscous boundary ghost
-  closure, and CPU/GPU selection) and `fullmag_fdm_solve_harmonic_balance_3d_v1` (3D Virieux
-  Harmonic Balance on CPU `oneMKL PARDISO mtype=13` and GPU `cuDSS CUDSS_C_64F`).
+  header). Production calls route through the append-only entrypoints
+  `fullmag_fdm_solve_floquet_1d_ext_v1` / `fullmag_fdm_solve_floquet_1d_v21_v1`,
+  `fullmag_fdm_solve_harmonic_balance_3d_v1` / `fullmag_fdm_solve_harmonic_balance_3d_v21_v1`, and
+  `fullmag_fem_solve_coupled_magnon_polaron_v21_v1` (passing `fullmag_fem_mechanics_v21_ext_v1`
+  without mutating any frozen v1 struct or function signature).
 
 ---
 
@@ -537,14 +586,23 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
   inertia parity against dense LAPACK on small meshes, Melcher birefringence matrix-element ratio
   $|B_2 - K_{u1}|/|B_2 + K_{u1}|$ ($< 10^{-9}$) and 3D doublet-to-singlet gap ratio
   $\sqrt{2}|B_2 - K_{u1}|/|B_2 + K_{u1}|$ ($< 0.5\%$), plus original-descriptor residuals $\le 10^{-8}$.
+- **G9c Barnett/EdH cross-susceptibility & G10b/G10c Nanson shape rotation (`examples/validation/magnetoelastic_g{9,10}_*.py`):**
+  Verifies exact frequency-domain Barnett cross-susceptibility
+  $m_+/\theta_+ = \alpha\omega / (\omega_0 - \omega + \mathrm{i}\alpha\omega)$ ($< 10^{-6}$ across
+  all 4 lanes, plus 1D-$z$ Floquet rotational Gilbert damping), exact 1D-$z$ Floquet Goldstone
+  cancellation at $K_{u1} = \frac{1}{2}\mu_0 M_s^2$, and Xu et al. chiral SAW drive & nonreciprocal
+  rectification $P(+k)/P(-k)$.
 
 ---
 
 (mp-fd-limitations)=
 ## 11. Limitations
 
-- Lossless Sylvester inertia cannot be applied directly to damped non-Hermitian pencils ($\alpha > 0$
-  or $D_{uu} \neq 0$) or frequency-dependent `CFS-PML` eigenproblems.
+- Lossless Sylvester inertia cannot be applied directly to damped non-Hermitian pencils ($\alpha > 0$,
+  $D_{uu} \neq 0$, or active Barnett/EdH $\mathcal{D}^{\text{rot}} \neq 0$) or frequency-dependent
+  `CFS-PML` eigenproblems.
+- Mixed Taylor–Hood `P2/P1` ($\nu_{\text{eff}} \ge 0.499$) is unsupported in coupled FEM
+  frequency-domain spectral solves (`fem_coupled_spectral_taylor_hood_unsupported`).
 - Coupled FDM 1D-in-$z$ Floquet–Bloch eigenmodes require periodic lateral $(x, y)$ boundary
   conditions, zero lateral magnetic-to-mechanical subgrid offset, and laterally uniform $(x, y)$
   material, $\mathbf{m}_0$, $\mathbf{u}_0$, $M_s$, $A_{\text{ex}}$, $\alpha$, and static field
@@ -594,6 +652,8 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 | `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_harmonic_balance_3d` | Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (`oneMKL PARDISO mtype=13` CPU / `cuDSS` GPU dispatch) with unscaled block residual and absorbed power certification. | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` | `gpu_cusolver_zgeev_colmajor` | Genuine GPU 1D-in-$z$ Floquet eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`) and GPU 3D Harmonic Balance via complex `cuDSS` (`CUDSS_C_64F`, physical residuals and pivot telemetry) with receipt-accounted transfers. | `implemented` |
 | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_coupled_eigen` | Production FDM CPU/GPU runner wiring for `FdmEigenPlanIR` and `FdmFrequencyResponsePlanIR`, strict `EquilibriumMechanicalStateIR` validation, independent sector damping policies, and canonical artifact emission. | `implemented` |
+| `examples/validation/magnetoelastic_g9_barnett_edh.py` | `run_g9` | Gate `G9c` frequency-domain Barnett/EdH cross-susceptibility $m_+/\theta_+$ and 1D-$z$ Floquet rotational damping validation. | `implemented` |
+| `examples/validation/magnetoelastic_g10_shape_rotation.py` | `run_g10` | Gate `G10b`/`G10c` Nanson shape-rotation spectral Goldstone cancellation and Xu et al. chiral SAW nonreciprocity validation. | `implemented` |
 
 ### Baza zespolonego pola magnetycznego w odpowiedzi wymuszonej
 
