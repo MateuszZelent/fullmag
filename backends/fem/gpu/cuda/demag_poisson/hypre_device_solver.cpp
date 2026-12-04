@@ -13,6 +13,7 @@
 #include "context.hpp"
 #include "core/demag_linear_solve_validation.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
@@ -279,14 +280,22 @@ bool initialize_demag_poisson_hypre_device_solver(
         return false;
     }
 
+    const bool periodic_reduction = demag_periodic_poisson_reduction_requested(ctx);
+    const bool tie_reduction = demag_scalar_potential_tie_reduction_requested(ctx);
+    if (periodic_reduction && tie_reduction) {
+        error = "GPU Poisson demag cannot combine periodic and scalar-potential tie reductions";
+        return false;
+    }
     auto *A_bc = static_cast<mfem::SparseMatrix *>(
-        demag_periodic_poisson_reduction_requested(ctx)
+        periodic_reduction
             ? ctx.poisson_demag.periodic_matrix
-            : ctx.poisson_demag.poisson_bc_op);
+            : (tie_reduction ? ctx.poisson_demag.tie_matrix : ctx.poisson_demag.poisson_bc_op));
     if (A_bc == nullptr) {
-        error = demag_periodic_poisson_reduction_requested(ctx)
+        error = periodic_reduction
             ? "GPU periodic Poisson demag requires an initialized periodic reduced operator"
-            : "GPU Poisson demag requires an initialized Poisson boundary-conditioned operator";
+            : (tie_reduction
+                   ? "GPU scalar-potential tie Poisson demag requires an initialized tie reduced operator"
+                   : "GPU Poisson demag requires an initialized Poisson boundary-conditioned operator");
         return false;
     }
     ensure_mpi_initialized();

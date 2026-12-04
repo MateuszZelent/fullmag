@@ -102,6 +102,7 @@ bool poisson_resources_present(const Context &ctx)
         poisson.solution_vec != nullptr ||
         poisson.recovery_workspace != nullptr ||
         poisson.periodic_workspace != nullptr ||
+        poisson.tie_matrix != nullptr ||
         poisson.tie_workspace != nullptr ||
         poisson.hypre_workspace != nullptr ||
         poisson.gpu_workspace != nullptr;

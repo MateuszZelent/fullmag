@@ -313,11 +313,15 @@ bool initialize_demag_tie_poisson_reduction(
     }
 
     try {
+        ctx.poisson_demag.tie_matrix = reduce_sparse_matrix_by_tie_classes(A, ctx);
+        if (ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON) {
+            ctx.poisson_demag.tie_reduced_ready = true;
+            return true;
+        }
 #ifdef MFEM_USE_MPI
         ensure_mpi_initialized();
         mfem::Hypre::Init();
 #endif
-        ctx.poisson_demag.tie_matrix = reduce_sparse_matrix_by_tie_classes(A, ctx);
         ctx.poisson_demag.tie_rhs =
             new mfem::Vector(static_cast<int>(ctx.mesh.scalar_potential_tie_reduced_node_count));
         auto *tie_solution =

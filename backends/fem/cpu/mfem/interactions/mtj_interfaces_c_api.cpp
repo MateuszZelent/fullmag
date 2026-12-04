@@ -117,9 +117,11 @@ bool validate_split_interface_demag_tie_contract(
     if (!has_split_pair) {
         return true;
     }
-    if (gpu_lane_requested(ctx)) {
+    if (gpu_lane_requested(ctx) &&
+        (ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
+         !ctx.poisson_demag.gpu_workspace_ready)) {
         error =
-            "touching_split_interface scalar-potential tie demag is unsupported on FEM GPU until M2.2e; fallback=none";
+            "touching_split_interface scalar-potential tie demag on FEM GPU requires gpu_demag_mode=DEVICE_HYPRE_POISSON and initialized GPU workspace; fallback=none";
         return false;
     }
     if (ctx.demag.realization == FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER) {

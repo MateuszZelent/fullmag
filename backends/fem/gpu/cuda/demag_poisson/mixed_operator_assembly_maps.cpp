@@ -44,7 +44,17 @@ bool assemble_mixed_demag_operators_with_row_maps(
     mfem::FiniteElementSpace *potential_fes = input.potential_fes;
     mfem::FiniteElementSpace *state_fes = input.state_fes;
     const bool periodic_node_class_reduction = input.periodic_node_class_reduction;
+    const bool tie_node_class_reduction = input.tie_node_class_reduction;
     const bool dg0_lumped = input.dg0_lumped;
+    const auto scalar_class_dof = [&](uint32_t dof) -> uint32_t {
+        if (periodic_node_class_reduction) {
+            return periodic_scalar_column(ctx, dof);
+        }
+        if (tie_node_class_reduction) {
+            return tie_scalar_column(ctx, dof);
+        }
+        return dof;
+    };
     const int expected_potential_order = input.expected_potential_order;
     const uint64_t state_rows = input.state_rows;
     const uint64_t potential_rows = input.potential_rows;
@@ -92,8 +102,8 @@ bool assemble_mixed_demag_operators_with_row_maps(
         const mfem::FiniteElement *potential_fe = potential_fes->GetFE(elem);
         const mfem::FiniteElement *state_fe = state_fes->GetFE(elem);
         if (potential_fe == nullptr || potential_fe->GetOrder() != expected_potential_order) {
-            error = periodic_node_class_reduction
-                ? "strict FEM GPU periodic demag found a non-P1 element in the potential FE space"
+            error = (periodic_node_class_reduction || tie_node_class_reduction)
+                ? "strict FEM GPU node-class-reduced demag found a non-P1 element in the potential FE space"
                 : "strict FEM GPU nonperiodic demag found an element whose order differs from the resolved potential order";
             return false;
         }
@@ -206,9 +216,7 @@ bool assemble_mixed_demag_operators_with_row_maps(
             if (magnetic_element) {
                 for (int i = 0; i < potential_ndof; ++i) {
                     const uint32_t potential_dof = potential_true_dofs[static_cast<size_t>(i)];
-                    const uint32_t row = periodic_node_class_reduction
-                        ? periodic_scalar_column(ctx, potential_dof)
-                        : potential_dof;
+                    const uint32_t row = scalar_class_dof(potential_dof);
                     for (int k = 0; k < state_ndof; ++k) {
                         Triple &entry = rhs_entries[static_cast<size_t>(row)]
                             [state_nodes[static_cast<size_t>(k)]];
@@ -235,9 +243,8 @@ bool assemble_mixed_demag_operators_with_row_maps(
                 const uint32_t row = state_nodes[static_cast<size_t>(i)];
                 const double projection_weight = state_shape(i) * w;
                 for (int k = 0; k < potential_ndof; ++k) {
-                    const uint32_t scalar_col = periodic_node_class_reduction
-                        ? periodic_scalar_column(ctx, potential_true_dofs[static_cast<size_t>(k)])
-                        : potential_true_dofs[static_cast<size_t>(k)];
+                    const uint32_t scalar_col =
+                        scalar_class_dof(potential_true_dofs[static_cast<size_t>(k)]);
                     const double signed_weight = projection_weight *
                         potential_signs[static_cast<size_t>(k)];
                     if (!add_finite(

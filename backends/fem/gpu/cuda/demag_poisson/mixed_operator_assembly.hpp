@@ -59,6 +59,21 @@ inline uint32_t periodic_scalar_column(const Context &ctx, uint32_t node)
     return ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
 }
 
+inline uint64_t tie_scalar_row_count(const Context &ctx)
+{
+    return ctx.mesh.scalar_potential_tie_reduced_node.empty()
+        ? ctx.mesh.n_nodes
+        : ctx.mesh.scalar_potential_tie_reduced_node_count;
+}
+
+inline uint32_t tie_scalar_column(const Context &ctx, uint32_t node)
+{
+    if (ctx.mesh.scalar_potential_tie_reduced_node.empty()) {
+        return node;
+    }
+    return ctx.mesh.scalar_potential_tie_reduced_node[static_cast<size_t>(node)];
+}
+
 #if FULLMAG_HAS_MFEM_STACK
 // Validated inputs from build_mixed_demag_operators() in operators.cpp.
 struct MixedDemagAssemblyInput {
@@ -67,6 +82,7 @@ struct MixedDemagAssemblyInput {
     mfem::FiniteElementSpace *potential_fes = nullptr;
     mfem::FiniteElementSpace *state_fes = nullptr;
     bool periodic_node_class_reduction = false;
+    bool tie_node_class_reduction = false;
     // Use element-wise DG0 Ms with lumped nodal moment weights (recovery weighted by Ms).
     bool dg0_lumped = false;
     int expected_potential_order = 0;

@@ -284,6 +284,20 @@ int copy_gpu_poisson_demag_phi_f64(
         }
         return FULLMAG_FEM_OK;
     }
+    if (mesh.scalar_potential_tie_reduced_node.size() == static_cast<size_t>(out_len) &&
+        mesh.scalar_potential_tie_reduced_node_count == rows) {
+        // Split-interface tie lane: node-class-reduced P1 potential, lifted to mesh nodes.
+        for (uint64_t node = 0; node < out_len; ++node) {
+            const uint32_t reduced =
+                mesh.scalar_potential_tie_reduced_node[static_cast<size_t>(node)];
+            if (reduced >= rows) {
+                error = "GPU Poisson demag scalar-potential tie lift map is invalid";
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            out[node] = true_dofs[reduced];
+        }
+        return FULLMAG_FEM_OK;
+    }
     auto *potential_fes = ctx.poisson_demag.potential_fes;
     if (potential_fes == nullptr ||
         static_cast<uint64_t>(potential_fes->GetTrueVSize()) != rows) {

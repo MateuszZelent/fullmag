@@ -18,13 +18,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include <cuda_runtime.h>
+#endif
 
 namespace {
 
@@ -417,7 +425,11 @@ fullmag_fem_backend *create_demag_backend(
     const fullmag_fem_mixed_body_certificate_v2 *cert_v2,
     const std::vector<double> *ms_elem,
     const std::vector<double> *a_elem,
-    const std::vector<uint32_t> *tie_pairs_override = nullptr)
+    const std::vector<uint32_t> *tie_pairs_override = nullptr,
+    bool use_gpu = false,
+    fullmag_fem_gpu_demag_mode gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_UNSPECIFIED,
+    fullmag_fem_gpu_demag_solver_strategy_v1 gpu_strategy =
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)
 {
     fullmag_fem_plan_desc plan{};
     plan.mesh = f.mesh_desc();
@@ -440,6 +452,9 @@ fullmag_fem_backend *create_demag_backend(
         0u,
     };
     plan.demag_realization = demag_realization;
+    plan.robin_beta_mode =
+        (demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN) ? 2 : 0;
+    plan.robin_beta_factor = 0.0;
     plan.initial_magnetization_xyz = m_xyz.data();
     plan.initial_magnetization_len = m_xyz.size();
     plan.dt_seconds = 1.0e-13;
@@ -453,9 +468,9 @@ fullmag_fem_backend *create_demag_backend(
     }
     plan.use_consistent_mass = 0u;
     plan.eager_initial_effective_field = 1u;
-    plan.gpu_device_index = -1;
-    plan.mfem_device_string = "cpu";
-    plan.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_UNSPECIFIED;
+    plan.gpu_device_index = use_gpu ? 0 : -1;
+    plan.mfem_device_string = use_gpu ? "cuda" : "cpu";
+    plan.gpu_demag_mode = use_gpu ? gpu_demag_mode : FULLMAG_FEM_GPU_DEMAG_UNSPECIFIED;
 
     fullmag_fem_plan_desc_v2 plan_v2{};
     plan_v2.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
@@ -477,7 +492,8 @@ fullmag_fem_backend *create_demag_backend(
     fullmag_fem_plan_desc_v5 plan_v5{};
     plan_v5.abi_version = FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION;
     plan_v5.struct_size = sizeof(fullmag_fem_plan_desc_v5);
-    plan_v5.gpu_demag_solver_strategy = FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO;
+    plan_v5.gpu_demag_solver_strategy =
+        use_gpu ? gpu_strategy : FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO;
     plan_v5.base = plan_v4;
 
     const auto &ties = tie_pairs_override != nullptr ? *tie_pairs_override : f.tie_pairs;
@@ -815,12 +831,761 @@ void test_fail_closed_guards()
     std::printf("[split_demag_contract] fail-closed guards: OK\n");
 }
 
-} // namespace
+void check_gpu_created(fullmag_fem_backend *be, const char *msg)
+{
+    if (be == nullptr) {
+        const char *err = fullmag_fem_backend_last_error(nullptr);
+        std::fprintf(
+            stderr,
+            "FAIL: %s (last_error=%s)\n",
+            msg,
+            err != nullptr ? err : "<null>");
+        std::exit(1);
+    }
+}
 
-int main()
+void enforce_strict_gpu(fullmag_fem_backend *be, const char *msg)
+{
+    check(
+        fullmag_fem_backend_set_gpu_execution_request_v1(
+            be, FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) == FULLMAG_FEM_OK,
+        msg);
+}
+
+bool write_all(int fd, const void *buf, size_t len)
+{
+    const auto *ptr = static_cast<const unsigned char *>(buf);
+    size_t written = 0u;
+    while (written < len) {
+        const ssize_t rc = write(fd, ptr + written, len - written);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        written += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+bool read_all(int fd, void *buf, size_t len)
+{
+    auto *ptr = static_cast<unsigned char *>(buf);
+    size_t offset = 0u;
+    while (offset < len) {
+        const ssize_t rc = read(fd, ptr + offset, len - offset);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (rc == 0) {
+            return false;
+        }
+        offset += static_cast<size_t>(rc);
+    }
+    return true;
+}
+
+bool require_cuda_for_split_demag_test()
+{
+    const char *req_env = std::getenv("FULLMAG_REQUIRE_CUDA_TESTS");
+    const bool required = (req_env != nullptr && std::strcmp(req_env, "1") == 0);
+#if FULLMAG_HAS_CUDA_RUNTIME
+    int count = 0;
+    const cudaError_t count_err = cudaGetDeviceCount(&count);
+    if (count_err != cudaSuccess || count <= 0) {
+        const char *err_str =
+            count_err != cudaSuccess ? cudaGetErrorString(count_err) : "no CUDA device found";
+        if (required) {
+            std::fprintf(stderr, "FAIL: CUDA required but unavailable: %s\n", err_str);
+            std::exit(1);
+        }
+        std::printf("[split_demag_contract] CUDA test SKIPPED: %s\n", err_str);
+        return false;
+    }
+    const cudaError_t set_err = cudaSetDevice(0);
+    if (set_err != cudaSuccess) {
+        if (required) {
+            std::fprintf(
+                stderr, "FAIL: cudaSetDevice(0) failed: %s\n", cudaGetErrorString(set_err));
+            std::exit(1);
+        }
+        std::printf(
+            "[split_demag_contract] CUDA test SKIPPED: %s\n", cudaGetErrorString(set_err));
+        return false;
+    }
+    return true;
+#else
+    if (required) {
+        fail("FULLMAG_REQUIRE_CUDA_TESTS=1 but built without CUDA runtime");
+    }
+    std::printf("[split_demag_contract] CUDA test SKIPPED: built without CUDA runtime\n");
+    return false;
+#endif
+}
+
+std::vector<double> build_continuous_test_m(const SplitAirboxFixture &f)
+{
+    const size_t n_nodes = f.nodes_xyz.size() / 3u;
+    std::vector<double> m(n_nodes * 3u, 0.0);
+    for (size_t i = 0u; i < n_nodes; ++i) {
+        const double x = f.nodes_xyz[3u * i + 0u] / f.a;
+        const double y = f.nodes_xyz[3u * i + 1u] / f.a;
+        const double z = f.nodes_xyz[3u * i + 2u] / f.h;
+        double mx = 0.25 + 0.12 * x - 0.08 * y;
+        double my = -0.18 + 0.10 * y + 0.05 * z;
+        double mz = 0.85 + 0.06 * z - 0.04 * x;
+        const double inv = 1.0 / std::sqrt(mx * mx + my * my + mz * mz);
+        m[3u * i + 0u] = mx * inv;
+        m[3u * i + 1u] = my * inv;
+        m[3u * i + 2u] = mz * inv;
+    }
+    return m;
+}
+
+double max_abs_scale(const double *v, size_t n)
+{
+    double m = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        m = std::max(m, std::abs(v[i]));
+    }
+    return std::max(1.0e-30, m);
+}
+
+double max_abs_scale(const std::vector<double> &v)
+{
+    return max_abs_scale(v.data(), v.size());
+}
+
+constexpr double kDg0MsRl = 0.8e6;
+constexpr double kDg0MsFl = 1.4e6;
+constexpr size_t kSplitNodeCount = 44u;
+
+std::vector<double> build_dg0_ms_elem(const SplitAirboxFixture &split)
+{
+    std::vector<double> ms_elem(split.cell_markers.size(), 0.0);
+    for (size_t e = 0u; e < split.cell_markers.size(); ++e) {
+        if (split.cell_markers[e] == 1u) {
+            ms_elem[e] = kDg0MsRl;
+        } else if (split.cell_markers[e] == 2u) {
+            ms_elem[e] = kDg0MsFl;
+        }
+    }
+    return ms_elem;
+}
+
+std::vector<double> build_opposite_dg0_test_m(const SplitAirboxFixture &split)
+{
+    const size_t split_nodes = split.nodes_xyz.size() / 3u;
+    std::vector<double> m_opp(split_nodes * 3u, 0.0);
+    for (size_t i = 0u; i < split_nodes; ++i) {
+        m_opp[3u * i + 2u] = 1.0;
+    }
+    const auto set_tilted = [&](uint32_t node, double mx, double my, double mz) {
+        const double inv = 1.0 / std::sqrt(mx * mx + my * my + mz * mz);
+        m_opp[3u * node + 0u] = mx * inv;
+        m_opp[3u * node + 1u] = my * inv;
+        m_opp[3u * node + 2u] = mz * inv;
+    };
+    for (const uint32_t node : split.rl_nodes) {
+        set_tilted(node, 0.15, -0.10, 0.98);
+    }
+    for (const uint32_t node : split.fl_nodes) {
+        set_tilted(node, -0.22, 0.18, -0.95);
+    }
+    return m_opp;
+}
+
+struct SplitCpuParityRef {
+    double dg0_demag_energy_joules = 0.0;
+    double dg0_phi[kSplitNodeCount]{};
+    double dg0_h_demag[kSplitNodeCount * 3u]{};
+    double rk4_m_end[kSplitNodeCount * 3u]{};
+};
+
+SplitCpuParityRef run_cpu_tests_and_collect_parity_ref()
 {
     test_conformal_vs_split_tie_isomorphism();
     test_discontinuity_and_variational_fd();
     test_fail_closed_guards();
+
+    const auto split = SplitAirboxFixture::build(true);
+    const size_t split_nodes = split.nodes_xyz.size() / 3u;
+    check(split_nodes == kSplitNodeCount, "unexpected split node count");
+    const SplitCertV2Buffers split_cert(split);
+    const auto ms_elem = build_dg0_ms_elem(split);
+    const auto m_opp = build_opposite_dg0_test_m(split);
+
+    SplitCpuParityRef ref{};
+    BackendHolder cpu_dg0{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        false)};
+    check_gpu_created(cpu_dg0.ptr, "CPU DG0 split backend creation failed");
+
+    fullmag_fem_step_stats cpu_stats{};
+    check(
+        fullmag_fem_backend_snapshot_stats(cpu_dg0.ptr, &cpu_stats) == FULLMAG_FEM_OK,
+        "CPU DG0 snapshot_stats failed");
+    ref.dg0_demag_energy_joules = cpu_stats.demag_energy_joules;
+    check(
+        fullmag_fem_backend_copy_field_f64(
+            cpu_dg0.ptr, FULLMAG_FEM_OBSERVABLE_DEMAG_PHI, ref.dg0_phi, kSplitNodeCount) ==
+            FULLMAG_FEM_OK,
+        "CPU DG0 copy phi failed");
+    check(
+        fullmag_fem_backend_copy_linearization_field_f64(
+            cpu_dg0.ptr, FULLMAG_FEM_OBSERVABLE_H_DEMAG, ref.dg0_h_demag, kSplitNodeCount * 3u) ==
+            FULLMAG_FEM_OK,
+        "CPU DG0 copy H_demag failed");
+
+    BackendHolder cpu_rk{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        false)};
+    check_gpu_created(cpu_rk.ptr, "CPU RK4 split backend creation failed");
+    for (int step = 0; step < 5; ++step) {
+        fullmag_fem_step_stats st_cpu{};
+        check(
+            fullmag_fem_backend_step(cpu_rk.ptr, 1.0e-13, &st_cpu) == FULLMAG_FEM_OK,
+            "CPU RK4 step failed");
+    }
+    check(
+        fullmag_fem_backend_copy_field_f64(
+            cpu_rk.ptr, FULLMAG_FEM_OBSERVABLE_M, ref.rk4_m_end, kSplitNodeCount * 3u) ==
+            FULLMAG_FEM_OK,
+        "CPU RK4 copy m failed");
+    return ref;
+}
+
+void test_gpu_split_tie_demag_parity_and_rk4(const SplitCpuParityRef &cpu_ref)
+{
+    if (!require_cuda_for_split_demag_test()) {
+        return;
+    }
+
+    auto conf = SplitAirboxFixture::build(false);
+    for (uint32_t &mk : conf.cell_markers) {
+        if (mk == 2u) {
+            mk = 1u;
+        }
+    }
+    const auto split = SplitAirboxFixture::build(true);
+    const SplitCertV2Buffers split_cert(split);
+
+    const size_t conf_nodes = conf.nodes_xyz.size() / 3u;
+    const size_t split_nodes = split.nodes_xyz.size() / 3u;
+    check(split_nodes == kSplitNodeCount, "unexpected split node count");
+    const auto m_conf = build_continuous_test_m(conf);
+    const auto m_split = build_continuous_test_m(split);
+
+    // (a) GPU conformal vs split isomorphism across CUDSS + CG_AMG and ROBIN + DIRICHLET.
+    const fullmag_fem_demag_realization realizations[2] = {
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET,
+    };
+    const fullmag_fem_gpu_demag_solver_strategy_v1 strategies[2] = {
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG,
+    };
+    for (const auto real : realizations) {
+        for (const auto strat : strategies) {
+            BackendHolder be_conf{create_demag_backend(
+                conf,
+                m_conf,
+                real,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                true,
+                FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+                strat)};
+            check_gpu_created(be_conf.ptr, "GPU conformal backend creation failed");
+            enforce_strict_gpu(be_conf.ptr, "GPU conformal strict device request failed");
+
+            BackendHolder be_split{create_demag_backend(
+                split,
+                m_split,
+                real,
+                &split_cert.cert,
+                nullptr,
+                nullptr,
+                nullptr,
+                true,
+                FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+                strat)};
+            check_gpu_created(be_split.ptr, "GPU split-tie backend creation failed");
+            enforce_strict_gpu(be_split.ptr, "GPU split-tie strict device request failed");
+
+            fullmag_fem_step_stats s_conf{};
+            fullmag_fem_step_stats s_split{};
+            check(
+                fullmag_fem_backend_snapshot_stats(be_conf.ptr, &s_conf) == FULLMAG_FEM_OK,
+                "GPU conformal snapshot_stats failed");
+            check(
+                fullmag_fem_backend_snapshot_stats(be_split.ptr, &s_split) == FULLMAG_FEM_OK,
+                "GPU split snapshot_stats failed");
+            const double rel_e = std::abs(s_split.demag_energy_joules - s_conf.demag_energy_joules) /
+                std::max(1.0e-30, std::abs(s_conf.demag_energy_joules));
+            check(rel_e < 1.0e-10, "GPU conformal vs split demag energy mismatch >= 1e-10");
+
+            std::vector<double> phi_conf(conf_nodes, 0.0);
+            std::vector<double> phi_split(split_nodes, 0.0);
+            check(
+                fullmag_fem_backend_copy_field_f64(
+                    be_conf.ptr, FULLMAG_FEM_OBSERVABLE_DEMAG_PHI, phi_conf.data(), phi_conf.size()) ==
+                    FULLMAG_FEM_OK,
+                "GPU conformal copy phi failed");
+            check(
+                fullmag_fem_backend_copy_field_f64(
+                    be_split.ptr, FULLMAG_FEM_OBSERVABLE_DEMAG_PHI, phi_split.data(), phi_split.size()) ==
+                    FULLMAG_FEM_OK,
+                "GPU split copy phi failed");
+
+            const double phi_scale = max_abs_scale(phi_conf);
+            double max_phi_rel = 0.0;
+            for (size_t i = 0u; i < conf_nodes; ++i) {
+                const size_t split_i = i < 20u ? i : (i + 4u);
+                const double rel = std::abs(phi_split[split_i] - phi_conf[i]) / phi_scale;
+                max_phi_rel = std::max(max_phi_rel, rel);
+            }
+            for (size_t k = 0u; k < conf.fl_nodes.size(); ++k) {
+                const double rel =
+                    std::abs(phi_split[split.fl_nodes[k]] - phi_conf[conf.fl_nodes[k]]) / phi_scale;
+                max_phi_rel = std::max(max_phi_rel, rel);
+            }
+            check(max_phi_rel < 1.0e-10, "GPU conformal vs split phi mismatch >= 1e-10");
+
+            std::vector<double> h_conf(conf_nodes * 3u, 0.0);
+            std::vector<double> h_split(split_nodes * 3u, 0.0);
+            check(
+                fullmag_fem_backend_copy_linearization_field_f64(
+                    be_conf.ptr, FULLMAG_FEM_OBSERVABLE_H_DEMAG, h_conf.data(), h_conf.size()) ==
+                    FULLMAG_FEM_OK,
+                "GPU conformal copy H_demag failed");
+            check(
+                fullmag_fem_backend_copy_linearization_field_f64(
+                    be_split.ptr, FULLMAG_FEM_OBSERVABLE_H_DEMAG, h_split.data(), h_split.size()) ==
+                    FULLMAG_FEM_OK,
+                "GPU split copy H_demag failed");
+            const double h_scale = max_abs_scale(h_conf);
+            double max_h_rel = 0.0;
+            // Non-midplane corners (z=0 and z=2h) touch only one magnetic slab: H_demag matches directly.
+            for (size_t k = 0u; k < 4u; ++k) {
+                for (int c = 0; c < 3; ++c) {
+                    const double rel_bot = std::abs(
+                                               h_split[split.rl_nodes[k] * 3u + c] -
+                                               h_conf[conf.rl_nodes[k] * 3u + c]) /
+                        h_scale;
+                    const double rel_top = std::abs(
+                                               h_split[split.fl_nodes[4u + k] * 3u + c] -
+                                               h_conf[conf.fl_nodes[4u + k] * 3u + c]) /
+                        h_scale;
+                    max_h_rel = std::max(max_h_rel, std::max(rel_bot, rel_top));
+                }
+            }
+            // At the shared conformal midplane z=h (uniform slab thickness h and uniform Ms),
+            // conformal lumped recovery equals the equal-weight average of the RL-side and FL-side recoveries.
+            for (size_t k = 0u; k < 4u; ++k) {
+                for (int c = 0; c < 3; ++c) {
+                    const double h_mid_avg = 0.5 *
+                        (h_split[split.rl_nodes[4u + k] * 3u + c] +
+                         h_split[split.fl_nodes[k] * 3u + c]);
+                    const double rel_mid =
+                        std::abs(h_mid_avg - h_conf[conf.fl_nodes[k] * 3u + c]) / h_scale;
+                    max_h_rel = std::max(max_h_rel, rel_mid);
+                }
+            }
+            check(max_h_rel < 1.0e-10, "GPU conformal vs split H_demag mismatch >= 1e-10");
+            std::printf(
+                "[split_demag_contract] GPU isomorphism real=%d strat=%d: dE=%.2e dPhi=%.2e dH=%.2e\n",
+                static_cast<int>(real),
+                static_cast<int>(strat),
+                rel_e,
+                max_phi_rel,
+                max_h_rel);
+        }
+    }
+
+    // (b) Head-to-head DG0 Ms CPU split vs GPU split + opposite-sign interface jump.
+    const double ms_rl = kDg0MsRl;
+    const double ms_fl = kDg0MsFl;
+    const auto ms_elem = build_dg0_ms_elem(split);
+    const auto m_opp = build_opposite_dg0_test_m(split);
+
+    for (const auto strat : strategies) {
+        BackendHolder gpu_dg0{create_demag_backend(
+            split,
+            m_opp,
+            FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+            &split_cert.cert,
+            &ms_elem,
+            nullptr,
+            nullptr,
+            true,
+            FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+            strat)};
+        check_gpu_created(gpu_dg0.ptr, "GPU DG0 split backend creation failed");
+        enforce_strict_gpu(gpu_dg0.ptr, "GPU DG0 strict device request failed");
+
+        fullmag_fem_step_stats gpu_stats{};
+        check(
+            fullmag_fem_backend_snapshot_stats(gpu_dg0.ptr, &gpu_stats) == FULLMAG_FEM_OK,
+            "GPU DG0 snapshot_stats failed");
+        const double rel_e =
+            std::abs(gpu_stats.demag_energy_joules - cpu_ref.dg0_demag_energy_joules) /
+            std::max(1.0e-30, std::abs(cpu_ref.dg0_demag_energy_joules));
+        check(rel_e < 1.0e-10, "DG0 CPU vs GPU demag energy mismatch >= 1e-10");
+
+        std::vector<double> gpu_phi(split_nodes, 0.0);
+        std::vector<double> gpu_h(split_nodes * 3u, 0.0);
+        check(
+            fullmag_fem_backend_copy_field_f64(
+                gpu_dg0.ptr, FULLMAG_FEM_OBSERVABLE_DEMAG_PHI, gpu_phi.data(), gpu_phi.size()) ==
+                FULLMAG_FEM_OK,
+            "GPU DG0 copy phi failed");
+        check(
+            fullmag_fem_backend_copy_linearization_field_f64(
+                gpu_dg0.ptr, FULLMAG_FEM_OBSERVABLE_H_DEMAG, gpu_h.data(), gpu_h.size()) ==
+                FULLMAG_FEM_OK,
+            "GPU DG0 copy H_demag failed");
+
+        const double phi_scale = max_abs_scale(cpu_ref.dg0_phi, split_nodes);
+        double max_phi_rel = 0.0;
+        for (size_t i = 0u; i < split_nodes; ++i) {
+            max_phi_rel =
+                std::max(max_phi_rel, std::abs(gpu_phi[i] - cpu_ref.dg0_phi[i]) / phi_scale);
+        }
+        check(max_phi_rel < 1.0e-10, "DG0 CPU vs GPU phi mismatch >= 1e-10");
+
+        const double h_scale = max_abs_scale(cpu_ref.dg0_h_demag, split_nodes * 3u);
+        double max_h_rel = 0.0;
+        for (size_t i = 0u; i < split_nodes * 3u; ++i) {
+            max_h_rel =
+                std::max(max_h_rel, std::abs(gpu_h[i] - cpu_ref.dg0_h_demag[i]) / h_scale);
+        }
+        check(max_h_rel < 1.0e-10, "DG0 CPU vs GPU H_demag mismatch >= 1e-10");
+
+        // Verify scalar-potential tie continuity and opposite-sign normal H_demag jump across z=h.
+        for (size_t p = 0u; p < split.tie_pairs.size(); p += 2u) {
+            const uint32_t u = split.tie_pairs[p];
+            const uint32_t v = split.tie_pairs[p + 1u];
+            check(
+                std::abs(gpu_phi[u] - gpu_phi[v]) / phi_scale < 1.0e-12,
+                "GPU tied nodes must have identical scalar potential");
+            const double hz_minus = gpu_h[u * 3u + 2u];
+            const double hz_plus = gpu_h[v * 3u + 2u];
+            const double mz_minus = ms_rl * m_opp[u * 3u + 2u];
+            const double mz_plus = ms_fl * m_opp[v * 3u + 2u];
+            check(
+                (hz_plus - hz_minus) * (mz_plus - mz_minus) < 0.0 &&
+                    std::abs(hz_plus - hz_minus) > 1.0e4,
+                "GPU split interface must exhibit opposite-sign normal H_demag jump");
+        }
+        std::printf(
+            "[split_demag_contract] GPU DG0 parity strat=%d: dE=%.2e dPhi=%.2e dH=%.2e\n",
+            static_cast<int>(strat),
+            rel_e,
+            max_phi_rel,
+            max_h_rel);
+    }
+
+    // (c) GPU variational finite-difference identity on FL node belonging to a single prism.
+    const uint32_t fd_node = split.fl_nodes[1]; // (a, 0, h): bottom corner of FL prism 0 only
+    // Choose a tangent perturbation orthogonal to m_opp[fd_node] so unit normalization has 0 first-order drift.
+    const double mx0 = m_opp[fd_node * 3u + 0u];
+    const double my0 = m_opp[fd_node * 3u + 1u];
+    const double mz0 = m_opp[fd_node * 3u + 2u];
+    double dvec[3] = {my0, -mx0, 0.0};
+    const double dnorm = std::sqrt(dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2]);
+    check(dnorm > 1.0e-6, "tangent perturbation norm must be nontrivial");
+    dvec[0] /= dnorm;
+    dvec[1] /= dnorm;
+    dvec[2] /= dnorm;
+
+    BackendHolder gpu_fd_base{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS)};
+    check_gpu_created(gpu_fd_base.ptr, "GPU FD base backend creation failed");
+    enforce_strict_gpu(gpu_fd_base.ptr, "GPU FD base strict device request failed");
+    fullmag_fem_step_stats fd_base_stats{};
+    check(
+        fullmag_fem_backend_snapshot_stats(gpu_fd_base.ptr, &fd_base_stats) == FULLMAG_FEM_OK,
+        "GPU FD base snapshot_stats failed");
+    std::vector<double> gpu_fd_h(split_nodes * 3u, 0.0);
+    check(
+        fullmag_fem_backend_copy_linearization_field_f64(
+            gpu_fd_base.ptr, FULLMAG_FEM_OBSERVABLE_H_DEMAG, gpu_fd_h.data(), gpu_fd_h.size()) ==
+            FULLMAG_FEM_OK,
+        "GPU FD copy H_demag failed");
+    const double prism_vol = 0.5 * split.a * split.a * split.h;
+    const double w_node = ms_fl * (prism_vol / 6.0);
+    const double h_dot_delta = gpu_fd_h[fd_node * 3u + 0u] * dvec[0] +
+        gpu_fd_h[fd_node * 3u + 1u] * dvec[1] + gpu_fd_h[fd_node * 3u + 2u] * dvec[2];
+    const double analytic_dE = -kMu0 * w_node * h_dot_delta;
+
+    const double eps = 2.0e-5;
+    auto make_perturbed = [&](double sign) {
+        auto m = m_opp;
+        double px = mx0 + sign * eps * dvec[0];
+        double py = my0 + sign * eps * dvec[1];
+        double pz = mz0 + sign * eps * dvec[2];
+        const double inv = 1.0 / std::sqrt(px * px + py * py + pz * pz);
+        m[fd_node * 3u + 0u] = px * inv;
+        m[fd_node * 3u + 1u] = py * inv;
+        m[fd_node * 3u + 2u] = pz * inv;
+        return m;
+    };
+    const auto m_p = make_perturbed(+1.0);
+    const auto m_m = make_perturbed(-1.0);
+    BackendHolder gpu_p{create_demag_backend(
+        split,
+        m_p,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS)};
+    BackendHolder gpu_m{create_demag_backend(
+        split,
+        m_m,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS)};
+    check_gpu_created(gpu_p.ptr, "GPU FD +eps backend creation failed");
+    check_gpu_created(gpu_m.ptr, "GPU FD -eps backend creation failed");
+    enforce_strict_gpu(gpu_p.ptr, "GPU FD +eps strict device request failed");
+    enforce_strict_gpu(gpu_m.ptr, "GPU FD -eps strict device request failed");
+    fullmag_fem_step_stats sp{}, sm{};
+    check(
+        fullmag_fem_backend_snapshot_stats(gpu_p.ptr, &sp) == FULLMAG_FEM_OK &&
+            fullmag_fem_backend_snapshot_stats(gpu_m.ptr, &sm) == FULLMAG_FEM_OK,
+        "GPU FD +-eps snapshot failed");
+    const double fd_dE = (sp.demag_energy_joules - sm.demag_energy_joules) / (2.0 * eps);
+    const double rel_fd =
+        std::abs(fd_dE - analytic_dE) / std::max(1.0e-30, std::abs(analytic_dE));
+    std::printf(
+        "[split_demag_contract] GPU variational FD: analytic=%.12e fd=%.12e rel_err=%.3e\n",
+        analytic_dE,
+        fd_dE,
+        rel_fd);
+    check(rel_fd < 1.0e-7, "GPU variational FD identity |fd - analytic| / |analytic| < 1e-7 failed");
+
+    // (d) 5 RK4 steps CPU vs GPU + strict zero-warm-transfer audit.
+    BackendHolder gpu_rk{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS)};
+    check_gpu_created(gpu_rk.ptr, "GPU RK4 backend creation failed");
+    enforce_strict_gpu(gpu_rk.ptr, "GPU RK4 strict device request failed");
+
+    constexpr uint64_t kRkSteps = 5u;
+    constexpr uint64_t kAttemptControlPacketBytes = 48u;
+    fullmag_fem_transfer_audit before_audit{};
+    check(
+        fullmag_fem_backend_get_transfer_audit(gpu_rk.ptr, &before_audit) == FULLMAG_FEM_OK,
+        "GPU RK4 before transfer audit failed");
+
+    for (uint64_t step = 0u; step < kRkSteps; ++step) {
+        fullmag_fem_step_stats st_gpu{};
+        check(
+            fullmag_fem_backend_step(gpu_rk.ptr, 1.0e-13, &st_gpu) == FULLMAG_FEM_OK,
+            "GPU RK4 step failed");
+    }
+
+    fullmag_fem_transfer_audit audit{};
+    check(
+        fullmag_fem_backend_get_transfer_audit(gpu_rk.ptr, &audit) == FULLMAG_FEM_OK,
+        "GPU RK4 transfer audit failed");
+    const uint64_t hot_h2d_delta = audit.hot_loop_h2d_bytes - before_audit.hot_loop_h2d_bytes;
+    const uint64_t hot_compute_h2d_delta =
+        audit.hot_loop_compute_h2d_bytes - before_audit.hot_loop_compute_h2d_bytes;
+    const uint64_t hot_compute_d2h_delta =
+        audit.hot_loop_compute_d2h_bytes - before_audit.hot_loop_compute_d2h_bytes;
+    const uint64_t hot_compute_sync_delta =
+        audit.hot_loop_compute_host_sync_count - before_audit.hot_loop_compute_host_sync_count;
+    const uint64_t hot_exchange_h2d_delta =
+        audit.hot_loop_exchange_h2d_bytes - before_audit.hot_loop_exchange_h2d_bytes;
+    const uint64_t hot_exchange_d2h_delta =
+        audit.hot_loop_exchange_d2h_bytes - before_audit.hot_loop_exchange_d2h_bytes;
+    const uint64_t hot_d2h_delta = audit.hot_loop_d2h_bytes - before_audit.hot_loop_d2h_bytes;
+    const uint64_t hot_ctrl_d2h_delta =
+        audit.hot_loop_control_scalar_d2h_bytes - before_audit.hot_loop_control_scalar_d2h_bytes;
+    const uint64_t hot_ctrl_sync_delta = audit.hot_loop_control_scalar_host_sync_count -
+        before_audit.hot_loop_control_scalar_host_sync_count;
+    check(hot_h2d_delta == 0u, "GPU split tie RK4 warm steps must perform zero H2D transfers");
+    check(
+        hot_compute_h2d_delta == 0u && hot_compute_d2h_delta == 0u &&
+            hot_compute_sync_delta == 0u,
+        "GPU split tie RK4 warm steps must perform zero compute H2D/D2H transfers or syncs");
+    check(
+        hot_exchange_h2d_delta == 0u && hot_exchange_d2h_delta == 0u,
+        "GPU split tie RK4 warm steps must perform zero exchange H2D/D2H transfers");
+    check(
+        hot_d2h_delta == hot_ctrl_d2h_delta,
+        "GPU split tie RK4 hot_loop_d2h_bytes delta must come strictly from control scalars");
+    check(
+        hot_ctrl_sync_delta == kRkSteps &&
+            hot_ctrl_d2h_delta == kRkSteps * kAttemptControlPacketBytes,
+        "GPU split tie RK4 control-scalar sync/byte delta mismatch");
+
+    std::vector<double> m_gpu_end(split_nodes * 3u, 0.0);
+    check(
+        fullmag_fem_backend_copy_field_f64(
+            gpu_rk.ptr, FULLMAG_FEM_OBSERVABLE_M, m_gpu_end.data(), m_gpu_end.size()) ==
+            FULLMAG_FEM_OK,
+        "GPU RK4 copy m failed");
+
+    double max_m_diff = 0.0;
+    for (const uint32_t node : split.rl_nodes) {
+        for (int c = 0; c < 3; ++c) {
+            max_m_diff = std::max(
+                max_m_diff,
+                std::abs(m_gpu_end[node * 3u + c] - cpu_ref.rk4_m_end[node * 3u + c]));
+        }
+    }
+    for (const uint32_t node : split.fl_nodes) {
+        for (int c = 0; c < 3; ++c) {
+            max_m_diff = std::max(
+                max_m_diff,
+                std::abs(m_gpu_end[node * 3u + c] - cpu_ref.rk4_m_end[node * 3u + c]));
+        }
+    }
+    std::printf(
+        "[split_demag_contract] GPU 5-step RK4 parity max|dm|=%.3e "
+        "compute_h2d_delta=%llu compute_d2h_delta=%llu ctrl_d2h_delta=%llu ctrl_sync_delta=%llu\n",
+        max_m_diff,
+        static_cast<unsigned long long>(hot_compute_h2d_delta),
+        static_cast<unsigned long long>(hot_compute_d2h_delta),
+        static_cast<unsigned long long>(hot_ctrl_d2h_delta),
+        static_cast<unsigned long long>(hot_ctrl_sync_delta));
+    check(max_m_diff < 1.0e-11, "GPU 5-step RK4 parity max|dm| >= 1e-11");
+
+    // (e) Fail-closed GPU guards: reject HYBRID_CPU_POISSON, FEM_BEM, UNSPECIFIED, and FREDKIN_KOEHLER.
+    BackendHolder hybrid_bad{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)};
+    check(hybrid_bad.ptr == nullptr, "GPU HYBRID_CPU_POISSON with split ties must fail closed");
+
+    BackendHolder fem_bem_bad{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)};
+    check(fem_bem_bad.ptr == nullptr, "GPU FEM_BEM with split ties must fail closed");
+
+    BackendHolder unspec_bad{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_UNSPECIFIED,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)};
+    check(unspec_bad.ptr == nullptr, "GPU UNSPECIFIED demag mode with split ties must fail closed");
+
+    BackendHolder fk_bad{create_demag_backend(
+        split,
+        m_opp,
+        FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER,
+        &split_cert.cert,
+        &ms_elem,
+        nullptr,
+        nullptr,
+        true,
+        FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON,
+        FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)};
+    check(fk_bad.ptr == nullptr, "GPU FREDKIN_KOEHLER with split ties must fail closed");
+    std::printf("[split_demag_contract] GPU fail-closed guards: OK\n");
+}
+
+} // namespace
+
+int main()
+{
+    std::fflush(nullptr);
+    int pipe_fds[2] = {-1, -1};
+    check(pipe(pipe_fds) == 0, "pipe() failed for CPU split demag subprocess");
+    const pid_t child = fork();
+    check(child >= 0, "fork() failed for CPU split demag subprocess");
+    if (child == 0) {
+        close(pipe_fds[0]);
+        const SplitCpuParityRef ref = run_cpu_tests_and_collect_parity_ref();
+        const bool ok = write_all(pipe_fds[1], &ref, sizeof(ref));
+        close(pipe_fds[1]);
+        std::fflush(nullptr);
+        _exit(ok ? 0 : 2);
+    }
+
+    close(pipe_fds[1]);
+    SplitCpuParityRef cpu_ref{};
+    const bool read_ok = read_all(pipe_fds[0], &cpu_ref, sizeof(cpu_ref));
+    close(pipe_fds[0]);
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check(
+        waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "CPU split demag subprocess failed");
+    check(read_ok, "failed to receive CPU split demag parity reference");
+
+    test_gpu_split_tie_demag_parity_and_rk4(cpu_ref);
     return 0;
 }
