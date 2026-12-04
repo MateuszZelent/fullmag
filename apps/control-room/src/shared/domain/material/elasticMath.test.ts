@@ -4,19 +4,26 @@ import {
   analyzeCrystalRotationSo3,
   assembleVoigt6x6FromProperties,
   checkCholeskyBorn6x6,
+  computeEffectiveVoigtPoissonRatio,
   computeRayleighFromQWindow,
   CRYSTAL_ORIENTATION_PRESETS,
   crystalRotationFromMiller,
+  DEFAULT_SHAPE_NORMAL,
   defaultVoigt21FromSymmetry,
   fromIrStiffnessSymmetry,
+  hasOutOfPlaneShapeNormalComponent,
   IDENTITY_3X3,
+  isNearIncompressiblePoisson,
+  NEAR_INCOMPRESSIBLE_POISSON_THRESHOLD,
   normalizeCatalogElasticSymmetry,
+  normalizeShapeNormal,
   orthonormalizeRotationSo3,
   packVoigt6x6To21,
   resolveKelvinVoigtFromFQ,
   SO3_TOLERANCE,
   toIrStiffnessSymmetry,
   unpackVoigt21To6x6,
+  validateShapeNormal,
   validateVoigt21Psd,
   VOIGT21_DIAGONAL_INDICES,
   voigtUpperIndex,
@@ -284,5 +291,63 @@ describe("elasticMath — Voigt-6/21, Cholesky Born SPD, SO(3), Jacobi PSD, fQ &
       expect(ray.betaRS).toBeCloseTo(1 / (1000 * (w1 + w2)), 20);
     }
     expect(computeRayleighFromQWindow(0, 5e9, 1000).ok).toBe(false);
+  });
+
+  it("computes effective Voigt Poisson ratio and detects near-incompressible Taylor-Hood threshold nu_eff >= 0.499", () => {
+    expect(NEAR_INCOMPRESSIBLE_POISSON_THRESHOLD).toBe(0.499);
+
+    for (const nuTarget of [0.25, 0.4985, 0.499, 0.4999, 0.49999]) {
+      const iso = assembleVoigt6x6FromProperties({
+        elastic_symmetry: "isotropic",
+        youngs_modulus_pa: 3e6,
+        poissons_ratio: nuTarget,
+      });
+      expect(iso.ok).toBe(true);
+      if (iso.ok) {
+        const nuEff = computeEffectiveVoigtPoissonRatio(iso.matrix);
+        expect(nuEff).not.toBeNull();
+        expect(nuEff!).toBeCloseTo(nuTarget, 8);
+        expect(isNearIncompressiblePoisson(nuEff)).toBe(nuTarget >= 0.499);
+      }
+    }
+
+    const yig = assembleVoigt6x6FromProperties({
+      elastic_symmetry: "cubic",
+      c11_pa: 269e9,
+      c12_pa: 107.7e9,
+      c44_pa: 76.4e9,
+    });
+    expect(yig.ok).toBe(true);
+    if (yig.ok) {
+      const nuYig = computeEffectiveVoigtPoissonRatio(yig.matrix);
+      expect(nuYig).not.toBeNull();
+      expect(nuYig!).toBeGreaterThan(0.25);
+      expect(nuYig!).toBeLessThan(0.35);
+      expect(isNearIncompressiblePoisson(nuYig)).toBe(false);
+    }
+  });
+
+  it("normalizes and validates Nanson surface normal shape_normal with zero-vector rejection and PlaneStress2D out-of-plane check", () => {
+    expect(DEFAULT_SHAPE_NORMAL).toEqual([0, 0, 1]);
+
+    const norm = normalizeShapeNormal([0, 3, 4]);
+    expect(norm.ok).toBe(true);
+    if (norm.ok) {
+      expect(norm.norm).toBeCloseTo(5, 12);
+      expect(norm.unit[0]).toBeCloseTo(0, 12);
+      expect(norm.unit[1]).toBeCloseTo(0.6, 12);
+      expect(norm.unit[2]).toBeCloseTo(0.8, 12);
+    }
+
+    const zero = normalizeShapeNormal([0, 0, 0]);
+    expect(zero.ok).toBe(false);
+    expect(validateShapeNormal([0, 0, 0], true)).toMatch(/non-zero/i);
+    expect(validateShapeNormal([0, 0, 0], false)).toBeNull();
+    expect(validateShapeNormal([1e-14, 0, 0], true)).toMatch(/non-zero/i);
+    expect(validateShapeNormal([Number.NaN, 0, 1], false)).toMatch(/finite/i);
+
+    expect(hasOutOfPlaneShapeNormalComponent([0, 0, 1])).toBe(true);
+    expect(hasOutOfPlaneShapeNormalComponent([1, 0, 0])).toBe(false);
+    expect(hasOutOfPlaneShapeNormalComponent([1, 1, 0])).toBe(false);
   });
 });

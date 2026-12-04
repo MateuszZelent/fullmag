@@ -10,6 +10,8 @@ import {
   UnresolvedPhysicsScopeInspectorPanel,
 } from "../inspectors/definitions";
 import {
+  AcousticDriveInspectorPanel,
+  AcousticDrivesInspectorPanel,
   BuilderPrimitiveInspectorPanel,
   CouplingInspectorPanel,
   CurrentTransportInspectorPanel,
@@ -17,6 +19,8 @@ import {
   FrozenSpinsInspectorPanel,
   GeometryNodeInspectorPanel,
   GeometryObjectInspectorPanel,
+  MechanicalBoundaryConditionInspectorPanel,
+  MechanicalBoundaryConditionsInspectorPanel,
   ObjectAbsorbingBoundaryInspectorPanel,
   ObjectMaterialInspectorPanel,
   ObjectOverviewInspectorPanel,
@@ -191,6 +195,30 @@ export const MODEL_PHYSICS_ROUTES: readonly InspectorRoute[] = [
     id: "physics-field-drive-item",
     selectionKinds: ["physics.field-drive"],
     title: "Field Drive Item",
+  }),
+  defineInspectorRoute({
+    component: MechanicalBoundaryConditionsInspectorPanel,
+    id: "physics-mechanical-bcs",
+    selectionKinds: ["physics.mechanical-bcs"],
+    title: "Mechanical BCs",
+  }),
+  defineInspectorRoute({
+    component: MechanicalBoundaryConditionInspectorPanel,
+    id: "physics-mechanical-bc-item",
+    selectionKinds: ["physics.mechanical-bc"],
+    title: "Mechanical BC",
+  }),
+  defineInspectorRoute({
+    component: AcousticDrivesInspectorPanel,
+    id: "physics-acoustic-drives",
+    selectionKinds: ["physics.acoustic-drives"],
+    title: "Acoustic Drives",
+  }),
+  defineInspectorRoute({
+    component: AcousticDriveInspectorPanel,
+    id: "physics-acoustic-drive-item",
+    selectionKinds: ["physics.acoustic-drive"],
+    title: "Acoustic Drive",
   }),
   defineInspectorRoute({
     component: ObjectAbsorbingBoundaryInspectorPanel,

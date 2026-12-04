@@ -185,7 +185,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     }
   });
 
-  it("round-trips every magnetoelastic coupling law (cubic, isotropic, hexagonal) and preserves v2.1 flags", () => {
+  it("round-trips every magnetoelastic coupling law (cubic, isotropic, hexagonal) and interactive v2.1 flags + normalized shape_normal", () => {
     const melCases: readonly JsonObject[] = [
       {
         id: "mel_cubic",
@@ -195,6 +195,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
         include_shape_rotation: true,
         include_barnett_gyromagnetic: false,
         anisotropy_reference: "stress_free",
+        shape_normal: [0, 0, 1],
       },
       {
         id: "mel_iso",
@@ -204,6 +205,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
         include_shape_rotation: false,
         include_barnett_gyromagnetic: true,
         anisotropy_reference: "clamped",
+        shape_normal: [1, 0, 0],
       },
       {
         id: "mel_hex",
@@ -220,6 +222,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
         include_shape_rotation: false,
         include_barnett_gyromagnetic: false,
         anisotropy_reference: "clamped",
+        shape_normal: [0, 1, 0],
       },
     ];
     for (const input of melCases) {
@@ -227,6 +230,32 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
       const output = buildElasticityAndMagnetoelasticObjectParams(draft);
       expect(output).toEqual(input);
     }
+
+    // Live normalization of non-unit shape_normal on commit
+    const nonUnitDraft = hydrateMechanics("magnetoelastic", {
+      id: "mel_norm",
+      object_id: "yig_film",
+      law: { kind: "cubic", name: "yig_cubic", b1: 3.48e5, b2: 6.96e5 },
+      include_shape_rotation: true,
+      include_barnett_gyromagnetic: true,
+      shape_normal: [0, 3, 4],
+    });
+    const normalizedOutput = buildElasticityAndMagnetoelasticObjectParams(nonUnitDraft);
+    expect(normalizedOutput?.include_shape_rotation).toBe(true);
+    expect(normalizedOutput?.include_barnett_gyromagnetic).toBe(true);
+    expect(normalizedOutput?.shape_normal).toEqual([0, 0.6, 0.8]);
+
+    // Zero-vector shape_normal blocks Apply when include_shape_rotation is enabled
+    const badNormalDraft = hydrateMechanics("magnetoelastic", {
+      id: "mel_bad_normal",
+      object_id: "yig_film",
+      law: { kind: "cubic", name: "yig_cubic", b1: 3.48e5, b2: 6.96e5 },
+      include_shape_rotation: true,
+      shape_normal: [0, 0, 0],
+    });
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badNormalDraft, "fem", null, undefined, {}),
+    ).toMatch(/non-zero/i);
   });
 
   it("validates exact 6x6 Cholesky SPD across all crystal symmetries (not cubic Born check)", () => {
