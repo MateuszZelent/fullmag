@@ -32,7 +32,11 @@ from fullmag.runtime.loader import LoadedProblem, load_problem_from_script
 from fullmag.runtime.scene_document import build_scene_document_from_builder
 from fullmag.runtime.scene_document import build_builder_from_scene_document
 from fullmag.runtime.scene_document import builder_overrides_from_scene_document
-from fullmag.runtime.script_builder import export_builder_draft, rewrite_loaded_problem_script
+from fullmag.runtime.script_builder import (
+    export_builder_draft,
+    export_study_pipeline_document,
+    rewrite_loaded_problem_script,
+)
 from fullmag.meshing.gmsh_bridge import MeshData, MeshQualityReport
 from fullmag.model.discretization import PerObjectMeshRecipe
 from fullmag.model.problem import (
@@ -8278,14 +8282,19 @@ class ProblemApiTests(unittest.TestCase):
         study.save("dispersion")
         study.stages.add_eigenmodes(
             count=2,
+            target="frequency_window",
+            frequency_min=9.5e9,
+            frequency_max=10.5e9,
             operator="full_2x2",
             include_demag=True,
+            equilibrium_source="relax",
+            magnetostatic_bc="floquet_airbox",
             k_sampling=fm.KPath(
                 points=[
-                    fm.KPoint("G", (0.0, 0.0, 0.0)),
-                    fm.KPoint("X", (2.0e7, 0.0, 0.0)),
+                    fm.KPoint("-60", (-60.0e6, 0.0, 0.0)),
+                    fm.KPoint("+60", (60.0e6, 0.0, 0.0)),
                 ],
-                samples_per_segment=[2],
+                samples_per_segment=[41],
             ),
             bc=fm.FloquetBC(["x_faces"]),
         )
@@ -8306,10 +8315,10 @@ class ProblemApiTests(unittest.TestCase):
             {
                 "kind": "path",
                 "points": [
-                    {"label": "G", "k_vector": [0.0, 0.0, 0.0]},
-                    {"label": "X", "k_vector": [2.0e7, 0.0, 0.0]},
+                    {"label": "-60", "k_vector": [-60.0e6, 0.0, 0.0]},
+                    {"label": "+60", "k_vector": [60.0e6, 0.0, 0.0]},
                 ],
-                "samples_per_segment": [2],
+                "samples_per_segment": [41],
                 "closed": False,
             },
         )
@@ -8325,8 +8334,33 @@ class ProblemApiTests(unittest.TestCase):
         draft = export_builder_draft(loaded)
         stage = draft["stages"][0]
         self.assertEqual(stage["eigen_include_demag"], True)
-        self.assertEqual(stage["eigen_k_path"], "G:0,0,0; X:20000000,0,0 | samples=2")
+        self.assertEqual(
+            stage["eigen_k_path"],
+            "-60:-60000000,0,0; +60:60000000,0,0 | samples=41",
+        )
         self.assertEqual(stage["eigen_spin_wave_bc"], "floquet")
+        pipeline = export_study_pipeline_document(loaded)
+        self.assertIsNotNone(pipeline)
+        payload = pipeline["nodes"][0]["payload"]
+        self.assertEqual(payload["eigen_operator"], "full_2x2")
+        self.assertIs(payload["eigen_include_demag"], True)
+        self.assertEqual(payload["eigen_magnetostatic_bc"], "floquet_airbox")
+        self.assertEqual(payload["eigen_target"], "frequency_window")
+        self.assertEqual(float(payload["eigen_frequency_min"]), 9.5e9)
+        self.assertEqual(float(payload["eigen_frequency_max"]), 10.5e9)
+        self.assertEqual(payload["eigen_equilibrium_source"], "relax")
+        self.assertEqual(
+            payload["eigen_k_path"],
+            "-60:-60000000,0,0; +60:60000000,0,0 | samples=41",
+        )
+        self.assertEqual(
+            payload["eigen_spin_wave_bc_config"],
+            {
+                "kind": "floquet",
+                "pair_ids": ["x_faces"],
+                "phase_convention": "exp_minus_i_k_dot_delta_r",
+            },
+        )
 
         rewritten = rewrite_loaded_problem_script(loaded)["rendered_source"]
         self.assertIn("include_demag=True", rewritten)

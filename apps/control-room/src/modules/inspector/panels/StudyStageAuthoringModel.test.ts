@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
 import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectralStageShared";
-import { createFallbackEigenmodesBaseline } from "../inspectors/study/stages/spectralStageModels";
+import {
+  buildHydratedEigenmodesBaseline,
+  createFallbackEigenmodesBaseline,
+} from "../inspectors/study/stages/spectralStageModels";
 
 import {
   buildStudyStagesMergePatch,
@@ -1600,6 +1603,68 @@ describe("StudyStageAuthoringModel", () => {
       normalization: "unit_max_amplitude",
     });
   });
+
+  it("preserves imported Floquet eigenmode authoring through hydrated Inspector save", () => {
+    const kPath =
+      "Left:-60000000,0,0; Γ:0,0,0; Right:60000000,0,0 | samples=41";
+    const spinWaveBc = {
+      kind: "floquet",
+      pair_ids: ["x_periodic"],
+      phase_convention: "exp_minus_i_k_dot_delta_r",
+    };
+    const importedDraft = createStudyStageDraft(
+      {
+        eigen_k_path: kPath,
+        eigen_magnetostatic_bc: "floquet_airbox",
+        eigen_spin_wave_bc: "floquet",
+        eigen_spin_wave_bc_config: spinWaveBc,
+        kind: "eigenmodes",
+        stage_id: "cofeb-floquet-eigenmodes",
+      },
+      0,
+    );
+    const baseline = buildHydratedEigenmodesBaseline({
+      requestedDevice: "cpu",
+      requestedPrecision: "double",
+      selectedStageDraft: importedDraft,
+      selectedStageIndex: 0,
+      selection: {
+        kind: null,
+        label: null,
+        moduleSource: null,
+        nodeId: null,
+        objectId: null,
+        ref: null,
+      },
+      stageDrafts: [importedDraft],
+    });
+    const sceneStage = studyStageDraftToSceneStage(
+      toEigenmodesStudyStageDraft(baseline, importedDraft),
+    );
+
+    expect(sceneStage).toMatchObject({
+      eigen_calculation_mode: "dispersion_modal",
+      eigen_k_path: kPath,
+      eigen_magnetostatic_bc: "floquet_airbox",
+      eigen_spin_wave_bc: spinWaveBc,
+    });
+  });
+
+  it.each(["fmr_modal", "free_modes"] as const)(
+    "preserves explicit eigen calculation mode %s when a K-path is present",
+    (calculationMode) => {
+      const draft = createStudyStageDraft(
+        {
+          eigen_calculation_mode: calculationMode,
+          eigen_k_path: "Left:-60000000,0,0; Right:60000000,0,0 | samples=41",
+          kind: "eigenmodes",
+        },
+        0,
+      );
+
+      expect(draft.calculationMode).toBe(calculationMode);
+    },
+  );
 
   it("round-trips eigenmode k-path text for Python dispersion authoring", () => {
     const kPath = "G:0,0,0; X:1e7,0,0; G:0,0,0 | samples=2,2";
