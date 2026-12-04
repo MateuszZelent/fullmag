@@ -221,7 +221,11 @@ async fn submit_new_structured_command(
         if !matches!(command.kind.as_str(), "remesh" | "fdm_grid_refresh") {
             crate::get_or_load_current_live_scene_document_for_context(&state, context).await?;
         }
-        let transition_guard = state.current_live_session_transition.lock().await;
+        let transition_guard = state
+            .current_live_session_transition
+            .clone()
+            .lock_owned()
+            .await;
         if let Some(request) = durable_request {
             if let Some(response) = request.replay_under_transition(&state, context).await? {
                 return Ok(response);
@@ -315,6 +319,15 @@ async fn submit_new_structured_command(
             .await;
         }
         if crate::live_accepted_execution::docker_api_only_runtime() && command.kind == "stop" {
+            if has_active_unbound_accepted_compute(
+                &state.current_command_ledger.lock().await,
+                None,
+            ) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_compute_preparation_not_cancellable",
+                    "Accepted Compute preparation cannot be cancelled while its blocking scene export is running. Stop becomes available only after the RunIntent has been published.",
+                ));
+            }
             validate_accepted_command_admission(&state, context, &command).await?;
             let requested_run_id = match &command.target {
                 Some(RuntimeCommandTarget::Run { run_id }) => run_id.clone(),
@@ -374,16 +387,18 @@ async fn submit_new_structured_command(
         if matches!(command.kind.as_str(), "run" | "relax" | "solve" | "resume") {
             let receipt = durable_request.map(|request| request.receipt(command.command_id.clone()));
             let request_key = receipt.as_ref().map(|receipt| receipt.key_sha256.clone()).or(request_key);
-            if let Some((accepted, admission_snapshot)) =
-                crate::live_accepted_execution::submit_live_command_with_transition(
+            let (accepted_result, _transition_guard, has_preparation_reservation) =
+                crate::live_accepted_execution::submit_live_command_with_owned_transition(
                     &state,
                     &command,
                     context,
                     request_key,
                     receipt,
+                    headers,
+                    transition_guard,
                 )
-                .await?
-            {
+                .await?;
+            if let Some((accepted, _admission_snapshot)) = accepted_result {
                 command.execution_binding = Some(CommandExecutionBinding {
                     requested_target: command.target.take(),
                     run_id: accepted.run_id.clone(),
@@ -396,6 +411,14 @@ async fn submit_new_structured_command(
                 command.target = Some(RuntimeCommandTarget::Run {
                     run_id: Some(accepted.run_id),
                 });
+                if has_preparation_reservation {
+                    return publish_reserved_accepted_compute_command_under_transition(
+                        Arc::clone(&state),
+                        command,
+                        &accepted_context,
+                    )
+                    .await;
+                }
                 return publish_accepted_session_command_impl_with_context_under_transition_validated(
                     Arc::clone(&state),
                     headers,
@@ -1194,6 +1217,12 @@ fn validate_runtime_command_contract(
             return Err(ApiError::conflict(reason));
         }
     } else if is_compute_command(&command.kind) {
+        if has_active_unbound_accepted_compute(ledger, Some(&command.command_id)) {
+            return Err(ApiError::conflict_with_code(
+                "accepted_compute_preparation_in_progress",
+                "An accepted Compute request is preparing its run definition. Wait for that same request to finish before submitting another Compute.",
+            ));
+        }
         if has_active_mesh_command(ledger) {
             return Err(ApiError::conflict("A mesh command is already active."));
         }
@@ -1205,6 +1234,18 @@ fn validate_runtime_command_contract(
     }
 
     Ok(())
+}
+
+fn has_active_unbound_accepted_compute(
+    ledger: &std::collections::VecDeque<TrackedCommandRecord>,
+    except_command_id: Option<&str>,
+) -> bool {
+    ledger.iter().any(|record| {
+        except_command_id != Some(record.command.command_id.as_str())
+            && matches!(record.command.kind.as_str(), "run" | "relax" | "solve")
+            && record.command.execution_binding.is_none()
+            && is_active_mesh_or_compute_command(record)
+    })
 }
 
 /// Validate an accepted command against the snapshot captured before durable
@@ -1416,6 +1457,656 @@ pub(crate) async fn accepted_command_admission_snapshot(
     let ledger = state.current_command_ledger.lock().await;
     validate_accepted_command_admission_against_snapshot(state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire), snapshot, &ledger, command)?;
     Ok(snapshot.clone())
+}
+
+fn accepted_compute_preparation_snapshot(
+    command_id: &str,
+    revision: u64,
+    started_at_unix_ms: u64,
+) -> crate::types::SimulationPreparationSnapshot {
+    use crate::types::{
+        SimulationPreparationLogEntrySnapshot, SimulationPreparationSnapshot,
+        SimulationPreparationStageSnapshot,
+    };
+
+    const STAGES: [(&str, &str); 9] = [
+        ("runtime_startup", "Runtime startup"),
+            ("script_materialization", "Accepted Compute preparation"),
+        ("validation", "Validation"),
+        ("planning", "Planning"),
+        ("domain_preparation", "Domain preparation"),
+        ("meshing", "Meshing"),
+        ("mesh_postprocessing", "Mesh postprocessing"),
+        ("solver_initialization", "Solver initialization"),
+        ("ready", "Ready"),
+    ];
+    let active_stage_id = "script_materialization";
+    let stages = STAGES
+        .into_iter()
+        .map(|(id, label)| {
+            let active = id == active_stage_id;
+            let skipped = id == "runtime_startup";
+            SimulationPreparationStageSnapshot {
+                id: id.into(),
+                label: label.into(),
+                detail: if active {
+                    "Exporting the canonical scene and materializing geometry assets. Compute remains held; the solver has not started.".into()
+                } else if skipped {
+                    "The existing live API session is already running; this request does not start a new runtime.".into()
+                } else {
+                    "This stage has not started; no completion or progress evidence is available yet.".into()
+                },
+                status: if active {
+                    "active".into()
+                } else if skipped {
+                    "skipped".into()
+                } else {
+                    "pending".into()
+                },
+                started_at_unix_ms: active.then_some(started_at_unix_ms),
+                completed_at_unix_ms: None,
+                duration_ms: None,
+                clock_adjustment: None,
+                progress_percent: None,
+                progress_label: None,
+            }
+        })
+        .collect();
+    SimulationPreparationSnapshot {
+        preparation_id: format!("live-command-{command_id}"),
+        revision,
+        status: "running".into(),
+        active_stage_id: Some(active_stage_id.into()),
+        started_at_unix_ms,
+        completed_at_unix_ms: None,
+        stages,
+        log_tail: vec![SimulationPreparationLogEntrySnapshot {
+            timestamp_unix_ms: started_at_unix_ms,
+            level: "info".into(),
+            stage_id: active_stage_id.into(),
+            message: "Accepted Compute is preparing the canonical scene and geometry assets. The run is held and the solver has not started.".into(),
+        }],
+        failure: None,
+    }
+}
+
+fn accepted_compute_preparation_failure(
+    preparation: &crate::types::SimulationPreparationSnapshot,
+    error: &ApiError,
+    completed_at_unix_ms: u64,
+) -> crate::types::SimulationPreparationSnapshot {
+    use crate::types::{
+        SimulationPreparationFailureSnapshot, SimulationPreparationLogEntrySnapshot,
+    };
+
+    let mut preparation = preparation.clone();
+    preparation.revision = preparation.revision.saturating_add(1).max(1);
+    preparation.status = "failed".into();
+    preparation.active_stage_id = None;
+    preparation.completed_at_unix_ms = Some(completed_at_unix_ms);
+    if let Some(stage) = preparation
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == "script_materialization")
+    {
+        stage.status = "failed".into();
+        stage.completed_at_unix_ms = Some(completed_at_unix_ms);
+        stage.duration_ms = stage
+            .started_at_unix_ms
+            .and_then(|started| completed_at_unix_ms.checked_sub(started));
+        stage.detail = "Canonical scene or geometry asset preparation failed; the solver was not started.".into();
+    }
+    let error_code = error
+        .code
+        .as_deref()
+        .unwrap_or("accepted_compute_preparation_failed")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let summary = "Compute preparation failed. The solver was not started.".to_string();
+    let detail = error.message.chars().take(1024).collect::<String>();
+    preparation.log_tail.push(SimulationPreparationLogEntrySnapshot {
+        timestamp_unix_ms: completed_at_unix_ms,
+        level: "error".into(),
+        stage_id: "script_materialization".into(),
+        message: detail.clone(),
+    });
+    if preparation.log_tail.len() > 200 {
+        preparation.log_tail.drain(..preparation.log_tail.len() - 200);
+    }
+    preparation.failure = Some(SimulationPreparationFailureSnapshot {
+        error_code,
+        summary,
+        detail: Some(detail),
+        stage_id: "script_materialization".into(),
+        diagnostics_correlation_id: None,
+    });
+    preparation
+}
+
+/// Complete the aggregate accepted-Compute preparation projection. This path
+/// does not emit per-stage telemetry, so stages other than script
+/// materialization are explicitly marked skipped rather than assigned
+/// invented progress or timings.
+pub(crate) fn complete_accepted_compute_preparation_in_snapshot(
+    snapshot: &mut SessionStateResponse,
+    command_id: &str,
+    completed_at_unix_ms: u64,
+) -> bool {
+    let Some(preparation) = snapshot.simulation_preparation.as_mut() else {
+        return false;
+    };
+    if preparation.preparation_id != format!("live-command-{command_id}")
+        || preparation.status != "running"
+    {
+        return false;
+    }
+    let revision = snapshot.simulation_preparation_revision.saturating_add(1).max(1);
+    preparation.revision = revision;
+    preparation.status = "ready".into();
+    preparation.active_stage_id = None;
+    preparation.completed_at_unix_ms = Some(completed_at_unix_ms);
+    for stage in &mut preparation.stages {
+        match stage.id.as_str() {
+            "script_materialization" => {
+                stage.status = "completed".into();
+                stage.completed_at_unix_ms = Some(completed_at_unix_ms);
+                stage.duration_ms = stage
+                    .started_at_unix_ms
+                    .and_then(|started| completed_at_unix_ms.checked_sub(started));
+                stage.detail = "Accepted run definition and geometry assets were prepared as one aggregate operation; no separate stage progress is emitted.".into();
+            }
+            "runtime_startup" => {
+                stage.status = "skipped".into();
+                stage.detail = "The existing live API session was already running; no runtime restart was requested.".into();
+            }
+            "ready" => {
+                stage.status = "completed".into();
+                stage.started_at_unix_ms.get_or_insert(completed_at_unix_ms);
+                stage.completed_at_unix_ms = Some(completed_at_unix_ms);
+                stage.duration_ms = Some(0);
+                stage.detail = "The accepted RunIntent is durable. Solver progress is reported by the run resources.".into();
+            }
+            "solver_initialization" => {
+                stage.status = "skipped".into();
+                stage.detail = "This resource reports run preparation; solver initialization and execution are reported separately.".into();
+            }
+            _ => {
+                stage.status = "skipped".into();
+                stage.detail = "No separate stage timing or progress is emitted for accepted Compute preparation.".into();
+            }
+        }
+        stage.progress_percent = None;
+        stage.progress_label = None;
+    }
+    preparation.log_tail.push(SimulationPreparationLogEntrySnapshot {
+        timestamp_unix_ms: completed_at_unix_ms,
+        level: "info".into(),
+        stage_id: "ready".into(),
+        message: "Accepted run preparation completed. Solver progress is reported separately.".into(),
+    });
+    if preparation.log_tail.len() > 200 {
+        preparation.log_tail.drain(..preparation.log_tail.len() - 200);
+    }
+    snapshot.simulation_preparation_revision = revision;
+    true
+}
+
+/// Mark a reserved accepted Compute failed while the caller owns the session
+/// transition. A replacement session is never updated with the old request's
+/// preparation or journal outcome.
+pub(crate) async fn fail_accepted_compute_preparation_under_transition(
+    state: &Arc<AppState>,
+    command: &SessionCommand,
+    context: &crate::types::CurrentLiveRequestContext,
+    receipt: Option<&fullmag_session::LiveComputeRequestReceipt>,
+    error: &ApiError,
+) {
+    {
+        let mut pending = state.current_live_compute_preparations.lock().await;
+        if let Some(receipt) = receipt {
+            if pending.get(&receipt.key_sha256).is_some_and(|entry| {
+                entry.command_id == command.command_id
+                    && entry.session_id == context.session_id
+                    && entry.session_epoch == context.session_epoch
+            }) {
+                pending.remove(&receipt.key_sha256);
+            }
+        }
+    }
+
+    let mut realtime_snapshot = None;
+    {
+        let mut current = state.current_live_state.write().await;
+        let Some(snapshot) = current.as_mut() else {
+            return;
+        };
+        if crate::ensure_current_live_request_context(
+            snapshot,
+            context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let Some(preparation) = snapshot
+            .simulation_preparation
+            .as_ref()
+            .filter(|preparation| {
+                preparation.preparation_id == format!("live-command-{}", command.command_id)
+                    && preparation.status == "running"
+            })
+            .cloned()
+        else {
+            drop(current);
+            let _ = mark_reserved_preparation_command_terminal_if_current(
+                state,
+                context,
+                &command.command_id,
+                crate::types::CommandCompletionState::Failed,
+                &error.message,
+            )
+            .await;
+            return;
+        };
+        let failed = accepted_compute_preparation_failure(
+            &preparation,
+            error,
+            crate::session::unix_time_millis_now(),
+        );
+        if crate::session::apply_current_live_snapshot(
+            snapshot,
+            CurrentLiveSnapshotRequest {
+                session_id: context.session_id.clone(),
+                session: None,
+                session_status: None,
+                metadata: None,
+                mesh_workspace: None,
+                stage_execution: None,
+                simulation_preparation: Some(failed),
+                run: None,
+                live_state: None,
+                frozen_spins_runtime_status: None,
+                coupled_checkpoint: None,
+                latest_scalar_row: None,
+                latest_fields: None,
+                replace_latest_fields: false,
+                field_generation: None,
+                preview_fields: None,
+                clear_preview_cache: false,
+                engine_log: None,
+                solver_profile: None,
+                fem_mesh: None,
+            },
+        )
+        .is_ok()
+        {
+            realtime_snapshot = current.as_ref().cloned();
+        }
+    }
+
+    let _ = mark_reserved_preparation_command_terminal_if_current(
+        state,
+        context,
+        &command.command_id,
+        crate::types::CommandCompletionState::Failed,
+        &error.message,
+    )
+    .await;
+    if let Some(snapshot) = realtime_snapshot {
+        let display_revision = state.current_display_selection.read().await.revision;
+        let realtime =
+            crate::current_live_realtime_state_from_snapshot(state, &snapshot, display_revision)
+                .await;
+        if let Err(publish_error) =
+            crate::publish_current_live_realtime_batch_changed(state, &realtime, false, 0).await
+        {
+            tracing::warn!(command_id = %command.command_id, error = %publish_error,
+                "failed to publish accepted Compute preparation failure status");
+        }
+    }
+}
+
+/// Bind the command journal reservation to its already committed RunIntent.
+/// The reservation's sequence and request identity are preserved.
+pub(crate) async fn publish_reserved_accepted_compute_command_under_transition(
+    state: Arc<AppState>,
+    command: SessionCommand,
+    context: &crate::types::CurrentLiveRequestContext,
+) -> Result<CommandResponse, ApiError> {
+    let current = state.current_live_state.read().await;
+    let snapshot = current
+        .as_ref()
+        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+    crate::ensure_current_live_request_context(
+        snapshot,
+        context,
+        state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+    )?;
+    let binding = command.execution_binding.clone().ok_or_else(|| {
+        ApiError::internal("accepted Compute command is missing its execution binding")
+    })?;
+    if !matches!(command.target.as_ref(), Some(RuntimeCommandTarget::Run { run_id: Some(run_id) }) if run_id == &binding.run_id)
+        || snapshot.session.run_id != binding.run_id
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_compute_preparation_run_changed",
+            "The current run no longer matches the accepted Compute reservation.",
+        ));
+    }
+    let request_id = crate::live_command_journal::mutate(state.as_ref(), snapshot, |ledger| {
+        let Some(record) = ledger
+            .iter_mut()
+            .find(|record| record.command.command_id == command.command_id)
+        else {
+            return Err(ApiError::conflict_with_code(
+                "accepted_compute_preparation_reservation_missing",
+                "The accepted Compute reservation is no longer available for RunIntent binding.",
+            ));
+        };
+        if record.status != CommandLifecycleState::Accepted
+            || record.command.execution_binding.is_some()
+        {
+            return Err(ApiError::conflict_with_code(
+                "accepted_compute_preparation_reservation_changed",
+                "The accepted Compute reservation changed before RunIntent binding.",
+            ));
+        }
+        let seq = record.command.seq;
+        let request_id = record.request_id.clone();
+        let mut bound = command.clone();
+        bound.seq = seq;
+        record.command = bound;
+        Ok((request_id, true))
+    })
+    .await?;
+    drop(current);
+    let response = CommandResponse {
+        accepted: true,
+        command_id: command.command_id,
+        request_id,
+        execution_binding: command.execution_binding,
+        error: None,
+    };
+    if let Some(snapshot) = state.current_live_state.read().await.as_ref().cloned() {
+        let display_revision = state.current_display_selection.read().await.revision;
+        let realtime =
+            crate::current_live_realtime_state_from_snapshot(&state, &snapshot, display_revision)
+                .await;
+        crate::publish_current_live_realtime_batch_changed(&state, &realtime, false, 0).await?;
+    }
+    Ok(response)
+}
+
+/// Reserve the accepted command and expose the existing preparation resource
+/// before the expensive canonical-scene export. The caller holds the session
+/// transition fence, which remains the admission boundary through this write.
+pub(crate) async fn reserve_accepted_compute_preparation_under_transition(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    command: &SessionCommand,
+    context: &crate::types::CurrentLiveRequestContext,
+    request_receipt: Option<&fullmag_session::LiveComputeRequestReceipt>,
+) -> Result<u64, ApiError> {
+    let journal_revision_before = state
+        .current_command_journal_revision
+        .load(std::sync::atomic::Ordering::Acquire);
+    let snapshot = {
+        let current = state.current_live_state.read().await;
+        let snapshot = current
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )?;
+        snapshot.clone()
+    };
+
+    if let Some(receipt) = request_receipt {
+        if receipt.command_id != command.command_id {
+            return Err(ApiError::conflict_with_code(
+                "live_compute_request_command_mismatch",
+                "The accepted Compute request receipt is bound to a different command.",
+            ));
+        }
+        if state
+            .current_live_compute_preparations
+            .lock()
+            .await
+            .contains_key(&receipt.key_sha256)
+        {
+            return Err(ApiError::conflict_with_code(
+                "accepted_compute_preparation_in_progress",
+                "This idempotent Compute request is already being prepared.",
+            ));
+        }
+    }
+
+    let mut next_sequence = state.current_control_next_seq.lock().await;
+    let seq = next_sequence
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("current command sequence exhausted"))?;
+    let mut accepted = command.clone();
+    accepted.seq = seq;
+    let request_id = command_request_id(headers);
+    crate::live_command_journal::mutate(state, &snapshot, |ledger| {
+        validate_accepted_command_admission_against_snapshot(
+            journal_revision_before,
+            &snapshot,
+            ledger,
+            command,
+        )?;
+        reserve_command_ledger_entry(ledger)?;
+        ledger.push_back(TrackedCommandRecord {
+            command: accepted,
+            request_id: request_id.clone(),
+            status: CommandLifecycleState::Accepted,
+            dispatched_at_unix_ms: None,
+            completed_at_unix_ms: None,
+            completion_status: None,
+            error: None,
+        });
+        Ok(((), true))
+    })
+    .await?;
+    *next_sequence = seq;
+    drop(next_sequence);
+
+    if let Some(receipt) = request_receipt {
+        state.current_live_compute_preparations.lock().await.insert(
+            receipt.key_sha256.clone(),
+            crate::types::PendingLiveComputePreparation {
+                request_sha256: receipt.request_sha256.clone(),
+                command_id: command.command_id.clone(),
+                request_id: receipt.request_id.clone(),
+                session_id: context.session_id.clone(),
+                session_epoch: context.session_epoch,
+            },
+        );
+    }
+
+    let started_at_unix_ms = crate::session::unix_time_millis_now();
+    let realtime_snapshot = async {
+        let mut current = state.current_live_state.write().await;
+        match current.as_mut() {
+            None => Err(ApiError::not_found("no active local live workspace")),
+            Some(snapshot) => {
+                crate::ensure_current_live_request_context(
+                    snapshot,
+                    context,
+                    state
+                        .current_live_session_epoch
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )?;
+                let preparation = accepted_compute_preparation_snapshot(
+                    &command.command_id,
+                    snapshot
+                        .simulation_preparation_revision
+                        .saturating_add(1)
+                        .max(1),
+                    started_at_unix_ms,
+                );
+                crate::session::apply_current_live_snapshot(
+                    snapshot,
+                    CurrentLiveSnapshotRequest {
+                        session_id: context.session_id.clone(),
+                        session: None,
+                        session_status: None,
+                        metadata: None,
+                        mesh_workspace: None,
+                        stage_execution: None,
+                        simulation_preparation: Some(preparation),
+                        run: None,
+                        live_state: None,
+                        frozen_spins_runtime_status: None,
+                        coupled_checkpoint: None,
+                        latest_scalar_row: None,
+                        latest_fields: None,
+                        replace_latest_fields: false,
+                        field_generation: None,
+                        preview_fields: None,
+                        clear_preview_cache: false,
+                        engine_log: None,
+                        solver_profile: None,
+                        fem_mesh: None,
+                    },
+                )
+                ?;
+                current
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(|| ApiError::not_found("no active local live workspace"))
+            }
+        }
+    }
+    .await;
+    let realtime_snapshot = match realtime_snapshot {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            fail_accepted_compute_preparation_under_transition(
+                state,
+                command,
+                context,
+                request_receipt,
+                &error,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    if let Some(snapshot) = realtime_snapshot {
+        let display_revision = state.current_display_selection.read().await.revision;
+        let realtime =
+            crate::current_live_realtime_state_from_snapshot(state, &snapshot, display_revision)
+                .await;
+        if let Err(error) =
+            crate::publish_current_live_realtime_batch_changed(state, &realtime, false, 0).await
+        {
+            tracing::warn!(command_id = %command.command_id, error = %error,
+                "failed to publish accepted Compute preparation status");
+        }
+    }
+    Ok(journal_revision_before)
+}
+
+/// Revalidate every mutable admission input after preparation has run without
+/// the session fence. The candidate RunIntent cannot commit if the scene,
+/// independent region products, mesh, live run, or command journal moved.
+pub(crate) async fn validate_accepted_compute_preparation_commit(
+    state: &Arc<AppState>,
+    command: &SessionCommand,
+    context: &crate::types::CurrentLiveRequestContext,
+    admission_snapshot: &SessionStateResponse,
+    journal_revision_before: u64,
+) -> Result<(), ApiError> {
+    let current = state.current_live_state.read().await;
+    let snapshot = current
+        .as_ref()
+        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+    crate::ensure_current_live_request_context(
+        snapshot,
+        context,
+        state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+    )?;
+    if snapshot.scene_document != admission_snapshot.scene_document
+        || snapshot.session.status != admission_snapshot.session.status
+        || snapshot.session.run_id != admission_snapshot.session.run_id
+        || snapshot.run.as_ref().map(|run| (&run.run_id, &run.status, run.total_steps))
+            != admission_snapshot
+                .run
+                .as_ref()
+                .map(|run| (&run.run_id, &run.status, run.total_steps))
+        || snapshot.stage_execution != admission_snapshot.stage_execution
+        || snapshot.mesh_revision != admission_snapshot.mesh_revision
+        || snapshot.mesh_build_revision != admission_snapshot.mesh_build_revision
+        || snapshot.region_realization_revisions != admission_snapshot.region_realization_revisions
+        || snapshot.applied_script != admission_snapshot.applied_script
+        || snapshot.mesh_workspace != admission_snapshot.mesh_workspace
+        || snapshot.simulation_preparation_revision
+            != admission_snapshot.simulation_preparation_revision.saturating_add(1).max(1)
+        || snapshot.simulation_preparation.as_ref().is_none_or(|preparation| {
+            preparation.preparation_id != format!("live-command-{}", command.command_id)
+                || preparation.status != "running"
+        })
+        || domain_generation_id(snapshot) != domain_generation_id(admission_snapshot)
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_compute_preparation_inputs_changed",
+            "The authored scene, region realization, or mesh changed while Compute was preparing. Review the current model and submit Compute again.",
+        ));
+    }
+
+    let expected_journal_revision = journal_revision_before
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("live command journal revision exhausted"))?;
+    if state
+        .current_command_journal_revision
+        .load(std::sync::atomic::Ordering::Acquire)
+        != expected_journal_revision
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_compute_preparation_journal_changed",
+            "Another runtime command changed the accepted Compute admission while preparation was running. Submit Compute again after reviewing the current command state.",
+        ));
+    }
+
+    let ledger = state.current_command_ledger.lock().await;
+    let Some(reservation) = ledger
+        .iter()
+        .find(|record| record.command.command_id == command.command_id)
+    else {
+        return Err(ApiError::conflict_with_code(
+            "accepted_compute_preparation_reservation_missing",
+            "The accepted Compute preparation reservation is no longer available.",
+        ));
+    };
+    if reservation.status != CommandLifecycleState::Accepted
+        || reservation.command.execution_binding.is_some()
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_compute_preparation_reservation_changed",
+            "The accepted Compute preparation reservation changed before RunIntent commit.",
+        ));
+    }
+    let mut admission_ledger = ledger.clone();
+    admission_ledger.retain(|record| record.command.command_id != command.command_id);
+    validate_runtime_command_contract(
+        journal_revision_before,
+        snapshot,
+        &admission_ledger,
+        command,
+    )
 }
 
 async fn attach_frozen_spins_runtime_plan_binding(
@@ -4216,6 +4907,66 @@ mod tests {
             completion_status: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn accepted_compute_preparation_publishes_typed_running_stage_without_solver_progress() {
+        let preparation = accepted_compute_preparation_snapshot("fm-preparing-1", 4, 1_700_000_001_000);
+
+        assert_eq!(preparation.preparation_id, "live-command-fm-preparing-1");
+        assert_eq!(preparation.revision, 4);
+        assert_eq!(preparation.status, "running");
+        assert_eq!(preparation.active_stage_id.as_deref(), Some("script_materialization"));
+        assert_eq!(preparation.stages.len(), 9);
+        let active = preparation
+            .stages
+            .iter()
+            .find(|stage| stage.id == "script_materialization")
+            .expect("script materialization stage");
+        assert_eq!(active.status, "active");
+        assert_eq!(active.started_at_unix_ms, Some(1_700_000_001_000));
+        assert!(active.progress_percent.is_none());
+        assert!(preparation.failure.is_none());
+        assert!(preparation.log_tail[0].message.contains("solver has not started"));
+    }
+
+    #[test]
+    fn accepted_compute_preparation_blocks_a_second_run_admission() {
+        let request: CurrentLiveSnapshotRequest = serde_json::from_value(
+            serde_json::json!({"session_id": "compute-preparation-admission"}),
+        )
+        .expect("minimal live snapshot request");
+        let snapshot = default_current_live_state(&request);
+        let ledger = std::collections::VecDeque::from([accepted_preparation_record(
+            "preparing-solve",
+            "solve",
+        )]);
+        let second = journal_command("second-solve", "solve");
+
+        let error = validate_runtime_command_contract(0, &snapshot, &ledger, &second)
+            .expect_err("only one accepted Compute may prepare at a time");
+        assert_eq!(error.code.as_deref(), Some("accepted_compute_preparation_in_progress"));
+    }
+
+    #[test]
+    fn accepted_compute_preparation_is_not_advertised_as_cancellable_before_run_binding() {
+        let ledger = std::collections::VecDeque::from([accepted_preparation_record(
+            "preparing-solve",
+            "solve",
+        )]);
+
+        assert!(has_active_unbound_accepted_compute(&ledger, None));
+
+        let mut bound = ledger;
+        bound[0].command.execution_binding = Some(CommandExecutionBinding {
+            requested_target: Some(RuntimeCommandTarget::Study),
+            run_id: "run-ready".into(),
+            step_id: None,
+        });
+        bound[0].command.target = Some(RuntimeCommandTarget::Run {
+            run_id: Some("run-ready".into()),
+        });
+        assert!(!has_active_unbound_accepted_compute(&bound, None));
     }
 
     #[test]

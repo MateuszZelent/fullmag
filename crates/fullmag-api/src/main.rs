@@ -2756,6 +2756,7 @@ async fn run_api_server() {
         current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
         current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
         current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+        current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
         current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
         current_control_events: watch::channel(0).0,
         current_control_next_seq: Arc::new(Mutex::new(0)),
