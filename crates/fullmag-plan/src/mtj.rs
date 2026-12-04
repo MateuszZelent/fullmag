@@ -18,7 +18,8 @@ use fullmag_ir::{
     MixedLayerTopologyCertificateV3IR, MultilayerAxisIR, OerstedFieldModelIR, ProblemIR,
     ResolvedFdmExchangeBiasIR, ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR,
     ResolvedFemExchangeBiasIR, ResolvedFemInterfacialAnisotropyIR, ResolvedFemInterlayerCouplingIR,
-    ResolvedFemMtjInterfacesIR, RfPowerSpecIR, SettlePipelineIR, SettleStepIR, StudyIR,
+    ResolvedFemMtjInterfacesIR, ResolvedFemMtjTransportIR, ResolvedFemTunnelBarrierIR,
+    RfPowerSpecIR, SettlePipelineIR, SettleStepIR, StudyIR,
     SurfaceSelectorIR, TimeEnvelopeIR, TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR,
     TunnelRefreshModeIR,
 };
@@ -423,7 +424,7 @@ pub fn validate_mtj_problem_legality(
                 && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
             {
                 errors.push(format!(
-                    "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin requires Milestone 2/3 broken-H1 FEM support",
+                    "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires Milestone 2.2c; M2.2a provides only the standalone FEM CPU steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1)",
                     tb.id
                 ));
             } else if !is_multilayer_fdm_fp64
@@ -2869,6 +2870,341 @@ pub fn resolve_fem_mtj_interfaces(
     }
 }
 
+fn resolve_magnet_name_for_v3_object<'a>(problem: &'a ProblemIR, object_id: &'a str) -> &'a str {
+    problem
+        .magnets
+        .iter()
+        .find(|m| m.object_id.as_deref() == Some(object_id) || m.name == object_id)
+        .map(|m| m.name.as_str())
+        .unwrap_or(object_id)
+}
+
+/// Resolve enabled Milestone 2.2a FEM broken-$H^1$ Robin tunnel-barrier steady charge transport
+/// onto a packed `split_coincident_pair` mesh and `mixed_layer_topology_certificate.v3`.
+///
+/// Public coupled FEM execution remains gated by `ERR_MTJ_BROKEN_H1_UNIMPLEMENTED` until M2.2c;
+/// this helper produces the standalone steady charge oracle descriptor without altering `plan()`.
+pub fn resolve_fem_mtj_tunnel_transport(
+    problem: &ProblemIR,
+    mesh: &MeshIR,
+    cert: &MixedLayerTopologyCertificateV3IR,
+) -> Result<Option<ResolvedFemMtjTransportIR>, PlanError> {
+    let active: Vec<&TunnelBarrierInterfaceIR> = problem
+        .tunnel_barriers
+        .iter()
+        .filter(|tb| tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin)
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    if active.len() > 1 {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: Milestone 2.2a FEM broken_h1_robin oracle supports a single active tunnel barrier, found {}",
+                active.len()
+            )],
+        });
+    }
+
+    let tb = active[0];
+    let (raw_minus, raw_plus, src_sel) = match &tb.surface_selector {
+        SurfaceSelectorIR::InterfaceMarker {
+            marker_name,
+            minus_object_id,
+            plus_object_id,
+            ..
+        } => (minus_object_id.as_str(), plus_object_id.as_str(), marker_name.as_str()),
+        SurfaceSelectorIR::MultilayerFacePair {
+            lower_object_id,
+            upper_object_id,
+            axis,
+        } => {
+            if *axis != MultilayerAxisIR::Z {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' requires Z-axis multilayer_face_pair in Milestone 2.2a",
+                        tb.id
+                    )],
+                });
+            }
+            (lower_object_id.as_str(), upper_object_id.as_str(), "auto")
+        }
+        _ => {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' requires interface_marker or Z-axis multilayer_face_pair selector in Milestone 2.2a",
+                    tb.id
+                )],
+            });
+        }
+    };
+
+    let (Some(src_obj), Some(dst_obj)) = (
+        resolve_v3_object_id(problem, cert, raw_minus),
+        resolve_v3_object_id(problem, cert, raw_plus),
+    ) else {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel barrier '{}' endpoints ('{raw_minus}' / '{raw_plus}') do not resolve to v3 regions",
+                tb.id
+            )],
+        });
+    };
+
+    let (marker, flipped) =
+        resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
+            .map_err(|err| PlanError { reasons: vec![err] })?;
+
+    if marker.pairing_kind != "split_coincident_pair" {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' (requires split_coincident_pair for broken-H1 Robin FEM)",
+                tb.id, marker.marker_name, marker.pairing_kind
+            )],
+        });
+    }
+
+    let raw_plus_obj = marker.plus_object_id.as_deref().ok_or_else(|| PlanError {
+        reasons: vec![format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel interface '{}' is missing plus_object_id",
+            marker.marker_name
+        )],
+    })?;
+
+    let (minus_obj, plus_obj, minus_facet_nodes, plus_facet_nodes, raw_normal) = if flipped {
+        (
+            raw_plus_obj.to_string(),
+            marker.minus_object_id.clone(),
+            marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.plus_nodes)
+                .collect::<Vec<_>>(),
+            marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.minus_nodes)
+                .collect::<Vec<_>>(),
+            [
+                -marker.unit_normal[0],
+                -marker.unit_normal[1],
+                -marker.unit_normal[2],
+            ],
+        )
+    } else {
+        (
+            marker.minus_object_id.clone(),
+            raw_plus_obj.to_string(),
+            marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.minus_nodes)
+                .collect::<Vec<_>>(),
+            marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.plus_nodes)
+                .collect::<Vec<_>>(),
+            marker.unit_normal,
+        )
+    };
+    let facet_areas_m2: Vec<f64> = marker.facet_pairs.iter().map(|p| p.area_m2).collect();
+
+    if minus_facet_nodes.is_empty() {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel interface '{}' has zero paired facets",
+                marker.marker_name
+            )],
+        });
+    }
+
+    let minus_nodes_set: BTreeSet<u32> = minus_facet_nodes
+        .iter()
+        .flat_map(|tri| tri.iter().copied())
+        .collect();
+    let plus_nodes_set: BTreeSet<u32> = plus_facet_nodes
+        .iter()
+        .flat_map(|tri| tri.iter().copied())
+        .collect();
+    if !minus_nodes_set.is_disjoint(&plus_nodes_set) {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' interface '{}' violates split DOF requirement (minus and plus facets share nodes)",
+                tb.id, marker.marker_name
+            )],
+        });
+    }
+
+    let n_norm = (raw_normal[0] * raw_normal[0]
+        + raw_normal[1] * raw_normal[1]
+        + raw_normal[2] * raw_normal[2])
+        .sqrt();
+    if !n_norm.is_finite() || n_norm <= 1.0e-12 {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel interface '{}' has degenerate unit_normal",
+                marker.marker_name
+            )],
+        });
+    }
+    let unit_normal = [
+        raw_normal[0] / n_norm,
+        raw_normal[1] / n_norm,
+        raw_normal[2] / n_norm,
+    ];
+    if unit_normal[2].abs() < 1.0 - 1.0e-9 {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: FEM tunnel barrier '{}' requires z-axial stack normal (|n_z| >= 1 - 1e-9), got {:?}",
+                tb.id, unit_normal
+            )],
+        });
+    }
+
+    let body_marker_by_object: BTreeMap<&str, u32> = cert
+        .magnetic_regions
+        .iter()
+        .map(|r| (r.object_id.as_str(), r.body_marker))
+        .collect();
+    let (Some(&minus_body_marker), Some(&plus_body_marker)) = (
+        body_marker_by_object.get(minus_obj.as_str()),
+        body_marker_by_object.get(plus_obj.as_str()),
+    ) else {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel interface '{}' body markers could not be resolved",
+                marker.marker_name
+            )],
+        });
+    };
+
+    let (minus_face, plus_face) = if unit_normal[2] > 0.0 {
+        (BoxFaceSelectorIR::Bottom, BoxFaceSelectorIR::Top)
+    } else {
+        (BoxFaceSelectorIR::Top, BoxFaceSelectorIR::Bottom)
+    };
+    let minus_term =
+        resolve_v3_cap_or_box_face(problem, cert, mesh, &minus_obj, minus_face, &tb.id)
+            .map_err(|err| PlanError { reasons: vec![err] })?;
+    let plus_term =
+        resolve_v3_cap_or_box_face(problem, cert, mesh, &plus_obj, plus_face, &tb.id)
+            .map_err(|err| PlanError { reasons: vec![err] })?;
+
+    let minus_terminal_nodes: Vec<u32> = minus_term
+        .facet_nodes
+        .into_iter()
+        .flat_map(|tri| tri.into_iter())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let plus_terminal_nodes: Vec<u32> = plus_term
+        .facet_nodes
+        .into_iter()
+        .flat_map(|tri| tri.into_iter())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let Some((g_p_s_per_m2, g_ap_s_per_m2)) = normalize_tunnel_conductances(tb) else {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_TUNNEL_CONDUCTANCE_CONFLICT}: tunnel barrier '{}' must specify positive finite (ra_p, tmr_0 >= 0) or (g_p >= g_ap > 0)",
+                tb.id
+            )],
+        });
+    };
+    if let Err(reason) = validate_bdr_monotonicity(tb, g_p_s_per_m2, g_ap_s_per_m2) {
+        return Err(PlanError {
+            reasons: vec![reason],
+        });
+    }
+
+    let element_count = mesh.cell_count();
+    if element_count == 0 || mesh.element_markers.len() != element_count {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: packed mesh for FEM tunnel transport requires element_markers matching cell_count()"
+            )],
+        });
+    }
+    let minus_mag = resolve_magnet_name_for_v3_object(problem, &minus_obj);
+    let plus_mag = resolve_magnet_name_for_v3_object(problem, &plus_obj);
+    let sigma_minus = resolve_layer_conductivity_spm(problem, &minus_obj, minus_mag);
+    let sigma_plus = resolve_layer_conductivity_spm(problem, &plus_obj, plus_mag);
+    if !sigma_minus.is_finite() || sigma_minus <= 0.0 || !sigma_plus.is_finite() || sigma_plus <= 0.0
+    {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM tunnel transport requires positive electrode layer conductivities"
+            )],
+        });
+    }
+    let mut element_conductivity_spm = vec![0.0_f64; element_count];
+    for (ord, &marker_val) in mesh.element_markers.iter().enumerate() {
+        if marker_val == minus_body_marker {
+            element_conductivity_spm[ord] = sigma_minus;
+        } else if marker_val == plus_body_marker {
+            element_conductivity_spm[ord] = sigma_plus;
+        }
+    }
+
+    let resolved_barrier = ResolvedFemTunnelBarrierIR {
+        id: tb.id.clone(),
+        marker_name: marker.marker_name.clone(),
+        minus_object_id: minus_obj.clone(),
+        plus_object_id: plus_obj.clone(),
+        minus_body_marker,
+        plus_body_marker,
+        unit_normal,
+        minus_facet_nodes,
+        plus_facet_nodes,
+        facet_areas_m2,
+        g_p_s_per_m2,
+        g_ap_s_per_m2,
+        v_half_v: tb.v_half,
+        bdr_c1_p_per_v: tb.bdr_c1_p,
+        bdr_c2_p_per_v2: tb.bdr_c2_p,
+        bdr_c1_ap_per_v: tb.bdr_c1_ap,
+        bdr_c2_ap_per_v2: tb.bdr_c2_ap,
+        torkance_dl_a1: tb.torkance_dl_a1,
+        torkance_dl_a2: tb.torkance_dl_a2,
+        torkance_fl_b0: tb.torkance_fl_b0,
+        torkance_fl_b1: tb.torkance_fl_b1,
+        torkance_fl_b2: tb.torkance_fl_b2,
+        v_breakdown_v: tb.v_breakdown,
+        breakdown_policy: tb.breakdown_policy,
+        refresh_mode: tb.refresh_mode,
+        refresh_epsilon_m: tb.refresh_epsilon_m,
+        barrier_formulation: tb.barrier_formulation,
+        reaction_on_reference: tb.reaction_on_reference,
+        interface_topology_digest: marker.interface_topology_digest.clone(),
+    };
+
+    let operator_version = "fem_charge_tunnel_broken_h1_robin.v1".to_string();
+    let engine = "fem_charge_tunnel_robin_hypre_cpu_v1".to_string();
+    let provenance_identifiers = vec![
+        format!("operator:{operator_version}"),
+        format!("engine:{engine}"),
+        "formula:tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
+    ];
+
+    Ok(Some(ResolvedFemMtjTransportIR {
+        operator_version,
+        engine,
+        tunnel_barriers: vec![resolved_barrier],
+        conduction_object_ids: vec![minus_obj, plus_obj],
+        element_conductivity_spm,
+        minus_terminal_nodes,
+        plus_terminal_nodes,
+        linear_rel_tol: 1.0e-12,
+        linear_max_iters: 2000,
+        newton_rel_tol: 1.0e-10,
+        newton_max_iters: 30,
+        provenance_identifiers,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4303,5 +4639,177 @@ mod tests {
             "expected {ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}, got {:?}",
             err.reasons
         );
+    }
+
+    fn fem_m22a_split_pair_fixture() -> (ProblemIR, MeshIR, MixedLayerTopologyCertificateV3IR) {
+        let mut ir = fem_m21_v3_spacer_problem();
+        {
+            let domain_asset = ir
+                .geometry_assets
+                .as_mut()
+                .unwrap()
+                .fem_domain_mesh_asset
+                .as_mut()
+                .unwrap();
+            let mesh = domain_asset.mesh.as_mut().unwrap();
+            for i in 0..3 {
+                mesh.nodes[6 + i] = mesh.nodes[3 + i];
+            }
+            let cert = domain_asset
+                .build_report
+                .as_mut()
+                .unwrap()
+                .mixed_layer_topology_certificate_v3
+                .as_mut()
+                .unwrap();
+            for marker in &mut cert.interface_markers {
+                if marker.marker_name == "Gamma_Ru" {
+                    marker.pairing_kind = "split_coincident_pair".to_string();
+                    marker.max_in_plane_offset_m = 0.0;
+                }
+            }
+            for pair in &mut cert.body_separation_pairs {
+                if pair.interface_marker_name.as_deref() == Some("Gamma_Ru") {
+                    pair.contact_state = "touching_split_interface".to_string();
+                    pair.min_gap_m = 0.0;
+                }
+            }
+        }
+        ir.tunnel_barriers.push(TunnelBarrierInterfaceIR {
+            id: "mgo".to_string(),
+            schema_version: "mtj_tunnel_barrier.v1".to_string(),
+            formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
+            surface_selector: SurfaceSelectorIR::InterfaceMarker {
+                marker_name: "Gamma_Ru".to_string(),
+                minus_object_id: "pl".to_string(),
+                plus_object_id: "rl".to_string(),
+                normal: [0.0, 0.0, 1.0],
+            },
+            ra_p: Some(8.0e-12),
+            tmr_0: Some(1.5),
+            g_p: None,
+            g_ap: None,
+            v_half: None,
+            bdr_c1_p: 0.0,
+            bdr_c2_p: 0.0,
+            bdr_c1_ap: 0.0,
+            bdr_c2_ap: 0.0,
+            torkance_dl_a1: 0.0,
+            torkance_dl_a2: 0.0,
+            torkance_fl_b0: 0.0,
+            torkance_fl_b1: 0.0,
+            torkance_fl_b2: 0.0,
+            v_breakdown: 1.0,
+            breakdown_policy: TunnelBreakdownPolicyIR::AbortStage,
+            refresh_mode: TunnelRefreshModeIR::PerRkStage,
+            refresh_epsilon_m: None,
+            barrier_formulation: TunnelBarrierFormulationIR::BrokenH1Robin,
+            barrier_thickness_m: Some(1.0e-9),
+            reaction_on_reference: true,
+            enabled: true,
+        });
+        let domain_asset = ir
+            .geometry_assets
+            .as_ref()
+            .unwrap()
+            .fem_domain_mesh_asset
+            .as_ref()
+            .unwrap();
+        let mesh = domain_asset.mesh.as_ref().unwrap().clone();
+        let cert = domain_asset
+            .build_report
+            .as_ref()
+            .unwrap()
+            .mixed_layer_topology_certificate_v3
+            .as_ref()
+            .unwrap()
+            .clone();
+        (ir, mesh, cert)
+    }
+
+    #[test]
+    fn mtj_m22a_resolves_split_coincident_pair_tunnel_transport() {
+        let (ir, mesh, cert) = fem_m22a_split_pair_fixture();
+        let resolved = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect("valid split_coincident_pair should resolve")
+            .expect("expected Some(ResolvedFemMtjTransportIR)");
+        assert_eq!(resolved.operator_version, "fem_charge_tunnel_broken_h1_robin.v1");
+        assert_eq!(resolved.engine, "fem_charge_tunnel_robin_hypre_cpu_v1");
+        assert_eq!(resolved.tunnel_barriers.len(), 1);
+        let b = &resolved.tunnel_barriers[0];
+        assert_eq!(b.minus_facet_nodes, vec![[3, 4, 5]]);
+        assert_eq!(b.plus_facet_nodes, vec![[6, 7, 8]]);
+        assert!((b.g_p_s_per_m2 - 1.25e11).abs() / 1.25e11 < 1e-12);
+        assert!((b.g_ap_s_per_m2 - 5.0e10).abs() / 5.0e10 < 1e-12);
+        assert!(resolved.element_conductivity_spm[0] > 0.0);
+        assert_eq!(resolved.element_conductivity_spm[1], 0.0);
+        assert!(resolved.element_conductivity_spm[2] > 0.0);
+        assert_eq!(resolved.minus_terminal_nodes, vec![0, 1, 2]);
+        assert_eq!(resolved.plus_terminal_nodes, vec![9, 10, 11]);
+    }
+
+    #[test]
+    fn mtj_m22a_swaps_facets_and_terminals_on_flipped_selector() {
+        let (mut ir, mesh, cert) = fem_m22a_split_pair_fixture();
+        ir.tunnel_barriers[0].surface_selector = SurfaceSelectorIR::InterfaceMarker {
+            marker_name: "Gamma_Ru".to_string(),
+            minus_object_id: "rl".to_string(),
+            plus_object_id: "pl".to_string(),
+            normal: [0.0, 0.0, -1.0],
+        };
+        let resolved = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect("flipped split_coincident_pair should resolve")
+            .expect("expected Some(ResolvedFemMtjTransportIR)");
+        let b = &resolved.tunnel_barriers[0];
+        assert_eq!(b.minus_facet_nodes, vec![[6, 7, 8]]);
+        assert_eq!(b.plus_facet_nodes, vec![[3, 4, 5]]);
+        assert_eq!(b.unit_normal, [0.0, 0.0, -1.0]);
+        assert_eq!(resolved.minus_terminal_nodes, vec![9, 10, 11]);
+        assert_eq!(resolved.plus_terminal_nodes, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn mtj_m22a_rejects_non_split_pairing_kind() {
+        let (ir, mesh, mut cert) = fem_m22a_split_pair_fixture();
+        for marker in &mut cert.interface_markers {
+            if marker.marker_name == "Gamma_Ru" {
+                marker.pairing_kind = "matched_facet_pair".to_string();
+            }
+        }
+        let err = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect_err("matched_facet_pair must be rejected");
+        assert!(
+            err.reasons.iter().any(|r| {
+                r.contains(ERR_MTJ_BROKEN_H1_UNIMPLEMENTED) && r.contains("split_coincident_pair")
+            }),
+            "unexpected error: {:?}",
+            err.reasons
+        );
+    }
+
+    #[test]
+    fn mtj_m22a_rejects_shared_split_dof_nodes() {
+        let (ir, mesh, mut cert) = fem_m22a_split_pair_fixture();
+        for marker in &mut cert.interface_markers {
+            if marker.marker_name == "Gamma_Ru" {
+                marker.facet_pairs[0].plus_nodes = marker.facet_pairs[0].minus_nodes;
+            }
+        }
+        let err = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect_err("shared minus/plus nodes must be rejected");
+        assert!(
+            err.reasons.iter().any(|r| r.contains("split DOF")),
+            "unexpected error: {:?}",
+            err.reasons
+        );
+    }
+
+    #[test]
+    fn mtj_m22a_returns_none_without_active_broken_h1_barrier() {
+        let (mut ir, mesh, cert) = fem_m22a_split_pair_fixture();
+        ir.tunnel_barriers.clear();
+        let resolved = resolve_fem_mtj_tunnel_transport(&ir, &mesh, &cert)
+            .expect("empty barriers should return Ok(None)");
+        assert!(resolved.is_none());
     }
 }

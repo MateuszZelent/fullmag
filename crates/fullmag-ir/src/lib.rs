@@ -42,7 +42,8 @@ pub use mtj::{
     InterlayerExchangeCouplingIR, MultilayerAxisIR, ResolvedFdmExchangeBiasIR,
     ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR,
     ResolvedFemExchangeBiasIR, ResolvedFemInterfacialAnisotropyIR, ResolvedFemInterlayerCouplingIR,
-    ResolvedFemMtjInterfacesIR, SurfaceSelectorIR, TunnelBarrierFormulationIR,
+    ResolvedFemMtjInterfacesIR, ResolvedFemMtjTransportIR, ResolvedFemTunnelBarrierIR,
+    SurfaceSelectorIR, TunnelBarrierFormulationIR,
     TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR, TunnelRefreshModeIR,
     VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
 };

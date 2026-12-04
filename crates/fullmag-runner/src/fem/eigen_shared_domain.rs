@@ -3264,6 +3264,7 @@ mod mtj_eigen_extension_tests {
             ms_element_field: Some(ms_field),
             a_element_field: Some(a_field),
             use_consistent_mass: Some(false),
+            tunnel_transport: None,
         }
     }
 
