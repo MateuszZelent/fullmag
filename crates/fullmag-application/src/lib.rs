@@ -32,6 +32,8 @@ pub mod script_stage_contract;
 pub mod script_stage_materialization;
 mod study_artifact;
 mod study_frequency_response_artifact;
+pub mod fem_equilibrium_handoff;
+mod modal_eigen_bundle;
 
 pub use study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
@@ -42,6 +44,11 @@ pub use study_frequency_response_artifact::{
     FrequencyResponsePointReference, FREQUENCY_RESPONSE_BUNDLE_MAX_BYTES,
     FREQUENCY_RESPONSE_CODEC_VERSION, FREQUENCY_RESPONSE_INDEX_CODEC_ID,
     FREQUENCY_RESPONSE_MANIFEST_MAX_BYTES, FREQUENCY_RESPONSE_POINT_CODEC_ID,
+};
+pub use modal_eigen_bundle::{
+    decode_modal_eigen_bundle, encode_modal_eigen_bundle, ModalEigenBundle,
+    MODAL_EIGEN_BUNDLE_CODEC_ID, MODAL_EIGEN_BUNDLE_CODEC_VERSION,
+    MODAL_EIGEN_BUNDLE_MAX_BYTES, MODAL_EIGEN_OUTPUT_PORT,
 };
 
 mod study_execution_materialization;
@@ -96,6 +103,12 @@ pub use legacy_live_execution::{
     LEGACY_LIVE_EXECUTION_PROFILE_VERSION,
 };
 pub use file_repository::{FileProjectRepository, FileRepositoryError};
+pub use fem_equilibrium_handoff::{
+    decode_fem_relax_stage_handoff, encode_fem_relax_stage_handoff,
+    FemRelaxStageHandoff, FemRelaxStageHandoffProducer,
+    FEM_RELAX_STAGE_HANDOFF_CODEC_ID, FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION,
+    FEM_RELAX_STAGE_HANDOFF_MAX_BYTES, FEM_RELAX_STAGE_HANDOFF_PORT_ID,
+};
 pub use closed_loop_preparation::{AcceptedPreparationProof, AcceptedPreparationReceipt, ClosedLoopPreparationPlan, ClosedLoopPreparationReceipt, CLOSED_LOOP_PREPARATION_SCHEMA, CLOSED_LOOP_PREPARATION_BINDING_SCHEMA};
 pub use retained_current_preparation::{RetainedCurrentPreparationPlan, RetainedCurrentPreparationReceipt, RETAINED_CURRENT_PREPARATION_SCHEMA, RETAINED_CURRENT_PREPARATION_PLAN_SCHEMA, RETAINED_CURRENT_PREPARATION_BINDING_SCHEMA};
 pub use retained_asset_field_preparation::{RetainedAssetFieldPreparationPlan, RetainedAssetFieldPreparationReceipt,
