@@ -19,8 +19,11 @@
 #include <limits>
 #include <string>
 
-#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI) && FULLMAG_HAS_CUDA_RUNTIME
+#if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
+#endif
+
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI) && FULLMAG_HAS_CUDA_RUNTIME
 #include <HYPRE_config.h>
 #include <HYPRE_utilities.h>
 #include <_hypre_parcsr_ls.h>
@@ -177,7 +180,7 @@ bool demag_gpu_pcg_diag_requested() noexcept
     return value == "1" || value == "true" || value == "yes" || value == "on";
 }
 
-#if !(FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI) && FULLMAG_HAS_CUDA_RUNTIME)
+#if !FULLMAG_HAS_CUDA_RUNTIME
 struct GpuDemagHyprePcgGraphSolver {};
 
 bool create_demag_hypre_pcg_graph_solver_from_hierarchy(
