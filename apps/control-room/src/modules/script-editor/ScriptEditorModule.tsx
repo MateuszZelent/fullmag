@@ -1020,6 +1020,8 @@ export function ScriptEditorModule({
 
       <ScriptEditorBannerStack
         scriptPath={scriptPath}
+        origin={origin}
+        hasBufferEdits={bufferSource !== appliedSource}
         syncState={syncState}
         diskConflict={diskConflict}
         diskSha256={diskSha256}

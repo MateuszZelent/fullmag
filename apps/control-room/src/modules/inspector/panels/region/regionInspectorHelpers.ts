@@ -440,7 +440,11 @@ export async function finalizeRegionAuthoringCommit({
   }
 
   if (typeof kernel.api.model?.syncAuthoringScript === "function") {
-    await syncAuthoringScriptBestEffort(kernel.api, sessionScopeKey);
+    await syncAuthoringScriptBestEffort(
+      kernel.api,
+      sessionScopeKey,
+      committedScene,
+    );
   }
 }
 
