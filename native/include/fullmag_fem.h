@@ -799,6 +799,7 @@ typedef struct {
  */
 #define FULLMAG_FEM_MIXED_BODY_CERTIFICATE_V2_ABI_VERSION 2u
 #define FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED 1u
+#define FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE 2u
 typedef struct {
     uint32_t abi_version;
     uint32_t struct_size;

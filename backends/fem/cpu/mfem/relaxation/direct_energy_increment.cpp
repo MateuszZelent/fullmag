@@ -33,6 +33,14 @@ relaxation::EnergyDifference direct_energy_difference(
     const fullmag_fem_step_stats &trial_stats,
     std::string &error)
 {
+    if (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled) {
+        error = std::string(algorithm_name) +
+            " rejects non-conservative MTJ interface-STT tunnel transport in conservative minimization";
+        relaxation::EnergyDifference invalid{};
+        invalid.delta_joules = invalid.absolute_term_sum_joules =
+            invalid.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+        return invalid;
+    }
     if (ctx.interfacial_anisotropy.enabled &&
         ctx.interfacial_anisotropy.m_dependent_nonvariational) {
         error = std::string(algorithm_name) +

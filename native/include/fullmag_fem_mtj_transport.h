@@ -112,6 +112,84 @@ FULLMAG_FEM_API int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     char *error,
     size_t error_len);
 
+/*
+ * Milestone 2.2c Persistent FEM CPU Coupled Tunnel-Transport + Interface-STT ABI.
+ */
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fem_mtj_tunnel_transport_config_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    const double *element_sigma_spm;
+    uint64_t element_count;
+    const uint32_t *minus_facet_nodes;
+    const uint32_t *plus_facet_nodes;
+    uint64_t facet_count;
+    const fullmag_mtj_tunnel_barrier_desc_v1 *barrier;
+    const uint32_t *minus_terminal_nodes;
+    uint64_t minus_terminal_node_count;
+    double minus_terminal_potential_v;
+    const uint32_t *plus_terminal_nodes;
+    uint64_t plus_terminal_node_count;
+    double plus_terminal_potential_v;
+    double linear_rel_tol;
+    uint32_t linear_max_iters;
+    uint32_t newton_max_iters;
+    double newton_rel_tol;
+    uint32_t enable_interface_stt;
+    uint32_t bind_vcma_voltage_view;
+    uint32_t refresh_effective_fields;
+    uint32_t reserved0;
+} fullmag_fem_mtj_tunnel_transport_config_v1; /* MIN_SIZE_V1 = 168 */
+
+#define FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1 UINT32_C(168)
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fem_mtj_tunnel_transport_state_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    uint32_t enabled;
+    uint32_t interface_stt_enabled;
+    uint32_t vcma_bound;
+    uint32_t breakdown_triggered;
+    uint32_t last_converged;
+    uint32_t last_newton_iterations;
+    uint32_t last_linear_iterations;
+    uint32_t reserved0;
+    uint64_t solve_count;
+    uint64_t cache_hit_count;
+    uint64_t breakdown_warning_count;
+    uint64_t voltage_view_revision;
+    double current_a;
+    double terminal_current_a;
+    double mean_delta_phi_v;
+    double max_abs_delta_phi_v;
+    double resistance_ohm;
+    double breakdown_ratio;
+    double flux_balance_rel_error;
+    double max_stt_torque_per_s;
+    char resolved_solver[64];
+} fullmag_fem_mtj_tunnel_transport_state_v1; /* MIN_SIZE_V1 = 224 */
+
+#define FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_STATE_V1_MIN_SIZE_V1 UINT32_C(224)
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_mtj_tunnel_transport_config_v1) == 168,
+              "fullmag_fem_mtj_tunnel_transport_config_v1 ABI size must stay 168 bytes");
+static_assert(sizeof(fullmag_fem_mtj_tunnel_transport_state_v1) == 224,
+              "fullmag_fem_mtj_tunnel_transport_state_v1 ABI size must stay 224 bytes");
+#endif
+
+FULLMAG_FEM_API int fullmag_fem_mtj_configure_tunnel_transport_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_tunnel_transport_config_v1 *config);
+
+FULLMAG_FEM_API int fullmag_fem_mtj_query_tunnel_transport_state_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mtj_tunnel_transport_state_v1 *out_state);
+
+FULLMAG_FEM_API int fullmag_fem_mtj_copy_tunnel_potential_v1(
+    fullmag_fem_backend *handle,
+    double *out_potential_v,
+    uint64_t potential_len,
+    double *out_delta_phi_per_facet,
+    uint64_t facet_len);
+
 #ifdef __cplusplus
 }
 #endif

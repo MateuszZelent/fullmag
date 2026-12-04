@@ -1,5 +1,7 @@
 #include "fullmag_fem_mtj_transport.h"
 
+#include "backend_handle.hpp"
+#include "context.hpp"
 #include "core/fem_mesh.hpp"
 #include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
@@ -11,6 +13,7 @@
 
 void fullmag_fem_set_global_error(const std::string &message);
 void fullmag_fem_clear_global_error();
+void fullmag_fem_set_handle_error(fullmag_fem_backend *handle, const std::string &message);
 
 namespace {
 
@@ -160,6 +163,141 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
         std::memcpy(result->resolved_solver, sol.resolved_solver.data(), solver_copy);
     }
 
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_configure_tunnel_transport_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_tunnel_transport_config_v1 *config)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_mtj_configure_tunnel_transport_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    std::string msg;
+    int err_code = FULLMAG_FEM_OK;
+    if (!fullmag::fem::configure_tunnel_transport(handle->context, config, msg, &err_code)) {
+        const int code = (err_code == FULLMAG_FEM_OK) ? FULLMAG_FEM_ERR_INVALID : err_code;
+        fullmag_fem_set_handle_error(handle, msg);
+        return code;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_query_tunnel_transport_state_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mtj_tunnel_transport_state_v1 *out_state)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr || out_state == nullptr) {
+        const std::string msg =
+            "fullmag_fem_mtj_query_tunnel_transport_state_v1 received null handle or out_state";
+        if (handle != nullptr) {
+            fullmag_fem_set_handle_error(handle, msg);
+        } else {
+            fullmag_fem_set_global_error(msg);
+        }
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    std::string msg;
+    if (!fullmag::fem::validate_mtj_abi_prefix_v1(
+            out_state->prefix,
+            FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_STATE_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_fem_mtj_tunnel_transport_state_v1",
+            msg)) {
+        fullmag_fem_set_handle_error(handle, msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    const auto &ctx = handle->context;
+    const auto &tt = ctx.tunnel_transport;
+    out_state->enabled = tt.enabled ? 1u : 0u;
+    out_state->interface_stt_enabled = (tt.enabled && tt.interface_stt_enabled) ? 1u : 0u;
+    out_state->vcma_bound = (tt.enabled && tt.vcma_bound) ? 1u : 0u;
+    out_state->breakdown_triggered = tt.breakdown_triggered ? 1u : 0u;
+    out_state->last_converged = tt.last_converged ? 1u : 0u;
+    out_state->last_newton_iterations = tt.last_newton_iterations;
+    out_state->last_linear_iterations = tt.last_linear_iterations;
+    out_state->reserved0 = 0u;
+    out_state->solve_count = tt.solve_count;
+    out_state->cache_hit_count = tt.cache_hit_count;
+    out_state->breakdown_warning_count = tt.breakdown_warning_count;
+    out_state->voltage_view_revision =
+        tt.vcma_bound ? ctx.interfacial_anisotropy.barrier_voltage_view.revision : 0u;
+    out_state->current_a = tt.current_a;
+    out_state->terminal_current_a = tt.terminal_current_a;
+    out_state->mean_delta_phi_v = tt.mean_delta_phi_v;
+    out_state->max_abs_delta_phi_v = tt.max_abs_delta_phi_v;
+    out_state->resistance_ohm = tt.resistance_ohm;
+    out_state->breakdown_ratio = tt.breakdown_ratio;
+    out_state->flux_balance_rel_error = tt.flux_balance_rel_error;
+    out_state->max_stt_torque_per_s = tt.stt.max_torque_per_s;
+    std::memset(out_state->resolved_solver, 0, sizeof(out_state->resolved_solver));
+    const size_t solver_copy = std::min(
+        tt.resolved_solver.size(),
+        sizeof(out_state->resolved_solver) - 1u);
+    if (solver_copy > 0u) {
+        std::memcpy(out_state->resolved_solver, tt.resolved_solver.data(), solver_copy);
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_copy_tunnel_potential_v1(
+    fullmag_fem_backend *handle,
+    double *out_potential_v,
+    uint64_t potential_len,
+    double *out_delta_phi_per_facet,
+    uint64_t facet_len)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_mtj_copy_tunnel_potential_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    const auto &tt = handle->context.tunnel_transport;
+    if (!tt.enabled) {
+        fullmag_fem_set_handle_error(
+            handle, "tunnel_transport is not enabled on this FEM backend");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_potential_v != nullptr) {
+        if (potential_len != tt.potential_v.size()) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_mtj_copy_tunnel_potential_v1 potential_len mismatch");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (!tt.potential_v.empty()) {
+            std::memcpy(
+                out_potential_v,
+                tt.potential_v.data(),
+                tt.potential_v.size() * sizeof(double));
+        }
+    }
+    if (out_delta_phi_per_facet != nullptr) {
+        if (facet_len != tt.delta_phi_per_facet.size()) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_mtj_copy_tunnel_potential_v1 facet_len mismatch");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (!tt.delta_phi_per_facet.empty()) {
+            std::memcpy(
+                out_delta_phi_per_facet,
+                tt.delta_phi_per_facet.data(),
+                tt.delta_phi_per_facet.size() * sizeof(double));
+        }
+    }
     return FULLMAG_FEM_OK;
 }
 

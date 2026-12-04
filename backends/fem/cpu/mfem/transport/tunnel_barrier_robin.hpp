@@ -1,13 +1,22 @@
 #pragma once
 
-#include "core/fem_mesh.hpp"
+#include "cpu/mfem/interactions/interface_stt.hpp"
 #include "fullmag_fem_mtj_transport.h"
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+namespace fullmag::fem {
+struct Context;
+struct FemMeshRuntimeState;
+} // namespace fullmag::fem
+
 namespace fullmag::fem::transport {
+
+struct TunnelBarrierRobinSession;
 
 struct TunnelBarrierRobinSolution {
     std::vector<double> potential_v;
@@ -25,7 +34,57 @@ struct TunnelBarrierRobinSolution {
 };
 
 /*
- * Milestone 2.2a standalone FEM CPU broken-H1 Robin steady charge oracle
+ * Opaque persistent FEM CPU state for broken-H1 subdomain-P1 Robin tunnel transport
+ * (`fem_charge_tunnel_broken_h1_robin.v1`), dynamic BarrierVoltageView updates,
+ * breakdown monitoring, and coupled InterfaceCppSTT assembly (`interface_stt`).
+ */
+struct TunnelTransportRuntimeState {
+    bool enabled = false;
+    bool interface_stt_enabled = false;
+    bool vcma_bound = false;
+    bool has_valid_solution = false;
+    bool unit_potential_valid = false;
+    bool breakdown_triggered = false;
+    bool last_converged = false;
+    fullmag_mtj_tunnel_barrier_desc_v1 barrier{};
+    double minus_terminal_potential_v = 0.0;
+    double plus_terminal_potential_v = 0.0;
+    double linear_rel_tol = 1.0e-12;
+    double newton_rel_tol = 1.0e-10;
+    uint32_t linear_max_iters = 2000u;
+    uint32_t newton_max_iters = 30u;
+    uint32_t last_newton_iterations = 0u;
+    uint32_t last_linear_iterations = 0u;
+    uint64_t solve_count = 0u;
+    uint64_t cache_hit_count = 0u;
+    uint64_t breakdown_warning_count = 0u;
+    double current_a = 0.0;
+    double terminal_current_a = 0.0;
+    double mean_delta_phi_v = 0.0;
+    double max_abs_delta_phi_v = 0.0;
+    double resistance_ohm = 0.0;
+    double breakdown_ratio = 0.0;
+    double flux_balance_rel_error = 0.0;
+    double unit_current_a = 0.0;
+    double unit_terminal_current_a = 0.0;
+    double unit_mean_delta_phi_v = 0.0;
+    double unit_max_abs_delta_phi_v = 0.0;
+    double unit_resistance_ohm = 0.0;
+    double unit_flux_balance_rel_error = 0.0;
+    std::string resolved_solver;
+    std::vector<double> potential_v;
+    std::vector<double> unit_potential_v;
+    std::vector<double> delta_phi_per_facet;
+    std::vector<double> vcma_delta_phi_buffer;
+    std::vector<uint32_t> vcma_facet_to_barrier_facet;
+    std::vector<uint32_t> barrier_node_indices;
+    std::vector<double> refresh_ref_m;
+    InterfaceSttRuntimeState stt{};
+    std::shared_ptr<TunnelBarrierRobinSession> session;
+};
+
+/*
+ * Milestone 2.2a/2.2c FEM CPU steady broken-H1 Robin tunnel charge solver
  * (`fem_charge_tunnel_broken_h1_robin.v1` / `fem_charge_tunnel_robin_hypre_cpu_v1`).
  *
  * Solves -div(sigma grad Phi) = 0 on split subdomain-P1 H1 space with nonlinear
@@ -40,4 +99,23 @@ bool solve_tunnel_barrier_robin_cpu(
     std::string &error,
     int *error_code_out = nullptr);
 
+bool configure_tunnel_transport(
+    Context &ctx,
+    const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
+    std::string &error,
+    int *error_code_out = nullptr);
+
+bool evaluate_tunnel_transport_stage(
+    Context &ctx,
+    const std::vector<double> &m_xyz,
+    double evaluation_time_s,
+    uint64_t stage_identity,
+    std::string &error);
+
 } // namespace fullmag::fem::transport
+
+namespace fullmag::fem {
+using transport::TunnelTransportRuntimeState;
+using transport::configure_tunnel_transport;
+using transport::evaluate_tunnel_transport_stage;
+} // namespace fullmag::fem

@@ -740,16 +740,6 @@ bool validate_mixed_body_certificate_v2(
             error = "mixed-body certificate pair indices must be unique canonical body combinations";
             return false;
         }
-        if (certificate->pair_contact_state[pair] !=
-            FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED) {
-            error = "mixed-body certificate contact_state is not separated";
-            return false;
-        }
-        const double certified_gap = certificate->pair_min_gap_m[pair];
-        if (!std::isfinite(certified_gap) || certified_gap <= 0.0) {
-            error = "mixed-body certificate min_gap_m must be finite and positive";
-            return false;
-        }
         double squared_box_gap = 0.0;
         for (size_t axis = 0u; axis < 3u; ++axis) {
             const double gap = body_max[body_a][axis] < body_min[body_b][axis]
@@ -760,6 +750,35 @@ bool validate_mixed_body_certificate_v2(
             squared_box_gap += gap * gap;
         }
         const double computed_gap = std::sqrt(squared_box_gap);
+        const uint32_t contact_state = certificate->pair_contact_state[pair];
+        const double certified_gap = certificate->pair_min_gap_m[pair];
+        if (contact_state == FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE) {
+            if (plan.enable_demag != 0) {
+                error =
+                    "mixed-body certificate touching_split_interface requires "
+                    "enable_demag == 0 without scalar-potential tie reduction";
+                return false;
+            }
+            if (!std::isfinite(certified_gap) || certified_gap != 0.0) {
+                error = "mixed-body certificate touching_split_interface requires min_gap_m == 0";
+                return false;
+            }
+            if (!std::isfinite(computed_gap) || computed_gap > geometry_tolerance) {
+                error =
+                    "mixed-body certificate touching_split_interface does not match "
+                    "zero AABB gap";
+                return false;
+            }
+            continue;
+        }
+        if (contact_state != FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED) {
+            error = "mixed-body certificate contact_state is not separated";
+            return false;
+        }
+        if (!std::isfinite(certified_gap) || certified_gap <= 0.0) {
+            error = "mixed-body certificate min_gap_m must be finite and positive";
+            return false;
+        }
         if (!std::isfinite(computed_gap) || !(computed_gap > geometry_tolerance)) {
             error =
                 "mixed-body native AABB separation proof unavailable: body bounds "
@@ -1302,14 +1321,29 @@ bool validate_supported_physics_topology(
             ? is_magnetic_cell_family(ctx.mesh.cell_types[i])
             : is_air_cell_family(ctx.mesh.cell_types[i]);
     }
+    bool pure_prism_has_magnetic_markers = false;
+    bool pure_prism_has_air_markers = false;
+    uint32_t first_nonzero_cell_marker = 0u;
+    bool has_distinct_magnetic_bodies = false;
+    if (ctx.mesh.cell_markers.size() == ctx.mesh.cell_types.size()) {
+        for (uint32_t marker : ctx.mesh.cell_markers) {
+            if (marker == 0u) {
+                pure_prism_has_air_markers = true;
+            } else {
+                pure_prism_has_magnetic_markers = true;
+                if (first_nonzero_cell_marker == 0u) {
+                    first_nonzero_cell_marker = marker;
+                } else if (marker != first_nonzero_cell_marker) {
+                    has_distinct_magnetic_bodies = true;
+                }
+            }
+        }
+    }
     const bool pure_prism_markers_cover_magnetic_and_air =
-        ctx.mesh.cell_markers.size() == ctx.mesh.cell_types.size() &&
-        std::any_of(
-            ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(),
-            [](uint32_t marker) { return marker != 0u; }) &&
-        std::any_of(
-            ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(),
-            [](uint32_t marker) { return marker == 0u; });
+        pure_prism_has_magnetic_markers && pure_prism_has_air_markers;
+    const bool pure_prism_mtj_split_body_only =
+        pure_prism_cell_family && has_distinct_magnetic_bodies &&
+        !pure_prism_has_air_markers && plan.enable_demag == 0;
     const bool exact_plan_topology =
         plan.mesh.cell_types_len == ctx.mesh.cell_types.size() &&
         plan.mesh.periodic_node_pairs_len == 0u &&
@@ -1337,7 +1371,7 @@ bool validate_supported_physics_topology(
         valid_optional_nodal_field(plan.a_field_len) &&
         valid_optional_nodal_field(plan.alpha_field_len);
     const bool certified_dg0_allowed =
-        has_material_interface_facets &&
+        (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
         plan.enable_exchange != 0 &&
         (plan.ms_element_field_len == 0u ||
          !(mfem_device == "cuda" && plan.use_consistent_mass != 0));
@@ -1350,7 +1384,8 @@ bool validate_supported_physics_topology(
         plan.has_oersted_cylinder == 0 && plan.oersted_field_len == 0u &&
         plan.temperature == 0.0 && plan.has_magnetoelastic == 0;
     const bool mtj_body_only_no_demag =
-        pure_prism_cell_family && has_material_interface_facets &&
+        pure_prism_cell_family &&
+        (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
         plan.enable_demag == 0;
     const bool demag_scope_ok =
         mtj_body_only_no_demag ||
@@ -1369,9 +1404,12 @@ bool validate_supported_physics_topology(
     // and unified CSR DMI; unrelated extended physics (Zhang-Li/Slonczewski
     // STT, Oersted, thermal, magnetoelastic, DG0 Ms, periodic, FEM-BEM)
     // remains fail-closed via common_scope.
+    const bool pure_prism_markers_ok =
+        pure_prism_markers_cover_magnetic_and_air ||
+        (mtj_body_only_no_demag && pure_prism_has_magnetic_markers);
     const bool qualified_pure_prism_p2 =
         pure_prism_cell_family && pure_prism_facet_families &&
-        pure_prism_markers_cover_magnetic_and_air &&
+        pure_prism_markers_ok &&
         explicit_cpu_or_cuda_device;
     const bool qualified = common_scope &&
         (qualified_mixed_p1 || qualified_pure_prism_p2);
@@ -1385,7 +1423,7 @@ bool validate_supported_physics_topology(
                 failed_predicates += predicate;
             };
             if (!pure_prism_facet_families) add_failed("prism_tri3_quad4_facets");
-            if (!pure_prism_markers_cover_magnetic_and_air) {
+            if (!pure_prism_markers_ok) {
                 add_failed("prism_shared_domain_magnetic_air_markers");
             }
             if (!exact_plan_topology) add_failed("plan_topology_matches_import_no_periodic");

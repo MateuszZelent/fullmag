@@ -30,6 +30,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_cuda_trace.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_interfaces.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_transport.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
 )
 
@@ -133,6 +134,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/exchange_runtime.cpp
     cpu/mfem/interactions/frozen_spins.cpp
     cpu/mfem/interactions/interlayer_exchange.cpp
+    cpu/mfem/interactions/interface_stt.cpp
     cpu/mfem/interactions/exchange_bias.cpp
     cpu/mfem/interactions/interfacial_anisotropy.cpp
     cpu/mfem/interactions/mtj_interfaces_c_api.cpp
@@ -2532,6 +2534,27 @@ target_include_directories(fem_mtj_tunnel_barrier_robin_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 add_test(NAME fem_mtj_tunnel_barrier_robin_contract COMMAND fem_mtj_tunnel_barrier_robin_contract)
+
+add_executable(fem_mtj_interface_stt_contract tests/mtj_interface_stt_contract.cpp)
+target_link_libraries(fem_mtj_interface_stt_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)
+        target_link_libraries(fem_mtj_interface_stt_contract PRIVATE
+            CUDA::cudart ${FULLMAG_CUDA_DRIVER_LIBRARY})
+    endif()
+endif()
+target_include_directories(fem_mtj_interface_stt_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME fem_mtj_interface_stt_contract COMMAND fem_mtj_interface_stt_contract)
 
 add_executable(fem_mtj_gpu_zero_warm_transfer_test tests/fem_mtj_gpu_zero_warm_transfer_test.cpp)
 target_link_libraries(fem_mtj_gpu_zero_warm_transfer_test PRIVATE fullmag_fem)

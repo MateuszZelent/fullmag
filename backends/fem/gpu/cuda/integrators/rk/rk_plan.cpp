@@ -286,6 +286,10 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
             return plan;
         }
     }
+    if (ctx.tunnel_transport.enabled) {
+        reason = "GPU RK device-resident path refuses broken-H1 MTJ tunnel transport without CPU fallback";
+        return plan;
+    }
     if (ctx.frozen_spins.enabled()) {
         if (ctx.gpu_state.device.mesh_regions.frozen_mask == nullptr ||
             ctx.gpu_state.device.mesh_regions.frozen_node_count != static_cast<uint64_t>(ctx.mesh.n_nodes)) {
