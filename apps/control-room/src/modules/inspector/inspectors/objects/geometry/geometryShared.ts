@@ -412,6 +412,41 @@ export function validateTorusRadii(majorRadius: number, minorRadius: number): st
   return null;
 }
 
+export function hasValidPrimitiveMetricsDimensions(draft: ObjectGeometrySpecDraft): boolean {
+  const positiveFinite = (...values: number[]) =>
+    values.every((value) => Number.isFinite(value) && value > 0);
+
+  switch (draft.primitiveKind) {
+    case "Box":
+    case "Ellipsoid":
+      return positiveFinite(draft.sizeX, draft.sizeY, draft.sizeZ);
+    case "Cylinder":
+      return positiveFinite(draft.radius, draft.height);
+    case "Sphere":
+      return positiveFinite(draft.radius);
+    case "Tube":
+      return (
+        positiveFinite(draft.height) &&
+        validateTubeRadii(draft.innerRadius, draft.outerRadius) === null
+      );
+    case "Cone":
+      return (
+        positiveFinite(draft.height) &&
+        Number.isFinite(draft.bottomRadius) &&
+        Number.isFinite(draft.topRadius) &&
+        draft.bottomRadius >= 0 &&
+        draft.topRadius >= 0 &&
+        draft.bottomRadius + draft.topRadius > 0
+      );
+    case "Torus":
+      return validateTorusRadii(draft.majorRadius, draft.minorRadius) === null;
+    case "ArchWaveguide":
+      return validateArchWaveguide(draft).valid;
+    default:
+      return false;
+  }
+}
+
 function segmentsIntersectProperly(
   a1: PolygonVertexRow,
   a2: PolygonVertexRow,
