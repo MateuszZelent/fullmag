@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { evaluateAttemptVerdict, evaluateNumericClose } from "../dist/index.js";
+import {
+  evaluateAttemptVerdict,
+  evaluateNumericClose,
+  evaluateTelemetryCompleteness,
+  extractNumericPayloadField,
+  resolveTelemetryProfile,
+} from "../dist/index.js";
 
 describe("evaluateNumericClose", () => {
   it("passes when scalar deviation is within atol + rtol * |reference|", () => {
@@ -82,5 +88,79 @@ describe("evaluateAttemptVerdict", () => {
     });
     assert.equal(result.verdict, "incomplete");
     assert.deepEqual(result.missingAssertionIds, ["a2"]);
+  });
+});
+
+describe("Stage 2 telemetry completeness and numeric payload extraction", () => {
+  it("requires GPU utilization and VRAM metrics for GPU profiles", () => {
+    const gpuProfile = resolveTelemetryProfile("solver-gpu-default");
+    assert.equal(gpuProfile.requiresGpuMetrics, true);
+
+    const missingGpu = evaluateTelemetryCompleteness(
+      "solver-gpu-default",
+      {
+        target_execution_id: "exec-gpu-1",
+        requested_profile: "solver-gpu-default",
+        resolved_profile: "solver-gpu-default",
+        telemetry_profile_version: "telemetry/v1-gpu",
+        telemetry_complete: true, // worker claims complete, portal must override
+        missing_required_metrics: [],
+        cpu_time_s: 0.4,
+        cpu_avg_pct: 80,
+        cpu_peak_pct: 100,
+        ram_peak_bytes: 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        telemetry_jsonl_path: "telemetry.jsonl",
+        telemetry_jsonl_sha256: null,
+      },
+      250,
+    );
+    assert.equal(missingGpu.complete, false);
+    assert.ok(missingGpu.missingRequiredMetrics.includes("gpu_util_pct"));
+    assert.ok(missingGpu.missingRequiredMetrics.includes("vram_peak_bytes"));
+
+    const okCpu = evaluateTelemetryCompleteness(
+      "solver-cpu-default",
+      {
+        target_execution_id: "exec-cpu-1",
+        requested_profile: "solver-cpu-default",
+        resolved_profile: "solver-cpu-default",
+        telemetry_profile_version: "telemetry/v1-cpu",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.25,
+        cpu_avg_pct: 50,
+        cpu_peak_pct: 90,
+        ram_peak_bytes: 4096,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        telemetry_jsonl_path: "telemetry.jsonl",
+        telemetry_jsonl_sha256: null,
+      },
+      120,
+    );
+    assert.equal(okCpu.complete, true);
+    assert.deepEqual(okCpu.missingRequiredMetrics, []);
+  });
+
+  it("extracts scalar and array fields from flat or structured JSON artifacts", () => {
+    const flat = extractNumericPayloadField({ unit: "1", scalar_value: 1.25 }, "scalar_value");
+    assert.deepEqual(flat, { value: 1.25, unit: "1" });
+
+    const nested = extractNumericPayloadField(
+      { fields: { spectrum: { value: [1, 2, 3], unit: "GHz" } } },
+      "spectrum",
+    );
+    assert.deepEqual(nested, { value: [1, 2, 3], unit: "GHz" });
+
+    const missing = extractNumericPayloadField({ scalar_value: "not-a-number" }, "scalar_value");
+    assert.equal(missing, null);
   });
 });

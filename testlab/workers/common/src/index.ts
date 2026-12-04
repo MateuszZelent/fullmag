@@ -1,7 +1,10 @@
 import type {
+  AttemptArtifactRecord,
   AttemptEventRecord,
   LabRunRecord,
+  PackageBundleRecord,
   RunAttemptRecord,
+  WorkerArtifactUploadRequest,
   WorkerClaimAssignment,
   WorkerClaimRequest,
   WorkerCompleteAttemptRequest,
@@ -117,6 +120,26 @@ export class WorkerProtocolClient {
       input,
     );
     return data!.events;
+  }
+
+  async fetchPackage(packageSha256: string): Promise<PackageBundleRecord> {
+    const { data } = await this.requestJson<{ package: PackageBundleRecord }>(
+      "GET",
+      `/api/workers/packages/${encodeURIComponent(packageSha256)}`,
+    );
+    return data!.package;
+  }
+
+  async uploadArtifact(
+    attemptId: string,
+    input: WorkerArtifactUploadRequest,
+  ): Promise<AttemptArtifactRecord> {
+    const { data } = await this.requestJson<{ artifact: AttemptArtifactRecord }>(
+      "POST",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/artifacts`,
+      input,
+    );
+    return data!.artifact;
   }
 
   async completeAttempt(

@@ -151,6 +151,8 @@ export interface ScenarioDraftInput {
   readonly assertions: readonly ScenarioAssertion[];
   readonly source_commit?: string | null;
   readonly authoring_session_id?: string | null;
+  readonly entrypoint_source?: string | null;
+  readonly fixtures?: Record<string, string> | null;
 }
 
 export interface ScenarioVersionRecord {
@@ -170,6 +172,7 @@ export interface ScenarioVersionRecord {
   readonly layout: ScenarioTestLayout;
   readonly source_commit: string | null;
   readonly package_sha256: string;
+  readonly package_files: readonly string[];
   readonly authoring_session_id: string | null;
   readonly qualification_status: QualificationStatus;
   readonly created_by: string;
@@ -227,6 +230,59 @@ export interface ReferenceArtifactRecord {
   readonly approved_at: string;
   readonly storage_path: string;
   readonly metadata: Record<string, unknown>;
+}
+
+export interface ReferenceArtifactInput {
+  readonly name: string;
+  readonly unit: string;
+  readonly source_description: string;
+  readonly approved_by: string;
+  readonly data: Record<string, unknown>;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface PackageBundleRecord {
+  readonly package_sha256: string;
+  readonly files: Record<string, string>;
+}
+
+export interface AttemptArtifactRecord {
+  readonly artifact_id: string;
+  readonly attempt_id: string;
+  readonly relative_path: string;
+  readonly content_type: string;
+  readonly size_bytes: number;
+  readonly sha256: string;
+  readonly producer: "worker" | "observer" | "portal";
+  readonly created_at: string;
+}
+
+export interface CertifiedAttemptResult {
+  readonly schema_version: "testlab/result-v1";
+  readonly lab_run_id: string;
+  readonly attempt_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly mode: ScenarioMode;
+  readonly ui_scope: UiScope | null;
+  readonly environment_id: string;
+  readonly requested_profile: string;
+  readonly resolved_profile: string | null;
+  readonly target_software_version: string | null;
+  readonly target_execution_id: string | null;
+  readonly package_sha256: string;
+  readonly status: AttemptStatus;
+  readonly verdict: Verdict;
+  readonly verification_reasons: readonly string[];
+  readonly physical_verification_passed: boolean | null;
+  readonly telemetry_complete: boolean | null;
+  readonly solver_duration_ms: number | null;
+  readonly total_duration_ms: number | null;
+  readonly queue_duration_ms: number | null;
+  readonly assertions: readonly AttemptEvidenceRecord[];
+  readonly telemetry_summary: AttemptTelemetrySummary | null;
+  readonly artifacts: readonly AttemptArtifactRecord[];
+  readonly certified_at: string;
 }
 
 export interface TelemetrySampleRow {
@@ -321,6 +377,8 @@ export interface RunAttemptRecord {
   readonly reservations: readonly ResourceReservationRecord[];
   readonly evidence: readonly AttemptEvidenceRecord[];
   readonly telemetry: AttemptTelemetrySummary | null;
+  readonly artifacts: readonly AttemptArtifactRecord[];
+  readonly result: CertifiedAttemptResult | null;
 }
 
 export interface LabRunRecord {
@@ -426,12 +484,25 @@ export interface WorkerEventBatchRequest {
   readonly events: readonly WorkerEventInput[];
 }
 
+export interface WorkerArtifactUploadRequest {
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly relative_path: string;
+  readonly content_type?: string;
+  readonly content_base64: string;
+  readonly producer?: "worker" | "observer";
+}
+
 export interface WorkerCompleteAttemptRequest {
   readonly worker_id: string;
   readonly lease_token: string;
   readonly lease_generation: number;
   readonly status: "completed" | "failed" | "cancelled";
   readonly verdict?: Verdict;
+  readonly verify_artifacts?: boolean;
+  readonly solver_completed?: boolean;
+  readonly solver_exit_code?: number | null;
   readonly resolved_profile?: string;
   readonly target_software_version?: string;
   readonly target_execution_id?: string | null;

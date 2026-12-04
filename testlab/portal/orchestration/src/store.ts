@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -11,12 +11,18 @@ import {
   validateModeAndScope,
   validateScenarioDraftInput,
   workerTypeForMode,
+  type AttemptArtifactRecord,
   type AttemptEvidenceRecord,
   type AttemptEventRecord,
   type AttemptTelemetrySummary,
+  type CertifiedAttemptResult,
   type EnvironmentRecord,
   type LabRunRecord,
+  type NumericCloseAssertion,
+  type PackageBundleRecord,
   type PortalStatusSnapshot,
+  type ReferenceArtifactInput,
+  type ReferenceArtifactRecord,
   type ResourceReservationRecord,
   type RunAttemptRecord,
   type RunTriggerSource,
@@ -28,6 +34,7 @@ import {
   type ScenarioVersionRecord,
   type UiScope,
   type Verdict,
+  type WorkerArtifactUploadRequest,
   type WorkerClaimAssignment,
   type WorkerClaimRequest,
   type WorkerCompleteAttemptRequest,
@@ -37,7 +44,12 @@ import {
   type WorkerRegistrationRecord,
   type WorkerType,
 } from "@testlab/contracts";
-import { evaluateAttemptVerdict } from "@testlab/verification";
+import {
+  evaluateAttemptVerdict,
+  evaluateNumericClose,
+  evaluateTelemetryCompleteness,
+  extractNumericPayloadField,
+} from "@testlab/verification";
 
 import {
   ConflictError,
@@ -118,6 +130,55 @@ export function computePackageSha256(
   return hash.digest("hex");
 }
 
+const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function sanitizeRelativePath(raw: string, fieldName = "relative_path"): string {
+  const trimmed = typeof raw === "string" ? raw.trim().replace(/\\/g, "/") : "";
+  if (!trimmed || trimmed.includes("\0") || trimmed.startsWith("/")) {
+    throw new ValidationError(`Nieprawidłowa ścieżka względna '${raw}'.`, [
+      { field: fieldName, code: "INVALID_RELATIVE_PATH", message: "Ścieżka musi być niepustą ścieżką względną." },
+    ]);
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.startsWith("/")
+  ) {
+    throw new ValidationError(`Ścieżka '${raw}' wychodzi poza katalog docelowy.`, [
+      { field: fieldName, code: "PATH_TRAVERSAL", message: "Niedozwolony segment '..' w ścieżce." },
+    ]);
+  }
+  return normalized;
+}
+
+function buildExtraPackageFiles(
+  entrypoint: string,
+  entrypointSource?: string | null,
+  fixtures?: Record<string, string> | null,
+): Record<string, string> {
+  const extraFiles: Record<string, string> = {};
+  if (typeof entrypointSource === "string" && entrypointSource.trim().length > 0) {
+    extraFiles[entrypoint] = entrypointSource;
+  }
+  if (fixtures && typeof fixtures === "object" && !Array.isArray(fixtures)) {
+    for (const [rawKey, rawVal] of Object.entries(fixtures)) {
+      if (typeof rawVal !== "string") continue;
+      const clean = sanitizeRelativePath(rawKey, "fixtures");
+      const targetKey = clean.startsWith("fixtures/") ? clean : `fixtures/${clean}`;
+      extraFiles[targetKey] = rawVal;
+    }
+  }
+  return extraFiles;
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -140,6 +201,7 @@ export class TestLabStore {
     }
     mkdirSync(path.join(options.artifactsDir, "packages"), { recursive: true });
     mkdirSync(path.join(options.artifactsDir, "attempts"), { recursive: true });
+    mkdirSync(path.join(options.artifactsDir, "references"), { recursive: true });
 
     this.db = new DatabaseSync(options.dbPath);
     applyMigrations(this.db);
@@ -166,10 +228,58 @@ export class TestLabStore {
     }
   }
 
-  private writePackageSnapshot(packageSha256: string, manifestYaml: string): void {
+  private writePackageSnapshot(
+    packageSha256: string,
+    manifestYaml: string,
+    extraFiles: Record<string, string> = {},
+  ): void {
     const dir = path.join(this.artifactsDir, "packages", packageSha256);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, "scenario.yaml"), manifestYaml, "utf8");
+    for (const [relPath, content] of Object.entries(extraFiles)) {
+      const safe = sanitizeRelativePath(relPath, "package_file");
+      const target = path.resolve(dir, safe);
+      if (!target.startsWith(`${path.resolve(dir)}${path.sep}`)) {
+        throw new ValidationError(`Nieprawidłowa ścieżka pliku pakietu '${relPath}'.`);
+      }
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, content, "utf8");
+    }
+  }
+
+  private walkFilesRelative(rootDir: string, currentDir = rootDir): string[] {
+    if (!existsSync(currentDir)) return [];
+    const results: string[] = [];
+    for (const entry of readdirSync(currentDir)) {
+      const fullPath = path.join(currentDir, entry);
+      const stat = statSync(fullPath);
+      if (stat.isDirectory()) {
+        results.push(...this.walkFilesRelative(rootDir, fullPath));
+      } else if (stat.isFile()) {
+        results.push(path.relative(rootDir, fullPath).replace(/\\/g, "/"));
+      }
+    }
+    return results.sort();
+  }
+
+  listPackageFiles(packageSha256: string): string[] {
+    if (!SHA256_RE.test(packageSha256)) return [];
+    const dir = path.join(this.artifactsDir, "packages", packageSha256);
+    const files = this.walkFilesRelative(dir);
+    return files.length > 0 ? files : ["scenario.yaml"];
+  }
+
+  readPackageBundle(packageSha256: string): PackageBundleRecord | null {
+    if (!SHA256_RE.test(packageSha256)) return null;
+    const dir = path.join(this.artifactsDir, "packages", packageSha256);
+    if (!existsSync(dir)) return null;
+    const relPaths = this.walkFilesRelative(dir);
+    if (relPaths.length === 0) return null;
+    const files: Record<string, string> = {};
+    for (const rel of relPaths) {
+      files[rel] = readFileSync(path.join(dir, rel), "utf8");
+    }
+    return { package_sha256: packageSha256, files };
   }
 
   private mapEnvironment(row: Record<string, unknown>): EnvironmentRecord {
@@ -211,6 +321,7 @@ export class TestLabStore {
       layout: resolveTestRepositoryLayout(scenarioId, mode),
       source_commit: row.source_commit === null ? null : String(row.source_commit),
       package_sha256: String(row.package_sha256),
+      package_files: this.listPackageFiles(String(row.package_sha256)),
       authoring_session_id:
         row.authoring_session_id === null ? null : String(row.authoring_session_id),
       qualification_status:
@@ -332,13 +443,18 @@ export class TestLabStore {
 
     const manifest = validation.manifest;
     const manifestYaml = validation.manifest_yaml;
-    const packageSha256 = computePackageSha256(manifestYaml);
+    const extraFiles = buildExtraPackageFiles(
+      manifest.entrypoint,
+      input.entrypoint_source,
+      input.fixtures,
+    );
+    const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : "operator";
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-    const payloadHash = sha256Json({ manifest, author });
+    const payloadHash = sha256Json({ manifest, author, extraFiles });
 
     const createdId = this.runInTransaction(() => {
       if (key) {
@@ -427,7 +543,7 @@ export class TestLabStore {
       return manifest.scenario_id;
     });
 
-    this.writePackageSnapshot(packageSha256, manifestYaml);
+    this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
     const detail = this.getScenario(createdId);
     if (!detail) {
       throw new Error("Failed to read newly created scenario.");
@@ -472,13 +588,18 @@ export class TestLabStore {
 
     const manifest = validation.manifest;
     const manifestYaml = validation.manifest_yaml;
-    const packageSha256 = computePackageSha256(manifestYaml);
+    const extraFiles = buildExtraPackageFiles(
+      manifest.entrypoint,
+      input.entrypoint_source,
+      input.fixtures,
+    );
+    const packageSha256 = computePackageSha256(manifestYaml, extraFiles);
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()
         : existingScenario.author;
     const key = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-    const payloadHash = sha256Json({ scenarioId, manifest, author });
+    const payloadHash = sha256Json({ scenarioId, manifest, author, extraFiles });
 
     const outcome = this.runInTransaction(() => {
       if (key) {
@@ -571,7 +692,7 @@ export class TestLabStore {
     });
 
     if (!outcome.reused) {
-      this.writePackageSnapshot(packageSha256, manifestYaml);
+      this.writePackageSnapshot(packageSha256, manifestYaml, extraFiles);
     }
     const updated = this.getScenario(scenarioId);
     const version = this.getVersion(outcome.versionId);
@@ -583,6 +704,239 @@ export class TestLabStore {
       version,
       reused: outcome.reused,
     };
+  }
+
+  private mapReference(row: Record<string, unknown>): ReferenceArtifactRecord {
+    return {
+      reference_id: String(row.reference_id),
+      sha256: String(row.sha256),
+      name: String(row.name),
+      unit: String(row.unit),
+      source_description: String(row.source_description),
+      approved_by: String(row.approved_by),
+      approved_at: String(row.approved_at),
+      storage_path: String(row.storage_path),
+      metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+    };
+  }
+
+  registerReferenceArtifact(input: ReferenceArtifactInput): ReferenceArtifactRecord {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const unit = typeof input.unit === "string" ? input.unit.trim() : "";
+    const sourceDescription =
+      typeof input.source_description === "string" ? input.source_description.trim() : "";
+    const approvedBy = typeof input.approved_by === "string" ? input.approved_by.trim() : "";
+
+    if (!name || !unit || !sourceDescription || !approvedBy) {
+      throw new ValidationError(
+        "Wzorzec wymaga pól: name, unit, source_description oraz approved_by.",
+      );
+    }
+    if (!input.data || typeof input.data !== "object" || Array.isArray(input.data)) {
+      throw new ValidationError("Pole data wzorca musi być obiektem JSON z wartościami liczbowymi.");
+    }
+
+    const canonicalObj = {
+      unit,
+      ...input.data,
+    };
+    const serialized = Buffer.from(JSON.stringify(canonicalObj, null, 2), "utf8");
+    const sha256 = sha256Buffer(serialized);
+    const relativeStoragePath = `references/${sha256}.json`;
+    const fullPath = path.join(this.artifactsDir, relativeStoragePath);
+    mkdirSync(path.dirname(fullPath), { recursive: true });
+    writeFileSync(fullPath, serialized);
+
+    const refId = this.runInTransaction(() => {
+      const existing = this.db
+        .prepare("SELECT reference_id FROM reference_artifacts WHERE sha256 = ?")
+        .get(sha256) as { reference_id: string } | undefined;
+      if (existing) {
+        return existing.reference_id;
+      }
+      const now = nowIso();
+      const referenceId = `ref_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      this.db
+        .prepare(
+          `INSERT INTO reference_artifacts (
+            reference_id, sha256, name, unit, source_description,
+            approved_by, approved_at, storage_path, metadata_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          referenceId,
+          sha256,
+          name,
+          unit,
+          sourceDescription,
+          approvedBy,
+          now,
+          relativeStoragePath,
+          JSON.stringify(input.metadata ?? {}),
+          now,
+        );
+      return referenceId;
+    });
+
+    const found = this.getReferenceArtifact(refId);
+    if (!found) {
+      throw new Error("Failed to read registered reference artifact.");
+    }
+    return found;
+  }
+
+  listReferenceArtifacts(): ReferenceArtifactRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM reference_artifacts ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.mapReference(row));
+  }
+
+  getReferenceArtifact(idOrSha256: string): ReferenceArtifactRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM reference_artifacts WHERE reference_id = ? OR sha256 = ?")
+      .get(idOrSha256, idOrSha256.toLowerCase()) as Record<string, unknown> | undefined;
+    return row ? this.mapReference(row) : null;
+  }
+
+  private mapAttemptArtifact(row: Record<string, unknown>): AttemptArtifactRecord {
+    return {
+      artifact_id: String(row.artifact_id),
+      attempt_id: String(row.attempt_id),
+      relative_path: String(row.relative_path),
+      content_type: String(row.content_type),
+      size_bytes: Number(row.size_bytes),
+      sha256: String(row.sha256),
+      producer: row.producer as AttemptArtifactRecord["producer"],
+      created_at: String(row.created_at),
+    };
+  }
+
+  private writeAttemptArtifactInternal(params: {
+    attemptId: string;
+    relativePath: string;
+    contentType: string;
+    content: Buffer;
+    producer: "worker" | "observer" | "portal";
+  }): AttemptArtifactRecord {
+    const safeRel = sanitizeRelativePath(params.relativePath, "relative_path");
+    const attemptDir = path.resolve(this.artifactsDir, "attempts", params.attemptId);
+    const targetPath = path.resolve(attemptDir, safeRel);
+    if (!targetPath.startsWith(`${attemptDir}${path.sep}`)) {
+      throw new ValidationError("Ścieżka artefaktu wychodzi poza katalog próby.");
+    }
+    mkdirSync(path.dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, params.content);
+
+    const sha256 = sha256Buffer(params.content);
+    const now = nowIso();
+    const existing = this.db
+      .prepare("SELECT artifact_id FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?")
+      .get(params.attemptId, safeRel) as { artifact_id: string } | undefined;
+
+    const artifactId = existing?.artifact_id ?? `art_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE attempt_artifacts
+              SET content_type = ?, size_bytes = ?, sha256 = ?, producer = ?, created_at = ?
+            WHERE artifact_id = ?`,
+        )
+        .run(params.contentType, params.content.length, sha256, params.producer, now, artifactId);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO attempt_artifacts (
+            artifact_id, attempt_id, relative_path, content_type,
+            size_bytes, sha256, producer, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          artifactId,
+          params.attemptId,
+          safeRel,
+          params.contentType,
+          params.content.length,
+          sha256,
+          params.producer,
+          now,
+        );
+    }
+
+    return {
+      artifact_id: artifactId,
+      attempt_id: params.attemptId,
+      relative_path: safeRel,
+      content_type: params.contentType,
+      size_bytes: params.content.length,
+      sha256,
+      producer: params.producer,
+      created_at: now,
+    };
+  }
+
+  uploadAttemptArtifact(
+    attemptId: string,
+    req: WorkerArtifactUploadRequest,
+  ): AttemptArtifactRecord {
+    if (typeof req.content_base64 !== "string") {
+      throw new ValidationError("Pole content_base64 jest wymagane.");
+    }
+    const content = Buffer.from(req.content_base64, "base64");
+    if (content.length > MAX_ARTIFACT_BYTES) {
+      throw new ValidationError("Rozmiar artefaktu przekracza limit 16 MiB.");
+    }
+    const safeRel = sanitizeRelativePath(req.relative_path, "relative_path");
+    const contentType =
+      typeof req.content_type === "string" && req.content_type.trim().length > 0
+        ? req.content_type.trim()
+        : "application/octet-stream";
+    const producer: "worker" | "observer" = req.producer === "observer" ? "observer" : "worker";
+
+    this.reconcileExpiredLeases();
+    return this.runInTransaction(() => {
+      this.assertValidLease(attemptId, req.worker_id, req.lease_token, req.lease_generation);
+      return this.writeAttemptArtifactInternal({
+        attemptId,
+        relativePath: safeRel,
+        contentType,
+        content,
+        producer,
+      });
+    });
+  }
+
+  listAttemptArtifacts(attemptId: string): AttemptArtifactRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC")
+      .all(attemptId) as Record<string, unknown>[];
+    return rows.map((row) => this.mapAttemptArtifact(row));
+  }
+
+  readAttemptArtifactFile(
+    attemptId: string,
+    relativePath: string,
+  ): { record: AttemptArtifactRecord; content: Buffer } | null {
+    const safeRel = sanitizeRelativePath(relativePath, "relative_path");
+    const row = this.db
+      .prepare("SELECT * FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?")
+      .get(attemptId, safeRel) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const record = this.mapAttemptArtifact(row);
+    const attemptDir = path.resolve(this.artifactsDir, "attempts", attemptId);
+    const fullPath = path.resolve(attemptDir, record.relative_path);
+    if (!fullPath.startsWith(`${attemptDir}${path.sep}`) || !existsSync(fullPath)) {
+      return null;
+    }
+    return { record, content: readFileSync(fullPath) };
+  }
+
+  getAttemptResult(attemptId: string): CertifiedAttemptResult | null {
+    const row = this.db
+      .prepare("SELECT result_json FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { result_json: string | null } | undefined;
+    if (!row || !row.result_json) return null;
+    return JSON.parse(row.result_json) as CertifiedAttemptResult;
   }
 
   private appendEventInternal(params: {
@@ -655,6 +1009,16 @@ export class TestLabStore {
       const telemetryRow = this.db
         .prepare("SELECT * FROM attempt_telemetry_summary WHERE attempt_id = ?")
         .get(attemptId) as Record<string, unknown> | undefined;
+      const artifactRows = this.db
+        .prepare(
+          "SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC",
+        )
+        .all(attemptId) as Record<string, unknown>[];
+      const artifacts = artifactRows.map((a) => this.mapAttemptArtifact(a));
+      const parsedResult =
+        typeof row.result_json === "string" && row.result_json.length > 0
+          ? (JSON.parse(row.result_json) as CertifiedAttemptResult)
+          : null;
 
       const reservations: ResourceReservationRecord[] = reservationRows.map((r) => ({
         reservation_id: String(r.reservation_id),
@@ -770,6 +1134,8 @@ export class TestLabStore {
         reservations,
         evidence,
         telemetry,
+        artifacts,
+        result: parsedResult,
       };
     });
   }
@@ -1618,8 +1984,276 @@ export class TestLabStore {
             ? null
             : String(attempt.target_execution_id);
 
-      const evidenceItems = Array.isArray(req.evidence) ? req.evidence : [];
-      for (const ev of evidenceItems) {
+      const uploadedArtifacts = this.listAttemptArtifacts(attemptId);
+      const artifactByPath = new Map<string, AttemptArtifactRecord>(
+        uploadedArtifacts.map((a) => [a.relative_path, a]),
+      );
+
+      const workerEvidenceList = Array.isArray(req.evidence) ? req.evidence : [];
+      const workerEvidenceByAssertion = new Map<
+        string,
+        Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">
+      >();
+      for (const item of workerEvidenceList) {
+        workerEvidenceByAssertion.set(item.assertion_id, item);
+      }
+
+      const finalEvidenceItems: Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[] = [];
+      const portalIncompleteReasons: string[] = [];
+
+      const findAttemptArtifact = (declaredArtifactPath: string): AttemptArtifactRecord | null => {
+        const cleaned = declaredArtifactPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+        if (artifactByPath.has(cleaned)) return artifactByPath.get(cleaned)!;
+        if (cleaned.startsWith("output/") && artifactByPath.has(cleaned.slice("output/".length))) {
+          return artifactByPath.get(cleaned.slice("output/".length))!;
+        }
+        const prefixed = `output/${cleaned}`;
+        if (artifactByPath.has(prefixed)) return artifactByPath.get(prefixed)!;
+        return null;
+      };
+
+      const evaluateNumericAssertionFromArtifacts = (
+        assertion: NumericCloseAssertion,
+      ): {
+        evidence: Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id"> | null;
+        incompleteReason: string | null;
+      } => {
+        const actualArtifact = findAttemptArtifact(assertion.actual.artifact);
+        if (!actualArtifact) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
+          };
+        }
+
+        const refSha = assertion.reference.sha256?.trim().toLowerCase() ?? "";
+        if (!refSha) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_REFERENCE_ARTIFACT:${assertion.assertion_id}:NO_SHA256`,
+          };
+        }
+
+        const refRecord = this.getReferenceArtifact(refSha);
+        if (!refRecord) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_REFERENCE_ARTIFACT:${assertion.assertion_id}:${refSha}`,
+          };
+        }
+
+        const refFullPath = path.resolve(this.artifactsDir, refRecord.storage_path);
+        if (!existsSync(refFullPath)) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_REFERENCE_FILE:${assertion.assertion_id}:${refSha}`,
+          };
+        }
+
+        const refBytes = readFileSync(refFullPath);
+        const actualRefSha = sha256Buffer(refBytes);
+        if (actualRefSha !== refSha) {
+          return {
+            evidence: null,
+            incompleteReason: `REFERENCE_SHA_MISMATCH:${assertion.assertion_id}`,
+          };
+        }
+
+        const actualFile = this.readAttemptArtifactFile(attemptId, actualArtifact.relative_path);
+        if (!actualFile) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_ACTUAL_ARTIFACT:${assertion.assertion_id}:${assertion.actual.artifact}`,
+          };
+        }
+
+        let actualJson: unknown;
+        let refJson: unknown;
+        try {
+          actualJson = JSON.parse(actualFile.content.toString("utf8"));
+        } catch {
+          return {
+            evidence: {
+              assertion_id: assertion.assertion_id,
+              producer_id: "portal-verifier",
+              target_execution_id: targetExecutionId,
+              kind: "numeric.close",
+              artifact_path: actualArtifact.relative_path,
+              artifact_sha256: actualArtifact.sha256,
+              reference_id: refRecord.reference_id,
+              expected: null,
+              observed: null,
+              deviation: { reason: "INVALID_ACTUAL_JSON" },
+              passed: false,
+              observed_at: now,
+            },
+            incompleteReason: null,
+          };
+        }
+
+        try {
+          refJson = JSON.parse(refBytes.toString("utf8"));
+        } catch {
+          return {
+            evidence: null,
+            incompleteReason: `INVALID_REFERENCE_JSON:${assertion.assertion_id}`,
+          };
+        }
+
+        const extractedActual = extractNumericPayloadField(
+          actualJson,
+          assertion.actual.field,
+          assertion.unit,
+        );
+        const extractedRef = extractNumericPayloadField(
+          refJson,
+          assertion.reference.field,
+          refRecord.unit,
+        );
+
+        if (!extractedActual) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_ACTUAL_FIELD:${assertion.assertion_id}:${assertion.actual.field}`,
+          };
+        }
+        if (!extractedRef) {
+          return {
+            evidence: null,
+            incompleteReason: `MISSING_REFERENCE_FIELD:${assertion.assertion_id}:${assertion.reference.field}`,
+          };
+        }
+
+        const comparison = evaluateNumericClose({
+          actual: extractedActual.value,
+          reference: extractedRef.value,
+          atol: assertion.atol,
+          rtol: assertion.rtol,
+          actualUnit: extractedActual.unit ?? assertion.unit,
+          expectedUnit: assertion.unit,
+        });
+
+        return {
+          evidence: {
+            assertion_id: assertion.assertion_id,
+            producer_id: "portal-verifier",
+            target_execution_id: targetExecutionId,
+            kind: "numeric.close",
+            artifact_path: actualArtifact.relative_path,
+            artifact_sha256: actualArtifact.sha256,
+            reference_id: refRecord.reference_id,
+            expected: {
+              value: extractedRef.value,
+              unit: extractedRef.unit ?? refRecord.unit,
+              reference_sha256: refSha,
+              field: assertion.reference.field,
+            },
+            observed: {
+              value: extractedActual.value,
+              unit: extractedActual.unit ?? assertion.unit,
+              field: assertion.actual.field,
+            },
+            deviation: {
+              max_deviation: comparison.maxDeviation,
+              allowed_tolerance: comparison.allowedTolerance,
+              worst_index: comparison.worstIndex,
+              reason: comparison.reason,
+              atol: assertion.atol,
+              rtol: assertion.rtol,
+            },
+            passed: comparison.passed,
+            observed_at: now,
+          },
+          incompleteReason: null,
+        };
+      };
+
+      const verifyModeActive = req.verify_artifacts === true || uploadedArtifacts.length > 0;
+
+      if (version) {
+        const handledIds = new Set<string>();
+        for (const assertion of version.manifest.assertions) {
+          if (assertion.kind === "numeric.close") {
+            const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
+            const shouldVerify =
+              verifyModeActive || Boolean(assertion.reference.sha256) || !workerEv;
+            if (shouldVerify && req.status === "completed") {
+              handledIds.add(assertion.assertion_id);
+              const res = evaluateNumericAssertionFromArtifacts(assertion);
+              if (res.evidence) {
+                finalEvidenceItems.push(res.evidence);
+              }
+              if (res.incompleteReason) {
+                portalIncompleteReasons.push(res.incompleteReason);
+              }
+              continue;
+            }
+          } else if (assertion.kind === "solver.completed" && verifyModeActive && req.status === "completed") {
+            handledIds.add(assertion.assertion_id);
+            const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
+            const hasExecId = Boolean(targetExecutionId && targetExecutionId.trim().length > 0);
+            const solverDone = req.solver_completed === true || workerEv?.passed === true;
+            const resolvedProf = req.resolved_profile ?? String(attempt.requested_profile);
+            const profileMatches =
+              !assertion.expected_profile || resolvedProf === assertion.expected_profile;
+
+            if (!hasExecId) {
+              portalIncompleteReasons.push(`MISSING_TARGET_EXECUTION_ID:${assertion.assertion_id}`);
+            } else {
+              finalEvidenceItems.push({
+                assertion_id: assertion.assertion_id,
+                producer_id: "portal-verifier",
+                target_execution_id: targetExecutionId,
+                kind: "solver.completed",
+                artifact_path: workerEv?.artifact_path ?? null,
+                artifact_sha256: workerEv?.artifact_sha256 ?? null,
+                reference_id: null,
+                expected: {
+                  completed: true,
+                  ...(assertion.expected_profile ? { profile: assertion.expected_profile } : {}),
+                },
+                observed: {
+                  completed: solverDone,
+                  profile: resolvedProf,
+                  exit_code: req.solver_exit_code ?? null,
+                  target_execution_id: targetExecutionId,
+                },
+                deviation: profileMatches
+                  ? null
+                  : {
+                      reason: "PROFILE_MISMATCH",
+                      expected_profile: assertion.expected_profile,
+                      resolved_profile: resolvedProf,
+                    },
+                passed: solverDone && profileMatches,
+                observed_at: now,
+              });
+            }
+            continue;
+          }
+
+          const workerEv = workerEvidenceByAssertion.get(assertion.assertion_id);
+          if (workerEv) {
+            handledIds.add(assertion.assertion_id);
+            finalEvidenceItems.push(workerEv);
+          }
+        }
+
+        // Preserve any extra non-manifest evidence items submitted by observer/worker
+        for (const extra of workerEvidenceList) {
+          if (!handledIds.has(extra.assertion_id)) {
+            finalEvidenceItems.push(extra);
+          }
+        }
+      } else {
+        finalEvidenceItems.push(...workerEvidenceList);
+      }
+
+      const persistedEvidence: AttemptEvidenceRecord[] = [];
+      for (const ev of finalEvidenceItems) {
+        const evidenceId = `ev_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const observedAt = ev.observed_at ?? now;
+        const evTargetExecId = ev.target_execution_id ?? targetExecutionId;
         this.db
           .prepare(
             `INSERT INTO attempt_evidence (
@@ -1630,11 +2264,11 @@ export class TestLabStore {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
-            `ev_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            evidenceId,
             attemptId,
             ev.assertion_id,
             ev.producer_id,
-            ev.target_execution_id ?? targetExecutionId,
+            evTargetExecId,
             ev.kind,
             ev.artifact_path ?? null,
             ev.artifact_sha256 ?? null,
@@ -1643,19 +2277,68 @@ export class TestLabStore {
             JSON.stringify(ev.observed ?? null),
             ev.deviation ? JSON.stringify(ev.deviation) : null,
             ev.passed === true ? 1 : 0,
-            ev.observed_at ?? now,
+            observedAt,
             now,
           );
+        persistedEvidence.push({
+          evidence_id: evidenceId,
+          attempt_id: attemptId,
+          assertion_id: ev.assertion_id,
+          producer_id: ev.producer_id,
+          target_execution_id: evTargetExecId,
+          kind: ev.kind,
+          artifact_path: ev.artifact_path ?? null,
+          artifact_sha256: ev.artifact_sha256 ?? null,
+          reference_id: ev.reference_id ?? null,
+          expected: ev.expected ?? null,
+          observed: ev.observed ?? null,
+          deviation: ev.deviation ?? null,
+          passed: ev.passed === true,
+          observed_at: observedAt,
+        });
       }
 
-      const telemetryComplete: boolean | null = req.telemetry
-        ? req.telemetry.telemetry_complete === true &&
-          (!Array.isArray(req.telemetry.missing_required_metrics) ||
-            req.telemetry.missing_required_metrics.length === 0)
-        : null;
+      const requiresSolver =
+        version !== null &&
+        (version.mode === "solver_headless" ||
+          (version.mode === "ui" && version.ui_scope === "interface_and_solver"));
 
-      if (req.telemetry) {
+      let telemetryComplete: boolean | null = null;
+      let persistedTelemetry: AttemptTelemetrySummary | null = null;
+
+      if (req.telemetry || (req.verify_artifacts === true && requiresSolver && req.status === "completed")) {
+        const requestedProfileForTelemetry =
+          req.telemetry?.requested_profile ?? String(attempt.requested_profile);
+        const completeness = evaluateTelemetryCompleteness(
+          requestedProfileForTelemetry,
+          req.telemetry ?? null,
+          req.solver_duration_ms ?? (attempt.solver_duration_ms === null ? null : Number(attempt.solver_duration_ms)),
+        );
+        telemetryComplete = completeness.complete;
         const t = req.telemetry;
+        const telemetrySummary: AttemptTelemetrySummary = {
+          attempt_id: attemptId,
+          target_execution_id: t?.target_execution_id ?? targetExecutionId,
+          requested_profile: requestedProfileForTelemetry,
+          resolved_profile: t?.resolved_profile ?? req.resolved_profile ?? null,
+          telemetry_profile_version: t?.telemetry_profile_version ?? completeness.profile.version,
+          telemetry_complete: completeness.complete,
+          missing_required_metrics: completeness.missingRequiredMetrics,
+          cpu_time_s: t?.cpu_time_s ?? null,
+          cpu_avg_pct: t?.cpu_avg_pct ?? null,
+          cpu_peak_pct: t?.cpu_peak_pct ?? null,
+          ram_peak_bytes: t?.ram_peak_bytes ?? null,
+          gpu_device_id: t?.gpu_device_id ?? null,
+          gpu_driver_version: t?.gpu_driver_version ?? null,
+          gpu_avg_util_pct: t?.gpu_avg_util_pct ?? null,
+          gpu_peak_util_pct: t?.gpu_peak_util_pct ?? null,
+          vram_peak_bytes: t?.vram_peak_bytes ?? null,
+          telemetry_jsonl_path: t?.telemetry_jsonl_path ?? null,
+          telemetry_jsonl_sha256: t?.telemetry_jsonl_sha256 ?? null,
+          recorded_at: now,
+        };
+        persistedTelemetry = telemetrySummary;
+
         this.db
           .prepare(
             `INSERT OR REPLACE INTO attempt_telemetry_summary (
@@ -1667,30 +2350,30 @@ export class TestLabStore {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
-            attemptId,
-            t.target_execution_id ?? targetExecutionId,
-            t.requested_profile,
-            t.resolved_profile ?? req.resolved_profile ?? null,
-            t.telemetry_profile_version,
-            telemetryComplete ? 1 : 0,
-            JSON.stringify(t.missing_required_metrics ?? []),
-            t.cpu_time_s,
-            t.cpu_avg_pct,
-            t.cpu_peak_pct,
-            t.ram_peak_bytes,
-            t.gpu_device_id,
-            t.gpu_driver_version,
-            t.gpu_avg_util_pct,
-            t.gpu_peak_util_pct,
-            t.vram_peak_bytes,
-            t.telemetry_jsonl_path,
-            t.telemetry_jsonl_sha256,
-            now,
+            telemetrySummary.attempt_id,
+            telemetrySummary.target_execution_id,
+            telemetrySummary.requested_profile,
+            telemetrySummary.resolved_profile,
+            telemetrySummary.telemetry_profile_version,
+            telemetrySummary.telemetry_complete ? 1 : 0,
+            JSON.stringify(telemetrySummary.missing_required_metrics),
+            telemetrySummary.cpu_time_s,
+            telemetrySummary.cpu_avg_pct,
+            telemetrySummary.cpu_peak_pct,
+            telemetrySummary.ram_peak_bytes,
+            telemetrySummary.gpu_device_id,
+            telemetrySummary.gpu_driver_version,
+            telemetrySummary.gpu_avg_util_pct,
+            telemetrySummary.gpu_peak_util_pct,
+            telemetrySummary.vram_peak_bytes,
+            telemetrySummary.telemetry_jsonl_path,
+            telemetrySummary.telemetry_jsonl_sha256,
+            telemetrySummary.recorded_at,
           );
       }
 
       let finalVerdict: Verdict;
-      let evaluationReasons: readonly string[] = [];
+      let evaluationReasons: string[] = [...portalIncompleteReasons];
       if (req.status === "cancelled") {
         finalVerdict = "cancelled";
       } else if (req.verdict === "infra_error" || req.verdict === "timed_out") {
@@ -1700,14 +2383,14 @@ export class TestLabStore {
           mode: version.mode,
           uiScope: version.ui_scope,
           requiredAssertionIds: version.manifest.assertions.map((a) => a.assertion_id),
-          evidence: evidenceItems.map((e) => ({
+          evidence: persistedEvidence.map((e) => ({
             assertion_id: e.assertion_id,
             passed: e.passed === true,
           })),
           targetExecutionId,
           telemetryComplete,
         });
-        evaluationReasons = evaluation.reasons;
+        evaluationReasons = Array.from(new Set([...portalIncompleteReasons, ...evaluation.reasons]));
         if (req.status === "failed" && evaluation.verdict === "passed") {
           finalVerdict = "failed";
         } else if (
@@ -1715,12 +2398,91 @@ export class TestLabStore {
           evaluation.verdict === "passed"
         ) {
           finalVerdict = req.verdict;
+        } else if (portalIncompleteReasons.length > 0 && evaluation.verdict === "passed") {
+          finalVerdict = "incomplete";
         } else {
           finalVerdict = evaluation.verdict;
         }
       } else {
         finalVerdict = req.status === "failed" ? "failed" : "incomplete";
       }
+
+      const numericEvidence = persistedEvidence.filter((e) => e.kind === "numeric.close");
+      const physicalVerificationPassed =
+        numericEvidence.length > 0 ? numericEvidence.every((e) => e.passed) : null;
+
+      const queuedMs = Date.parse(String(attempt.queued_at));
+      const startedMs = attempt.started_at ? Date.parse(String(attempt.started_at)) : null;
+      const finishedMs = Date.parse(now);
+      const queueDurationMs =
+        Number.isFinite(queuedMs) && startedMs !== null && Number.isFinite(startedMs)
+          ? Math.max(0, startedMs - queuedMs)
+          : null;
+      const totalDurationMs =
+        startedMs !== null && Number.isFinite(startedMs) && Number.isFinite(finishedMs)
+          ? Math.max(0, finishedMs - startedMs)
+          : null;
+
+      const certifiedResult: CertifiedAttemptResult = {
+        schema_version: "testlab/result-v1",
+        lab_run_id: String(attempt.lab_run_id),
+        attempt_id: attemptId,
+        scenario_id: String(attempt.scenario_id),
+        version_id: String(attempt.version_id),
+        mode: attempt.mode as ScenarioMode,
+        ui_scope: attempt.ui_scope === null ? null : (attempt.ui_scope as UiScope),
+        environment_id: String(attempt.environment_id),
+        requested_profile: String(attempt.requested_profile),
+        resolved_profile:
+          req.resolved_profile ??
+          (attempt.resolved_profile === null ? null : String(attempt.resolved_profile)),
+        target_software_version:
+          req.target_software_version ??
+          (attempt.target_software_version === null
+            ? null
+            : String(attempt.target_software_version)),
+        target_execution_id: targetExecutionId,
+        package_sha256: version?.package_sha256 ?? "",
+        status: req.status,
+        verdict: finalVerdict,
+        verification_reasons: evaluationReasons,
+        physical_verification_passed: physicalVerificationPassed,
+        telemetry_complete: telemetryComplete,
+        solver_duration_ms:
+          req.solver_duration_ms ??
+          (attempt.solver_duration_ms === null ? null : Number(attempt.solver_duration_ms)),
+        total_duration_ms: totalDurationMs,
+        queue_duration_ms: queueDurationMs,
+        assertions: persistedEvidence,
+        telemetry_summary: persistedTelemetry,
+        artifacts: uploadedArtifacts,
+        certified_at: now,
+      };
+
+      const resultBuffer = Buffer.from(JSON.stringify(certifiedResult, null, 2), "utf8");
+      const resultArtifactRecord = this.writeAttemptArtifactInternal({
+        attemptId,
+        relativePath: "result.json",
+        contentType: "application/json; charset=utf-8",
+        content: resultBuffer,
+        producer: "portal",
+      });
+
+      const finalResultWithSelf: CertifiedAttemptResult = {
+        ...certifiedResult,
+        artifacts: [
+          ...uploadedArtifacts.filter((a) => a.relative_path !== "result.json"),
+          resultArtifactRecord,
+        ],
+      };
+      const finalResultText = JSON.stringify(finalResultWithSelf, null, 2);
+      this.writeAttemptArtifactInternal({
+        attemptId,
+        relativePath: "result.json",
+        contentType: "application/json; charset=utf-8",
+        content: Buffer.from(finalResultText, "utf8"),
+        producer: "portal",
+      });
 
       this.db
         .prepare(
@@ -1731,6 +2493,7 @@ export class TestLabStore {
                   target_software_version = COALESCE(?, target_software_version),
                   target_execution_id = ?,
                   solver_duration_ms = COALESCE(?, solver_duration_ms),
+                  result_json = ?,
                   finished_at = ?,
                   updated_at = ?
             WHERE attempt_id = ?`,
@@ -1742,6 +2505,7 @@ export class TestLabStore {
           req.target_software_version ?? null,
           targetExecutionId,
           req.solver_duration_ms ?? null,
+          finalResultText,
           now,
           now,
           attemptId,

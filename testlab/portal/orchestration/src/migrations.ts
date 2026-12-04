@@ -243,6 +243,25 @@ const MIGRATIONS: readonly Migration[] = [
         WHERE status IN ('active', 'held_reconciling');
     `,
   },
+  {
+    id: "003_attempt_artifacts",
+    sql: `
+      CREATE TABLE IF NOT EXISTS attempt_artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        relative_path TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        sha256 TEXT NOT NULL,
+        producer TEXT NOT NULL DEFAULT 'worker' CHECK (producer IN ('worker', 'observer', 'portal')),
+        created_at TEXT NOT NULL,
+        UNIQUE(attempt_id, relative_path)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attempt_artifacts_attempt
+        ON attempt_artifacts(attempt_id, created_at ASC);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {

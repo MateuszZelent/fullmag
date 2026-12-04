@@ -3,7 +3,9 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 
 import type {
+  ReferenceArtifactInput,
   ScenarioDraftInput,
+  WorkerArtifactUploadRequest,
   WorkerClaimRequest,
   WorkerCompleteAttemptRequest,
   WorkerEventBatchRequest,
@@ -25,6 +27,7 @@ export interface PortalServerOptions {
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_ARTIFACT_BODY_BYTES = 24 * 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -61,15 +64,19 @@ function sendNoContent(res: ServerResponse): void {
   res.end();
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<T> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalBytes += buf.length;
-    if (totalBytes > MAX_BODY_BYTES) {
-      throw new TestLabError(413, "PAYLOAD_TOO_LARGE", "Rozmiar żądania przekracza limit 2 MiB.");
+    if (totalBytes > maxBytes) {
+      throw new TestLabError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Rozmiar żądania przekracza limit ${Math.round(maxBytes / (1024 * 1024))} MiB.`,
+      );
     }
     chunks.push(buf);
   }
@@ -250,6 +257,87 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const versionPkgMatch = pathname.match(/^\/api\/versions\/([^/]+)\/package$/);
+          if (method === "GET" && versionPkgMatch) {
+            const version = store.getVersion(versionPkgMatch[1]!);
+            if (!version) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            const pkg = store.readPackageBundle(version.package_sha256);
+            if (!pkg) {
+              sendJson(res, 404, { error: "Nie znaleziono pakietu wersji.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          // Reference artifacts
+          if (method === "GET" && pathname === "/api/references") {
+            sendJson(res, 200, { references: store.listReferenceArtifacts() });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/references") {
+            const body = await readJsonBody<ReferenceArtifactInput>(req);
+            const reference = store.registerReferenceArtifact(body);
+            sendJson(res, 201, { reference });
+            return;
+          }
+
+          const refMatch = pathname.match(/^\/api\/references\/([^/]+)$/);
+          if (method === "GET" && refMatch) {
+            const reference = store.getReferenceArtifact(refMatch[1]!);
+            if (!reference) {
+              sendJson(res, 404, { error: "Nie znaleziono wzorca referencyjnego.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { reference });
+            return;
+          }
+
+          // Attempt artifacts & certified result.json
+          const attemptResultMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/result$/);
+          if (method === "GET" && attemptResultMatch) {
+            const result = store.getAttemptResult(attemptResultMatch[1]!);
+            if (!result) {
+              sendJson(res, 404, { error: "Brak zatwierdzonego wyniku dla próby.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { result });
+            return;
+          }
+
+          const attemptArtifactsListMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts$/);
+          if (method === "GET" && attemptArtifactsListMatch) {
+            sendJson(res, 200, {
+              artifacts: store.listAttemptArtifacts(attemptArtifactsListMatch[1]!),
+            });
+            return;
+          }
+
+          const attemptArtifactFileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts\/(.+)$/);
+          if (method === "GET" && attemptArtifactFileMatch) {
+            const file = store.readAttemptArtifactFile(
+              attemptArtifactFileMatch[1]!,
+              attemptArtifactFileMatch[2]!,
+            );
+            if (!file) {
+              sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": file.record.content_type,
+              "Content-Length": file.content.length,
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+              ETag: `"${file.record.sha256}"`,
+            });
+            res.end(file.content);
+            return;
+          }
+
           // Queue & runs
           if (method === "GET" && pathname === "/api/runs") {
             const runs = store.listRuns({
@@ -351,6 +439,30 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<WorkerEventBatchRequest>(req);
             const events = store.appendAttemptEvents(workerEventsMatch[1]!, body);
             sendJson(res, 200, { events });
+            return;
+          }
+
+          const workerPackageMatch = pathname.match(/^\/api\/workers\/packages\/([a-f0-9]{64})$/);
+          if (method === "GET" && workerPackageMatch) {
+            checkWorkerAuth(req);
+            const pkg = store.readPackageBundle(workerPackageMatch[1]!);
+            if (!pkg) {
+              sendJson(res, 404, { error: "Nie znaleziono pakietu testowego.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { package: pkg });
+            return;
+          }
+
+          const workerArtifactsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/artifacts$/);
+          if (method === "POST" && workerArtifactsMatch) {
+            checkWorkerAuth(req);
+            const body = await readJsonBody<WorkerArtifactUploadRequest>(
+              req,
+              MAX_ARTIFACT_BODY_BYTES,
+            );
+            const artifact = store.uploadAttemptArtifact(workerArtifactsMatch[1]!, body);
+            sendJson(res, 201, { artifact });
             return;
           }
 

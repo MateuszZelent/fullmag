@@ -881,4 +881,264 @@ describe("TestLabStore SQLite persistence & orchestration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("verifies numeric.close independently against registered reference_artifacts, enforces GPU telemetry completeness, and certifies result.json", () => {
+    const { dir, dbPath, artifactsDir } = createTempPaths();
+    try {
+      const store = new TestLabStore({ dbPath, artifactsDir });
+
+      // 1. Register an approved neutral reference artifact
+      const ref = store.registerReferenceArtifact({
+        name: "neutral-scalar-ref-v1",
+        unit: "1",
+        source_description: "Analytical baseline for Stage 2 verification test",
+        approved_by: "qa-lead",
+        data: { scalar_value: 1.0, curve: [1.0, 2.0, 3.0] },
+      });
+      assert.match(ref.sha256, /^[a-f0-9]{64}$/);
+      assert.equal(store.getReferenceArtifact(ref.sha256)?.reference_id, ref.reference_id);
+
+      // 2. Create solver scenario with entrypoint_source and pinned reference SHA-256
+      const created = store.createScenarioDraft({
+        scenario_id: "solver-stage2-verify",
+        title: "Portal numeric verification test",
+        goal: "Confirm portal verifies raw artifacts against reference SHA-256 and GPU telemetry.",
+        mode: "solver_headless",
+        profile: "solver-cpu-default",
+        entrypoint_source: "print('neutral')\n",
+        steps: [{ step_id: "s1", action: "Run neutral python script." }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "result_summary.json", field: "scalar_value" },
+            reference: { sha256: ref.sha256, field: "scalar_value", source: ref.name },
+            unit: "1",
+            atol: 1e-4,
+            rtol: 1e-4,
+          },
+        ],
+      });
+      assert.ok(created.latest_version.package_files.includes("scenario.py"));
+      const pkg = store.readPackageBundle(created.latest_version.package_sha256);
+      assert.equal(pkg?.files["scenario.py"], "print('neutral')\n");
+
+      // Case A: PASS when actual artifact matches reference within tolerance + complete CPU telemetry
+      store.enqueueRun({ scenario_id: "solver-stage2-verify" });
+      const claimPass = store.claimNextAttempt({ worker_id: "w-s2", worker_type: "runner-solver" })!;
+      store.uploadAttemptArtifact(claimPass.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimPass.lease_token,
+        lease_generation: claimPass.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", scalar_value: 1.00005 })).toString("base64"),
+      });
+      const runPass = store.completeAttempt(claimPass.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimPass.lease_token,
+        lease_generation: claimPass.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "exec-pass-1",
+        resolved_profile: "solver-cpu-default",
+        solver_duration_ms: 85,
+        telemetry: {
+          target_execution_id: "exec-pass-1",
+          requested_profile: "solver-cpu-default",
+          resolved_profile: "solver-cpu-default",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.05,
+          cpu_avg_pct: 50,
+          cpu_peak_pct: 80,
+          ram_peak_bytes: 16 * 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(runPass.verdict, "passed");
+      const passResult = store.getAttemptResult(claimPass.attempt_id);
+      assert.equal(passResult?.verdict, "passed");
+      assert.equal(passResult?.physical_verification_passed, true);
+      assert.ok(passResult?.artifacts.some((a) => a.relative_path === "result.json"));
+
+      // Case B: FAIL when tolerance is exceeded
+      store.enqueueRun({ scenario_id: "solver-stage2-verify" });
+      const claimFail = store.claimNextAttempt({ worker_id: "w-s2", worker_type: "runner-solver" })!;
+      store.uploadAttemptArtifact(claimFail.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimFail.lease_token,
+        lease_generation: claimFail.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", scalar_value: 1.5 })).toString("base64"),
+      });
+      const runFail = store.completeAttempt(claimFail.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimFail.lease_token,
+        lease_generation: claimFail.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "exec-fail-1",
+        resolved_profile: "solver-cpu-default",
+        solver_duration_ms: 80,
+        telemetry: {
+          target_execution_id: "exec-fail-1",
+          requested_profile: "solver-cpu-default",
+          resolved_profile: "solver-cpu-default",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.05,
+          cpu_avg_pct: 50,
+          cpu_peak_pct: 80,
+          ram_peak_bytes: 16 * 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(runFail.verdict, "failed");
+      const failEvidence = runFail.attempts[0]?.evidence.find((e) => e.assertion_id === "a2");
+      assert.equal(failEvidence?.passed, false);
+      assert.equal(failEvidence?.producer_id, "portal-verifier");
+      assert.equal((failEvidence?.deviation as { reason?: string })?.reason, "TOLERANCE_EXCEEDED");
+
+      // Case C: INCOMPLETE when GPU profile lacks GPU metrics while preserving physical_verification_passed === true
+      store.enqueueRun({
+        scenario_id: "solver-stage2-verify",
+        environment_id: "env-solver-gpu",
+        requested_profile: "solver-gpu-default",
+      });
+      const claimGpuMissing = store.claimNextAttempt({ worker_id: "w-s2", worker_type: "runner-solver" })!;
+      store.uploadAttemptArtifact(claimGpuMissing.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimGpuMissing.lease_token,
+        lease_generation: claimGpuMissing.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", scalar_value: 1.0 })).toString("base64"),
+      });
+      const runGpuMissing = store.completeAttempt(claimGpuMissing.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimGpuMissing.lease_token,
+        lease_generation: claimGpuMissing.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "exec-gpu-missing",
+        resolved_profile: "solver-gpu-default",
+        solver_duration_ms: 95,
+        telemetry: {
+          target_execution_id: "exec-gpu-missing",
+          requested_profile: "solver-gpu-default",
+          resolved_profile: "solver-gpu-default",
+          telemetry_profile_version: "telemetry/v1-gpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.05,
+          cpu_avg_pct: 50,
+          cpu_peak_pct: 80,
+          ram_peak_bytes: 16 * 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(runGpuMissing.verdict, "incomplete");
+      const gpuMissingResult = store.getAttemptResult(claimGpuMissing.attempt_id);
+      assert.equal(gpuMissingResult?.physical_verification_passed, true);
+      assert.equal(gpuMissingResult?.telemetry_complete, false);
+      assert.ok(gpuMissingResult?.telemetry_summary?.missing_required_metrics.includes("gpu_util_pct"));
+      assert.ok(gpuMissingResult?.telemetry_summary?.missing_required_metrics.includes("vram_peak_bytes"));
+
+      // Case D: INCOMPLETE when reference artifact is missing
+      store.createScenarioDraft({
+        scenario_id: "solver-missing-ref",
+        title: "Missing reference scenario",
+        goal: "Verify missing reference yields incomplete rather than pass or fail.",
+        mode: "solver_headless",
+        steps: [{ step_id: "s1", action: "Run neutral solver." }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "result_summary.json", field: "scalar_value" },
+            reference: { sha256: "f".repeat(64), field: "scalar_value" },
+            unit: "1",
+            atol: 1e-4,
+            rtol: 1e-4,
+          },
+        ],
+      });
+      store.enqueueRun({ scenario_id: "solver-missing-ref" });
+      const claimNoRef = store.claimNextAttempt({ worker_id: "w-s2", worker_type: "runner-solver" })!;
+      store.uploadAttemptArtifact(claimNoRef.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimNoRef.lease_token,
+        lease_generation: claimNoRef.lease_generation,
+        relative_path: "result_summary.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", scalar_value: 1.0 })).toString("base64"),
+      });
+      const runNoRef = store.completeAttempt(claimNoRef.attempt_id, {
+        worker_id: "w-s2",
+        lease_token: claimNoRef.lease_token,
+        lease_generation: claimNoRef.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "exec-noref",
+        resolved_profile: "solver-cpu-default",
+        solver_duration_ms: 50,
+        telemetry: {
+          target_execution_id: "exec-noref",
+          requested_profile: "solver-cpu-default",
+          resolved_profile: "solver-cpu-default",
+          telemetry_profile_version: "telemetry/v1-cpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.03,
+          cpu_avg_pct: 40,
+          cpu_peak_pct: 50,
+          ram_peak_bytes: 8 * 1024 * 1024,
+          gpu_device_id: null,
+          gpu_driver_version: null,
+          gpu_avg_util_pct: null,
+          gpu_peak_util_pct: null,
+          vram_peak_bytes: null,
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(runNoRef.verdict, "incomplete");
+      const noRefResult = store.getAttemptResult(claimNoRef.attempt_id);
+      assert.ok(noRefResult?.verification_reasons.some((r) => r.includes("MISSING_REFERENCE_ARTIFACT")));
+
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
