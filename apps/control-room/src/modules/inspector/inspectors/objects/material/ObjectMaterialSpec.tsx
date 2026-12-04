@@ -322,6 +322,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     [
       conflictState?.pendingAssignmentError,
       kernel.api.model,
+      kernel.api.resourceCacheScope,
       kernel.resources,
       makeHistoryContext,
       objectId,
