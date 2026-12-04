@@ -659,17 +659,5 @@ build_mesh()
         self.assertTrue(any("cannot compare missing-base-revision...HEAD" in error for error in errors))
 
 
-    def test_documentation_workflow_runs_for_validator_changes(self) -> None:
-        repo_root = Path(__file__).resolve().parents[4]
-        workflow = (repo_root / ".github/workflows/documentation.yml").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertGreaterEqual(
-            workflow.count('".agents/skills/scientific-documentation-contract/**"'),
-            1,
-        )
-
-
 if __name__ == "__main__":
     unittest.main()

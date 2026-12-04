@@ -42,7 +42,6 @@ jobs:
         run: |
           python -m unittest scripts/test_check_public_doc_examples.py -v
           python scripts/check_public_doc_examples.py --root public_docs/site
-          python -m unittest scripts/test_documentation_changelog_tabs.py -v
 
       - name: Resolve scientific documentation diff base
         id: docs-diff
@@ -68,6 +67,9 @@ jobs:
         run: |
           python -m pip install -r public_docs/site/requirements.txt
           python -m pip install ./packages/fullmag-py
+
+      - name: Test changelog generation
+        run: python -m unittest scripts/test_documentation_changelog_tabs.py -v
 
       - name: Check public and internal documentation boundary
         run: python scripts/check_public_docs_boundary.py
