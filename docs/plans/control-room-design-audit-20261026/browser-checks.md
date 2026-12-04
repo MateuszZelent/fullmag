@@ -23,7 +23,7 @@ docker run --rm --network container:<frontend> \
   -v <run-dir>:/out \
   -e CONTROL_ROOM_URL=http://127.0.0.1:8080/workspace -e CONTROL_ROOM_DESIGN_REPORT_DIR=/out \
   -w /state/development/workspace/apps/control-room \
-  mcr.microsoft.com/playwright:v1.62.1-noble \
+  mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 \
   node scripts/run-design-browser-checks.mjs
 ```
 

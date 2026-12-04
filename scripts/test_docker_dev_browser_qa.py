@@ -1024,6 +1024,51 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         self.assertEqual(case["control"].active_values, [None])
         self.assertEqual(case["calls"]["wait"], [case["helper_id"]])
 
+    def test_reconcile_browser_qa_retains_legacy_playwright_recipe_and_image_identity(self):
+        qa = self.qa
+        case = _browser_qa_reconciliation_fixture(qa)
+        control = case["control"]
+        identity = case["identity"]
+        identity.update(project_name=control.project, network_name=f"{control.project}_fullmag",
+                        source_root=str(case["selected"]))
+        index = "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e"
+        amd64 = "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac"
+        image = f"mcr.microsoft.com/playwright:v1.62.1-noble@sha256:{index}"
+        with self.assertRaises(qa.BuildControlError):
+            qa._validate_browser_image_reference(image)
+        receipt = case["receipt"]
+        inputs = receipt["inputs"]
+        inputs["browser_image"] = image
+        compose = qa._compose_document(
+            case["selected"], identity, image, inputs["frontend_volume"],
+            case["args"].port, inputs["browser_runtime_timeout"],
+        )
+        service = compose["services"]["browser-qa"]
+        service["environment"]["CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION"] = "1.62.1"
+        service["labels"]["org.fullmag.browser-qa.playwright-version"] = "1.62.1"
+        case["observed"]["Config"]["Cmd"] = service["command"]
+        mismatched_image = dict(
+            case["image_document"], RepoDigests=[qa._canonical_repo_digest(qa.DEFAULT_BROWSER_IMAGE)]
+        )
+        with self.assertRaisesRegex(qa.BuildControlError, "known RepoDigest"):
+            qa._validate_browser_image_document(mismatched_image, image, allow_retained=True)
+        case["image_document"]["RepoDigests"] = [f"mcr.microsoft.com/playwright@sha256:{amd64}"]
+        root = "browser-qa/attempts/" + case["attempt"]
+        for name, value in (("receipt", receipt), ("compose", compose)):
+            raw = qa.canonical(value)
+            control.documents[f"{root}/{name}.json"] = raw
+            setattr(case["args"], f"expected_{name}_sha256", hashlib.sha256(raw).hexdigest())
+        build = qa._compose_document
+        check_ref = qa._validate_browser_image_reference
+        check_image = qa._validate_browser_image_document
+        with _mock_browser_qa_reconciliation(qa, case), \
+             patch.object(qa, "_compose_document", wraps=build), \
+             patch.object(qa, "_validate_browser_image_reference", wraps=check_ref), \
+             patch.object(qa, "_validate_browser_image_document", wraps=check_image):
+            qa.reconcile_browser_qa(control, case["selected"], identity, case["args"])
+        self.assertEqual(len(case["calls"]["cas"]), 1)
+        self.assertEqual(case["calls"]["docker"][0][0], ("rm", case["browser_id"]))
+
     def test_reconcile_browser_qa_accepts_terminal_zero_exit_as_lost_output(self):
         qa = self.qa
         case = _browser_qa_reconciliation_fixture(qa, browser_exit_code=0)
