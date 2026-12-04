@@ -4176,15 +4176,16 @@ export function useViewport3DSceneModel({
       topologyManifestRefreshRef.current = null;
       return;
     }
-    if (topologyManifestRefreshRef.current === refreshKey) return;
+    const scopedRefreshKey = JSON.stringify([sessionRequestScopeKey(sessionIdentity), refreshKey]);
+    if (topologyManifestRefreshRef.current === scopedRefreshKey) return;
 
-    topologyManifestRefreshRef.current = refreshKey;
+    topologyManifestRefreshRef.current = scopedRefreshKey;
     sharedDomainManifest.refetch();
     if (topologyManifestRefreshKey) {
       topology.refetch();
       domainMeta.refetch();
     }
-  }, [domainMeta, femLaneActive, scene.data, sharedDomainManifest, topology, topologyManifestRefreshKey]);
+  }, [domainMeta, femLaneActive, scene.data, sessionIdentity, sharedDomainManifest, topology, topologyManifestRefreshKey]);
   const domainRenderLane = resolveViewport3DDomainRenderLane({
     discretization: viewportDataDiscretization,
     femDomain,
