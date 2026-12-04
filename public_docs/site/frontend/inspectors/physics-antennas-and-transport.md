@@ -22,7 +22,7 @@ upstream dependency readiness) and enforces optimistic `scene_revision` concurre
 :width: 100%
 ```
 
-- **Local & Global Interactions (`ObjectPhysicsInspectorPanel`, `PhysicsModuleInspectorPanel`)**: Edits per-object or study-wide micromagnetic terms—exchange, uniaxial/cubic anisotropy (with opt-in material physics activation), external Zeeman bias, Dzyaloshinskii–Moriya interactions (`bulk`, `interfacial`, `D2d`), RKKY/surface coupling terms, and stray/demagnetizing toggles—showing active-lane availability and disabled reasons (`resolveActiveLaneOperation`) when a discretization or solver lane withholds a term.
+- **Local & Global Interactions (`ObjectPhysicsInspectorPanel`, `PhysicsModuleInspectorPanel`, `MagnetoelasticModuleCard`, `ElasticityModuleCard`)**: Edits per-object or study-wide micromagnetic and magnetoelastic terms—exchange, uniaxial/cubic anisotropy (with opt-in material physics activation), external Zeeman bias, Dzyaloshinskii–Moriya interactions (`bulk`, `interfacial`, `D2d`), RKKY/surface coupling terms, stray/demagnetizing toggles, and v2.1 magnetoelastic switches (`include_barnett_gyromagnetic`, `include_shape_rotation` with `ShapeNormalVectorEditor`, and automatic `IncompressibleMechanicsStatusBadge` when $\nu_{\mathrm{eff}} \ge 0.499$)—showing active-lane availability and disabled reasons (`resolveActiveLaneOperation`) when a discretization or solver lane withholds a term.
 - **Regional Field Drives & Mask Antennas (`FieldDriveInspectorPanel`, `RegionalFieldDrivePanel`, `AntennaRegionalMaskInspectorSpecPanel`)**: Configures spatially localized or masked external field waveforms (`sinc`, `sinusoidal`, `piecewise_linear`) with unit-aware scalar inputs (`ps`/`ns`, `GHz`/`Hz`, `m`/`nm`, `rad`, `mT`/`T`) and live `SincPulsePreview` plots.
 - **Explicit Couplings (`CouplingInspectorPanel`)**: Inspects object-pair or region-pair couplings (`toggle-enabled`, `delete`) with immediate history-tracked mutations via `MODEL_COUPLINGS_RESOURCE_KEY`.
 - **Frozen Spins Constraints (`FrozenSpinsInspectorPanel`)**: Authors `FrozenSpinsDefinition` policies using `SelectionExpressionBuilder` predicates, membership and reference-state policies, runtime preview visualization (`FrozenSpinsOverlay`), and solver activation controls across objects or regions.
@@ -51,9 +51,21 @@ upstream dependency readiness) and enforces optimistic `scene_revision` concurre
 :width: 100%
 ```
 
+## Mechanical Boundary Conditions & Acoustic Drives
+
+Control Room authors the complete v2/v2.1 continuum mechanics boundary-condition and acoustic
+excitation schemas (`mechanical_bcs` and `acoustic_drives` in `crates/fullmag-ir/src/mechanics.rs`)
+through Model Explorer nodes (`model:physics:mechanical-bcs` and `model:physics:acoustic-drives`),
+Global Physics overview cards (`PhysicsScopeRootSpecs.tsx`), and the **Physics → Mechanics &
+Acoustics** ribbon group (`physics-mechanics` on `physicsTab`) with split-button quick-create
+commands (`ribbon.physics.create-mechanical-bc`, `ribbon.physics.create-acoustic-drive`):
+
+- **Mechanical Boundary Conditions (`MechanicalBoundaryConditionsInspectorPanel`, `MechanicalBoundaryConditionInspectorPanel`)**: Collection and per-item inspectors supporting all eight IR boundary condition kinds (`traction_free`, `clamped`, `prescribed_displacement`, `prescribed_traction`, `roller_symmetry`, `periodic`, `lysmer_kuhlemeyer`, and `ade_cfs_pml`) with target object/face/region selection, SI vector/scalar inputs, and domain validation via `mechanicsAuthoring.ts`.
+- **Acoustic Drives (`AcousticDrivesInspectorPanel`, `AcousticDriveInspectorPanel`)**: Collection and per-item inspectors supporting all three IR acoustic excitation kinds (`idt_surface_traction` with configurable `TimeEnvelopeIR`, `picosecond_laser_strain`, and `harmonic_surface_traction`) with physics-graph routing (`acoustic_drive`) and atomic `merge_patch` scene commits.
+
 ## Selection routes and Python interoperability
 
-- **Selection routes**: `object.physics` / `physics.module` (`ObjectPhysicsInspectorPanel`, `PhysicsModuleInspectorPanel`), `physics.coupling` (`CouplingInspectorPanel`), `physics.field-drive` (`FieldDriveInspectorPanel`), `object.frozen-spins` (`FrozenSpinsInspectorPanel`), `object.antenna*` (11 `Antenna*InspectorSpecPanel` routes), `physics.current-transport` / `physics.spin-transport` (`CurrentTransportInspectorPanel`, `SpinTransportInspectorPanel`), `physics.spin-torque` / `physics.oersted-field` (`SpinTorqueInspectorPanel`, `OerstedFieldInspectorPanel`), and `physics.spin-interface` (`SpinInterfaceInspectorPanel`).
+- **Selection routes**: `object.physics` / `physics.module` (`ObjectPhysicsInspectorPanel`, `PhysicsModuleInspectorPanel`), `physics.coupling` (`CouplingInspectorPanel`), `physics.field-drive` (`FieldDriveInspectorPanel`), `physics.mechanical-bcs` / `physics.mechanical-bc` (`MechanicalBoundaryConditionsInspectorPanel`, `MechanicalBoundaryConditionInspectorPanel`), `physics.acoustic-drives` / `physics.acoustic-drive` (`AcousticDrivesInspectorPanel`, `AcousticDriveInspectorPanel`), `object.frozen-spins` (`FrozenSpinsInspectorPanel`), `object.antenna*` (11 `Antenna*InspectorSpecPanel` routes), `physics.current-transport` / `physics.spin-transport` (`CurrentTransportInspectorPanel`, `SpinTransportInspectorPanel`), `physics.spin-torque` / `physics.oersted-field` (`SpinTorqueInspectorPanel`, `OerstedFieldInspectorPanel`), and `physics.spin-interface` (`SpinInterfaceInspectorPanel`).
 - **Mutation discipline**: All authoring transactions run through `runAuthoringMutationWithHistory`, support Undo/Redo, and verify active lane capability matrices before enabling writes.
 - **Python alignment**: Physics modules, field drives, antennas, frozen spins, current/spin transport, and spin interfaces map directly to their `packages/fullmag-py` constructors on objects, regions, and `Study`. Specialized material field closures or custom solver coefficients without a dedicated inspector form remain `Python-only` (see {doc}`/frontend/capability-register`).
 
@@ -73,3 +85,6 @@ upstream dependency readiness) and enforces optimistic `scene_revision` concurre
 | Spin torque | `apps/control-room/src/modules/inspector/inspectors/objects/transport/SpinTorqueSpec.tsx` | `SpinTorqueInspectorPanel` |
 | Oersted field | `apps/control-room/src/modules/inspector/panels/transport/OerstedFieldPanel.tsx` | `OerstedFieldInspectorPanel` |
 | Spin interface & tet4 orientation proof | `apps/control-room/src/modules/inspector/panels/transport/SpinInterfacePanel.tsx` | `SpinInterfaceInspectorPanel` |
+| Mechanical boundary condition collection & item panels | `apps/control-room/src/modules/inspector/inspectors/objects/mechanics/MechanicalBoundaryConditionsSpec.tsx` | `MechanicalBoundaryConditionsInspectorPanel`, `MechanicalBoundaryConditionInspectorPanel` |
+| Acoustic drive collection & item panels | `apps/control-room/src/modules/inspector/inspectors/objects/mechanics/AcousticDrivesSpec.tsx` | `AcousticDrivesInspectorPanel`, `AcousticDriveInspectorPanel` |
+| Mechanics BC & acoustic drive domain/patch builders | `apps/control-room/src/shared/domain/physics/mechanicsAuthoring.ts` | `mechanicsAuthoring.ts` |
