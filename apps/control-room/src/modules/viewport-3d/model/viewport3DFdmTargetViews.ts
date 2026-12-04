@@ -669,19 +669,19 @@ function fdmVisualSettingsEquivalent(
     left.shaderVisible === right.shaderVisible &&
     left.surfaceOpacityPercent === right.surfaceOpacityPercent &&
     left.surfaceColorSource === right.surfaceColorSource &&
+    left.shaderColorMode === right.shaderColorMode &&
     left.shaderMonoColor === right.shaderMonoColor &&
     left.activeQuantityId === right.activeQuantityId &&
-    left.activeComponent === right.activeComponent &&
     left.scalarColorPalette === right.scalarColorPalette &&
-    left.scalarColorRangeMode === right.scalarColorRangeMode &&
-    left.scalarColorRangeMin === right.scalarColorRangeMin &&
-    left.scalarColorRangeMax === right.scalarColorRangeMax &&
+    left.scalarRangePolicy?.mode === right.scalarRangePolicy?.mode &&
+    left.scalarRangePolicy?.min === right.scalarRangePolicy?.min &&
+    left.scalarRangePolicy?.max === right.scalarRangePolicy?.max &&
     left.wireframeVisible === right.wireframeVisible &&
     left.wireframeOpacityPercent === right.wireframeOpacityPercent &&
     left.wireframeColor === right.wireframeColor &&
     left.pointsVisible === right.pointsVisible &&
-    left.pointsOpacityPercent === right.pointsOpacityPercent &&
-    left.pointsColor === right.pointsColor &&
+    left.pointOpacityPercent === right.pointOpacityPercent &&
+    left.pointColor === right.pointColor &&
     left.vectorsVisible === right.vectorsVisible &&
     left.vectorColorMode === right.vectorColorMode &&
     left.vectorLengthScale === right.vectorLengthScale &&

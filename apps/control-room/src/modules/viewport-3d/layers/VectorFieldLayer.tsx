@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +12,7 @@ import {
   type RefObject,
 } from "react";
 import { ConeGeometry, CylinderGeometry, DynamicDrawUsage, InstancedBufferAttribute, InstancedMesh, Matrix4, MeshBasicMaterial, Quaternion, Vector3 } from "three";
+import { applyViewport3DTrimShaderPatch, syncViewport3DMaterialTrimGate } from "../viewport3dTrimShader";
 
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
@@ -263,15 +265,15 @@ function useTrackedVectorGlyphResources({
     [tracker],
   );
   const material = useMemo(
-    () =>
-      tracker.track(
-        "material",
-        new MeshBasicMaterial({
-          depthWrite: glyphPolicy.depthWrite,
-          depthTest: glyphPolicy.depthTest,
-          side: glyphPolicy.side,
-        }),
-      ),
+    () => {
+      const next = new MeshBasicMaterial({
+        depthWrite: glyphPolicy.depthWrite,
+        depthTest: glyphPolicy.depthTest,
+        side: glyphPolicy.side,
+      });
+      applyViewport3DTrimShaderPatch(next);
+      return tracker.track("material", next);
+    },
     [glyphPolicy, tracker],
   );
 
@@ -805,6 +807,7 @@ export function VectorFieldLayer({
   visibleColorScaleStore,
   glyphColorsOverride,
   opacity = 1,
+  peelApply = true,
   segments,
   fieldBufferId,
   style,
@@ -812,6 +815,7 @@ export function VectorFieldLayer({
   renderOnTop = false,
   sessionIdentity,
   tracker,
+  trimApply = true,
 }: {
   adoptionRegistry?: Viewport3DRenderAdoptionRegistry;
   buildReference?: Viewport3DVectorBuildReference | null;
@@ -825,12 +829,14 @@ export function VectorFieldLayer({
   glyphColorsOverride?: Float32Array | null;
   materialProfile?: Viewport3DMaterialProfile["glyphs"];
   opacity?: number;
+  peelApply?: boolean;
   renderOnTop?: boolean;
   sessionIdentity?: SessionResourceIdentity | null;
   segments: Float32Array | null;
   fieldBufferId?: string | null;
   style?: VectorFieldLayerVectorStyle;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
 }) {
   const invalidate = useBatchedInvalidate();
   const shaftRef = useRef<InstancedMesh>(null);
@@ -971,6 +977,11 @@ export function VectorFieldLayer({
     );
     lastAdoptionRef.current = null;
   }, [adoptionOwnerId, adoptionRegistry, carrierId, glyphBuild, glyphCount]);
+
+  useLayoutEffect(() => {
+    syncViewport3DMaterialTrimGate(material, { peelApply, trimApply });
+    invalidate();
+  }, [invalidate, material, peelApply, trimApply]);
 
   useVectorGlyphMaterialSync({
     glyphPolicy,

@@ -67,6 +67,11 @@ import {
 } from "../model/modeCompositionViewportProjection";
 import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { useViewport3DCommandState } from "../viewport3dStore";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialTrimGate,
+} from "../viewport3dTrimShader";
 import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, suppressSharedFemInterfaceTriangles, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 
 const MESH_PART_GEOMETRY_UPLOAD_FRAME_BUDGET_MS = 3;
@@ -91,6 +96,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase = null,
   modeCompositionSnapshot,
   settings,
+  selectedObjectId = null,
   suppressedInterfaceFaceKeys,
   suppressedInterfaceKey = "",
   topologyModel,
@@ -119,6 +125,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase?: LivePhaseUniform | null;
   modeCompositionSnapshot: ModeCompositionFieldLayerSnapshot | null;
   settings: VisualizationTargetSettings;
+  selectedObjectId?: string | null;
   suppressedInterfaceFaceKeys?: ReadonlySet<string> | null;
   suppressedInterfaceKey?: string;
   topologyModel: Viewport3DTopologyRenderModel | null;
@@ -144,7 +151,20 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   useEffect(() => () => topologyUploadManager.dispose(), [topologyUploadManager]);
 
   const part = partModel.part;
-  const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
+  const widgets = useViewport3DCommandState().widgets;
+  const mechanicalWarpScale = widgets.mechanicalWarpScale;
+  const targetTrim = useMemo(
+    () =>
+      isTargetAffectedByViewport3DTrim({
+        objectId: part.object_id ?? part.geometry_id ?? null,
+        peel: widgets.dynamicCameraPeel,
+        selectedObjectId,
+        trim: widgets.trim,
+      }),
+    [part.geometry_id, part.object_id, selectedObjectId, widgets.dynamicCameraPeel, widgets.trim],
+  );
+  const peelAlphaActive =
+    targetTrim.peelActive && widgets.dynamicCameraPeel.style === "alpha";
   const isAirboxPart = isVisualizationAirboxIdentity(part);
   const resolvedDisplacementField = useMemo<MechanicalDisplacementCarrier | null>(() => {
     if (isAirboxPart || mechanicalWarpScale <= 0) return null;
@@ -576,8 +596,11 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     ? Math.min(1, Math.max(0, modeCompositionSnapshot?.layer?.appearance.opacity ?? 1))
     : renderPlan.surface.opacity;
   const surfacePassPolicies = useMemo(
-    () => resolveMeshPartSurfacePassPolicies(surfaceOpacity),
-    [surfaceOpacity],
+    () =>
+      resolveMeshPartSurfacePassPolicies(
+        peelAlphaActive ? Math.min(surfaceOpacity, 0.999) : surfaceOpacity,
+      ),
+    [peelAlphaActive, surfaceOpacity],
   );
   const surfacePolicy = surfacePassPolicies.back;
   const surfacePolicyFront = surfacePassPolicies.front;
@@ -671,6 +694,10 @@ export const MeshPartLayer = memo(function MeshPartLayer({
         materialProfile.magneticSurface.presentation,
       );
       applyScalarSurfaceMaterialPolicy(scalarShaderMaterial, surfacePolicy);
+      syncViewport3DMaterialTrimGate(scalarShaderMaterial, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
       scalarShaderMaterial.toneMapped =
         materialProfile.magneticSurface.toneMapped ?? false;
     }
@@ -685,6 +712,10 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       if (surfacePolicyFront) {
         applyScalarSurfaceMaterialPolicy(scalarShaderMaterialFront, surfacePolicyFront);
       }
+      syncViewport3DMaterialTrimGate(scalarShaderMaterialFront, {
+        peelApply: targetTrim.peelActive,
+        trimApply: targetTrim.trimActive,
+      });
       scalarShaderMaterialFront.toneMapped =
         materialProfile.magneticSurface.toneMapped ?? false;
     }
@@ -703,6 +734,26 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     surfaceOpacity,
     surfacePolicy,
     surfacePolicyFront,
+    targetTrim.peelActive,
+    targetTrim.trimActive,
+  ]);
+
+  useLayoutEffect(() => {
+    const patchOpts = {
+      peelApply: targetTrim.peelActive,
+      trimApply: targetTrim.trimActive,
+    };
+    applyViewport3DTrimShaderPatch(materialRef.current, patchOpts);
+    applyViewport3DTrimShaderPatch(litMaterialRef.current, patchOpts);
+    applyViewport3DTrimShaderPatch(standardMaterialRef.current, patchOpts);
+    applyViewport3DTrimShaderPatch(materialFrontRef.current, patchOpts);
+    applyViewport3DTrimShaderPatch(litMaterialFrontRef.current, patchOpts);
+    applyViewport3DTrimShaderPatch(standardMaterialFrontRef.current, patchOpts);
+  }, [
+    surfaceMaterialPlan.kind,
+    surfacePolicyFront,
+    targetTrim.peelActive,
+    targetTrim.trimActive,
   ]);
 
   useEffect(() => {
@@ -996,12 +1047,14 @@ export const MeshPartLayer = memo(function MeshPartLayer({
           materialProfile={materialProfile.glyphs}
           sessionIdentity={sessionIdentity}
           opacity={renderPlan.vectors.opacity}
+          peelApply={targetTrim.peelActive}
           segments={vectorLayerInput.segments}
           glyphColorsOverride={vectorLayerInput.glyphColors}
           colorScale={vectorLayerInput.colorScale}
           fieldBufferId={requestedFieldBufferId}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={targetTrim.trimActive}
         />
       ) : null}
     </group>

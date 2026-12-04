@@ -165,6 +165,9 @@ import {
   ClipPlaneLayer,
   PlanarMonitorFramePreviewLayer,
 } from "./ClipPlaneLayer";
+import { TrimCutawayLayer } from "./TrimCutawayLayer";
+import { isTargetAffectedByViewport3DTrim } from "../viewport3dTrimModel";
+import { useViewport3DCommandState } from "../viewport3dStore";
 import { PlanarMonitorFacePicker } from "./PlanarMonitorFacePicker";
 import { PlanarMonitorNormalHandle } from "./PlanarMonitorNormalHandle";
 import { PlanarMonitorRotationRings } from "./PlanarMonitorRotationRings";
@@ -1793,6 +1796,8 @@ function Viewport3DModelLayerStack({
     : null;
   const stagedMeshQualityOverlayVisible =
     stageVisibility.fieldDrivenLayers && meshQualityOverlayVisible;
+  const { trim: trimState, dynamicCameraPeel: peelState } =
+    useViewport3DCommandState().widgets;
 
   return (
     <>
@@ -1806,41 +1811,57 @@ function Viewport3DModelLayerStack({
       ) : null}
       {fdmCuboidLayerEnabled ? (
         <group visible={stageVisibility.baseGeometry}>
-          {fdmNativeLayerViews.map((view) => (
-            <FdmCuboidLayer
-              adoptionRegistry={adoptionRegistry}
-              carrierId={view.target.id}
-              colors={colors}
-              sessionIdentity={sessionIdentity}
-              fieldVector={view.fieldVector}
-              mechanicalDisplacementField={mechanicalDisplacementField}
-              instanceModel={view.model}
-              inspectEnabled={false}
-              inspectQuantityId={view.settings.activeQuantityId}
-              key={view.target.id}
-              materialProfile={materialProfile}
-              onSelectDomain={onSelectDomain}
-              onSelectTarget={() => onSelectFdmTarget(view.target)}
-              onSelectFdmCell={undefined}
-              onSelectRegion={undefined}
-              regionOverlays={EMPTY_REGION_OVERLAYS}
-              selectedObjectId={selectedObjectId}
-              selectedRegionId={selectedRegionId}
-              settings={view.settings}
-              surfaceColors={fdmTextureColors.get(view.target.id) ?? view.surfaceColors}
-              tracker={tracker}
-              vectorBuildReference={view.vectorBuildReference}
-              vectorColorMode={view.settings.vectorColorMode ?? vectorColorMode}
-              vectorGlyphColors={view.vectorGlyphColors?.colors ?? null}
-              vectorSegments={view.vectorSegments}
-              vectorStyle={vectorStyle}
-            />
-          ))}
+          {fdmNativeLayerViews.map((view) => {
+            const targetTrim = isTargetAffectedByViewport3DTrim({
+              objectId: view.domain.objectId,
+              peel: peelState,
+              selectedObjectId,
+              trim: trimState,
+            });
+            return (
+              <FdmCuboidLayer
+                adoptionRegistry={adoptionRegistry}
+                carrierId={view.target.id}
+                colors={colors}
+                cutOpen={targetTrim.cutOpen}
+                peelAlphaActive={targetTrim.peelActive && peelState.style === "alpha"}
+                peelApply={targetTrim.peelActive}
+                trimApply={targetTrim.trimActive}
+                sessionIdentity={sessionIdentity}
+                fieldVector={view.fieldVector}
+                mechanicalDisplacementField={mechanicalDisplacementField}
+                instanceModel={view.model}
+                inspectEnabled={false}
+                inspectQuantityId={view.settings.activeQuantityId}
+                key={view.target.id}
+                materialProfile={materialProfile}
+                onSelectDomain={onSelectDomain}
+                onSelectTarget={() => onSelectFdmTarget(view.target)}
+                onSelectFdmCell={undefined}
+                onSelectRegion={undefined}
+                regionOverlays={EMPTY_REGION_OVERLAYS}
+                selectedObjectId={selectedObjectId}
+                selectedRegionId={selectedRegionId}
+                settings={view.settings}
+                surfaceColors={fdmTextureColors.get(view.target.id) ?? view.surfaceColors}
+                tracker={tracker}
+                vectorBuildReference={view.vectorBuildReference}
+                vectorColorMode={view.settings.vectorColorMode ?? vectorColorMode}
+                vectorGlyphColors={view.vectorGlyphColors?.colors ?? null}
+                vectorSegments={view.vectorSegments}
+                vectorStyle={vectorStyle}
+              />
+            );
+          })}
           {fdmMultilayerAirboxView ? (
             <FdmCuboidLayer
               adoptionRegistry={adoptionRegistry}
               carrierId={fdmMultilayerAirboxView.target.id}
               colors={colors}
+              cutOpen={trimState.mode !== "off" || peelState.enabled}
+              peelAlphaActive={peelState.enabled && peelState.scope === "scene" && peelState.style === "alpha"}
+              peelApply={peelState.enabled && peelState.scope === "scene"}
+              trimApply={trimState.mode !== "off" && trimState.scope === "scene"}
               sessionIdentity={sessionIdentity}
               fieldVector={fdmMultilayerAirboxView.fieldVector}
               instanceModel={fdmMultilayerAirboxView.model}
@@ -1876,6 +1897,38 @@ function Viewport3DModelLayerStack({
               adoptionRegistry={adoptionRegistry}
               carrierId={view.target.id}
               colors={colors}
+              cutOpen={
+                isTargetAffectedByViewport3DTrim({
+                  objectId: fdmTargetObjectId(view),
+                  peel: peelState,
+                  selectedObjectId,
+                  trim: trimState,
+                }).cutOpen
+              }
+              peelAlphaActive={
+                isTargetAffectedByViewport3DTrim({
+                  objectId: fdmTargetObjectId(view),
+                  peel: peelState,
+                  selectedObjectId,
+                  trim: trimState,
+                }).peelActive && peelState.style === "alpha"
+              }
+              peelApply={
+                isTargetAffectedByViewport3DTrim({
+                  objectId: fdmTargetObjectId(view),
+                  peel: peelState,
+                  selectedObjectId,
+                  trim: trimState,
+                }).peelActive
+              }
+              trimApply={
+                isTargetAffectedByViewport3DTrim({
+                  objectId: fdmTargetObjectId(view),
+                  peel: peelState,
+                  selectedObjectId,
+                  trim: trimState,
+                }).trimActive
+              }
               sessionIdentity={sessionIdentity}
               fieldVector={view.fieldVector}
               mechanicalDisplacementField={mechanicalDisplacementField}
@@ -1967,6 +2020,7 @@ function Viewport3DModelLayerStack({
             primitiveModel={primitiveModel}
             meshReadyFallbackObjectIds={meshReadyFallbackObjectIds}
             realizedObjectIds={realizedObjectIds}
+            selectedObjectId={selectedObjectId}
             suppressedSolidObjectIds={authoredTextureSurfaceObjectIds}
             tracker={tracker}
           />
@@ -2007,12 +2061,30 @@ function Viewport3DModelLayerStack({
         liveFieldCoveredObjectIds={liveFieldCoveredObjectIds}
         fdmSurfaceObjectIds={fdmSurfaceObjectIds}
       />
+      <TrimCutawayLayer
+        bounds={bounds}
+        colors={colors}
+        fieldModel={fieldModel}
+        getObjectSettings={getObjectSettings}
+        getPartSettings={effectiveGetPartSettings}
+        materialProfile={materialProfile}
+        onGestureActiveChange={onMoveGestureActiveChange}
+        primitiveModel={primitiveModel}
+        realizedObjectIds={realizedObjectIds}
+        savedViewportActive={savedViewportActive}
+        selectedObjectId={selectedObjectId}
+        textureTransformModel={textureTransformModel}
+        topology={topology}
+        topologyModel={topologyModel}
+        tracker={tracker}
+      />
       {topologyLayerEnabled ? (
         <group visible={stageVisibility.baseGeometry}>
           <TopologyMeshLayer
             authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}
             onGeometryReady={onTopologyGeometryReady}
             replacementObjectIds={realizedObjectIds}
+            selectedObjectId={selectedObjectId}
             adoptionRegistry={adoptionRegistry}
             colors={colors}
             primitiveModel={primitiveModel}

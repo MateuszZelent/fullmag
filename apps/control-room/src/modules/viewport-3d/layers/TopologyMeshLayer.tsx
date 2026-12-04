@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { resolveCanonicalQuantityId } from "@/kernel/api/quantityIds";
+import { useViewport3DCommandState } from "../viewport3dStore";
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
@@ -63,6 +64,7 @@ export function TopologyMeshLayer({
   replacementObjectIds,
   onRenderableGeometryChange,
   renderableGeometryStageVisible = true,
+  selectedObjectId = null,
   tracker,
   topologyModel,
   topologyFreshness,
@@ -94,6 +96,7 @@ export function TopologyMeshLayer({
     ready: boolean,
   ) => void;
   renderableGeometryStageVisible?: boolean;
+  selectedObjectId?: string | null;
   tracker: Viewport3DResourceTracker;
   topologyModel: Viewport3DTopologyRenderModel<Viewport3DMeshPart> | null;
   topologyFreshness: Viewport3DTopologyFreshness;
@@ -172,8 +175,11 @@ export function TopologyMeshLayer({
     topologyModel?.magneticParts,
   ]);
 
+  const { trim, dynamicCameraPeel: peel } = useViewport3DCommandState().widgets;
+  const effectiveCutOpen = cutOpen || trim.mode !== "off" || peel.enabled;
+
   const sharedFemInterface = useMemo(() => {
-    if (cutOpen || magneticPartDescriptors.length < 2) {
+    if (effectiveCutOpen || magneticPartDescriptors.length < 2) {
       return {
         opaqueInterfaceKey: "",
         shared: null,
@@ -205,7 +211,7 @@ export function TopologyMeshLayer({
       transparentInterfaceKey:
         shared.opaqueSurfaceFaces.size > 0 ? `to:${opaqueIds}` : "",
     };
-  }, [cutOpen, magneticPartDescriptors]);
+  }, [effectiveCutOpen, magneticPartDescriptors]);
 
   if (magneticPartDescriptors.length) {
     return (
@@ -277,6 +283,7 @@ export function TopologyMeshLayer({
               partModel={partModel}
               onGeometryReady={onGeometryReady}
               renderVisible={replacementVisible}
+              selectedObjectId={selectedObjectId}
               settings={partSettings}
               suppressedInterfaceFaceKeys={suppressedInterfaceFaceKeys}
               suppressedInterfaceKey={suppressedInterfaceKey}
