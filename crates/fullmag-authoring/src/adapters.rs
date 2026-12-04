@@ -642,6 +642,7 @@ fn migrate_legacy_fdm_demag_realization(scene: &mut SceneDocument) {
         return;
     }
     scene.study.fdm = Some(SceneFdmDiscretizationState {
+        grid_shape: None,
         default_cell: None,
         per_object_grid: BTreeMap::new(),
         demag: Some(crate::ScriptBuilderFdmDemagState {
@@ -1902,6 +1903,7 @@ fn scene_fdm_from_builder(
         })
         .collect();
     Some(SceneFdmDiscretizationState {
+        grid_shape: None,
         default_cell: fdm.default_cell,
         per_object_grid,
         demag: fdm.demag.clone(),

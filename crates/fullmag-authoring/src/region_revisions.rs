@@ -123,12 +123,13 @@ pub fn classify_region_realization_impact(
 fn fdm_grid_inputs(
     scene: &SceneDocument,
 ) -> (
+    Option<[u32; 3]>,
     Option<[f64; 3]>,
     Option<&BTreeMap<String, crate::ScriptBuilderFdmGridState>>,
 ) {
     match scene.study.fdm.as_ref() {
-        Some(fdm) => (fdm.default_cell, Some(&fdm.per_object_grid)),
-        None => (None, None),
+        Some(fdm) => (fdm.grid_shape, fdm.default_cell, Some(&fdm.per_object_grid)),
+        None => (None, None, None),
     }
 }
 
@@ -298,6 +299,28 @@ mod tests {
         let mut region_name = scene();
         region_name.objects[0].regions[0].name = "Renamed core".to_string();
         assert!(classify_region_realization_impact(&scene(), &region_name).is_empty());
+    }
+
+    #[test]
+    fn changing_only_requested_fdm_grid_shape_invalidates_realized_products() {
+        let mut before = scene();
+        before.study.fdm = Some(crate::SceneFdmDiscretizationState {
+            grid_shape: Some([300, 160, 6]),
+            default_cell: Some([6.25e-9, 10.15625e-9, 3.0e-9]),
+            ..Default::default()
+        });
+        let mut after = before.clone();
+        after.study.fdm.as_mut().unwrap().grid_shape = Some([301, 160, 6]);
+
+        assert_eq!(
+            classify_region_realization_impact(&before, &after),
+            RegionRealizationImpact {
+                topology: true,
+                membership: true,
+                coefficients: true,
+                initial_state: true,
+            }
+        );
     }
 
     #[test]

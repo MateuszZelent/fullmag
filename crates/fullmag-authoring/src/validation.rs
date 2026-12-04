@@ -890,6 +890,14 @@ fn validate_fdm_discretization(
     let Some(fdm) = fdm else {
         return Ok(());
     };
+    if fdm
+        .grid_shape
+        .is_some_and(|shape| shape.iter().any(|count| *count == 0))
+    {
+        return Err(SceneDocumentValidationError::new(
+            "study.fdm.grid_shape values must be positive",
+        ));
+    }
     if let Some(cell) = fdm.default_cell {
         if cell.iter().any(|value| !value.is_finite() || *value <= 0.0) {
             return Err(SceneDocumentValidationError::new(
@@ -4183,6 +4191,22 @@ fn validate_study_pipeline_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdm_grid_shape_counts_must_be_positive() {
+        let valid = SceneFdmDiscretizationState {
+            grid_shape: Some([300, 160, 6]),
+            ..Default::default()
+        };
+        validate_fdm_discretization(Some(&valid)).expect("positive cell counts are valid");
+
+        let invalid = SceneFdmDiscretizationState {
+            grid_shape: Some([300, 0, 6]),
+            ..Default::default()
+        };
+        let error = validate_fdm_discretization(Some(&invalid)).unwrap_err();
+        assert!(error.message.contains("study.fdm.grid_shape"));
+    }
 
     #[test]
     fn elastic_only_scene_accepts_elastic_solid_material_and_rejects_magnetic_materials() {

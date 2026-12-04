@@ -607,6 +607,7 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: |
           python3 -B -m unittest discover -s packages/fullmag-py/tests -p test_fdm_ui_roundtrip.py
+          cargo test --locked -p fullmag-authoring --lib fdm_grid_shape --no-fail-fast
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --test physics_graph_resolution fdm_grid_certificate_publishes_the_immutable_object_identity -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::resolved_spatial_field::tests::fdm_legacy_aliases_resolve_to_one_canonical_magnetic_object -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::patch_object_insert_emits_custom_region_name -- --exact
