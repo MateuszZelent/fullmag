@@ -6,6 +6,12 @@
   color-scheme: light dark;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  @view-transition {
+    navigation: none;
+  }
+}
+
 :root,
 html[data-theme="light"] {
   --fm-docs-bg-app: #eff1f5;
