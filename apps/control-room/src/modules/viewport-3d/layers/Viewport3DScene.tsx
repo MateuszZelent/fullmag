@@ -1151,6 +1151,7 @@ function Viewport3DOverlayLayerStack({
             bounds={selectionBounds}
             colors={colors}
             materialProfile={materialProfile}
+            tracker={tracker}
           />
         </>
       ) : null}
