@@ -170,7 +170,8 @@ coupled response.
 | Passive YIG/GGG Fresnel (`FDM GPU`) | $T_{u,v} = 0.88065$, $T_\sigma = 1.11922$, $T_P = 0.98565$, $R_P+T_P = 0.999996$ | `0.8805`, `1.1195`, `0.9857` (max err `0.028%`) |
 | Active HBAR Mason roots ($t_{\mathrm{GGG}} = 1.5, 3.0\,\mu\mathrm{m}$) | First 4 overtones match Mason transfer matrix | Max relative error `0.161%` (`1.5 µm`) / `0.043%` (`3.0 µm`) |
 | FEM GPU Sylvester inertia (`CUDSS_C_64F`) | `9/9` modes found, `0` missed, `NPIVOTS = 0` | Max diff vs. dense reference `4.45e-15` |
-| Coupled FDM `FrequencyResponse` (CPU `PARDISO` and GPU `cuDSS`) | `f_peak = 1.1343 GHz` (`34.7×` peak/off-peak), residual `3.82e-14` | `0.000%` vs. Mason; CPU$\leftrightarrow$GPU `m=1.02e-15`, `u=1.91e-12` |
+| Coupled FDM `FrequencyResponse` (CPU `PARDISO` and GPU `cuDSS`) | `f_peak = 1.1343 GHz` (`34.7×` peak/off-peak), residual `3.76e-14` | `0.000%` vs. Mason; CPU$\leftrightarrow$GPU `1.99e-12`, `NPIVOTS = 0` |
+| Coupled FEM `FrequencyResponse` (CPU `PARDISO mtype=13` and GPU `cuDSS CUDSS_C_64F`) | `f_peak = 1.1343 GHz` (`28.1×` peak/off-peak), residual `1.71e-13` (CPU) / `2.98e-13` (GPU) | `0.000%` vs. Mason; CPU$\leftrightarrow$GPU `dm = 3.18e-15`, `u = 3.40e-11`, `NPIVOTS = 0` |
 
 ---
 
@@ -205,4 +206,6 @@ python3 examples/validation/magnetoelastic_g7_melcher_rotational_birefringence.p
 ```
 
 For pure-phonon (`0`-magnet `elastic_only`) Bulk, Lamb, Rayleigh, Love, and Sezawa examples, see
-{doc}`../isolated-phonons/index`.
+{doc}`../isolated-phonons/index`. For v2.1 Barnett/Einstein–de Haas (`G9`), Nanson surface-tilt
+shape rotation (`G10`), and near-incompressible Taylor–Hood `P2/P1` (`G11`) worked examples, see
+{doc}`../v21-advanced-physics/index`.

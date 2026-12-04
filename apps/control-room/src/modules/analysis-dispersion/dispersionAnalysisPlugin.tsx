@@ -183,6 +183,30 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
         return { status: "completed" };
       },
     },
+    {
+      id: "analysis.dispersion.export-png",
+      title: "Export 3D Dispersion PNG",
+      shortTitle: "Export PNG",
+      group: "analysis.dispersion",
+      category: "Analyze",
+      scope: "workspace",
+      run: () => {
+        dispersionModuleStore.openExportDialog("3d", "png");
+        return { status: "completed" };
+      },
+    },
+    {
+      id: "analysis.dispersion.export-3d",
+      title: "Export 3D Dispersion Model",
+      shortTitle: "Export 3D",
+      group: "analysis.dispersion",
+      category: "Analyze",
+      scope: "workspace",
+      run: () => {
+        dispersionModuleStore.openExportDialog("3d", "3d");
+        return { status: "completed" };
+      },
+    },
   ],
 };
 

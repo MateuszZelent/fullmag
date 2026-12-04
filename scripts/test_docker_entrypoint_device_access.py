@@ -119,6 +119,23 @@ class DeviceAccessBoundaryTests(unittest.TestCase):
             self.assertEqual(os.environ["FULLMAG_DEV_CUDA_DEVICE_UUIDS"], f"{gpu0},{gpu1},{gpu2}")
             self.assertNotIn("FULLMAG_DEV_CUDA_DEVICE_UUID", os.environ)
 
+    def test_dev_architecture_accepts_three_digit_compute_capability(self):
+        # Blackwell consumer GPUs (RTX 50xx) report compute_cap 12.0 -> sm_120.
+        sm120 = "GPU-064eba42-edc8-e984-aff6-d43e0f16791f"
+        sm121 = "GPU-29800bbf-865d-2464-c143-8caef386f74a"
+        sm86 = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f"
+        devices = f"{sm86}, 8.6\n{sm120}, 12.0\n{sm121}, 12.1\n"
+        for target, expected in (("120-real", sm120),
+                                 ("120-virtual", f"{sm120},{sm121}"),
+                                 ("120", f"{sm120},{sm121}")):
+            with self.subTest(target=target), patch.dict(os.environ, {
+                "FULLMAG_HOST_LEDGER_PROFILE": "group-ledger-v1",
+                "FULLMAG_DEV_CUDA_ARCHITECTURES": target,
+            }, clear=True), patch.object(entrypoint.subprocess, "check_output",
+                    return_value=devices):
+                self.assertTrue(entrypoint._pin_dev_cuda_device())
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], expected)
+
     def test_dev_architecture_requires_at_least_one_matching_device(self):
         devices = ("GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f, 8.6\n"
                    "GPU-29800bbf-865d-2464-c143-8caef386f74a, 8.6\n")

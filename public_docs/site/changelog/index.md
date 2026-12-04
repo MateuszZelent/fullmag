@@ -11,7 +11,7 @@ orphan: true
 (public-docs-documentation-changelog)=
 # Documentation changelog
 
-The **Last changes** date above refers to this page’s own source file. The **Latest documentation change** below is generated from the current repository history each time the site is published.
+The **Last changes** date above refers to this page’s own source file. Check **Latest repository change** in the GitHub tab for the latest commit included in this published build.
 
 ```{versionadded} development
 This public page and the accompanying Sphinx version-change index were added to make documentation evolution directly inspectable.
@@ -45,6 +45,10 @@ The v2.1 coupled FEM HBAR `FrequencyResponse` qualification closed the remaining
 **2026-12-04 — v2.1 Magnetoelastic Physics Release (`G9`–`G11` across all four execution lanes):** Lifted all three remaining v2.1 mechanics gates in `FP64` across `FDM CPU`, `FDM GPU`, `FEM CPU`, and `FEM GPU` on RTX 4080 SUPER (build `s3de96f6f97f5`, single-OpenMP `libgomp.so.1` only): (1) **Barnett gyromagnetic & Einstein–de Haas coupling** (`include_barnett_field=True` / `include_barnett_gyromagnetic=True`) via rotationally invariant inertial-frame Gilbert dissipation and reciprocal antisymmetric stress, with new `"omega_lat_dot"` and `"sigma_edh"` snapshots (`G9` 20/20 PASS); (2) **Nanson surface-tilt shape-anisotropy rotation** (`include_shape_rotation=True`, `shape_normal=(nx, ny, nz)`) preserving exact variational adjoint consistency (`< 5.57e-10`), Goldstone zero mode, and Xu *et al.* chiral SAW rectification (`32 dB`, `G10` 24/24 PASS); and (3) **near-incompressible mixed $u$–$p$ elasticity for $\nu_{\mathrm{eff}} \ge 0.499$** via automatic FEM Taylor–Hood `P2/P1` (`oneMKL PARDISO mtype=-2`, `MUMPS SYM=2`, `cuDSS` symmetric indefinite) and staggered FDM mixed $u$–$p$ (`AL-Uzawa`, `PARDISO mtype=-2`, `cuDSS`), with native `"pressure"` snapshots (`G11` 30/30 PASS across $\nu \in \{0.499, 0.4999, 0.49999\}$), alongside 100% `G1`–`G8` + `Task05` + `Task15b` regression verification.
 ```
 
+```{versionchanged} development
+**2026-12-04 — Track A Control Room v2.1 Authoring & Worked Examples (`G9`–`G11`):** Control Room now exposes interactive v2.1 magnetoelastic controls (`include_barnett_gyromagnetic`, `include_shape_rotation`, and `ShapeNormalVectorEditor` for `shape_normal` with live normalization, zero-vector validation, and `PlaneStress2D` hint across `MagnetoelasticModuleCard` and `ObjectMaterialInspectorPanel`), automatic near-incompressible Taylor–Hood `P2/P1` / mixed $u$–$p$ status (`IncompressibleMechanicsStatusBadge` & `computeEffectiveVoigtPoissonRatio` for $\nu_{\mathrm{eff}} \ge 0.499$, plus stage `mechanics` preservation in `StudyStageAuthoringModel.ts`), v2.1 visualization quantities (`pressure`, `omega_lat_dot`, `sigma_edh` in `quantityIds.ts` and `planarQuantitySymbol.tsx`), and full authoring for all 8 `mechanical_bcs` and all 3 `acoustic_drives` IR variants via `MechanicalBoundaryConditionsInspectorPanel`, `MechanicalBoundaryConditionInspectorPanel`, `AcousticDrivesInspectorPanel`, `AcousticDriveInspectorPanel`, and the **Physics → Mechanics & Acoustics** ribbon group (`physics-mechanics`). Public documentation also adds the worked v2.1 examples page {doc}`/examples/magnetoelastic/v21-advanced-physics/index` with executable `fm.study(...)` studies and RTX 4080 SUPER qualification figures for `G9`–`G11`.
+```
+
 FullMag exposes two complementary change records:
 
 1. **Documentation history** below is generated from the repository's first-parent Git history and
@@ -63,7 +67,7 @@ release notes for solver binaries or scientific qualification receipts.
 
 ## Two change histories
 
-The tabs use separate Git scopes. **Documentation** covers commits that change the public Sphinx source and its documentation contract. **GitHub / code** covers the remaining repository code history and links every entry to its commit on GitHub.
+**Documentation** shows commits that affect the public Sphinx sources and documentation checks. **GitHub / all changes** shows the latest 40 entries from the repository’s first-parent history, including merge commits, documentation-only and code-only changes, without filtering by path. Open **Full history on GitHub** for older entries or individual commits inside a merged pull request.
 
 ```{documentation-changelog-tabs}
 :documentation-limit: 80

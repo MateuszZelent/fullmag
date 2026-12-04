@@ -678,6 +678,41 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
         label: "B4",
         unit: "Pa",
       },
+      {
+        defaultValue: "false",
+        description:
+          "Enable Barnett gyromagnetic effective field and reciprocal Einstein-de Haas antisymmetric stress.",
+        id: "include_barnett_gyromagnetic",
+        kind: "select",
+        label: "Barnett / Einstein-de Haas",
+        options: [
+          { label: "Disabled", value: "false" },
+          { label: "Enabled", value: "true" },
+        ],
+        unit: null,
+      },
+      {
+        defaultValue: "false",
+        description:
+          "Enable Nanson surface-tilt shape-anisotropy coupling for chiral surface acoustic waves.",
+        id: "include_shape_rotation",
+        kind: "select",
+        label: "Nanson shape rotation",
+        options: [
+          { label: "Disabled", value: "false" },
+          { label: "Enabled", value: "true" },
+        ],
+        unit: null,
+      },
+      {
+        defaultValue: ["0", "0", "1"],
+        description:
+          "Reference unit surface normal n0 = [nx, ny, nz] for Nanson shape-rotation coupling.",
+        id: "shape_normal",
+        kind: "vector3",
+        label: "Surface normal n0",
+        unit: null,
+      },
     ],
     id: "magnetoelastic",
     label: "Magnetoelastic",
@@ -1119,6 +1154,11 @@ function valuesFromParams(
       b4_pa: stringValue(law.b4_pa ?? params.b4_pa, "0"),
       include_lattice_rotation:
         params.include_lattice_rotation === false ? "false" : "true",
+      include_barnett_gyromagnetic:
+        params.include_barnett_gyromagnetic === true ? "true" : "false",
+      include_shape_rotation:
+        params.include_shape_rotation === true ? "true" : "false",
+      shape_normal: vectorValue(params.shape_normal, ["0", "0", "1"], 3),
       anisotropy_reference:
         params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
     };
@@ -1549,6 +1589,39 @@ function objectParamsFromDraft(
       draft.values.include_lattice_rotation !== undefined
         ? stringValue(draft.values.include_lattice_rotation, "true") !== "false"
         : preserved.include_lattice_rotation !== false;
+    const includeBarnettGyromagnetic =
+      draft.values.include_barnett_gyromagnetic !== undefined
+        ? stringValue(draft.values.include_barnett_gyromagnetic, "false") === "true"
+        : preserved.include_barnett_gyromagnetic === true;
+    const includeShapeRotation =
+      draft.values.include_shape_rotation !== undefined
+        ? stringValue(draft.values.include_shape_rotation, "false") === "true"
+        : preserved.include_shape_rotation === true;
+    let shapeNormal: [number, number, number] = [0, 0, 1];
+    if (draft.values.shape_normal !== undefined) {
+      const parsedNormal = parseVector(draft.values.shape_normal, 3, "Surface normal n0");
+      if ("error" in parsedNormal) return parsedNormal;
+      const [nx, ny, nz] = parsedNormal.value as [number, number, number];
+      const n = Math.hypot(nx, ny, nz);
+      if (includeShapeRotation && (!Number.isFinite(n) || n <= 1e-12)) {
+        return {
+          error:
+            "Surface normal n0 must be a non-zero vector (||n0||_2 > 1e-12) when Nanson shape rotation is enabled.",
+        };
+      }
+      shapeNormal =
+        Number.isFinite(n) && n > 1e-12
+          ? [nx / n, ny / n, nz / n]
+          : [0, 0, 1];
+    } else if (
+      Array.isArray(preserved.shape_normal) &&
+      preserved.shape_normal.length === 3 &&
+      preserved.shape_normal.every((c) => typeof c === "number" && Number.isFinite(c))
+    ) {
+      const raw = preserved.shape_normal as [number, number, number];
+      const n = Math.hypot(raw[0], raw[1], raw[2]);
+      shapeNormal = n > 1e-12 ? [raw[0] / n, raw[1] / n, raw[2] / n] : [0, 0, 1];
+    }
     const anisotropyReference =
       draft.values.anisotropy_reference !== undefined
         ? stringValue(draft.values.anisotropy_reference, "stress_free") === "clamped"
@@ -1563,7 +1636,10 @@ function objectParamsFromDraft(
         ...preserved,
         law,
         include_lattice_rotation: includeLatticeRotation,
+        include_shape_rotation: includeShapeRotation,
+        include_barnett_gyromagnetic: includeBarnettGyromagnetic,
         anisotropy_reference: anisotropyReference,
+        shape_normal: shapeNormal,
       },
     };
   }

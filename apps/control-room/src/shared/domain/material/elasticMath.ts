@@ -68,6 +68,18 @@ export const VOIGT21_DIAGONAL_INDICES = [0, 6, 11, 15, 18, 20] as const;
 
 export const SO3_TOLERANCE = 1e-12;
 
+/**
+ * Threshold for automatic near-incompressible mixed u-p (FDM) and Taylor-Hood P2/P1 (FEM)
+ * formulation matching `crates/fullmag-plan/src/mechanics.rs` (`nu_eff >= 0.499`).
+ */
+export const NEAR_INCOMPRESSIBLE_POISSON_THRESHOLD = 0.499;
+
+/** Default unit film/surface normal n0 for Nanson surface-tilt shape anisotropy. */
+export const DEFAULT_SHAPE_NORMAL: readonly [number, number, number] = [0, 0, 1];
+
+/** Minimum Euclidean norm ||n0||_2 required for a valid non-zero surface normal. */
+export const SHAPE_NORMAL_ZERO_TOL = 1e-12;
+
 export const IDENTITY_3X3: Matrix3x3 = [
   [1, 0, 0],
   [0, 1, 0],
@@ -909,4 +921,118 @@ export function computeRayleighFromQWindow(
   const alphaRPerS = (w1 * w2) / (q * (w1 + w2));
   const betaRS = 1.0 / (q * (w1 + w2));
   return { ok: true, alphaRPerS, betaRS };
+}
+
+/**
+ * Voigt-averaged effective Poisson ratio matching
+ * `crates/fullmag-plan/src/mechanics.rs::effective_voigt_poisson_ratio`.
+ */
+export function computeEffectiveVoigtPoissonRatio(stiffness6x6: Matrix6x6): number | null {
+  if (
+    !Array.isArray(stiffness6x6) ||
+    stiffness6x6.length !== 6 ||
+    stiffness6x6.some((row) => !Array.isArray(row) || row.length !== 6)
+  ) {
+    return null;
+  }
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j < 6; j += 1) {
+      if (!isFiniteNumber(stiffness6x6[i]?.[j])) return null;
+    }
+  }
+  const c = stiffness6x6;
+  const kV =
+    (c[0]![0]! + c[1]![1]! + c[2]![2]! + 2.0 * (c[0]![1]! + c[0]![2]! + c[1]![2]!)) / 9.0;
+  const gV =
+    (c[0]![0]! +
+      c[1]![1]! +
+      c[2]![2]! -
+      (c[0]![1]! + c[0]![2]! + c[1]![2]!) +
+      3.0 * (c[3]![3]! + c[4]![4]! + c[5]![5]!)) /
+    15.0;
+  const denom = 2.0 * (3.0 * kV + gV);
+  if (!Number.isFinite(denom) || Math.abs(denom) <= 0.0) return null;
+  const nu = (3.0 * kV - 2.0 * gV) / denom;
+  return Number.isFinite(nu) ? nu : null;
+}
+
+/** Returns true when `nu_eff >= 0.499` triggers automatic Taylor-Hood P2/P1 (FEM) / mixed u-p (FDM). */
+export function isNearIncompressiblePoisson(nuEff: number | null | undefined): boolean {
+  return (
+    typeof nuEff === "number" &&
+    Number.isFinite(nuEff) &&
+    nuEff >= NEAR_INCOMPRESSIBLE_POISSON_THRESHOLD
+  );
+}
+
+export type ShapeNormalNormalizationResult =
+  | {
+      readonly ok: true;
+      readonly unit: [number, number, number];
+      readonly norm: number;
+    }
+  | {
+      readonly ok: false;
+      readonly norm: number;
+      readonly error: string;
+    };
+
+/**
+ * Normalizes a 3-component Nanson surface normal `n0 = [nx, ny, nz]` matching
+ * `crates/fullmag-plan/src/mechanics.rs` (`||n0||_2 > 1e-12`).
+ */
+export function normalizeShapeNormal(
+  vector: readonly [number, number, number],
+): ShapeNormalNormalizationResult {
+  if (
+    !Array.isArray(vector) ||
+    vector.length !== 3 ||
+    !vector.every(isFiniteNumber)
+  ) {
+    return {
+      ok: false,
+      norm: Number.NaN,
+      error: "Surface normal n\u2080 must have three finite components [nx, ny, nz].",
+    };
+  }
+  const n = norm3(vector);
+  if (!Number.isFinite(n) || n <= SHAPE_NORMAL_ZERO_TOL) {
+    return {
+      ok: false,
+      norm: Number.isFinite(n) ? n : 0,
+      error:
+        "Surface normal n\u2080 must be a non-zero vector (||n\u2080||\u2082 > 1e-12) when Nanson shape rotation is enabled.",
+    };
+  }
+  return {
+    ok: true,
+    unit: [vector[0] / n, vector[1] / n, vector[2] / n],
+    norm: n,
+  };
+}
+
+/** Validates `shape_normal` for Nanson shape-anisotropy coupling. */
+export function validateShapeNormal(
+  vector: readonly [number, number, number],
+  includeShapeRotation: boolean,
+): string | null {
+  if (
+    !Array.isArray(vector) ||
+    vector.length !== 3 ||
+    !vector.every(isFiniteNumber)
+  ) {
+    return "Surface normal n\u2080 must have three finite components [nx, ny, nz].";
+  }
+  if (!includeShapeRotation) return null;
+  const res = normalizeShapeNormal(vector);
+  return res.ok ? null : res.error;
+}
+
+/** True when `shape_normal` has a non-zero out-of-plane `z` component (`|n0.z| > 1e-12`). */
+export function hasOutOfPlaneShapeNormalComponent(
+  vector: readonly [number, number, number],
+): boolean {
+  const normRes = normalizeShapeNormal(vector);
+  if (!normRes.ok) return false;
+  return Math.abs(normRes.unit[2]) > SHAPE_NORMAL_ZERO_TOL;
 }

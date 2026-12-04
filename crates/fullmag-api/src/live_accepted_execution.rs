@@ -2726,7 +2726,9 @@ fn prepare_live_accepted(
         ));
     }
     let source_bound_pipeline = closed_loop
-        || (selected_step_id.is_none() && has_sequential_physical_pipeline(scene));
+        || (selected_step_id.is_none()
+            && (has_sequential_physical_pipeline(scene)
+                || has_authored_fem_relax_eigen_handoff_pipeline(&effective_scene)));
 
     // ADR 0091 Option 1A (single-capture guarantee):
     // - When `source_bound_pipeline == false`, execute `S2_applied` ONCE via
@@ -5991,6 +5993,134 @@ fn sequential_physical_pipeline_counts_only_enabled_physical_steps() {
         scene.study.study_pipeline = Some(serde_json::from_value(serde_json::json!({"version":"study_pipeline.v1","nodes":nodes})).unwrap());
         assert_eq!(has_sequential_physical_pipeline(&scene), expected);
     }
+}
+
+/// Route authored Relax→Eigenmodes pipelines through the immutable source
+/// capture and typed accepted-pipeline compiler. The durable scene projection
+/// can bind magnetic State edges, but only that compiler declares the exact
+/// `relax_handoff` Artifact edge required by FemEigen preparation.
+fn has_authored_fem_relax_eigen_handoff_pipeline(scene: &fullmag_authoring::SceneDocument) -> bool {
+    if !scene.study.requested_backend.eq_ignore_ascii_case("fem") {
+        return false;
+    }
+    fn contains_handoff(
+        nodes: &[fullmag_authoring::StudyPipelineNode],
+        previous_task: &mut Option<fullmag_authoring::StudyPrimitiveStageKind>,
+    ) -> bool {
+        use fullmag_authoring::{StudyPipelineNode, StudyPrimitiveStageKind};
+
+        for node in nodes {
+            match node {
+                StudyPipelineNode::Primitive(node) if node.enabled => {
+                    let kind = node.stage_kind;
+                    if kind.is_pipeline_input_configuration()
+                        || kind == StudyPrimitiveStageKind::SaveState
+                    {
+                        continue;
+                    }
+                    if kind == StudyPrimitiveStageKind::Eigenmodes
+                        && *previous_task == Some(StudyPrimitiveStageKind::Relax)
+                    {
+                        return true;
+                    }
+                    *previous_task = Some(kind);
+                }
+                StudyPipelineNode::Macro(node) if node.enabled => {
+                    // This first-slice application graph is compiled from
+                    // authored primitive snapshots; a macro is a task-order
+                    // boundary until it has the same typed compilation path.
+                    *previous_task = None;
+                }
+                StudyPipelineNode::Group(node) if node.enabled => {
+                    if contains_handoff(&node.children, previous_task) {
+                        return true;
+                    }
+                }
+                StudyPipelineNode::Primitive(_)
+                | StudyPipelineNode::Macro(_)
+                | StudyPipelineNode::Group(_) => {}
+            }
+        }
+        false
+    }
+
+    scene.study.study_pipeline.as_ref().is_some_and(|pipeline| {
+        let mut previous_task = None;
+        contains_handoff(&pipeline.nodes, &mut previous_task)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn fem_relax_eigen_pipeline_uses_authored_enabled_task_order_for_source_capture() {
+    let mut scene = fullmag_authoring::SceneDocument::default();
+    scene.study.requested_backend = "fem".into();
+    let relax = serde_json::json!({
+        "node_kind": "primitive", "id": "relax", "label": "Relax",
+        "stage_kind": "relax", "payload": {"max_steps": 4}
+    });
+    let eigen = serde_json::json!({
+        "node_kind": "primitive", "id": "eigen", "label": "Floquet modes",
+        "stage_kind": "eigenmodes", "payload": {"eigen_calculation_mode": "dispersion_modal"}
+    });
+    let config = serde_json::json!({
+        "node_kind": "primitive", "id": "table", "label": "Table",
+        "stage_kind": "table_autosave", "payload": {}
+    });
+    let run = serde_json::json!({
+        "node_kind": "primitive", "id": "run", "label": "Run",
+        "stage_kind": "run", "payload": {"until_seconds": 1e-12}
+    });
+    let cases = [
+        (vec![relax.clone(), eigen.clone()], true),
+        (vec![relax.clone(), config, eigen.clone()], true),
+        (vec![eigen.clone(), relax.clone()], false),
+        (vec![run, eigen.clone()], false),
+        (
+            vec![
+                {
+                    let mut disabled = relax.clone();
+                    disabled["enabled"] = serde_json::json!(false);
+                    disabled
+                },
+                eigen.clone(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                relax.clone(),
+                serde_json::json!({
+                    "node_kind": "primitive", "id": "export", "label": "Export",
+                    "stage_kind": "export", "payload": {}
+                }),
+                eigen.clone(),
+            ],
+            false,
+        ),
+    ];
+
+    for (nodes, expected) in cases {
+        scene.study.study_pipeline = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": "study_pipeline.v1", "nodes": nodes
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            has_authored_fem_relax_eigen_handoff_pipeline(&scene),
+            expected
+        );
+    }
+
+    scene.study.requested_backend = "fdm".into();
+    scene.study.study_pipeline = Some(
+        serde_json::from_value(serde_json::json!({
+            "version": "study_pipeline.v1", "nodes": [relax, eigen]
+        }))
+        .unwrap(),
+    );
+    assert!(!has_authored_fem_relax_eigen_handoff_pipeline(&scene));
 }
 
 fn has_closed_loop_inspection_pipeline(scene: &fullmag_authoring::SceneDocument) -> bool {

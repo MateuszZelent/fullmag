@@ -219,7 +219,10 @@ const CANONICAL_QUANTITY_IDS: Record<string, string> = {
   u: "u",
   u_dot: "u_dot",
   omega_rot: "omega_rot",
+  omega_lat_dot: "omega_lat_dot",
+  pressure: "pressure",
   sigma_rot: "sigma_rot",
+  sigma_edh: "sigma_edh",
   frozen_mask: "frozen_spins",
   frozen_spins: "frozen_spins",
   h_ani: "H_ani",
@@ -289,14 +292,17 @@ export const MECHANICAL_QUANTITY_IDS = new Set([
   "u_dot",
   "eps",
   "sigma",
+  "pressure",
   "eden_el",
   "eden_kin_el",
   "omega_rot",
+  "omega_lat_dot",
 ]);
 
 export const MAGNETOELASTIC_QUANTITY_IDS = new Set([
   "H_mel",
   "sigma_rot",
+  "sigma_edh",
   "eden_mel",
 ]);
 
@@ -352,15 +358,18 @@ const MAGNETIC_QUANTITY_IDS = new Set([
   "mat_alpha",
   "mat_dind",
   "mat_dbulk",
+  "pressure",
 ]);
 
 const ELASTIC_SOLID_PREFERRED_QUANTITIES = [
   "u",
   "sigma",
+  "pressure",
   "eps",
   "u_dot",
   "eden_el",
   "omega_rot",
+  "omega_lat_dot",
   "eden_kin_el",
 ] as const;
 
@@ -460,6 +469,7 @@ const SCALAR_SPATIAL_QUANTITY_IDS = new Set([
   "mat_alpha",
   "mat_dind",
   "mat_dbulk",
+  "pressure",
 ]);
 
 const QUANTITY_UNITS: Record<string, string> = {
@@ -511,8 +521,11 @@ const QUANTITY_UNITS: Record<string, string> = {
   mat_dind: "J/m²",
   mat_ms: "A/m",
   mode_hybridization_index: "1",
+  omega_lat_dot: "rad/s",
   omega_rot: "1",
+  pressure: "Pa",
   sigma: "Pa",
+  sigma_edh: "Pa",
   sigma_rot: "Pa",
   torque: "T",
   u: "m",
@@ -552,8 +565,11 @@ const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
   eden_total: "Total energy density",
   eps: "Strain tensor ε",
   m: "Magnetization m",
+  omega_lat_dot: "Lattice angular velocity Ω_lat",
   omega_rot: "Lattice rotation ω_rot",
+  pressure: "Hydrostatic pressure p",
   sigma: "Cauchy stress tensor σ",
+  sigma_edh: "Einstein-de Haas stress σ_EdH",
   sigma_rot: "Magnetorotational stress σ_rot",
   u: "Displacement u",
   u_dot: "Mechanical velocity u_dot",

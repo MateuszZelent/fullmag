@@ -82,6 +82,37 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+const NATIVE_MODAL_COMPLETENESS_BEST_EFFORT: i32 = 0;
+const NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT: i32 = 1;
+
+/// Select the completeness policy for the production modal-window adapter.
+///
+/// The shared-domain sparse CPU Floquet operator validates each returned
+/// candidate and its residual, but does not produce an independent count
+/// certificate for the requested interval. Its best-effort policy therefore
+/// permits a residual-validated result without claiming that the returned
+/// modes exhaust the interval. Keep certified-count behavior for Gamma/K0,
+/// GPU, non-shared-domain, nearest-target, and other operator shapes.
+pub(super) fn native_modal_window_completeness_policy(
+    plan: &FemEigenPlanIR,
+    execution_target: native_fem::NativeModalExecutionTarget,
+    shared_domain_operator: bool,
+) -> i32 {
+    let bounded_cpu_sparse_floquet_window = shared_domain_operator
+        && execution_target == native_fem::NativeModalExecutionTarget::ProductionCpu
+        && plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && matches!(
+            &plan.target,
+            fullmag_ir::EigenTargetIR::FrequencyWindow { .. }
+        )
+        && native_cpu_modal_window_has_floquet_dynamic_demag_path(plan);
+    if bounded_cpu_sparse_floquet_window {
+        NATIVE_MODAL_COMPLETENESS_BEST_EFFORT
+    } else {
+        NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT
+    }
+}
+
 fn physical_potential_artifacts_for_path_selector<F>(
     topology: &MeshTopology,
     potential_payloads: &[(&[Complex64], &[Complex64])],
@@ -1013,7 +1044,11 @@ pub(super) fn execute_native_modal_window(
         // runner; its optional native diagnostic writer is reserved for the
         // explicit artifact-action contracts below.
         write_partial_artifacts: false,
-        completeness_policy: 1,
+        completeness_policy: native_modal_window_completeness_policy(
+            plan,
+            execution_target,
+            shared_domain_problem.is_some(),
+        ),
         eigensolver_family: 1,
         spectral_transform_kind: 1,
         execution_target,

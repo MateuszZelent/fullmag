@@ -838,6 +838,30 @@ void ModalKrylovTuningPreservesDefaultsAndK0IgnoresAliases()
         "ignored K0 aliases changed defaults");
 }
 
+void ModalKrylovTuningSelectsFgmresOnlyForImplicitAugmentedShift()
+{
+    check(
+        std::strcmp(
+            fd::select_shifted_ksp_type_for_augmented_shift("gmres", false, true),
+            "fgmres") == 0,
+        "implicit augmented-shift owner selects FGMRES");
+    check(
+        std::strcmp(
+            fd::select_shifted_ksp_type_for_augmented_shift("gmres", true, true),
+            "gmres") == 0,
+        "explicit GMRES override remains available for diagnostics");
+    check(
+        std::strcmp(
+            fd::select_shifted_ksp_type_for_augmented_shift("fgmres", true, true),
+            "fgmres") == 0,
+        "explicit FGMRES override remains available for diagnostics");
+    check(
+        std::strcmp(
+            fd::select_shifted_ksp_type_for_augmented_shift("gmres", false, false),
+            "gmres") == 0,
+        "magnetic-only fallback preserves default GMRES");
+}
+
 void ModalKrylovTuningAcceptsLegacyAliasesOnlyWhenEnabled()
 {
     const fd::ModalKrylovTuning defaults = default_modal_krylov_tuning();
@@ -1017,6 +1041,7 @@ void ModalKrylovTuningRejectsMalformedValuesAndInvalidDefaults()
 int main()
 {
     ModalKrylovTuningPreservesDefaultsAndK0IgnoresAliases();
+    ModalKrylovTuningSelectsFgmresOnlyForImplicitAugmentedShift();
     ModalKrylovTuningAcceptsLegacyAliasesOnlyWhenEnabled();
     ModalKrylovTuningAcceptsCommonOverridesAndMatchingAliases();
     ModalKrylovTuningRejectsConflictingAliases();

@@ -23,6 +23,42 @@
 
 namespace fullmag::fem::frequency_domain {
 
+namespace detail {
+
+bool native_floquet_best_effort_budget_partials_are_publishable(
+    bool native_floquet_sparse,
+    int completeness_policy,
+    int requested_mode_count,
+    std::size_t unique_accepted_mode_count_before_cap,
+    bool has_hard_failure_or_cancellation,
+    std::size_t partial_count,
+    const char *const *partial_reasons,
+    const std::uint8_t *partial_has_global_window_certified_mode) noexcept
+{
+    if (!native_floquet_sparse || completeness_policy != 0 ||
+        requested_mode_count <= 0 ||
+        unique_accepted_mode_count_before_cap <
+            static_cast<std::size_t>(requested_mode_count) ||
+        has_hard_failure_or_cancellation || partial_count == 0u ||
+        partial_reasons == nullptr ||
+        partial_has_global_window_certified_mode == nullptr) {
+        return false;
+    }
+
+    constexpr const char *kOuterIterationBudgetExhausted =
+        "floquet_nev_refill_outer_iteration_budget_exhausted";
+    for (std::size_t index = 0u; index < partial_count; ++index) {
+        if (partial_reasons[index] == nullptr ||
+            std::strcmp(partial_reasons[index], kOuterIterationBudgetExhausted) != 0 ||
+            partial_has_global_window_certified_mode[index] == 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
 namespace {
 
 constexpr double kWindowDedupFrequencyRelativeTolerance = 1.0e-8;
@@ -5073,10 +5109,54 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
     const bool best_effort_dimension_limited_partial_with_modes =
         generic_best_effort_dimension_limited_partial_with_modes ||
         native_floquet_best_effort_dimension_limited_partial_with_modes;
+
+    // The global best_effort mode pool is already tangent-mass deduplicated and
+    // capped above. Preserve it after an EPS outer-iteration limit only when
+    // every partial shift contributes a fully certified mode inside the global
+    // requested interval and the unique pool meets the public count. Guard-only
+    // modes, an empty partial shift, any other partial reason, hard errors, and
+    // certified_count all remain fail-closed.
+    std::vector<const char *> partial_reasons;
+    std::vector<std::uint8_t> partial_has_global_window_certified_mode;
+    for (const DenseSubwindowSolve &solve : subwindow_solves) {
+        if (solve.result.status == nullptr ||
+            std::strcmp(solve.result.status, "partial") != 0) {
+            continue;
+        }
+        partial_reasons.push_back(solve.result.unsupported_reason);
+        const bool has_global_window_certified_mode = std::any_of(
+            solve.result.accepted_modes.begin(),
+            solve.result.accepted_modes.end(),
+            [&request](const SLEPcModalAcceptedMode &mode) {
+                return std::isfinite(mode.frequency_hz) &&
+                    mode.frequency_hz >= request.frequency_min_hz &&
+                    mode.frequency_hz <= request.frequency_max_hz &&
+                    std::isfinite(mode.relative_residual) &&
+                    mode.relative_residual >= 0.0 &&
+                    mode.relative_residual <= request.residual_tolerance &&
+                    mode.floquet_descriptor_certified &&
+                    mode.floquet_seam_frame_certified &&
+                    mode.floquet_gauge_policy_satisfied;
+            });
+        partial_has_global_window_certified_mode.push_back(
+            has_global_window_certified_mode ? 1u : 0u);
+    }
+    const bool best_effort_outer_budget_partials_with_modes =
+        detail::native_floquet_best_effort_budget_partials_are_publishable(
+            native_floquet_sparse,
+            request.completeness_policy,
+            request.requested_mode_count,
+            accepted_mode_count_before_cap,
+            subwindow_hard_failure || cancellation_interrupted,
+            partial_reasons.size(),
+            partial_reasons.data(),
+            partial_has_global_window_certified_mode.data());
+
     const bool refill_incomplete =
         (native_floquet_sparse && native_floquet_refill_partial ||
          !native_floquet_sparse && generic_slepc_refill_partial) &&
-        !best_effort_dimension_limited_partial_with_modes;
+        !best_effort_dimension_limited_partial_with_modes &&
+        !best_effort_outer_budget_partials_with_modes;
     result.status = cancellation_interrupted
         ? FrequencyDomainStatus::interrupted
         : (refill_incomplete || native_floquet_certified_count_unavailable)

@@ -15,6 +15,18 @@ struct ModalKrylovTuning {
     const char *shifted_ksp_type;
 };
 
+// Match the exact augmented-shift owner to FGMRES unless the caller chose a
+// KSP type explicitly; ordinary magnetic-only fallback keeps its default.
+inline constexpr const char *select_shifted_ksp_type_for_augmented_shift(
+    const char *requested_type,
+    bool type_override_explicit,
+    bool augmented_shift_active) noexcept
+{
+    return augmented_shift_active && !type_override_explicit
+        ? "fgmres"
+        : requested_type;
+}
+
 struct ModalKrylovTuningValues {
     const char *eps_prefilter_abs;
     const char *shifted_ksp_rtol;

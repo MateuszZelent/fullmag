@@ -9,21 +9,45 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
-import { RotateCcw } from "lucide-react";
+import { Box, Camera, Download, RotateCcw } from "lucide-react";
 
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import {
+  Plot3DExportDialog,
+  type Plot3DExportDialogModel3DConfig,
+  type Plot3DExportDialogPngConfig,
+} from "@/shared/export-3d/Plot3DExportDialog";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/shared/ui/ContextMenu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/shared/ui/DropdownMenu";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
 import {
+  defaultDispersionCoordinateMode,
+  exportDispersion3DModelFile,
+  exportDispersion3DPngFile,
+  renderDispersion3DToContext,
+  summarizeDispersion3DMesh,
+  type Dispersion3DCoordinateMode,
+} from "../dispersionExport";
+import {
   buildDispersion3DScene,
   formatScientificNumber,
   handleDispersionPointPick,
-  projectNormalized3D,
-  scientificSurfaceHsl,
   type DispersionUiRegime,
   type ResolvedDispersionBundle,
 } from "../dispersionModel";
@@ -39,13 +63,18 @@ const REGIME_OPTIONS: readonly { label: string; value: DispersionUiRegime }[] = 
   { label: "OOP FVMSW", value: "oop_fvmsw" },
 ];
 
+const DISPERSION_3D_COORD_OPTIONS: readonly { readonly value: Dispersion3DCoordinateMode; readonly label: string }[] = [
+  { value: "normalized", label: "Display proportions (normalized plot box)" },
+  { value: "physical", label: "Physical units (k_z, k_y in rad/µm · f in GHz)" },
+];
+
 /**
  * Rotatable Z-sorted Canvas2D 3D dispersion surface f(k_z, k_y):
  * - 0 WebGL contexts, flat Canvas2D rendering using resolved theme tokens only
  * - Projected base IFCs, dashed ROI box, draggable f_0 slicing plane
  * - 3 regimes (Dipolar DE/BV | Exchange Wide | OOP FVMSW), PSSW n=1 subband toggle
  * - 3D slab & H_0 field gizmo inset
- * - Decision 2B explicit ANALYTIC MODEL badge & toggle + Review Focus #4 click handling
+ * - Dual-mode export: 2D PNG (1×/2×/4×, viewport/transparent) & 3D model (GLB/glTF/VTU/VTU.zip)
  */
 export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -74,9 +103,13 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
   const elevationDeg = useDispersionSelector((s) => s.elevationDeg);
   const zoom = useDispersionSelector((s) => s.zoom);
   const selectedPoint = useDispersionSelector((s) => s.selectedPoint);
-  const thetaHDeg = useDispersionSelector((s) => s.material.theta_H_deg);
+  const material = useDispersionSelector((s) => s.material);
+  const thetaHDeg = material.theta_H_deg;
+  const exportDialog = useDispersionSelector((s) => s.exportDialog);
 
   const f0GHz = bundle.defaultF0GHz;
+  const exportDialogOpen = exportDialog?.target === "3d";
+  const exportDialogMode = exportDialog?.target === "3d" ? exportDialog.mode : "png";
 
   useEffect(() => {
     const host = hostRef.current;
@@ -92,16 +125,21 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     return () => observer.disconnect();
   }, []);
 
+  const camera = useMemo(
+    () => ({ azimuthDeg, elevationDeg, zoom }),
+    [azimuthDeg, elevationDeg, zoom],
+  );
+
   const scene = useMemo(
     () =>
       buildDispersion3DScene(
         bundle,
         size.w,
         size.h,
-        { azimuthDeg, elevationDeg, zoom },
+        camera,
         { showPssw, showBaseIfcs, f0GHz, selectedPoint },
       ),
-    [azimuthDeg, bundle, elevationDeg, f0GHz, selectedPoint, showBaseIfcs, showPssw, size.h, size.w, zoom],
+    [bundle, camera, f0GHz, selectedPoint, showBaseIfcs, showPssw, size.h, size.w],
   );
 
   useEffect(() => {
@@ -116,204 +154,102 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const palette = resolveScientificChartPalette(canvas);
-    const accentMauve = palette.series[4] ?? palette.accent;
-    const tealTone = palette.series[1] ?? palette.live;
-    const peachTone = palette.series[3] ?? palette.warning;
+    renderDispersion3DToContext(ctx, bundle, scene, size.w, size.h, palette, {
+      background: "view",
+      showBaseIfcs,
+      includeAnnotations: true,
+      includeGizmo: true,
+      camera,
+      thetaHDeg,
+    });
+  }, [bundle, camera, scene, showBaseIfcs, size.h, size.w, thetaHDeg]);
 
-    // Flat Catppuccin panel background (zero glow/shadow)
-    ctx.fillStyle = palette.panelBackground;
-    ctx.fillRect(0, 0, size.w, size.h);
+  const meshSummary = useMemo(
+    () =>
+      summarizeDispersion3DMesh(bundle, {
+        includeSecondaryBranch: showPssw,
+        includeF0Plane: true,
+        material,
+      }),
+    [bundle, material, showPssw],
+  );
 
-    if (!bundle.analyticVisible && bundle.isAnalyticModel) {
-      ctx.fillStyle = palette.textMuted;
-      ctx.font = `12px ${palette.fontFamily}`;
-      ctx.textAlign = "center";
-      ctx.fillText(
-        "ANALYTIC MODEL overlay hidden — toggle visibility or load a 2D dispersion dataset",
-        size.w * 0.5,
-        size.h * 0.5,
-      );
-      return;
-    }
+  const pngExportConfig = useMemo<Plot3DExportDialogPngConfig>(
+    () => ({
+      annotationsLabel: "Include axes, f₀ plane & frequency colorbar",
+      orientationGizmoLabel: "Include H₀ slab gizmo",
+      onExportPng: async (pngOptions) => {
+        await exportDispersion3DPngFile({
+          bundle,
+          cssWidth: size.w,
+          cssHeight: size.h,
+          camera,
+          showPssw,
+          showBaseIfcs,
+          f0GHz,
+          selectedPoint,
+          thetaHDeg,
+          themeAnchor: canvasRef.current,
+          pngOptions,
+        });
+      },
+    }),
+    [bundle, camera, f0GHz, selectedPoint, showBaseIfcs, showPssw, size.h, size.w, thetaHDeg],
+  );
 
-    // 1. Base plane box & projected base IFCs
-    ctx.save();
-    ctx.strokeStyle = palette.borderSubtle;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.kzEnd.x, scene.axes.kzEnd.y);
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.kyEnd.x, scene.axes.kyEnd.y);
-    ctx.moveTo(scene.axes.origin.x, scene.axes.origin.y);
-    ctx.lineTo(scene.axes.fEnd.x, scene.axes.fEnd.y);
-    ctx.stroke();
-
-    if (showBaseIfcs) {
-      for (const seg of scene.baseIfcSegments) {
-        ctx.beginPath();
-        ctx.strokeStyle = seg.isActiveF0 ? accentMauve : palette.borderControl;
-        ctx.globalAlpha = seg.isActiveF0 ? 0.92 : 0.42;
-        ctx.lineWidth = seg.isActiveF0 ? 1.8 : 0.9;
-        ctx.moveTo(seg.a.x, seg.a.y);
-        ctx.lineTo(seg.b.x, seg.b.y);
-        ctx.stroke();
-      }
-      ctx.globalAlpha = 1;
-    }
-
-    // 2. Dashed ROI box on base plane
-    if (scene.roiBoxCorners.length === 4) {
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = tealTone;
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      ctx.moveTo(scene.roiBoxCorners[0]!.x, scene.roiBoxCorners[0]!.y);
-      for (let i = 1; i < 4; i++) {
-        ctx.lineTo(scene.roiBoxCorners[i]!.x, scene.roiBoxCorners[i]!.y);
-      }
-      ctx.closePath();
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // 3. Back-to-front Z-sorted surface quads (fundamental + optional PSSW n=1)
-    for (const quad of scene.quads) {
-      const [p0, p1, p2, p3] = quad.pts;
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.lineTo(p1.x, p1.y);
-      ctx.lineTo(p2.x, p2.y);
-      ctx.lineTo(p3.x, p3.y);
-      ctx.closePath();
-      ctx.fillStyle = scientificSurfaceHsl(
-        quad.normFreq,
-        quad.isPssw ? 0.36 : 0.86,
-        palette.theme,
-      );
-      ctx.fill();
-      ctx.strokeStyle = palette.borderSubtle;
-      ctx.globalAlpha = quad.isPssw ? 0.25 : 0.22;
-      ctx.lineWidth = 0.5;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-
-    // 4. Draggable f_0 horizontal slicing plane + highlighted iso-frequency contour on surface
-    if (scene.f0PlaneCorners.length === 4) {
-      ctx.beginPath();
-      ctx.moveTo(scene.f0PlaneCorners[0]!.x, scene.f0PlaneCorners[0]!.y);
-      for (let i = 1; i < 4; i++) {
-        ctx.lineTo(scene.f0PlaneCorners[i]!.x, scene.f0PlaneCorners[i]!.y);
-      }
-      ctx.closePath();
-      ctx.fillStyle = accentMauve;
-      ctx.globalAlpha = 0.1;
-      ctx.fill();
-      ctx.globalAlpha = 0.65;
-      ctx.strokeStyle = accentMauve;
-      ctx.setLineDash([5, 3]);
-      ctx.lineWidth = 1.1;
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
-    }
-
-    ctx.strokeStyle = accentMauve;
-    ctx.lineWidth = 2.0;
-    for (const seg of scene.f0SurfaceContour) {
-      ctx.beginPath();
-      ctx.moveTo(seg.a.x, seg.a.y);
-      ctx.lineTo(seg.b.x, seg.b.y);
-      ctx.stroke();
-    }
-
-    // 5. Projected 1D simulated dispersion points onto surface
-    if (scene.overlaid1DPoints.length > 0) {
-      ctx.fillStyle = peachTone;
-      ctx.strokeStyle = palette.background;
-      ctx.lineWidth = 1;
-      for (const item of scene.overlaid1DPoints) {
-        ctx.beginPath();
-        ctx.arc(item.pt.x, item.pt.y, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-    }
-
-    // 6. Selected k* marker
-    if (scene.selectedMarker) {
-      ctx.beginPath();
-      ctx.arc(scene.selectedMarker.x, scene.selectedMarker.y, 5.2, 0, Math.PI * 2);
-      ctx.fillStyle = palette.warning;
-      ctx.fill();
-      ctx.strokeStyle = palette.background;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-    }
-
-    // 7. Axis labels (STIX Two Text italic symbols)
-    ctx.fillStyle = palette.textSecondary;
-    ctx.font = `italic 12px ${palette.symbolFontFamily}`;
-    ctx.textAlign = "left";
-    ctx.fillText("k_z (BV)", scene.axes.kzEnd.x + 4, scene.axes.kzEnd.y + 4);
-    ctx.fillText("k_y (DE)", scene.axes.kyEnd.x + 4, scene.axes.kyEnd.y + 4);
-    ctx.fillText("f (GHz)", scene.axes.fEnd.x - 10, scene.axes.fEnd.y - 6);
-
-    // 8. 3D Slab & H_0 Field Gizmo Inset (top-right corner, pure Canvas2D)
-    const gizmoSize = 68;
-    const gx = size.w - gizmoSize - 10;
-    const gy = 10;
-    ctx.fillStyle = palette.background;
-    ctx.globalAlpha = 0.85;
-    ctx.fillRect(gx, gy, gizmoSize, gizmoSize);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = palette.borderControl;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(gx, gy, gizmoSize, gizmoSize);
-
-    const gizmoCam = { azimuthDeg, elevationDeg, zoom: 0.92 };
-    const gp = (x: number, y: number, z: number) => {
-      const p = projectNormalized3D(x, y, z, gizmoSize, gizmoSize, gizmoCam);
-      return { x: gx + p.x, y: gy + p.y };
-    };
-    // Thin ferromagnetic slab outline
-    const slabTop = [
-      gp(-0.85, -0.55, 0.12),
-      gp(0.85, -0.55, 0.12),
-      gp(0.85, 0.55, 0.12),
-      gp(-0.85, 0.55, 0.12),
-    ];
-    ctx.beginPath();
-    ctx.moveTo(slabTop[0]!.x, slabTop[0]!.y);
-    for (let i = 1; i < 4; i++) ctx.lineTo(slabTop[i]!.x, slabTop[i]!.y);
-    ctx.closePath();
-    ctx.fillStyle = palette.accent;
-    ctx.globalAlpha = 0.24;
-    ctx.fill();
-    ctx.globalAlpha = 0.85;
-    ctx.strokeStyle = palette.accent;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    // H_0 bias field vector (tilted by theta_H_deg)
-    const thetaRad = (thetaHDeg * Math.PI) / 180;
-    const hStart = gp(0, 0, 0.12);
-    const hEnd = gp(0.9 * Math.cos(thetaRad), 0, 0.12 + 0.9 * Math.sin(thetaRad));
-    ctx.beginPath();
-    ctx.strokeStyle = palette.danger;
-    ctx.lineWidth = 1.8;
-    ctx.moveTo(hStart.x, hStart.y);
-    ctx.lineTo(hEnd.x, hEnd.y);
-    ctx.stroke();
-    ctx.fillStyle = palette.danger;
-    ctx.font = `italic 10px ${palette.symbolFontFamily}`;
-    ctx.fillText("H₀", hEnd.x + 2, hEnd.y - 2);
-    ctx.restore();
-  }, [azimuthDeg, bundle, elevationDeg, scene, showBaseIfcs, size.h, size.w, thetaHDeg]);
+  const model3DExportConfig = useMemo<Plot3DExportDialogModel3DConfig>(
+    () => ({
+      summaryBadges: [
+        { label: bundle.provenanceBadge, accent: !bundle.isAnalyticModel },
+        { label: bundle.modelMeta.name },
+        { label: "frequency_ghz [GHz]" },
+      ],
+      summaryMeta: meshSummary.summaryMeta,
+      coordinateModeOptions: DISPERSION_3D_COORD_OPTIONS,
+      defaultCoordinateMode: defaultDispersionCoordinateMode,
+      toggles: [
+        {
+          id: "secondaryBranch",
+          label: `Include ${bundle.secondaryBranchLabel} surface`,
+          defaultChecked: showPssw && meshSummary.hasSecondaryBranch,
+          disabled: !meshSummary.hasSecondaryBranch,
+          description: meshSummary.hasSecondaryBranch
+            ? `Export the secondary ${bundle.secondaryBranchLabel} dispersion branch alongside the primary surface.`
+            : "Secondary branch is unavailable for the active dispersion model.",
+        },
+        {
+          id: "f0Plane",
+          label: `Include f₀ slicing plane (${formatScientificNumber(f0GHz, 2, "GHz")})`,
+          defaultChecked: true,
+          description: "Add a translucent horizontal reference plane at the active iso-frequency f₀.",
+        },
+        {
+          id: "wireframe",
+          label: "Include surface mesh wireframe",
+          defaultChecked: false,
+          description: "Overlay mesh edges on the exported 3D surface.",
+        },
+      ],
+      onExport3D: async (req) => {
+        await exportDispersion3DModelFile(bundle, {
+          format: req.format,
+          filename: req.filename,
+          coordinateMode:
+            req.coordinateMode === "physical" ? "physical" : "normalized",
+          includeSecondaryBranch: Boolean(req.toggles.secondaryBranch),
+          includeF0Plane: Boolean(req.toggles.f0Plane),
+          includeWireframe: Boolean(req.toggles.wireframe),
+          f0GHz,
+          material,
+          signal: req.signal,
+        });
+      },
+    }),
+    [bundle, f0GHz, material, meshSummary, showPssw],
+  );
 
   const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
       active: true,
@@ -340,12 +276,23 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     }
   };
 
+  const onPointerCancel = (event: PointerEvent<HTMLCanvasElement>) => {
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const onPointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current.active) return;
     const wasMoved = dragRef.current.moved;
     dragRef.current.active = false;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
     if (wasMoved) return;
 
-    // Pick closest projected surface quad to pointer coordinates
     const rect = event.currentTarget.getBoundingClientRect();
     const px = event.clientX - rect.left;
     const py = event.clientY - rect.top;
@@ -407,6 +354,34 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             />
             <span style={{ whiteSpace: "nowrap" }}>{bundle.secondaryBranchLabel}</span>
           </label>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                aria-label="Export 3D dispersion plot"
+                size="sm"
+                title="Export PNG or 3D model (GLB, glTF, VTK)"
+                variant="ghost"
+              >
+                <Download aria-hidden="true" size={13} />
+                <span>Export</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuLabel>Export 3D plot</DropdownMenuLabel>
+              <DropdownMenuItem
+                onSelect={() => dispersionModuleStore.openExportDialog("3d", "png")}
+              >
+                <Camera aria-hidden="true" size={13} />
+                Export PNG (2D)…
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => dispersionModuleStore.openExportDialog("3d", "3d")}
+              >
+                <Box aria-hidden="true" size={13} />
+                Export 3D model (GLB, glTF, VTK)…
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button
             size="sm"
             variant="ghost"
@@ -420,64 +395,80 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
         </div>
       </header>
 
-      <div
-        ref={hostRef}
-        style={{ position: "relative", minHeight: 280, flex: "1 1 auto", minInlineSize: 0 }}
-      >
-        <canvas
-          ref={canvasRef}
-          tabIndex={0}
-          role="application"
-          aria-roledescription="interactive 3D dispersion surface"
-          style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onKeyDown={(event: KeyboardEvent<HTMLCanvasElement>) => {
-            const state = dispersionModuleStore.get();
-            const stepAz = event.shiftKey ? 20 : 8;
-            const stepEl = event.shiftKey ? 12 : 6;
-            if (event.key === "ArrowLeft") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg - stepAz });
-            } else if (event.key === "ArrowRight") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg + stepAz });
-            } else if (event.key === "ArrowUp") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({
-                elevationDeg: Math.min(85, state.elevationDeg + stepEl),
-              });
-            } else if (event.key === "ArrowDown") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({
-                elevationDeg: Math.max(5, state.elevationDeg - stepEl),
-              });
-            } else if (event.key === "+" || event.key === "=") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({
-                zoom: Math.min(2.5, state.zoom * 1.12),
-              });
-            } else if (event.key === "-" || event.key === "_") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({
-                zoom: Math.max(0.5, state.zoom / 1.12),
-              });
-            } else if (event.key === "Home" || event.key === "0") {
-              event.preventDefault();
-              dispersionModuleStore.patchState({ azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 });
-            } else if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              const picked = handleDispersionPointPick(0, 0, bundle, analysisContextStore);
-              dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              dispersionModuleStore.setSelectedPoint(null);
-            }
-          }}
-          aria-label="Interactive 3D dispersion surface canvas (use Arrow keys to orbit, +/- to zoom, Enter to pick k=0, Home to reset)"
-        />
-      </div>
+      <ContextMenu modal={false}>
+        <ContextMenuTrigger asChild>
+          <div
+            ref={hostRef}
+            style={{ position: "relative", minHeight: 280, flex: "1 1 auto", minInlineSize: 0 }}
+          >
+            <canvas
+              ref={canvasRef}
+              tabIndex={0}
+              role="application"
+              aria-roledescription="interactive 3D dispersion surface"
+              style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerCancel}
+              onLostPointerCapture={onPointerCancel}
+              onKeyDown={(event: KeyboardEvent<HTMLCanvasElement>) => {
+                const state = dispersionModuleStore.get();
+                const stepAz = event.shiftKey ? 20 : 8;
+                const stepEl = event.shiftKey ? 12 : 6;
+                if (event.key === "ArrowLeft") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg - stepAz });
+                } else if (event.key === "ArrowRight") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg + stepAz });
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({
+                    elevationDeg: Math.min(85, state.elevationDeg + stepEl),
+                  });
+                } else if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({
+                    elevationDeg: Math.max(5, state.elevationDeg - stepEl),
+                  });
+                } else if (event.key === "+" || event.key === "=") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({
+                    zoom: Math.min(2.5, state.zoom * 1.12),
+                  });
+                } else if (event.key === "-" || event.key === "_") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({
+                    zoom: Math.max(0.5, state.zoom / 1.12),
+                  });
+                } else if (event.key === "Home" || event.key === "0") {
+                  event.preventDefault();
+                  dispersionModuleStore.patchState({ azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 });
+                } else if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  const picked = handleDispersionPointPick(0, 0, bundle, analysisContextStore);
+                  dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  dispersionModuleStore.setSelectedPoint(null);
+                }
+              }}
+              aria-label="Interactive 3D dispersion surface canvas (use Arrow keys to orbit, +/- to zoom, Enter to pick k=0, Home to reset)"
+            />
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => dispersionModuleStore.openExportDialog("3d", "png")}>
+            <Camera aria-hidden="true" size={14} />
+            Export PNG (2D)…
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={() => dispersionModuleStore.openExportDialog("3d", "3d")}>
+            <Box aria-hidden="true" size={14} />
+            Export 3D model…
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
 
       <footer
         className="fm-analysis-plots__physical-context"
@@ -537,6 +528,21 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
           )}
         </div>
       </footer>
+
+      {exportDialogOpen ? (
+        <Plot3DExportDialog
+          description={`3D Dispersion f(k_z, k_y) · ${bundle.provenanceBadge}`}
+          initialMode={exportDialogMode}
+          model3DConfig={model3DExportConfig}
+          onOpenChange={(open) => {
+            if (!open) dispersionModuleStore.closeExportDialog();
+          }}
+          open
+          pngConfig={pngExportConfig}
+          suggestedFilenameStem={meshSummary.suggestedFilenameStem}
+          title="Export 3D Dispersion"
+        />
+      ) : null}
     </section>
   );
 }

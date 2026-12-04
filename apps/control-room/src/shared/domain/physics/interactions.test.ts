@@ -252,7 +252,10 @@ describe("physics interaction catalog", () => {
             b2: 6.96e5,
           },
           include_lattice_rotation: true,
+          include_shape_rotation: false,
+          include_barnett_gyromagnetic: false,
           anisotropy_reference: "stress_free",
+          shape_normal: [0, 0, 1],
         },
         present: true,
       },
@@ -641,6 +644,7 @@ describe("physics interaction catalog", () => {
       include_shape_rotation: true,
       include_barnett_gyromagnetic: false,
       anisotropy_reference: "clamped",
+      shape_normal: [0, 0, 1],
     };
     const isoMelDraft = draftFromObjectInteractionResource("magnetoelastic", isoMelParams, true, true);
     expect(isoMelDraft.values.lambda_s).toBe("-0.000034");
@@ -658,7 +662,10 @@ describe("physics interaction catalog", () => {
         b4_pa: 29.4e6,
       },
       include_lattice_rotation: true,
+      include_shape_rotation: false,
+      include_barnett_gyromagnetic: false,
       anisotropy_reference: "stress_free",
+      shape_normal: [0, 0, 1],
     };
     const hexMelDraft = draftFromObjectInteractionResource("magnetoelastic", hexMelParams, true, true);
     expect(buildObjectInteractionPatchFromDraft(hexMelDraft)).toEqual({

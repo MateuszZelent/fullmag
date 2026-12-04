@@ -39,6 +39,7 @@ import type {
 import {
   asRecord,
   computeEffectiveC11Pa,
+  computeEffectivePoissonRatioForDraft,
   computeLongitudinalWaveSpeedMetersPerSec,
   draftToMaterialMechanicalDamping,
   draftToStiffness6x6,
@@ -54,6 +55,7 @@ import {
   validateDraftBornStability,
   validateDraftCrystalOrientation,
   validateDraftMechanicalDamping,
+  validateDraftShapeNormal,
   youngsAndPoissonFromLame,
 } from "./materialMechanicsHelpers";
 import {
@@ -72,6 +74,7 @@ export {
   buildConstitutiveMergePatch,
   type BuiltInReferenceMaterial,
   computeEffectiveC11Pa,
+  computeEffectivePoissonRatioForDraft,
   computeLongitudinalWaveSpeedMetersPerSec,
   draftToMaterialMechanicalDamping,
   draftToStiffness6x6,
@@ -85,6 +88,7 @@ export {
   validateDraftBornStability,
   validateDraftCrystalOrientation,
   validateDraftMechanicalDamping,
+  validateDraftShapeNormal,
 };
 
 /* ── Pure Magnetic Physics & Validation Helpers (Exported for Unit Tests) ── */
@@ -663,9 +667,30 @@ export function buildBaselineMaterialDraft(
   const includeLatticeRotation =
     typeof canonicalMelModule?.include_lattice_rotation === "boolean"
       ? canonicalMelModule.include_lattice_rotation
-      : typeof props.include_lattice_rotation === "boolean"
-        ? props.include_lattice_rotation
-        : true;
+      : typeof stackMagneto?.params.include_lattice_rotation === "boolean"
+        ? stackMagneto.params.include_lattice_rotation
+        : typeof props.include_lattice_rotation === "boolean"
+          ? props.include_lattice_rotation
+          : true;
+
+  const includeBarnettGyromagnetic =
+    typeof canonicalMelModule?.include_barnett_gyromagnetic === "boolean"
+      ? canonicalMelModule.include_barnett_gyromagnetic
+      : typeof stackMagneto?.params.include_barnett_gyromagnetic === "boolean"
+        ? stackMagneto.params.include_barnett_gyromagnetic
+        : false;
+
+  const includeShapeRotation =
+    typeof canonicalMelModule?.include_shape_rotation === "boolean"
+      ? canonicalMelModule.include_shape_rotation
+      : typeof stackMagneto?.params.include_shape_rotation === "boolean"
+        ? stackMagneto.params.include_shape_rotation
+        : false;
+
+  const shapeNormal = readVec3(
+    canonicalMelModule?.shape_normal ?? stackMagneto?.params.shape_normal,
+    [0, 0, 1],
+  );
 
   const materialClass: MaterialClass = isElasticSolidBody
     ? "elastic_solid"
@@ -766,6 +791,9 @@ export function buildBaselineMaterialDraft(
     b4,
     anisotropyReference,
     includeLatticeRotation,
+    includeBarnettGyromagnetic,
+    includeShapeRotation,
+    shapeNormal,
     activateRequiredPhysics: false,
   };
 }

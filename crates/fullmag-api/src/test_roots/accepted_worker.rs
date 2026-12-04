@@ -6,6 +6,10 @@ mod accepted_fem_gpu_state;
 mod accepted_fem_study_worker;
 #[path = "../accepted_fem_frequency_response_worker.rs"]
 mod accepted_fem_frequency_response_worker;
+#[path = "../accepted_fem_modal_worker.rs"]
+mod accepted_fem_modal_worker;
+#[path = "../accepted_relax_equilibrium.rs"]
+mod accepted_relax_equilibrium;
 #[path = "../accepted_antenna_inspection_worker.rs"]
 mod accepted_antenna_inspection_worker;
 #[path = "../accepted_field_binary.rs"]

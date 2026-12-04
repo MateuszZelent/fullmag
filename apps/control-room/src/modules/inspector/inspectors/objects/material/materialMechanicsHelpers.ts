@@ -10,9 +10,11 @@ import {
   analyzeCrystalRotationSo3,
   assembleVoigt6x6FromProperties,
   canonicalDampingProperties,
+  computeEffectiveVoigtPoissonRatio,
   normalizeElasticSymmetry as normalizeCatalogElasticSymmetry,
   validateElasticBornStability,
   validateMaterialMechanicalDamping,
+  validateShapeNormal,
 } from "@/shared/domain/material/materialLibrary";
 
 import type { UnifiedObjectMaterialDraft } from "./materialDraftTypes";
@@ -158,6 +160,23 @@ export function validateDraftCrystalOrientation(
   if (draft.crystalRotationSo3 == null) return null;
   const analysis = analyzeCrystalRotationSo3(draft.crystalRotationSo3);
   return analysis.valid ? null : analysis.error ?? "Invalid crystal_rotation_so3 matrix.";
+}
+
+export function computeEffectivePoissonRatioForDraft(
+  draft: DraftElasticMathSlice,
+): number | null {
+  const stiffness = draftToStiffness6x6(draft);
+  return stiffness ? computeEffectiveVoigtPoissonRatio(stiffness) : null;
+}
+
+export function validateDraftShapeNormal(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    "isMagneticBody" | "magnetoelasticEnabled" | "includeShapeRotation" | "shapeNormal"
+  >,
+): string | null {
+  if (!draft.isMagneticBody || !draft.magnetoelasticEnabled) return null;
+  return validateShapeNormal(draft.shapeNormal, draft.includeShapeRotation);
 }
 
 export type DraftDampingSlice = Pick<UnifiedObjectMaterialDraft, "mechanicalDampingEta"> &
