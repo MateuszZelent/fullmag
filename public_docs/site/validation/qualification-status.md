@@ -82,13 +82,16 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 
 ### Magnetoelasticity and pure-phonon elastodynamics
 
-Re-qualified in **PR #631** (2026-12-03, build snapshot `sbb798cd7d959`) across `G1`–`G8`
-(91/91 individual checks), 4-rank MPI `G8` (`scripts/docker_dev_mpi.py --np 4`), and zero-magnet
-`elastic_only` (6/6 benchmark groups) in `FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with
-single-OpenMP `libgomp.so.1` linkage, including true-residual PCG restart on `quasistatic` solves
-and two-step device-resident iterative refinement in `GpuElasticCudssSolver`:
+Re-qualified in **PR #631** (2026-12-03, `G1`–`G8`), **PR #652** (2026-12-04, `G6` coupled FEM
+HBAR `FrequencyResponse`), and **v2.1 PR 2** (2026-12-04, build
+`0.1.0-dev.20261204.gfc0e4e97cd4a.dirty.s3de96f6f97f5+9834`,
+`source_snapshot_sha256 = 3de96f6f97f58a21255fd4af277fc12efbc619cbe87ed45c07815d6290577cb6`) across
+**11/11 canonical qualification gates (`G1`–`G11`, 166/166 checks)**, 4-rank MPI `G8`
+(`scripts/docker_dev_mpi.py --np 4`), and zero-magnet `elastic_only` (6/6 benchmark groups) in
+`FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with single-OpenMP `libgomp.so.1` linkage
+(3/3 binaries PASS, zero `libiomp5.so`, zero `not found`):
 
-| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Dec 2026 (PR #631) evidence |
+| Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Dec 2026 (v2.0 + v2.1) evidence |
 |---|---|---|---|---|---|
 | Mode 1 prescribed strain (`B1`, `B2`) | `validated` | `validated` | `validated` | `validated` | Exact `B1`/`B2` field, engineering-shear halving, and Mode 1 vs. Mode 2 hydrostatic offset (`2.27e-16`) verified in `G1` |
 | Bidirectional quasistatic & elastodynamics (`G1`–`G8`) | `validated` | `validated` | `validated` | `validated` | All 7 crystal symmetries, Bond $SO(3)$, hexagonal `B1..B4`, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping models, Flauger Ni/Al bilayer `< 8.51e-14` across all 4 lanes (PCG residual-replacement restart + 2-step `cuDSS` GPU refinement), `ABL` / `Lysmer–Kuhlemeyer` / `ADE-CFS-PML` ($R < 10^{-3}$), Langevin FDT (`< 3%`), CPU$\leftrightarrow$GPU parity `< 2.72e-16`, FDM$\leftrightarrow$FEM `3.69e-5` |
@@ -96,11 +99,17 @@ and two-step device-resident iterative refinement in `GpuElasticCudssSolver`:
 | Coupled HBAR `FrequencyResponse` (`G6`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | `validated` (`PARDISO`) | `validated` (`cuDSS`) | Active FMR-pumped YIG/GGG HBAR sweep reproduced Mason `f_peak = 1.1343 GHz` to `0.000%` across all 4 lanes: FDM (`34.7×` peak/off-resonance, CPU$\leftrightarrow$GPU `1.99e-12`, `NPIVOTS=0`) and conforming Tet4 FEM (`28.1×` peak/off-resonance, CPU$\leftrightarrow$GPU `3.40e-11`, `max_block_residual = 2.98e-13`, `NPIVOTS=0`). FEM GPU Sylvester-inertia check found 9/9 modes (`7.03e-15`, `NPIVOTS=0`) |
 | 4-rank MPI coupled FEM (`G8`) | `validated` (column halo) | `not_applicable` | `validated` (`ParMETIS` `ncon=3` + `MUMPS`) | `not_applicable` | `scripts/docker_dev_mpi.py --np 4` exact batch exit `0` with bit-identical terminal energy across 4 ranks (`final_E_total=-7.681120e-20 J`, deterministic 1-thread Gmsh); FDM halo `1.79e-16`, FEM MUMPS signed displacement `4.41e-14` (`np=4` $L_\infty$ `2.50e-14`) |
 | Pure-phonon `elastic_only` mode (`0` magnets) | `validated` | `validated` | `validated` | `validated` | Bulk LA/TA (`3.63e-14` FEM), Lamb (`0.004%`–`0.434%`), Rayleigh SAW (`0.013%` `YZ-LiNbO3`), Love (`0.022%`–`0.561%`), Sezawa (`0.026%`–`0.819%`); magnetic terms fail closed |
+| Barnett gyromagnetic & Einstein–de Haas (`G9`, `include_barnett_gyromagnetic=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G9` (20/20 PASS, 22 Zarr archives):** $\alpha=0$ lab-frame invariance `0.0` across all 4 lanes; Barnett ODE (`4.06e-14` FDM CPU, `1.72e-14` FDM GPU, `7.29e-10` FEM CPU/GPU; parity `1.67e-15` FDM / `2.99e-12` FEM); Einstein–de Haas $\mathbf{L}_{\mathrm{lat}}+\mathbf{S}_{\mathrm{spin}}$ conservation (`1.42e-6`–`1.57e-6`), rotational Gilbert power balance (`5.67e-6`), quasistatic null ($\le 2.88\times 10^{-16}$), `omega_lat_dot` & `sigma_edh` export; $(k,\omega)$ cross-susceptibility `2.64e-9` (FDM) / `8.61e-16` (FEM CPU) / `6.60e-16` (FEM GPU) + 1D-$z$ Floquet chiral dichroism (`2.57e-8`) |
+| Nanson surface-tilt shape rotation & chiral SAW (`G10`, `include_shape_rotation=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G10` (24/24 PASS, 26 Zarr archives):** central-FD variational adjoint `< 5.57e-10` ($\partial E/\partial\mathbf{m}$) & `< 6.56e-13` ($\partial E/\partial\mathbf{u}$) on canonical $\hat{\mathbf{z}}$ and oblique $(1,2,3)/\sqrt{14}$ normals across all 4 lanes (parity `4.29e-15`–`5.94e-15` FDM, `2.80e-13`–`3.46e-13` FEM); HBAR null ($\le 1.72\times 10^{-14}$), pure tilt ($\le 2.90\times 10^{-12}$), Goldstone energy ($\le 4.60\times 10^{-8}$) & spectral cancellation (`3.01e-5`, `23,328×` suppression); Xu *et al.* chiral SAW nonreciprocity `31.99–32.02 dB` (`rel_err = 2.57e-5` FDM, `1.58e-3` FEM; parity `2.85e-10` FDM / `1.04e-10` FEM) |
+| Near-incompressible mixed $u$–$p$ & Taylor–Hood `P2/P1` (`G11`, $\nu_{\mathrm{eff}} \ge 0.499$) | `validated` (AL-Uzawa / `PARDISO mtype=-2`) | `validated` (`cuDSS` sym. indef.) | `validated` (`P2/P1` `PARDISO mtype=-2` / `MUMPS`) | `validated` (`P2/P1` `cuDSS` sym. indef.) | **v2.1 `G11` (30/30 PASS, 32 Zarr archives, $\nu \in \{0.499, 0.4999, 0.49999\}$):** FEM `Tet10/P1` quadratic patch `u` `1.79e-14`–`1.82e-12`, `p` `5.19e-16`–`2.68e-12`, residual $\le 5.78\times 10^{-16}$, CPU$\leftrightarrow$GPU $\le 3.93\times 10^{-13}$; FDM staggered $u$–$p$ exact $\mathcal{O}(h^2)$ (`2.002` across all $\nu$), `p` $\le 2.61\times 10^{-12}$; 3D cantilever locking drift `0.0665%` (FDM) / `0.1015%` (FEM); coupled free cube at $\nu=0.4999$ (`4`-lane parity `2.18e-14`, $\|p\|_\infty/\lvert B_{\mathrm{iso}}\rvert \le 6.39\times 10^{-15}$) and lossless dynamics (`8.78e-15` FEM CPU / `1.25e-15` FEM GPU / `3.73e-7` FDM) |
 
-**Fail-closed v2.0 boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid` coupling,
-`include_shape_rotation=True`, `include_barnett_gyromagnetic=True`, incompressible Taylor–Hood
-elements ($\nu_{\mathrm{eff}} \ge 0.499$), piezoelectric Gauss-law PDE solves, and compliant
-Schoenberg interfaces fail closed at planning. See {doc}`../examples/magnetoelastic/index` for
+**Remaining fail-closed mechanics boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid`
+coupling, self-consistent piezoelectric Gauss-law PDE solves, compliant Schoenberg interfaces,
+finite-strain Green–Lagrange kinematics, `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$, `PlaneStress2D`
+monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal` (`|n0.z| > 1e-12`), FDM `GeometricMg`
+or `SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with
+explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain `Eigenmodes` /
+`FrequencyResponse` fail closed at planning. See {doc}`../examples/magnetoelastic/index` for
 reproducible scripts.
 
 ### Spectral, frequency-domain, and specialized capabilities

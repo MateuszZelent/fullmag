@@ -290,6 +290,10 @@ fn default_include_lattice_rotation() -> bool {
     true
 }
 
+pub fn default_shape_normal() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
 /// Magnetoelastic coupling module attached exclusively to an FM (`Ω_FM`) object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObjectMagnetoelasticModuleIR {
@@ -298,14 +302,17 @@ pub struct ObjectMagnetoelasticModuleIR {
     pub law: MagnetostrictionLawIR,
     #[serde(default = "default_include_lattice_rotation")]
     pub include_lattice_rotation: bool,
-    /// Deferred to v2.1; fails closed in planner when `true`.
+    /// Enable Xu et al. Nanson surface-tilt shape-anisotropy coupling.
     #[serde(default)]
     pub include_shape_rotation: bool,
-    /// Deferred to v2.1; fails closed in planner when `true`.
+    /// Enable Barnett / Einstein-de Haas gyromagnetic lattice-rotation coupling.
     #[serde(default)]
     pub include_barnett_gyromagnetic: bool,
     #[serde(default)]
     pub anisotropy_reference: AnisotropyReferenceIR,
+    /// Reference unit film/surface normal `n_0` for Nanson shape-rotation coupling.
+    #[serde(default = "default_shape_normal")]
+    pub shape_normal: [f64; 3],
 }
 
 /// External acoustic / optoacoustic surface or harmonic drive.

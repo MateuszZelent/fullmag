@@ -976,6 +976,11 @@ pub(crate) fn finalize_native_fem_relaxation(
     } else {
         None
     };
+    let final_mech_v21_telemetry = if backend.has_cpu_mechanics() {
+        backend.mechanics_v21_telemetry_provenance()?
+    } else {
+        None
+    };
     let mut replace_provenance = false;
     if final_cpu_fixed_coupling.is_some() {
         final_stats.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
@@ -990,6 +995,12 @@ pub(crate) fn finalize_native_fem_relaxation(
     }
     if final_mech_solver.is_some() && final_provenance.resolved_linear_solver != final_mech_solver {
         final_provenance.resolved_linear_solver = final_mech_solver;
+        replace_provenance = true;
+    }
+    if final_mech_v21_telemetry.is_some()
+        && final_provenance.fem_mechanics_v21_telemetry != final_mech_v21_telemetry
+    {
+        final_provenance.fem_mechanics_v21_telemetry = final_mech_v21_telemetry;
         replace_provenance = true;
     }
     if replace_provenance {

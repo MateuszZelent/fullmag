@@ -8421,3 +8421,104 @@ extern "C" {
         config: *const fullmag_fem_managed_openmpi_config_v1,
     ) -> i32;
 }
+
+pub const FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_region_v21_physics_v1 {
+    pub cell_marker: u32,
+    pub include_barnett_gyromagnetic: u32,
+    pub include_shape_rotation: u32,
+    pub reserved0: u32,
+    pub shape_normal_lab: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_v21_ext_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub use_taylor_hood_p2_p1: u32,
+    pub reserved0: u32,
+    pub region_physics: *const fullmag_fem_region_v21_physics_v1,
+    pub region_physics_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_v21_telemetry_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub taylor_hood_active: u32,
+    pub barnett_active: u32,
+    pub shape_rotation_active: u32,
+    pub reserved0: u32,
+    pub displacement_dofs: u64,
+    pub pressure_dofs: u64,
+    pub max_pressure_residual_rel: f64,
+}
+
+impl Default for fullmag_fem_mechanics_v21_telemetry_v1 {
+    fn default() -> Self {
+        Self {
+            abi_version: FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION,
+            struct_size: std::mem::size_of::<Self>() as u32,
+            taylor_hood_active: 0,
+            barnett_active: 0,
+            shape_rotation_active: 0,
+            reserved0: 0,
+            displacement_dofs: 0,
+            pressure_dofs: 0,
+            max_pressure_residual_rel: 0.0,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_region_v21_physics_v1>() == 40);
+    assert!(std::mem::align_of::<fullmag_fem_region_v21_physics_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_region_v21_physics_v1, shape_normal_lab) == 16);
+    assert!(std::mem::size_of::<fullmag_fem_mechanics_v21_ext_v1>() == 32);
+    assert!(std::mem::align_of::<fullmag_fem_mechanics_v21_ext_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_v21_ext_v1, region_physics) == 16);
+    assert!(std::mem::size_of::<fullmag_fem_mechanics_v21_telemetry_v1>() == 48);
+    assert!(std::mem::align_of::<fullmag_fem_mechanics_v21_telemetry_v1>() == 8);
+    assert!(
+        std::mem::offset_of!(fullmag_fem_mechanics_v21_telemetry_v1, displacement_dofs) == 24
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fem_mechanics_v21_telemetry_v1,
+            max_pressure_residual_rel
+        ) == 40
+    );
+};
+
+extern "C" {
+    pub fn fullmag_fem_backend_configure_mechanics_v21_v1(
+        handle: *mut fullmag_fem_backend,
+        desc: *const fullmag_fem_mechanics_desc_v1,
+        ext: *const fullmag_fem_mechanics_ext_v1,
+        v21: *const fullmag_fem_mechanics_v21_ext_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_get_mechanics_v21_telemetry_v1(
+        handle: *mut fullmag_fem_backend,
+        out_telemetry: *mut fullmag_fem_mechanics_v21_telemetry_v1,
+    ) -> i32;
+    pub fn fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        ext: *const fullmag_fem_magnon_polaron_ext_v1,
+        v21: *const fullmag_fem_mechanics_v21_ext_v1,
+        out: *mut fullmag_fem_magnon_polaron_result_v1,
+        out_max_cudss_pivots: *mut i32,
+        out_branch_ids: *mut u32,
+        branch_id_capacity: u64,
+        out_tracking_omega_ref_rad_s: *mut f64,
+        out_strain: *mut f64,
+        out_stress: *mut f64,
+        tensor_capacity: u64,
+    ) -> i32;
+}

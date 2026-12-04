@@ -678,6 +678,58 @@ void apply_nodal_rotations_to_sparse_matrix(
     out_a_local.Swap(res);
 }
 
+void apply_nodal_rotations_to_b_matrix(
+    const mfem::SparseMatrix &b_lab,
+    const std::unordered_map<int, Mat3> &node_rotations,
+    mfem::SparseMatrix &out_b_local)
+{
+    const int np = b_lab.Height();
+    const int nu = b_lab.Width();
+    if (node_rotations.empty() || np <= 0 || nu <= 0 || (nu % 3) != 0) {
+        out_b_local = b_lab;
+        out_b_local.Finalize();
+        return;
+    }
+
+    mfem::SparseMatrix res(np, nu);
+    const int *I = b_lab.GetI();
+    const int *J = b_lab.GetJ();
+    const double *D = b_lab.GetData();
+
+    std::unordered_map<int, Vec3> row_blocks;
+    row_blocks.reserve(32u);
+    for (int r = 0; r < np; ++r) {
+        row_blocks.clear();
+        for (int k = I[r]; k < I[r + 1]; ++k) {
+            const int col = J[k];
+            const double val = D[k];
+            if (val == 0.0) {
+                continue;
+            }
+            const int b = col / 3;
+            const int cj = col % 3;
+            if (node_rotations.find(b) == node_rotations.end()) {
+                res.Add(r, col, val);
+            } else {
+                row_blocks[b][static_cast<size_t>(cj)] += val;
+            }
+        }
+        for (const auto &kv : row_blocks) {
+            const int b = kv.first;
+            const Vec3 &vb = kv.second;
+            const Mat3 &qb = node_rotations.at(b);
+            for (int c = 0; c < 3; ++c) {
+                const double rot_v = vb[0] * qb[0][c] + vb[1] * qb[1][c] + vb[2] * qb[2][c];
+                if (rot_v != 0.0) {
+                    res.Add(r, 3 * b + c, rot_v);
+                }
+            }
+        }
+    }
+    res.Finalize();
+    out_b_local.Swap(res);
+}
+
 void rotate_vector_lab_to_local(
     const std::unordered_map<int, Mat3> &node_rotations,
     const mfem::Vector &v_lab,
@@ -1118,8 +1170,20 @@ bool QuasistaticMechanicsSolver::initialize(
     cached_a_elim_.reset();
     cached_solve_plan_ = {};
     cached_au_ess_.SetSize(0);
+    cached_bu_ess_.SetSize(0);
     cached_diag_scale_ = 1.0;
+    cached_alpha_p_ = 1.0;
+    last_p_mech_.SetSize(ops_->use_taylor_hood() ? ops_->n_p_dofs() : 0);
+    last_p_mech_ = 0.0;
     resolved_solver_label_ = policy_.label;
+
+    if (ops_->use_taylor_hood() &&
+        policy_.resolved_kind == FemMechanicalCpuSolverKind::HyprePcgBoomerAmgElasticity) {
+        error =
+            "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is SPD-only "
+            "and cannot solve Taylor-Hood mixed saddle-point equilibrium";
+        return false;
+    }
 
     if (!mesh_space_->compute_component_rbms_and_pins(
             ops_->u_fespace(),
@@ -1186,7 +1250,8 @@ bool QuasistaticMechanicsSolver::solve_equilibrium(
     mfem::Vector &out_u_mech,
     mfem::Vector &out_f_total,
     QuasistaticSolveDiagnostics &out_diag,
-    std::string &error)
+    std::string &error,
+    mfem::Vector *out_p_mech)
 {
     error.clear();
     if (!ops_ || !mesh_space_) {
@@ -1231,10 +1296,13 @@ bool QuasistaticMechanicsSolver::solve_equilibrium(
         out_f_total += *f_ext_opt;
     }
 
-    if (!solve_for_load(out_f_total, ops_->k_rot_matrix(), out_u_mech, out_diag, error)) {
+    if (!solve_for_load(out_f_total, ops_->k_rot_matrix(), out_u_mech, out_diag, error, out_p_mech)) {
         return false;
     }
-    out_diag.e_el_j = ops_->compute_elastic_energy(out_u_mech);
+    const mfem::Vector *p_ptr = ops_->use_taylor_hood()
+        ? (out_p_mech != nullptr ? out_p_mech : &last_p_mech_)
+        : nullptr;
+    out_diag.e_el_j = ops_->compute_elastic_energy(out_u_mech, p_ptr);
     return true;
 }
 
@@ -1243,7 +1311,8 @@ bool QuasistaticMechanicsSolver::solve_for_load(
     const mfem::SparseMatrix *k_rot_opt,
     mfem::Vector &out_u_mech,
     QuasistaticSolveDiagnostics &out_diag,
-    std::string &error)
+    std::string &error,
+    mfem::Vector *out_p_mech)
 {
     error.clear();
     out_diag = {};
@@ -1328,6 +1397,20 @@ bool QuasistaticMechanicsSolver::solve_for_load(
 
     out_u_mech.SetSize(n_vdofs);
     out_u_mech = 0.0;
+
+    if (ops_->use_taylor_hood()) {
+        mfem::Vector p_local;
+        if (!solve_for_load_taylor_hood(
+                f_total, k_rot_opt, k_stat, roller_plan, ess_mask,
+                out_u_mech, p_local, out_diag, error)) {
+            return false;
+        }
+        last_p_mech_ = p_local;
+        if (out_p_mech != nullptr) {
+            *out_p_mech = p_local;
+        }
+        return true;
+    }
 
     const bool is_direct_hpc =
         (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect ||
@@ -2025,6 +2108,520 @@ bool QuasistaticMechanicsSolver::solve_for_load(
     return true;
 }
 
+bool QuasistaticMechanicsSolver::solve_for_load_taylor_hood(
+    const mfem::Vector &f_total,
+    const mfem::SparseMatrix *k_rot_opt,
+    const mfem::SparseMatrix *k_stat,
+    const NodalRotationConstraintPlan &roller_plan,
+    const std::vector<uint8_t> &ess_mask,
+    mfem::Vector &out_u_mech,
+    mfem::Vector &out_p_mech,
+    QuasistaticSolveDiagnostics &out_diag,
+    std::string &error)
+{
+    if (policy_.resolved_kind == FemMechanicalCpuSolverKind::HyprePcgBoomerAmgElasticity) {
+        error =
+            "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is SPD-only "
+            "and cannot solve Taylor-Hood mixed saddle-point systems";
+        return false;
+    }
+    if (!ops_->b_pu_matrix() || !ops_->c_pp_matrix()) {
+        error = "QuasistaticMechanicsSolver: Taylor-Hood B/C_pp matrices are not assembled";
+        return false;
+    }
+
+    const int n_u = ops_->n_vdofs();
+    const int n_p = ops_->n_p_dofs();
+    const int n_tot = n_u + n_p;
+    const double alpha_p = ops_->alpha_p_static();
+    const mfem::SparseMatrix &b_pu = *ops_->b_pu_matrix();
+    const mfem::SparseMatrix &c_pp = *ops_->c_pp_matrix();
+
+    out_u_mech.SetSize(n_u);
+    out_u_mech = 0.0;
+    out_p_mech.SetSize(n_p);
+    out_p_mech = 0.0;
+
+    const bool is_mkl = (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect);
+    const bool is_mumps = (policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect);
+
+    auto solve_cached_or_fresh = [&](const mfem::SparseMatrix &saddle_mat,
+                                     const mfem::Vector &rhs_tot,
+                                     mfem::Vector &sol_tot,
+                                     bool already_factorized) -> bool {
+        sol_tot.SetSize(n_tot);
+        sol_tot = 0.0;
+        if (is_mkl) {
+            if (!mkl_solver_) {
+                mkl_solver_ = std::make_unique<CpuMklPardisoSolver>();
+            }
+            if (!already_factorized) {
+                if (!mkl_solver_->factorize_sparse_matrix(
+                        saddle_mat,
+                        /*mtype=*/-2,
+                        policy_.mkl_ooc_mode,
+                        nullptr,
+                        1.0,
+                        error,
+                        policy_.mkl_ram_budget_mb)) {
+                    mkl_factor_valid_ = false;
+                    return false;
+                }
+            }
+            if (!mkl_solver_->solve_csr(rhs_tot.GetData(), sol_tot.GetData(), error)) {
+                return false;
+            }
+            out_diag.linear_iterations = 1;
+            const double b_nrm = rhs_tot.Norml2();
+            if (b_nrm > 0.0) {
+                mfem::Vector r_vec(n_tot), dx_vec(n_tot);
+                for (int ref = 0; ref < 2; ++ref) {
+                    saddle_mat.Mult(sol_tot, r_vec);
+                    r_vec.Neg();
+                    r_vec += rhs_tot;
+                    if (r_vec.Norml2() <= 1e-13 * b_nrm) {
+                        break;
+                    }
+                    if (!mkl_solver_->solve_csr(r_vec.GetData(), dx_vec.GetData(), error)) {
+                        return false;
+                    }
+                    sol_tot += dx_vec;
+                    out_diag.linear_iterations += 1;
+                }
+            }
+            resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
+            return true;
+        }
+        if (is_mumps) {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+            if (!mumps_solver_) {
+                mumps_solver_ = std::make_unique<MpiMumpsElasticSolver>();
+            }
+            if (!already_factorized) {
+                MPI_Comm comm = select_mumps_comm_for_size(n_tot);
+                MumpsElasticConfig mcfg{};
+                mcfg.symmetry = MumpsSymmetryKind::SymmetricIndefinite;
+                mcfg.use_blr = policy_.mumps_use_blr;
+                mcfg.blr_tol = policy_.mumps_blr_tol;
+                mcfg.workspace_relaxation_pct = 40;
+                mcfg.max_refinement_steps = 2;
+                mcfg.rel_tol = std::max(policy_.rtol * 10.0, 1e-10);
+                if (!mumps_solver_->factorize_sparse_matrix(comm, saddle_mat, mcfg, error)) {
+                    mumps_factor_valid_ = false;
+                    return false;
+                }
+            }
+            MumpsSolveDiagnostics mdiag{};
+            if (!mumps_solver_->solve_replicated_vector(saddle_mat, rhs_tot, sol_tot, mdiag, error)) {
+                return false;
+            }
+            out_diag.linear_iterations = std::max(1, mdiag.refinement_steps + 1);
+            resolved_solver_label_ = mumps_solver_->resolved_linear_solver_label();
+            return true;
+#else
+            error = "MpiMumpsDirect requested without MUMPS/MPI support";
+            return false;
+#endif
+        }
+        // Bounded dense symmetric indefinite fallback (require_spd = false).
+        if (n_tot > 3200) {
+            error =
+                "taylor_hood_requires_symmetric_indefinite_direct_solver: dense fallback exceeds "
+                "size limit without MKL PARDISO or MUMPS";
+            return false;
+        }
+        std::vector<int> all_dofs(static_cast<size_t>(n_tot));
+        for (int i = 0; i < n_tot; ++i) {
+            all_dofs[static_cast<size_t>(i)] = i;
+        }
+        std::vector<double> dense_a;
+        extract_component_dense_matrix(saddle_mat, all_dofs, dense_a);
+        std::vector<double> b_vec(static_cast<size_t>(n_tot));
+        for (int i = 0; i < n_tot; ++i) {
+            b_vec[static_cast<size_t>(i)] = rhs_tot(i);
+        }
+        std::vector<double> x_vec;
+        if (!solve_dense_symmetric_system(n_tot, std::move(dense_a), b_vec, false, x_vec, error)) {
+            return false;
+        }
+        for (int i = 0; i < n_tot; ++i) {
+            sol_tot(i) = x_vec[static_cast<size_t>(i)];
+        }
+        out_diag.linear_iterations = 1;
+        resolved_solver_label_ = policy_.label;
+        return true;
+    };
+
+    mfem::Vector sol_tot(n_tot);
+    sol_tot = 0.0;
+    NodalRotationConstraintPlan active_plan;
+
+    const bool can_reuse_factor =
+        (is_mkl || is_mumps) && k_rot_opt == nullptr && cached_a_elim_ &&
+        cached_a_elim_->Height() == n_tot &&
+        ((is_mkl && mkl_factor_valid_ && mkl_solver_ && mkl_solver_->is_factorized()) ||
+         (is_mumps && mumps_factor_valid_ && mumps_solver_ && mumps_solver_->is_factorized()));
+
+    if (can_reuse_factor) {
+        active_plan = cached_solve_plan_;
+        mfem::Vector f_rot_frame;
+        const mfem::Vector *f_solve_ptr = &f_total;
+        if (!active_plan.node_rotations.empty()) {
+            rotate_vector_lab_to_local(active_plan.node_rotations, f_total, f_rot_frame);
+            f_solve_ptr = &f_rot_frame;
+        }
+        mfem::Vector rhs_tot(n_tot);
+        rhs_tot = 0.0;
+        for (int i = 0; i < n_u; ++i) {
+            rhs_tot(i) = (*f_solve_ptr)(i);
+            if (cached_au_ess_.Size() == n_u) {
+                rhs_tot(i) -= cached_au_ess_(i);
+            }
+        }
+        if (cached_bu_ess_.Size() == n_p) {
+            for (int a = 0; a < n_p; ++a) {
+                rhs_tot(n_u + a) = -cached_alpha_p_ * cached_bu_ess_(a);
+            }
+        }
+        for (size_t k = 0; k < active_plan.rotated_ess_dofs.size(); ++k) {
+            const int d = active_plan.rotated_ess_dofs[k];
+            if (d >= 0 && d < n_u) {
+                rhs_tot(d) = cached_diag_scale_ * active_plan.rotated_ess_vals[k];
+            }
+        }
+        if (rhs_tot.Norml2() > 0.0) {
+            if (!solve_cached_or_fresh(*cached_a_elim_, rhs_tot, sol_tot, true)) {
+                return false;
+            }
+        }
+    } else {
+        // Build solve plan incorporating oblique rollers, 3-2-1 Q_s pins (d_null == 6),
+        // and pivoted RBM pins (1 <= d_null < 6) strictly on displacement DOFs 0..n_u-1!
+        NodalRotationConstraintPlan solve_plan = roller_plan;
+        std::unordered_map<int, double> solve_ess_map;
+        for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+            solve_ess_map[solve_plan.rotated_ess_dofs[k]] = solve_plan.rotated_ess_vals[k];
+        }
+        bool has_partial_rbm = false;
+        for (const auto &comp : mesh_space_->components) {
+            const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+            if (d_null == 6 && comp.isostatic_pin.valid) {
+                const auto &pin = comp.isostatic_pin;
+                for (int p = 0; p < 3; ++p) {
+                    solve_plan.node_rotations[pin.node_ids[static_cast<size_t>(p)]] = pin.q_s;
+                }
+                const int p0 = 3 * pin.node_ids[0];
+                const int p1 = 3 * pin.node_ids[1];
+                const int p2 = 3 * pin.node_ids[2];
+                solve_ess_map[p0 + 0] = 0.0;
+                solve_ess_map[p0 + 1] = 0.0;
+                solve_ess_map[p0 + 2] = 0.0;
+                solve_ess_map[p1 + 1] = 0.0;
+                solve_ess_map[p1 + 2] = 0.0;
+                solve_ess_map[p2 + 2] = 0.0;
+            } else if (d_null > 0) {
+                has_partial_rbm = true;
+            }
+        }
+        if (has_partial_rbm) {
+            std::vector<uint8_t> cur_ess_mask(static_cast<size_t>(n_u), 0u);
+            for (const auto &kv : solve_ess_map) {
+                if (kv.first >= 0 && kv.first < n_u) {
+                    cur_ess_mask[static_cast<size_t>(kv.first)] = 1u;
+                }
+            }
+            for (const auto &comp : mesh_space_->components) {
+                const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+                if (d_null == 0 || (d_null == 6 && comp.isostatic_pin.valid)) {
+                    continue;
+                }
+                std::vector<std::vector<double>> rbm_rot(static_cast<size_t>(d_null));
+                for (int m = 0; m < d_null; ++m) {
+                    if (!solve_plan.node_rotations.empty()) {
+                        mfem::Vector rv(
+                            const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
+                            n_u);
+                        mfem::Vector rv_rot(n_u);
+                        rotate_vector_lab_to_local(solve_plan.node_rotations, rv, rv_rot);
+                        rbm_rot[static_cast<size_t>(m)].assign(
+                            rv_rot.GetData(), rv_rot.GetData() + n_u);
+                    } else {
+                        rbm_rot[static_cast<size_t>(m)] = comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)];
+                    }
+                }
+                std::vector<int> pin_dofs;
+                if (!select_pivoted_rbm_pin_dofs(
+                        n_u, comp.vector_dof_indices, rbm_rot, cur_ess_mask, pin_dofs, error)) {
+                    return false;
+                }
+                for (int pd : pin_dofs) {
+                    solve_ess_map[pd] = 0.0;
+                    cur_ess_mask[static_cast<size_t>(pd)] = 1u;
+                }
+            }
+        }
+
+        solve_plan.rotated_ess_dofs.clear();
+        solve_plan.rotated_ess_vals.clear();
+        {
+            std::vector<std::pair<int, double>> sorted_ess(solve_ess_map.begin(), solve_ess_map.end());
+            std::sort(sorted_ess.begin(), sorted_ess.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &kv : sorted_ess) {
+                solve_plan.rotated_ess_dofs.push_back(kv.first);
+                solve_plan.rotated_ess_vals.push_back(kv.second);
+            }
+        }
+        active_plan = solve_plan;
+
+        mfem::SparseMatrix k_rot_frame, b_rot_frame;
+        const mfem::SparseMatrix *k_solve_ptr = k_stat;
+        const mfem::SparseMatrix *b_solve_ptr = &b_pu;
+        mfem::Vector f_rot_frame;
+        const mfem::Vector *f_solve_ptr = &f_total;
+        if (!solve_plan.node_rotations.empty()) {
+            apply_nodal_rotations_to_sparse_matrix(*k_stat, solve_plan.node_rotations, k_rot_frame);
+            apply_nodal_rotations_to_b_matrix(b_pu, solve_plan.node_rotations, b_rot_frame);
+            rotate_vector_lab_to_local(solve_plan.node_rotations, f_total, f_rot_frame);
+            k_solve_ptr = &k_rot_frame;
+            b_solve_ptr = &b_rot_frame;
+            f_solve_ptr = &f_rot_frame;
+        }
+
+        std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_u), 0u);
+        mfem::Vector u_ess(n_u);
+        u_ess = 0.0;
+        for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+            const int d = solve_plan.rotated_ess_dofs[k];
+            if (d >= 0 && d < n_u) {
+                solve_ess_mask[static_cast<size_t>(d)] = 1u;
+                u_ess(d) = solve_plan.rotated_ess_vals[k];
+            }
+        }
+
+        double diag_scale = 0.0;
+        for (int i = 0; i < n_u; ++i) {
+            diag_scale = std::max(
+                diag_scale,
+                std::abs(static_cast<const mfem::SparseMatrix &>(*k_solve_ptr)(i, i)));
+        }
+        if (!(diag_scale > 0.0)) {
+            diag_scale = 1.0;
+        }
+
+        // Inhomogeneous Dirichlet lifting on BOTH displacement AND pressure rows!
+        mfem::Vector au_ess(n_u), bu_ess(n_p);
+        au_ess = 0.0;
+        bu_ess = 0.0;
+        if (!solve_plan.rotated_ess_dofs.empty()) {
+            k_solve_ptr->Mult(u_ess, au_ess);
+            b_solve_ptr->Mult(u_ess, bu_ess);
+        }
+
+        mfem::Vector rhs_tot(n_tot);
+        rhs_tot = 0.0;
+        for (int i = 0; i < n_u; ++i) {
+            rhs_tot(i) = (*f_solve_ptr)(i) - au_ess(i);
+        }
+        for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+            const int d = solve_plan.rotated_ess_dofs[k];
+            if (d >= 0 && d < n_u) {
+                rhs_tot(d) = diag_scale * solve_plan.rotated_ess_vals[k];
+            }
+        }
+        for (int a = 0; a < n_p; ++a) {
+            rhs_tot(n_u + a) = -alpha_p * bu_ess(a);
+        }
+
+        // Assemble scaled symmetric indefinite saddle-point matrix:
+        //   [ A_uu_elim ,  alpha_p * B_free^T ]
+        //   [ alpha_p * B_free , -alpha_p^2 * C_pp ]
+        auto saddle = std::make_unique<mfem::SparseMatrix>(n_tot, n_tot);
+        {
+            const int *Ik = k_solve_ptr->GetI();
+            const int *Jk = k_solve_ptr->GetJ();
+            const double *Dk = k_solve_ptr->GetData();
+            for (int i = 0; i < n_u; ++i) {
+                if (solve_ess_mask[static_cast<size_t>(i)] != 0u) {
+                    saddle->Add(i, i, diag_scale);
+                    continue;
+                }
+                for (int k = Ik[i]; k < Ik[i + 1]; ++k) {
+                    const int j = Jk[k];
+                    if (j < 0 || j >= n_u || solve_ess_mask[static_cast<size_t>(j)] != 0u) {
+                        continue;
+                    }
+                    if (Dk[k] != 0.0) {
+                        saddle->Add(i, j, Dk[k]);
+                    }
+                }
+            }
+            const int *Ib = b_solve_ptr->GetI();
+            const int *Jb = b_solve_ptr->GetJ();
+            const double *Db = b_solve_ptr->GetData();
+            for (int a = 0; a < n_p; ++a) {
+                for (int k = Ib[a]; k < Ib[a + 1]; ++k) {
+                    const int j = Jb[k];
+                    if (j < 0 || j >= n_u || solve_ess_mask[static_cast<size_t>(j)] != 0u) {
+                        continue;
+                    }
+                    const double v = alpha_p * Db[k];
+                    if (v != 0.0) {
+                        saddle->Add(n_u + a, j, v);
+                        saddle->Add(j, n_u + a, v);
+                    }
+                }
+            }
+            const double neg_a2 = -(alpha_p * alpha_p);
+            const int *Ic = c_pp.GetI();
+            const int *Jc = c_pp.GetJ();
+            const double *Dc = c_pp.GetData();
+            for (int a = 0; a < n_p; ++a) {
+                for (int k = Ic[a]; k < Ic[a + 1]; ++k) {
+                    const int b = Jc[k];
+                    const double v = neg_a2 * Dc[k];
+                    if (v != 0.0) {
+                        saddle->Add(n_u + a, n_u + b, v);
+                    }
+                }
+            }
+        }
+        saddle->Finalize();
+
+        if (rhs_tot.Norml2() > 0.0) {
+            if (!solve_cached_or_fresh(*saddle, rhs_tot, sol_tot, false)) {
+                return false;
+            }
+            if (k_rot_opt == nullptr && (is_mkl || is_mumps)) {
+                cached_a_elim_ = std::move(saddle);
+                cached_solve_plan_ = solve_plan;
+                cached_au_ess_ = au_ess;
+                cached_bu_ess_ = bu_ess;
+                cached_diag_scale_ = diag_scale;
+                cached_alpha_p_ = alpha_p;
+                if (is_mkl) {
+                    mkl_factor_valid_ = true;
+                }
+                if (is_mumps) {
+                    mumps_factor_valid_ = true;
+                }
+            } else {
+                mkl_factor_valid_ = false;
+                mumps_factor_valid_ = false;
+            }
+        }
+    }
+
+    // Unpack displacement (local -> lab) and physical pressure P = alpha_p * P_tilde.
+    mfem::Vector u_rot_frame(n_u);
+    for (int i = 0; i < n_u; ++i) {
+        u_rot_frame(i) = sol_tot(i);
+    }
+    for (int a = 0; a < n_p; ++a) {
+        out_p_mech(a) = alpha_p * sol_tot(n_u + a);
+    }
+    if (!active_plan.node_rotations.empty()) {
+        rotate_vector_local_to_lab(active_plan.node_rotations, u_rot_frame, out_u_mech);
+    } else {
+        out_u_mech = u_rot_frame;
+    }
+
+    // Exact 2-pass M_s-orthogonal RBM post-projection on displacement block ONLY (B * R == 0 identically!).
+    out_diag.max_rbm_orthogonality = project_rbm_m_orthogonal(out_u_mech);
+
+    // Re-impose exact Dirichlet & oblique-roller constraints on displacement.
+    for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+        const int d = constraints_.essential_dofs[k];
+        if (d >= 0 && d < n_u) {
+            out_u_mech(d) = (k < constraints_.essential_values.size())
+                ? constraints_.essential_values[k]
+                : 0.0;
+        }
+    }
+    if (!roller_plan.node_roller_normals.empty()) {
+        project_vector_oblique_rollers(roller_plan, out_u_mech);
+    }
+
+    // Certify BOTH momentum residual r_u = (A_uu + K_rot) U + B^T P - f_total on free displacement DOFs
+    // AND pressure constraint residual r_p = B U - C_pp P over ALL pressure DOFs!
+    mfem::Vector ku(n_u), btp(n_u), raw_res_u(n_u);
+    k_stat->Mult(out_u_mech, ku);
+    b_pu.MultTranspose(out_p_mech, btp);
+    for (int i = 0; i < n_u; ++i) {
+        raw_res_u(i) = ku(i) + btp(i) - f_total(i);
+    }
+
+    std::vector<uint8_t> r_ess_mask(static_cast<size_t>(n_u), 0u);
+    for (int d : roller_plan.rotated_ess_dofs) {
+        if (d >= 0 && d < n_u) {
+            r_ess_mask[static_cast<size_t>(d)] = 1u;
+        }
+    }
+    double u_num2 = 0.0, u_den2 = 0.0;
+    if (roller_plan.node_rotations.empty()) {
+        for (int i = 0; i < n_u; ++i) {
+            if (r_ess_mask[static_cast<size_t>(i)] != 0u) {
+                continue;
+            }
+            u_num2 += raw_res_u(i) * raw_res_u(i);
+            u_den2 += f_total(i) * f_total(i);
+        }
+    } else {
+        mfem::Vector rot_res, rot_f;
+        rotate_vector_lab_to_local(roller_plan.node_rotations, raw_res_u, rot_res);
+        rotate_vector_lab_to_local(roller_plan.node_rotations, f_total, rot_f);
+        for (int i = 0; i < n_u; ++i) {
+            if (r_ess_mask[static_cast<size_t>(i)] != 0u) {
+                continue;
+            }
+            u_num2 += rot_res(i) * rot_res(i);
+            u_den2 += rot_f(i) * rot_f(i);
+        }
+    }
+    // Include B^T P norm when inhomogeneous Dirichlet BCs drive zero external force f_total == 0!
+    double btp_free_nrm2 = 0.0, ku_free_nrm2 = 0.0;
+    for (int i = 0; i < n_u; ++i) {
+        if (ess_mask[static_cast<size_t>(i)] == 0u) {
+            btp_free_nrm2 += btp(i) * btp(i);
+            ku_free_nrm2 += ku(i) * ku(i);
+        }
+    }
+    const double u_scale = std::max({std::sqrt(u_den2), std::sqrt(ku_free_nrm2), std::sqrt(btp_free_nrm2)});
+    const double rel_res_u = std::sqrt(u_num2) / (u_scale + 1e-30);
+
+    mfem::Vector bu(n_p), cp(n_p);
+    b_pu.Mult(out_u_mech, bu);
+    c_pp.Mult(out_p_mech, cp);
+    double p_num2 = 0.0, bu_nrm2 = 0.0, cp_nrm2 = 0.0;
+    for (int a = 0; a < n_p; ++a) {
+        const double rp = bu(a) - cp(a);
+        p_num2 += rp * rp;
+        bu_nrm2 += bu(a) * bu(a);
+        cp_nrm2 += cp(a) * cp(a);
+    }
+    const double p_scale = std::max({
+        std::sqrt(bu_nrm2),
+        std::sqrt(cp_nrm2),
+        (alpha_p > 0.0) ? (u_scale / alpha_p) : 0.0,
+    });
+    const double rel_res_p = std::sqrt(p_num2) / (p_scale + 1e-30);
+
+    out_diag.relative_residual = std::max(rel_res_u, rel_res_p);
+    out_diag.pressure_residual_rel = rel_res_p;
+
+    const double cert_tol = std::max(policy_.rtol * 100.0, 1e-9);
+    if (!std::isfinite(rel_res_u) || !std::isfinite(rel_res_p) ||
+        rel_res_u > cert_tol || rel_res_p > cert_tol) {
+        error =
+            "quasistatic Taylor-Hood saddle-point solve failed residual certification: rel_u=" +
+            std::to_string(rel_res_u) + ", rel_p=" + std::to_string(rel_res_p);
+        return false;
+    }
+    out_diag.resolved_linear_solver = resolved_solver_label_;
+    out_diag.converged = true;
+    return true;
+}
+
 double QuasistaticMechanicsSolver::compute_primal_dual_energy_increment(
     const mfem::Vector &u0,
     const mfem::Vector &f0,
@@ -2033,7 +2630,9 @@ double QuasistaticMechanicsSolver::compute_primal_dual_energy_increment(
     const mfem::SparseMatrix *k_rot_opt,
     double delta_e_mel0_j,
     const mfem::Vector *k_rot0_u0_opt,
-    const mfem::Vector *k_rot1_u1_opt) const
+    const mfem::Vector *k_rot1_u1_opt,
+    const mfem::Vector *p0_opt,
+    const mfem::Vector *p1_opt) const
 {
     if (!ops_) {
         return 0.0;
@@ -2059,11 +2658,32 @@ double QuasistaticMechanicsSolver::compute_primal_dual_energy_increment(
         ku1 += kr1_u1;
     }
 
-    // Exact cancellation-free identity over ALL DOFs i in [0, n) (including fixed non-zero Dirichlet DOFs,
-    // where u1(i) == u0(i) eliminates boundary reactions automatically while retaining exact Dirichlet work!):
-    //   E(u1,m1) - E(u0,m0) = -0.5*(f1 - f0)^T(u1 + u0) + 0.5*(r1 + r0)^T(u1 - u0)
-    //                         + 0.5*(u0^T(kr1_u1 - kr0_u0) - (u1 - u0)^T kr0_u0) + delta_e_mel0_j
-    // where r_k = (K + K_rot(m_k)) u_k - f_k.
+    double p_corr = 0.0;
+    if (ops_->use_taylor_hood() && ops_->b_pu_matrix() && ops_->c_pp_matrix() &&
+        p0_opt != nullptr && p1_opt != nullptr &&
+        p0_opt->Size() == ops_->n_p_dofs() && p1_opt->Size() == ops_->n_p_dofs()) {
+        mfem::Vector btp0(n), btp1(n);
+        ops_->b_pu_matrix()->MultTranspose(*p0_opt, btp0);
+        ops_->b_pu_matrix()->MultTranspose(*p1_opt, btp1);
+        ku0 += btp0;
+        ku1 += btp1;
+        const int np = ops_->n_p_dofs();
+        mfem::Vector bu0(np), bu1(np), cp0(np), cp1(np);
+        ops_->b_pu_matrix()->Mult(u0, bu0);
+        ops_->b_pu_matrix()->Mult(u1, bu1);
+        ops_->c_pp_matrix()->Mult(*p0_opt, cp0);
+        ops_->c_pp_matrix()->Mult(*p1_opt, cp1);
+        for (int a = 0; a < np; ++a) {
+            const double rp0 = bu0(a) - cp0(a);
+            const double rp1 = bu1(a) - cp1(a);
+            p_corr += ((*p1_opt)(a) + (*p0_opt)(a)) * (rp1 - rp0);
+        }
+    }
+
+    // Exact cancellation-free identity over ALL DOFs i in [0, n):
+    //   E(u1,p1,m1) - E(u0,p0,m0) = -0.5*(f1 - f0)^T(u1 + u0) + 0.5*(r1 + r0)^T(u1 - u0)
+    //                               - 0.5*(p1 + p0)^T(r_p1 - r_p0)
+    //                               + 0.5*(u0^T(kr1_u1 - kr0_u0) - (u1 - u0)^T kr0_u0) + delta_e_mel0_j.
     double term1 = 0.0;
     double term2 = 0.0;
     double term3 = 0.0;
@@ -2077,7 +2697,7 @@ double QuasistaticMechanicsSolver::compute_primal_dual_energy_increment(
             term3 += u0(i) * (kr1_u1(i) - kr0_u0(i)) - du * kr0_u0(i);
         }
     }
-    return -0.5 * term1 + 0.5 * term2 + 0.5 * term3 + delta_e_mel0_j;
+    return -0.5 * term1 + 0.5 * term2 - 0.5 * p_corr + 0.5 * term3 + delta_e_mel0_j;
 }
 
 } // namespace fullmag::fem

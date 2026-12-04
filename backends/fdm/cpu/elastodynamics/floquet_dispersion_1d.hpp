@@ -31,8 +31,21 @@ bool solve_floquet_1d_ext(
     fullmag_fdm_floquet_1d_ext_result_v1 &out,
     std::string &err_out);
 
+bool solve_floquet_1d_v21(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
+    fullmag_fdm_floquet_1d_ext_result_v1 &out,
+    std::string &err_out);
+
 bool solve_harmonic_balance_3d(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 &out,
+    std::string &err_out, double *out_u_cell_re_im = nullptr, uint64_t u_double_count = 0,
+    double *out_strain = nullptr, double *out_stress = nullptr, uint64_t tensor_double_count = 0);
+
+bool solve_harmonic_balance_3d_v21(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
+    const fullmag_fdm_spectral_v21_physics_desc_v1 *v21,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
     std::string &err_out, double *out_u_cell_re_im = nullptr, uint64_t u_double_count = 0,
     double *out_strain = nullptr, double *out_stress = nullptr, uint64_t tensor_double_count = 0);

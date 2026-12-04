@@ -397,6 +397,7 @@ static double reduce_rhs_norm_from_evaluated_transport_at_time_fp64(
         ctx.alpha_field, ctx.gamma);
     fullmag_fdm_note_llg_rhs_torque_device_launch(ctx, "Euler fp64 LLG RHS launch");
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.k1)) return 0.0;
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, ctx.k1, nullptr)) return 0.0;
 
     return reduce_max_norm_fp64(ctx, ctx.k1.x, ctx.k1.y, ctx.k1.z, ctx.cell_count);
 }
@@ -478,6 +479,7 @@ static bool compute_heun_stage_rhs_fp64(
         }
     }
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, rhs_out)) return false;
+    if (!elastodynamics::elasto_add_barnett_torque_fp64(ctx, ctx.m, rhs_out, nullptr)) return false;
     return !abort_step_from_tmp(ctx, false);
 }
 
@@ -554,6 +556,10 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
             if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
         } else {
+            if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_cell_dm_dt, nullptr)) return;
+                ws->has_dm_dt = true;
+            }
             if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, step_start_time, dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, nullptr) ||

@@ -399,6 +399,11 @@ fn apply_independent_sector_damping_policies(
         }
     }
     let mut mech_effective = mech.clone();
+    if !include_mag_damping {
+        for mat in &mut mech_effective.materials_voigt_lab {
+            mat.include_barnett_gyromagnetic = false;
+        }
+    }
     if !include_mech_damping {
         mech_effective.elastic_material.mechanical_damping = Some(0.0);
         for mat in &mut mech_effective.materials_voigt_lab {
@@ -495,6 +500,14 @@ fn validate_coupled_spectral_feature_support(
     bulk_dmi: Option<f64>,
     mech: &FemMechanicalPlanIR,
 ) -> Result<(), RunError> {
+    if mech.use_taylor_hood_p2_p1 {
+        return Err(RunError {
+            message: format!(
+                "fem_coupled_spectral_taylor_hood_unsupported: Coupled FEM magnon-polaron {context} \
+                 does not support mixed Taylor-Hood P2/P1 mechanics (magnon-polaron pencil is P1-only)"
+            ),
+        });
+    }
     if fe_order != 1 {
         return Err(RunError {
             message: format!(

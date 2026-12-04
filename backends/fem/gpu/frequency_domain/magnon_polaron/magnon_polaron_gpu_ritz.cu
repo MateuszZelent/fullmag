@@ -264,9 +264,11 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     };
     std::vector<Triplet> entries;
     entries.reserve(static_cast<size_t>(
-        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() + pencil.A_qphi_s.nnz() +
-        pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() + pencil.A_qu_s.nnz() +
-        pencil.A_uq_s.nnz() + pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
+        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() +
+        pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
+        pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
+        pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
+        pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
 
     for (int i = 0; i < n; ++i) {
         entries.push_back({i, i, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}});
@@ -289,18 +291,20 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     };
 
     // Z_tilde(w_s) = L + (i * w_s) * B1 - w_s^2 * M2
-    // Row 1: A_qq_s - i*w_s * B_qq_s, A_qphi_s, A_qu_s  => B1_qq = -B_qq_s
+    // Row 1: A_qq_s - i*w_s * B_qq_s, A_qphi_s, A_qu_s + i*w_s * D_qu_barnett_s => B1_qq = -B_qq_s, B1_qu = +D_qu_barnett_s
     push_mat(pencil.A_qq_s, 0, 0, 0, +1.0);
     push_mat(pencil.B_qq_s, 0, 0, 1, -1.0);
     push_mat(pencil.A_qphi_s, 0, off_phi, 0, +1.0);
     push_mat(pencil.A_qu_s, 0, off_u, 0, +1.0);
+    push_mat(pencil.D_qu_barnett_s, 0, off_u, 1, +1.0);
 
     // Row 2: A_phiq_s, P_phi_s
     push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
 
-    // Row 3: A_uq_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s => B1_uu = +D_uu_s, M2_uu = +M_uu_s
+    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s => B1_uq = +D_uq_barnett_s, B1_uu = +D_uu_s, M2_uu = +M_uu_s
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
+    push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
     push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
     push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
     push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);

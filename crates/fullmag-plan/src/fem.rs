@@ -3029,6 +3029,8 @@ fn resolve_fem_magnetoelastic_plan(
             thermal_temperature_k: 0.0,
             thermal_rng_seed: 0,
             absorbing_boundaries: Vec::new(),
+            displacement_order: 1,
+            use_taylor_hood_p2_p1: false,
         },
     )))
 }

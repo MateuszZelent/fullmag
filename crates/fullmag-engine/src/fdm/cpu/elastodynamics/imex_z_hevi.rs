@@ -12,14 +12,14 @@ use super::absorbers_and_drives::{
     ThermalMechanicalBath,
 };
 use super::boundary_closure::{
-    solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, GhostClosureConfig,
-    ViscoelasticGhostStep,
+    solve_boundary_ghost_closure_v21, solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory,
+    GhostClosureConfig, ViscoelasticGhostStep,
 };
 use super::staggered_grid::{
-    CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, MechanicalMagneticSource,
-    StaggeredVirieuxGrid,
+    CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, ElasticStiffnessMode,
+    MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
-use super::verlet_multirate::{evaluate_total_forces_ex, ForceEvalScratch};
+use super::verlet_multirate::{evaluate_total_forces_v21, ForceEvalScratch};
 
 /// Persistent `u^{n-1}` history buffer for 2-step `IMEX-z HEVI` (`PC2`).
 #[derive(Debug, Clone, Default)]
@@ -801,6 +801,7 @@ fn refresh_and_commit_imex_ghost_history(
     vy: &[f64],
     vz: &[f64],
     mag_src: MechanicalMagneticSource<'_>,
+    dm_dt_end: Option<&[[f64; 3]]>,
     drives: &AcousticDriveEvaluator,
     t_end: f64,
     dt: f64,
@@ -808,6 +809,7 @@ fn refresh_and_commit_imex_ghost_history(
     bdf2_hist: &mut Bdf2SurfaceHistory,
     scratch: &mut ForceEvalScratch,
 ) -> Result<(), EngineError> {
+    scratch.ensure_sizes(grid);
     let nc = grid.cell_count();
     let ng = grid.ghost_edges.len();
     drives.eval_stresses_and_tractions(
@@ -820,6 +822,15 @@ fn refresh_and_commit_imex_ghost_history(
     let cell_drv_opt = (!scratch.cell_drive_stress.is_empty())
         .then_some(scratch.cell_drive_stress.as_slice());
     let dyn_tr_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
+    let barnett_active = grid.has_any_barnett && mag_src.is_some();
+    if barnett_active {
+        grid.compute_cell_omega_lat(vx, vy, vz, None, &mut scratch.cell_omega_lat);
+        for c in 0..nc {
+            scratch.cell_edh_rot[c] =
+                mag_src.cell_barnett_edh_stress(grid, c, dm_dt_end, scratch.cell_omega_lat[c]);
+        }
+    }
+    let edh_opt = barnett_active.then_some(scratch.cell_edh_rot.as_slice());
     let visc_dt = if grid.has_any_viscosity && dt > 0.0 {
         dt
     } else {
@@ -832,12 +843,13 @@ fn refresh_and_commit_imex_ghost_history(
         vy,
         vz,
     });
-    let _ = solve_boundary_ghost_closure_with_source(
+    let _ = solve_boundary_ghost_closure_v21(
         grid,
         ux,
         uy,
         uz,
         mag_src,
+        edh_opt,
         cell_drv_opt,
         dyn_tr_opt,
         visc_step.as_ref(),
@@ -931,6 +943,62 @@ pub fn step_imex_z_hevi_src(
     dt: f64,
     step_id: u64,
 ) -> Result<(), EngineError> {
+    step_imex_z_hevi_v21(
+        grid,
+        vert_ops,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        hist,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        mag_src_start,
+        mag_src_end,
+        None,
+        None,
+        abl,
+        pml,
+        drives,
+        thermal,
+        t_now,
+        dt,
+        step_id,
+    )
+}
+
+/// v2.1 `IMEX-z HEVI` step supporting Barnett / Einstein–de Haas `dm_dt` coupling and Nanson shape rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn step_imex_z_hevi_v21(
+    grid: &StaggeredVirieuxGrid,
+    vert_ops: &VerticalImexOperators,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    hist: &mut ImexZHistory,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    mag_src_start: MechanicalMagneticSource<'_>,
+    mag_src_end: MechanicalMagneticSource<'_>,
+    dm_dt_start: Option<&[[f64; 3]]>,
+    dm_dt_end: Option<&[[f64; 3]]>,
+    abl: &PerObjectAblDamping,
+    pml: &AdeCfsPmlEngine,
+    drives: &AcousticDriveEvaluator,
+    thermal: &ThermalMechanicalBath,
+    t_now: f64,
+    dt: f64,
+    step_id: u64,
+) -> Result<(), EngineError> {
     if dt <= 0.0 {
         return Ok(());
     }
@@ -945,7 +1013,7 @@ pub fn step_imex_z_hevi_src(
     let mut f_el_x = vec![0.0_f64; nfx];
     let mut f_el_y = vec![0.0_f64; nfy];
     let mut f_el_z = vec![0.0_f64; nfz];
-    evaluate_total_forces_ex(
+    evaluate_total_forces_v21(
         grid,
         ux,
         uy,
@@ -954,6 +1022,10 @@ pub fn step_imex_z_hevi_src(
         vy,
         vz,
         mag_src_start,
+        dm_dt_start,
+        grid.has_any_barnett,
+        ElasticStiffnessMode::Full,
+        None,
         drives,
         pml,
         thermal,
@@ -1126,6 +1198,7 @@ pub fn step_imex_z_hevi_src(
             vy,
             vz,
             mag_src_end,
+            dm_dt_end,
             drives,
             t_now + dt,
             dt,
@@ -1396,6 +1469,7 @@ pub fn step_imex_z_hevi_src(
         vy,
         vz,
         mag_src_end,
+        dm_dt_end,
         drives,
         t_now + dt,
         dt,

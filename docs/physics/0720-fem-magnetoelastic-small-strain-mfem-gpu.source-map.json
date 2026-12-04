@@ -67,6 +67,20 @@
         "source-bc-fem",
         "source-output-fem"
       ]
+    },
+    {
+      "id": "eq-fem-taylor-hood-saddle",
+      "symbols": ["M_D_K", "c_M", "p_h_th", "lambda_split_K", "alpha_p_th", "B_Cpp_th", "K_saddle_th"],
+      "sources": [
+        "source-fem-vol-dev-split",
+        "source-fem-cpu-operators",
+        "source-fem-cpu-mkl-pardiso",
+        "source-fem-cpu-mumps",
+        "source-fem-gpu-cudss",
+        "source-g9-barnett-fem",
+        "source-g10-shape-fem",
+        "source-g11-taylor-hood-fem"
+      ]
     }
   ],
   "symbols": [
@@ -81,7 +95,12 @@
     {"id": "Z_LK", "latex": "$\\mathbf{Z}_{\\text{LK}}$", "meaning": "Lysmer–Kuhlemeyer boundary impedance tensor", "si_unit": "$\\mathrm{kg\\,m^{-2}\\,s^{-1}}$"},
     {"id": "d_null", "latex": "$d_{\\text{null}}$", "meaning": "total multi-component rigid-body nullspace dimension", "si_unit": "$1$"},
     {"id": "zeta_mel", "latex": "$\\zeta_{\\text{mel}}$", "meaning": "dimensionless magnetoelastic coupling strength parameter", "si_unit": "$1$"},
-    {"id": "tau_res", "latex": "$\\tau_{\\text{rel}}, \\tau_{\\text{abs}}$", "meaning": "explicit Euclidean residual acceptance tolerances", "si_unit": "$1, \\mathrm{kg\\,m}$"}
+    {"id": "tau_res", "latex": "$\\tau_{\\text{rel}}, \\tau_{\\text{abs}}$", "meaning": "explicit Euclidean residual acceptance tolerances", "si_unit": "$1, \\mathrm{kg\\,m}$"},
+    {"id": "p_h_th", "latex": "$p_h$", "meaning": "continuous $P_1$ Taylor–Hood mixed pressure field", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "lambda_split_K", "latex": "$\\lambda_{\\text{split},K}$", "meaning": "element volumetric bulk split modulus extracted into $p_h$", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "alpha_p_th", "latex": "$\\alpha_p, \\alpha_{p,\\text{dyn}}$", "meaning": "static and dynamic saddle-point congruence pressure scales", "si_unit": "$\\mathrm{Pa\\,m^{-1}}, \\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "B_Cpp_th", "latex": "$\\mathbf{B}, \\mathbf{C}_{pp}$", "meaning": "weak divergence coupling and pressure compliance matrices", "si_unit": "$\\mathrm{m^2}, \\mathrm{m^3\\,Pa^{-1}}$"},
+    {"id": "K_saddle_th", "latex": "$\\widehat{\\mathcal{K}}_{\\text{stat}}, \\widehat{\\mathcal{K}}_{\\text{dyn}}$", "meaning": "scale-balanced symmetric indefinite Taylor–Hood saddle operators", "si_unit": "$\\mathrm{N\\,m^{-1}}, \\mathrm{kg}$"}
   ],
   "sources": [
     {
@@ -143,6 +162,12 @@
       "path": "backends/fem/core/fem_elastic_material_bond.cpp",
       "symbol": "compute_bond_m_sigma",
       "responsibility": "Lab-frame Bond M_sigma(R) congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher O(omega^2) rotational stress & stiffness K_rot(m)."
+    },
+    {
+      "id": "source-fem-vol-dev-split",
+      "path": "backends/fem/core/fem_elastic_material_bond.cpp",
+      "symbol": "compute_volumetric_deviatoric_split",
+      "responsibility": "Exact v2.1 volumetric-deviatoric stiffness split for Taylor-Hood P2/P1 mixed u-p."
     },
     {
       "id": "source-fem-cpu-policy",
@@ -284,6 +309,24 @@
       "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
       "responsibility": "Planned v2 MPI mechanical observable export contract.",
       "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-g9-barnett-fem",
+      "path": "examples/validation/magnetoelastic_g9_barnett_edh.py",
+      "symbol": "run_g9",
+      "responsibility": "Gate G9 Barnett/EdH validation across FDM and FEM CPU/GPU lanes."
+    },
+    {
+      "id": "source-g10-shape-fem",
+      "path": "examples/validation/magnetoelastic_g10_shape_rotation.py",
+      "symbol": "run_g10",
+      "responsibility": "Gate G10 Nanson shape-rotation validation across FDM and FEM CPU/GPU lanes."
+    },
+    {
+      "id": "source-g11-taylor-hood-fem",
+      "path": "examples/validation/magnetoelastic_g11_taylor_hood.py",
+      "symbol": "run_g11",
+      "responsibility": "Gate G11 3D Tet10/P1 Taylor-Hood quadratic patch test, cantilever locking sweep, and lossless elastomer dynamics validation."
     }
   ],
   "public_api": {

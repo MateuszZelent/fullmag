@@ -14,6 +14,7 @@
 #include "gpu/cuda/integrators/rk/rk_error_norm_runtime.hpp"
 #include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
+#include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
 #include "gpu/cuda/integrators/rk/rk_stage_schedule.hpp"
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
@@ -370,6 +371,56 @@ bool gpu_rk_run_accepted_attempt_loop(
             // identical to the normalized endpoint used for that RHS.
         }
         if (mech_elasto_active) {
+            auto resolve_barnett_dm_dt_next =
+                [&](FemGpuComponentField &scratch_view,
+                    const FemGpuComponentField *&out_dm_dt_next) -> bool {
+                out_dm_dt_next = nullptr;
+                if (!ctx.gpu_mechanics->has_barnett) {
+                    return true;
+                }
+                if (is_rk45) {
+                    out_dm_dt_next = &gpu.rk.k[6];
+                    return true;
+                }
+                if (is_rk23 && adaptive) {
+                    out_dm_dt_next = &gpu.rk.k[3];
+                    return true;
+                }
+                // Heun / RK4 / fixed RK23: evaluate exact endpoint dm/dt at (m_{n+1}, t_n + dt)
+                // directly into the pre-allocated Barnett buffer (zero allocations, zero D2H!).
+                double *buf = ctx.gpu_mechanics->d_dm_dt_parent;
+                const int np = ctx.gpu_mechanics->n_parent_nodes;
+                if (buf != nullptr && np == n) {
+                    scratch_view.x = buf;
+                    scratch_view.y = buf + np;
+                    scratch_view.z = buf + 2 * np;
+                    if (!gpu_rk_compute_rhs_for_magnetization(
+                            ctx,
+                            gpu.magnetization.m,
+                            scratch_view,
+                            stream,
+                            n,
+                            ctx.state.current_time + active_dt,
+                            "launch GPU RK Barnett endpoint dm/dt",
+                            reason)) {
+                        return false;
+                    }
+                    out_dm_dt_next = &scratch_view;
+                }
+                return true;
+            };
+
+            FemGpuComponentField barnett_dmdt_scratch{};
+            const FemGpuComponentField *dm_dt_next_ptr = nullptr;
+            if (!resolve_barnett_dm_dt_next(barnett_dmdt_scratch, dm_dt_next_ptr)) {
+                const std::string failure_reason = reason;
+                if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
+                    return false;
+                }
+                reason = failure_reason;
+                return false;
+            }
+
             bool used_fpcg = false;
             if (!advance_gpu_mechanics_elastodynamics(
                     ctx,
@@ -377,7 +428,10 @@ bool gpu_rk_run_accepted_attempt_loop(
                     ctx.state.current_time,
                     active_dt,
                     used_fpcg,
-                    reason)) {
+                    reason,
+                    dm_dt_next_ptr,
+                    &gpu.rk.m_backup,
+                    &gpu.rk.k[0])) {
                 const std::string failure_reason = reason;
                 if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                     return false;
@@ -413,8 +467,8 @@ bool gpu_rk_run_accepted_attempt_loop(
                     active_dt,
                     dc_stage_attempt,
                     reason);
-                finish_gpu_mechanics_hermite_dc_pass(ctx);
                 if (!dc_stage_ok) {
+                    finish_gpu_mechanics_hermite_dc_pass(ctx);
                     const std::string failure_reason = reason;
                     if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                         return false;
@@ -432,6 +486,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                     ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
                     if (!gpu_rk_reduce_adaptive_error_norm_device(
                             ctx, tableau, active_dt, stream, n, blocks, reason)) {
+                        finish_gpu_mechanics_hermite_dc_pass(ctx);
                         const std::string failure_reason = reason;
                         if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                             return false;
@@ -442,6 +497,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                     GpuAdaptiveDecisionReadback dc_decision{};
                     if (!gpu_rk_read_adaptive_error_norm_decision_host(
                             ctx, stream, active_dt, tableau.order_est, dc_decision, reason)) {
+                        finish_gpu_mechanics_hermite_dc_pass(ctx);
                         const std::string failure_reason = reason;
                         if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                             return false;
@@ -471,6 +527,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                         rec.rhs_evaluations = total_stage_rhs_evaluations - rhs_before_attempt;
                     }
                     if (dc_res.kind == adaptive::AdaptiveDecisionKind::failed) {
+                        finish_gpu_mechanics_hermite_dc_pass(ctx);
                         if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                             return false;
                         }
@@ -479,6 +536,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                         return false;
                     }
                     if (dc_res.kind == adaptive::AdaptiveDecisionKind::retry) {
+                        finish_gpu_mechanics_hermite_dc_pass(ctx);
                         if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                             return false;
                         }
@@ -511,8 +569,20 @@ bool gpu_rk_run_accepted_attempt_loop(
                             stream,
                             "cudaMemcpyAsync GPU DP54 DC endpoint promotion",
                             reason)) {
+                        finish_gpu_mechanics_hermite_dc_pass(ctx);
                         return false;
                     }
+                }
+                const FemGpuComponentField *dc_dm_dt_next_ptr = nullptr;
+                const bool dc_dmdt_ok = resolve_barnett_dm_dt_next(barnett_dmdt_scratch, dc_dm_dt_next_ptr);
+                finish_gpu_mechanics_hermite_dc_pass(ctx);
+                if (!dc_dmdt_ok) {
+                    const std::string failure_reason = reason;
+                    if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
+                        return false;
+                    }
+                    reason = failure_reason;
+                    return false;
                 }
                 if (!advance_gpu_mechanics_elastodynamics(
                         ctx,
@@ -520,7 +590,10 @@ bool gpu_rk_run_accepted_attempt_loop(
                         ctx.state.current_time,
                         active_dt,
                         used_fpcg,
-                        reason)) {
+                        reason,
+                        dc_dm_dt_next_ptr,
+                        &gpu.rk.m_backup,
+                        &gpu.rk.k[0])) {
                     const std::string failure_reason = reason;
                     if (!gpu_rk_restore_adaptive_reject_magnetization_device(gpu, stream, reason)) {
                         return false;

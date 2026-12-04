@@ -60,6 +60,12 @@ void apply_nodal_rotations_to_sparse_matrix(
     const std::unordered_map<int, Mat3> &node_rotations,
     mfem::SparseMatrix &out_a_local);
 
+/// Apply nodal orthogonal right-rotation B_local = B_lab * Q to a rectangular (N_p x N_u) SparseMatrix.
+void apply_nodal_rotations_to_b_matrix(
+    const mfem::SparseMatrix &b_lab,
+    const std::unordered_map<int, Mat3> &node_rotations,
+    mfem::SparseMatrix &out_b_local);
+
 /// Rotate a byVDIM vector from lab frame to local rotated frame: v_local = Q^T * v_lab.
 void rotate_vector_lab_to_local(
     const std::unordered_map<int, Mat3> &node_rotations,
@@ -79,6 +85,7 @@ void project_vector_oblique_rollers(
 
 struct QuasistaticSolveDiagnostics {
     double relative_residual = 0.0;
+    double pressure_residual_rel = 0.0;
     double max_fredholm_defect = 0.0;
     double max_rbm_orthogonality = 0.0;
     int linear_iterations = 0;
@@ -133,7 +140,8 @@ public:
         mfem::Vector &out_u_mech,
         mfem::Vector &out_f_total,
         QuasistaticSolveDiagnostics &out_diag,
-        std::string &error);
+        std::string &error,
+        mfem::Vector *out_p_mech = nullptr);
 
     /// Solve static equilibrium for a given total nodal load vector f_total (without reassembling f_mel).
     bool solve_for_load(
@@ -141,7 +149,8 @@ public:
         const mfem::SparseMatrix *k_rot_opt,
         mfem::Vector &out_u_mech,
         QuasistaticSolveDiagnostics &out_diag,
-        std::string &error);
+        std::string &error,
+        mfem::Vector *out_p_mech = nullptr);
 
     /// Exact cancellation-free primal-dual energy increment Delta E_mech*(m1, m0) for PGBB / NCG
     /// (04-implementacja-numeryczna-fem-cudss-mkl-mpi.md §1.5):
@@ -149,8 +158,8 @@ public:
     ///                   + 0.5*(U0^T (k_rot1_u1 - k_rot0_u0) - (U1 - U0)^T k_rot0_u0)
     ///                   + delta_e_mel0_j
     /// where r_k = (K + K_rot(m_k)) U_k - f_k over ALL DOFs (preserving exact non-zero Dirichlet work!).
-    /// If k_rot0_u0_opt / k_rot1_u1_opt are provided, exact state-varying K_rot(m0) != K_rot(m1)
-    /// is handled identically; otherwise k_rot_opt is used for both states.
+    /// For Taylor-Hood mixed u-p, pass p0_opt / p1_opt so r_u includes B^T p and exact pressure
+    /// residual correction -0.5*(p1 + p0)^T (r_p1 - r_p0) is included.
     double compute_primal_dual_energy_increment(
         const mfem::Vector &u0,
         const mfem::Vector &f0,
@@ -159,7 +168,9 @@ public:
         const mfem::SparseMatrix *k_rot_opt = nullptr,
         double delta_e_mel0_j = 0.0,
         const mfem::Vector *k_rot0_u0_opt = nullptr,
-        const mfem::Vector *k_rot1_u1_opt = nullptr) const;
+        const mfem::Vector *k_rot1_u1_opt = nullptr,
+        const mfem::Vector *p0_opt = nullptr,
+        const mfem::Vector *p1_opt = nullptr) const;
 
     /// Project U_mech orthogonal to every component's M_s-orthonormal RBM basis (2-pass MGS)
     /// and return max_s ||R_{M,s}^T M_s U_s||_2 / (||U_s||_{M_s} + eps_min).
@@ -167,8 +178,20 @@ public:
 
     const MechanicalSubMeshSpace *mesh_space() const noexcept { return mesh_space_; }
     const std::string &resolved_linear_solver() const noexcept { return resolved_solver_label_; }
+    const mfem::Vector &last_pressure() const noexcept { return last_p_mech_; }
 
 private:
+    bool solve_for_load_taylor_hood(
+        const mfem::Vector &f_total,
+        const mfem::SparseMatrix *k_rot_opt,
+        const mfem::SparseMatrix *k_stat,
+        const NodalRotationConstraintPlan &roller_plan,
+        const std::vector<uint8_t> &ess_mask,
+        mfem::Vector &out_u_mech,
+        mfem::Vector &out_p_mech,
+        QuasistaticSolveDiagnostics &out_diag,
+        std::string &error);
+
     MechanicalSubMeshSpace *mesh_space_ = nullptr;
     FemElasticOperators *ops_ = nullptr;
     MechanicalConstraintSet constraints_{};
@@ -183,7 +206,10 @@ private:
     std::unique_ptr<mfem::SparseMatrix> cached_a_elim_;
     NodalRotationConstraintPlan cached_solve_plan_{};
     mfem::Vector cached_au_ess_;
+    mfem::Vector cached_bu_ess_;
     double cached_diag_scale_ = 1.0;
+    double cached_alpha_p_ = 1.0;
+    mfem::Vector last_p_mech_;
     std::string resolved_solver_label_;
 };
 
