@@ -56,7 +56,6 @@ pub fn run_api() {
         }
         return;
     }
-    // `#[tokio::main]` turns this async entrypoint into a synchronous function.
     run_api_server()
 }
 
