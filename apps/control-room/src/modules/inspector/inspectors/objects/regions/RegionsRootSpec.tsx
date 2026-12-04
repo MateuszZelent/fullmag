@@ -376,6 +376,7 @@ export function RegionsCollectionInspectorPanel({ selection }: InspectorPanelPro
       objectId,
       ownerBounds,
       scene.data,
+      selection,
       sessionScopeKey,
       starterName,
       starterPriorityText,
