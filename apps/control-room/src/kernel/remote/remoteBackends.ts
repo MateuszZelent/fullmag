@@ -323,6 +323,7 @@ export async function testRemoteBackendConnection(config: {
   const normalized = parsedUrl.normalizedBaseUrl;
 
   const api = new ControlRoomApi({
+    allowLocalAuthoringPin: false,
     authToken: trimmedToken,
     baseUrl: normalized,
     credentialsMode: config.useCredentials ? "include" : undefined,

@@ -416,6 +416,7 @@ pub(super) fn verify() -> Result<()> {
 
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
     let platform_url = format!(

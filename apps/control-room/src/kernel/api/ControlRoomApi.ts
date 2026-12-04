@@ -15,7 +15,11 @@ import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
-import { normalizeControlRoomApiBase, rewriteSessionScopedApiPath } from "./apiRuntimeTarget";
+import {
+  normalizeControlRoomApiBase,
+  resolveControlRoomApiBase,
+  rewriteSessionScopedApiPath,
+} from "./apiRuntimeTarget";
 import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_BRANCHES_V2_PATH,
@@ -279,6 +283,7 @@ import {
   workspaceItemArchiveUrl,
   workspaceItemThumbnailUrl,
   SESSIONS_PATH,
+  SESSION_BY_ID_PATH,
   SESSION_PREVIEW_PATH,
   SESSION_PREVIEW_FROM_SCRIPT_PATH,
   SESSION_EVENTS_COMMUNICATION_POLICY_PATH,
@@ -1243,6 +1248,12 @@ function delay(ms: number, signal?: AbortSignal | null): Promise<void> {
 }
 
 export interface ControlRoomApiOptions {
+  /**
+   * Whether this API client targets the local sidecar owned by this window and
+   * may attach the local Tauri authoring/operator capability (`x-fullmag-authoring-pin`
+   * / `x-fullmag-operator-token`). Must be `false` for remote backends.
+   */
+  allowLocalAuthoringPin?: boolean;
   authToken?: string | null;
   credentialsMode?: RequestCredentials;
   expectedApiInstance?: string | null;
@@ -1340,9 +1351,67 @@ export function isGuardedModelMutationPath(path: string): boolean {
   );
 }
 
+const LOCAL_LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const OPERATOR_TOKEN_HEADER = "x-fullmag-operator-token";
+
+function isLoopbackApiBase(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return LOCAL_LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function sameApiOrigin(a: string, b: string): boolean {
+  try {
+    const urlA = new URL(a);
+    const urlB = new URL(b);
+    return (
+      urlA.protocol === urlB.protocol &&
+      urlA.hostname.toLowerCase() === urlB.hostname.toLowerCase() &&
+      urlA.port === urlB.port
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveAllowLocalAuthoringPin(
+  explicit: boolean | undefined,
+  resolvedBaseUrl: string,
+  rawBaseUrl: string | undefined,
+): boolean {
+  if (explicit === false) {
+    return false;
+  }
+  const localBase = resolveControlRoomApiBase();
+  const matchesLocalBase = sameApiOrigin(resolvedBaseUrl, localBase);
+  if (explicit === true) {
+    return matchesLocalBase || isLoopbackApiBase(resolvedBaseUrl);
+  }
+  if (rawBaseUrl === undefined) {
+    return matchesLocalBase || isLoopbackApiBase(resolvedBaseUrl);
+  }
+  if (typeof window !== "undefined") {
+    return matchesLocalBase;
+  }
+  if (localBase !== "http://localhost") {
+    return matchesLocalBase;
+  }
+  return isLoopbackApiBase(resolvedBaseUrl);
+}
+
 function scriptAuthoringHeaders(
   options?: ScriptApplyOptions,
+  allowLocalAuthoringPin = true,
 ): Record<string, string> | undefined {
+  if (!allowLocalAuthoringPin) {
+    return undefined;
+  }
   const headers: Record<string, string> = {};
   if (options?.authoringPin) {
     headers[SCRIPT_AUTHORING_PIN_HEADER] = options.authoringPin;
@@ -1421,6 +1490,7 @@ export class ControlRoomApi {
 
   private activeSessionId: string | null;
   private activeSessionGeneration = 0;
+  private readonly allowLocalAuthoringPin: boolean;
   private readonly authToken: string | null;
   private readonly credentialsMode: RequestCredentials | undefined;
   private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
@@ -1475,10 +1545,9 @@ export class ControlRoomApi {
         options,
       ),
     delete: (sessionId: string, options?: RequestOptions) =>
-      this.deleteJson<void>(
-        `${SESSIONS_PATH}/${encodeURIComponent(sessionId)}` as OpenApiV2Path,
-        options,
-      ),
+      this.deleteJson<void>(SESSION_BY_ID_PATH, options, {
+        path: { session_id: sessionId },
+      }),
     current: {
       status: (options?: RequestOptions) =>
         this.requestJson<LiveStatusResource>(SESSION_STATUS_PATH, options),
@@ -1617,7 +1686,9 @@ export class ControlRoomApi {
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         { path: { node_id: nodeId } },
         {
-          "x-fullmag-operator-token": options.operatorCapability,
+          ...(this.allowLocalAuthoringPin
+            ? { [OPERATOR_TOKEN_HEADER]: options.operatorCapability }
+            : {}),
           "If-Match": `"compute-node-policy:${nodeId}:${options.expectedRevision}"`,
         },
       ),
@@ -1631,7 +1702,9 @@ export class ControlRoomApi {
         input,
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         undefined,
-        { "x-fullmag-operator-token": options.operatorCapability },
+        this.allowLocalAuthoringPin
+          ? { [OPERATOR_TOKEN_HEADER]: options.operatorCapability }
+          : undefined,
       ),
     outputStorageDefaults: (options?: RequestOptions) =>
       this.requestJson<OutputStorageDefaultsResource>(PLATFORM_OUTPUT_STORAGE_PATH, options),
@@ -3722,7 +3795,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     bindScript: (
       request: ScriptBindRequest,
@@ -3733,7 +3806,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     saveScript: (
       request: ScriptSaveRequest,
@@ -3753,7 +3826,7 @@ export class ControlRoomApi {
         request,
         options,
         undefined,
-        scriptAuthoringHeaders(options),
+        scriptAuthoringHeaders(options, this.allowLocalAuthoringPin),
       ),
     syncAuthoringScript: (
       request: ScriptSyncRequest,
@@ -4582,6 +4655,7 @@ export class ControlRoomApi {
   };
 
   constructor({
+    allowLocalAuthoringPin,
     authToken = null,
     credentialsMode,
     baseUrl,
@@ -4596,6 +4670,11 @@ export class ControlRoomApi {
     sessionId = null,
   }: ControlRoomApiOptions = {}) {
     this.baseUrl = resolveBaseUrl(baseUrl);
+    this.allowLocalAuthoringPin = resolveAllowLocalAuthoringPin(
+      allowLocalAuthoringPin,
+      this.baseUrl,
+      baseUrl,
+    );
     this.activeSessionId = sanitizeSessionIdOption(sessionId);
     this.authToken = normalizeAuthTokenOption(authToken);
     this.credentialsMode = credentialsMode;
@@ -4620,6 +4699,10 @@ export class ControlRoomApi {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  isLocalAuthoringPinAllowed(): boolean {
+    return this.allowLocalAuthoringPin;
   }
 
   getActiveSessionId(): string | null {
@@ -5709,6 +5792,10 @@ export class ControlRoomApi {
       throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, null, "API_INSTANCE_MISMATCH");
     }
     const headers = new Headers(init.headers);
+    if (!this.allowLocalAuthoringPin) {
+      headers.delete(SCRIPT_AUTHORING_PIN_HEADER);
+      headers.delete(OPERATOR_TOKEN_HEADER);
+    }
     if (this.expectedApiInstance) {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }

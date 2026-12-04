@@ -18,7 +18,7 @@ use crate::communication_policy::{
     LIVE_PUBLISH_FAST_INTERVAL, LIVE_PUBLISH_MIN_INTERVAL, LIVE_SCALAR_TELEMETRY_INTERVAL,
 };
 use crate::control_room::{
-    api_base_url, api_is_ready, api_port, current_live_api_client, sync_current_live_delta,
+    api_base_url, api_is_ready, api_port, sync_current_live_delta,
     sync_current_live_snapshot,
 };
 use crate::feature_flags::FeatureFlags;
@@ -5596,17 +5596,30 @@ mod tests {
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().expect("accept owner_session_lost probe");
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).expect("read request");
-                captured_srv
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).expect("write response");
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("GET /healthz ") {
+                        let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                            health.len()
+                        );
+                        stream.write_all(reply.as_bytes()).expect("write healthz");
+                        continue;
+                    }
+                    captured_srv.lock().unwrap().push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write response");
+                    break;
+                }
             }
         });
 
@@ -6111,40 +6124,44 @@ fn owner_session_lost_at_base(
         return false;
     }
     let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&status_url);
-    let mut request = crate::control_room::with_api_auth_for_url(
-        current_live_api_client().get(&status_url),
-        &status_url,
-    );
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
     if let Some(scope) = publisher_scope {
         if let Ok(Some(scope_header)) = scope.current_scope_header_for_session(session_id) {
-            request = request.header(
-                crate::control_room::live_publisher_scope::HEADER_NAME,
+            extra_headers.push((
+                crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
                 scope_header,
-            );
+            ));
         }
-        if pinned_instance.is_none() {
-            if let Some(instance_id) = scope.current_api_instance_id() {
-                request = request.header("x-fullmag-api-instance", instance_id);
-            }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
         }
     }
-    let Ok(response) = request.send() else {
+    let Ok(response) = crate::control_room::send_verified_api_request(
+        "GET",
+        &status_url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        std::time::Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    ) else {
         return false;
     };
     // A publisher can legitimately reach the API before its first snapshot
     // has been accepted. Treat an unbound 404 as bootstrap grace so the
     // worker can publish that snapshot; once bound to a session slot, 404 or
     // 409 means the owned session slot was retired or replaced.
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if response.status == 404 {
         return publisher_scope.is_some_and(|scope| scope.is_bound().unwrap_or(false));
     }
-    if response.status() == reqwest::StatusCode::CONFLICT {
+    if response.status == 409 {
         return true;
     }
     let Some(current_session_id) = response
         .error_for_status()
         .ok()
-        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .and_then(|()| response.json::<serde_json::Value>().ok())
         .and_then(|body| {
             body.get("session")
                 .and_then(|session| session.get("session_id"))

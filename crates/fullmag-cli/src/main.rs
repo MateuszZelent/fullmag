@@ -1147,6 +1147,9 @@ fn launch_ui(ui: UiCli) -> Result<()> {
     let initial_api_instance = runtime_binding.api_instance_id().to_owned();
     let mut ui_child =
         crate::control_room::open_in_tauri(&ready, intent, runtime_binding.api_instance_id())?;
+    if let Some(window_bridge) = ready.window_bridge.take() {
+        control_room_guard.attach_window_bridge(window_bridge);
+    }
     // Native startup has an owned observer and cannot delay opening the window.
     let mut runtime_attach = match runtime_binding.start() {
         Ok(attach) => attach,

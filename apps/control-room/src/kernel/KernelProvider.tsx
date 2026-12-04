@@ -129,6 +129,7 @@ import { resolveControlRoomModules } from "@/modules";
 installPerformanceMeasureGuard();
 
 export interface KernelConnectionConfig {
+  readonly allowLocalAuthoringPin?: boolean;
   readonly authToken?: string | null;
   readonly baseUrl?: string;
   readonly credentialsMode?: RequestCredentials;
@@ -164,6 +165,7 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   const commands = new CommandRegistry();
   const isExplicitRemote = Boolean(connection?.baseUrl);
   const api = new ControlRoomApi({
+    allowLocalAuthoringPin: connection?.allowLocalAuthoringPin ?? !isExplicitRemote,
     authToken: connection?.authToken ?? null,
     baseUrl: connection?.baseUrl ?? resolveControlRoomApiBase(),
     binaryDecodeScheduler,

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -136,6 +137,7 @@ enum RegistryBacking {
 #[derive(Clone, Debug)]
 pub struct GpuReservationRegistry {
     backing: RegistryBacking,
+    fail_next_releases: Arc<AtomicUsize>,
 }
 
 impl GpuReservationRegistry {
@@ -143,6 +145,7 @@ impl GpuReservationRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             backing: RegistryBacking::File(path.into()),
+            fail_next_releases: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -152,7 +155,30 @@ impl GpuReservationRegistry {
             backing: RegistryBacking::Memory(Arc::new(Mutex::new(
                 GpuReservationLedgerDoc::default(),
             ))),
+            fail_next_releases: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Fault-injection hook for tests: causes the next `release` or
+    /// `release_by_owner` call to fail with `GpuReservationError::Storage`.
+    #[doc(hidden)]
+    pub fn fail_next_release_for_test(&self) {
+        self.fail_next_releases.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn consume_injected_release_failure(&self) -> Result<(), GpuReservationError> {
+        let injected = self
+            .fail_next_releases
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok();
+        if injected {
+            return Err(GpuReservationError::Storage(
+                "injected GPU reservation release failure".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolve the default registry path from Fullmag's environment hierarchy:
@@ -202,16 +228,29 @@ impl GpuReservationRegistry {
         })
     }
 
+    /// List all active reservations owned by `(owner_kind, owner_id)`.
+    pub fn list_active_for_owner(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+    ) -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
+        let active = self.list_active()?;
+        Ok(active
+            .into_iter()
+            .filter(|r| r.owner_kind == owner_kind && r.owner_id == owner_id)
+            .collect())
+    }
+
     /// Find the active reservation owned by `(owner_kind, owner_id)`.
     pub fn find_for_owner(
         &self,
         owner_kind: GpuReservationOwnerKind,
         owner_id: &str,
     ) -> Result<Option<GpuReservationRecord>, GpuReservationError> {
-        let active = self.list_active()?;
-        Ok(active
+        Ok(self
+            .list_active_for_owner(owner_kind, owner_id)?
             .into_iter()
-            .find(|r| r.owner_kind == owner_kind && r.owner_id == owner_id))
+            .next())
     }
 
     /// Acquire or renew an exclusive GPU reservation.
@@ -414,6 +453,7 @@ impl GpuReservationRegistry {
         reservation_id: &str,
         expected_owner_id: Option<&str>,
     ) -> Result<Option<GpuReservationRecord>, GpuReservationError> {
+        self.consume_injected_release_failure()?;
         let now = now_unix_ms();
         self.with_locked_doc(true, |doc| {
             let mut changed = prune_stale_records(doc, now);
@@ -436,6 +476,7 @@ impl GpuReservationRegistry {
         owner_kind: GpuReservationOwnerKind,
         owner_id: &str,
     ) -> Result<usize, GpuReservationError> {
+        self.consume_injected_release_failure()?;
         let now = now_unix_ms();
         self.with_locked_doc(true, |doc| {
             let mut changed = prune_stale_records(doc, now);
@@ -1154,5 +1195,92 @@ mod tests {
             Some(res_a)
         );
         assert_eq!(registry.list_active().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_active_for_owner_returns_all_owner_leases_and_fault_injector_fails_release_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = GpuReservationRegistry::open(dir.path().join("gpu-reservations.v1.json"));
+
+        let res_a = registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_A.into(),
+                gpu_name: "RTX 3080".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-1".into(),
+                owner_label: "Study 1".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: false,
+            })
+            .unwrap();
+        let res_b = registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_B.into(),
+                gpu_name: "RTX 2080 Ti".into(),
+                gpu_ordinal_hint: Some(1),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-1".into(),
+                owner_label: "Study 1".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: false,
+            })
+            .unwrap();
+
+        let owned = registry
+            .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
+            .unwrap();
+        assert_eq!(owned.len(), 2);
+        assert!(owned.iter().any(|r| r.reservation_id == res_a.reservation_id));
+        assert!(owned.iter().any(|r| r.reservation_id == res_b.reservation_id));
+
+        registry.fail_next_release_for_test();
+        let err = registry
+            .release(&res_a.reservation_id, Some("session-1"))
+            .unwrap_err();
+        assert!(matches!(err, GpuReservationError::Storage(_)));
+        assert_eq!(
+            registry
+                .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let removed = registry
+            .release(&res_a.reservation_id, Some("session-1"))
+            .unwrap();
+        assert_eq!(removed, Some(res_a));
+        assert_eq!(
+            registry
+                .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
+                .unwrap(),
+            vec![res_b]
+        );
+
+        registry.fail_next_release_for_test();
+        let err = registry
+            .release_by_owner(GpuReservationOwnerKind::Session, "session-1")
+            .unwrap_err();
+        assert!(matches!(err, GpuReservationError::Storage(_)));
+        assert_eq!(
+            registry
+                .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .release_by_owner(GpuReservationOwnerKind::Session, "session-1")
+                .unwrap(),
+            1
+        );
+        assert!(registry
+            .list_active_for_owner(GpuReservationOwnerKind::Session, "session-1")
+            .unwrap()
+            .is_empty());
     }
 }

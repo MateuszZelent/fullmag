@@ -386,7 +386,7 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     }
 }
 
-fn sanitize_session_folder(session_id: &str) -> String {
+fn legacy_sanitize_session_folder(session_id: &str) -> String {
     let sanitized: String = session_id
         .trim()
         .chars()
@@ -405,18 +405,44 @@ fn sanitize_session_folder(session_id: &str) -> String {
     }
 }
 
+/// Collision-free per-session folder key combining a readable sanitized prefix
+/// (up to 40 ASCII `[A-Za-z0-9_-]` chars) with a 16-hex-char SHA-256 digest of
+/// the full raw `session_id` so distinct IDs (such as `sample.1` vs `sample_1`)
+/// never collide.
+pub(crate) fn session_folder_key(session_id: &str) -> String {
+    let prefix: String = session_id
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let prefix = if prefix.is_empty() {
+        "default"
+    } else {
+        prefix.as_str()
+    };
+    let digest = sha256_hex(session_id.as_bytes());
+    format!("{prefix}-{}", &digest[..16])
+}
+
 /// Per-session canonical script path for scratch sessions that have no input script.
 /// Isolates concurrent scratch sessions so syncing one never overwrites another.
 pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str) -> PathBuf {
     workspace_root
         .join("sessions")
-        .join(sanitize_session_folder(session_id))
+        .join(session_folder_key(session_id))
         .join("scene_document.py")
 }
 
 /// Managed export copy for a user script scoped per session and keyed by full
 /// canonical binding identity:
-/// `<workspace_root>/sessions/<sanitized_session_id>/exports/<stem>-<binding_hash8>.canonical.py`
+/// `<workspace_root>/sessions/<session_folder_key>/exports/<stem>-<binding_hash8>.canonical.py`
 /// so neither concurrent sessions nor two files sharing a basename ever collide.
 pub(crate) fn managed_export_copy_path(
     workspace_root: &Path,
@@ -432,9 +458,49 @@ pub(crate) fn managed_export_copy_path(
     let binding_hash = sha256_hex(canonical.to_string_lossy().as_bytes());
     workspace_root
         .join("sessions")
-        .join(sanitize_session_folder(session_id))
+        .join(session_folder_key(session_id))
         .join("exports")
         .join(format!("{stem}-{}.canonical.py", &binding_hash[..8]))
+}
+
+pub(crate) fn legacy_managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("script");
+    let canonical = comparable_path(script_path);
+    let binding_hash = sha256_hex(canonical.to_string_lossy().as_bytes());
+    workspace_root
+        .join("sessions")
+        .join(legacy_sanitize_session_folder(session_id))
+        .join("exports")
+        .join(format!("{stem}-{}.canonical.py", &binding_hash[..8]))
+}
+
+/// Verify whether a legacy-path managed export copy belongs to this session by
+/// requiring an exact match on both `last_synced.path` and on-disk SHA-256.
+/// Never blindly reads a legacy lossy folder that could belong to another session.
+pub(crate) fn verified_legacy_managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
+) -> Option<PathBuf> {
+    let synced = last_synced?;
+    let legacy = legacy_managed_export_copy_path(workspace_root, session_id, script_path);
+    if comparable_path(&synced.path) != comparable_path(&legacy) {
+        return None;
+    }
+    let bytes = fs::read(&legacy).ok()?;
+    if fullmag_session::hex_sha256(&bytes) != synced.script_sha256 {
+        return None;
+    }
+    Some(legacy)
 }
 
 pub(crate) fn session_script_summary(
@@ -844,11 +910,14 @@ fn ensure_expected_scene_revision(
 
 /// Resolve the canonical script path for a session using the same rule as
 /// `GET /model/script`: for `user_file` sessions, prefer the per-session
-/// managed export copy when present; otherwise fall back to `script_path`.
-pub(crate) fn resolve_canonical_script_path(
+/// collision-free managed export copy when present; only fall back to a legacy
+/// folder copy when verified by matching `last_synced` path and digest;
+/// otherwise fall back to `script_path`.
+pub(crate) fn resolve_canonical_script_path_with_verified_sync(
     workspace_root: &Path,
     session_id: &str,
     script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
 ) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
     let origin = script_origin(workspace_root, &script_path.to_string_lossy());
     if origin == SCRIPT_ORIGIN_USER_FILE {
@@ -856,9 +925,26 @@ pub(crate) fn resolve_canonical_script_path(
         if copy.is_file() {
             return (copy.clone(), origin, Some(copy), true);
         }
+        if let Some(legacy) = verified_legacy_managed_export_copy_path(
+            workspace_root,
+            session_id,
+            script_path,
+            last_synced,
+        ) {
+            return (legacy.clone(), origin, Some(legacy), true);
+        }
         return (script_path.to_path_buf(), origin, None, false);
     }
     (script_path.to_path_buf(), origin, None, true)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_canonical_script_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    resolve_canonical_script_path_with_verified_sync(workspace_root, session_id, script_path, None)
 }
 
 pub(crate) async fn get_current_live_script_source(
@@ -899,6 +985,7 @@ fn get_current_live_script_source_inner(
             script_path: PathBuf,
             script_revision: u64,
             scene_revision: Option<u64>,
+            scene_document: Option<SceneDocument>,
             script_binding_id: String,
             binding_revision: u64,
             origin: &'static str,
@@ -947,6 +1034,7 @@ fn get_current_live_script_source_inner(
                 script_path: PathBuf::from(&trimmed_path),
                 script_revision: snapshot.script_revision,
                 scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
+                scene_document: snapshot.scene_document.clone(),
                 script_binding_id,
                 binding_revision,
                 origin,
@@ -968,9 +1056,20 @@ fn get_current_live_script_source_inner(
             binding_revision,
             origin,
         } => {
+            let last_synced = state.last_synced_canonical_script.read().await.clone();
             let managed_copy_path = if origin == SCRIPT_ORIGIN_USER_FILE {
                 let copy = managed_export_copy_path(&workspace_root, &session_id, &script_path);
-                copy.is_file().then(|| copy.display().to_string())
+                if copy.is_file() {
+                    Some(copy.display().to_string())
+                } else {
+                    verified_legacy_managed_export_copy_path(
+                        &workspace_root,
+                        &session_id,
+                        &script_path,
+                        last_synced.as_ref(),
+                    )
+                    .map(|legacy| legacy.display().to_string())
+                }
             } else {
                 None
             };
@@ -1290,10 +1389,12 @@ fn get_current_live_script_source_inner(
             script_path,
             script_revision,
             scene_revision,
+            scene_document,
             script_binding_id,
             binding_revision,
             origin,
         } => {
+            let last_synced = state.last_synced_canonical_script.read().await.clone();
             let original_script_path = script_path.clone();
             let mut managed_copy_path = None;
             // Bind initial read of a `user_file` strictly to the user's original
@@ -1303,6 +1404,13 @@ fn get_current_live_script_source_inner(
                 let copy = managed_export_copy_path(&workspace_root, &session_id, &script_path);
                 if copy.is_file() {
                     managed_copy_path = Some(copy.display().to_string());
+                } else if let Some(legacy) = verified_legacy_managed_export_copy_path(
+                    &workspace_root,
+                    &session_id,
+                    &script_path,
+                    last_synced.as_ref(),
+                ) {
+                    managed_copy_path = Some(legacy.display().to_string());
                 }
                 (script_path, false)
             } else {
@@ -1319,7 +1427,7 @@ fn get_current_live_script_source_inner(
             let script_display = read_path.display().to_string();
             let source_path = read_path.clone();
             let disk_path = original_script_path.clone();
-            let (source, disk_sha256, disk_normalized_sha256) =
+            let (disk_file_source, disk_sha256, disk_normalized_sha256) =
                 run_blocking_script_operation(move || {
                     let source = std::fs::read_to_string(&source_path).map_err(|error| {
                         ApiError::internal(format!(
@@ -1345,6 +1453,66 @@ fn get_current_live_script_source_inner(
                 })
                 .await?;
 
+            let mut source = disk_file_source;
+            let mut effective_canonical = canonical;
+            let mut effective_scene_revision = scene_revision;
+            let mut effective_unpatched_scene_drift = false;
+
+            if origin == SCRIPT_ORIGIN_GENERATED {
+                if let (Some(doc), Some(synced)) = (scene_document.as_ref(), last_synced.as_ref()) {
+                    let current_scene_sha256 = canonical_scene_document_sha256(doc)?;
+                    let synced_matches_scene =
+                        comparable_path(&synced.path) == comparable_path(&read_path)
+                            && synced.scene_revision == doc.revision
+                            && synced.scene_sha256 == current_scene_sha256
+                            && disk_sha256.as_deref() == Some(synced.script_sha256.as_str());
+                    if !synced_matches_scene {
+                        let repo_root = state.repo_root.clone();
+                        let ws_root = workspace_root.clone();
+                        let doc_for_render = doc.clone();
+                        let rendered = run_blocking_script_operation(move || {
+                            let generated = render_accepted_scene_source_bounded(
+                                &repo_root,
+                                &ws_root,
+                                &doc_for_render,
+                            )?;
+                            let text =
+                                std::fs::read_to_string(&generated.path).map_err(|error| {
+                                    ApiError::internal(format!(
+                                        "failed to read rendered canonical scene script '{}': {error}",
+                                        generated.path.display()
+                                    ))
+                                })?;
+                            if text.trim().is_empty() {
+                                return Err(ApiError::unprocessable_with_code(
+                                    "accepted_ui_source_missing",
+                                    "canonical UI export did not produce executable source",
+                                ));
+                            }
+                            Ok(text)
+                        })
+                        .await;
+                        match rendered {
+                            Ok(rendered_source) => {
+                                source = rendered_source;
+                                effective_canonical = true;
+                                effective_scene_revision = Some(doc.revision);
+                                effective_unpatched_scene_drift = false;
+                            }
+                            Err(_) => {
+                                // Rendering failed (e.g. incomplete physics): fall back
+                                // honestly to the disk file with its synced revision and
+                                // explicit drift instead of claiming stale Python matches
+                                // the edited scene revision.
+                                effective_canonical = false;
+                                effective_scene_revision = Some(synced.scene_revision);
+                                effective_unpatched_scene_drift = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let source_sha256 = sha256_hex(source.as_bytes());
             let source_normalized_sha256 = normalized_lf_sha256_hex(source.as_bytes());
             let analysis = fullmag_script_cst::analyze_script_with_path(
@@ -1365,9 +1533,9 @@ fn get_current_live_script_source_inner(
                 source,
                 origin: origin.to_string(),
                 managed_copy_path,
-                canonical,
+                canonical: effective_canonical,
                 script_revision,
-                scene_revision,
+                scene_revision: effective_scene_revision,
                 script_binding_id,
                 binding_revision,
                 source_sha256,
@@ -1377,7 +1545,7 @@ fn get_current_live_script_source_inner(
                 unsaved_to_disk,
                 disk_drift: false,
                 bindings: analysis.bindings,
-                unpatched_scene_drift: false,
+                unpatched_scene_drift: effective_unpatched_scene_drift,
             })
         }
     }

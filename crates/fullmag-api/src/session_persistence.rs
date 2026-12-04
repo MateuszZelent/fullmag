@@ -3029,11 +3029,13 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
             synced,
         )
     };
-    let (resolved_script_path, origin, _, canonical) = crate::script::resolve_canonical_script_path(
-        &state.current_workspace_root,
-        &session_id,
-        &script_path,
-    );
+    let (resolved_script_path, origin, _, canonical) =
+        crate::script::resolve_canonical_script_path_with_verified_sync(
+            &state.current_workspace_root,
+            &session_id,
+            &script_path,
+            last_synced.as_ref(),
+        );
     let read_regular_non_empty = |path: &Path| -> Result<Vec<u8>, ApiError> {
         let metadata = std::fs::symlink_metadata(path).map_err(|_| {
             ApiError::unprocessable(

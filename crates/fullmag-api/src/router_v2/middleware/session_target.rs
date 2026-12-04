@@ -216,6 +216,36 @@ fn extract_query_session_id(uri: &Uri) -> Option<String> {
     None
 }
 
+fn stale_session_scope_response(req_headers: &axum::http::HeaderMap) -> Response {
+    let mut response = ApiError::conflict_with_code(
+        "request_context_stale",
+        "request_context_stale",
+    )
+    .into_response();
+    attach_early_contract_headers(req_headers, &mut response);
+    response
+}
+
+async fn resolve_scoped_session_context(
+    root_state: &AppState,
+    session_id: &str,
+) -> Option<Arc<LiveSessionContext>> {
+    if let Some(ctx) = root_state.get_live_session(session_id) {
+        return Some(ctx);
+    }
+    let bound_matches = root_state
+        .bound_session
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|snap| snap.session.session_id == session_id);
+    if bound_matches {
+        return Some(root_state.bound_session.clone());
+    }
+    None
+}
+
 async fn dispatch_session_target(
     State(dispatcher): State<Arc<SessionTargetDispatcher>>,
     mut req: Request<Body>,
@@ -226,9 +256,11 @@ async fn dispatch_session_target(
     if is_scoped_v1_internal_live_path(&path) {
         let router = match inspect_session_scope_header(req.headers()) {
             ScopedHeaderLookup::Valid(scope) => {
-                match dispatcher.root_state.get_live_session(&scope.session_id) {
+                match resolve_scoped_session_context(&dispatcher.root_state, &scope.session_id)
+                    .await
+                {
                     Some(ctx) => dispatcher.router_for_context(Some(&scope.session_id), &ctx),
-                    None => dispatcher.root_router.clone(),
+                    None => return stale_session_scope_response(req.headers()),
                 }
             }
             ScopedHeaderLookup::Invalid => dispatcher.root_router.clone(),
@@ -274,11 +306,16 @@ async fn dispatch_session_target(
             if is_scoped_v2_current_internal_live_subpath(rest) {
                 let router = match inspect_session_scope_header(req.headers()) {
                     ScopedHeaderLookup::Valid(scope) => {
-                        match dispatcher.root_state.get_live_session(&scope.session_id) {
+                        match resolve_scoped_session_context(
+                            &dispatcher.root_state,
+                            &scope.session_id,
+                        )
+                        .await
+                        {
                             Some(ctx) => {
                                 dispatcher.router_for_context(Some(&scope.session_id), &ctx)
                             }
-                            None => dispatcher.root_router.clone(),
+                            None => return stale_session_scope_response(req.headers()),
                         }
                     }
                     ScopedHeaderLookup::Invalid => dispatcher.root_router.clone(),
@@ -295,7 +332,24 @@ async fn dispatch_session_target(
             }
             let (current_id, ctx) = match dispatcher.root_state.current_live_session_entry() {
                 Some((id, ctx)) => (Some(id), ctx),
-                None => (None, dispatcher.root_state.bound_session.clone()),
+                None => {
+                    if let ScopedHeaderLookup::Valid(scope) =
+                        inspect_session_scope_header(req.headers())
+                    {
+                        let bound_matches = dispatcher
+                            .root_state
+                            .bound_session
+                            .current_live_state
+                            .read()
+                            .await
+                            .as_ref()
+                            .is_some_and(|snap| snap.session.session_id == scope.session_id);
+                        if !bound_matches {
+                            return stale_session_scope_response(req.headers());
+                        }
+                    }
+                    (None, dispatcher.root_state.bound_session.clone())
+                }
             };
             let router = dispatcher.router_for_context(current_id.as_deref(), &ctx);
             return REQUESTED_SESSION_TARGET

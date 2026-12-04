@@ -690,8 +690,8 @@ class FrontendDevContractTests(TestCase):
                 {"FULLMAG_DOCKER_ROLE": "frontend", "FULLMAG_DOCKER_FRONTEND": "dev"},
                 clear=False,
             ), patch.object(healthcheck, "_check_frontend_dev_liveness") as check, patch.object(
-                healthcheck.urllib.request,
-                "urlopen",
+                healthcheck.http.client,
+                "HTTPConnection",
                 side_effect=AssertionError("frontend healthcheck must not use HTTP"),
             ):
                 healthcheck._run()

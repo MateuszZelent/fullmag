@@ -1572,18 +1572,37 @@ mod tests {
             for idx in 0..2 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    captured_srv
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                    let resp = if idx == 0 {
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    } else {
-                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"code\":\"API_INSTANCE_MISMATCH\"}"
-                    };
-                    let _ = stream.write_all(resp.as_bytes());
+                    loop {
+                        let mut buf = [0u8; 4096];
+                        let n = match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /healthz ") {
+                            let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                                health.len()
+                            );
+                            if stream.write_all(reply.as_bytes()).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        captured_srv.lock().unwrap().push(req);
+                        let resp = if idx == 0 {
+                            format!(
+                                "HTTP/1.1 204 No Content\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {pinned_instance}\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{{\"code\":\"API_INSTANCE_MISMATCH\"}}"
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
                 }
             }
         });
@@ -2039,17 +2058,30 @@ mod tests {
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().expect("accept status probe");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).expect("read request");
-                captured_srv
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).expect("write response");
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("GET /healthz ") {
+                        let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                            health.len()
+                        );
+                        stream.write_all(reply.as_bytes()).expect("write healthz");
+                        continue;
+                    }
+                    captured_srv.lock().unwrap().push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write response");
+                    break;
+                }
             }
         });
 
@@ -2142,14 +2174,30 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept display-selection");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).expect("read request");
-            *captured_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).expect("write response");
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("GET /healthz ") {
+                    let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                        health.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write healthz");
+                    continue;
+                }
+                *captured_srv.lock().unwrap() = req;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).expect("write response");
+                break;
+            }
         });
 
         std::env::set_var("FULLMAG_API_AUTH_TOKEN", "session-b-display-secret");
@@ -2338,28 +2386,36 @@ fn wait_for_current_live_control_at_url(
         session_id,
         grid_refresh_command_id,
     );
-    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(url);
-    let mut request = crate::control_room::with_api_auth_for_url(
-        current_live_api_client().get(url),
-        url,
-    )
-    .query(&query);
+    let request_url = reqwest::Url::parse_with_params(url, &query)
+        .context("failed to build current live control wait URL")?
+        .to_string();
+    let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&request_url);
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
     if let Some(scope) = publisher_scope {
         if let Some(sid) = session_id {
             if let Some(scope_header) = scope.current_scope_header_for_session(sid)? {
-                request = request.header(
-                    crate::control_room::live_publisher_scope::HEADER_NAME,
+                extra_headers.push((
+                    crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
                     scope_header,
-                );
+                ));
             }
         }
-        if pinned_instance.is_none() {
-            if let Some(instance_id) = scope.current_api_instance_id() {
-                request = request.header("x-fullmag-api-instance", instance_id);
-            }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
         }
     }
-    let response = match request.send() {
+    let request_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000))
+        .max(Duration::from_secs(20));
+    let response = match crate::control_room::send_verified_api_request(
+        "GET",
+        &request_url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        request_timeout,
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    ) {
         Ok(response) => response,
         Err(_) => {
             // A refused or reset connection returns at once; back off so an
@@ -2369,13 +2425,13 @@ fn wait_for_current_live_control_at_url(
         }
     };
 
-    match response.status() {
-        reqwest::StatusCode::NO_CONTENT => Ok(None),
-        reqwest::StatusCode::NOT_FOUND => Ok(None),
-        reqwest::StatusCode::CONFLICT => Err(anyhow::Error::new(LiveControlWaitConflict(
+    match response.status {
+        204 => Ok(None),
+        404 => Ok(None),
+        409 => Err(anyhow::Error::new(LiveControlWaitConflict(
             "current live control wait rejected with HTTP 409 Conflict (API instance or session scope mismatch)".to_string(),
         ))),
-        status if status.is_success() => response
+        status if (200..300).contains(&status) => response
             .json::<SessionCommand>()
             .context("failed to decode current live control command")
             .map(Some),
@@ -2426,34 +2482,39 @@ fn current_live_session_matches_at_base(
         return None;
     }
     let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&url);
-    let mut request = crate::control_room::with_api_auth_for_url(
-        current_live_api_client().get(&url),
-        &url,
-    );
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
     if let Some(scope) = publisher_scope {
         if let Ok(Some(scope_header)) = scope.current_scope_header_for_session(owner_session_id) {
-            request = request.header(
-                crate::control_room::live_publisher_scope::HEADER_NAME,
+            extra_headers.push((
+                crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
                 scope_header,
-            );
+            ));
         }
-        if pinned_instance.is_none() {
-            if let Some(instance_id) = scope.current_api_instance_id() {
-                request = request.header("x-fullmag-api-instance", instance_id);
-            }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
         }
     }
-    let response = request.send().ok()?;
-    match response.status() {
-        reqwest::StatusCode::NOT_FOUND => {
+    let response = crate::control_room::send_verified_api_request(
+        "GET",
+        &url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    )
+    .ok()?;
+    match response.status {
+        404 => {
             if publisher_scope.is_some_and(|scope| !scope.is_bound().unwrap_or(false)) {
                 None
             } else {
                 Some(false)
             }
         }
-        reqwest::StatusCode::CONFLICT => Some(false),
-        status if status.is_success() => {
+        409 => Some(false),
+        status if (200..300).contains(&status) => {
             let body = response.json::<Value>().ok()?;
             let current_session_id = body
                 .get("session")
@@ -2480,30 +2541,35 @@ fn current_live_display_selection_at_url(
 ) -> Result<CurrentDisplaySelection> {
     crate::control_room::ensure_url_transport_security_for_auth(url)?;
     let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(url);
-    let mut request = crate::control_room::with_api_auth_for_url(
-        current_live_api_client().get(url),
-        url,
-    );
+    let mut extra_headers = Vec::new();
+    let mut fallback_instance = None;
     if let Some(scope) = publisher_scope {
         if let Some(sid) = session_id {
             if let Some(scope_header) = scope.current_scope_header_for_session(sid)? {
-                request = request.header(
-                    crate::control_room::live_publisher_scope::HEADER_NAME,
+                extra_headers.push((
+                    crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
                     scope_header,
-                );
+                ));
             }
         }
-        if pinned_instance.is_none() {
-            if let Some(instance_id) = scope.current_api_instance_id() {
-                request = request.header("x-fullmag-api-instance", instance_id);
-            }
+        if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
+            fallback_instance = scope.current_api_instance_id();
         }
     }
-    request
-        .send()
-        .context("failed to fetch current live status for display selection")?
+    let response = crate::control_room::send_verified_api_request(
+        "GET",
+        url,
+        &extra_headers,
+        None,
+        fallback_instance.as_deref(),
+        Duration::from_secs(20),
+        crate::control_room::DEFAULT_MAX_API_RESPONSE_BYTES,
+    )
+    .context("failed to fetch current live status for display selection")?;
+    response
         .error_for_status()
-        .context("current live status endpoint returned error")?
+        .context("current live status endpoint returned error")?;
+    response
         .json::<CurrentDisplaySelection>()
         .context("failed to decode canonical live display selection")
 }

@@ -17,6 +17,7 @@ import {
 } from "./analyzeShellState";
 import { homeView } from "./homeView";
 import { instanceTabs } from "./instanceTabs";
+import { workspaceViewGeneration } from "./localViewGeneration";
 import { sessionPreviewSelection } from "./sessionPreviewSelection";
 
 export type AnalyzeSessionTabMode =
@@ -245,8 +246,12 @@ function publish(next: AnalyzeSessionTabsSnapshot): void {
   ) {
     return;
   }
+  const activeTabChanged = next.activeTabId !== snapshot.activeTabId;
   const tabsChanged = next.tabs !== snapshot.tabs;
   snapshot = next;
+  if (activeTabChanged) {
+    workspaceViewGeneration.bump();
+  }
   if (tabsChanged) {
     writeStoredTabs(next.tabs);
   }

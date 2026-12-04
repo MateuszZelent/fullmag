@@ -109,6 +109,7 @@ pub(crate) fn launch_committed_replacement(
     send_prelisten_input(&mut startup, prepared.envelope_bytes())?;
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(1))
         .build()?;
     let deadline = Instant::now() + Duration::from_secs(20);

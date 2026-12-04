@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 
+import { workspaceViewGeneration } from "./localViewGeneration";
+
 /**
  * Tabs of other Fullmag instances on this host (ADR 0069). Home and this
  * instance's own session are implicit tabs; this store keeps only the other
@@ -81,8 +83,12 @@ function publish(next: InstanceTabsSnapshot): void {
   ) {
     return;
   }
+  const activePortChanged = next.activePort !== snapshot.activePort;
   const portsChanged = next.openPorts !== snapshot.openPorts;
   snapshot = next;
+  if (activePortChanged) {
+    workspaceViewGeneration.bump();
+  }
   if (portsChanged) writeStoredPorts(next.openPorts);
   for (const listener of listeners) listener();
 }

@@ -3,6 +3,19 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 /// Canonical CORS policy for the resource-first API surface.
 pub fn cors_layer() -> CorsLayer {
+    let allow_origins = std::env::var("FULLMAG_CORS_ALLOW_ORIGINS").ok();
+    let legacy_origin = match std::env::var("FULLMAG_API_CORS_ALLOWED_ORIGIN") {
+        Ok(origin) => Some(origin),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => panic!("reading FULLMAG_API_CORS_ALLOWED_ORIGIN failed: {error}"),
+    };
+    cors_layer_with_origins(allow_origins.as_deref(), legacy_origin.as_deref())
+}
+
+pub(crate) fn cors_layer_with_origins(
+    allow_origins: Option<&str>,
+    legacy_origin: Option<&str>,
+) -> CorsLayer {
     let exposed_headers = [
         HeaderName::from_static("x-api-contract-version"),
         HeaderName::from_static("x-fullmag-api-instance"),
@@ -68,6 +81,7 @@ pub fn cors_layer() -> CorsLayer {
         header::ACCEPT,
         header::IF_NONE_MATCH,
         header::IF_MATCH,
+        HeaderName::from_static("idempotency-key"),
         HeaderName::from_static("x-fullmag-session-scope"),
         HeaderName::from_static("x-request-id"),
         HeaderName::from_static("x-fullmag-api-instance"),
@@ -90,7 +104,7 @@ pub fn cors_layer() -> CorsLayer {
 
     // Prefer comma-separated `FULLMAG_CORS_ALLOW_ORIGINS` (with credentials), then
     // legacy single-origin `FULLMAG_API_CORS_ALLOWED_ORIGIN`.
-    if let Ok(raw_origins) = std::env::var("FULLMAG_CORS_ALLOW_ORIGINS") {
+    if let Some(raw_origins) = allow_origins {
         let origins: Vec<HeaderValue> = raw_origins
             .split(',')
             .map(str::trim)
@@ -111,8 +125,8 @@ pub fn cors_layer() -> CorsLayer {
         }
     }
 
-    match std::env::var("FULLMAG_API_CORS_ALLOWED_ORIGIN") {
-        Ok(origin) => CorsLayer::new()
+    match legacy_origin {
+        Some(origin) => CorsLayer::new()
             .allow_origin(
                 origin
                     .parse::<HeaderValue>()
@@ -122,12 +136,11 @@ pub fn cors_layer() -> CorsLayer {
             .allow_headers(explicit_headers)
             .allow_credentials(true)
             .expose_headers(exposed_headers),
-        Err(std::env::VarError::NotPresent) => CorsLayer::new()
+        None => CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(explicit_methods)
             .allow_headers(explicit_headers)
             .expose_headers(exposed_headers),
-        Err(error) => panic!("reading FULLMAG_API_CORS_ALLOWED_ORIGIN failed: {error}"),
     }
 }
 
@@ -217,6 +230,9 @@ mod tests {
             allow_headers.split(',').map(str::trim).collect();
         for required in [
             "authorization",
+            "idempotency-key",
+            "if-none-match",
+            "accept",
             "x-fullmag-operator-token",
             "x-fullmag-session-scope",
             "x-request-id",
@@ -226,6 +242,80 @@ mod tests {
             assert!(
                 allowed_set.contains(required),
                 "CORS Access-Control-Allow-Headers missing {required}: {allow_headers}"
+            );
+        }
+        assert!(
+            !allowed_set.contains("x-fullmag-authoring-pin"),
+            "CORS Access-Control-Allow-Headers must NEVER expose local sidecar x-fullmag-authoring-pin: {allow_headers}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_and_default_cors_branches_allow_idempotency_key_and_exclude_authoring_pin() {
+        let cases = [
+            (
+                "FULLMAG_CORS_ALLOW_ORIGINS",
+                super::cors_layer_with_origins(Some("https://remote-ui.example,https://alt.example"), None),
+            ),
+            (
+                "FULLMAG_API_CORS_ALLOWED_ORIGIN",
+                super::cors_layer_with_origins(None, Some("https://remote-ui.example")),
+            ),
+            (
+                "default_any_origin",
+                super::cors_layer_with_origins(None, None),
+            ),
+        ];
+
+        for (label, layer) in cases {
+            let response = Router::new()
+                .route("/v2/sessions/s1/simulation/commands", get(|| async { "ok" }))
+                .layer(layer)
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/v2/sessions/s1/simulation/commands")
+                        .header(header::ORIGIN, "https://remote-ui.example")
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(
+                            header::ACCESS_CONTROL_REQUEST_HEADERS,
+                            "authorization, content-type, idempotency-key, x-fullmag-session-scope, x-fullmag-api-instance",
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK, "preflight failed for {label}");
+            let allow_headers = response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .unwrap_or_else(|| panic!("missing Access-Control-Allow-Headers for {label}"))
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            let allowed_set: std::collections::HashSet<&str> =
+                allow_headers.split(',').map(str::trim).collect();
+            for required in [
+                "idempotency-key",
+                "if-none-match",
+                "authorization",
+                "content-type",
+                "accept",
+                "x-request-id",
+                "x-fullmag-session-scope",
+                "x-fullmag-api-instance",
+                "x-fullmag-operator-token",
+            ] {
+                assert!(
+                    allowed_set.contains(required),
+                    "[{label}] CORS Access-Control-Allow-Headers missing {required}: {allow_headers}"
+                );
+            }
+            assert!(
+                !allowed_set.contains("x-fullmag-authoring-pin"),
+                "[{label}] CORS must NOT allow x-fullmag-authoring-pin: {allow_headers}"
             );
         }
     }

@@ -189,6 +189,7 @@ export function RemoteBackendWorkspaceHost({
 }: RemoteBackendWorkspaceHostProps) {
   const kernelConnection = useMemo<KernelConnectionConfig>(
     () => ({
+      allowLocalAuthoringPin: false,
       authToken: connection.authToken ?? null,
       baseUrl: connection.baseUrl,
       credentialsMode: connection.useCredentials ? "include" : undefined,

@@ -26,7 +26,7 @@ use crate::{
         GpuAllocationModeSchema, GpuReservationResource, SessionGpuReservationRequest,
         SessionGpuReservationResource, SessionGpuReservationSummary,
     },
-    types::AppState,
+    types::{AppState, PendingGpuReservationReconcile},
 };
 
 fn build_validated_selection_request(
@@ -166,11 +166,32 @@ pub(crate) fn session_gpu_reservation_summary(
     session_id: &str,
     scene: Option<&fullmag_authoring::SceneDocument>,
 ) -> Option<SessionGpuReservationSummary> {
-    let active = state
-        .gpu_reservations
-        .find_for_owner(GpuReservationOwnerKind::Session, session_id)
+    let pending = state
+        .pending_gpu_reservation_reconcile
+        .try_read()
         .ok()
-        .flatten();
+        .and_then(|guard| guard.clone());
+    let active = if matches!(
+        pending,
+        Some(PendingGpuReservationReconcile::ReleaseAllForSession)
+    ) {
+        None
+    } else {
+        let records = state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, session_id)
+            .ok()
+            .unwrap_or_default();
+        match pending {
+            Some(PendingGpuReservationReconcile::ReleaseSuperseded {
+                ref keep_reservation_id,
+                ..
+            }) => records
+                .into_iter()
+                .find(|r| r.reservation_id == *keep_reservation_id),
+            _ => records.into_iter().next(),
+        }
+    };
     if let Some(record) = active {
         return Some(SessionGpuReservationSummary {
             allocation_mode: GpuAllocationModeSchema::SessionReserved,
@@ -257,6 +278,71 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
     ))
 }
 
+async fn reconcile_pending_gpu_reservation_under_transition_lock(
+    state: &AppState,
+    session_id: &str,
+    _session_transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<Option<Vec<GpuReservationRecord>>, ApiError> {
+    let pending = state.pending_gpu_reservation_reconcile.read().await.clone();
+    let Some(intent) = pending else {
+        return Ok(None);
+    };
+    let registry = state.gpu_reservations.clone();
+    let owner_id = session_id.to_string();
+    let intent_for_task = intent.clone();
+    let final_active = tokio::task::spawn_blocking(
+        move || -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
+            match intent_for_task {
+                PendingGpuReservationReconcile::ReleaseSuperseded {
+                    release_reservation_id,
+                    keep_reservation_id,
+                } => {
+                    registry.release(&release_reservation_id, Some(&owner_id))?;
+                    let remaining = registry
+                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                    for rec in &remaining {
+                        if rec.reservation_id != keep_reservation_id {
+                            registry.release(&rec.reservation_id, Some(&owner_id))?;
+                        }
+                    }
+                    let verified = registry
+                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                    if verified
+                        .iter()
+                        .any(|r| r.reservation_id != keep_reservation_id)
+                    {
+                        return Err(GpuReservationError::Storage(format!(
+                            "session '{owner_id}' still holds unexpected GPU lease(s) after releasing '{release_reservation_id}'"
+                        )));
+                    }
+                    Ok(verified)
+                }
+                PendingGpuReservationReconcile::ReleaseAllForSession => {
+                    registry.release_by_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                    let verified = registry
+                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                    if !verified.is_empty() {
+                        return Err(GpuReservationError::Storage(format!(
+                            "session '{owner_id}' still holds {} active GPU reservation(s) after release",
+                            verified.len()
+                        )));
+                    }
+                    Ok(verified)
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|err| ApiError::internal(format!("GPU reservation reconciliation task failed: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    let mut guard = state.pending_gpu_reservation_reconcile.write().await;
+    if guard.as_ref() == Some(&intent) {
+        *guard = None;
+    }
+    Ok(Some(final_active))
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/gpu-reservation",
@@ -271,24 +357,58 @@ pub async fn get_session_gpu_reservation(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SessionGpuReservationResource>, ApiError> {
     let request_context = crate::capture_current_live_read_context(&state).await?;
+    let expected_context_id = state.bound_session.context_id;
     let session_id = request_context.session_id.clone();
 
-    let registry = state.gpu_reservations.clone();
-    let owner_id = session_id.clone();
-    let active = tokio::task::spawn_blocking(move || {
-        let found = registry.find_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
-        if let Some(record) = found {
-            match registry.renew(&record.reservation_id, &owner_id, None) {
-                Ok(renewed) => Ok(Some(renewed)),
-                Err(_) => Ok(Some(record)),
-            }
-        } else {
-            Ok(None)
+    // Serialize GET with PUT/DELETE under `current_live_session_transition` so
+    // pending post-commit reconciliation (including 1-lease `ReleaseAllForSession`)
+    // and lease lookup/renewal can never interleave with a racing PUT or DELETE.
+    let session_transition = state.current_live_session_transition.lock().await;
+    ensure_bound_context_is_active(&state, &session_id, expected_context_id)?;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+
+    let active_list = match reconcile_pending_gpu_reservation_under_transition_lock(
+        &state,
+        &session_id,
+        &session_transition,
+    )
+    .await?
+    {
+        Some(reconciled) => reconciled,
+        None => {
+            let registry = state.gpu_reservations.clone();
+            let owner_id = session_id.clone();
+            tokio::task::spawn_blocking(move || {
+                registry.list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
+            })
+            .await
+            .map_err(|err| ApiError::internal(format!("GPU reservation lookup failed: {err}")))?
+            .map_err(|err: GpuReservationError| ApiError::internal(err.to_string()))?
         }
-    })
-    .await
-    .map_err(|err| ApiError::internal(format!("GPU reservation lookup failed: {err}")))?
-    .map_err(|err: GpuReservationError| ApiError::internal(err.to_string()))?;
+    };
+
+    if active_list.len() > 1 {
+        return Err(ApiError::internal(format!(
+            "session '{session_id}' holds {} concurrent GPU reservations",
+            active_list.len()
+        )));
+    }
+
+    let active = if let Some(record) = active_list.into_iter().next() {
+        let registry = state.gpu_reservations.clone();
+        let owner_id = session_id.clone();
+        let res_id = record.reservation_id.clone();
+        tokio::task::spawn_blocking(move || match registry.renew(&res_id, &owner_id, None) {
+            Ok(renewed) => renewed,
+            Err(_) => record,
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("GPU reservation renew failed: {err}")))
+        .map(Some)?
+    } else {
+        None
+    };
+    drop(session_transition);
 
     let allocation_mode = if active.is_some() {
         GpuAllocationModeSchema::SessionReserved
@@ -338,6 +458,26 @@ pub async fn put_session_gpu_reservation(
     let (selector, selection_request, owner_label) =
         build_validated_selection_request(&session_id, &session_name, &req, None)?;
 
+    // Finish any pending post-commit GPU release BEFORE inventory discovery so
+    // `select_gpu` sees the exact reconciled lease state and retries are idempotent.
+    if state.pending_gpu_reservation_reconcile.read().await.is_some() {
+        let session_transition = state.current_live_session_transition.lock().await;
+        if state.current_live_session_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Err(ApiError::conflict_with_code(
+                "request_context_stale",
+                "live session epoch changed while reconciling GPU reservation",
+            ));
+        }
+        ensure_bound_context_is_active(&state, &session_id, expected_context_id)?;
+        crate::validate_current_live_request_context(&state, &request_context).await?;
+        let _ = reconcile_pending_gpu_reservation_under_transition_lock(
+            &state,
+            &session_id,
+            &session_transition,
+        )
+        .await?;
+    }
+
     // If a script-backed session hasn't materialized its SceneDocument yet,
     // load it outside the transition lock so we never run Python while holding
     // `current_live_session_transition`, and fail early if context is stale.
@@ -359,6 +499,12 @@ pub async fn put_session_gpu_reservation(
         }
         ensure_bound_context_is_active(&state, &session_id, expected_context_id)?;
         crate::validate_current_live_request_context(&state, &request_context).await?;
+        let _ = reconcile_pending_gpu_reservation_under_transition_lock(
+            &state,
+            &session_id,
+            &session_transition,
+        )
+        .await?;
 
         let acquire_req = GpuReservationRequest {
             gpu_uuid: decision.selected.uuid.clone(),
@@ -375,16 +521,20 @@ pub async fn put_session_gpu_reservation(
         };
         let registry = state.gpu_reservations.clone();
         let owner_for_lookup = session_id.clone();
-        let (previous_record, acquired) = tokio::task::spawn_blocking(move || {
-            let prev = registry
-                .find_for_owner(GpuReservationOwnerKind::Session, &owner_for_lookup)
-                .ok()
-                .flatten();
-            let res = registry.reserve(acquire_req);
-            (prev, res)
+        let (previous_records, acquired) = tokio::task::spawn_blocking(move || {
+            let prev =
+                registry.list_active_for_owner(GpuReservationOwnerKind::Session, &owner_for_lookup);
+            match prev {
+                Ok(prev_list) => {
+                    let res = registry.reserve(acquire_req);
+                    Ok((prev_list, res))
+                }
+                Err(err) => Err(err),
+            }
         })
         .await
-        .map_err(|err| ApiError::internal(format!("GPU reservation task failed: {err}")))?;
+        .map_err(|err| ApiError::internal(format!("GPU reservation task failed: {err}")))?
+        .map_err(map_reservation_error)?;
 
         let record = match acquired {
             Ok(record) => record,
@@ -401,6 +551,12 @@ pub async fn put_session_gpu_reservation(
             Err(err) => return Err(map_reservation_error(err)),
         };
 
+        let previous_record = previous_records
+            .iter()
+            .find(|r| r.reservation_id != record.reservation_id)
+            .cloned()
+            .or_else(|| previous_records.first().cloned());
+
         // Sync the authored SceneDocument study.compute_resources.gpu while still
         // holding `session_transition` and keeping `previous_record` leased.
         // Never swallow commit errors: release ONLY the newly acquired lease (or
@@ -410,14 +566,15 @@ pub async fn put_session_gpu_reservation(
             guard.as_ref().and_then(|snap| snap.scene_document.clone())
         };
         let has_scene = current_scene.is_some();
+        let mut scene_committed = false;
         if let Some(mut scene) = current_scene {
             let mut resources = scene
                 .study
                 .compute_resources
                 .clone()
                 .unwrap_or_else(ComputeResourcesIR::default);
-            let prev_gpu = resources.gpu.unwrap_or_default();
-            resources.gpu = Some(GpuResourcesIR {
+            let prev_gpu = resources.gpu.clone().unwrap_or_default();
+            let desired_gpu = GpuResourcesIR {
                 selector: req
                     .selector
                     .map(Into::into)
@@ -441,59 +598,118 @@ pub async fn put_session_gpu_reservation(
                     .map(Into::into)
                     .unwrap_or(prev_gpu.selection_policy),
                 allocation_mode: GpuAllocationModeIR::SessionReserved,
-            });
-            scene.study.compute_resources = Some(resources);
-            if scene.study.requested_device.eq_ignore_ascii_case("cpu") {
-                scene.study.requested_device = "gpu".to_string();
-            }
-            if let Err(commit_err) =
-                crate::commit_current_live_scene_document_for_context_under_transition_lock(
-                    &state,
-                    &request_context,
-                    scene,
-                    &session_transition,
-                )
-                .await
-            {
-                let rollback_registry = state.gpu_reservations.clone();
-                let rollback_owner = session_id.clone();
-                let rollback_res_id = record.reservation_id.clone();
-                let _ = tokio::task::spawn_blocking(move || match previous_record {
-                    Some(prev) if prev.reservation_id != rollback_res_id => {
-                        // Old lease was never dropped; release ONLY the newly acquired GPU.
-                        let _ =
-                            rollback_registry.release(&rollback_res_id, Some(&rollback_owner));
+            };
+            let needs_device_update = scene.study.requested_device.eq_ignore_ascii_case("cpu");
+            let scene_already_matches = resources.gpu.as_ref() == Some(&desired_gpu)
+                && !needs_device_update;
+            if !scene_already_matches {
+                resources.gpu = Some(desired_gpu);
+                scene.study.compute_resources = Some(resources);
+                if needs_device_update {
+                    scene.study.requested_device = "gpu".to_string();
+                }
+                if let Err(commit_err) =
+                    crate::commit_current_live_scene_document_for_context_under_transition_lock(
+                        &state,
+                        &request_context,
+                        scene,
+                        &session_transition,
+                    )
+                    .await
+                {
+                    let rollback_registry = state.gpu_reservations.clone();
+                    let rollback_owner = session_id.clone();
+                    let rollback_res_id = record.reservation_id.clone();
+                    let previous_for_rollback = previous_record.clone();
+                    let rollback_result = tokio::task::spawn_blocking(move || match previous_for_rollback {
+                        Some(prev) if prev.reservation_id != rollback_res_id => {
+                            // Old lease was never dropped; release ONLY the newly acquired GPU.
+                            rollback_registry
+                                .release(&rollback_res_id, Some(&rollback_owner))
+                                .map(|_| ())
+                        }
+                        Some(prev) => {
+                            // Same GPU was renewed in place while still owned by this session;
+                            // restore its exact prior timestamps/label without dropping ownership.
+                            rollback_registry.restore_record(prev, None)
+                        }
+                        None => rollback_registry
+                            .release(&rollback_res_id, Some(&rollback_owner))
+                            .map(|_| ()),
+                    })
+                    .await;
+                    let rollback_failed = match rollback_result {
+                        Ok(Ok(())) => false,
+                        Ok(Err(_)) | Err(_) => true,
+                    };
+                    if rollback_failed {
+                        match previous_record {
+                            Some(prev) if prev.reservation_id != record.reservation_id => {
+                                *state.pending_gpu_reservation_reconcile.write().await = Some(
+                                    PendingGpuReservationReconcile::ReleaseSuperseded {
+                                        release_reservation_id: record.reservation_id.clone(),
+                                        keep_reservation_id: prev.reservation_id,
+                                    },
+                                );
+                            }
+                            None => {
+                                *state.pending_gpu_reservation_reconcile.write().await =
+                                    Some(PendingGpuReservationReconcile::ReleaseAllForSession);
+                            }
+                            _ => {}
+                        }
                     }
-                    Some(prev) => {
-                        // Same GPU was renewed in place while still owned by this session;
-                        // restore its exact prior timestamps/label without dropping ownership.
-                        let _ = rollback_registry.restore_record(prev, None);
-                    }
-                    None => {
-                        let _ =
-                            rollback_registry.release(&rollback_res_id, Some(&rollback_owner));
-                    }
-                })
-                .await;
-                return Err(commit_err);
+                    return Err(commit_err);
+                }
+                scene_committed = true;
             }
         }
 
-        // Scene commit succeeded (or no SceneDocument exists): NOW release any prior
-        // lease on a different GPU that was held across the commit boundary.
-        if let Some(prev) = previous_record {
-            if prev.reservation_id != record.reservation_id {
-                let release_registry = state.gpu_reservations.clone();
-                let release_owner = session_id.clone();
-                let prev_res_id = prev.reservation_id;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = release_registry.release(&prev_res_id, Some(&release_owner));
-                })
-                .await;
+        // Scene commit succeeded (or already matched / no SceneDocument exists):
+        // NOW durably record and release any prior lease on a different GPU that was
+        // held across the commit boundary, propagating EVERY error so we NEVER
+        // return 200 OK while holding 2 GPUs.
+        if let Some(prev) = previous_record
+            .as_ref()
+            .filter(|prev| prev.reservation_id != record.reservation_id)
+        {
+            *state.pending_gpu_reservation_reconcile.write().await = Some(
+                PendingGpuReservationReconcile::ReleaseSuperseded {
+                    release_reservation_id: prev.reservation_id.clone(),
+                    keep_reservation_id: record.reservation_id.clone(),
+                },
+            );
+            let verified = reconcile_pending_gpu_reservation_under_transition_lock(
+                &state,
+                &session_id,
+                &session_transition,
+            )
+            .await?
+            .unwrap_or_default();
+            if verified.len() != 1 || verified[0].reservation_id != record.reservation_id {
+                return Err(ApiError::internal(format!(
+                    "GPU reservation state for session '{session_id}' is inconsistent after superseding '{}'",
+                    prev.reservation_id
+                )));
+            }
+        } else {
+            let verify_registry = state.gpu_reservations.clone();
+            let verify_owner = session_id.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_registry.list_active_for_owner(GpuReservationOwnerKind::Session, &verify_owner)
+            })
+            .await
+            .map_err(|err| ApiError::internal(format!("GPU reservation verification task failed: {err}")))?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+            if verified.len() != 1 || verified[0].reservation_id != record.reservation_id {
+                return Err(ApiError::internal(format!(
+                    "GPU reservation state for session '{session_id}' does not match committed reservation '{}'",
+                    record.reservation_id
+                )));
             }
         }
 
-        if !has_scene {
+        if !has_scene || !scene_committed {
             let snapshot_opt = state.current_live_state.read().await.clone();
             if let Some(snapshot) = snapshot_opt {
                 let display_revision = state.current_display_selection.read().await.revision;
@@ -572,36 +788,48 @@ pub async fn delete_session_gpu_reservation(
         guard.as_ref().and_then(|snap| snap.scene_document.clone())
     };
     let has_scene = current_scene.is_some();
+    let mut scene_committed = false;
     if let Some(mut scene) = current_scene {
-        if let Some(resources) = scene.study.compute_resources.as_mut() {
-            if let Some(gpu) = resources.gpu.as_mut() {
-                gpu.allocation_mode = GpuAllocationModeIR::OnCompute;
+        let already_on_compute = scene
+            .study
+            .compute_resources
+            .as_ref()
+            .and_then(|res| res.gpu.as_ref())
+            .is_none_or(|gpu| gpu.allocation_mode == GpuAllocationModeIR::OnCompute);
+        if !already_on_compute {
+            if let Some(resources) = scene.study.compute_resources.as_mut() {
+                if let Some(gpu) = resources.gpu.as_mut() {
+                    gpu.allocation_mode = GpuAllocationModeIR::OnCompute;
+                }
             }
+            // Commit the updated scene FIRST while still holding the session's GPU lease.
+            // If commit fails, the old lease was never released so no second session can
+            // take over the GPU and scene + registry remain strictly consistent.
+            crate::commit_current_live_scene_document_for_context_under_transition_lock(
+                &state,
+                &request_context,
+                scene,
+                &session_transition,
+            )
+            .await?;
+            scene_committed = true;
         }
-        // Commit the updated scene FIRST while still holding the session's GPU lease.
-        // If commit fails, the old lease was never released so no second session can
-        // take over the GPU and scene + registry remain strictly consistent.
-        crate::commit_current_live_scene_document_for_context_under_transition_lock(
-            &state,
-            &request_context,
-            scene,
-            &session_transition,
-        )
-        .await?;
     }
 
-    // ONLY AFTER scene commit succeeds (or when no SceneDocument exists), release
-    // the session's GPU reservation.
-    let registry = state.gpu_reservations.clone();
-    let owner_id = session_id.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        registry.release_by_owner(GpuReservationOwnerKind::Session, &owner_id)
-    })
-    .await
-    .map_err(|err| ApiError::internal(format!("GPU reservation release failed: {err}")))?
-    .map_err(|err: GpuReservationError| ApiError::internal(err.to_string()))?;
+    // ONLY AFTER scene commit succeeds (or scene is already OnCompute / absent),
+    // record pending release intent and release all leases for this session.
+    // If release fails, `ReleaseAllForSession` stays armed and we return 500 so
+    // the next retry or GET finishes releasing idempotently.
+    *state.pending_gpu_reservation_reconcile.write().await =
+        Some(PendingGpuReservationReconcile::ReleaseAllForSession);
+    let _ = reconcile_pending_gpu_reservation_under_transition_lock(
+        &state,
+        &session_id,
+        &session_transition,
+    )
+    .await?;
 
-    if !has_scene {
+    if !has_scene || !scene_committed {
         let snapshot_opt = state.current_live_state.read().await.clone();
         if let Some(snapshot) = snapshot_opt {
             let display_revision = state.current_display_selection.read().await.revision;

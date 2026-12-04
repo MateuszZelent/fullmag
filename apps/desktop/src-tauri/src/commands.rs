@@ -853,27 +853,73 @@ pub fn get_app_config(app: AppHandle) -> AppConfig {
     app.state::<AppConfig>().inner().clone()
 }
 
+fn normalized_api_origin(raw: &str) -> Result<(String, String, u16), String> {
+    let trimmed = raw.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|error| format!("invalid target API base URL: {error}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported target API scheme: {scheme}"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("target API base URL must not include embedded credentials".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "target API base URL is missing a host".to_string())?
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "target API base URL is missing a port".to_string())?;
+    Ok((scheme, host, port))
+}
+
+fn verify_local_sidecar_target_api_base(
+    expected_api_base: &str,
+    target_api_base: Option<&str>,
+) -> Result<(), String> {
+    let Some(raw_target) = target_api_base else {
+        return Ok(());
+    };
+    let expected = normalized_api_origin(expected_api_base)?;
+    let actual = normalized_api_origin(raw_target)?;
+    if actual != expected {
+        return Err(format!(
+            "local sidecar operator capability refused for foreign API origin: {}",
+            raw_target.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Expose the sidecar capability only to the main window loaded from its exact
-/// local app origin. It is returned to memory only; it is never persisted.
+/// local app origin and targeting the local sidecar API endpoint. It is
+/// returned to memory only; it is never persisted.
 #[tauri::command]
 pub fn local_compute_operator_capability(
     window: WebviewWindow,
     config: State<'_, AppConfig>,
     capability: State<'_, LocalComputeOperatorCapability>,
-) -> Option<String> {
+    target_api_base: Option<String>,
+) -> Result<Option<String>, String> {
     if window.label() != "main" {
-        return None;
+        return Ok(None);
     }
-    let current = window.url().ok()?;
-    let expected = url::Url::parse(&config.ui_url).ok()?;
+    let Ok(current) = window.url() else {
+        return Ok(None);
+    };
+    let Ok(expected) = url::Url::parse(&config.ui_url) else {
+        return Ok(None);
+    };
     if current.scheme() != expected.scheme()
         || current.host_str() != expected.host_str()
         || current.port_or_known_default() != expected.port_or_known_default()
         || current.path() != expected.path()
     {
-        return None;
+        return Ok(None);
     }
-    capability.0.clone()
+    verify_local_sidecar_target_api_base(&config.api_base, target_api_base.as_deref())?;
+    Ok(capability.0.clone())
 }
 
 #[cfg(test)]
@@ -1192,5 +1238,37 @@ mod tests {
         assert!(record_project_outcome(missing, &json!({}), "t").is_err());
 
         assert_eq!(std::fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn local_operator_capability_target_verification_allows_sidecar_and_rejects_foreign_origins() {
+        let sidecar = "http://127.0.0.1:8081/";
+        assert!(super::verify_local_sidecar_target_api_base(sidecar, None).is_ok());
+        assert!(
+            super::verify_local_sidecar_target_api_base(sidecar, Some("http://127.0.0.1:8081"))
+                .is_ok()
+        );
+        assert!(super::verify_local_sidecar_target_api_base(
+            sidecar,
+            Some("HTTP://127.0.0.1:8081/v2")
+        )
+        .is_ok());
+
+        assert!(super::verify_local_sidecar_target_api_base(
+            sidecar,
+            Some("https://remote.example.org/backend")
+        )
+        .is_err());
+        assert!(super::verify_local_sidecar_target_api_base(
+            sidecar,
+            Some("http://127.0.0.1:9090")
+        )
+        .is_err());
+        assert!(super::verify_local_sidecar_target_api_base(
+            sidecar,
+            Some("https://127.0.0.1:8081")
+        )
+        .is_err());
+        assert!(super::verify_local_sidecar_target_api_base(sidecar, Some("")).is_err());
     }
 }

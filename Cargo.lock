@@ -1260,11 +1260,14 @@ dependencies = [
  "libc",
  "rayon",
  "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

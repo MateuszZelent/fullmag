@@ -15,6 +15,7 @@ import {
 } from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
 import { homeView, useHomeViewOpen } from "./homeView";
+import { workspaceViewGeneration } from "./localViewGeneration";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
 import {
   instanceOrigin,
@@ -104,7 +105,32 @@ export function InstanceTabStrip() {
   );
   const discoveryKnown = discovery.data !== null;
 
+  const awaitingSession =
+    !homeOpen &&
+    analyzeTabs.activeTabId === null &&
+    sessionTabAddress !== false &&
+    sessions.state !== "no-session";
+  const value =
+    remote.activeRemoteId !== null
+      ? `${REMOTE_TAB_PREFIX}${remote.activeRemoteId}`
+      : tabs.activePort !== null
+        ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
+        : previewId
+          ? `${PREVIEW_TAB_PREFIX}${previewId}`
+          : homeOpen
+            ? HOME_TAB
+            : analyzeTabs.activeTabId !== null
+              ? `${ANALYZE_TAB_PREFIX}${analyzeTabs.activeTabId}`
+              : activeLocalSession
+                ? `${SESSION_TAB_PREFIX}${activeLocalSession.session_id}`
+                : awaitingSession
+                  ? ""
+                  : HOME_TAB;
+
   const selectTab = (next: string) => {
+    if (next !== value) {
+      workspaceViewGeneration.bump();
+    }
     if (next.startsWith(REMOTE_TAB_PREFIX)) {
       sessionPreviewSelection.select(null);
       instanceTabs.activate(null);
@@ -135,28 +161,6 @@ export function InstanceTabStrip() {
       instanceTabs.activate(Number(next.slice(INSTANCE_TAB_PREFIX.length)));
     }
   };
-
-  const awaitingSession =
-    !homeOpen &&
-    analyzeTabs.activeTabId === null &&
-    sessionTabAddress !== false &&
-    sessions.state !== "no-session";
-  const value =
-    remote.activeRemoteId !== null
-      ? `${REMOTE_TAB_PREFIX}${remote.activeRemoteId}`
-      : tabs.activePort !== null
-        ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
-        : previewId
-          ? `${PREVIEW_TAB_PREFIX}${previewId}`
-          : homeOpen
-            ? HOME_TAB
-            : analyzeTabs.activeTabId !== null
-              ? `${ANALYZE_TAB_PREFIX}${analyzeTabs.activeTabId}`
-              : activeLocalSession
-                ? `${SESSION_TAB_PREFIX}${activeLocalSession.session_id}`
-                : awaitingSession
-                  ? ""
-                  : HOME_TAB;
 
   return (
     <nav

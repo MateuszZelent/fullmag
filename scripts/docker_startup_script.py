@@ -799,6 +799,13 @@ def build_activation_request(authorization: Mapping[str, Any]) -> dict[str, Any]
 
 
 PINNED_CONTAINER_API_PORT = 8081
+BACKEND_RECEIPT_SCHEMA = "fullmag.docker-process-tree.v1"
+MAX_BACKEND_RECEIPT_BYTES = 512 * 1024
+DEFAULT_RUNTIME_CONTROL_ROOT = Path("/opt/fullmag/runtime-control")
+DEFAULT_BACKEND_RECEIPT_PATHS = (
+    DEFAULT_RUNTIME_CONTROL_ROOT / "runtime-service/process-tree.json",
+    Path("/state/.fullmag/runtime-service/process-tree.json"),
+)
 
 
 def _expected_local_api_port() -> int:
@@ -841,13 +848,149 @@ def _api_auth_token() -> str | None:
     return token
 
 
-def _expected_api_instance_id() -> str | None:
-    value = os.environ.get("FULLMAG_API_INSTANCE_ID", "").strip()
-    if not value:
-        return None
-    if "\r" in value or "\n" in value:
-        raise StartupScriptError("FULLMAG_API_INSTANCE_ID contains invalid header characters")
+def _canonical_nonzero_uuid(raw: Any, label: str) -> str:
+    if not isinstance(raw, str):
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID")
+    value = raw.strip()
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID") from error
+    if parsed.int == 0 or str(parsed) != value:
+        raise StartupScriptError(f"{label} must be a canonical nonzero UUID")
     return value
+
+
+def _validated_absolute_env_path(name: str) -> Path | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    path = Path(raw.strip())
+    if not path.is_absolute() or any(part == ".." for part in path.parts):
+        raise StartupScriptError(f"{name} must be an absolute path without traversal")
+    return path
+
+
+def _backend_receipt_candidate_paths() -> list[Path]:
+    explicit_backend = _validated_absolute_env_path("FULLMAG_BACKEND_RECEIPT_PATH")
+    explicit_runtime = _validated_absolute_env_path("FULLMAG_RUNTIME_PROCESS_RECEIPT")
+    if (
+        explicit_backend is not None
+        and explicit_runtime is not None
+        and explicit_backend != explicit_runtime
+    ):
+        raise StartupScriptError(
+            "FULLMAG_BACKEND_RECEIPT_PATH differs from FULLMAG_RUNTIME_PROCESS_RECEIPT"
+        )
+    if explicit_backend is not None:
+        return [explicit_backend]
+    if explicit_runtime is not None:
+        return [explicit_runtime]
+
+    configured_roots: list[Path] = []
+    for env_name in ("FULLMAG_RUNTIME_CONTROL_ROOT", "FULLMAG_STATE_ROOT"):
+        root = _validated_absolute_env_path(env_name)
+        if root is not None and root not in configured_roots:
+            configured_roots.append(root)
+    if configured_roots:
+        return [root / "runtime-service/process-tree.json" for root in configured_roots]
+    return list(DEFAULT_BACKEND_RECEIPT_PATHS)
+
+
+def _read_backend_receipt_api_instance_id(path: Path) -> str | None:
+    """Read and validate api_instance_id from a private process-tree.json receipt."""
+
+    try:
+        link_meta = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise StartupScriptError(f"cannot inspect backend process-tree receipt: {error}") from error
+    if stat.S_ISLNK(link_meta.st_mode):
+        raise StartupScriptError("backend process-tree receipt must not be a symlink")
+
+    verified_path = _no_reparse_path(path, "backend process-tree receipt")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(verified_path, flags)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_BACKEND_RECEIPT_BYTES:
+            raise StartupScriptError(
+                "backend process-tree receipt must be a bounded regular file"
+            )
+        if hasattr(os, "geteuid") and metadata.st_uid != os.geteuid():
+            raise StartupScriptError(
+                "backend process-tree receipt must be owned by the current UID"
+            )
+        data = bytearray()
+        while len(data) <= MAX_BACKEND_RECEIPT_BYTES:
+            chunk = os.read(
+                descriptor, min(64 * 1024, MAX_BACKEND_RECEIPT_BYTES + 1 - len(data))
+            )
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > MAX_BACKEND_RECEIPT_BYTES:
+            raise StartupScriptError(
+                "backend process-tree receipt exceeds its size bound"
+            )
+    except StartupScriptError:
+        raise
+    except OSError as error:
+        raise StartupScriptError(
+            f"cannot read backend process-tree receipt: {error}"
+        ) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+    try:
+        receipt = json.loads(
+            bytes(data).decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise StartupScriptError(
+            f"backend process-tree receipt is not valid JSON: {error}"
+        ) from error
+    if not isinstance(receipt, dict):
+        raise StartupScriptError("backend process-tree receipt must contain a JSON object")
+    if receipt.get("schema") != BACKEND_RECEIPT_SCHEMA:
+        raise StartupScriptError("backend process-tree receipt has an unsupported schema")
+    raw_instance = receipt.get("api_instance_id")
+    if raw_instance is None:
+        return None
+    return _canonical_nonzero_uuid(
+        raw_instance, "backend process-tree receipt api_instance_id"
+    )
+
+
+def _expected_api_instance_id() -> str | None:
+    raw_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    env_instance = (
+        _canonical_nonzero_uuid(raw_env, "FULLMAG_API_INSTANCE_ID")
+        if raw_env is not None and raw_env.strip()
+        else None
+    )
+    receipt_instance: str | None = None
+    for candidate in _backend_receipt_candidate_paths():
+        observed = _read_backend_receipt_api_instance_id(candidate)
+        if observed is None:
+            continue
+        if receipt_instance is not None and receipt_instance != observed:
+            raise StartupScriptError(
+                "backend process-tree receipts disagree on api_instance_id"
+            )
+        receipt_instance = observed
+    if (
+        env_instance is not None
+        and receipt_instance is not None
+        and env_instance != receipt_instance
+    ):
+        raise StartupScriptError(
+            "FULLMAG_API_INSTANCE_ID differs from backend process-tree receipt api_instance_id"
+        )
+    return env_instance or receipt_instance
 
 
 class _VerifiedFollowupReadError(Exception):
@@ -899,6 +1042,28 @@ def _response_header_case_insensitive(response: Any, name: str) -> str | None:
     return None
 
 
+def _optional_single_response_header(
+    response: Any, name: str, label: str
+) -> str | None:
+    getter = getattr(response, "getheaders", None)
+    if callable(getter):
+        raw_headers = getter()
+    else:
+        headers = getattr(response, "headers", None)
+        raw_headers = headers.items() if hasattr(headers, "items") else []
+    target = name.lower()
+    values = [
+        str(value).strip()
+        for key, value in raw_headers
+        if str(key).lower() == target
+    ]
+    if not values:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise StartupScriptError(f"{label} header {name} is ambiguous or empty")
+    return values[0]
+
+
 def _verified_local_api_request(
     pinned_base: str,
     method: str,
@@ -918,6 +1083,11 @@ def _verified_local_api_request(
         raise StartupScriptError(f"{label} API base is invalid")
     host, port = parsed.hostname, parsed.port
     expected_instance = _expected_api_instance_id()
+    if api_auth_token is not None and expected_instance is None:
+        raise StartupScriptError(
+            f"{label} FULLMAG_API_AUTH_TOKEN requires a trusted api_instance_id "
+            "from backend process-tree receipt or FULLMAG_API_INSTANCE_ID"
+        )
 
     conn = http.client.HTTPConnection(host, port, timeout=min(timeout, 5.0))
     try:
@@ -960,15 +1130,15 @@ def _verified_local_api_request(
             raise StartupScriptError(
                 f"{label} /healthz did not confirm fullmag-api identity"
             )
-        contract_version = _response_header_case_insensitive(
-            health_resp, "x-api-contract-version"
+        contract_version = _optional_single_response_header(
+            health_resp, "x-api-contract-version", f"{label} /healthz"
         )
         if contract_version is not None and contract_version != "1.0.0":
             raise StartupScriptError(
                 f"{label} /healthz returned unsupported API contract version"
             )
-        instance_id = _response_header_case_insensitive(
-            health_resp, "x-fullmag-api-instance"
+        instance_id = _optional_single_response_header(
+            health_resp, "x-fullmag-api-instance", f"{label} /healthz"
         )
         if not instance_id or "\r" in instance_id or "\n" in instance_id:
             raise StartupScriptError(
@@ -1058,7 +1228,7 @@ def _assert_no_active_session(
             method="GET",
         )
         try:
-            opener = urllib.request.build_opener(_NoRedirect())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(request, timeout=timeout) as result:
                 if result.status != 200:
                     raise StartupScriptError(
@@ -1177,7 +1347,7 @@ def _retirement_context(api_base: str, token: str, *, timeout: float) -> dict[st
             method="GET",
         )
         try:
-            opener = urllib.request.build_opener(_NoRedirect())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(request, timeout=timeout) as response:
                 if response.status != 200:
                     raise StartupScriptError(f"workspace retirement context returned HTTP {response.status}")
@@ -1728,7 +1898,7 @@ def _retire_current_workspace_transport(
             method="POST",
         )
         try:
-            opener = urllib.request.build_opener(_NoRedirect())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(request, timeout=timeout) as response:
                 if response.status < 200 or response.status >= 300:
                     code, detail = _retirement_rejection(response)
@@ -1976,7 +2146,7 @@ def activate(
             method="POST",
         )
         try:
-            opener = urllib.request.build_opener(_NoRedirect())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(request, timeout=timeout) as result:
                 if result.status < 200 or result.status >= 300:
                     error_type = (

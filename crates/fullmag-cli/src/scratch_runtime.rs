@@ -1,6 +1,5 @@
-use reqwest::blocking::Client;
 use serde_json::Value;
-use std::io::Read;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,11 +8,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::control_room::verified_loopback_http::{
+    send_verified_api_request_with_client, VerifiedApiResponse, VerifiedLoopbackHttpClient,
+    DEFAULT_MAX_API_RESPONSE_BYTES,
+};
+
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const COMMAND_SETTLE_GRACE: Duration = Duration::from_secs(2);
 const API_INSTANCE_HEADER: &str = "x-fullmag-api-instance";
 const MAX_BOOTSTRAP_ATTEMPTS: u8 = 3;
 const MAX_BOOTSTRAP_ERROR_BYTES: usize = 4 * 1024;
+const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 4;
+const SCRATCH_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+const SCRATCH_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, PartialEq, Eq)]
 struct BootstrapOwner {
@@ -76,6 +83,15 @@ impl GridSessionScope {
         anyhow::ensure!(value > 0 && value.to_string() == timestamp, "invalid attached session timestamp");
         Ok(value)
     }
+
+    fn header_value(&self) -> String {
+        crate::control_room::live_publisher_scope::ExpectedSessionScope {
+            session_id: self.session_id.clone(),
+            session_epoch: self.session_epoch.clone(),
+            request_scope_epoch: self.request_scope_epoch.clone(),
+        }
+        .header()
+    }
 }
 
 #[cfg(test)]
@@ -132,8 +148,61 @@ enum CurrentSession {
         session_id: String,
         backend: String,
         scene_revision: Option<u64>,
+        session_scope: Option<String>,
     },
     Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiscoveredLiveSession {
+    session_id: String,
+    session_scope: Option<String>,
+    current: bool,
+}
+
+enum DiscoveredSessions {
+    Live(Vec<DiscoveredLiveSession>),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct SessionWorkerState {
+    attached_session: Option<String>,
+    attached_backend: Option<String>,
+    attached_scene_revision: Option<u64>,
+    handled_command_id: Option<String>,
+    settling_command: Option<(String, bool, Instant)>,
+    pending_failure: Option<(String, String)>,
+    child: Option<Child>,
+    bootstrap_retry: BootstrapRetryState,
+    grid_command: Option<GridCommandCustody>,
+    child_proof: Option<ScratchChildProof>,
+    // A lost synchronization response cannot prove that its writer stopped.
+    // Retain ownership until explicit workspace recovery, without replaying it.
+    synchronization_unknown: bool,
+}
+
+impl SessionWorkerState {
+    fn is_idle(&self) -> bool {
+        self.child.is_none()
+            && self.handled_command_id.is_none()
+            && self.settling_command.is_none()
+            && self.pending_failure.is_none()
+            && self.grid_command.is_none()
+            && !self.synchronization_unknown
+    }
+
+    fn reset_and_terminate(&mut self) {
+        terminate_child(&mut self.child, &mut self.child_proof);
+        self.attached_session = None;
+        self.attached_backend = None;
+        self.attached_scene_revision = None;
+        self.handled_command_id = None;
+        self.settling_command = None;
+        self.pending_failure = None;
+        self.grid_command = None;
+        self.bootstrap_retry = BootstrapRetryState::default();
+    }
 }
 
 pub(crate) fn spawn(
@@ -535,36 +604,185 @@ fn canonical_non_nil_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == value)
 }
 
-fn pinned_client(
-    api_endpoint: &crate::control_room::ApiEndpoint,
+fn max_concurrent_workers() -> usize {
+    std::env::var("FULLMAG_SCRATCH_MAX_WORKERS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_WORKERS)
+}
+
+fn session_api_url(api_base: &str, session_id: &str, suffix: &str) -> String {
+    let encoded = crate::control_room::live_publisher_scope::encode_uri_component(session_id);
+    format!(
+        "{}/v2/sessions/{encoded}/{}",
+        api_base.trim_end_matches('/'),
+        suffix.trim_start_matches('/')
+    )
+}
+
+fn session_scope_headers(session_scope: Option<&str>) -> Vec<(String, String)> {
+    session_scope
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|scope| {
+            vec![(
+                crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
+                scope.to_string(),
+            )]
+        })
+        .unwrap_or_default()
+}
+
+fn scratch_send(
+    client: &VerifiedLoopbackHttpClient,
+    method: &str,
+    url: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
     expected_api_instance_id: &str,
-) -> anyhow::Result<Client> {
+    timeout: Duration,
+) -> anyhow::Result<VerifiedApiResponse> {
     anyhow::ensure!(
         canonical_non_nil_uuid(expected_api_instance_id),
         "invalid API instance pin"
     );
-    let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(1));
-    if api_endpoint.scheme.eq_ignore_ascii_case("http")
-        && crate::control_room::is_loopback_host(&api_endpoint.host)
-    {
-        builder = builder.no_proxy();
-    }
-    Ok(builder.build()?)
+    send_verified_api_request_with_client(
+        client,
+        method,
+        url,
+        extra_headers,
+        body,
+        Some(expected_api_instance_id),
+        timeout,
+        DEFAULT_MAX_API_RESPONSE_BYTES,
+    )
 }
 
-fn authed_request(
-    request: reqwest::blocking::RequestBuilder,
-    url: &str,
+fn discover_live_sessions(
+    client: &VerifiedLoopbackHttpClient,
+    api_base: &str,
     expected_api_instance_id: &str,
-) -> reqwest::blocking::RequestBuilder {
-    let pinned = crate::control_room::pinned_api_auth_instance_for_url(url);
-    let mut request = crate::control_room::with_api_auth_for_url(request, url);
-    if pinned.is_none() {
-        request = request.header(API_INSTANCE_HEADER, expected_api_instance_id);
+    ignored_session: Option<&str>,
+) -> DiscoveredSessions {
+    let list_url = format!("{}/v2/sessions", api_base.trim_end_matches('/'));
+    match scratch_send(
+        client,
+        "GET",
+        &list_url,
+        &[],
+        None,
+        expected_api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    ) {
+        Ok(response) if response.is_success() => {
+            let Ok(body) = response.json::<Value>() else {
+                return DiscoveredSessions::Unavailable;
+            };
+            let Some(entries) = body.get("sessions").and_then(Value::as_array) else {
+                return DiscoveredSessions::Unavailable;
+            };
+            let mut seen = HashSet::new();
+            let mut discovered = Vec::new();
+            for entry in entries {
+                let status = entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if status.eq_ignore_ascii_case("preview") {
+                    continue;
+                }
+                let Some(session_id) = entry
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                if ignored_session == Some(session_id) {
+                    continue;
+                }
+                if !seen.insert(session_id.to_string()) {
+                    continue;
+                }
+                let session_scope = entry
+                    .get("session_scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|scope| !scope.is_empty())
+                    .map(str::to_string);
+                let current = entry
+                    .get("current")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                discovered.push(DiscoveredLiveSession {
+                    session_id: session_id.to_string(),
+                    session_scope,
+                    current,
+                });
+            }
+            DiscoveredSessions::Live(discovered)
+        }
+        // Fallback ONLY if GET /v2/sessions is absent on an older mock.
+        Ok(response) if matches!(response.status, 404 | 405 | 501) => {
+            let status_url = format!("{}/v2/sessions/current/status", api_base.trim_end_matches('/'));
+            let Ok(status_resp) = scratch_send(
+                client,
+                "GET",
+                &status_url,
+                &[],
+                None,
+                expected_api_instance_id,
+                SCRATCH_POLL_TIMEOUT,
+            ) else {
+                return DiscoveredSessions::Unavailable;
+            };
+            if status_resp.status == 404 {
+                return DiscoveredSessions::Live(Vec::new());
+            }
+            if !status_resp.is_success() {
+                return DiscoveredSessions::Unavailable;
+            }
+            let Ok(body) = status_resp.json::<Value>() else {
+                return DiscoveredSessions::Unavailable;
+            };
+            let Some(session) = body.get("session") else {
+                return DiscoveredSessions::Live(Vec::new());
+            };
+            let Some(session_id) = session
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                return DiscoveredSessions::Live(Vec::new());
+            };
+            if ignored_session == Some(session_id) {
+                return DiscoveredSessions::Live(Vec::new());
+            }
+            let session_scope = session
+                .get("session_epoch")
+                .and_then(Value::as_str)
+                .zip(session.get("request_scope_epoch").and_then(Value::as_str))
+                .filter(|(epoch, rse)| !epoch.is_empty() && !rse.is_empty())
+                .map(|(epoch, rse)| {
+                    GridSessionScope {
+                        api_instance_id: expected_api_instance_id.to_string(),
+                        session_id: session_id.to_string(),
+                        session_epoch: epoch.to_string(),
+                        request_scope_epoch: rse.to_string(),
+                    }
+                    .header_value()
+                });
+            DiscoveredSessions::Live(vec![DiscoveredLiveSession {
+                session_id: session_id.to_string(),
+                session_scope,
+                current: true,
+            }])
+        }
+        _ => DiscoveredSessions::Unavailable,
     }
-    request
 }
 
 fn run(
@@ -574,342 +792,427 @@ fn run(
     ignored_session: Option<String>,
     expected_api_instance_id: String,
 ) {
-    let client = match pinned_client(&api_endpoint, &expected_api_instance_id) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("[fullmag] scratch runtime supervisor disabled: {error:#}");
-            return;
-        }
-    };
+    if !canonical_non_nil_uuid(&expected_api_instance_id) {
+        eprintln!("[fullmag] scratch runtime supervisor disabled: invalid API instance pin");
+        return;
+    }
+    let client = VerifiedLoopbackHttpClient::new();
     let api_base = api_endpoint.base_url();
-    let mut attached_session: Option<String> = None;
-    let mut attached_backend: Option<String> = None;
-    let mut attached_scene_revision: Option<u64> = None;
-    let mut handled_command_id: Option<String> = None;
-    let mut settling_command: Option<(String, bool, Instant)> = None;
-    let mut pending_failure: Option<(String, String)> = None;
-    let mut child: Option<Child> = None;
-    let mut bootstrap_retry = BootstrapRetryState::default();
-    let mut grid_command: Option<GridCommandCustody> = None;
-    let mut child_proof: Option<ScratchChildProof> = None;
-    // A lost synchronization response cannot prove that its writer stopped.
-    // Retain ownership until explicit workspace recovery, without replaying it.
-    let mut synchronization_unknown = false;
+    let max_workers = max_concurrent_workers();
+    let mut sessions: BTreeMap<String, SessionWorkerState> = BTreeMap::new();
 
     loop {
-        let idle = child.is_none()
-            && handled_command_id.is_none()
-            && settling_command.is_none()
-            && pending_failure.is_none()
-            && !synchronization_unknown;
+        let idle = sessions.values().all(SessionWorkerState::is_idle);
         if !control.wait_before_iteration(idle) {
             break;
         }
-        if synchronization_unknown {
-            control.wait_poll_interval(POLL_INTERVAL);
-            continue;
-        }
 
-        if let Some(active_child) = child.as_mut() {
-            match active_child.try_wait() {
-                Ok(Some(status)) => {
-                    if let Some(proof) = child_proof.take() {
-                        emit_scratch_child_proof(&proof, "waited", status.code(), false);
+        // 1. Reap exited children across ALL tracked sessions.
+        for slot in sessions.values_mut() {
+            if let Some(active_child) = slot.child.as_mut() {
+                match active_child.try_wait() {
+                    Ok(Some(status)) => {
+                        if let Some(proof) = slot.child_proof.take() {
+                            emit_scratch_child_proof(&proof, "waited", status.code(), false);
+                        }
+                        eprintln!("[fullmag] scratch attached runtime exited with status {status}");
+                        slot.child = None;
+                        if let Some(command_id) = slot.handled_command_id.take() {
+                            slot.settling_command = Some((
+                                command_id,
+                                status.success(),
+                                Instant::now() + COMMAND_SETTLE_GRACE,
+                            ));
+                        }
                     }
-                    eprintln!("[fullmag] scratch attached runtime exited with status {status}");
-                    child = None;
-                    if let Some(command_id) = handled_command_id.take() {
-                        settling_command = Some((
-                            command_id,
-                            status.success(),
-                            Instant::now() + COMMAND_SETTLE_GRACE,
-                        ));
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "[fullmag] scratch attached runtime status check failed: {error}"
+                        );
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    eprintln!("[fullmag] scratch attached runtime status check failed: {error}");
-                    // A failed observation is not an exit or a released handle.
-                    control.wait_poll_interval(POLL_INTERVAL);
+            }
+        }
+
+        // 2. Discover ALL live scratch sessions via GET /v2/sessions (falling back
+        //    to /v2/sessions/current/status only on legacy mocks).
+        let discovered = match discover_live_sessions(
+            &client,
+            &api_base,
+            &expected_api_instance_id,
+            ignored_session.as_deref(),
+        ) {
+            DiscoveredSessions::Live(list) => list,
+            DiscoveredSessions::Unavailable => {
+                control.wait_poll_interval(POLL_INTERVAL);
+                continue;
+            }
+        };
+
+        let live_ids: HashSet<&str> = discovered
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+
+        // Clean up tracked workers for sessions that are no longer live.
+        let stale_ids: Vec<String> = sessions
+            .keys()
+            .filter(|id| !live_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for stale_id in stale_ids {
+            if let Some(mut slot) = sessions.remove(&stale_id) {
+                slot.reset_and_terminate();
+            }
+        }
+
+        // 3. Process EVERY live session using explicit /v2/sessions/{id}/... routes
+        //    and its exact session_scope while enforcing per-session and global worker caps.
+        for entry in discovered {
+            let active_workers = sessions.values().filter(|s| s.child.is_some()).count();
+            let slot = sessions.entry(entry.session_id.clone()).or_default();
+            if slot.synchronization_unknown {
+                continue;
+            }
+
+            if let Some(grid) = slot.grid_command.as_ref() {
+                // Grid-only custody is independent of later scene edits. The child
+                // never accepts a solver command and must finish with its own wait.
+                if slot.child.is_some() {
+                    continue;
+                }
+                let grid_scope_hdr = grid.scope.header_value();
+                if grid_command_is_terminal(&client, &api_base, grid) == Some(true) {
+                    slot.grid_command = None;
+                    slot.settling_command = None;
+                    slot.handled_command_id = None;
+                    slot.attached_session = None;
+                    slot.attached_backend = None;
+                    slot.attached_scene_revision = None;
+                } else {
+                    if slot
+                        .settling_command
+                        .as_ref()
+                        .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
+                        && current_grid_scope(
+                            &client,
+                            &api_base,
+                            &expected_api_instance_id,
+                            &grid.scope.session_id,
+                            Some(&grid_scope_hdr),
+                        )
+                        .as_ref()
+                            == Some(&grid.scope)
+                    {
+                        let _ = report_command_failure(
+                            &client,
+                            &api_base,
+                            &expected_api_instance_id,
+                            &grid.scope.session_id,
+                            Some(&grid_scope_hdr),
+                            &grid.command_id,
+                            "grid-only attached runtime exited before an exact terminal receipt",
+                        );
+                    }
+                    // Missing/foreign receipts remain unknown; do not acknowledge
+                    // observer pause or attach another runtime for this session.
                     continue;
                 }
             }
-        }
 
-        if let Some(grid) = grid_command.as_ref() {
-            // Grid-only custody is independent of later scene edits. The child
-            // never accepts a solver command and must finish with its own wait.
-            if child.is_some() {
-                control.wait_poll_interval(POLL_INTERVAL);
-                continue;
-            }
-            if grid_command_is_terminal(&client, &api_base, grid) == Some(true) {
-                grid_command = None;
-                settling_command = None;
-                handled_command_id = None;
-                attached_session = None;
-                attached_backend = None;
-                attached_scene_revision = None;
-            } else {
-                if settling_command.as_ref().is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
-                    && current_grid_scope(&client, &api_base, &expected_api_instance_id).as_ref() == Some(&grid.scope)
-                {
-                    let _ = report_command_failure(
-                        &client, &api_base, &expected_api_instance_id, &grid.command_id,
-                        "grid-only attached runtime exited before an exact terminal receipt",
-                    );
+            let session = current_session(
+                &client,
+                &api_base,
+                &expected_api_instance_id,
+                &entry.session_id,
+                entry.session_scope.as_deref(),
+            );
+            match session {
+                CurrentSession::NoActive => {
+                    slot.reset_and_terminate();
                 }
-                // Missing/foreign receipts remain unknown; do not acknowledge
-                // observer pause or attach another runtime on that evidence.
-                control.wait_poll_interval(POLL_INTERVAL);
-                continue;
-            }
-        }
-
-        let session = current_session(&client, &api_base, &expected_api_instance_id);
-        match session {
-            CurrentSession::NoActive => {
-                terminate_child(&mut child, &mut child_proof);
-                attached_session = None;
-                attached_backend = None;
-                attached_scene_revision = None;
-                handled_command_id = None;
-                settling_command = None;
-                pending_failure = None;
-                bootstrap_retry = BootstrapRetryState::default();
-            }
-            CurrentSession::Unavailable => {}
-            CurrentSession::Active {
-                session_id,
-                backend: _,
-                scene_revision: _,
-            } if ignored_session.as_deref() == Some(session_id.as_str()) => {
-                terminate_child(&mut child, &mut child_proof);
-                attached_session = None;
-                attached_backend = None;
-                attached_scene_revision = None;
-                handled_command_id = None;
-                settling_command = None;
-                pending_failure = None;
-                bootstrap_retry = BootstrapRetryState::default();
-            }
-            CurrentSession::Active {
-                session_id,
-                backend,
-                scene_revision,
-            } => {
-                let session_changed = attached_session
-                    .as_deref()
-                    .is_some_and(|active| active != session_id);
-                let backend_changed = matches!(backend.as_str(), "fdm" | "fem")
-                    && attached_backend
+                CurrentSession::Unavailable => {}
+                CurrentSession::Active {
+                    session_id,
+                    backend,
+                    scene_revision,
+                    session_scope,
+                } => {
+                    let effective_scope = session_scope
                         .as_deref()
-                        .is_some_and(|active| active != backend);
-                let scene_changed = attached_scene_revision
-                    .zip(scene_revision)
-                    .is_some_and(|(active, current)| active != current);
-                if session_changed || backend_changed || scene_changed {
-                    terminate_child(&mut child, &mut child_proof);
-                    if session_changed {
-                        handled_command_id = None;
-                        settling_command = None;
-                        pending_failure = None;
-                    } else {
-                        if let Some(command_id) = handled_command_id.take() {
-                            pending_failure = Some((
-                                command_id,
-                                "scratch runtime ownership changed while a command was active"
-                                    .to_string(),
-                            ));
-                        }
-                        if let Some((command_id, _, _)) = settling_command.take() {
-                            pending_failure = Some((
-                                command_id,
-                                "scratch runtime ownership changed before command acknowledgement"
-                                    .to_string(),
-                            ));
-                        }
-                    }
-                    attached_session = None;
-                    attached_backend = None;
-                    attached_scene_revision = None;
-                }
-
-                if let Some((command_id, exited_cleanly, deadline)) = settling_command.take() {
-                    let terminal = command_is_terminal(
-                        &client,
-                        &api_base,
-                        &expected_api_instance_id,
-                        &command_id,
-                    );
-                    if terminal != Some(true) && Instant::now() < deadline {
-                        settling_command = Some((command_id, exited_cleanly, deadline));
-                        control.wait_poll_interval(POLL_INTERVAL);
-                        continue;
-                    }
-                    if terminal != Some(true) {
-                        let reason = if exited_cleanly {
-                            "attached scratch runtime exited before command acknowledgement"
-                                .to_string()
+                        .or(entry.session_scope.as_deref());
+                    let session_changed = slot
+                        .attached_session
+                        .as_deref()
+                        .is_some_and(|active| active != session_id);
+                    let backend_changed = matches!(backend.as_str(), "fdm" | "fem")
+                        && slot
+                            .attached_backend
+                            .as_deref()
+                            .is_some_and(|active| active != backend);
+                    let scene_changed = slot
+                        .attached_scene_revision
+                        .zip(scene_revision)
+                        .is_some_and(|(active, current)| active != current);
+                    if session_changed || backend_changed || scene_changed {
+                        terminate_child(&mut slot.child, &mut slot.child_proof);
+                        if session_changed {
+                            slot.handled_command_id = None;
+                            slot.settling_command = None;
+                            slot.pending_failure = None;
                         } else {
-                            "attached scratch runtime exited with a non-zero status before command acknowledgement"
-                                .to_string()
-                        };
-                        pending_failure = Some((command_id, reason));
-                    }
-                }
-
-                if let Some((command_id, error)) = pending_failure.as_ref() {
-                    if report_command_failure(
-                        &client,
-                        &api_base,
-                        &expected_api_instance_id,
-                        command_id,
-                        error,
-                    ) {
-                        pending_failure = None;
-                    } else {
-                        control.wait_poll_interval(POLL_INTERVAL);
-                        continue;
-                    }
-                }
-
-                if child.is_none() && matches!(backend.as_str(), "fdm" | "fem") {
-                    if let Some((command_id, grid_refresh_only, command_kind)) =
-                        pending_compute_command(&client, &api_base, &expected_api_instance_id)
-                    {
-                        let owner = BootstrapOwner {
-                            session_id: session_id.clone(),
-                            backend: backend.clone(),
-                            scene_revision,
-                            command_id: command_id.clone(),
-                        };
-                        bootstrap_retry.select_owner(owner.clone());
-                        if let Some(error) = bootstrap_retry.terminal_error.as_deref() {
-                            if bootstrap_owner_is_current(
-                                &client,
-                                &api_base,
-                                &expected_api_instance_id,
-                                &owner,
-                            ) && current_grid_scope(&client, &api_base, &expected_api_instance_id)
-                                .is_some_and(|scope| scope.session_id == owner.session_id)
-                            {
-                                if report_command_failure(
-                                    &client,
-                                    &api_base,
-                                    &expected_api_instance_id,
-                                    &command_id,
-                                    error,
-                                ) {
-                                    bootstrap_retry = BootstrapRetryState::default();
-                                }
+                            if let Some(command_id) = slot.handled_command_id.take() {
+                                slot.pending_failure = Some((
+                                    command_id,
+                                    "scratch runtime ownership changed while a command was active"
+                                        .to_string(),
+                                ));
                             }
-                            control.wait_poll_interval(POLL_INTERVAL);
-                            continue;
+                            if let Some((command_id, _, _)) = slot.settling_command.take() {
+                                slot.pending_failure = Some((
+                                    command_id,
+                                    "scratch runtime ownership changed before command acknowledgement"
+                                        .to_string(),
+                                ));
+                            }
                         }
-                        let proof_scope = current_grid_scope(&client, &api_base, &expected_api_instance_id)
-                            .filter(|scope| scope.session_id == session_id);
-                        let Some(attached_scope) = proof_scope.as_ref() else {
-                            control.wait_poll_interval(POLL_INTERVAL);
-                            continue;
-                        };
-                        let grid_scope = if grid_refresh_only {
-                            let Some(scope) = proof_scope.clone() else {
-                                control.wait_poll_interval(POLL_INTERVAL);
-                                continue;
-                            };
-                            Some(scope)
-                        } else {
-                            None
-                        };
-                        if current_session_matches(
+                        slot.attached_session = None;
+                        slot.attached_backend = None;
+                        slot.attached_scene_revision = None;
+                    }
+
+                    if let Some((command_id, exited_cleanly, deadline)) =
+                        slot.settling_command.take()
+                    {
+                        let terminal = command_is_terminal(
                             &client,
                             &api_base,
                             &expected_api_instance_id,
                             &session_id,
-                            &backend,
-                            scene_revision,
-                        ) && pending_compute_command(&client, &api_base, &expected_api_instance_id)
-                            .as_ref()
-                            .map(|(id, _, _)| id.as_str())
-                            == Some(command_id.as_str())
-                        {
-                            match render_current_scene(
-                                &client,
-                                &api_base,
-                                &expected_api_instance_id,
-                            ) {
-                                Ok((script_path, publisher_scope)) => {
-                                    if current_session_matches(
+                            effective_scope,
+                            &command_id,
+                        );
+                        if terminal != Some(true) && Instant::now() < deadline {
+                            slot.settling_command = Some((command_id, exited_cleanly, deadline));
+                            continue;
+                        }
+                        if terminal != Some(true) {
+                            let reason = if exited_cleanly {
+                                "attached scratch runtime exited before command acknowledgement"
+                                    .to_string()
+                            } else {
+                                "attached scratch runtime exited with a non-zero status before command acknowledgement"
+                                    .to_string()
+                            };
+                            slot.pending_failure = Some((command_id, reason));
+                        }
+                    }
+
+                    if let Some((command_id, error)) = slot.pending_failure.as_ref() {
+                        if report_command_failure(
+                            &client,
+                            &api_base,
+                            &expected_api_instance_id,
+                            &session_id,
+                            effective_scope,
+                            command_id,
+                            error,
+                        ) {
+                            slot.pending_failure = None;
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    if slot.child.is_none()
+                        && active_workers < max_workers
+                        && matches!(backend.as_str(), "fdm" | "fem")
+                    {
+                        if let Some((command_id, grid_refresh_only, command_kind)) = pending_compute_command(
+                            &client,
+                            &api_base,
+                            &expected_api_instance_id,
+                            &session_id,
+                            effective_scope,
+                        ) {
+                            let owner = BootstrapOwner {
+                                session_id: session_id.clone(),
+                                backend: backend.clone(),
+                                scene_revision,
+                                command_id: command_id.clone(),
+                            };
+                            slot.bootstrap_retry.select_owner(owner.clone());
+                            if let Some(error) = slot.bootstrap_retry.terminal_error.as_deref() {
+                                if bootstrap_owner_is_current(
+                                    &client,
+                                    &api_base,
+                                    &expected_api_instance_id,
+                                    &owner,
+                                    effective_scope,
+                                ) && current_grid_scope(
+                                    &client,
+                                    &api_base,
+                                    &expected_api_instance_id,
+                                    &session_id,
+                                    effective_scope,
+                                )
+                                .is_some_and(|scope| scope.session_id == owner.session_id)
+                                {
+                                    if report_command_failure(
                                         &client,
                                         &api_base,
                                         &expected_api_instance_id,
                                         &session_id,
-                                        &backend,
-                                        scene_revision,
-                                    ) && pending_compute_command(
-                                        &client,
-                                        &api_base,
-                                        &expected_api_instance_id,
-                                    )
-                                        .as_ref()
-                                        .map(|(id, _, _)| id.as_str())
-                                        == Some(command_id.as_str())
-                                        && current_grid_scope(&client, &api_base, &expected_api_instance_id).as_ref() == Some(attached_scope) {
-                                        match spawn_attached_runtime(
-                                            &executable,
-                                            &api_endpoint,
-                                            &session_id,
-                                            &backend,
-                                            &script_path,
-                                            &publisher_scope,
-                                            grid_refresh_only.then_some(command_id.as_str()),
-                                            attached_scope,
-                                        ) {
-                                            Ok(next_child) => {
-                                                child_proof = proof_scope.map(|scope| ScratchChildProof {
-                                                    pid: next_child.id(), command_id: command_id.clone(),
-                                                    command_kind, scope,
-                                                });
-                                                if let Some(proof) = child_proof.as_ref() {
-                                                    emit_scratch_child_proof(proof, "started", None, false);
-                                                }
-                                                eprintln!(
-                                                    "[fullmag] attached scratch runtime started for {backend} session {session_id} command {command_id}"
-                                                );
-                                                attached_session = Some(session_id);
-                                                attached_backend = Some(backend);
-                                                attached_scene_revision = scene_revision;
-                                                grid_command = grid_scope.map(|scope| GridCommandCustody {
-                                                    command_id: command_id.clone(), scope,
-                                                });
-                                                handled_command_id = Some(command_id);
-                                                child = Some(next_child);
-                                                bootstrap_retry = BootstrapRetryState::default();
-                                            }
-                                            Err(error) => {
-                                                eprintln!("[fullmag] failed to start attached scratch runtime: {error:#}");
-                                                bootstrap_retry.record_failure(&error, false);
-                                            }
-                                        }
-                                    } else {
-                                        eprintln!(
-                                            "[fullmag] scratch session changed during model sync; refusing to start stale runtime"
-                                        );
+                                        effective_scope,
+                                        &command_id,
+                                        error,
+                                    ) {
+                                        slot.bootstrap_retry = BootstrapRetryState::default();
                                     }
                                 }
-                                Err(error) => {
-                                    if error.is_unknown() {
-                                        synchronization_unknown = true;
-                                        eprintln!("[fullmag] model synchronization outcome is unknown; automatic replay and runtime attachment are fenced until workspace recovery: {error}");
-                                        continue;
+                                continue;
+                            }
+                            let proof_scope = current_grid_scope(
+                                &client,
+                                &api_base,
+                                &expected_api_instance_id,
+                                &session_id,
+                                effective_scope,
+                            )
+                            .filter(|scope| scope.session_id == session_id);
+                            let Some(attached_scope) = proof_scope.as_ref() else {
+                                continue;
+                            };
+                            let pinned_scope_header = attached_scope.header_value();
+                            let grid_scope = if grid_refresh_only {
+                                Some(attached_scope.clone())
+                            } else {
+                                None
+                            };
+                            if current_session_matches(
+                                &client,
+                                &api_base,
+                                &expected_api_instance_id,
+                                &session_id,
+                                Some(&pinned_scope_header),
+                                &backend,
+                                scene_revision,
+                            ) && pending_compute_command(
+                                &client,
+                                &api_base,
+                                &expected_api_instance_id,
+                                &session_id,
+                                Some(&pinned_scope_header),
+                            )
+                            .as_ref()
+                            .map(|(id, _, _)| id.as_str())
+                                == Some(command_id.as_str())
+                            {
+                                match render_current_scene(
+                                    &client,
+                                    &api_base,
+                                    &expected_api_instance_id,
+                                    &session_id,
+                                    Some(&pinned_scope_header),
+                                ) {
+                                    Ok((script_path, publisher_scope)) => {
+                                        if current_session_matches(
+                                            &client,
+                                            &api_base,
+                                            &expected_api_instance_id,
+                                            &session_id,
+                                            Some(&pinned_scope_header),
+                                            &backend,
+                                            scene_revision,
+                                        ) && pending_compute_command(
+                                            &client,
+                                            &api_base,
+                                            &expected_api_instance_id,
+                                            &session_id,
+                                            Some(&pinned_scope_header),
+                                        )
+                                        .as_ref()
+                                        .map(|(id, _, _)| id.as_str())
+                                            == Some(command_id.as_str())
+                                            && current_grid_scope(
+                                                &client,
+                                                &api_base,
+                                                &expected_api_instance_id,
+                                                &session_id,
+                                                Some(&pinned_scope_header),
+                                            )
+                                            .as_ref()
+                                                == Some(attached_scope)
+                                        {
+                                            match spawn_attached_runtime(
+                                                &executable,
+                                                &api_endpoint,
+                                                &session_id,
+                                                &backend,
+                                                &script_path,
+                                                &publisher_scope,
+                                                grid_refresh_only.then_some(command_id.as_str()),
+                                                attached_scope,
+                                            ) {
+                                                Ok(next_child) => {
+                                                    slot.child_proof =
+                                                        proof_scope.map(|scope| ScratchChildProof {
+                                                            pid: next_child.id(),
+                                                            command_id: command_id.clone(),
+                                                            command_kind,
+                                                            scope,
+                                                        });
+                                                    if let Some(proof) = slot.child_proof.as_ref() {
+                                                        emit_scratch_child_proof(
+                                                            proof, "started", None, false,
+                                                        );
+                                                    }
+                                                    eprintln!(
+                                                        "[fullmag] attached scratch runtime started for {backend} session {session_id} command {command_id}"
+                                                    );
+                                                    slot.attached_session = Some(session_id);
+                                                    slot.attached_backend = Some(backend);
+                                                    slot.attached_scene_revision = scene_revision;
+                                                    slot.grid_command = grid_scope.map(|scope| {
+                                                        GridCommandCustody {
+                                                            command_id: command_id.clone(),
+                                                            scope,
+                                                        }
+                                                    });
+                                                    slot.handled_command_id = Some(command_id);
+                                                    slot.child = Some(next_child);
+                                                    slot.bootstrap_retry =
+                                                        BootstrapRetryState::default();
+                                                }
+                                                Err(error) => {
+                                                    eprintln!("[fullmag] failed to start attached scratch runtime: {error:#}");
+                                                    slot.bootstrap_retry
+                                                        .record_failure(&error, false);
+                                                }
+                                            }
+                                        } else {
+                                            eprintln!(
+                                                "[fullmag] scratch session changed during model sync; refusing to start stale runtime"
+                                            );
+                                        }
                                     }
-                                    eprintln!(
-                                        "[fullmag] scratch runtime bootstrap sync failed: {error:#}"
-                                    );
-                                    let retryable = matches!(error,
-                                        SceneSynchronizationError::Rejected(status) if status.as_u16() == 429);
-                                    bootstrap_retry.record_failure(&anyhow::anyhow!("{error}"), retryable);
+                                    Err(error) => {
+                                        if error.is_unknown() {
+                                            slot.synchronization_unknown = true;
+                                            eprintln!("[fullmag] model synchronization outcome is unknown for session {session_id}; automatic replay and runtime attachment are fenced until workspace recovery: {error}");
+                                            continue;
+                                        }
+                                        eprintln!(
+                                            "[fullmag] scratch runtime bootstrap sync failed: {error:#}"
+                                        );
+                                        let retryable = matches!(
+                                            error,
+                                            SceneSynchronizationError::Rejected(429)
+                                        );
+                                        slot.bootstrap_retry
+                                            .record_failure(&anyhow::anyhow!("{error}"), retryable);
+                                    }
                                 }
                             }
                         }
@@ -921,106 +1224,145 @@ fn run(
         control.wait_poll_interval(POLL_INTERVAL);
     }
 
-    terminate_child(&mut child, &mut child_proof);
+    for slot in sessions.values_mut() {
+        terminate_child(&mut slot.child, &mut slot.child_proof);
+    }
 }
 
 fn current_session(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
+    target_session_id: &str,
+    session_scope: Option<&str>,
 ) -> CurrentSession {
-    let status_url = format!("{api_base}/v2/sessions/current/status");
-    let status_response = match authed_request(
-        client.get(&status_url),
+    let status_url = session_api_url(api_base, target_session_id, "status");
+    let headers = session_scope_headers(session_scope);
+    let status_response = match scratch_send(
+        client,
+        "GET",
         &status_url,
+        &headers,
+        None,
         expected_api_instance_id,
-    )
-    .send()
-    {
+        SCRATCH_POLL_TIMEOUT,
+    ) {
         Ok(response) => response,
         Err(_) => return CurrentSession::Unavailable,
     };
-    if status_response.status() == reqwest::StatusCode::NOT_FOUND {
+    if status_response.status == 404 {
         return CurrentSession::NoActive;
     }
-    let status = match status_response
-        .error_for_status()
-        .and_then(|response| response.json::<Value>())
-    {
-        Ok(status) => status,
-        Err(_) => return CurrentSession::Unavailable,
+    if !status_response.is_success() {
+        return CurrentSession::Unavailable;
+    }
+    let Ok(status) = status_response.json::<Value>() else {
+        return CurrentSession::Unavailable;
     };
-    let Some(session_id) = status
-        .get("session")
-        .and_then(|session| session.get("session_id"))
+    let Some(session_obj) = status.get("session") else {
+        return CurrentSession::NoActive;
+    };
+    let Some(session_id) = session_obj
+        .get("session_id")
         .and_then(Value::as_str)
+        .filter(|id| *id == target_session_id)
     else {
         return CurrentSession::NoActive;
     };
-    let scene_url = format!("{api_base}/v2/sessions/current/model/scene");
-    let scene_response = match authed_request(
-        client.get(&scene_url),
+    let resolved_scope = session_obj
+        .get("session_epoch")
+        .and_then(Value::as_str)
+        .zip(session_obj.get("request_scope_epoch").and_then(Value::as_str))
+        .filter(|(epoch, rse)| !epoch.is_empty() && !rse.is_empty())
+        .map(|(epoch, rse)| {
+            GridSessionScope {
+                api_instance_id: expected_api_instance_id.to_string(),
+                session_id: session_id.to_string(),
+                session_epoch: epoch.to_string(),
+                request_scope_epoch: rse.to_string(),
+            }
+            .header_value()
+        })
+        .or_else(|| session_scope.map(str::to_string));
+
+    let scene_url = session_api_url(api_base, session_id, "model/scene");
+    let scene_headers = session_scope_headers(resolved_scope.as_deref());
+    let scene_response = match scratch_send(
+        client,
+        "GET",
         &scene_url,
+        &scene_headers,
+        None,
         expected_api_instance_id,
-    )
-    .send()
-    {
+        SCRATCH_POLL_TIMEOUT,
+    ) {
         Ok(response) => response,
         Err(_) => {
             return CurrentSession::Active {
                 session_id: session_id.to_string(),
                 backend: "unknown".to_string(),
                 scene_revision: None,
+                session_scope: resolved_scope,
             }
         }
     };
-    let (backend, scene_revision) = match scene_response
-        .error_for_status()
-        .and_then(|response| response.json::<Value>())
-    {
-        Ok(scene) => {
-            let backend = scene
-                .get("study")
-                .and_then(|study| study.get("requested_backend"))
-                .and_then(Value::as_str)
-                .and_then(normalize_backend)
-                .or_else(|| {
-                    scene
-                        .get("study")
-                        .and_then(|study| study.get("backend"))
-                        .and_then(Value::as_str)
-                        .and_then(normalize_backend)
-                })
-                .unwrap_or_else(|| "unknown".to_string());
-            let scene_revision = scene
-                .get("revision")
-                .or_else(|| scene.get("scene_revision"))
-                .and_then(Value::as_u64);
-            (backend, scene_revision)
+    let (backend, scene_revision) = if scene_response.is_success() {
+        match scene_response.json::<Value>() {
+            Ok(scene) => {
+                let backend = scene
+                    .get("study")
+                    .and_then(|study| study.get("requested_backend"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_backend)
+                    .or_else(|| {
+                        scene
+                            .get("study")
+                            .and_then(|study| study.get("backend"))
+                            .and_then(Value::as_str)
+                            .and_then(normalize_backend)
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
+                let scene_revision = scene
+                    .get("revision")
+                    .or_else(|| scene.get("scene_revision"))
+                    .and_then(Value::as_u64);
+                (backend, scene_revision)
+            }
+            Err(_) => ("unknown".to_string(), None),
         }
-        Err(_) => ("unknown".to_string(), None),
+    } else {
+        ("unknown".to_string(), None)
     };
     CurrentSession::Active {
         session_id: session_id.to_string(),
         backend,
         scene_revision,
+        session_scope: resolved_scope,
     }
 }
 
 fn current_session_matches(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
     expected_session_id: &str,
+    session_scope: Option<&str>,
     expected_backend: &str,
     expected_scene_revision: Option<u64>,
 ) -> bool {
     matches!(
-        current_session(client, api_base, expected_api_instance_id),
+        current_session(
+            client,
+            api_base,
+            expected_api_instance_id,
+            expected_session_id,
+            session_scope,
+        ),
         CurrentSession::Active {
             session_id,
             backend,
             scene_revision,
+            ..
         } if session_id == expected_session_id
             && backend == expected_backend
             && scene_revision == expected_scene_revision
@@ -1028,34 +1370,69 @@ fn current_session_matches(
 }
 
 fn report_command_failure(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
+    session_id: &str,
+    session_scope: Option<&str>,
     command_id: &str,
     error: &str,
 ) -> bool {
-    let url = format!("{api_base}/v2/sessions/current/simulation/commands/{command_id}/failure");
-    authed_request(client.post(&url), &url, expected_api_instance_id)
-        .json(&serde_json::json!({"error": error}))
-        .send()
-        .and_then(|response| response.error_for_status())
-        .is_ok()
+    let encoded_cmd = crate::control_room::live_publisher_scope::encode_uri_component(command_id);
+    let url = session_api_url(
+        api_base,
+        session_id,
+        &format!("simulation/commands/{encoded_cmd}/failure"),
+    );
+    let mut headers = session_scope_headers(session_scope);
+    headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    let Ok(body) = serde_json::to_vec(&serde_json::json!({"error": error})) else {
+        return false;
+    };
+    scratch_send(
+        client,
+        "POST",
+        &url,
+        &headers,
+        Some(&body),
+        expected_api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    )
+    .is_ok_and(|response| response.is_success())
 }
 
 fn command_is_terminal(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
+    session_id: &str,
+    session_scope: Option<&str>,
     command_id: &str,
 ) -> Option<bool> {
-    let url = format!("{api_base}/v2/sessions/current/simulation/commands/{command_id}");
-    let response = authed_request(client.get(&url), &url, expected_api_instance_id)
-        .send()
-        .ok()?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    let encoded_cmd = crate::control_room::live_publisher_scope::encode_uri_component(command_id);
+    let url = session_api_url(
+        api_base,
+        session_id,
+        &format!("simulation/commands/{encoded_cmd}"),
+    );
+    let headers = session_scope_headers(session_scope);
+    let response = scratch_send(
+        client,
+        "GET",
+        &url,
+        &headers,
+        None,
+        expected_api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    )
+    .ok()?;
+    if response.status == 404 {
         return Some(true);
     }
-    let body = response.error_for_status().ok()?.json::<Value>().ok()?;
+    if !response.is_success() {
+        return None;
+    }
+    let body = response.json::<Value>().ok()?;
     Some(matches!(
         body.get("status").and_then(Value::as_str),
         Some("completed" | "failed" | "rejected")
@@ -1136,19 +1513,47 @@ mod bootstrap_tests {
     }
 }
 
-fn current_grid_scope(client: &Client, api_base: &str, expected_api_instance_id: &str) -> Option<GridSessionScope> {
-    let url = format!("{api_base}/v2/sessions/current/status");
-    let response = authed_request(client.get(&url), &url, expected_api_instance_id)
-        .send().ok()?.error_for_status().ok()?;
-    if response.headers().get(API_INSTANCE_HEADER)?.to_str().ok()? != expected_api_instance_id {
+fn current_grid_scope(
+    client: &VerifiedLoopbackHttpClient,
+    api_base: &str,
+    expected_api_instance_id: &str,
+    session_id: &str,
+    session_scope: Option<&str>,
+) -> Option<GridSessionScope> {
+    let url = session_api_url(api_base, session_id, "status");
+    let headers = session_scope_headers(session_scope);
+    let response = scratch_send(
+        client,
+        "GET",
+        &url,
+        &headers,
+        None,
+        expected_api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    )
+    .ok()?;
+    if !response.is_success() {
+        return None;
+    }
+    if response.header(API_INSTANCE_HEADER)? != expected_api_instance_id {
         return None;
     }
     let body = response.json::<Value>().ok()?;
     let session = body.get("session")?;
-    let text = |name| session.get(name)?.as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+    let text = |name| {
+        session
+            .get(name)?
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let observed_session_id = text("session_id")?;
+    if observed_session_id != session_id {
+        return None;
+    }
     Some(GridSessionScope {
         api_instance_id: expected_api_instance_id.to_string(),
-        session_id: text("session_id")?,
+        session_id: observed_session_id,
         session_epoch: text("session_epoch")?,
         request_scope_epoch: text("request_scope_epoch")?,
     })
@@ -1166,35 +1571,87 @@ fn grid_terminal_receipt(body: &Value, command_id: &str) -> bool {
         && created.zip(completed).is_some_and(|(created, completed)| completed > 0 && completed >= created)
 }
 
-fn grid_command_is_terminal(client: &Client, api_base: &str, grid: &GridCommandCustody) -> Option<bool> {
-    if current_grid_scope(client, api_base, &grid.scope.api_instance_id).as_ref() != Some(&grid.scope) {
+fn grid_command_is_terminal(
+    client: &VerifiedLoopbackHttpClient,
+    api_base: &str,
+    grid: &GridCommandCustody,
+) -> Option<bool> {
+    let scope_hdr = grid.scope.header_value();
+    if current_grid_scope(
+        client,
+        api_base,
+        &grid.scope.api_instance_id,
+        &grid.scope.session_id,
+        Some(&scope_hdr),
+    )
+    .as_ref()
+        != Some(&grid.scope)
+    {
         return None;
     }
-    let url = format!("{api_base}/v2/sessions/current/simulation/commands/{}", grid.command_id);
-    let response = authed_request(client.get(&url), &url, &grid.scope.api_instance_id)
-        .send().ok()?.error_for_status().ok()?;
-    if response.headers().get(API_INSTANCE_HEADER)?.to_str().ok()? != grid.scope.api_instance_id {
+    let encoded_cmd =
+        crate::control_room::live_publisher_scope::encode_uri_component(&grid.command_id);
+    let url = session_api_url(
+        api_base,
+        &grid.scope.session_id,
+        &format!("simulation/commands/{encoded_cmd}"),
+    );
+    let headers = session_scope_headers(Some(&scope_hdr));
+    let response = scratch_send(
+        client,
+        "GET",
+        &url,
+        &headers,
+        None,
+        &grid.scope.api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    )
+    .ok()?;
+    if !response.is_success() {
+        return None;
+    }
+    if response.header(API_INSTANCE_HEADER)? != grid.scope.api_instance_id {
         return None;
     }
     let body = response.json::<Value>().ok()?;
-    if current_grid_scope(client, api_base, &grid.scope.api_instance_id).as_ref() != Some(&grid.scope) {
+    if current_grid_scope(
+        client,
+        api_base,
+        &grid.scope.api_instance_id,
+        &grid.scope.session_id,
+        Some(&scope_hdr),
+    )
+    .as_ref()
+        != Some(&grid.scope)
+    {
         return None;
     }
     Some(grid_terminal_receipt(&body, &grid.command_id))
 }
 
 fn pending_compute_command(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
+    session_id: &str,
+    session_scope: Option<&str>,
 ) -> Option<(String, bool, String)> {
-    let url = format!("{api_base}/v2/sessions/current/simulation/commands");
-    let Ok(response) = authed_request(client.get(&url), &url, expected_api_instance_id).send() else {
+    let url = session_api_url(api_base, session_id, "simulation/commands");
+    let headers = session_scope_headers(session_scope);
+    let Ok(response) = scratch_send(
+        client,
+        "GET",
+        &url,
+        &headers,
+        None,
+        expected_api_instance_id,
+        SCRATCH_POLL_TIMEOUT,
+    ) else {
         return None;
     };
-    let Ok(response) = response.error_for_status() else {
+    if !response.is_success() {
         return None;
-    };
+    }
     let Ok(body) = response.json::<Value>() else {
         return None;
     };
@@ -1227,7 +1684,7 @@ fn pending_compute_command(
 
 #[derive(Debug)]
 enum SceneSynchronizationError {
-    Rejected(reqwest::StatusCode),
+    Rejected(u16),
     IncompletePhysics,
     Unknown(anyhow::Error),
 }
@@ -1249,74 +1706,104 @@ impl std::fmt::Display for SceneSynchronizationError {
 }
 
 fn render_current_scene(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
+    session_id: &str,
+    session_scope: Option<&str>,
 ) -> Result<(PathBuf, String), SceneSynchronizationError> {
-    let url = format!("{api_base}/v2/sessions/current/model/syncs");
-    let response = authed_request(client.post(&url), &url, expected_api_instance_id)
-        // The server bounds and waits for its Python helper at 30 seconds.
-        // Keep fast metadata polling unchanged while allowing the write to finish.
-        .timeout(Duration::from_secs(45))
-        .json(&serde_json::json!({}))
-        .send()
-        .map_err(|error| SceneSynchronizationError::Unknown(error.into()))?;
-    if !response.status().is_success() {
-        if response.status().is_server_error() {
+    let url = session_api_url(api_base, session_id, "model/syncs");
+    let mut headers = session_scope_headers(session_scope);
+    headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    // The server bounds and waits for its Python helper at 30 seconds.
+    // Keep fast metadata polling unchanged while allowing the write to finish.
+    let response = scratch_send(
+        client,
+        "POST",
+        &url,
+        &headers,
+        Some(b"{}"),
+        expected_api_instance_id,
+        SCRATCH_SYNC_TIMEOUT,
+    )
+    .map_err(SceneSynchronizationError::Unknown)?;
+    if !response.is_success() {
+        if response.status >= 500 {
             return Err(SceneSynchronizationError::Unknown(anyhow::anyhow!(
-                "model sync returned HTTP {}; helper shutdown is not confirmed", response.status()
+                "model sync returned HTTP {}; helper shutdown is not confirmed",
+                response.status
             )));
         }
-        let status = response.status();
-        if status == reqwest::StatusCode::BAD_REQUEST {
-            let mut body = Vec::new();
-            if response.take(4097).read_to_end(&mut body).is_ok() && body.len() <= 4096
-                && serde_json::from_slice::<Value>(&body).ok().is_some_and(|value|
-                    value.get("code").and_then(Value::as_str) == Some("scene_incomplete_physics"))
-            {
-                return Err(SceneSynchronizationError::IncompletePhysics);
-            }
+        let status = response.status;
+        if status == 400
+            && response.body.len() <= 4096
+            && serde_json::from_slice::<Value>(&response.body).ok().is_some_and(|value| {
+                value.get("code").and_then(Value::as_str) == Some("scene_incomplete_physics")
+            })
+        {
+            return Err(SceneSynchronizationError::IncompletePhysics);
         }
         return Err(SceneSynchronizationError::Rejected(status));
     }
-    let scope = response.headers().get(crate::control_room::live_publisher_scope::HEADER_NAME)
-        .ok_or_else(|| SceneSynchronizationError::Unknown(anyhow::anyhow!("model sync did not acknowledge publisher session scope")))?
-        .to_str().map_err(|error| SceneSynchronizationError::Unknown(error.into()))?.to_string();
+    let scope = response
+        .header(crate::control_room::live_publisher_scope::HEADER_NAME)
+        .ok_or_else(|| {
+            SceneSynchronizationError::Unknown(anyhow::anyhow!(
+                "model sync did not acknowledge publisher session scope"
+            ))
+        })?
+        .to_string();
     let parsed = crate::control_room::live_publisher_scope::parse_expected_session_scope(&scope)
         .map_err(|error| SceneSynchronizationError::Unknown(anyhow::Error::msg(error)))?;
-    parsed.validate(&parsed.session_id).map_err(SceneSynchronizationError::Unknown)?;
-    let body = response.json::<Value>()
-        .map_err(|error| SceneSynchronizationError::Unknown(error.into()))?;
+    parsed
+        .validate(session_id)
+        .map_err(SceneSynchronizationError::Unknown)?;
+    let body = response
+        .json::<Value>()
+        .map_err(SceneSynchronizationError::Unknown)?;
     let path = body
         .get("script_path")
         .and_then(Value::as_str)
         .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| SceneSynchronizationError::Unknown(anyhow::anyhow!("model sync did not return script_path")))?;
+        .ok_or_else(|| {
+            SceneSynchronizationError::Unknown(anyhow::anyhow!(
+                "model sync did not return script_path"
+            ))
+        })?;
     Ok((PathBuf::from(path), scope))
 }
 
 fn bootstrap_owner_is_current(
-    client: &Client,
+    client: &VerifiedLoopbackHttpClient,
     api_base: &str,
     expected_api_instance_id: &str,
     owner: &BootstrapOwner,
+    session_scope: Option<&str>,
 ) -> bool {
     current_session_matches(
         client,
         api_base,
         expected_api_instance_id,
         &owner.session_id,
+        session_scope,
         &owner.backend,
         owner.scene_revision,
-    ) && pending_compute_command(client, api_base, expected_api_instance_id)
-        .as_ref()
-        .map(|(id, _, _)| id.as_str())
+    ) && pending_compute_command(
+        client,
+        api_base,
+        expected_api_instance_id,
+        &owner.session_id,
+        session_scope,
+    )
+    .as_ref()
+    .map(|(id, _, _)| id.as_str())
         == Some(owner.command_id.as_str())
         && current_session_matches(
             client,
             api_base,
             expected_api_instance_id,
             &owner.session_id,
+            session_scope,
             &owner.backend,
             owner.scene_revision,
         )
@@ -1417,6 +1904,500 @@ mod grid_receipt_tests {
             assert!(!grid_terminal_receipt(&invalid, "grid-command"));
         }
         assert!(!grid_terminal_receipt(&serde_json::Value::Null, "grid-command"));
+    }
+}
+
+#[cfg(test)]
+mod multi_session_and_auth_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    struct EnvAuthReset(Option<std::ffi::OsString>);
+    impl Drop for EnvAuthReset {
+        fn drop(&mut self) {
+            crate::control_room::clear_pinned_api_auth_target_for_test();
+            match &self.0 {
+                Some(v) => std::env::set_var(crate::control_room::API_AUTH_TOKEN_ENV, v),
+                None => std::env::remove_var(crate::control_room::API_AUTH_TOKEN_ENV),
+            }
+        }
+    }
+
+    fn read_mock_request(reader: &mut BufReader<&mut std::net::TcpStream>) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&line);
+            if raw.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&raw).into_owned();
+        let content_len = header_str
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        if content_len > 0 {
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).ok()?;
+        }
+        Some(header_str)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_current_session_b_relax_command_is_discovered_dispatched_and_completed_while_session_a_stays_active()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = EnvAuthReset(std::env::var_os(crate::control_room::API_AUTH_TOKEN_ENV));
+
+        let instance_id = "11111111-2222-4333-8444-555555555555";
+        let secret = "scratch-multi-session-secret";
+        let scope_a = GridSessionScope {
+            api_instance_id: instance_id.to_string(),
+            session_id: "session-a".to_string(),
+            session_epoch: "session-a@1700000000001".to_string(),
+            request_scope_epoch: format!("{instance_id}:1"),
+        };
+        let scope_b = GridSessionScope {
+            api_instance_id: instance_id.to_string(),
+            session_id: "session-b".to_string(),
+            session_epoch: "session-b@1700000000002".to_string(),
+            request_scope_epoch: format!("{instance_id}:2"),
+        };
+        let scope_a_hdr = scope_a.header_value();
+        let scope_b_hdr = scope_b.header_value();
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let receipt_path = tempdir.path().join("worker-b-receipt.txt");
+        let script_b_path = tempdir.path().join("session_b_model.py");
+        std::fs::write(&script_b_path, "# session b script\n").unwrap();
+        let fake_exe = tempdir.path().join("fake-fullmag.sh");
+        let fake_exe_body = format!(
+            "#!/bin/sh\nprintf 'ARG1=%s\\nSID=%s\\nSCOPE=%s\\nINST=%s\\n' \"$1\" \"$FULLMAG_ATTACHED_SESSION_ID\" \"$FULLMAG_ATTACHED_SESSION_SCOPE\" \"$FULLMAG_API_INSTANCE_ID\" > \"{}\"\nexit 0\n",
+            receipt_path.display()
+        );
+        std::fs::write(&fake_exe, fake_exe_body).unwrap();
+        let mut perms = std::fs::metadata(&fake_exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_exe, perms).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock multi-session API");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let b_terminal_polled = Arc::new(AtomicBool::new(false));
+        let b_terminal_polled_srv = Arc::clone(&b_terminal_polled);
+        let receipt_srv = receipt_path.clone();
+        let script_b_srv = script_b_path.display().to_string();
+        let scope_a_srv = scope_a_hdr.clone();
+        let scope_b_srv = scope_b_hdr.clone();
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut reader = BufReader::new(&mut stream);
+                        while !stop_srv.load(Ordering::Acquire) {
+                            let Some(req) = read_mock_request(&mut reader) else {
+                                break;
+                            };
+                            captured_srv.lock().unwrap().push(req.clone());
+                            let first_line = req.lines().next().unwrap_or_default();
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or_default();
+                            let path = parts.next().unwrap_or_default();
+                            let lower = req.to_ascii_lowercase();
+                            let has_auth = lower
+                                .contains(&format!("authorization: bearer {secret}"))
+                                && lower.contains(&format!("x-fullmag-api-instance: {instance_id}"));
+                            let b_done = receipt_srv.is_file();
+
+                            let (status, extra_hdr, body) = if method == "GET" && path == "/healthz" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    r#"{"status":"ok","service":"fullmag-api"}"#.to_string(),
+                                )
+                            } else if !has_auth {
+                                (
+                                    "401 Unauthorized",
+                                    String::new(),
+                                    r#"{"code":"unauthorized"}"#.to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "schema_version": "2.0.0",
+                                        "sessions": [
+                                            {
+                                                "session_id": "session-a",
+                                                "name": "Session A (current idle)",
+                                                "status": "idle",
+                                                "current": true,
+                                                "session_epoch": 1,
+                                                "session_scope": scope_a_srv,
+                                            },
+                                            {
+                                                "session_id": "session-b",
+                                                "name": "Session B (non-current queued)",
+                                                "status": "idle",
+                                                "current": false,
+                                                "session_epoch": 2,
+                                                "session_scope": scope_b_srv,
+                                            },
+                                            {
+                                                "session_id": "preview-1",
+                                                "name": "Archived preview",
+                                                "status": "preview",
+                                                "current": false,
+                                            }
+                                        ]
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions/session-a/status" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "session": {
+                                            "session_id": "session-a",
+                                            "session_epoch": "session-a@1700000000001",
+                                            "request_scope_epoch": format!("{instance_id}:1"),
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions/session-b/status" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "session": {
+                                            "session_id": "session-b",
+                                            "session_epoch": "session-b@1700000000002",
+                                            "request_scope_epoch": format!("{instance_id}:2"),
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions/session-a/model/scene" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "revision": 1,
+                                        "study": { "backend": "fdm" }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions/session-b/model/scene" {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "revision": 3,
+                                        "study": { "backend": "fdm" }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if method == "GET"
+                                && (path == "/v2/sessions/current/simulation/commands"
+                                    || path == "/v2/sessions/session-a/simulation/commands")
+                            {
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    r#"{"commands":[]}"#.to_string(),
+                                )
+                            } else if method == "GET" && path == "/v2/sessions/session-b/simulation/commands" {
+                                let body = if b_done {
+                                    serde_json::json!({ "commands": [] }).to_string()
+                                } else {
+                                    serde_json::json!({
+                                        "commands": [{
+                                            "command_id": "cmd-relax-b-1",
+                                            "kind": "relax",
+                                            "status": "queued"
+                                        }]
+                                    })
+                                    .to_string()
+                                };
+                                ("200 OK", String::new(), body)
+                            } else if method == "POST" && path == "/v2/sessions/session-b/model/syncs" {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        "{}: {}\r\n",
+                                        crate::control_room::live_publisher_scope::HEADER_NAME,
+                                        scope_b_srv
+                                    ),
+                                    serde_json::json!({ "script_path": script_b_srv }).to_string(),
+                                )
+                            } else if method == "GET"
+                                && path == "/v2/sessions/session-b/simulation/commands/cmd-relax-b-1"
+                            {
+                                if b_done {
+                                    b_terminal_polled_srv.store(true, Ordering::Release);
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "command_id": "cmd-relax-b-1",
+                                            "kind": "relax",
+                                            "status": "completed",
+                                            "completion_status": "completed"
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "command_id": "cmd-relax-b-1",
+                                            "kind": "relax",
+                                            "status": "running"
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            } else {
+                                ("404 Not Found", String::new(), "{}".to_string())
+                            };
+
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\n{extra_hdr}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if reader.get_mut().write_all(resp.as_bytes()).is_err()
+                                || reader.get_mut().flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        std::env::set_var(crate::control_room::API_AUTH_TOKEN_ENV, secret);
+        crate::control_room::pin_verified_api_auth_target_for_test(
+            "http",
+            "127.0.0.1",
+            port,
+            instance_id,
+        );
+
+        let handle = spawn_for_endpoint(
+            crate::control_room::ApiEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            fake_exe,
+            None,
+            instance_id.to_string(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if receipt_path.is_file() && b_terminal_polled.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Wait until supervisor returns to idle after B's completion is observed.
+        let pause_guard = handle
+            .pause_if_idle(Duration::from_secs(5))
+            .expect("scratch runtime must reach idle after non-current Session B completes");
+        drop(pause_guard);
+        drop(handle);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert!(
+            receipt_path.is_file(),
+            "Session B worker was never spawned while Session A remained current & idle"
+        );
+        let receipt = std::fs::read_to_string(&receipt_path).unwrap();
+        assert!(
+            receipt.contains(&format!("ARG1={}", script_b_path.display())),
+            "worker must run Session B's synced script: {receipt}"
+        );
+        assert!(
+            receipt.contains("SID=session-b"),
+            "worker must receive FULLMAG_ATTACHED_SESSION_ID=session-b: {receipt}"
+        );
+        assert!(
+            receipt.contains(&format!("SCOPE={scope_b_hdr}")),
+            "worker must receive Session B's exact scope: {receipt}"
+        );
+        assert!(
+            receipt.contains(&format!("INST={instance_id}")),
+            "worker must receive verified API instance ID: {receipt}"
+        );
+
+        let reqs = captured.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| r.starts_with("GET /v2/sessions ")),
+            "scratch_runtime must discover live sessions via GET /v2/sessions"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.contains("preview-1")),
+            "scratch_runtime must ignore preview sessions: {:?}",
+            *reqs
+        );
+        assert!(
+            reqs.iter().any(|r| {
+                r.starts_with("GET /v2/sessions/session-b/simulation/commands ")
+                    && r.to_ascii_lowercase()
+                        .contains(&format!("x-fullmag-session-scope: {}", scope_b_hdr.to_ascii_lowercase()))
+            }),
+            "scratch_runtime must poll explicit Session B commands with Session B scope"
+        );
+        assert!(
+            reqs.iter().any(|r| {
+                r.starts_with("POST /v2/sessions/session-b/model/syncs ")
+                    && r.to_ascii_lowercase()
+                        .contains(&format!("x-fullmag-session-scope: {}", scope_b_hdr.to_ascii_lowercase()))
+            }),
+            "scratch_runtime must sync Session B via explicit /v2/sessions/session-b/model/syncs with Session B scope"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.contains("/failure ")),
+            "completed Session B command must not report failure: {:?}",
+            *reqs
+        );
+    }
+
+    #[test]
+    fn scratch_runtime_reverify_healthz_on_server_swap_never_leaks_bearer() {
+        let _guard = crate::control_room::TEST_AUTH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = EnvAuthReset(std::env::var_os(crate::control_room::API_AUTH_TOKEN_ENV));
+
+        let instance_1 = "11111111-aaaa-4bbb-8ccc-111111111111";
+        let instance_2 = "22222222-aaaa-4bbb-8ccc-222222222222";
+        let secret = "scratch-swap-secret-never-leak";
+
+        // Server 1 (legitimate instance_1): serves 1 verified /healthz + GET /v2/sessions, then closes and exits.
+        let listener1 = TcpListener::bind("127.0.0.1:0").expect("bind server 1");
+        let port = listener1.local_addr().unwrap().port();
+        let server1 = thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().expect("accept conn 1");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(&mut stream);
+            let req1 = read_mock_request(&mut reader).expect("healthz 1");
+            assert!(req1.starts_with("GET /healthz "));
+            assert!(!req1.to_ascii_lowercase().contains("authorization:"));
+            let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_1}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                health.len()
+            );
+            reader.get_mut().write_all(resp1.as_bytes()).unwrap();
+
+            let req2 = read_mock_request(&mut reader).expect("sessions 1");
+            assert!(req2.starts_with("GET /v2/sessions "));
+            assert!(req2
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {secret}")));
+            let body2 = r#"{"schema_version":"2.0.0","sessions":[]}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            reader.get_mut().write_all(resp2.as_bytes()).unwrap();
+        });
+
+        std::env::set_var(crate::control_room::API_AUTH_TOKEN_ENV, secret);
+        crate::control_room::pin_verified_api_auth_target_for_test(
+            "http",
+            "127.0.0.1",
+            port,
+            instance_1,
+        );
+
+        let client = VerifiedLoopbackHttpClient::new();
+        let api_base = format!("http://127.0.0.1:{port}");
+        assert!(matches!(
+            discover_live_sessions(&client, &api_base, instance_1, None),
+            DiscoveredSessions::Live(ref sessions) if sessions.is_empty()
+        ));
+        server1.join().unwrap();
+
+        // Rogue Server 2 takes over the EXACT SAME port with a different instance UUID (instance_2)!
+        let listener2 = TcpListener::bind(("127.0.0.1", port)).expect("rebind rogue server 2");
+        let rogue_received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rogue_srv = Arc::clone(&rogue_received);
+        let server2 = thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().expect("accept rogue conn");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(&mut stream);
+            while let Some(req) = read_mock_request(&mut reader) {
+                rogue_srv.lock().unwrap().push(req);
+                let health = r#"{"status":"ok","service":"fullmag-api"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_2}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{health}",
+                    health.len()
+                );
+                if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        assert!(
+            matches!(
+                discover_live_sessions(&client, &api_base, instance_1, None),
+                DiscoveredSessions::Unavailable
+            ),
+            "swapped rogue server must fail closed"
+        );
+        server2.join().unwrap();
+
+        let rogue_reqs = rogue_received.lock().unwrap();
+        assert_eq!(rogue_reqs.len(), 1, "rogue must only see unauthenticated /healthz: {:?}", *rogue_reqs);
+        assert!(rogue_reqs[0].starts_with("GET /healthz "));
+        assert!(
+            !rogue_reqs[0].to_ascii_lowercase().contains("authorization:"),
+            "rogue server MUST NEVER receive Bearer token: {}",
+            rogue_reqs[0]
+        );
     }
 }
 

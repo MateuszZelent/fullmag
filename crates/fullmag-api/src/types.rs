@@ -117,6 +117,17 @@ pub(crate) struct SyncedCanonicalScript {
     pub script_sha256: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingGpuReservationReconcile {
+    /// PUT committed new GPU lease `keep_reservation_id`; finish releasing `release_reservation_id`.
+    ReleaseSuperseded {
+        release_reservation_id: String,
+        keep_reservation_id: String,
+    },
+    /// DELETE committed OnCompute scene; finish releasing all leases for this session.
+    ReleaseAllForSession,
+}
+
 /// Per-session live state isolated from other concurrent live sessions in the
 /// same `fullmag-api` process.
 #[derive(Debug, Clone)]
@@ -210,6 +221,9 @@ pub(crate) struct LiveSessionContext {
     /// Metadata pinning the last canonical script written by `sync_current_live_scene_to_script`
     /// to the exact scene revision, scene digest, and rendered script bytes on disk.
     pub last_synced_canonical_script: Arc<RwLock<Option<SyncedCanonicalScript>>>,
+    /// Pending post-commit GPU reservation release reconciliation intent when a
+    /// registry release failed after committing the scene document.
+    pub pending_gpu_reservation_reconcile: Arc<RwLock<Option<PendingGpuReservationReconcile>>>,
 }
 
 impl LiveSessionContext {
@@ -287,6 +301,7 @@ impl LiveSessionContext {
             frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
             recent_field_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             last_synced_canonical_script: Arc::new(RwLock::new(None)),
+            pending_gpu_reservation_reconcile: Arc::new(RwLock::new(None)),
         }
     }
 }

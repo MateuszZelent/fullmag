@@ -9765,7 +9765,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     eprintln!("fullmag materializing script");
 
     if !args.headless && !control_room_bootstrap_disabled() {
-        let (web_port, child, frontend_child) = own_preparation_boundary_failure(
+        let (web_port, child, frontend_child, window_bridge) = own_preparation_boundary_failure(
             &live_workspace,
             "control_room_bootstrap_failed",
             "Control Room bootstrap failed",
@@ -9787,6 +9787,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         crate::script_launch::note_ui_ready();
         live_workspace.push_log("system", "Control room bootstrap verified");
         _control_room_guard = ControlRoomGuard::active(web_port, child, frontend_child);
+        if let Some(window_bridge) = window_bridge {
+            _control_room_guard.attach_window_bridge(window_bridge);
+        }
         let failed_workspace = live_workspace.clone();
         let failure_control = display_selection_handle.clone();
         _control_room_guard.retain_terminal_failure_until_close(move || {

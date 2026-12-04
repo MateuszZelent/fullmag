@@ -1382,6 +1382,8 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 self.accepted_connections += 1
                 return conn, addr
 
+        api_instance = "11111111-1111-4111-8111-111111111111"
+
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -1390,7 +1392,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("x-api-contract-version", "1.0.0")
-                self.send_header("x-fullmag-api-instance", "docker-api-inst-1")
+                self.send_header("x-fullmag-api-instance", api_instance)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close" if close else "keep-alive")
                 self.end_headers()
@@ -1468,7 +1470,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 {
                     "FULLMAG_API_PORT": str(port),
                     "FULLMAG_API_AUTH_TOKEN": "  docker-api-secret  ",
-                    "FULLMAG_API_INSTANCE_ID": "docker-api-inst-1",
+                    "FULLMAG_API_INSTANCE_ID": api_instance,
                 },
                 clear=False,
             ):
@@ -1485,12 +1487,12 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         self.assertEqual(captured[0], ("GET", "/healthz", None, None))
         self.assertEqual(
             captured[1],
-            ("GET", "/v2/platform/health", "Bearer docker-api-secret", "docker-api-inst-1"),
+            ("GET", "/v2/platform/health", "Bearer docker-api-secret", api_instance),
         )
         self.assertEqual(captured[2], ("GET", "/healthz", None, None))
         self.assertEqual(
             captured[3],
-            ("POST", startup.STARTUP_ENDPOINT, "Bearer docker-api-secret", "docker-api-inst-1"),
+            ("POST", startup.STARTUP_ENDPOINT, "Bearer docker-api-secret", api_instance),
         )
 
     def test_health_omits_authorization_header_when_env_unset_or_blank(self) -> None:
@@ -1524,6 +1526,8 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 self.accepted_connections += 1
                 return conn, addr
 
+        retire_instance = "22222222-2222-4222-8222-222222222222"
+
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -1540,8 +1544,8 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 else:
                     body = json.dumps({
                         "schema": "fullmag.live-workspace-retirement-context.v1",
-                        "api_instance_id": "api-1",
-                        "request_scope_epoch": "api-1:1",
+                        "api_instance_id": retire_instance,
+                        "request_scope_epoch": f"{retire_instance}:1",
                         "session_id": None,
                         "run_id": None,
                     }).encode("utf-8")
@@ -1549,7 +1553,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("x-api-contract-version", "1.0.0")
-                self.send_header("x-fullmag-api-instance", "api-1")
+                self.send_header("x-fullmag-api-instance", retire_instance)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close" if close else "keep-alive")
                 self.end_headers()
@@ -1564,12 +1568,32 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         thread.start()
         op_token = "0123456789abcdef0123456789abcdef"
         try:
-            with mock.patch.dict(
-                os.environ, {"FULLMAG_API_AUTH_TOKEN": "remote-api-secret"}, clear=False
-            ), mock.patch.object(
-                startup, "_retirement_api_base", return_value=f"http://127.0.0.1:{port}"
-            ):
-                startup._retirement_context(f"http://127.0.0.1:{port}", op_token, timeout=5.0)
+            with tempfile.TemporaryDirectory(prefix="fullmag-retire-receipt-") as tmpdir:
+                receipt_path = Path(tmpdir) / "runtime-service" / "process-tree.json"
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                receipt_path.write_text(
+                    json.dumps({
+                        "schema": "fullmag.docker-process-tree.v1",
+                        "state": "ready",
+                        "api_instance_id": retire_instance,
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FULLMAG_API_AUTH_TOKEN": "remote-api-secret",
+                        "FULLMAG_STATE_ROOT": tmpdir,
+                    },
+                    clear=False,
+                ), mock.patch.object(
+                    startup, "_retirement_api_base", return_value=f"http://127.0.0.1:{port}"
+                ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    os.environ.pop("FULLMAG_RUNTIME_CONTROL_ROOT", None)
+                    os.environ.pop("FULLMAG_BACKEND_RECEIPT_PATH", None)
+                    os.environ.pop("FULLMAG_RUNTIME_PROCESS_RECEIPT", None)
+                    startup._retirement_context(f"http://127.0.0.1:{port}", op_token, timeout=5.0)
             self.assertEqual(server.accepted_connections, 1)
         finally:
             server.shutdown()
@@ -1580,7 +1604,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         self.assertEqual(captured[0], ("/healthz", None, None, None))
         self.assertEqual(
             captured[1],
-            (startup.RETIREMENT_ENDPOINT, "Bearer remote-api-secret", op_token, "api-1"),
+            (startup.RETIREMENT_ENDPOINT, "Bearer remote-api-secret", op_token, retire_instance),
         )
 
     def test_startup_rejects_connection_close_or_expected_instance_mismatch_without_sending_bearer(
@@ -1600,9 +1624,12 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
             "container_source_root": "/opt/fullmag/source",
         }
 
+        close_uuid = "33333333-3333-4333-8333-333333333333"
+        actual_uuid = "44444444-4444-4444-8444-444444444444"
+        expected_uuid = "55555555-5555-4555-8555-555555555555"
         scenarios = [
-            ("connection_close", "inst-close-1", "close", None),
-            ("instance_env_mismatch", "inst-actual-1", "keep-alive", "inst-expected-2"),
+            ("connection_close", close_uuid, "close", close_uuid),
+            ("instance_env_mismatch", actual_uuid, "keep-alive", expected_uuid),
         ]
         for label, served_instance, conn_header, expected_env_instance in scenarios:
             received: list[tuple[str, str | None]] = []
@@ -1680,11 +1707,12 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
             "container_source_root": "/opt/fullmag/source",
         }
 
+        expected_uuid = "66666666-6666-4666-8666-666666666666"
         cases = [
-            ("foreign_json", 200, b'{"status":"ok","service":"other-service"}', {"x-fullmag-api-instance": "inst-1"}),
+            ("foreign_json", 200, b'{"status":"ok","service":"other-service"}', {"x-fullmag-api-instance": expected_uuid}),
             ("missing_instance_header", 200, b'{"status":"ok","service":"fullmag-api"}', {}),
-            ("redirect_302", 302, b"{}", {"Location": "http://127.0.0.1:9/trap", "x-fullmag-api-instance": "inst-1"}),
-            ("server_error_500", 500, b'{"status":"error"}', {"x-fullmag-api-instance": "inst-1"}),
+            ("redirect_302", 302, b"{}", {"Location": "http://127.0.0.1:9/trap", "x-fullmag-api-instance": expected_uuid}),
+            ("server_error_500", 500, b'{"status":"error"}', {"x-fullmag-api-instance": expected_uuid}),
         ]
 
         for label, status_code, body, extra_headers in cases:
@@ -1719,6 +1747,7 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                 env = {
                     "FULLMAG_API_PORT": str(port),
                     "FULLMAG_API_AUTH_TOKEN": "startup-secret-must-not-leak",
+                    "FULLMAG_API_INSTANCE_ID": expected_uuid,
                 }
                 with self.subTest(case=label), mock.patch.dict(os.environ, env, clear=False):
                     with self.assertRaises(startup.StartupScriptError):
@@ -1737,6 +1766,215 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
                     auth_header,
                     f"{label}: Authorization header MUST NEVER be sent when /healthz fails: {auth_header!r}",
                 )
+
+    def test_startup_requires_trusted_instance_uuid_and_supports_docker_exec_receipt(self) -> None:
+        import http.server
+        import threading
+
+        receipt_uuid = "77777777-7777-4777-8777-777777777777"
+        other_uuid = "88888888-8888-4888-8888-888888888888"
+        captured: list[tuple[int, str, str, str | None, str | None]] = []
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _send(self, payload: dict[str, object], *, close: bool) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", receipt_uuid)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close" if close else "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                captured.append((
+                    id(self.connection),
+                    "GET",
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    self._send({"status": "ok", "service": "fullmag-api"}, close=False)
+                else:
+                    self._send({"status": "ok", "active_session": False}, close=True)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                captured.append((
+                    id(self.connection),
+                    "POST",
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                self._send(
+                    {
+                        "schema": startup.RESPONSE_SCHEMA,
+                        "authorization": startup.AUTHORIZATION_KIND,
+                        "request_id": "exec-receipt-req",
+                        "source_sha256": "a" * 64,
+                        "status": "waiting_for_solve",
+                        "execution": {
+                            "mode": "canonical_live_v2",
+                            "auto_study": True,
+                            "interactive": "script_metadata",
+                            "wait_for_solve": "script_metadata",
+                            "legacy_cli": False,
+                        },
+                        "session_id": "session-exec-1",
+                        "run_id": "run-exec-1",
+                        "step_ids": ["step-1"],
+                        "scene_revision": 0,
+                        "runtime_metadata": {"interactive": True, "wait_for_solve": True},
+                    },
+                    close=True,
+                )
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        auth = {
+            "schema": startup.AUTHORIZATION_SCHEMA,
+            "authorization": startup.AUTHORIZATION_KIND,
+            "request_id": "exec-receipt-req",
+            "source_sha256": "a" * 64,
+            "source_relative": "models/scene.py",
+            "source_size_bytes": 12,
+            "container_script_path": "/opt/fullmag/source/models/scene.py",
+            "container_source_root": "/opt/fullmag/source",
+        }
+        api_base = f"http://127.0.0.1:{port}"
+        try:
+            with tempfile.TemporaryDirectory(prefix="fullmag-startup-receipt-") as tmpdir:
+                empty_state = Path(tmpdir) / "empty-state"
+                empty_state.mkdir()
+
+                # Case 1: FULLMAG_API_AUTH_TOKEN set with NO env var and NO receipt -> fails closed, ZERO requests/Bearer sent!
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FULLMAG_API_PORT": str(port),
+                        "FULLMAG_API_AUTH_TOKEN": "exec-secret-never-sent",
+                        "FULLMAG_STATE_ROOT": str(empty_state),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    os.environ.pop("FULLMAG_RUNTIME_CONTROL_ROOT", None)
+                    os.environ.pop("FULLMAG_BACKEND_RECEIPT_PATH", None)
+                    os.environ.pop("FULLMAG_RUNTIME_PROCESS_RECEIPT", None)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup._assert_no_active_session(api_base)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup.activate(auth, api_base=api_base)
+                self.assertEqual(
+                    captured,
+                    [],
+                    f"missing trusted UUID must fail closed before connecting: {captured!r}",
+                )
+
+                # Case 2: Valid private process-tree.json receipt with NO FULLMAG_API_INSTANCE_ID env
+                # (simulating `docker exec`) -> reads UUID from receipt, probes /healthz on same socket,
+                # and sends Bearer + x-fullmag-api-instance!
+                receipt_path = Path(tmpdir) / "state" / "runtime-service" / "process-tree.json"
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                receipt_path.write_text(
+                    json.dumps({
+                        "schema": "fullmag.docker-process-tree.v1",
+                        "state": "ready",
+                        "api_instance_id": receipt_uuid,
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FULLMAG_API_PORT": str(port),
+                        "FULLMAG_API_AUTH_TOKEN": "exec-secret-ok",
+                        "FULLMAG_BACKEND_RECEIPT_PATH": str(receipt_path),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    os.environ.pop("FULLMAG_RUNTIME_CONTROL_ROOT", None)
+                    os.environ.pop("FULLMAG_STATE_ROOT", None)
+                    os.environ.pop("FULLMAG_RUNTIME_PROCESS_RECEIPT", None)
+                    startup._assert_no_active_session(api_base)
+                    startup.activate(auth, api_base=api_base)
+
+                self.assertEqual(len(captured), 4)
+                self.assertEqual(captured[0][0], captured[1][0], "healthz and health must share one socket")
+                self.assertEqual(captured[0][1:], ("GET", "/healthz", None, None))
+                self.assertEqual(
+                    captured[1][1:],
+                    ("GET", "/v2/platform/health", "Bearer exec-secret-ok", receipt_uuid),
+                )
+                self.assertEqual(captured[2][0], captured[3][0], "healthz and startup must share one socket")
+                self.assertEqual(captured[2][1:], ("GET", "/healthz", None, None))
+                self.assertEqual(
+                    captured[3][1:],
+                    ("POST", startup.STARTUP_ENDPOINT, "Bearer exec-secret-ok", receipt_uuid),
+                )
+
+                # Case 3: Disagreement between process-tree.json and FULLMAG_API_INSTANCE_ID env ->
+                # fails closed before connecting, ZERO Bearer sent!
+                captured.clear()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FULLMAG_API_PORT": str(port),
+                        "FULLMAG_API_AUTH_TOKEN": "exec-secret-disagree",
+                        "FULLMAG_API_INSTANCE_ID": other_uuid,
+                        "FULLMAG_BACKEND_RECEIPT_PATH": str(receipt_path),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("FULLMAG_RUNTIME_CONTROL_ROOT", None)
+                    os.environ.pop("FULLMAG_STATE_ROOT", None)
+                    os.environ.pop("FULLMAG_RUNTIME_PROCESS_RECEIPT", None)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup._assert_no_active_session(api_base)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup.activate(auth, api_base=api_base)
+                self.assertEqual(
+                    captured,
+                    [],
+                    f"env/receipt UUID disagreement must fail closed before connecting: {captured!r}",
+                )
+
+                # Case 4: Symlink process-tree.json receipt -> fails closed before connecting!
+                symlink_path = Path(tmpdir) / "symlink-process-tree.json"
+                symlink_path.symlink_to(receipt_path)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FULLMAG_API_PORT": str(port),
+                        "FULLMAG_API_AUTH_TOKEN": "exec-secret-symlink",
+                        "FULLMAG_BACKEND_RECEIPT_PATH": str(symlink_path),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    os.environ.pop("FULLMAG_RUNTIME_CONTROL_ROOT", None)
+                    os.environ.pop("FULLMAG_STATE_ROOT", None)
+                    os.environ.pop("FULLMAG_RUNTIME_PROCESS_RECEIPT", None)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup._assert_no_active_session(api_base)
+                self.assertEqual(captured, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_unpinned_loopback_or_foreign_healthz_listener_never_receives_auth_token(self) -> None:
         import http.server

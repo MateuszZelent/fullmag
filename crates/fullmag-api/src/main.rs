@@ -3346,7 +3346,22 @@ pub(crate) fn build_full_api_router(
     static_web_root: Option<&Path>,
     runtime_diagnostic_only: bool,
 ) -> Router {
-    let cors = router_v2::middleware::cors::cors_layer();
+    build_full_api_router_with_cors(
+        state,
+        api_auth_token,
+        static_web_root,
+        runtime_diagnostic_only,
+        router_v2::middleware::cors::cors_layer(),
+    )
+}
+
+pub(crate) fn build_full_api_router_with_cors(
+    state: Arc<AppState>,
+    api_auth_token: Option<Arc<str>>,
+    static_web_root: Option<&Path>,
+    runtime_diagnostic_only: bool,
+    cors: tower_http::cors::CorsLayer,
+) -> Router {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/v2/platform/vision", get(vision))
@@ -4530,6 +4545,7 @@ pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
             &session_id,
         );
     }
+    *state.pending_gpu_reservation_reconcile.write().await = None;
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
     *state.current_display_presentation.write().await = DisplayPresentationState::default();
     state
@@ -5179,11 +5195,15 @@ where
             }
             Some(_) => return Err(ApiError::conflict("current_live_session_mismatch")),
             _ => {
+                if router_v2::middleware::session_scope::current_expected_session_scope().is_some() {
+                    return Err(ApiError::conflict_with_code(
+                        "request_context_stale",
+                        "request_context_stale",
+                    ));
+                }
                 let is_retired = state.is_session_id_retired(session_id);
                 let registry_non_empty = !state.all_live_sessions().is_empty();
                 if !matches!(kind, CurrentLiveSyncKind::Snapshot)
-                    || router_v2::middleware::session_scope::current_expected_session_scope()
-                        .is_some()
                     || is_retired
                     || registry_non_empty
                 {
@@ -6086,9 +6106,13 @@ pub(crate) async fn capture_current_live_read_context(
     let current = state.current_live_state.read().await;
     let session_epoch = state.current_live_session_epoch.load(Ordering::Acquire);
     let request_scope_epoch = format!("{}:{session_epoch}", state.request_scope_instance_id);
-    let snapshot = current
-        .as_ref()
-        .ok_or_else(missing_current_live_workspace_error)?;
+    let snapshot = current.as_ref().ok_or_else(|| {
+        if crate::router_v2::middleware::session_scope::current_expected_session_scope().is_some() {
+            ApiError::conflict_with_code("request_context_stale", "request_context_stale")
+        } else {
+            missing_current_live_workspace_error()
+        }
+    })?;
     ensure_current_live_request_scope(snapshot, &request_scope_epoch)?;
     Ok(CurrentLiveRequestContext {
         session_id: snapshot.session.session_id.clone(),
@@ -6115,6 +6139,12 @@ pub(crate) async fn capture_optional_current_live_request_context(
             return Err(ApiError::not_found_with_code(
                 "session_not_found",
                 format!("live session '{target_id}' was not found"),
+            ));
+        }
+        if crate::router_v2::middleware::session_scope::current_expected_session_scope().is_some() {
+            return Err(ApiError::conflict_with_code(
+                "request_context_stale",
+                "request_context_stale",
             ));
         }
         return Ok(None);

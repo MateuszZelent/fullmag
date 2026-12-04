@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub(crate) const HEADER_NAME: &str = "x-fullmag-session-scope";
 pub(crate) const ATTACHED_SCOPE_ENV: &str = "FULLMAG_ATTACHED_SESSION_SCOPE";
@@ -22,7 +22,7 @@ impl ExpectedSessionScope {
         { bail!("publisher session scope is incomplete or belongs to another session"); }
         Ok(())
     }
-    fn header(&self) -> String {
+    pub(crate) fn header(&self) -> String {
         format!("session={}&epoch={}&request_scope_epoch={}",
             encode_uri_component(&self.session_id), encode_uri_component(&self.session_epoch),
             encode_uri_component(&self.request_scope_epoch))
@@ -32,6 +32,7 @@ impl ExpectedSessionScope {
 struct PublicationAcknowledgement { session_scope: ExpectedSessionScope, revision: u64 }
 pub(crate) struct LivePublisherScope {
     binding: Mutex<std::result::Result<Option<ExpectedSessionScope>, String>>,
+    loopback_client: super::VerifiedLoopbackHttpClient,
 }
 impl LivePublisherScope {
     pub(crate) fn new(session_id: &str) -> Self {
@@ -41,7 +42,10 @@ impl LivePublisherScope {
                 .and_then(|scope| scope.validate(session_id).map(|()| Some(scope))
                     .map_err(|error| error.to_string()))
         } else { Ok(None) };
-        Self { binding: Mutex::new(binding) }
+        Self {
+            binding: Mutex::new(binding),
+            loopback_client: super::VerifiedLoopbackHttpClient::new(),
+        }
     }
     pub(crate) fn is_bound(&self) -> Result<bool> {
         let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
@@ -49,7 +53,10 @@ impl LivePublisherScope {
     }
     #[cfg(test)]
     pub(crate) fn from_expected_scope_for_test(scope: Option<ExpectedSessionScope>) -> Self {
-        Self { binding: Mutex::new(Ok(scope)) }
+        Self {
+            binding: Mutex::new(Ok(scope)),
+            loopback_client: super::VerifiedLoopbackHttpClient::new(),
+        }
     }
     pub(crate) fn current_scope_header_for_session(&self, session_id: &str) -> Result<Option<String>> {
         let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
@@ -71,7 +78,7 @@ impl LivePublisherScope {
         &self,
         session_id: &str,
         url: &str,
-        mut request: reqwest::blocking::RequestBuilder,
+        request: reqwest::blocking::RequestBuilder,
     ) -> Result<()> {
         super::ensure_url_transport_security_for_auth(url)?;
         let mut binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
@@ -83,29 +90,72 @@ impl LivePublisherScope {
                 .rsplit_once(':')
                 .map(|(instance, _)| instance.to_string())
         });
-        request = super::with_api_auth_for_url(request, url);
-        // with_api_auth_for_url already attaches x-fullmag-api-instance when pinned;
-        // only add the scope-derived fallback when no pinned auth target matched.
-        if expected_pinned_instance.is_none() {
-            if let Some(ref inst) = fallback_scope_instance {
-                request = request.header("x-fullmag-api-instance", inst);
+        let built = request
+            .build()
+            .context("failed to build current live publication request")?;
+        let method = built.method().as_str().to_string();
+        let built_url = built.url().as_str().to_string();
+        let body_bytes = built
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map(|bytes| bytes.to_vec());
+        let timeout = built.timeout().copied().unwrap_or_else(|| {
+            if built_url.ends_with("/snapshot") {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(20)
             }
-        }
+        });
+        let mut extra_headers: Vec<(String, String)> = built
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let key = name.as_str();
+                if key.eq_ignore_ascii_case("authorization")
+                    || key.eq_ignore_ascii_case("x-fullmag-api-instance")
+                    || key.eq_ignore_ascii_case(HEADER_NAME)
+                {
+                    return None;
+                }
+                value
+                    .to_str()
+                    .ok()
+                    .map(|val| (key.to_string(), val.to_string()))
+            })
+            .collect();
         if let Some(scope) = previous.as_ref() {
             scope.validate(session_id)?;
-            request = request.header(HEADER_NAME, scope.header());
+            extra_headers.push((HEADER_NAME.to_string(), scope.header()));
         }
-        let response = request.send().context("failed to publish current live frame")?;
-        let status = response.status();
-        if !status.is_success() {
-            let mut bytes = Vec::new();
-            response.take(4096).read_to_end(&mut bytes)
-                .with_context(|| format!("could not read live publication error (HTTP {status})"))?;
-            let body = String::from_utf8_lossy(&bytes);
-            let document = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        // Only supply the scope-derived fallback instance when unauthenticated;
+        // when FULLMAG_API_AUTH_TOKEN is configured, Bearer auth is strictly
+        // limited to pinned, per-connection-verified targets.
+        let explicit_fallback_instance = if expected_pinned_instance.is_none()
+            && super::api_auth_token_from_env().is_none()
+        {
+            fallback_scope_instance.as_deref()
+        } else {
+            None
+        };
+        let response = super::send_verified_api_request_with_client(
+            &self.loopback_client,
+            &method,
+            &built_url,
+            &extra_headers,
+            body_bytes.as_deref(),
+            explicit_fallback_instance,
+            timeout,
+            super::DEFAULT_MAX_API_RESPONSE_BYTES,
+        )
+        .context("failed to publish current live frame")?;
+        if !response.is_success() {
+            let preview_len = response.body.len().min(4096);
+            let bytes = &response.body[..preview_len];
+            let body = String::from_utf8_lossy(bytes);
+            let document = serde_json::from_slice::<serde_json::Value>(bytes).ok();
             let reason = document.as_ref().and_then(|value| value["message"].as_str())
                 .unwrap_or(body.trim());
-            bail!("current live frame rejected (HTTP {status}): {reason}");
+            bail!("current live frame rejected (HTTP {}): {reason}", response.status);
         }
         let accepted = response.json::<PublicationAcknowledgement>()
             .context("API does not acknowledge publisher session scope")

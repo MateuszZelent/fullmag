@@ -95,6 +95,10 @@ import {
   applyControlRoomUiState,
   exportControlRoomUiState,
 } from "../persistence/controlRoomUiState";
+import {
+  getLocalViewState,
+  hasLocalViewChanged,
+} from "../layout/localViewState";
 import { markPendingTabSessionReplacement } from "../layout/tabRoutes";
 import { remoteBackends } from "../remote/remoteBackends";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
@@ -3182,6 +3186,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         return { message: "Control-room API is unavailable.", status: "failed" };
       }
 
+      const originLocalView = getLocalViewState();
       const originRemoteSnapshot = remoteBackends.getSnapshot();
       const originRemoteId = originRemoteSnapshot.activeRemoteId;
       const originActivationGeneration = originRemoteSnapshot.activationGeneration;
@@ -3200,7 +3205,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
 
       if (
         context.signal?.aborted ||
-        remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration
+        remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration ||
+        hasLocalViewChanged(originLocalView)
       ) {
         return {
           message: "A different session became active before the import response could be applied.",
@@ -3239,12 +3245,14 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           (commitRemoteSnapshot.connections.find(
             (connection) => connection.id === originRemoteId,
           )?.activeSessionId ?? null) !== originRemoteSessionId);
+      const localViewChangedDuringCommit = hasLocalViewChanged(originLocalView);
       const generationChangedDuringCommit =
         originSessionGeneration !== null &&
         currentSessionGeneration !== originSessionGeneration;
       const switchedAwayDuringCommit =
         Boolean(context.signal?.aborted) ||
         remoteChangedDuringCommit ||
+        localViewChangedDuringCommit ||
         generationChangedDuringCommit ||
         (originSessionId !== null
           ? currentApiSessionId !== originSessionId &&
@@ -3289,7 +3297,8 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       } catch {
         if (
           context.signal?.aborted ||
-          remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration
+          remoteBackends.getSnapshot().activationGeneration !== originActivationGeneration ||
+          hasLocalViewChanged(originLocalView)
         ) {
           context.resources?.invalidate(SESSIONS_PATH, response.session_id);
           return {
@@ -3313,6 +3322,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           (postStatusRemoteSnapshot.connections.find(
             (connection) => connection.id === originRemoteId,
           )?.activeSessionId ?? null) !== expectedRemoteSessionId);
+      const postStatusLocalViewChanged = hasLocalViewChanged(originLocalView);
       const postStatusApiSessionId =
         typeof context.api.getActiveSessionId === "function"
           ? context.api.getActiveSessionId()
@@ -3334,6 +3344,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (
         context.signal?.aborted ||
         postStatusRemoteChanged ||
+        postStatusLocalViewChanged ||
         postStatusSessionMismatch ||
         postStatusGenerationChanged
       ) {
