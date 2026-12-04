@@ -67,7 +67,7 @@ import {
 } from "../model/modeCompositionViewportProjection";
 import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { useViewport3DCommandState } from "../viewport3dStore";
-import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
+import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, suppressSharedFemInterfaceTriangles, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 
 const MESH_PART_GEOMETRY_UPLOAD_FRAME_BUDGET_MS = 3;
 
@@ -91,6 +91,8 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase = null,
   modeCompositionSnapshot,
   settings,
+  suppressedInterfaceFaceKeys,
+  suppressedInterfaceKey = "",
   topologyModel,
   tracker,
   vectorStyle,
@@ -117,6 +119,8 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   modeCompositionPhase?: LivePhaseUniform | null;
   modeCompositionSnapshot: ModeCompositionFieldLayerSnapshot | null;
   settings: VisualizationTargetSettings;
+  suppressedInterfaceFaceKeys?: ReadonlySet<string> | null;
+  suppressedInterfaceKey?: string;
   topologyModel: Viewport3DTopologyRenderModel | null;
   tracker: Viewport3DResourceTracker;
   vectorStyle: VectorFieldLayerVectorStyle;
@@ -181,6 +185,16 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       : "";
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const surfaceIndices = partModel.surfaceIndices;
+  const effectiveSurfaceIndices = useMemo(
+    () =>
+      surfaceIndices && suppressedInterfaceFaceKeys?.size
+        ? suppressSharedFemInterfaceTriangles(
+            surfaceIndices,
+            suppressedInterfaceFaceKeys,
+          )
+        : surfaceIndices,
+    [surfaceIndices, suppressedInterfaceFaceKeys],
+  );
   const surfaceGeometryProjection = resolveMeshPartSurfaceGeometryProjection(
     renderSettings,
   );
@@ -198,11 +212,11 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     const next = createMeshPartSurfaceGeometry({
       expandSurfaceFaces,
       positions: effectivePositions,
-      surfaceIndices,
+      surfaceIndices: effectiveSurfaceIndices,
     });
     if (next) surfaceOwners.set(next, { positions: effectivePositions, indices: surfaceIndices });
     return next;
-  }, [effectivePositions, expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
+  }, [effectivePositions, effectiveSurfaceIndices, expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
   const geometry = useViewport3DGeometryUpload({
     createGeometry: createSurfaceGeometry,
     dirtyReason: "mesh-part-surface",
@@ -218,7 +232,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       positionsByteLength: effectivePositions?.byteLength ?? 0,
       projection: surfaceGeometryProjection,
       topologyRevision,
-    })}${effectiveWarpKey}`,
+    })}${effectiveWarpKey}${suppressedInterfaceKey ? `:iface=${suppressedInterfaceKey}` : ""}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,

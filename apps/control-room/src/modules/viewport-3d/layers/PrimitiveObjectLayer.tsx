@@ -8,6 +8,7 @@ import {
   RENDER_POLICIES,
   materialPolicyProps,
   surfaceMaterialPolicyProps,
+  surfaceMaterialPolicyPropsFront,
 } from "./viewport3DRenderPolicy";
 
 import {
@@ -57,6 +58,8 @@ export interface Viewport3DPickModifiers {
 
 export function PrimitiveObjectLayer({
   colors,
+  cutOpenAll = false,
+  cutOpenObjectIds,
   getObjectSettings,
   materialProfile,
   onSelectObject,
@@ -67,6 +70,8 @@ export function PrimitiveObjectLayer({
   tracker,
 }: {
   colors: Viewport3DColors;
+  cutOpenAll?: boolean;
+  cutOpenObjectIds?: ReadonlySet<string>;
   getObjectSettings: (object: Viewport3DPrimitiveObject) => VisualizationTargetSettings;
   materialProfile: Viewport3DMaterialProfile;
   onSelectObject: (
@@ -137,6 +142,7 @@ export function PrimitiveObjectLayer({
           <group key={object.geometryKey} visible={!hiddenByDraftOverlay}>
             <PrimitiveObject
               colors={colors}
+              cutOpen={cutOpenAll || (cutOpenObjectIds?.has(object.objectId) ?? false)}
               object={object}
               onSelectObject={onSelectObject}
               primitiveColorAssignments={primitiveColorAssignments}
@@ -161,6 +167,7 @@ export function PrimitiveObjectLayer({
 
 function PrimitiveObject({
   colors,
+  cutOpen = false,
   object,
   materialProfile,
   hasRealizedObjectGeometry,
@@ -172,6 +179,7 @@ function PrimitiveObject({
   tracker,
 }: {
   colors: Viewport3DColors;
+  cutOpen?: boolean;
   hasRealizedObjectGeometry: boolean;
   allowMeshReadyPreview: boolean;
   materialProfile: Viewport3DMaterialProfile;
@@ -197,6 +205,7 @@ function PrimitiveObject({
   return (
     <RenderablePrimitiveObject
       colors={colors}
+      cutOpen={cutOpen}
       materialProfile={materialProfile}
       object={object}
       allowMeshReadyPreview={allowMeshReadyPreview}
@@ -211,6 +220,7 @@ function PrimitiveObject({
 
 function RenderablePrimitiveObject({
   colors,
+  cutOpen = false,
   object,
   allowMeshReadyPreview = false,
   materialProfile,
@@ -221,6 +231,7 @@ function RenderablePrimitiveObject({
   tracker,
 }: {
   colors: Viewport3DColors;
+  cutOpen?: boolean;
   materialProfile: Viewport3DMaterialProfile;
   object: Viewport3DPrimitiveObject;
   allowMeshReadyPreview?: boolean;
@@ -331,6 +342,12 @@ function RenderablePrimitiveObject({
         ]
       : [0, 0, 0];
 
+  const surfacePolicy = surfaceMaterialPolicyProps(opacity, {
+    closedSolid: object.kind !== "imported-surface",
+    cutOpen,
+  });
+  const surfacePolicyFront = surfaceMaterialPolicyPropsFront(opacity);
+
   return (
     <group
       onPointerDown={handlePointerDown}
@@ -344,56 +361,106 @@ function RenderablePrimitiveObject({
       }}
     >
       {renderPlan.primitive.visible && !surfaceFillSuppressed && !isInstancedArrayRoot && hasVertexData ? (
-        <mesh
-          castShadow={surfaceMaterialPlan.castShadow}
-          onPointerDown={handlePointerDown}
-          receiveShadow={surfaceMaterialPlan.receiveShadow}
-          renderOrder={
-            surfaceMaterialPolicyProps(opacity).transparent
-              ? RENDER_POLICIES.contextSurface.renderOrder
-              : RENDER_POLICIES.solidSurface.renderOrder
-          }
-          userData={{
-            fallbackLabel: object.fallbackLabel,
-            objectId: object.objectId,
-            primitive: true,
-          }}
-        >
-          <primitive attach="geometry" object={geometry} />
-          {antennaTextures ? (
-            <meshMatcapMaterial
-              color={shaderColor}
-              map={antennaTextures.brush}
-              matcap={antennaTextures.matcap}
-              opacity={opacity}
-              {...materialProfile.primitivePreview}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "standard" ? (
-            <meshStandardMaterial
-              color={shaderColor}
-              metalness={surfaceMaterialPlan.metalness}
-              opacity={opacity}
-              roughness={surfaceMaterialPlan.roughness}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "lambert" ? (
-            <meshLambertMaterial
-              color={shaderColor}
-              opacity={opacity}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
-          ) : surfaceMaterialPlan.kind === "basic" ? (
-            <meshBasicMaterial
-              color={shaderColor}
-              opacity={opacity}
-              toneMapped={surfaceMaterialPlan.toneMapped}
-              {...surfaceMaterialPolicyProps(opacity)}
-            />
+        <>
+          <mesh
+            castShadow={surfaceMaterialPlan.castShadow}
+            onPointerDown={handlePointerDown}
+            receiveShadow={surfaceMaterialPlan.receiveShadow}
+            renderOrder={
+              surfacePolicy.transparent
+                ? RENDER_POLICIES.contextSurface.renderOrder
+                : RENDER_POLICIES.solidSurface.renderOrder
+            }
+            userData={{
+              fallbackLabel: object.fallbackLabel,
+              objectId: object.objectId,
+              primitive: true,
+            }}
+          >
+            <primitive attach="geometry" object={geometry} />
+            {antennaTextures ? (
+              <meshMatcapMaterial
+                color={shaderColor}
+                map={antennaTextures.brush}
+                matcap={antennaTextures.matcap}
+                opacity={opacity}
+                {...materialProfile.primitivePreview}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "standard" ? (
+              <meshStandardMaterial
+                color={shaderColor}
+                metalness={surfaceMaterialPlan.metalness}
+                opacity={opacity}
+                roughness={surfaceMaterialPlan.roughness}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "lambert" ? (
+              <meshLambertMaterial
+                color={shaderColor}
+                opacity={opacity}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : surfaceMaterialPlan.kind === "basic" ? (
+              <meshBasicMaterial
+                color={shaderColor}
+                opacity={opacity}
+                toneMapped={surfaceMaterialPlan.toneMapped}
+                {...surfacePolicy}
+              />
+            ) : null}
+          </mesh>
+          {surfacePolicyFront ? (
+            <mesh
+              castShadow={surfaceMaterialPlan.castShadow}
+              onPointerDown={handlePointerDown}
+              receiveShadow={surfaceMaterialPlan.receiveShadow}
+              renderOrder={RENDER_POLICIES.contextSurfaceFront.renderOrder}
+              userData={{
+                fallbackLabel: object.fallbackLabel,
+                objectId: object.objectId,
+                primitive: true,
+              }}
+            >
+              <primitive attach="geometry" object={geometry} />
+              {antennaTextures ? (
+                <meshMatcapMaterial
+                  color={shaderColor}
+                  map={antennaTextures.brush}
+                  matcap={antennaTextures.matcap}
+                  opacity={opacity}
+                  {...materialProfile.primitivePreview}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "standard" ? (
+                <meshStandardMaterial
+                  color={shaderColor}
+                  metalness={surfaceMaterialPlan.metalness}
+                  opacity={opacity}
+                  roughness={surfaceMaterialPlan.roughness}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "lambert" ? (
+                <meshLambertMaterial
+                  color={shaderColor}
+                  opacity={opacity}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : surfaceMaterialPlan.kind === "basic" ? (
+                <meshBasicMaterial
+                  color={shaderColor}
+                  opacity={opacity}
+                  toneMapped={surfaceMaterialPlan.toneMapped}
+                  {...surfacePolicyFront}
+                />
+              ) : null}
+            </mesh>
           ) : null}
-        </mesh>
+        </>
       ) : null}
       {renderPlan.wireframe.visible && !isInstancedArrayRoot && edgeGeometry && hasVertexData ? (
         <lineSegments

@@ -2977,6 +2977,7 @@ export function isPersistentAuthoredTextureSurfaceEligible(
  */
 export function resolveActiveAuthoredTextureSurfaceObjectIds({
   activeLiveSurfaceKey,
+  fdmSurfaceObjectIds,
   getObjectSettings,
   liveFieldCoveredObjectIds,
   primitiveModel,
@@ -2985,6 +2986,7 @@ export function resolveActiveAuthoredTextureSurfaceObjectIds({
   textureTransformModel,
 }: {
   readonly activeLiveSurfaceKey: string | null;
+  readonly fdmSurfaceObjectIds?: ReadonlySet<string>;
   readonly getObjectSettings?: (object: Viewport3DPrimitiveObject) => VisualizationTargetSettings;
   readonly liveFieldCoveredObjectIds?: ReadonlySet<string>;
   readonly primitiveModel: Viewport3DPrimitiveRenderModel | null;
@@ -3004,13 +3006,14 @@ export function resolveActiveAuthoredTextureSurfaceObjectIds({
     const targetId = selectedObjectId ?? activeBindingObjectId;
     if (
       targetId === activeBindingObjectId &&
+      !fdmSurfaceObjectIds?.has(activeBindingObjectId) &&
       primitiveModel.objects.some((obj) => obj.objectId === activeBindingObjectId)
     ) {
       covered.add(activeBindingObjectId);
     }
   } else if (activeLiveSurfaceKey === "__selected__" && selectedObjectId) {
     const selectedObj = primitiveModel.objects.find((obj) => obj.objectId === selectedObjectId);
-    if (selectedObj) {
+    if (selectedObj && !fdmSurfaceObjectIds?.has(selectedObj.objectId)) {
       const authored = textureTransformModel.getAuthoredDraft(selectedObj.objectId);
       if (authored && authored.draft.sourceMode !== "field-file") {
         covered.add(selectedObj.objectId);
@@ -3022,6 +3025,7 @@ export function resolveActiveAuthoredTextureSurfaceObjectIds({
     if (
       isPersistentAuthoredTextureSurfaceEligible(obj, {
         activeBindingObjectId,
+        fdmSurfaceObjectIds,
         getObjectSettings,
         liveFieldCoveredObjectIds,
         savedViewportActive,
@@ -3370,8 +3374,8 @@ export function Viewport3DTextureTransformLayer({
               depthWrite={!liveSurfaceTransparent}
               opacity={liveSurfaceOpacity}
               polygonOffset
-              polygonOffsetFactor={0.5}
-              polygonOffsetUnits={0.5}
+              polygonOffsetFactor={1}
+              polygonOffsetUnits={1}
               toneMapped={false}
               transparent={liveSurfaceTransparent}
               vertexColors
@@ -3511,8 +3515,8 @@ function AuthoredMagnetizationPersistentSurface({
         depthWrite={!isTransparent}
         opacity={opacity}
         polygonOffset
-        polygonOffsetFactor={0.5}
-        polygonOffsetUnits={0.5}
+        polygonOffsetFactor={1}
+        polygonOffsetUnits={1}
         toneMapped={false}
         transparent={isTransparent}
         vertexColors

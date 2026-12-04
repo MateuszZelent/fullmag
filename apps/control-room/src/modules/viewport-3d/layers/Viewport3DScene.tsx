@@ -193,7 +193,10 @@ import {
 } from "./viewport3DCameraGesture";
 import type { Viewport3DRenderAdoptionRegistry } from "../model/viewport3DRenderAdoptionRegistry";
 import type { FdmUniverseOutsideSupportOverlayModel } from "../model/fdmUniverseOverlay";
-import type { Viewport3DFdmTargetRenderView } from "../model/viewport3DFdmTargetViews";
+import {
+  partitionRenderedFdmTargetViews,
+  type Viewport3DFdmTargetRenderView,
+} from "../model/viewport3DFdmTargetViews";
 import type { FdmAirboxPassPlan } from "./fdmAirboxPassPlan";
 import type { Viewport3DVectorBuildReference } from "../viewport3dRenderModel";
 import { FrozenSpinsOverlay } from "./FrozenSpinsOverlay";
@@ -1652,8 +1655,8 @@ function Viewport3DModelLayerStack({
     [liveEditingTextureObjectId, rawFdmNativeLayerViews],
   );
   const fdmTargetViews = useMemo(
-    () =>
-      !liveEditingTextureObjectId
+    () => {
+      const adjusted = !liveEditingTextureObjectId
         ? rawFdmTargetViews
         : rawFdmTargetViews.map((view) => {
             const targetObjectId =
@@ -1671,7 +1674,9 @@ function Viewport3DModelLayerStack({
                   ),
                 }
               : view;
-          }),
+          });
+      return partitionRenderedFdmTargetViews(adjusted);
+    },
     [liveEditingTextureObjectId, rawFdmTargetViews],
   );
   const effectiveGetPartSettings = useCallback(
@@ -1718,28 +1723,6 @@ function Viewport3DModelLayerStack({
     [fdmCuboidLayerEnabled, rawFdmTargetViews, rawFdmNativeLayerViews, fieldModel, savedViewportActive, primitiveModel],
   );
 
-  const authoredTextureSurfaceObjectIds = useMemo(
-    () =>
-      resolveActiveAuthoredTextureSurfaceObjectIds({
-        activeLiveSurfaceKey: activeLiveTextureSurfaceKey,
-        getObjectSettings,
-        liveFieldCoveredObjectIds,
-        primitiveModel,
-        savedViewportActive,
-        selectedObjectId,
-        textureTransformModel,
-      }),
-    [
-      activeLiveTextureSurfaceKey,
-      getObjectSettings,
-      liveFieldCoveredObjectIds,
-      primitiveModel,
-      savedViewportActive,
-      selectedObjectId,
-      textureTransformModel,
-    ],
-  );
-
   const textureBinding = useSyncExternalStore(
     subscribeTextureDraftBridge,
     () => getTextureDraftBridgeSnapshot().activeBinding,
@@ -1750,6 +1733,29 @@ function Viewport3DModelLayerStack({
     ? resolveViewport3DFdmSurfaceObjectIds(fdmNativeLayerViews, fdmTargetViews)
     : undefined,
   [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews]);
+  const authoredTextureSurfaceObjectIds = useMemo(
+    () =>
+      resolveActiveAuthoredTextureSurfaceObjectIds({
+        activeLiveSurfaceKey: activeLiveTextureSurfaceKey,
+        fdmSurfaceObjectIds,
+        getObjectSettings,
+        liveFieldCoveredObjectIds,
+        primitiveModel,
+        savedViewportActive,
+        selectedObjectId,
+        textureTransformModel,
+      }),
+    [
+      activeLiveTextureSurfaceKey,
+      fdmSurfaceObjectIds,
+      getObjectSettings,
+      liveFieldCoveredObjectIds,
+      primitiveModel,
+      savedViewportActive,
+      selectedObjectId,
+      textureTransformModel,
+    ],
+  );
   const fdmTextureColors = useMemo(() => {
     const colorsByTarget = new Map<string, ScalarColorBuffer | null>();
     if (!showFdmSurfaces) return colorsByTarget;
