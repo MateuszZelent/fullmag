@@ -4525,7 +4525,7 @@
           "name": "rho",
           "problem_ir": "elasticity_modules[].density_kg_m3",
           "required": true,
-          "unit": "\\mathrmkg m^-3",
+          "unit": "kg m^-3",
           "validation": "finite and positive"
         },
         {
@@ -4662,7 +4662,7 @@
           "name": "damping",
           "problem_ir": "elasticity_modules[].damping",
           "required": false,
-          "unit": "\\mathrms^-1$ / $Pa s",
+          "unit": "s^-1, s, Pa s, Hz",
           "validation": "non-negative scalar or PSD 21-entry viscosity"
         },
         {
@@ -23696,6 +23696,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "6d1377d263228508d1fce37aba196fe7f1784203e92e3d9090d9bf3da19b6e90",
+  "schema_sha256": "a11a67eaaa2752636c3204b9b6907164334591bb835a2de540b307e1c54b488e",
   "schema_version": "dsl_schema.v1"
 }

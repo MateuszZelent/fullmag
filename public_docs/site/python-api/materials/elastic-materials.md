@@ -37,7 +37,7 @@ stability conditions, and damping definitions.
 ## Symbols and SI units
 
 - Elastic stiffness entries (`C11`..`C66`, `E`, `voigt_21`) use pascals ($\mathrm{Pa}$).
-- Mass density `rho` uses $\mathrm{kg\,m^{-3}}$.
+- Mass density `rho` uses $\mathrm{kg}\,\mathrm{m}^{-3}$.
 - Poisson's ratio `nu`, crystal rotation matrix entries, `symmetry`, and `thermal_bath` are
   dimensionless ($1$).
 - Damping parameters use $\mathrm{s^{-1}}$ (`MassProportionalDamping.eta_m_per_s`,
@@ -82,7 +82,7 @@ stability conditions, and damping definitions.
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
 | `Elasticity.symmetry` | `str` | `required` | $1$ | one of 7 crystal symmetry classes | crystal symmetry class for stiffness assembly | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness.symmetry` |
-| `Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite and positive | mass density | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].density_kg_m3` |
+| `Elasticity.rho` | `float` | `required` | $\mathrm{kg}\,\mathrm{m}^{-3}$ | finite and positive | mass density | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].density_kg_m3` |
 | `Elasticity.C11` | `float \| None` | `None` | $\mathrm{Pa}$ | required for cubic/hex/trig/tet/ortho; Born SPD | Voigt stiffness $C_{11}$ | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness.c11_pa` |
 | `Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling constants | Voigt stiffness $C_{12}$ (or Lamé $\lambda$) | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness.c12_pa` |
 | `Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite positive; Born SPD | Voigt shear stiffness $C_{44}$ (or Lamé $\mu$) | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness.c44_pa` |
@@ -90,13 +90,13 @@ stability conditions, and damping definitions.
 | `Elasticity.nu` | `float \| None` | `None` | $1$ | $-1 < \nu < 0.5$ when paired with `E` | Poisson's ratio | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness` |
 | `Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite upper-triangular entries; Born SPD | general anisotropic stiffness matrix | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].stiffness.upper_triangle_pa` |
 | `Elasticity.crystal_axes` | `CrystalOrientation \| None` | `None` | $1$ | proper rotation $R \in SO(3)$ | crystal-to-lab rotation matrix | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].crystal_rotation_so3` |
-| `Elasticity.damping` | `MechanicalDampingSpec \| None` | `None` | $\mathrm{s^{-1}}$ / $\mathrm{Pa\,s}$ | non-negative scalar or PSD 21-entry viscosity | mechanical damping model (default zero) | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].damping` |
+| `Elasticity.damping` | `MechanicalDampingSpec \| None` | `None` | $\mathrm{s}^{-1},\,\mathrm{s},\,\mathrm{Pa\,s},\,\mathrm{Hz}$ | non-negative scalar or PSD 21-entry viscosity | mechanical damping model (default zero) | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].damping` |
 | `Elasticity.thermal_bath` | `bool` | `False` | $1$ | boolean; nonzero damping required when `True` | enable Langevin thermal phonon bath | FDM/FEM CPU/GPU: validated (FP64) | `elasticity_modules[].thermal_bath_enabled` |
 | `ElasticMaterial.name` | `str` | `required` | $1$ | non-empty | legacy v1 elastic material identifier | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].name` |
 | `ElasticMaterial.C11` | `float` | `required` | $\mathrm{Pa}$ | finite and positive | legacy v1 cubic stiffness $C_{11}$ | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].c11` |
 | `ElasticMaterial.C12` | `float` | `required` | $\mathrm{Pa}$ | finite and positive | legacy v1 cubic stiffness $C_{12}$ | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].c12` |
 | `ElasticMaterial.C44` | `float` | `required` | $\mathrm{Pa}$ | finite and positive | legacy v1 cubic shear stiffness $C_{44}$ | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].c44` |
-| `ElasticMaterial.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite and positive | legacy v1 mass density | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].density` |
+| `ElasticMaterial.rho` | `float` | `required` | $\mathrm{kg}\,\mathrm{m}^{-3}$ | finite and positive | legacy v1 mass density | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].density` |
 | `ElasticMaterial.eta_mech` | `float \| None` | `None` | $\mathrm{s^{-1}}$ when lowered to v2 | finite and non-negative when supplied | legacy damping slot mapped to mass-proportional drag in v2 | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_materials[].mechanical_damping` |
 | `ElasticBody.name` | `str` | `required` | $1$ | non-empty | legacy v1 elastic body identifier | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_bodies[].name` |
 | `ElasticBody.geometry` | `Geometry` | `required` | $1$ | typed geometry object | legacy v1 solid geometry | FDM/FEM CPU/GPU: legacy Mode 1 IR | `elastic_bodies[].geometry` |
