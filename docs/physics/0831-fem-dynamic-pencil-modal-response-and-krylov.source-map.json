@@ -2586,8 +2586,8 @@
       "id": "source-native-floquet-modal",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context",
-      "responsibility": "Own the nonzero-k shared-domain Floquet sparse SLEPc operator reached from the production CPU modal adapter (the public engine label retains the historical Schur name); use MAT_SHIFT_NONE for the inner Poisson PCLU inverse; materialize the exact demag-aware shifted Schur preconditioner only up to the documented 512-dimensional validation bound and otherwise retain the sparse magnetic-only approximation. Record resolved EPS dimensions, GMRES restart policy and independently measured true shifted KSP residuals; preserve reduced-block residuals separately from reconstructed full-field projected weak-form and periodic seam checks. The descriptor Poisson Schur writer is the separate k=0 branch.",
-      "evidence_status": "Managed build #151 succeeded with exit 0 and its k2 run published a 9.723336314057247 GHz mode with full projected weak-form residual 2.18834e-10, reduced residual 8.85558e-14, passing Floquet seams and dynamic-demag probes. Build #165 passed 9/9 modal contracts, but signed-eleven trials with GMRES restart 8, 10 and 16 still failed through restart discrepancy or incomplete convergence under the magnetic-only preconditioner. The bounded exact-Schur preconditioner is source-visible and awaits a fresh managed build and pilot; physical qualification remains NOT VERIFIED."
+      "responsibility": "Own the nonzero-k shared-domain Floquet sparse SLEPc operator reached from the production CPU modal adapter (the public engine label retains the historical Schur name); use MAT_SHIFT_NONE for the inner Poisson PCLU inverse; materialize the exact demag-aware shifted Schur preconditioner up to the documented 512-dimensional validation bound. Above that bound, default to right-preconditioned FGMRES when the exact augmented MUMPS factorization is active, with a magnetic-only fallback. Record the resolved EPS dimensions, Krylov method, restart policy and independently measured true shifted KSP residuals; preserve reduced-block residuals separately from reconstructed full-field projected weak-form and periodic seam checks. The descriptor Poisson Schur writer is the separate k=0 branch.",
+      "evidence_status": "Managed build #151 succeeded with exit 0 and its k2 run published a 9.723336314057247 GHz mode with full projected weak-form residual 2.18834e-10, reduced residual 8.85558e-14, passing Floquet seams and dynamic-demag probes. Build #165 passed 9/9 modal contracts, but signed-eleven trials with GMRES restart 8, 10 and 16 still failed through restart discrepancy or incomplete convergence under the magnetic-only preconditioner. The CoFeB Control Room pilot recorded 10000 GMRES iterations in one augmented MUMPS shifted solve and failed the selected true-residual criterion by a factor of 7.72. The FGMRES policy for that exact augmented owner is source-visible; the CoFeB managed rerun and physical qualification remain NOT VERIFIED."
     },
     {
       "id": "source-native-floquet-full-descriptor",
@@ -3923,7 +3923,7 @@
     },
     {
       "id": "source-stage-output-snapshot-renderer",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/outputs_monitors.py",
       "symbol": "_sync_stage_output_snapshot",
       "responsibility": "Reconcile exact immutable output snapshots for supported canonical study rendering without promoting later selectors to the base or duplicating ordered autosave; hosted regression pending."
     },
