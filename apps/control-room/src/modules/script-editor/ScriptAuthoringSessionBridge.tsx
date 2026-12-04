@@ -25,6 +25,8 @@ import type { PendingForm } from "@/kernel/authoring/PendingFormRegistry";
 import { useKernel } from "@/kernel/KernelContext";
 import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
 import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import { useMaterialLibraryResource } from "@/kernel/resources/materialLibraryResources";
+import { isScriptCursorSelectionKind } from "@/kernel/selection/selectionTypes";
 import {
   sessionRequestScopeKey,
   sessionResourceIdentityFromStatus,
@@ -73,9 +75,11 @@ import {
   type ScriptEditorActionResult,
   type ScriptSaveActionInput,
 } from "./scriptEditorHostActions";
+import { buildScriptCursorSelection } from "./scriptCursorBridge";
 import {
   scriptEditorStore,
   useScriptEditorState,
+  type ScriptMaterialCatalogItem,
 } from "./scriptEditorStore";
 
 const ANALYZE_DEBOUNCE_MS = 100;
@@ -221,9 +225,55 @@ export function ScriptAuthoringSessionBridge() {
 
   const hasGetScript = typeof kernel.api?.model?.getScript === "function";
   const hasSceneApi = typeof kernel.api?.model?.scene === "function";
+  const hasMaterialLibraryApi =
+    typeof kernel.api?.workspace?.listMaterials === "function";
   const liveScene = useSceneResource({ enabled: Boolean(sessionId) && hasSceneApi });
+  const materialLibrary = useMaterialLibraryResource({
+    enabled: Boolean(sessionId) && hasMaterialLibraryApi,
+  });
   const liveSceneData = liveScene.data;
   const liveSceneRevision = sceneRevisionOf(liveSceneData);
+
+  useEffect(() => {
+    const data = materialLibrary.data;
+    if (!data) return;
+    const projected: ScriptMaterialCatalogItem[] = [];
+    for (const entry of data.entries ?? []) {
+      const builtinFamily = entry.id.startsWith("builtin:")
+        ? entry.id.slice("builtin:".length)
+        : null;
+      projected.push({
+        id: entry.id,
+        name: entry.name,
+        summary: entry.summary ?? null,
+        kind: entry.kind,
+        materialClass: entry.material_class ?? null,
+        family: builtinFamily,
+        version: builtinFamily ? "v1" : null,
+        pythonRef: builtinFamily ? `fm.materials.builtins.${builtinFamily}` : null,
+        properties: (entry.properties ?? {}) as Record<string, unknown>,
+      });
+    }
+    for (const published of data.versions ?? []) {
+      if (published.archived) continue;
+      const ver = published.source?.version;
+      const family = ver?.family ?? null;
+      const version = ver?.version ?? null;
+      projected.push({
+        id: published.source.catalog_id,
+        name: published.display_name || published.source.name,
+        summary: null,
+        kind: "published",
+        materialClass: published.source.material_class ?? null,
+        family,
+        version,
+        pythonRef:
+          family && version ? `fm.materials.${family}.${version}` : null,
+        properties: (published.source.properties ?? {}) as Record<string, unknown>,
+      });
+    }
+    scriptEditorStore.setMaterialLibraryEntries(projected);
+  }, [materialLibrary.data]);
 
   useEffect(() => {
     liveSceneRef.current = liveSceneData ?? null;
@@ -468,6 +518,21 @@ export function ScriptAuthoringSessionBridge() {
           scriptEditorStore.setAnalysis(response.analysis, {
             bufferRevision: capturedRevision,
           });
+          // Sync authoritative CST CursorContext into SelectionController whenever
+          // the user is actively inspecting a script cursor target so the inspector
+          // never stays one-click behind `/analyze`.
+          const latestSnap = scriptEditorStore.getSnapshot();
+          const currentSel = kernel.selection?.get?.();
+          if (
+            currentSel &&
+            isScriptCursorSelectionKind(currentSel.kind) &&
+            latestSnap.cursorByteOffset === capturedCursor
+          ) {
+            kernel.selection.set(
+              buildScriptCursorSelection(latestSnap, capturedCursor),
+              "script-editor",
+            );
+          }
         })
         .catch(() => {
           // Aborted or transient failure; next edit re-analyzes cleanly.
@@ -478,7 +543,7 @@ export function ScriptAuthoringSessionBridge() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api]);
+  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api, kernel.selection]);
 
   // 8. Auto-sync surgical `/patch` when SceneDocument advances in IN_SYNC
   //    (or right after an approved Disjoint-Span Rebase).

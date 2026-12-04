@@ -1,9 +1,16 @@
 "use client";
 
 import { BookOpen, Database, Plus, Search, Sparkles, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { ELASTIC_SYMMETRY_LABELS } from "@/shared/domain/material/materialLibrary";
+import type {
+  MaterialLibraryEntryResource,
+  MaterialLibraryResource,
+  PublishedMaterialVersion,
+} from "@/kernel/api/apiTypes";
+import { useKernel } from "@/kernel/KernelContext";
+import { useMaterialLibraryResource } from "@/kernel/resources/materialLibraryResources";
+import { ELASTIC_SYMMETRY_LABELS, resolveMaterialClass } from "@/shared/domain/material/materialLibrary";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -163,15 +170,163 @@ export interface MaterialLibraryPickerDialogProps {
   readonly onOpenFullCatalog: () => void;
 }
 
+function mapLibraryPropertiesToReference(input: {
+  readonly id: string;
+  readonly name: string;
+  readonly materialClass: ReturnType<typeof resolveMaterialClass>;
+  readonly properties: Record<string, unknown>;
+  readonly fallback?: BuiltInReferenceMaterial;
+}): BuiltInReferenceMaterial {
+  const { id, name, materialClass, properties, fallback } = input;
+  const num = (key: string, defaultVal: number): number => {
+    const v = properties[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : defaultVal;
+  };
+  const optNum = (key: string, defaultVal?: number): number | undefined => {
+    const v = properties[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : defaultVal;
+  };
+  const isElastic = materialClass === "elastic_solid";
+  const ms = num("Ms", fallback?.ms ?? 0);
+  const category: BuiltInReferenceMaterial["category"] = isElastic
+    ? "Elastic Solids"
+    : ms > 0
+      ? "Ferromagnets & Ferrimagnets"
+      : (fallback?.category ?? "Non-magnetic Conductors");
+
+  return {
+    id,
+    name,
+    category,
+    materialClass,
+    ms,
+    aex: num("Aex", fallback?.aex ?? 0),
+    alpha: num("alpha", fallback?.alpha ?? 0.01),
+    landeG: num("lande_g", fallback?.landeG ?? 2.0),
+    ku1: num("Ku1", fallback?.ku1 ?? 0),
+    ku2: num("Ku2", fallback?.ku2 ?? 0),
+    kc1: num("Kc1", fallback?.kc1 ?? 0),
+    kc2: num("Kc2", fallback?.kc2 ?? 0),
+    dind: num("Dind", fallback?.dind ?? 0),
+    dbulk: num("Dbulk", fallback?.dbulk ?? 0),
+    sigma: num("sigma", fallback?.sigma ?? 0),
+    density: num("density_kg_m3", fallback?.density ?? 7800),
+    elasticSymmetry:
+      (typeof properties.elastic_symmetry === "string"
+        ? (properties.elastic_symmetry as BuiltInReferenceMaterial["elasticSymmetry"])
+        : fallback?.elasticSymmetry),
+    youngsModulusPa: optNum("youngs_modulus_pa", fallback?.youngsModulusPa),
+    poissonsRatio: optNum("poissons_ratio", fallback?.poissonsRatio),
+    c11: optNum("c11_pa", fallback?.c11),
+    c12: optNum("c12_pa", fallback?.c12),
+    c44: optNum("c44_pa", fallback?.c44),
+    c13: optNum("c13_pa", fallback?.c13),
+    c33: optNum("c33_pa", fallback?.c33),
+    c14: optNum("c14_pa", fallback?.c14),
+    magnetoelasticKind:
+      (typeof properties.magnetoelastic_kind === "string"
+        ? (properties.magnetoelastic_kind as BuiltInReferenceMaterial["magnetoelasticKind"])
+        : fallback?.magnetoelasticKind),
+    b1: optNum("b1_j_m3", fallback?.b1),
+    b2: optNum("b2_j_m3", fallback?.b2),
+    lambdaS: optNum("lambda_s", fallback?.lambdaS),
+  };
+}
+
+function mergeCatalogWithLiveLibrary(
+  libraryData: MaterialLibraryResource | null,
+): readonly BuiltInReferenceMaterial[] {
+  if (!libraryData) return REFERENCE_MATERIALS_CATALOG;
+
+  const staticByKey = new Map<string, BuiltInReferenceMaterial>();
+  for (const item of REFERENCE_MATERIALS_CATALOG) {
+    const normalizedId = item.id.replace(/^preset-/, "").toLowerCase();
+    staticByKey.set(normalizedId, item);
+  }
+
+  const merged: BuiltInReferenceMaterial[] = [];
+  const coveredKeys = new Set<string>();
+
+  const pushEntry = (entry: MaterialLibraryEntryResource) => {
+    const rawKey = entry.id.startsWith("builtin:")
+      ? entry.id.slice("builtin:".length).toLowerCase()
+      : entry.id.toLowerCase();
+    const fallback = staticByKey.get(rawKey);
+    if (fallback) coveredKeys.add(rawKey);
+    merged.push(
+      mapLibraryPropertiesToReference({
+        id: entry.id.replace(/[^a-zA-Z0-9_-]+/g, "-"),
+        name: entry.name,
+        materialClass: resolveMaterialClass(entry),
+        properties: (entry.properties ?? {}) as Record<string, unknown>,
+        fallback,
+      }),
+    );
+  };
+
+  for (const entry of libraryData.entries ?? []) {
+    pushEntry(entry);
+  }
+
+  for (const published of (libraryData.versions ?? []) as readonly PublishedMaterialVersion[]) {
+    if (published.archived) continue;
+    const ver = published.source?.version;
+    const labelSuffix = ver ? ` (${ver.family}.${ver.version})` : "";
+    merged.push(
+      mapLibraryPropertiesToReference({
+        id: published.source.catalog_id.replace(/[^a-zA-Z0-9_-]+/g, "-"),
+        name: `${published.display_name || published.source.name}${labelSuffix}`,
+        materialClass: resolveMaterialClass(published.source),
+        properties: (published.source.properties ?? {}) as Record<string, unknown>,
+      }),
+    );
+  }
+
+  // Keep any static reference presets (e.g. conductors / extra elastic solids)
+  // not represented in the workspace catalog.
+  for (const item of REFERENCE_MATERIALS_CATALOG) {
+    const key = item.id.replace(/^preset-/, "").toLowerCase();
+    if (!coveredKeys.has(key)) {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function LiveMaterialLibrarySync({
+  enabled,
+  onData,
+}: {
+  readonly enabled: boolean;
+  readonly onData: (data: MaterialLibraryResource | null) => void;
+}) {
+  const library = useMaterialLibraryResource({ enabled });
+  useEffect(() => {
+    onData(library.data ?? null);
+  }, [library.data, onData]);
+  return null;
+}
+
 export function MaterialLibraryPickerDialog({
   ctx,
   existingIds,
   hasActiveModelMaterial,
   onOpenFullCatalog,
 }: MaterialLibraryPickerDialogProps) {
+  const kernel = useKernel();
+  const canQueryLiveLibrary =
+    typeof kernel?.api?.workspace?.listMaterials === "function";
+  const [liveLibrary, setLiveLibrary] = useState<MaterialLibraryResource | null>(
+    null,
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<PickerCategory>("all");
+
+  const catalogPresets = useMemo(
+    () => mergeCatalogWithLiveLibrary(liveLibrary),
+    [liveLibrary],
+  );
 
   const visibleCategories = useMemo(
     () =>
@@ -185,7 +340,7 @@ export function MaterialLibraryPickerDialog({
 
   const filteredPresets = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return REFERENCE_MATERIALS_CATALOG.filter((preset) => {
+    return catalogPresets.filter((preset) => {
       if (!isPresetCompatibleWithDraft(preset, ctx.draft)) return false;
       if (!matchesCategory(preset, activeCategory)) return false;
       if (!q) return true;
@@ -195,7 +350,7 @@ export function MaterialLibraryPickerDialog({
         preset.category.toLowerCase().includes(q)
       );
     });
-  }, [activeCategory, ctx.draft, query]);
+  }, [activeCategory, catalogPresets, ctx.draft, query]);
 
   const closePicker = () => {
     setPickerOpen(false);
@@ -261,6 +416,9 @@ export function MaterialLibraryPickerDialog({
 
   return (
     <div className="flex flex-wrap gap-1.5" data-slot="material-assignment-actions">
+      {canQueryLiveLibrary ? (
+        <LiveMaterialLibrarySync enabled={pickerOpen} onData={setLiveLibrary} />
+      ) : null}
       <Button
         size="sm"
         type="button"

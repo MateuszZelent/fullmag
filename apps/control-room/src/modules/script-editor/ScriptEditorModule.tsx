@@ -257,6 +257,7 @@ function buildEditorExtensions(
     createScriptDiffExtension(initialDiff),
     createDslAutocompleteExtension(
       () => scriptEditorStore.getSnapshot().dslSchema,
+      () => scriptEditorStore.getSnapshot().materialLibraryEntries,
     ),
     Prec.high(
       keymap.of([
