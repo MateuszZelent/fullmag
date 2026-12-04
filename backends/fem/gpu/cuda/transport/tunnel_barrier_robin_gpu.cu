@@ -2814,6 +2814,52 @@ bool gpu_tunnel_transport_initialize(
     return true;
 }
 
+namespace {
+
+bool invalidate_stage_scalars_and_mirrors(
+    Context &ctx,
+    GpuTunnelTransportState &gpu_tt,
+    std::string &error)
+{
+    gpu_tt.has_valid_solution_mirror = false;
+    gpu_tt.unit_potential_valid_mirror = false;
+    if (gpu_tt.d_stage_scalars == nullptr) {
+        return true;
+    }
+    GpuTunnelScalars tmp_scalars{};
+    auto stream = static_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "sync before tunnel scalar validity reset", error) ||
+        !cuda_ok(cudaMemcpy(&tmp_scalars, gpu_tt.d_stage_scalars, sizeof(tmp_scalars),
+                            cudaMemcpyDeviceToHost),
+                 "read stage scalars before tunnel validity reset", error)) {
+        return false;
+    }
+    tmp_scalars.has_valid_solution = 0u;
+    tmp_scalars.unit_potential_valid = 0u;
+    tmp_scalars.breakdown_triggered = 0u;
+    tmp_scalars.abort_flag = 0u;
+    if (!cuda_ok(cudaMemcpy(gpu_tt.d_stage_scalars, &tmp_scalars, sizeof(tmp_scalars),
+                            cudaMemcpyHostToDevice),
+                 "write stage scalars after tunnel validity reset", error)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool gpu_tunnel_transport_invalidate_solution(
+    Context &ctx,
+    std::string &error)
+{
+    error.clear();
+    auto &tt = ctx.tunnel_transport;
+    if (tt.gpu == nullptr) {
+        return true;
+    }
+    return invalidate_stage_scalars_and_mirrors(ctx, *tt.gpu, error);
+}
+
 bool gpu_tunnel_transport_configure_circuit(
     Context &ctx,
     const MtjCircuitBridgeConfig *circuit_cfg_or_null,
@@ -2888,24 +2934,7 @@ bool gpu_tunnel_transport_configure_circuit(
     }
 
     // Reset solution state mirrors matching CPU configure_tunnel_circuit while preserving counters
-    gpu_tt.has_valid_solution_mirror = false;
-    gpu_tt.unit_potential_valid_mirror = false;
-    GpuTunnelScalars tmp_scalars{};
-    auto stream = static_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
-    if (!cuda_ok(cudaStreamSynchronize(stream), "sync before configure_circuit scalar reset", error) ||
-        !cuda_ok(cudaMemcpy(&tmp_scalars, gpu_tt.d_stage_scalars, sizeof(tmp_scalars),
-                            cudaMemcpyDeviceToHost),
-                 "read stage scalars before configure_circuit reset", error)) {
-        if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INTERNAL; }
-        return false;
-    }
-    tmp_scalars.has_valid_solution = 0u;
-    tmp_scalars.unit_potential_valid = 0u;
-    tmp_scalars.breakdown_triggered = 0u;
-    tmp_scalars.abort_flag = 0u;
-    if (!cuda_ok(cudaMemcpy(gpu_tt.d_stage_scalars, &tmp_scalars, sizeof(tmp_scalars),
-                            cudaMemcpyHostToDevice),
-                 "write stage scalars after configure_circuit reset", error)) {
+    if (!invalidate_stage_scalars_and_mirrors(ctx, gpu_tt, error)) {
         if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INTERNAL; }
         return false;
     }
@@ -3846,6 +3875,13 @@ bool gpu_tunnel_transport_configure_circuit(
 }
 
 void gpu_tunnel_transport_clear_circuit_and_oersted(Context &) noexcept {}
+
+bool gpu_tunnel_transport_invalidate_solution(
+    Context &,
+    std::string &)
+{
+    return true;
+}
 
 bool gpu_tunnel_transport_evaluate_stage(
     Context &,

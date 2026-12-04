@@ -687,35 +687,52 @@ pub fn validate_mtj_problem_legality(
                         )
                     })
                 });
-                if forced_gpu {
-                    errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM GPU broken_h1_robin requires Milestone 2.2e; M2.2d-2 supports FEM CPU FP64 only",
-                        tb.id
-                    ));
-                    errors.push(format!(
-                        "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM broken_h1_robin without GPU lane support",
-                    ));
-                } else if enabled_fem_broken_h1_count > 1
+                if enabled_fem_broken_h1_count > 1
                     || !is_fem_m2_1_fp64
                     || !is_fem_m22_coupled_study(&problem.study)
                     || !has_coupled_pair
                 {
                     errors.push(format!(
-                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 CPU TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
+                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
                         tb.id
                     ));
+                    if forced_gpu {
+                        errors.push(format!(
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM broken_h1_robin without an eligible FP64 coupled FEM plan",
+                        ));
+                    }
                 } else {
                     if problem.temperature.unwrap_or(0.0) > 0.0 {
                         errors.push(format!(
                             "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') thermal noise coupling requires Milestone 3",
                             tb.id
                         ));
+                        if forced_gpu {
+                            errors.push(format!(
+                                "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for thermal FEM broken_h1_robin without Milestone 3 support",
+                            ));
+                        }
                     }
-                    if !is_fem_m22c_supported_integrator(problem) {
+                    let is_explicit_euler = problem
+                        .study
+                        .optional_dynamics()
+                        .is_some_and(|dyn_ir| match dyn_ir {
+                            DynamicsIR::Llg { integrator, .. } => {
+                                integrator.eq_ignore_ascii_case("euler")
+                            }
+                        });
+                    if !is_fem_m22c_supported_integrator(problem)
+                        || (forced_gpu && is_explicit_euler)
+                    {
                         errors.push(format!(
-                            "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM broken_h1_robin requires an explicit RK integrator (rk4, rk45, rk23, heun, euler; auto for hysteresis/sweeps)",
+                            "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel_barriers[{idx}] ('{}') FEM broken_h1_robin requires an explicit RK integrator (rk4, rk45, rk23, heun; euler on CPU only; auto for hysteresis/sweeps)",
                             tb.id
                         ));
+                        if forced_gpu {
+                            errors.push(format!(
+                                "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU FEM broken_h1_robin requires an explicit GPU RK integrator (rk4, rk45, rk23, heun; auto for hysteresis/sweeps)",
+                            ));
+                        }
                     }
                     let has_implicit_hyst_probe = matches!(
                         &problem.study,
@@ -1001,8 +1018,7 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
             if resolved_backend == BackendTarget::Fem {
-                let is_fem_cpu_fp64_coupled = !forced_gpu
-                    && is_fem_m2_1_fp64
+                let is_fem_fp64_coupled = is_fem_m2_1_fp64
                     && enabled_fem_broken_h1_count == 1
                     && is_fem_m22_coupled_study(&problem.study);
                 let has_broken_h1_target = enabled_barrier_ids
@@ -1027,18 +1043,23 @@ pub fn validate_mtj_problem_legality(
                     && !problem.solved_antenna_drives.is_empty());
                 if uses_solved_antenna {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM in M2.2d (use analytic_strip)",
-                        circ.id
-                    ));
-                }
-                if !is_fem_cpu_fp64_coupled || !has_broken_h1_target {
-                    errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 CPU TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin barrier in M2.2d-2",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM (use analytic_strip)",
                         circ.id
                     ));
                     if forced_gpu {
                         errors.push(format!(
-                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM ExternalCircuit without GPU lane support",
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM ExternalCircuit SolvedAntennaDrive without GPU lane support",
+                        ));
+                    }
+                }
+                if !is_fem_fp64_coupled || !has_broken_h1_target {
+                    errors.push(format!(
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin barrier",
+                        circ.id
+                    ));
+                    if forced_gpu {
+                        errors.push(format!(
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM ExternalCircuit without an eligible FP64 coupled plan",
                         ));
                     }
                 }
@@ -1089,9 +1110,9 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
             if *record_electrical || *dc_bias_current != 0.0 || circuit_id.is_some() {
-                if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
+                if !is_multilayer_fdm_fp64 && !is_fem_m2_1_fp64 {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires multilayer FDM FP64 or FEM CPU FP64",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires multilayer FDM FP64 or FEM FP64",
                     ));
                     if forced_gpu {
                         errors.push(format!(
@@ -1141,9 +1162,9 @@ pub fn validate_mtj_problem_legality(
             stop_on_breakdown_ratio,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
+            if !is_multilayer_fdm_fp64 && !is_fem_m2_1_fp64 {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires multilayer FDM FP64 or FEM CPU FP64",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires multilayer FDM FP64 or FEM FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1181,9 +1202,9 @@ pub fn validate_mtj_problem_legality(
             circuit_id,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
+            if !is_multilayer_fdm_fp64 && !is_fem_m2_1_fp64 {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires multilayer FDM FP64 or FEM CPU FP64",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires multilayer FDM FP64 or FEM FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1231,9 +1252,9 @@ pub fn validate_mtj_problem_legality(
             average_cycles,
             ..
         } => {
-            if !is_multilayer_fdm_fp64 && !(is_fem_m2_1_fp64 && !forced_gpu) {
+            if !is_multilayer_fdm_fp64 && !is_fem_m2_1_fp64 {
                 errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires multilayer FDM FP64 or FEM CPU FP64",
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires multilayer FDM FP64 or FEM FP64",
                 ));
                 if forced_gpu {
                     errors.push(format!(
@@ -1413,7 +1434,6 @@ pub fn validate_mtj_problem_legality(
                     })
                 });
                 let m22c_dynamic_vcma_ok = is_fem_m2_1_fp64
-                    && !forced_gpu
                     && valid_thickness
                     && is_fem_m22_coupled_study(&problem.study)
                     && !has_prescribed_voltage
@@ -1424,7 +1444,7 @@ pub fn validate_mtj_problem_legality(
                     && target_matches_barrier;
                 if !m21_static_vcma_ok && !m22c_dynamic_vcma_ok {
                     errors.push(format!(
-                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or M2.2d FEM CPU dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split/matched interface",
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or FEM FP64 dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split/matched interface",
                         ipma.id
                     ));
                 }
@@ -3671,8 +3691,13 @@ pub fn resolve_fem_mtj_tunnel_transport(
         field_line_basis,
     };
 
+    let requests_gpu = util::runtime_requests_cuda(problem);
     let operator_version = "fem_charge_tunnel_broken_h1_robin.v1".to_string();
-    let engine = "fem_charge_tunnel_robin_hypre_cpu_v1".to_string();
+    let engine = if requests_gpu {
+        "fem_charge_tunnel_robin_cudss_cuda_v1".to_string()
+    } else {
+        "fem_charge_tunnel_robin_hypre_cpu_v1".to_string()
+    };
     let mut provenance_identifiers = vec![
         format!("operator:{operator_version}"),
         format!("engine:{engine}"),
@@ -3702,7 +3727,11 @@ pub fn resolve_fem_mtj_tunnel_transport(
             provenance_identifiers.push("formula:mtj_spin_diode_lockin.fullmag.v1".to_string());
             provenance_identifiers.push("operator:mtj_lockin_cycle_demodulator.v1".to_string());
         }
-        provenance_identifiers.push("engine:mtj_circuit_stage_dae_cpu_v1".to_string());
+        provenance_identifiers.push(if requests_gpu {
+            "engine:mtj_circuit_stage_dae_cuda_v1".to_string()
+        } else {
+            "engine:mtj_circuit_stage_dae_cpu_v1".to_string()
+        });
     }
 
     Ok(Some(ResolvedFemMtjTransportIR {
@@ -5840,27 +5869,80 @@ mod tests {
     }
 
     #[test]
-    fn mtj_m22c_rejects_fem_gpu_without_silent_fallback() {
+    fn mtj_m22c_admits_fem_gpu_fp64_and_rejects_invalid_forced_gpu_without_fallback() {
         let mut ir = fem_m22c_split_pair_problem();
         ir.validation_profile.execution_mode = ExecutionMode::Strict;
         ir.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
         );
-        let err = plan(&ir).expect_err("FEM GPU broken_h1_robin must fail closed in M2.2c");
-        assert!(
-            err.reasons
-                .iter()
-                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
-            err.reasons
+        let execution = plan(&ir).expect("FEM GPU FP64 broken_h1_robin must plan in M2.2e");
+        let fullmag_ir::BackendPlanIR::Fem(fem_plan) = execution.backend_plan else {
+            panic!("expected BackendPlanIR::Fem");
+        };
+        let tr = fem_plan
+            .mtj_interfaces
+            .expect("FEM GPU M2.2e plan must carry mtj_interfaces")
+            .tunnel_transport
+            .expect("FEM GPU M2.2e plan must carry resolved tunnel_transport");
+        assert_eq!(tr.engine, "fem_charge_tunnel_robin_cudss_cuda_v1");
+        assert!(tr.enable_interface_stt);
+        assert!(tr.bind_vcma_voltage_view);
+        assert_eq!(
+            fem_plan
+                .mesh_build_report
+                .as_ref()
+                .and_then(|r| r.mixed_topology_provenance.as_ref())
+                .map(|p| p.requested_device),
+            Some(fullmag_ir::ExecutionDevice::Gpu),
+            "runtime_selection.device=cuda must normalize mixed_topology_provenance.requested_device to Gpu"
         );
+
+        // Forced GPU FP32 must fail closed without silent CPU fallback.
+        let mut fp32 = ir.clone();
+        fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let err_fp32 = plan(&fp32).expect_err("FEM GPU FP32 broken_h1_robin must fail closed");
         assert!(
-            err.reasons
+            err_fp32
+                .reasons
                 .iter()
                 .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
             "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
-            err.reasons
+            err_fp32.reasons
+        );
+
+        // Forced GPU + thermal noise (>0 K) must fail closed until Milestone 3.
+        let mut thermal = ir.clone();
+        thermal.temperature = Some(300.0);
+        let err_therm = plan(&thermal).expect_err("FEM GPU thermal broken_h1_robin must fail closed");
+        assert!(
+            err_therm
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+            "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
+            err_therm.reasons
+        );
+
+        // Forced GPU + abm3 must fail closed without silent CPU fallback.
+        let mut abm3 = ir;
+        if let StudyIR::TimeEvolution {
+            dynamics: DynamicsIR::Llg { integrator, .. },
+            ..
+        } = &mut abm3.study
+        {
+            *integrator = "abm3".to_string();
+        } else {
+            panic!("expected StudyIR::TimeEvolution");
+        }
+        let err_abm3 = plan(&abm3).expect_err("FEM GPU abm3 broken_h1_robin must fail closed");
+        assert!(
+            err_abm3
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
+            "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
+            err_abm3.reasons
         );
     }
 
@@ -6017,31 +6099,62 @@ mod tests {
             err_dup.reasons
         );
 
-        // 4. Rejects forced GPU with ExternalCircuit without silent CPU fallback.
-        let mut gpu = circuit_base_problem();
-        gpu.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
-        gpu.validation_profile.execution_mode = ExecutionMode::Strict;
-        gpu.problem_meta.runtime_metadata.insert(
+        // 4. Admits FEM GPU FP64 with ExternalCircuit (4T, 2T+FL, SeriesRectenna), while FP32 fails closed.
+        for topo in [
+            ExternalCircuitTopologyIR::FourTerminal,
+            ExternalCircuitTopologyIR::TwoTerminalWithFieldLine,
+            ExternalCircuitTopologyIR::SeriesRectenna,
+        ] {
+            let mut gpu = circuit_base_problem();
+            gpu.external_circuits.push(base_circuit(topo));
+            gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+            gpu.problem_meta.runtime_metadata.insert(
+                "runtime_selection".to_string(),
+                serde_json::json!({"device": "cuda"}),
+            );
+            let planned_gpu = plan(&gpu).expect("FEM GPU FP64 ExternalCircuit must plan in M2.2e");
+            let fullmag_ir::BackendPlanIR::Fem(fem_gpu) = planned_gpu.backend_plan else {
+                panic!("expected FEM plan");
+            };
+            let tr_gpu = fem_gpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+            assert_eq!(tr_gpu.engine, "fem_charge_tunnel_robin_cudss_cuda_v1");
+            assert!(
+                tr_gpu
+                    .provenance_identifiers
+                    .iter()
+                    .any(|id| id == "engine:mtj_circuit_stage_dae_cuda_v1"),
+                "expected CUDA circuit engine provenance identifier, got {:?}",
+                tr_gpu.provenance_identifiers
+            );
+        }
+
+        let mut gpu_fp32 = circuit_base_problem();
+        gpu_fp32
+            .external_circuits
+            .push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
+        gpu_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        gpu_fp32.validation_profile.execution_mode = ExecutionMode::Strict;
+        gpu_fp32.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
         );
-        let err_gpu = plan(&gpu).expect_err("FEM GPU ExternalCircuit must fail closed");
+        let err_gpu_fp32 = plan(&gpu_fp32).expect_err("FEM GPU FP32 ExternalCircuit must fail closed");
         assert!(
-            err_gpu
+            err_gpu_fp32
                 .reasons
                 .iter()
                 .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)),
             "expected {ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}, got {:?}",
-            err_gpu.reasons
+            err_gpu_fp32.reasons
         );
 
-        // 5. Rejects SolvedAntennaDrive field_line_drive on FEM in M2.2d-1.
+        // 5. Rejects SolvedAntennaDrive field_line_drive on FEM (CPU and GPU).
         let mut ant = circuit_base_problem();
         let mut c_ant = base_circuit(ExternalCircuitTopologyIR::TwoTerminalWithFieldLine);
         c_ant.r_series = 5.0;
         c_ant.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
         ant.external_circuits.push(c_ant);
-        let err_ant = plan(&ant).expect_err("SolvedAntennaDrive on FEM must fail closed in M2.2d-1");
+        let err_ant = plan(&ant).expect_err("SolvedAntennaDrive on FEM must fail closed");
         assert!(
             err_ant
                 .reasons
@@ -6052,8 +6165,8 @@ mod tests {
             err_ant.reasons
         );
 
-        // 6. Unlocks FEM CPU IvSweep, BiasCurrentSweep, RfFrequencySweep, electrical Hysteresis,
-        // and rejects forced GPU without CPU fallback.
+        // 6. Admits FEM CPU & GPU FP64 IvSweep, BiasCurrentSweep, RfFrequencySweep, electrical Hysteresis,
+        // and rejects FEM GPU FP32 without silent CPU fallback.
         let mut iv = circuit_base_problem();
         iv.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::FourTerminal));
         iv.study = StudyIR::IvSweep {
@@ -6074,7 +6187,18 @@ mod tests {
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
         );
-        let err_iv_gpu = plan(&iv_gpu).expect_err("FEM GPU IvSweep must fail closed");
+        let planned_iv_gpu = plan(&iv_gpu).expect("FEM GPU FP64 IvSweep must plan in M2.2e");
+        let fullmag_ir::BackendPlanIR::Fem(fem_iv_gpu) = planned_iv_gpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(
+            fem_iv_gpu.mtj_interfaces.unwrap().tunnel_transport.unwrap().engine,
+            "fem_charge_tunnel_robin_cudss_cuda_v1"
+        );
+
+        let mut iv_gpu_fp32 = iv_gpu;
+        iv_gpu_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let err_iv_gpu = plan(&iv_gpu_fp32).expect_err("FEM GPU FP32 IvSweep must fail closed");
         assert!(
             err_iv_gpu
                 .reasons
@@ -6097,6 +6221,13 @@ mod tests {
             sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
         };
         plan(&bias).expect("FEM CPU BiasCurrentSweep must plan in M2.2d-2");
+        let mut bias_gpu = bias.clone();
+        bias_gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+        bias_gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        plan(&bias_gpu).expect("FEM GPU FP64 BiasCurrentSweep must plan in M2.2e");
 
         let mut rf = circuit_base_problem();
         rf.external_circuits.push(base_circuit(ExternalCircuitTopologyIR::SeriesRectenna));
@@ -6115,6 +6246,13 @@ mod tests {
             sampling: fem_m22c_split_pair_problem().study.sampling().clone(),
         };
         plan(&rf).expect("FEM CPU RfFrequencySweep must plan in M2.2d-2");
+        let mut rf_gpu = rf.clone();
+        rf_gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+        rf_gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        plan(&rf_gpu).expect("FEM GPU FP64 RfFrequencySweep must plan in M2.2e");
 
         // Electrical Hysteresis without an explicit ExternalCircuit synthesizes __implicit_4t_probe__.
         let mut hyst = circuit_base_problem();
@@ -6155,6 +6293,23 @@ mod tests {
         let tr_hyst = fem_hyst.mtj_interfaces.unwrap().tunnel_transport.unwrap();
         assert_eq!(
             tr_hyst.external_circuit.as_ref().map(|c| c.id.as_str()),
+            Some("__implicit_4t_probe__")
+        );
+
+        let mut hyst_gpu = hyst.clone();
+        hyst_gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+        hyst_gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let planned_hyst_gpu = plan(&hyst_gpu).expect("FEM GPU FP64 electrical Hysteresis must plan in M2.2e");
+        let fullmag_ir::BackendPlanIR::Fem(fem_hyst_gpu) = planned_hyst_gpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_hyst_gpu = fem_hyst_gpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(tr_hyst_gpu.engine, "fem_charge_tunnel_robin_cudss_cuda_v1");
+        assert_eq!(
+            tr_hyst_gpu.external_circuit.as_ref().map(|c| c.id.as_str()),
             Some("__implicit_4t_probe__")
         );
     }

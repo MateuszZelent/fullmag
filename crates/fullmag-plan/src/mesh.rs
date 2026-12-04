@@ -3287,7 +3287,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -3327,7 +3327,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -3368,7 +3368,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {
@@ -3409,7 +3409,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         validate_mixed_p1_build_report(report, "packed")?;
         let requested_device = match effective_runtime_device(problem) {
             "cpu" => fullmag_ir::ExecutionDevice::Cpu,
-            "gpu" => fullmag_ir::ExecutionDevice::Gpu,
+            "gpu" | "cuda" => fullmag_ir::ExecutionDevice::Gpu,
             _ => fullmag_ir::ExecutionDevice::Auto,
         };
         report.mixed_topology_provenance = Some(fullmag_ir::FemMixedTopologyProvenanceIR {

@@ -16,6 +16,7 @@
 #include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -42,7 +43,8 @@ bool strict_gpu_demag_upload_path(const Context &ctx)
         (ctx.poisson_demag.gpu_demag_mode ==
              FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
          ctx.poisson_demag.gpu_demag_mode ==
-             FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM);
+             FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM ||
+         (ctx.tunnel_transport.enabled && ctx.tunnel_transport.gpu != nullptr));
 }
 #endif
 
@@ -806,6 +808,13 @@ int context_upload_magnetization_f64(
     ctx.adaptive_dt.has_prev_error_norm = false;
     ctx.demag.cache_valid = false;
     ctx.demag.last_refresh_time = -1.0;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.tunnel_transport.has_valid_solution = false;
+    ctx.tunnel_transport.unit_potential_valid = false;
+    if (ctx.tunnel_transport.gpu != nullptr &&
+        !gpu_tunnel_transport_invalidate_solution(ctx, error)) {
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
     gpu_demag_fem_bem_predictor_invalidate(ctx);
 
 #if FULLMAG_HAS_MFEM_STACK

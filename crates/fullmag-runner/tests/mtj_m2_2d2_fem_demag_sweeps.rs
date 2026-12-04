@@ -3514,7 +3514,8 @@ fn fem_m22d2_fail_closed_guards_strict_gpu_and_fredkin_koehler() {
     let l2 = 10.0e-9;
     let d_air = 10.0e-9;
 
-    // 1. Strict GPU rejected on split-interface airbox demag (no silent CPU fallback)
+    // 1. Strict GPU FP64 airbox (PoissonRobin / PoissonDirichlet) with tie_pairs plans cleanly in M2.2e,
+    // while forced GPU FP32 airbox fails closed without silent CPU fallback.
     let (mut ir_air_gpu, rl_mat, fl_mat) = base_two_layer_box_ir(half_w, l1, 0.0, l2, true, false);
     ir_air_gpu = with_runtime_device(ir_air_gpu, "cuda");
     ir_air_gpu.energy_terms = vec![
@@ -3533,19 +3534,24 @@ fn fem_m22d2_fail_closed_guards_strict_gpu_and_fredkin_koehler() {
         &fl_mat,
         true,
     );
-    let err_air_gpu = plan(&ir_air_gpu).unwrap_err();
+    let planned_air_gpu = plan(&ir_air_gpu).expect("FEM GPU FP64 split-tie PoissonRobin airbox must plan in M2.2e");
+    assert!(matches!(planned_air_gpu.backend_plan, BackendPlanIR::Fem(_)));
+
+    let mut ir_air_gpu_fp32 = ir_air_gpu.clone();
+    ir_air_gpu_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let err_air_gpu = plan(&ir_air_gpu_fp32).unwrap_err();
     assert!(
         err_air_gpu
             .reasons
             .iter()
             .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)
-                || r.contains("cpu")
-                || r.contains("split")),
-        "expected fail-closed strict GPU airbox rejection: {:?}",
+                || r.contains("fem_mtj_touching_split_interface_demag_unsupported")
+                || r.contains("precision_not_double")),
+        "expected fail-closed strict GPU FP32 airbox rejection: {:?}",
         err_air_gpu.reasons
     );
 
-    // 2. FredkinKoehler rejected fail-closed on touching_split_interface
+    // 2. FredkinKoehler rejected fail-closed on touching_split_interface (both CPU and forced GPU).
     let mut ir_fk = with_runtime_device(ir_air_gpu.clone(), "cpu");
     ir_fk.energy_terms = vec![
         EnergyTermIR::Exchange,
@@ -3558,19 +3564,30 @@ fn fem_m22d2_fail_closed_guards_strict_gpu_and_fredkin_koehler() {
         !err_fk.reasons.is_empty(),
         "FredkinKoehler on touching_split_interface must fail closed"
     );
+    let ir_fk_gpu = with_runtime_device(ir_fk, "cuda");
+    let err_fk_gpu = plan(&ir_fk_gpu).unwrap_err();
+    assert!(
+        !err_fk_gpu.reasons.is_empty(),
+        "Forced GPU FredkinKoehler on touching_split_interface must fail closed"
+    );
 
-    // 3. Strict GPU rejected on electrical Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep
+    // 3. Strict GPU FP64 admits electrical Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep,
+    // while forced GPU FP32 fails closed without silent CPU fallback.
     let hyst_gpu = with_runtime_device(
         build_hysteresis_problem(true, 0.0, None, vec![50.0, -50.0]),
         "cuda",
     );
-    let err_hyst = plan(&hyst_gpu).unwrap_err();
+    plan(&hyst_gpu).expect("FEM GPU FP64 electrical Hysteresis must plan in M2.2e");
+
+    let mut hyst_gpu_fp32 = hyst_gpu;
+    hyst_gpu_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let err_hyst = plan(&hyst_gpu_fp32).unwrap_err();
     assert!(
         err_hyst.reasons.iter().any(|r| {
             r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)
                 || r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)
         }),
-        "expected strict GPU fail-closed for FEM electrical Hysteresis: {:?}",
+        "expected strict GPU FP32 fail-closed for FEM electrical Hysteresis: {:?}",
         err_hyst.reasons
     );
 
@@ -3661,13 +3678,17 @@ fn fem_m22d2_fail_closed_guards_strict_gpu_and_fredkin_koehler() {
         ir = with_runtime_device(ir, "cuda");
         ir.study = study;
         attach_split_two_layer_prism_v3_mesh(&mut ir, 10.0e-9, 2.0e-9, 2.0e-9, &rl_m, &fl_m);
-        let err = plan(&ir).unwrap_err();
+        plan(&ir).unwrap_or_else(|e| panic!("{label}: FEM GPU FP64 must plan in M2.2e, got {:?}", e.reasons));
+
+        let mut ir_fp32 = ir.clone();
+        ir_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let err = plan(&ir_fp32).unwrap_err();
         assert!(
             err.reasons.iter().any(|r| {
                 r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)
                     || r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)
             }),
-            "{label}: expected strict GPU fail-closed error, got {:?}",
+            "{label}: expected strict GPU FP32 fail-closed error, got {:?}",
             err.reasons
         );
     }

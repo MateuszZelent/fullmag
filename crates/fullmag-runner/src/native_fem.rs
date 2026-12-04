@@ -4834,11 +4834,6 @@ impl NativeFemBackend {
                     .collect()
             })
             .unwrap_or_default();
-        if !tie_pairs_flat.is_empty() && is_gpu_device {
-            return Err(RunError {
-                message: "mtj_forced_gpu_fallback_forbidden: FEM scalar_potential_tie_pairs airbox demag requires CPU FP64 in M2.2d-2 (fallback=none)".to_string(),
-            });
-        }
         // mfem::Device::Setup in C++ backend creation is not mutex-guarded; serialize creation so parallel test threads cannot race.
         static NATIVE_FEM_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let handle = {
@@ -8281,11 +8276,6 @@ impl NativeFemBackend {
         lockin_window_end_s: Option<f64>,
         v_dc_baseline_v: f64,
     ) -> Result<(), RunError> {
-        if self.is_gpu_device {
-            return Err(RunError {
-                message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ circuit reconfigure requires Milestone 2.2e (no silent CPU fallback)".to_string(),
-            });
-        }
         mtj_transport::reconfigure_circuit_for_sweep(
             self.handle,
             circ,
@@ -8300,6 +8290,19 @@ impl NativeFemBackend {
 
     pub(crate) fn mtj_electrical_summary_detail(&self) -> Result<(f64, f64, f64), RunError> {
         mtj_transport::query_electrical_summary_detail(self.handle)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mtj_tunnel_transport_resolved_solver(&self) -> Result<Option<String>, RunError> {
+        if self.mtj_transport_info.is_none() {
+            return Ok(None);
+        }
+        let state = mtj_transport::query_state(self.handle)?;
+        let raw = state.resolved_solver;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let bytes: Vec<u8> = raw[..end].iter().map(|&b| b as u8).collect();
+        let solver = String::from_utf8_lossy(&bytes).trim().to_string();
+        Ok((!solver.is_empty()).then_some(solver))
     }
 
     pub fn begin_live_preview_snapshot(
@@ -9543,6 +9546,19 @@ pub(crate) struct PersistentNativeFemSession {
     key: Option<NativeFemSessionKey>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentNativeFemSessionStats,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn fem_plan_for_engine_session(
+    engine: crate::dispatch::FemEngine,
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<fullmag_ir::FemPlanIR, RunError> {
+    persistent_fem_plan_for_engine(engine, plan)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn fem_execution_mode_label(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    persistent_fem_execution_mode(plan)
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]

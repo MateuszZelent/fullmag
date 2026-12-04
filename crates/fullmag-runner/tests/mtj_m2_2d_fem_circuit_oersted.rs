@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fullmag_ir::*;
 use fullmag_plan::mtj::{
     ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH,
-    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN, ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE,
+    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
 };
 use fullmag_plan::plan;
 use fullmag_runner::{is_native_fem_cpu_available, run_problem, RunResult, RunStatus};
@@ -1279,13 +1279,37 @@ fn fem_m22d1_planner_and_runtime_fail_closed_gates() {
         err.reasons
     );
 
-    // 2. Forced GPU with FEM ExternalCircuit (zero CPU fallback)
+    // 2. Forced GPU FP64 with FEM ExternalCircuit plans cleanly; invalid forced GPU FP32 fails closed (zero CPU fallback)
     let mut gpu = build_problem(&cfg, Some(circuit_4t_mode1()), true);
+    gpu.validation_profile.execution_mode = ExecutionMode::Strict;
+    gpu.backend_policy.execution_precision = ExecutionPrecision::Double;
     gpu.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
         serde_json::json!({"device": "cuda", "device_index": 0}),
     );
-    let err = plan(&gpu).expect_err("forced GPU FEM ExternalCircuit must fail closed");
+    let planned_gpu = plan(&gpu).expect("forced GPU FEM FP64 ExternalCircuit must plan in M2.2e");
+    let BackendPlanIR::Fem(fem_gpu_plan) = planned_gpu.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    let tt_gpu = fem_gpu_plan
+        .mtj_interfaces
+        .expect("mtj_interfaces")
+        .tunnel_transport
+        .expect("tunnel_transport");
+    assert_eq!(tt_gpu.engine, "fem_charge_tunnel_robin_cudss_cuda_v1");
+    assert!(tt_gpu.external_circuit.is_some());
+    assert!(
+        tt_gpu
+            .provenance_identifiers
+            .iter()
+            .any(|p| p == "engine:mtj_circuit_stage_dae_cuda_v1"),
+        "expected CUDA circuit DAE provenance identifier, got {:?}",
+        tt_gpu.provenance_identifiers
+    );
+
+    let mut gpu_fp32 = gpu;
+    gpu_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let err = plan(&gpu_fp32).expect_err("forced GPU FEM FP32 ExternalCircuit must fail closed");
     assert!(
         err.reasons
             .iter()
@@ -1294,15 +1318,12 @@ fn fem_m22d1_planner_and_runtime_fail_closed_gates() {
         err.reasons
     );
     let d_gpu = TempDirGuard::new("gpu-fail-closed");
-    let run_err = run_problem(&gpu, 1.0e-13, d_gpu.path())
-        .expect_err("run_problem forced GPU FEM ExternalCircuit must fail closed");
+    let run_err = run_problem(&gpu_fp32, 1.0e-13, d_gpu.path())
+        .expect_err("run_problem forced GPU FEM FP32 ExternalCircuit must fail closed");
     assert!(
         run_err
             .message
-            .contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)
-            || run_err
-                .message
-                .contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE),
+            .contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN),
         "unexpected forced-GPU error: {}",
         run_err.message
     );

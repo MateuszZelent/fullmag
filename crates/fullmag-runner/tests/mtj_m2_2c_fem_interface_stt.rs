@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fullmag_ir::*;
 use fullmag_plan::mtj::{
     ERR_MTJ_BARRIER_BREAKDOWN_EXCEEDED, ERR_MTJ_BROKEN_H1_UNIMPLEMENTED,
-    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN, ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE,
+    ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN,
 };
 use fullmag_plan::plan;
 use fullmag_runner::{is_native_fem_cpu_available, run_problem, RunResult, RunStatus};
@@ -1210,19 +1210,29 @@ fn mtj_m2_2c_gate3_rk45_refresh_modes_and_breakdown_policies() {
 fn mtj_m2_2c_gate4_fem_gpu_strict_fail_closed() {
     let mut ir = build_two_layer_problem(&StackConfig::default(), true);
     ir.validation_profile.execution_mode = ExecutionMode::Strict;
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
         serde_json::json!({"device": "cuda", "device_index": 0}),
     );
 
-    let err = plan(&ir).expect_err("FEM GPU broken_h1_robin must fail closed in M2.2c");
-    assert!(
-        err.reasons
-            .iter()
-            .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-        "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
-        err.reasons
+    let planned = plan(&ir).expect("FEM GPU FP64 broken_h1_robin must plan in M2.2e");
+    let BackendPlanIR::Fem(fem_plan) = planned.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert_eq!(
+        fem_plan
+            .mtj_interfaces
+            .expect("mtj_interfaces")
+            .tunnel_transport
+            .expect("tunnel_transport")
+            .engine,
+        "fem_charge_tunnel_robin_cudss_cuda_v1"
     );
+
+    let mut fp32 = ir;
+    fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let err = plan(&fp32).expect_err("FEM GPU FP32 broken_h1_robin must fail closed");
     assert!(
         err.reasons
             .iter()
@@ -1232,15 +1242,12 @@ fn mtj_m2_2c_gate4_fem_gpu_strict_fail_closed() {
     );
 
     let dir = TempDirGuard::new("gate4-gpu-fail");
-    let run_err = run_problem(&ir, 1.0e-13, dir.path())
-        .expect_err("run_problem on FEM GPU must fail closed without CPU fallback");
+    let run_err = run_problem(&fp32, 1.0e-13, dir.path())
+        .expect_err("run_problem on FEM GPU FP32 must fail closed without CPU fallback");
     assert!(
         run_err
             .message
-            .contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)
-            && run_err
-                .message
-                .contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN),
+            .contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN),
         "unexpected run_problem error: {}",
         run_err.message
     );

@@ -3100,9 +3100,6 @@ fn validate_and_check_mixed_v3_runtime_scope(
                 fullmag_ir::StudyIR::IvSweep { .. }
                 | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
                 | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
-                    if requested_device == "gpu" {
-                        failed_predicates.push("mtj_sweep_gpu_not_supported_for_mixed_v3");
-                    }
                     if !fem
                         .mtj_interfaces
                         .as_ref()

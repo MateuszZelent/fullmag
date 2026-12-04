@@ -119,6 +119,13 @@ inline bool gpu_tunnel_transport_configure_circuit(
 
 inline void gpu_tunnel_transport_clear_circuit_and_oersted(Context &) noexcept {}
 
+inline bool gpu_tunnel_transport_invalidate_solution(
+    Context &,
+    std::string &)
+{
+    return true;
+}
+
 inline bool gpu_tunnel_transport_evaluate_stage(
     Context &,
     const FemGpuComponentField &,
@@ -242,6 +249,10 @@ bool gpu_tunnel_transport_configure_circuit(
 
 void gpu_tunnel_transport_clear_circuit_and_oersted(Context &ctx) noexcept;
 
+bool gpu_tunnel_transport_invalidate_solution(
+    Context &ctx,
+    std::string &error);
+
 bool gpu_tunnel_transport_evaluate_stage(
     Context &ctx,
     const FemGpuComponentField &m,
@@ -305,6 +316,7 @@ std::shared_ptr<GpuInterfaceSttState> gpu_tunnel_transport_interface_stt_state(
 
 using transport::gpu_tunnel_transport_available;
 using transport::gpu_tunnel_transport_ready;
+using transport::gpu_tunnel_transport_invalidate_solution;
 using transport::gpu_tunnel_transport_evaluate_stage;
 using transport::gpu_tunnel_transport_accumulate_oersted_heff;
 using transport::gpu_tunnel_transport_check_step_abort;

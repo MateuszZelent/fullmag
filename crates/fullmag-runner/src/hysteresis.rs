@@ -2146,7 +2146,20 @@ fn merge_hysteresis_execution_provenance(
     let previous_module_ids = std::mem::take(&mut accumulated.executed_physics_module_ids);
     let previous_kinds = std::mem::take(&mut accumulated.executed_physics_kinds);
     let previous_transport = std::mem::take(&mut accumulated.transport_modules);
+    let previous_gpu_receipt = accumulated.fem_gpu_execution_receipt.take();
+    let previous_gpu_selection = accumulated.gpu_selection.take();
+    let previous_fem_poisson_demag = accumulated.fem_poisson_demag.take();
     *accumulated = next.clone();
+
+    if accumulated.fem_gpu_execution_receipt.is_none() {
+        accumulated.fem_gpu_execution_receipt = previous_gpu_receipt;
+    }
+    if accumulated.gpu_selection.is_none() {
+        accumulated.gpu_selection = previous_gpu_selection;
+    }
+    if accumulated.fem_poisson_demag.is_none() {
+        accumulated.fem_poisson_demag = previous_fem_poisson_demag;
+    }
 
     accumulated
         .executed_physics_module_ids

@@ -5462,14 +5462,15 @@ pub(crate) fn plan_fem(
                 )
             );
             let has_ties = !cert_v3.scalar_potential_tie_pairs.is_empty();
-            if runtime_requests_cuda(problem)
+            if problem.backend_policy.execution_precision
+                != fullmag_ir::ExecutionPrecision::Double
                 || !is_airbox
                 || !has_ties
                 || !mesh.periodic_node_pairs.is_empty()
             {
                 return Err(PlanError {
                     reasons: vec![
-                        "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface demag requires FEM CPU FP64 Airbox (PoissonRobin/PoissonDirichlet) with non-empty scalar_potential_tie_pairs and non-periodic mesh; fallback=none"
+                        "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface demag requires FEM FP64 Airbox (PoissonRobin/PoissonDirichlet) with non-empty scalar_potential_tie_pairs and non-periodic mesh; fallback=none"
                             .to_string(),
                     ],
                 });

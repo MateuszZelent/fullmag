@@ -171,11 +171,14 @@ pub struct SpinDiodeSweepPoint {
 // ── Unified Persistent Multilayer MTJ Session (shared with hysteresis.rs) ────────
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-pub(crate) struct PersistentFemCpuMtjSession {
+pub(crate) struct PersistentFemMtjSession {
     backend: crate::native_fem::NativeFemBackend,
+    engine: dispatch::FemEngine,
+    strict_gpu: bool,
     plan: FemPlanIR,
     current_time_s: f64,
     step_count: u64,
+    stage_steps_since_reconfigure: u64,
     oersted_enabled: bool,
     oersted_lead_closure: MtjOerstedLeadClosureIR,
     field_line_h_basis_xyz: Option<Vec<f64>>,
@@ -186,11 +189,14 @@ pub(crate) struct PersistentFemCpuMtjSession {
     body_node_weights: BTreeMap<String, Vec<(usize, f64)>>,
     node_count: usize,
     device_info: crate::native_fem::DeviceInfo,
+    bound_gpu: Option<crate::solver_runtime::selection::BoundProblemGpu>,
+    fem_crossover_decision: Option<crate::types::FemCrossoverDecision>,
+    resolution_fallback: Option<ResolvedFallback>,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-impl PersistentFemCpuMtjSession {
-    fn problem_requests_cuda(problem: &ProblemIR) -> bool {
+impl PersistentFemMtjSession {
+    fn problem_requests_gpu(problem: &ProblemIR) -> bool {
         problem
             .problem_meta
             .runtime_metadata
@@ -210,14 +216,6 @@ impl PersistentFemCpuMtjSession {
         damping_override: Option<f64>,
         override_warn_and_record: bool,
     ) -> Result<Self, RunError> {
-        if crate::native_fem::plan_requests_gpu_mfem_device(fem_plan)
-            || Self::problem_requests_cuda(problem)
-        {
-            return Err(RunError {
-                message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ sweeps/hysteresis require Milestone 2.2e (no silent CPU fallback)".to_string(),
-            });
-        }
-
         let mut session_plan = fem_plan.clone();
         if !matches!(
             session_plan.integrator,
@@ -260,6 +258,79 @@ impl PersistentFemCpuMtjSession {
                 }
             }
         }
+
+        let resolution = dispatch::resolve_fem_engine_for_plan_with_trail(problem, &session_plan, false)?;
+        let forced_gpu = crate::native_fem::plan_requests_gpu_mfem_device(fem_plan)
+            || Self::problem_requests_gpu(problem);
+        if forced_gpu && resolution.engine != dispatch::FemEngine::NativeGpu {
+            return Err(RunError {
+                message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ sweeps/hysteresis cannot fall back to CPU".to_string(),
+            });
+        }
+
+        let strict_gpu = problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict;
+        let (backend, bound_gpu) = match resolution.engine {
+            dispatch::FemEngine::CpuNative => {
+                session_plan = crate::native_fem::fem_plan_for_engine_session(
+                    dispatch::FemEngine::CpuNative,
+                    &session_plan,
+                )?;
+                let backend =
+                    crate::native_fem::NativeFemBackend::create_cpu_with_initial_effective_field(
+                        &session_plan,
+                        true,
+                    )?;
+                (backend, None)
+            }
+            dispatch::FemEngine::NativeGpu => {
+                #[cfg(not(feature = "fem-gpu"))]
+                {
+                    return Err(RunError {
+                        message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ sweeps/hysteresis require fullmag-runner built with 'fem-gpu'".to_string(),
+                    });
+                }
+                #[cfg(feature = "fem-gpu")]
+                {
+                    let bound_gpu = crate::solver_runtime::selection::resolve_and_bind_problem_gpu(
+                        problem, "fem", None,
+                    )?;
+                    session_plan = crate::native_fem::fem_plan_for_engine_session(
+                        dispatch::FemEngine::NativeGpu,
+                        &session_plan,
+                    )?;
+                    if strict_gpu
+                        && crate::native_fem::fem_execution_mode_label(&session_plan)
+                            != "all_in_gpu_legacy_sparse"
+                    {
+                        return Err(RunError {
+                            message: "strict native FEM GPU MTJ sweep preflight rejected non-device-resident execution mode".to_string(),
+                        });
+                    }
+                    let mut backend =
+                        crate::native_fem::NativeFemBackend::create_with_initial_effective_field(
+                            &session_plan,
+                            true,
+                        )?;
+                    backend.set_gpu_execution_request(strict_gpu)?;
+                    if strict_gpu {
+                        let rk_info = backend.gpu_rk_plan_info()?;
+                        if !dispatch::native_fem_gpu_rk_plan_is_device_resident_for_plan(
+                            &session_plan,
+                            &rk_info,
+                        ) {
+                            return Err(RunError {
+                                message: format!(
+                                    "strict native FEM GPU MTJ sweep preflight rejected non-device-resident RK plan: {}",
+                                    rk_info.reason
+                                ),
+                            });
+                        }
+                        backend.validate_strict_gpu_rk_plan()?;
+                    }
+                    (backend, bound_gpu)
+                }
+            }
+        };
 
         let transport = session_plan
             .mtj_interfaces
@@ -320,19 +391,17 @@ impl PersistentFemCpuMtjSession {
             .filter_map(|&nid| session_plan.mesh.nodes.get(nid).copied())
             .collect();
 
-        let backend =
-            crate::native_fem::NativeFemBackend::create_cpu_with_initial_effective_field(
-                &session_plan,
-                true,
-            )?;
         let device_info = backend.device_info()?;
         let node_count = session_plan.mesh.nodes.len();
         let current_time_s = session_plan.time_stage.start_time_s;
         Ok(Self {
             backend,
+            engine: resolution.engine,
+            strict_gpu,
             plan: session_plan,
             current_time_s,
             step_count: 0,
+            stage_steps_since_reconfigure: 0,
             oersted_enabled,
             oersted_lead_closure,
             field_line_h_basis_xyz,
@@ -343,6 +412,9 @@ impl PersistentFemCpuMtjSession {
             body_node_weights,
             node_count,
             device_info,
+            bound_gpu,
+            fem_crossover_decision: resolution.fem_crossover_decision,
+            resolution_fallback: resolution.fallback,
         })
     }
 
@@ -370,6 +442,7 @@ impl PersistentFemCpuMtjSession {
             self.plan.time_stage.start_time_s = self.current_time_s;
             self.plan.time_stage.waveform_origin_time_s = Some(self.current_time_s.min(0.0));
             self.backend.reconfigure_hysteresis_stage(&self.plan)?;
+            self.stage_steps_since_reconfigure = 0;
         }
         self.backend.reconfigure_mtj_circuit_for_sweep(
             circ,
@@ -385,6 +458,7 @@ impl PersistentFemCpuMtjSession {
     fn step(&mut self, dt_s: f64, include_vortex: bool) -> Result<StepStats, RunError> {
         let mut stats = self.backend.step(dt_s)?;
         self.step_count += 1;
+        self.stage_steps_since_reconfigure += 1;
         self.current_time_s = stats.time;
         stats.step = self.step_count;
         if include_vortex {
@@ -461,9 +535,19 @@ impl PersistentFemCpuMtjSession {
         self.backend.upload_magnetization(flat_m)
     }
 
-    fn provenance(&self) -> ExecutionProvenance {
-        ExecutionProvenance {
-            execution_engine: crate::native_fem::cpu_execution_engine_name(&self.plan).to_string(),
+    fn provenance(&self) -> Result<ExecutionProvenance, RunError> {
+        let execution_engine = match self.engine {
+            dispatch::FemEngine::CpuNative => {
+                crate::native_fem::cpu_execution_engine_name(&self.plan).to_string()
+            }
+            dispatch::FemEngine::NativeGpu => {
+                fullmag_engine::fem::FemBackendId::GpuNative
+                    .provenance_name()
+                    .to_string()
+            }
+        };
+        let mut prov = ExecutionProvenance {
+            execution_engine,
             precision: "double".to_string(),
             demag_operator_kind: if self.plan.enable_demag {
                 self.plan
@@ -479,8 +563,64 @@ impl PersistentFemCpuMtjSession {
             cuda_runtime_version: Some(self.device_info.runtime_version),
             requested_integrator: self.plan.integrator.map(|i| format!("{i:?}")),
             resolved_integrator: self.plan.integrator.map(|i| format!("{i:?}")),
+            mfem_device: self.plan.mfem_device_string.clone(),
+            fem_poisson_demag: dispatch::fem_poisson_demag_provenance(&self.plan, None),
+            resolved_fallback: self.resolution_fallback.clone(),
+            fem_crossover_decision: self.fem_crossover_decision.clone(),
+            gpu_selection: self.bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
             ..Default::default()
+        };
+        let gpu_state_info = self.backend.gpu_state_info()?;
+        let gpu_rk_plan_info = self.backend.gpu_rk_plan_info()?;
+        dispatch::apply_native_fem_runtime_contract(
+            &mut prov,
+            &self.plan,
+            None,
+            Some(&gpu_state_info),
+            Some(&gpu_rk_plan_info),
+        );
+        let gpu_demag_provenance = self.backend.gpu_demag_linear_solver_provenance()?;
+        dispatch::apply_native_fem_gpu_demag_linear_solver_provenance(
+            &mut prov,
+            Some(gpu_demag_provenance.requested_strategy),
+            gpu_demag_provenance.resolved_linear_solver,
+            gpu_demag_provenance.fallback_reason,
+        );
+        if self.engine == dispatch::FemEngine::NativeGpu {
+            if self.strict_gpu {
+                let build_info = crate::native_fem::strict_gpu_runtime_build_info()?;
+                prov.mfem_version = Some(build_info.mfem_version);
+                prov.hypre_version = Some(build_info.hypre_version);
+            }
+            let receipt_request = if self.strict_gpu {
+                "strict_device"
+            } else if crate::native_fem::fem_execution_mode_label(&self.plan)
+                == "hybrid_legacy_sparse"
+            {
+                "hybrid"
+            } else {
+                "gpu"
+            };
+            let native_receipt = self.backend.gpu_execution_receipt()?;
+            let cuda_wait_mode = self.backend.cuda_wait_mode_provenance()?;
+            let mut receipt = native_receipt.into_provenance(receipt_request);
+            receipt.cuda_wait_mode = Some(cuda_wait_mode);
+            if self.strict_gpu
+                && (receipt.accepted_step_count > 0 || self.stage_steps_since_reconfigure > 0)
+            {
+                crate::fem::execution_receipt::validate_strict_fem_gpu_execution_receipt(
+                    &receipt,
+                )
+                .map_err(|err| RunError {
+                    message: format!(
+                        "strict native FEM GPU MTJ sweep receipt rejected: {}",
+                        err.token()
+                    ),
+                })?;
+            }
+            prov.fem_gpu_execution_receipt = Some(receipt);
         }
+        Ok(prov)
     }
 }
 
@@ -582,7 +722,9 @@ pub(crate) enum MtjPersistentBackend {
     #[cfg(feature = "cuda")]
     Cuda(crate::fdm::gpu::cuda::multilayer::PersistentCudaMultilayerMtjSession),
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    FemCpu(Box<PersistentFemCpuMtjSession>),
+    FemCpu(Box<PersistentFemMtjSession>),
+    #[cfg(feature = "fem-gpu")]
+    FemGpu(Box<PersistentFemMtjSession>),
 }
 
 pub(crate) struct MtjSweepSession {
@@ -687,22 +829,34 @@ impl MtjSweepSession {
         damping_override: Option<f64>,
         override_warn_and_record: bool,
     ) -> Result<Self, RunError> {
-        let fem = PersistentFemCpuMtjSession::create(
+        let fem = PersistentFemMtjSession::create(
             problem,
             fem_plan,
             pure_damping_relax,
             damping_override,
             override_warn_and_record,
         )?;
-        let integrator = fem.plan.integrator.unwrap_or(IntegratorChoice::Heun);
+        let integrator = fem.plan.integrator.unwrap_or(IntegratorChoice::Rk4);
+        let fallback = fem.resolution_fallback.clone();
         let tracker = ResolvedVortexTrackerParams {
             target_layer_index: 0,
             config: Default::default(),
         };
+        let backend = match fem.engine {
+            dispatch::FemEngine::CpuNative => MtjPersistentBackend::FemCpu(Box::new(fem)),
+            #[cfg(feature = "fem-gpu")]
+            dispatch::FemEngine::NativeGpu => MtjPersistentBackend::FemGpu(Box::new(fem)),
+            #[cfg(not(feature = "fem-gpu"))]
+            dispatch::FemEngine::NativeGpu => {
+                return Err(RunError {
+                    message: "mtj_forced_gpu_fallback_forbidden: FEM GPU MTJ sweeps/hysteresis require fullmag-runner built with 'fem-gpu'".to_string(),
+                });
+            }
+        };
         Ok(Self {
-            backend: MtjPersistentBackend::FemCpu(Box::new(fem)),
+            backend,
             integrator,
-            fallback: None,
+            fallback,
             tracker,
         })
     }
@@ -716,7 +870,7 @@ impl MtjSweepSession {
         _override_warn_and_record: bool,
     ) -> Result<Self, RunError> {
         Err(RunError {
-            message: "FEM CPU MTJ sweep/hysteresis requires fullmag-runner built with 'fem-native'".to_string(),
+            message: "FEM MTJ sweep/hysteresis requires fullmag-runner built with 'fem-native' or 'fem-gpu'".to_string(),
         })
     }
 
@@ -731,6 +885,8 @@ impl MtjSweepSession {
             }
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.node_count,
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.node_count,
         }
     }
 
@@ -741,6 +897,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.current_time(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.current_time(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.current_time(),
         }
     }
 
@@ -752,6 +910,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.step_count(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.step_count(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.step_count(),
         }
     }
 
@@ -785,6 +945,13 @@ impl MtjSweepSession {
             }
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => (
+                fem.fl_object_id.clone(),
+                None,
+                None,
+                Some(fem.fl_node_positions.clone()),
+            ),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => (
                 fem.fl_object_id.clone(),
                 None,
                 None,
@@ -834,6 +1001,16 @@ impl MtjSweepSession {
                 lockin_window_end_s,
                 v_dc_baseline_v,
             ),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.reconfigure_circuit(
+                circ,
+                external_field_am,
+                reset_lockin,
+                reset_reactive_state,
+                lockin_window_start_s,
+                lockin_window_end_s,
+                v_dc_baseline_v,
+            ),
         }
     }
 
@@ -844,6 +1021,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.step(dt_s, include_vortex),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.step(dt_s, include_vortex),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.step(dt_s, include_vortex),
         }
     }
 
@@ -857,6 +1036,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.snapshot_observables(include_vortex),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.snapshot_observables(include_vortex),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.snapshot_observables(include_vortex),
         }
     }
 
@@ -867,6 +1048,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.per_layer_m_avg(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.per_layer_m_avg(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.per_layer_m_avg(),
         }
     }
 
@@ -898,6 +1081,8 @@ impl MtjSweepSession {
             }
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.electrical_summary_detail(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.electrical_summary_detail(),
         }
     }
 
@@ -909,6 +1094,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.copy_layer_m_for_snapshot(layer_index),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.copy_fl_magnetization(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.copy_fl_magnetization(),
         }
     }
 
@@ -919,6 +1106,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.copy_final_m(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.copy_final_m(),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.copy_final_m(),
         }
     }
 
@@ -929,6 +1118,8 @@ impl MtjSweepSession {
             MtjPersistentBackend::Cuda(cuda) => cuda.upload_flat_magnetization(flat_m),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             MtjPersistentBackend::FemCpu(fem) => fem.upload_flat_magnetization(flat_m),
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.upload_flat_magnetization(flat_m),
         }
     }
 
@@ -938,7 +1129,9 @@ impl MtjSweepSession {
             #[cfg(feature = "cuda")]
             MtjPersistentBackend::Cuda(cuda) => cuda.provenance()?,
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-            MtjPersistentBackend::FemCpu(fem) => fem.provenance(),
+            MtjPersistentBackend::FemCpu(fem) => fem.provenance()?,
+            #[cfg(feature = "fem-gpu")]
+            MtjPersistentBackend::FemGpu(fem) => fem.provenance()?,
         };
         if let Some(ref fb) = self.fallback {
             prov.resolved_fallback = Some(fb.clone());
@@ -1064,7 +1257,7 @@ pub fn run_planned_mtj_sweep(
         _ => {
             return Err(RunError {
                 message: format!(
-                    "MTJ sweep study '{}' requires an accepted FdmMultilayer FP64 or FEM CPU FP64 MTJ execution plan",
+                    "MTJ sweep study '{}' requires an accepted FdmMultilayer FP64 or FEM FP64 MTJ execution plan",
                     match &problem.study {
                         StudyIR::IvSweep { .. } => "iv_sweep",
                         StudyIR::BiasCurrentSweep { .. } => "bias_current_sweep",

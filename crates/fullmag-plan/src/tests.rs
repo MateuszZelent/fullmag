@@ -22367,21 +22367,59 @@ mod mtj_m21_audit_plan_tests {
             assert!(matches!(ok.backend_plan, BackendPlanIR::Fem(_)));
         }
 
-        // 2. Forced GPU must fail closed without CPU fallback.
-        let mut gpu = make_split_airbox(fullmag_ir::RequestedFemDemagIR::PoissonRobin);
-        gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
-        gpu.problem_meta.runtime_metadata.insert(
+        // 2. Forced GPU FP64 Airbox (PoissonRobin / PoissonDirichlet) with non-empty tie_pairs succeeds,
+        // while forced GPU FP32 and forced GPU FredkinKoehler fail closed without CPU fallback.
+        for demag in [
+            fullmag_ir::RequestedFemDemagIR::PoissonRobin,
+            fullmag_ir::RequestedFemDemagIR::PoissonDirichlet,
+        ] {
+            let mut gpu = make_split_airbox(demag);
+            gpu.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+            gpu.problem_meta.runtime_metadata.insert(
+                "runtime_selection".to_string(),
+                serde_json::json!({"device": "cuda"}),
+            );
+            let ok = plan(&gpu)
+                .expect("touching_split_interface with FEM GPU FP64 Airbox and tie_pairs must plan");
+            assert!(matches!(ok.backend_plan, BackendPlanIR::Fem(_)));
+        }
+
+        let mut gpu_fp32 = make_split_airbox(fullmag_ir::RequestedFemDemagIR::PoissonRobin);
+        gpu_fp32.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+        gpu_fp32.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+        gpu_fp32.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
             serde_json::json!({"device": "cuda"}),
         );
-        let gpu_err = plan(&gpu).expect_err("touching_split_interface on forced GPU must fail closed");
+        let gpu_fp32_err =
+            plan(&gpu_fp32).expect_err("touching_split_interface on forced GPU FP32 must fail closed");
         assert!(
-            gpu_err
+            gpu_fp32_err
                 .reasons
                 .iter()
-                .any(|r| r.contains("fem_mtj_touching_split_interface_demag_unsupported")),
-            "unexpected GPU reasons: {:?}",
-            gpu_err.reasons
+                .any(|r| r.contains("fem_mtj_touching_split_interface_demag_unsupported")
+                    || r.contains("mtj_forced_gpu_fallback_forbidden")
+                    || r.contains("single")
+                    || r.contains("fem_gpu")),
+            "unexpected GPU FP32 reasons: {:?}",
+            gpu_fp32_err.reasons
+        );
+
+        let mut gpu_fk = make_split_airbox(fullmag_ir::RequestedFemDemagIR::FredkinKoehler);
+        gpu_fk.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+        gpu_fk.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let gpu_fk_err =
+            plan(&gpu_fk).expect_err("touching_split_interface forced GPU FredkinKoehler must fail closed");
+        assert!(
+            gpu_fk_err.reasons.iter().any(|r| {
+                r.contains("fem_mtj_touching_split_interface_demag_unsupported")
+                    || r.contains("fem_mixed_p1_v3_scope_rejected")
+            }),
+            "unexpected GPU FK reasons: {:?}",
+            gpu_fk_err.reasons
         );
 
         // 3. FredkinKoehler with touching_split_interface must fail closed.
