@@ -1101,6 +1101,7 @@ pub(crate) fn inspect_portable_stl_refs(
         {
             return Err("portable STL reference does not match the scene geometry".into());
         }
+        fullmag_authoring::imported_stl_parameters(&geometry["geometry_params"])?;
         if paths_by_asset_id
             .insert(reference.asset_id.clone(), reference.archive_path.clone())
             .is_some_and(|prior| prior != reference.archive_path)
@@ -1569,6 +1570,8 @@ mod tests {
         assert_eq!(shared.len(), 1);
         let error = inspect_portable_stl_refs(&json!({"objects": [first, second]})).unwrap_err();
         assert!(error.contains("conflicting archive paths"));
+        let invalid = json!({"objects": [{"geometry": geometry("project/assets/source.bin")}]});
+        assert!(inspect_portable_stl_refs(&invalid).unwrap_err().contains("local .stl"));
     }
 
     #[test]
