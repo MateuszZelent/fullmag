@@ -36,10 +36,17 @@ impl ArchiveFileSnapshot {
         if self.byte_count > MAX_CONTROL_DOCUMENT_BYTES {
             bail!("structural export document `{relative}` exceeds metadata budget");
         }
+        self.read_bounded(root, relative, MAX_CONTROL_DOCUMENT_BYTES)
+    }
+
+    fn read_bounded(&self, root: &Path, relative: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        if self.byte_count > max_bytes {
+            bail!("archive document `{relative}` exceeds its {max_bytes}-byte limit");
+        }
         let path = crate::repository_path::checked_path(root, relative)?;
         let mut data = Vec::new();
         File::open(&path)?
-            .take(MAX_CONTROL_DOCUMENT_BYTES + 1)
+            .take(max_bytes + 1)
             .read_to_end(&mut data)?;
         if data.len() as u64 != self.byte_count
             || crate::cas::hex_sha256(&data) != self.content_sha256
@@ -103,34 +110,34 @@ impl<'a> ArchiveDocuments<'a> {
     /// The caller's explicit typed role determines whether bytes are parsed.
     /// Filename extensions do not activate a structural JSON interpretation.
     pub fn read(&self, path: &str) -> Result<Option<Cow<'a, [u8]>>> {
-        match self {
-            Self::Memory(documents) => Ok(documents
-                .get(path)
-                .map(|data| Cow::Borrowed(data.as_slice()))),
-            Self::Files { snapshots, root } => snapshots
-                .get(path)
-                .map(|snapshot| {
-                    snapshot
-                        .read_control(root, path)
-                        .map(Cow::Owned)
-                        .with_context(|| format!("reading planned export document `{path}`"))
-                })
-                .transpose(),
-            Self::FilesWithInline { snapshots, root, inline } => {
-                if let Some(data) = inline.get(path) {
-                    return Ok(Some(Cow::Borrowed(data)));
-                }
-                snapshots
-                    .get(path)
-                    .map(|snapshot| {
-                        snapshot
-                            .read_control(root, path)
-                            .map(Cow::Owned)
-                            .with_context(|| format!("reading planned export document `{path}`"))
-                    })
-                    .transpose()
+        self.read_with_limit(path, None)
+    }
+
+    pub fn read_with_limit(&self, path: &str, max_bytes: Option<u64>) -> Result<Option<Cow<'a, [u8]>>> {
+        let read_file = |snapshots: &HashMap<String, ArchiveFileSnapshot>, root: &Path| {
+            snapshots.get(path).map(|snapshot| {
+                let bytes = match max_bytes {
+                    Some(limit) => snapshot.read_bounded(root, path, limit),
+                    None => snapshot.read_control(root, path),
+                };
+                bytes.map(Cow::Owned)
+                    .with_context(|| format!("reading planned archive document `{path}`"))
+            }).transpose()
+        };
+        let data = match self {
+            Self::Memory(documents) => documents.get(path).map(|data| Cow::Borrowed(data.as_slice())),
+            Self::Files { snapshots, root } => read_file(snapshots, root)?,
+            Self::FilesWithInline { snapshots, root, inline } => match inline.get(path) {
+                Some(&data) => Some(Cow::Borrowed(data)),
+                None => read_file(snapshots, root)?,
+            },
+        };
+        if let (Some(limit), Some(data)) = (max_bytes, &data) {
+            if data.len() as u64 > limit {
+                bail!("archive document `{path}` exceeds its {limit}-byte limit");
             }
         }
+        Ok(data)
     }
 }
 

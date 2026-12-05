@@ -2894,7 +2894,11 @@ async fn collect_project_documents(
                 &snapshot.session.script_path,
                 workspace,
             );
-            let roots = [state.repo_root.clone(), workspace.clone(), PathBuf::from("/user-data")];
+            let roots = [
+                state.repo_root.clone(),
+                workspace.clone(),
+                PathBuf::from("/user-data"),
+            ];
             for asset in crate::imported_geometry_sources::capture_and_bundle_stl_sources(
                 scene, &base, &roots,
             )? {
@@ -2905,22 +2909,38 @@ async fn collect_project_documents(
 
     let serialize_error = |error| ApiError::internal(format!("serializing project: {error}"));
     if let Some(scene) = &persisted.scene_document {
-        docs.insert("scene_document.json".into(), serde_json::to_vec_pretty(scene).map_err(serialize_error)?);
+        docs.insert(
+            "scene_document.json".into(),
+            serde_json::to_vec_pretty(scene).map_err(serialize_error)?,
+        );
     }
     if let Some(builder) = &persisted.builder_adapter {
-        docs.insert("script_builder.json".into(), serde_json::to_vec_pretty(builder).map_err(serialize_error)?);
+        docs.insert(
+            "script_builder.json".into(),
+            serde_json::to_vec_pretty(builder).map_err(serialize_error)?,
+        );
     }
-    let ui_state = ui_state.map(serde_json::to_vec_pretty).transpose().map_err(serialize_error)?;
-    docs.insert("ui_state.json".into(), ui_state.unwrap_or_else(|| b"{}".to_vec()));
+    let ui_state = ui_state
+        .map(serde_json::to_vec_pretty)
+        .transpose()
+        .map_err(serialize_error)?;
+    docs.insert(
+        "ui_state.json".into(),
+        ui_state.unwrap_or_else(|| b"{}".to_vec()),
+    );
 
     let presentation = state.current_display_presentation.read().await;
     persisted.display_presentation_schema_version = Some(DISPLAY_PRESENTATION_SCHEMA_VERSION);
-    persisted.display_presentation = persisted_display_presentation(&presentation).map_err(serialize_error)?;
+    persisted.display_presentation =
+        persisted_display_presentation(&presentation).map_err(serialize_error)?;
     drop(presentation);
     persisted.workspace_selection = state.current_workspace_selection.read().await.clone();
     persisted.workspace_ribbon = state.current_workspace_ribbon.read().await.clone();
     persisted.workspace_layout = state.current_workspace_layout.read().await.clone();
-    docs.insert("current_live_snapshot.json".into(), serde_json::to_vec_pretty(&persisted).map_err(serialize_error)?);
+    docs.insert(
+        "current_live_snapshot.json".into(),
+        serde_json::to_vec_pretty(&persisted).map_err(serialize_error)?,
+    );
     docs.insert("main.py".into(), script);
     Ok(docs)
 }

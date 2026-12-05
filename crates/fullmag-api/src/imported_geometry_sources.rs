@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = fullmag_authoring::MAX_STL_FILE_BYTES as u64;
 const IMPORTED_STL_ASSET_PREFIX: &str = "project/assets/imported-geometry/";
 
 pub(crate) fn script_asset_root(script_path: &str, workspace_root: &Path) -> PathBuf {

@@ -763,9 +763,9 @@ impl StoreWalker {
         let references = crate::typed_documents::inspect_portable_stl_refs(&scene)
             .map_err(anyhow::Error::msg)?;
         self.walk_arbitrary_files(directory, "project/assets")?;
-        for (relative, digest) in &references {
+        for (relative, input) in &references {
             let source = crate::repository_path::checked_path(&self.root, relative)?;
-            crate::cas::verified_file_length(&source, digest)
+            crate::cas::verified_file_length(&source, &input.content_sha256)
                 .with_context(|| format!("validating portable STL source `{relative}`"))?;
         }
         if self.report.file_refs.iter().any(|path| {
@@ -3526,7 +3526,10 @@ impl<'a> ArchiveWalker<'a> {
         Ok(())
     }
 
-    fn walk_archive_stl_inputs(&mut self, references: &BTreeMap<String, String>) -> Result<()> {
+    fn walk_archive_stl_inputs(
+        &mut self,
+        references: &BTreeMap<String, crate::typed_documents::PortableStlInput>,
+    ) -> Result<()> {
         if !references.is_empty() {
             let project_scene = self.documents.read("project/scene_document.json")?
                 .context("portable STL inputs require the project scene document")?;
@@ -3537,13 +3540,20 @@ impl<'a> ArchiveWalker<'a> {
                 bail!("portable STL references differ between the project scene and live snapshot");
             }
         }
-        for (relative, digest) in references {
+        for (relative, input) in references {
             validate_file_ref(relative)?;
             let payload = self.documents.identity(relative)
                 .with_context(|| format!("portable STL source `{relative}` is missing"))?;
-            if payload.content_sha256 != *digest {
+            if payload.content_sha256 != input.content_sha256 {
                 bail!("portable STL source `{relative}` does not match its pinned SHA-256");
             }
+            let data = self.documents.read_with_limit(
+                relative,
+                Some(fullmag_authoring::MAX_STL_FILE_BYTES as u64),
+            )?.context("portable STL source disappeared during validation")?;
+            fullmag_authoring::parse_stl_surface(&data)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("invalid portable STL source `{relative}`"))?;
             self.report.file_refs.insert(relative.clone());
         }
         for name in self.documents.keys().filter(|name| name.starts_with("project/assets/")) {
