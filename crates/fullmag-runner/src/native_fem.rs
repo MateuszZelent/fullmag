@@ -9646,7 +9646,7 @@ impl PersistentNativeFemSession {
         let fem_mesh_generation_id = stage_context.generation_id();
         let native_relaxation_step =
             crate::fem::relax::algorithm::native_step_control(runtime_plan.relaxation.as_ref());
-        let time_events = crate::time_events::build_native_fem_stage_event_schedule(
+        let mut time_events = crate::time_events::build_native_fem_stage_event_schedule(
             &runtime_plan.field_drives,
             &runtime_plan.solved_antenna_drive_bases,
             &runtime_plan.time_stage,
@@ -9654,6 +9654,10 @@ impl PersistentNativeFemSession {
             &[],
             native_relaxation_step.is_none(),
         );
+        let mut thermal_spectrum = crate::spin_wave_sampling::ThermalSpectrumCapture::prepare(
+            artifact_writer.as_ref().and_then(|writer| writer.thermal_spectrum_request.as_ref()),
+            &runtime_plan, engine, until_seconds, &mut time_events,
+        )?;
         let mut field_schedules = Vec::new();
         let needs_initial_snapshot = live
             .as_ref()
@@ -10040,6 +10044,7 @@ impl PersistentNativeFemSession {
                 &mut energy_plateau,
                 &mut field_schedules,
                 last_preview_revision,
+                thermal_spectrum.as_mut(),
             )?;
             latest_stats = outcome.latest_stats;
             terminal_stats = None;
@@ -10049,7 +10054,7 @@ impl PersistentNativeFemSession {
             preview_handoff = outcome.preview_handoff;
         }
 
-        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
+        let mut executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
             &mut backend,
             engine,
             &runtime_plan,
@@ -10078,6 +10083,9 @@ impl PersistentNativeFemSession {
                 }),
             },
         )?;
+        if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
+            executed.auxiliary_artifacts.push(capture.artifact()?);
+        }
         self.resident_magnetization = Some(executed.result.final_magnetization.clone());
         self.key = Some(key);
         self.backend = Some(backend);

@@ -257,19 +257,33 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         }
     };
 
-    let requests_finite_k = problem
+    let spin_wave_request = problem
         .problem_meta
         .runtime_metadata
-        .get("spin_wave_response")
+        .get("spin_wave_response");
+    let requests_finite_k = spin_wave_request
         .and_then(|request| request.get("analysis"))
         .and_then(|analysis| analysis.as_str())
         == Some("finite_k");
+    let thermal_finite_k = requests_finite_k && spin_wave_request
+        .is_some_and(|request| request.get("thermal_sample_period_s").is_some());
     if requests_finite_k && resolved_backend != BackendTarget::Fem {
         errors.push(
             "spin_wave_response.finite_k_requires_fem_backend; fallback=none".to_string(),
         );
     }
-    if requests_finite_k {
+    if thermal_finite_k {
+        if util::runtime_requests_cuda(problem) {
+            errors.push("spin_wave_response.thermal_finite_k_requires_fem_cpu; fallback=none".into());
+        }
+        if has_active_finite_k_source(problem) || problem.field_drives.iter().any(|drive| {
+            drive.enabled && drive.amplitude_b_t > 0.0
+                && util::drive_activation_is_active(&drive.activation, problem)
+                && !matches!(drive.waveform, fullmag_ir::TimeDependenceIR::Constant)
+        }) {
+            errors.push("spin_wave_response.thermal_finite_k_rejects_active_drives".into());
+        }
+    } else if requests_finite_k {
         if !has_active_finite_k_source(problem) {
             errors.push("spin_wave_response.finite_k_requires_active_localized_or_solved_antenna_source".into());
         }

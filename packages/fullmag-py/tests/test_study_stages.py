@@ -40,6 +40,35 @@ body.m = fm.texture.uniform(1, 0, 0)
 
 class StudyStageIdTests(unittest.TestCase):
 
+    def test_thermal_finite_k_stage_round_trips_without_field_outputs(self) -> None:
+        loaded = _load(_PREAMBLE + """
+study.thermal_noise(300.0, seed=131)
+study.stages.fft_response(fm.FiniteKResponseAnalysis(
+    response_component="mz", probe_count=64, thermal_sample_period_s=25e-12,
+    thermal_warmup_s=5e-9,
+))
+study.stages.add_run(until=20e-9)
+""")
+        problem = loaded.stages[-1].problem.to_ir(include_geometry_assets=False)
+        request = problem["problem_meta"]["runtime_metadata"]["spin_wave_response"]
+        self.assertEqual(request["thermal_sample_period_s"], 25e-12)
+        self.assertEqual(request["thermal_warmup_s"], 5e-9)
+        self.assertEqual(problem["study"]["sampling"]["outputs"], [])
+        exported = rewrite_loaded_problem_script(loaded)["rendered_source"]
+        reloaded = _load(exported)
+        self.assertEqual(
+            reloaded.stages[-1].problem.to_ir(include_geometry_assets=False)
+            ["problem_meta"]["runtime_metadata"]["spin_wave_response"],
+            request,
+        )
+
+    def test_thermal_finite_k_rejects_invalid_sample_clock(self) -> None:
+        for value in (0, -1, float("inf"), True, "2e-12"):
+            with self.subTest(value=value), self.assertRaises((ValueError, TypeError)):
+                fm.FiniteKResponseAnalysis(thermal_sample_period_s=value)
+        with self.assertRaises(ValueError):
+            fm.FiniteKResponseAnalysis(thermal_warmup_s=5e-9)
+
     def test_explicit_none_and_omitted_mechanics_survive_both_script_exports(self) -> None:
         stages = """
 study.stages.add_run(stage_id="automatic", until=1e-12)

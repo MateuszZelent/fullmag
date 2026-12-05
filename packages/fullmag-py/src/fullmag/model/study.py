@@ -598,6 +598,8 @@ class FiniteKResponseAnalysis:
     probe_count: int = 128
     analysis_x_min_m: float | None = None
     analysis_x_max_m: float | None = None
+    thermal_sample_period_s: float | None = None
+    thermal_warmup_s: float = 0.0
 
     def __post_init__(self) -> None:
         if self.response_component not in {"mx", "my", "mz"}:
@@ -621,6 +623,18 @@ class FiniteKResponseAnalysis:
             and self.analysis_x_max_m <= self.analysis_x_min_m
         ):
             raise ValueError("analysis_x_max_m must exceed analysis_x_min_m")
+        for name in ("thermal_sample_period_s", "thermal_warmup_s"):
+            value = getattr(self, name)
+            if name == "thermal_sample_period_s" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"{name} must be a real number in seconds")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if self.thermal_sample_period_s == 0:
+            raise ValueError("thermal_sample_period_s must be positive")
+        if self.thermal_sample_period_s is None and self.thermal_warmup_s != 0:
+            raise ValueError("thermal_warmup_s requires thermal_sample_period_s")
 
     def to_runtime_metadata(self) -> dict[str, object]:
         request: dict[str, object] = {
@@ -633,6 +647,9 @@ class FiniteKResponseAnalysis:
             value = getattr(self, name)
             if value is not None:
                 request[name] = value
+        if self.thermal_sample_period_s is not None:
+            request["thermal_sample_period_s"] = float(self.thermal_sample_period_s)
+            request["thermal_warmup_s"] = float(self.thermal_warmup_s)
         return request
 
 

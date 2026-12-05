@@ -188,7 +188,11 @@ pub(crate) fn execute_llg_overdamped(
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     field_schedules: &mut [OutputSchedule],
     mut last_preview_revision: Option<u64>,
+    mut thermal_spectrum: Option<&mut crate::spin_wave_sampling::ThermalSpectrumCapture>,
 ) -> Result<LlgOverdampedExecution, RunError> {
+    if let Some(capture) = thermal_spectrum.as_deref_mut() {
+        capture.observe(backend, &current_stats)?;
+    }
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut latest_stats: Option<StepStats> = None;
     let mut current_time = plan.time_stage.start_time_s;
@@ -664,6 +668,9 @@ pub(crate) fn execute_llg_overdamped(
             break;
         }
 
+        if let Some(capture) = thermal_spectrum.as_deref_mut() {
+            capture.observe(backend, &stats)?;
+        }
         let regular = field_schedules.iter()
             .filter(|schedule| is_due(stats.time, schedule.next_time))
             .map(|schedule| schedule.name.as_str());
