@@ -76,19 +76,19 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
     },
     suites: {
       title: "Zestawy i pipeline’y",
-      subtitle: "Łączenie scenariuszy obu trybów w smoke, regresję i etapy zależne (Etap 4).",
+      subtitle: "Łączenie scenariuszy obu trybów w smoke, regresję i etapy zależne z bramkowaniem.",
     },
     runs: {
       title: "Uruchomienia",
-      subtitle: "Trwała kolejka i historia wykonań zapisana w SQLite.",
+      subtitle: "Pipeline etapów na żywo (SSE), podgląd Playwright i trwała historia w SQLite.",
     },
     schedules: {
       title: "Harmonogramy",
-      subtitle: "Cykliczne wyzwalanie zestawów i pipeline’ów w strefie czasowej (Etap 4).",
+      subtitle: "Cykliczne wyzwalanie zestawów i pipeline’ów z ochroną przed duplikatami.",
     },
     environments: {
       title: "Środowiska",
-      subtitle: "Zarejestrowane cele wykonawcze, możliwości i profile zasobów.",
+      subtitle: "Zarejestrowane cele, checkouty Fullmag (Docker DEV) i wykonawcy.",
     },
   };
 

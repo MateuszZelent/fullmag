@@ -13,6 +13,8 @@ import {
 import { useEffect, useState } from "react";
 
 import type {
+  EnvironmentRecord,
+  ProvisionerCheckoutInfo,
   ScenarioAssertion,
   ScenarioDetailRecord,
   ScenarioVersionDiffRecord,
@@ -31,6 +33,14 @@ export interface ScenarioCardProps {
   readonly onRollbackVersion?: () => void;
   readonly onOpenYamlTab: () => void;
   readonly queueing: boolean;
+  readonly environments?: readonly EnvironmentRecord[];
+  readonly selectedEnvironmentId?: string;
+  readonly onSelectEnvironment?: (envId: string) => void;
+  readonly checkouts?: readonly ProvisionerCheckoutInfo[];
+  readonly selectedCheckout?: string;
+  readonly onSelectCheckout?: (checkoutId: string) => void;
+  readonly provisionMode?: "reuse_or_build" | "rebuild";
+  readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
 }
 
 function qualificationLabel(status: ScenarioVersionRecord["qualification_status"]): string {
@@ -154,7 +164,64 @@ export function ScenarioCard(props: ScenarioCardProps) {
             <p className="tl-surface-card__subtitle">{version.goal}</p>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            {props.environments && props.onSelectEnvironment ? (
+              <select
+                className="tl-select"
+                style={{ width: 210, height: 32, fontSize: 12 }}
+                aria-label="Wybierz środowisko uruchomienia"
+                data-testid="card-env-select"
+                value={props.selectedEnvironmentId ?? ""}
+                onChange={(e) => props.onSelectEnvironment?.(e.target.value)}
+              >
+                {props.environments
+                  .filter((e) => e.supported_modes.includes(scenario.mode))
+                  .map((e) => (
+                    <option key={e.environment_id} value={e.environment_id}>
+                      {e.name}
+                    </option>
+                  ))}
+              </select>
+            ) : null}
+            {props.environments?.find((e) => e.environment_id === props.selectedEnvironmentId)
+              ?.capabilities.includes("fullmag-checkout-provision") &&
+            props.onSelectCheckout ? (
+              <>
+                <select
+                  className="tl-select tl-input--mono"
+                  style={{ width: 170, height: 32, fontSize: 12 }}
+                  aria-label="Wybierz checkout Fullmag"
+                  data-testid="card-checkout-select"
+                  value={props.selectedCheckout ?? "master"}
+                  onChange={(e) => props.onSelectCheckout?.(e.target.value)}
+                >
+                  {(props.checkouts && props.checkouts.length > 0
+                    ? props.checkouts
+                    : [{ checkout_id: "master", label: "master", running: false, healthy: false }]
+                  ).map((c) => (
+                    <option key={c.checkout_id} value={c.checkout_id}>
+                      {c.label} {c.healthy ? "(online)" : "(build)"}
+                    </option>
+                  ))}
+                </select>
+                {props.onSelectProvisionMode ? (
+                  <select
+                    className="tl-select"
+                    style={{ width: 155, height: 32, fontSize: 12 }}
+                    aria-label="Tryb przygotowania kontenera Fullmag"
+                    value={props.provisionMode ?? "reuse_or_build"}
+                    onChange={(e) =>
+                      props.onSelectProvisionMode?.(
+                        e.target.value as "reuse_or_build" | "rebuild",
+                      )
+                    }
+                  >
+                    <option value="reuse_or_build">Użyj lub zbuduj</option>
+                    <option value="rebuild">Zawsze uruchom up</option>
+                  </select>
+                ) : null}
+              </>
+            ) : null}
             <button
               type="button"
               className="fm-button fm-button--secondary"
@@ -174,7 +241,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
               data-testid="card-enqueue-run-btn"
             >
               <Play size={14} aria-hidden="true" />
-              <span>{props.queueing ? "Kolejkowanie…" : "Dodaj do kolejki (RUN)"}</span>
+              <span>{props.queueing ? "Kolejkowanie…" : "Uruchom pipeline (RUN)"}</span>
             </button>
           </div>
         </div>

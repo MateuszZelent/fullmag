@@ -5,16 +5,23 @@ import path from "node:path";
 import type {
   ActorRole,
   AuthoringClientId,
+  PortalStreamMessage,
   ReconcileAttemptInput,
   ReferenceArtifactInput,
   ScenarioDraftInput,
+  ScheduleInput,
+  TestPipelineInput,
+  TestSuiteInput,
   WorkerArtifactUploadRequest,
   WorkerClaimRequest,
   WorkerCompleteAttemptRequest,
   WorkerCredentialBinding,
   WorkerEventBatchRequest,
   WorkerHeartbeatRequest,
+  WorkerLiveFrameRequest,
+  WorkerLogBatchRequest,
   WorkerRegisterInput,
+  WorkerStageUpdateRequest,
 } from "@testlab/contracts";
 import {
   ForbiddenError,
@@ -29,6 +36,8 @@ export interface PortalServerOptions {
   readonly webDistDir?: string | null;
   readonly workerCredentials?: readonly WorkerCredentialBinding[];
   readonly serverStartedAt?: string;
+  readonly provisionerUrl?: string | null;
+  readonly provisionerToken?: string | null;
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -166,6 +175,101 @@ function serveStaticFile(
 export function createPortalServer(options: PortalServerOptions): http.Server {
   const { store, webDistDir = null } = options;
   const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
+  const provisionerToken =
+    options.provisionerToken?.trim() || "testlab-local-provisioner-token-v1";
+
+  // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
+  interface ProvisionJob {
+    job_id: string;
+    attempt_id: string;
+    worker_id: string;
+    checkout_id: string;
+    mode: "reuse_or_build" | "rebuild";
+    gpu_access: "auto" | "disabled" | "required";
+    status: "pending" | "running" | "ready" | "failed";
+    result: Record<string, unknown> | null;
+    error: string | null;
+    created_at: string;
+    updated_at: string;
+  }
+  let provisionerState: {
+    main_repo: string | null;
+    checkouts: unknown[];
+    last_heartbeat_ms: number;
+  } = { main_repo: null, checkouts: [], last_heartbeat_ms: 0 };
+  const provisionJobs = new Map<string, ProvisionJob>();
+  let provisionSeq = 0;
+
+  const authenticateProvisioner = (req: IncomingMessage): void => {
+    const auth = readHeaderString(req, "authorization");
+    if (!auth || auth !== `Bearer ${provisionerToken}`) {
+      throw new TestLabError(
+        401,
+        "PROVISIONER_UNAUTHORIZED",
+        "Wymagane poświadczenie hostowego provisionera Fullmaga.",
+      );
+    }
+  };
+
+  const openSseStream = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    filterRunId: string | null,
+  ): void => {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const writeEvent = (eventName: string, data: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // Initial snapshot so the UI never misses state that changed before EventSource connected.
+    if (filterRunId) {
+      const run = store.getRun(filterRunId);
+      const latestAttempt = run?.attempts[run.attempts.length - 1] ?? null;
+      const logs = latestAttempt ? store.listAttemptLogs(latestAttempt.attempt_id, { limit: 1500 }) : [];
+      const liveFrame = latestAttempt ? store.getLiveFrame(latestAttempt.attempt_id)?.meta ?? null : null;
+      writeEvent("snapshot", {
+        type: "snapshot",
+        lab_run_id: filterRunId,
+        payload: { run, logs, live_frame: liveFrame },
+        emitted_at: new Date().toISOString(),
+      });
+    } else {
+      writeEvent("snapshot", {
+        type: "snapshot",
+        payload: {
+          status: store.getStatusSnapshot(serverStartedAt),
+          runs: store.listRuns(),
+          workers: store.listWorkers(),
+        },
+        emitted_at: new Date().toISOString(),
+      });
+    }
+
+    const unsubscribe = store.subscribe((msg: PortalStreamMessage) => {
+      if (filterRunId && msg.lab_run_id !== filterRunId) return;
+      writeEvent(msg.type, msg);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(": ping\n\n");
+    }, 15_000);
+    heartbeat.unref();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    req.once("close", cleanup);
+    res.once("close", cleanup);
+  };
 
   // Map every configured bearer token to its portal-bound worker identity, type, and allowed environments.
   const credentialByToken = new Map<string, WorkerCredentialBinding>();
@@ -249,6 +353,93 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           if (method === "GET" && pathname === "/api/status") {
             sendJson(res, 200, store.getStatusSnapshot(serverStartedAt));
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/stream") {
+            openSseStream(req, res, null);
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/checkouts") {
+            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
+            if (!fresh) {
+              sendJson(res, 200, {
+                available: false,
+                reason:
+                  "Hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 30s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
+                checkouts: [],
+              });
+              return;
+            }
+            sendJson(res, 200, {
+              available: true,
+              main_repo: provisionerState.main_repo,
+              checkouts: provisionerState.checkouts,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/heartbeat") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<{ main_repo?: string; checkouts?: unknown[] }>(req);
+            provisionerState = {
+              main_repo: typeof body.main_repo === "string" ? body.main_repo : null,
+              checkouts: Array.isArray(body.checkouts) ? body.checkouts : [],
+              last_heartbeat_ms: Date.now(),
+            };
+            sendJson(res, 200, { ok: true, checkouts_count: provisionerState.checkouts.length });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/claim") {
+            authenticateProvisioner(req);
+            provisionerState.last_heartbeat_ms = Date.now();
+            const pending = Array.from(provisionJobs.values()).find((j) => j.status === "pending");
+            if (!pending) {
+              sendNoContent(res);
+              return;
+            }
+            pending.status = "running";
+            pending.updated_at = new Date().toISOString();
+            sendJson(res, 200, { job: pending });
+            return;
+          }
+
+          const provJobLogsMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/logs$/);
+          if (method === "POST" && provJobLogsMatch) {
+            authenticateProvisioner(req);
+            const job = provisionJobs.get(provJobLogsMatch[1]!);
+            if (!job) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            const body = await readJsonBody<{
+              lines: Array<{ stage_key?: string; stream?: "build" | "system" | "stderr" | "stdout"; line: string }>;
+            }>(req);
+            const entries = store.appendProvisionerLogs(job.attempt_id, body.lines ?? []);
+            sendJson(res, 200, { count: entries.length });
+            return;
+          }
+
+          const provJobCompleteMatch = pathname.match(/^\/api\/provisioner\/jobs\/([^/]+)\/complete$/);
+          if (method === "POST" && provJobCompleteMatch) {
+            authenticateProvisioner(req);
+            const job = provisionJobs.get(provJobCompleteMatch[1]!);
+            if (!job) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            const body = await readJsonBody<{
+              status: "ready" | "failed";
+              result?: Record<string, unknown>;
+              error?: string;
+            }>(req);
+            job.status = body.status === "ready" ? "ready" : "failed";
+            job.result = body.result ?? null;
+            job.error = body.error ?? null;
+            job.updated_at = new Date().toISOString();
+            sendJson(res, 200, { job });
             return;
           }
 
@@ -517,6 +708,49 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const attemptStagesMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/stages$/);
+          if (method === "GET" && attemptStagesMatch) {
+            sendJson(res, 200, { stages: store.listAttemptStages(attemptStagesMatch[1]!) });
+            return;
+          }
+
+          const attemptLogsMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/logs$/);
+          if (method === "GET" && attemptLogsMatch) {
+            const stageKey = url.searchParams.get("stage");
+            const afterRaw = Number(url.searchParams.get("after_id") ?? "0");
+            const limitRaw = Number(url.searchParams.get("limit") ?? "1000");
+            sendJson(res, 200, {
+              logs: store.listAttemptLogs(attemptLogsMatch[1]!, {
+                stageKey,
+                afterLogId: Number.isFinite(afterRaw) ? afterRaw : 0,
+                limit: Number.isFinite(limitRaw) ? limitRaw : 1000,
+              }),
+            });
+            return;
+          }
+
+          const attemptLiveFrameMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/live-frame$/);
+          if (method === "GET" && attemptLiveFrameMatch) {
+            const frame = store.getLiveFrame(attemptLiveFrameMatch[1]!);
+            if (!frame) {
+              sendNoContent(res);
+              return;
+            }
+            if (url.searchParams.get("format") === "meta") {
+              sendJson(res, 200, { frame: frame.meta });
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": frame.meta.mime_type,
+              "Content-Length": frame.buffer.length,
+              "Cache-Control": "no-store",
+              "X-TestLab-Frame-Seq": String(frame.meta.seq),
+              "X-TestLab-Frame-Captured-At": frame.meta.captured_at,
+            });
+            res.end(frame.buffer);
+            return;
+          }
+
           const attemptArtifactsListMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts$/);
           if (method === "GET" && attemptArtifactsListMatch) {
             sendJson(res, 200, {
@@ -591,6 +825,227 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             sendJson(res, 200, { events: store.getRunEvents(runEventsMatch[1]!) });
+            return;
+          }
+
+          const runStreamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/stream$/);
+          if (method === "GET" && runStreamMatch) {
+            const run = store.getRun(runStreamMatch[1]!);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            openSseStream(req, res, runStreamMatch[1]!);
+            return;
+          }
+
+          // Stage 4: Suites, Pipelines, Schedules & CI API
+          if (method === "GET" && pathname === "/api/suites") {
+            sendJson(res, 200, { suites: store.listSuites() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/suites") {
+            const body = await readJsonBody<TestSuiteInput>(req);
+            const suite = store.createSuite(body);
+            sendJson(res, 201, { suite });
+            return;
+          }
+          const suiteMatch = pathname.match(/^\/api\/suites\/([^/]+)$/);
+          if (method === "PATCH" && suiteMatch) {
+            const body = await readJsonBody<Partial<TestSuiteInput>>(req);
+            const suite = store.updateSuite(suiteMatch[1]!, body);
+            sendJson(res, 200, { suite });
+            return;
+          }
+          const suiteRunMatch = pathname.match(/^\/api\/suites\/([^/]+)\/run$/);
+          if (method === "POST" && suiteRunMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              target_checkout?: string | null;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+              trigger_source?: "portal" | "ci" | "schedule";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const out = store.runSuite(suiteRunMatch[1]!, {
+              ...body,
+              idempotency_key: idemKey,
+            });
+            sendJson(res, 202, out);
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/pipelines") {
+            sendJson(res, 200, { pipelines: store.listPipelines() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/pipelines") {
+            const body = await readJsonBody<TestPipelineInput>(req);
+            const pipeline = store.createPipeline(body);
+            sendJson(res, 201, { pipeline });
+            return;
+          }
+          const pipelineMatch = pathname.match(/^\/api\/pipelines\/([^/]+)$/);
+          if (method === "PATCH" && pipelineMatch) {
+            const body = await readJsonBody<Partial<TestPipelineInput>>(req);
+            const pipeline = store.updatePipeline(pipelineMatch[1]!, body);
+            sendJson(res, 200, { pipeline });
+            return;
+          }
+          const pipelineRunCreateMatch = pathname.match(/^\/api\/pipelines\/([^/]+)\/run$/);
+          if (method === "POST" && pipelineRunCreateMatch) {
+            const body = await readJsonBody<{
+              environment_id?: string | null;
+              target_checkout?: string | null;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+              trigger_source?: "portal" | "ci" | "schedule";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            const out = store.startPipelineRun(pipelineRunCreateMatch[1]!, {
+              ...body,
+              idempotency_key: idemKey,
+            });
+            sendJson(res, out.reused ? 200 : 202, out);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/pipeline-runs") {
+            sendJson(res, 200, { pipeline_runs: store.listPipelineRuns() });
+            return;
+          }
+          const pipelineRunGetMatch = pathname.match(/^\/api\/pipeline-runs\/([^/]+)$/);
+          if (method === "GET" && pipelineRunGetMatch) {
+            const prun = store.getPipelineRun(pipelineRunGetMatch[1]!);
+            if (!prun) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania pipeline'u.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { pipeline_run: prun });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/schedules") {
+            sendJson(res, 200, { schedules: store.listSchedules() });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/schedules") {
+            const body = await readJsonBody<ScheduleInput>(req);
+            const schedule = store.createSchedule(body);
+            sendJson(res, 201, { schedule });
+            return;
+          }
+          const scheduleMatch = pathname.match(/^\/api\/schedules\/([^/]+)$/);
+          if (method === "PATCH" && scheduleMatch) {
+            const body = await readJsonBody<Partial<ScheduleInput>>(req);
+            const schedule = store.updateSchedule(scheduleMatch[1]!, body);
+            sendJson(res, 200, { schedule });
+            return;
+          }
+          const scheduleOccMatch = pathname.match(/^\/api\/schedules\/([^/]+)\/occurrences$/);
+          if (method === "GET" && scheduleOccMatch) {
+            sendJson(res, 200, { occurrences: store.listScheduleOccurrences(scheduleOccMatch[1]!) });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/schedules/tick") {
+            const body = await readJsonBody<{ now_iso?: string }>(req);
+            const occurrences = store.tickSchedules(body.now_iso);
+            sendJson(res, 200, { occurrences });
+            return;
+          }
+
+          // CI API (machine-readable trigger & status summary for PR / commit gating)
+          if (method === "POST" && pathname === "/api/ci/runs") {
+            const body = await readJsonBody<{
+              scenario_id?: string;
+              suite_id?: string;
+              pipeline_id?: string;
+              version_id?: string;
+              environment_id?: string;
+              target_checkout?: string;
+              provision_mode?: "reuse_or_build" | "rebuild" | "none";
+              requested_by?: string;
+            }>(req);
+            const idemKey = readHeaderString(req, "idempotency-key");
+            if (body.pipeline_id) {
+              const out = store.startPipelineRun(body.pipeline_id, {
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, out.reused ? 200 : 202, {
+                kind: "pipeline",
+                ...out,
+              });
+              return;
+            }
+            if (body.suite_id) {
+              const out = store.runSuite(body.suite_id, {
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, 202, { kind: "suite", ...out });
+              return;
+            }
+            if (body.scenario_id) {
+              const out = store.enqueueRun({
+                scenario_id: body.scenario_id,
+                version_id: body.version_id,
+                environment_id: body.environment_id,
+                target_checkout: body.target_checkout,
+                provision_mode: body.provision_mode,
+                trigger_source: "ci",
+                requested_by: body.requested_by ?? "ci",
+                idempotency_key: idemKey,
+              });
+              sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
+              return;
+            }
+            throw new ValidationError("Podaj scenario_id, suite_id albo pipeline_id.");
+          }
+
+          const ciRunMatch = pathname.match(/^\/api\/ci\/runs\/([^/]+)$/);
+          if (method === "GET" && ciRunMatch) {
+            const id = ciRunMatch[1]!;
+            const prun = store.getPipelineRun(id);
+            if (prun) {
+              const childRuns = prun.run_ids
+                .map((rid) => store.getRun(rid))
+                .filter((r): r is NonNullable<typeof r> => r !== null);
+              sendJson(res, 200, {
+                kind: "pipeline",
+                status: prun.status,
+                verdict: prun.verdict,
+                exit_code: prun.status !== "completed" ? null : prun.verdict === "passed" ? 0 : 1,
+                pipeline_run: prun,
+                runs: childRuns,
+              });
+              return;
+            }
+            const run = store.getRun(id);
+            if (!run) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania CI.", code: "NOT_FOUND" });
+              return;
+            }
+            const latest = run.attempts[run.attempts.length - 1] ?? null;
+            sendJson(res, 200, {
+              kind: "scenario",
+              status: run.status,
+              verdict: run.verdict,
+              exit_code: run.status !== "completed" ? null : run.verdict === "passed" ? 0 : 1,
+              target_checkout: run.target_checkout,
+              target_commit: run.target_commit,
+              target_software_version: latest?.target_software_version ?? null,
+              version_id: run.version_id,
+              attempt_id: latest?.attempt_id ?? null,
+              result: latest?.result ?? null,
+            });
             return;
           }
 
@@ -677,6 +1132,100 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               worker_id: binding.worker_id,
             });
             sendJson(res, 200, { events });
+            return;
+          }
+
+          const workerStageMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/stage$/);
+          if (method === "POST" && workerStageMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerStageUpdateRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const stage = store.updateAttemptStage(workerStageMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { stage });
+            return;
+          }
+
+          const workerLogsMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/logs$/);
+          if (method === "POST" && workerLogsMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerLogBatchRequest>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const logs = store.appendAttemptLogs(workerLogsMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { logs });
+            return;
+          }
+
+          const workerLiveFrameMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/live-frame$/);
+          if (method === "POST" && workerLiveFrameMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<WorkerLiveFrameRequest>(req, 4 * 1024 * 1024);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const frame = store.setLiveFrame(workerLiveFrameMatch[1]!, {
+              ...body,
+              worker_id: binding.worker_id,
+            });
+            sendJson(res, 200, { frame });
+            return;
+          }
+
+          const workerProvisionCreateMatch = pathname.match(/^\/api\/workers\/attempts\/([^/]+)\/provision$/);
+          if (method === "POST" && workerProvisionCreateMatch) {
+            const binding = authenticateWorker(req);
+            const body = await readJsonBody<{
+              worker_id: string;
+              checkout_id: string;
+              mode?: "reuse_or_build" | "rebuild";
+              gpu_access?: "auto" | "disabled" | "required";
+            }>(req);
+            assertBoundWorkerIdentity(binding, body.worker_id);
+            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
+            if (!fresh) {
+              throw new TestLabError(
+                503,
+                "PROVISIONER_OFFLINE",
+                "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
+              );
+            }
+            const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
+            const now = new Date().toISOString();
+            const job: ProvisionJob = {
+              job_id: jobId,
+              attempt_id: workerProvisionCreateMatch[1]!,
+              worker_id: binding.worker_id,
+              checkout_id: String(body.checkout_id || "master").trim(),
+              mode: body.mode === "rebuild" ? "rebuild" : "reuse_or_build",
+              gpu_access:
+                body.gpu_access === "disabled" || body.gpu_access === "required"
+                  ? body.gpu_access
+                  : "auto",
+              status: "pending",
+              result: null,
+              error: null,
+              created_at: now,
+              updated_at: now,
+            };
+            provisionJobs.set(jobId, job);
+            sendJson(res, 202, { job });
+            return;
+          }
+
+          const workerProvisionGetMatch = pathname.match(
+            /^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/,
+          );
+          if (method === "GET" && workerProvisionGetMatch) {
+            authenticateWorker(req);
+            const job = provisionJobs.get(workerProvisionGetMatch[2]!);
+            if (!job || job.attempt_id !== workerProvisionGetMatch[1]) {
+              sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { job });
             return;
           }
 

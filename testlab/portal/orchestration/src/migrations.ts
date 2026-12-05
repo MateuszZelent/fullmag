@@ -492,6 +492,134 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE attempt_telemetry_summary ADD COLUMN gpu_devices_json TEXT NOT NULL DEFAULT '[]';
     `,
   },
+  {
+    id: "006_live_pipeline_stages_logs_and_stage4",
+    sql: `
+      ALTER TABLE lab_runs ADD COLUMN target_checkout TEXT;
+      ALTER TABLE lab_runs ADD COLUMN target_commit TEXT;
+      ALTER TABLE lab_runs ADD COLUMN provision_mode TEXT;
+
+      ALTER TABLE run_attempts ADD COLUMN target_checkout TEXT;
+      ALTER TABLE run_attempts ADD COLUMN target_commit TEXT;
+      ALTER TABLE run_attempts ADD COLUMN provision_mode TEXT;
+
+      CREATE TABLE IF NOT EXISTS attempt_stages (
+        stage_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        stage_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (
+          status IN ('pending', 'running', 'completed', 'failed', 'skipped', 'cancelled')
+        ),
+        summary TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        duration_ms INTEGER,
+        updated_at TEXT NOT NULL,
+        UNIQUE(attempt_id, stage_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attempt_stages_attempt
+        ON attempt_stages(attempt_id, position ASC);
+
+      CREATE TABLE IF NOT EXISTS attempt_logs (
+        log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        stage_key TEXT NOT NULL,
+        stream TEXT NOT NULL DEFAULT 'stdout' CHECK (
+          stream IN ('build', 'system', 'step', 'stdout', 'stderr', 'verify')
+        ),
+        line TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attempt_logs_attempt
+        ON attempt_logs(attempt_id, log_id ASC);
+
+      CREATE TABLE IF NOT EXISTS test_suites (
+        suite_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        version_number INTEGER NOT NULL DEFAULT 1,
+        scenario_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS test_pipelines (
+        pipeline_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        version_number INTEGER NOT NULL DEFAULT 1,
+        stages_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pipeline_runs (
+        pipeline_run_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL REFERENCES test_pipelines(pipeline_id) ON DELETE CASCADE,
+        pipeline_version INTEGER NOT NULL,
+        trigger_source TEXT NOT NULL DEFAULT 'portal' CHECK (
+          trigger_source IN ('portal', 'ci', 'schedule', 'verification')
+        ),
+        environment_id TEXT,
+        target_checkout TEXT,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'running', 'completed', 'cancelled')
+        ),
+        verdict TEXT CHECK (
+          verdict IS NULL OR verdict IN ('passed', 'failed', 'incomplete', 'infra_error', 'timed_out', 'cancelled')
+        ),
+        stage_states_json TEXT NOT NULL DEFAULT '[]',
+        run_ids_json TEXT NOT NULL DEFAULT '[]',
+        requested_by TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        request_payload_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pipeline_runs_created
+        ON pipeline_runs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS schedules (
+        schedule_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        target_kind TEXT NOT NULL CHECK (target_kind IN ('scenario', 'suite', 'pipeline')),
+        target_id TEXT NOT NULL,
+        environment_id TEXT,
+        target_checkout TEXT,
+        version_policy TEXT NOT NULL DEFAULT 'active' CHECK (version_policy IN ('active', 'latest')),
+        interval_minutes INTEGER NOT NULL CHECK (interval_minutes >= 1),
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        last_triggered_at TEXT,
+        next_run_at TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS schedule_occurrences (
+        occurrence_id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL REFERENCES schedules(schedule_id) ON DELETE CASCADE,
+        logical_key TEXT NOT NULL UNIQUE,
+        scheduled_for TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('triggered', 'skipped_overlap', 'failed')),
+        lab_run_id TEXT,
+        pipeline_run_id TEXT,
+        detail TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_sched
+        ON schedule_occurrences(schedule_id, created_at DESC);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {
@@ -544,9 +672,6 @@ export function applyMigrations(db: DatabaseSync): void {
 }
 
 export function seedDefaultEnvironments(db: DatabaseSync): void {
-  const row = db.prepare("SELECT COUNT(*) as count FROM environments").get() as { count: number };
-  if (row.count > 0) return;
-
   const now = new Date().toISOString();
   const defaults = [
     {
@@ -602,10 +727,53 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
         gpu_label: null,
       }),
     },
+    {
+      environment_id: "env-fullmag-ui",
+      name: "Fullmag Control Room (Docker DEV checkout)",
+      kind: "combined",
+      supported_modes_json: JSON.stringify(["ui"]),
+      capabilities_json: JSON.stringify([
+        "chromium",
+        "playwright",
+        "trace-zip",
+        "solver-evidence-read",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-control-room",
+      default_profile: "fullmag-chromium",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: true,
+        gpu_label: "Fullmag Docker DEV GPU/CPU",
+      }),
+    },
+    {
+      environment_id: "env-fullmag-solver",
+      name: "Fullmag Solver (Docker DEV checkout)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "python3",
+        "cpu",
+        "cgroup-telemetry",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-solver",
+      default_profile: "fullmag-solver-cpu",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
   ];
 
   const stmt = db.prepare(`
-    INSERT INTO environments (
+    INSERT OR IGNORE INTO environments (
       environment_id, name, kind, supported_modes_json, capabilities_json,
       target_key, default_profile, target_url, hardware_profile_json,
       status, created_at, updated_at

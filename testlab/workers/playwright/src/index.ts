@@ -1,6 +1,6 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
-import { expect, test as base, type Locator, type Page } from "@playwright/test";
+import { expect, test as base, type CDPSession, type Locator, type Page } from "@playwright/test";
 import type {
   ScenarioAssertion,
   ScenarioManifestV1,
@@ -43,6 +43,116 @@ function appendObserverEntry(entry: ObservedAssertionLogEntry): void {
   }
   appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
 }
+
+function appendLiveAction(entry: {
+  step?: string | null;
+  action: string;
+  stream?: "step" | "system" | "stderr";
+}): void {
+  const actionLogPath = process.env.TESTLAB_LIVE_ACTION_LOG_PATH;
+  if (!actionLogPath) return;
+  try {
+    appendFileSync(
+      actionLogPath,
+      `${JSON.stringify({ ...entry, ts: new Date().toISOString() })}\n`,
+      "utf8",
+    );
+  } catch {
+    // Non-fatal live telemetry log.
+  }
+}
+
+function writeAtomicLiveFrame(
+  framePath: string,
+  jpegBase64: string,
+  meta: {
+    url: string | null;
+    activeStep: string | null;
+    activeAction: string | null;
+    width?: number | null;
+    height?: number | null;
+  },
+): void {
+  try {
+    const tmpImg = `${framePath}.tmp`;
+    writeFileSync(tmpImg, Buffer.from(jpegBase64, "base64"));
+    renameSync(tmpImg, framePath);
+    const tmpMeta = `${framePath}.meta.tmp`;
+    writeFileSync(
+      tmpMeta,
+      JSON.stringify({
+        url: meta.url,
+        active_step: meta.activeStep,
+        active_action: meta.activeAction,
+        width: meta.width ?? null,
+        height: meta.height ?? null,
+        captured_at: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+    renameSync(tmpMeta, `${framePath}.meta.json`);
+  } catch {
+    // Best-effort live preview write.
+  }
+}
+
+const HIGHLIGHT_INIT_SCRIPT = `
+(() => {
+  if (window.__testlabOverlayInstalled) return;
+  window.__testlabOverlayInstalled = true;
+  const ensureBox = () => {
+    let box = document.getElementById("__testlab_hl_box");
+    if (!box && document.documentElement) {
+      box = document.createElement("div");
+      box.id = "__testlab_hl_box";
+      box.setAttribute("aria-hidden", "true");
+      box.setAttribute("data-testlab-overlay", "true");
+      box.style.cssText =
+        "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #38bdf8;background:rgba(56,189,248,0.14);border-radius:6px;box-shadow:0 0 0 3px rgba(56,189,248,0.25);transition:all 120ms ease;display:none;";
+      const tag = document.createElement("div");
+      tag.id = "__testlab_hl_tag";
+      tag.style.cssText =
+        "position:absolute;top:-22px;left:0;padding:1px 6px;border-radius:4px;background:#0f172a;color:#38bdf8;font:600 11px/16px ui-monospace,SFMono-Regular,monospace;white-space:nowrap;border:1px solid rgba(56,189,248,0.5);";
+      box.appendChild(tag);
+      document.documentElement.appendChild(box);
+    }
+    return box;
+  };
+  let hideTimer = null;
+  window.__testlabHighlightElement = (el, label, tone) => {
+    try {
+      if (!el || typeof el.getBoundingClientRect !== "function") return;
+      const rect = el.getBoundingClientRect();
+      const box = ensureBox();
+      if (!box || rect.width === 0 && rect.height === 0) return;
+      const color = tone === "pass" ? "#22c55e" : tone === "fail" ? "#ef4444" : "#38bdf8";
+      box.style.display = "block";
+      box.style.left = Math.max(0, rect.left - 3) + "px";
+      box.style.top = Math.max(0, rect.top - 3) + "px";
+      box.style.width = (rect.width + 6) + "px";
+      box.style.height = (rect.height + 6) + "px";
+      box.style.borderColor = color;
+      box.style.background = tone === "pass" ? "rgba(34,197,94,0.14)" : tone === "fail" ? "rgba(239,68,68,0.16)" : "rgba(56,189,248,0.14)";
+      const tag = document.getElementById("__testlab_hl_tag");
+      if (tag) {
+        tag.textContent = label || "TestLab";
+        tag.style.color = color;
+        tag.style.borderColor = color;
+      }
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => { box.style.display = "none"; }, 1800);
+    } catch {}
+  };
+  window.addEventListener("pointerdown", (ev) => {
+    const target = ev.target;
+    if (target && target instanceof Element) {
+      const tid = target.getAttribute("data-testid");
+      const label = tid ? "click [data-testid=" + tid + "]" : "click <" + target.tagName.toLowerCase() + ">";
+      window.__testlabHighlightElement(target, label, "action");
+    }
+  }, true);
+})();
+`;
 
 function resolveLocator(page: Page, locator: UiLocator): Locator {
   if ("test_id" in locator) {
@@ -108,6 +218,94 @@ export const test = base.extend<{ lab: LabFixture }>({
       "X-TestLab-Session": sessionId,
     });
 
+    const liveFramePath = process.env.TESTLAB_LIVE_FRAME_PATH;
+    let cdp: CDPSession | null = null;
+    let currentStepLabel: string | null = null;
+    let currentActionLabel: string | null = "Inicjalizacja przeglądarki Chromium";
+    let lastFrameWrittenAt = 0;
+
+    const captureSnapshotNow = async (actionLabel: string): Promise<void> => {
+      currentActionLabel = actionLabel;
+      if (!liveFramePath || !cdp) return;
+      try {
+        const shot = (await cdp.send("Page.captureScreenshot", {
+          format: "jpeg",
+          quality: 68,
+        })) as { data?: string };
+        if (shot?.data) {
+          lastFrameWrittenAt = Date.now();
+          writeAtomicLiveFrame(liveFramePath, shot.data, {
+            url: page.url() || null,
+            activeStep: currentStepLabel,
+            activeAction: currentActionLabel,
+          });
+        }
+      } catch {
+        // Page may be navigating or closing.
+      }
+    };
+
+    if (liveFramePath) {
+      await page.addInitScript(HIGHLIGHT_INIT_SCRIPT).catch(() => {});
+      page.on("framenavigated", (frame) => {
+        if (frame === page.mainFrame()) {
+          currentActionLabel = `Nawigacja → ${frame.url()}`;
+          appendLiveAction({ step: currentStepLabel, action: currentActionLabel, stream: "step" });
+        }
+      });
+      try {
+        cdp = await page.context().newCDPSession(page);
+        cdp.on("Page.screencastFrame", (ev: {
+          data: string;
+          sessionId: number;
+          metadata?: { deviceWidth?: number; deviceHeight?: number };
+        }) => {
+          void cdp?.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {});
+          const nowMs = Date.now();
+          if (nowMs - lastFrameWrittenAt < 220) return;
+          lastFrameWrittenAt = nowMs;
+          writeAtomicLiveFrame(liveFramePath, ev.data, {
+            url: page.url() || null,
+            activeStep: currentStepLabel,
+            activeAction: currentActionLabel,
+            width: ev.metadata?.deviceWidth ?? null,
+            height: ev.metadata?.deviceHeight ?? null,
+          });
+        });
+        await cdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: 65,
+          maxWidth: 1280,
+          maxHeight: 800,
+          everyNthFrame: 1,
+        });
+      } catch {
+        cdp = null;
+      }
+    }
+
+    const highlightLocator = async (
+      loc: Locator,
+      label: string,
+      tone: "action" | "pass" | "fail",
+    ): Promise<void> => {
+      if (!liveFramePath) return;
+      try {
+        await loc.first().evaluate(
+          (el: unknown, args: { label: string; tone: string }) => {
+            const win = globalThis as unknown as {
+              __testlabHighlightElement?: (e: unknown, l: string, t: string) => void;
+            };
+            win.__testlabHighlightElement?.(el, args.label, args.tone);
+          },
+          { label, tone },
+          { timeout: 400 },
+        );
+      } catch {
+        // Element may be hidden or detached; never stall test teardown.
+      }
+    };
+
     const assertionsById = new Map<string, ScenarioAssertion>(
       manifest.assertions.map((a) => [a.assertion_id, a]),
     );
@@ -122,6 +320,14 @@ export const test = base.extend<{ lab: LabFixture }>({
             `Asercja '${assertionId}' nie istnieje w przypiętym manifeście scenariusza '${manifest.scenario_id}'.`,
           );
         }
+
+        currentStepLabel = assertion.step_id;
+        currentActionLabel = `Sprawdzanie asercji ${assertion.assertion_id} (${assertion.kind})`;
+        appendLiveAction({
+          step: assertion.step_id,
+          action: `[${assertion.step_id}] Sprawdzanie asercji ${assertion.assertion_id} (${assertion.kind})...`,
+          stream: "step",
+        });
 
         const now = new Date().toISOString();
 
@@ -143,6 +349,20 @@ export const test = base.extend<{ lab: LabFixture }>({
             observed = await loc.isVisible().catch(() => false);
             passed = observed === assertion.expected;
           }
+
+          await highlightLocator(
+            loc,
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id}: ui.visible=${String(observed)}`,
+            passed ? "pass" : "fail",
+          );
+          await captureSnapshotNow(
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id} (ui.visible → ${String(observed)})`,
+          );
+          appendLiveAction({
+            step: assertion.step_id,
+            action: `${passed ? "✓ PASS" : "✗ FAIL"} ${assertion.assertion_id} (ui.visible): oczekiwano=${String(assertion.expected)}, zaobserwowano=${String(observed)}`,
+            stream: passed ? "step" : "stderr",
+          });
 
           appendObserverEntry({
             assertion_id: assertion.assertion_id,
@@ -180,6 +400,20 @@ export const test = base.extend<{ lab: LabFixture }>({
             passed = observed.includes(assertion.expected);
           }
 
+          await highlightLocator(
+            loc,
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id}: ui.text`,
+            passed ? "pass" : "fail",
+          );
+          await captureSnapshotNow(
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id} (ui.text → "${observed.slice(0, 48)}")`,
+          );
+          appendLiveAction({
+            step: assertion.step_id,
+            action: `${passed ? "✓ PASS" : "✗ FAIL"} ${assertion.assertion_id} (ui.text): oczekiwano="${assertion.expected}", zaobserwowano="${observed.slice(0, 120)}"`,
+            stream: passed ? "step" : "stderr",
+          });
+
           appendObserverEntry({
             assertion_id: assertion.assertion_id,
             producer_id: "runner-ui-observer",
@@ -216,6 +450,20 @@ export const test = base.extend<{ lab: LabFixture }>({
             observed = await loc.inputValue().catch(() => "");
             passed = observed === expectedStr;
           }
+
+          await highlightLocator(
+            loc,
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id}: ui.value=${observed}`,
+            passed ? "pass" : "fail",
+          );
+          await captureSnapshotNow(
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id} (ui.value → "${observed}")`,
+          );
+          appendLiveAction({
+            step: assertion.step_id,
+            action: `${passed ? "✓ PASS" : "✗ FAIL"} ${assertion.assertion_id} (ui.value): oczekiwano="${expectedStr}", zaobserwowano="${observed}"`,
+            stream: passed ? "step" : "stderr",
+          });
 
           appendObserverEntry({
             assertion_id: assertion.assertion_id,
@@ -259,6 +507,14 @@ export const test = base.extend<{ lab: LabFixture }>({
             !assertion.expected_profile ||
             observedSolver.resolved_profile === assertion.expected_profile;
           const passed = observedSolver.status === "completed" && profileOk;
+          appendLiveAction({
+            step: assertion.step_id,
+            action: `${passed ? "✓ PASS" : "✗ FAIL"} ${assertion.assertion_id} (solver.completed): exec=${observedSolver.target_execution_id}, status=${observedSolver.status}, profile=${observedSolver.resolved_profile ?? "—"}`,
+            stream: passed ? "step" : "stderr",
+          });
+          await captureSnapshotNow(
+            `${passed ? "✓" : "✗"} ${assertion.assertion_id} (solver ${observedSolver.status})`,
+          );
           appendObserverEntry({
             assertion_id: assertion.assertion_id,
             producer_id: "runner-ui-observer",
@@ -281,7 +537,15 @@ export const test = base.extend<{ lab: LabFixture }>({
       },
     };
 
-    await use(lab);
+    try {
+      await use(lab);
+    } finally {
+      await captureSnapshotNow("Stan końcowy widoku przeglądarki");
+      if (cdp) {
+        await cdp.send("Page.stopScreencast").catch(() => {});
+        await cdp.detach().catch(() => {});
+      }
+    }
   },
 });
 

@@ -1,4 +1,5 @@
 import {
+  CalendarClock,
   Cpu,
   FileCode2,
   FilePlus2,
@@ -6,6 +7,8 @@ import {
   ListChecks,
   MonitorPlay,
   Plus,
+  Server,
+  Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -13,11 +16,17 @@ import type {
   AttemptEventRecord,
   EnvironmentRecord,
   LabRunRecord,
+  PipelineRunRecord,
   PortalStatusSnapshot,
+  PortalStreamMessage,
+  ProvisionerCheckoutInfo,
   ScenarioDetailRecord,
   ScenarioMode,
   ScenarioRecord,
   ScenarioVersionRecord,
+  ScheduleRecord,
+  TestPipelineRecord,
+  TestSuiteRecord,
   UiScope,
   ValidationIssue,
   WorkerRegistrationRecord,
@@ -29,11 +38,13 @@ import { AppHeader } from "./components/AppHeader";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { CommandRibbon, type RibbonTabId } from "./components/CommandRibbon";
+import { EnvironmentsView } from "./components/EnvironmentsView";
 import { LeftNavigationPanel } from "./components/LeftNavigationPanel";
 import { QueueView } from "./components/QueueView";
 import { RightInspectorPanel } from "./components/RightInspectorPanel";
 import { ScenarioCard } from "./components/ScenarioCard";
 import { ScenarioDraftForm } from "./components/ScenarioDraftForm";
+import { SchedulesView } from "./components/SchedulesView";
 import {
   LeftSideRail,
   RightSideRail,
@@ -41,6 +52,7 @@ import {
   type RightSectionId,
 } from "./components/SideRail";
 import { StatusBar } from "./components/StatusBar";
+import { SuitesPipelinesView } from "./components/SuitesPipelinesView";
 import { useTheme } from "./hooks/useTheme";
 import {
   buildDraftPayloadFromForm,
@@ -59,7 +71,7 @@ function createClientIdempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-type CenterTabId = "card" | "draft" | "yaml" | "queue";
+type CenterTabId = "card" | "draft" | "yaml" | "queue" | "suites" | "schedules" | "environments";
 
 interface PersistedLayout {
   leftOpen: boolean;
@@ -144,6 +156,15 @@ export function App() {
   const [runs, setRuns] = useState<LabRunRecord[]>([]);
   const [events, setEvents] = useState<AttemptEventRecord[]>([]);
   const [workers, setWorkers] = useState<WorkerRegistrationRecord[]>([]);
+  const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
+  const [pipelines, setPipelines] = useState<TestPipelineRecord[]>([]);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRunRecord[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [provisionerAvailable, setProvisionerAvailable] = useState(false);
+  const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
+  const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
+  const [selectedCheckout, setSelectedCheckout] = useState<string>("master");
+  const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
   // Selection & filter state
   const [filterText, setFilterText] = useState("");
@@ -228,7 +249,7 @@ export function App() {
     if (centerScrollRef.current) {
       centerScrollRef.current.scrollTop = 0;
     }
-  }, [centerTab, selectedScenario?.scenario_id]);
+  }, [centerTab, selectedScenario?.scenario_id, selectedRunId]);
 
   const loadScenarioDetail = useCallback(
     async (scenarioId: string, options?: { openCardTab?: boolean }) => {
@@ -254,15 +275,34 @@ export function App() {
 
   const refreshPortal = useCallback(async () => {
     try {
-      const [statusData, envData, scenarioData, runData, eventData, workerData] =
-        await Promise.all([
-          testlabApi.getStatus(),
-          testlabApi.listEnvironments(),
-          testlabApi.listScenarios(),
-          testlabApi.listRuns(),
-          testlabApi.listEvents(80),
-          testlabApi.listWorkers(),
-        ]);
+      const [
+        statusData,
+        envData,
+        scenarioData,
+        runData,
+        eventData,
+        workerData,
+        suiteData,
+        pipelineData,
+        pipelineRunData,
+        scheduleData,
+        provData,
+      ] = await Promise.all([
+        testlabApi.getStatus(),
+        testlabApi.listEnvironments(),
+        testlabApi.listScenarios(),
+        testlabApi.listRuns(),
+        testlabApi.listEvents(80),
+        testlabApi.listWorkers(),
+        testlabApi.listSuites().catch(() => [] as TestSuiteRecord[]),
+        testlabApi.listPipelines().catch(() => [] as TestPipelineRecord[]),
+        testlabApi.listPipelineRuns().catch(() => [] as PipelineRunRecord[]),
+        testlabApi.listSchedules().catch(() => [] as ScheduleRecord[]),
+        testlabApi.listProvisionerCheckouts().catch(() => ({
+          available: false,
+          checkouts: [] as ProvisionerCheckoutInfo[],
+        })),
+      ]);
 
       setConnected(true);
       setStatus(statusData);
@@ -271,6 +311,13 @@ export function App() {
       setRuns(runData);
       setEvents(eventData);
       setWorkers(workerData);
+      setSuites(suiteData);
+      setPipelines(pipelineData);
+      setPipelineRuns(pipelineRunData);
+      setSchedules(scheduleData);
+      setProvisionerAvailable(provData.available);
+      setProvisionerReason("reason" in provData ? provData.reason : undefined);
+      setCheckouts(provData.checkouts ?? []);
 
       setSelectedEnvId((prev) =>
         resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
@@ -283,6 +330,66 @@ export function App() {
   useEffect(() => {
     void refreshPortal();
   }, [refreshPortal]);
+
+  // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/stream");
+    es.onopen = () => setConnected(true);
+    es.onerror = () => setConnected(false);
+
+    const onRunUpdated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const updatedRun = (msg.payload as { run?: LabRunRecord }).run;
+        if (!updatedRun) return;
+        setRuns((prev) => {
+          const exists = prev.some((r) => r.lab_run_id === updatedRun.lab_run_id);
+          return exists
+            ? prev.map((r) => (r.lab_run_id === updatedRun.lab_run_id ? updatedRun : r))
+            : [updatedRun, ...prev];
+        });
+        void testlabApi.getStatus().then(setStatus).catch(() => {});
+      } catch {
+        // Ignore.
+      }
+    };
+
+    const onEventCreated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const evt = (msg.payload as { event?: AttemptEventRecord }).event;
+        if (!evt) return;
+        setEvents((prev) => [evt, ...prev.filter((e) => e.event_id !== evt.event_id)].slice(0, 100));
+      } catch {
+        // Ignore.
+      }
+    };
+
+    const onPipelineRunUpdated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const pr = (msg.payload as { pipeline_run?: PipelineRunRecord }).pipeline_run;
+        if (!pr) return;
+        setPipelineRuns((prev) => {
+          const exists = prev.some((p) => p.pipeline_run_id === pr.pipeline_run_id);
+          return exists
+            ? prev.map((p) => (p.pipeline_run_id === pr.pipeline_run_id ? pr : p))
+            : [pr, ...prev];
+        });
+      } catch {
+        // Ignore.
+      }
+    };
+
+    es.addEventListener("run.updated", onRunUpdated as EventListener);
+    es.addEventListener("event.created", onEventCreated as EventListener);
+    es.addEventListener("pipeline_run.updated", onPipelineRunUpdated as EventListener);
+
+    return () => {
+      es.close();
+    };
+  }, []);
 
   // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
   useEffect(() => {
@@ -345,11 +452,18 @@ export function App() {
         setCenterTab("queue");
       } else if (section === "environments") {
         setRibbonTab("environments");
-      } else if (section === "suites" || section === "schedules") {
+        setCenterTab("environments");
+      } else if (section === "suites") {
         setRibbonTab("suites");
+        setCenterTab("suites");
+      } else if (section === "schedules") {
+        setRibbonTab("suites");
+        setCenterTab("schedules");
       } else {
         setRibbonTab("scenarios");
-        if (centerTab === "queue") setCenterTab("card");
+        if (centerTab !== "card" && centerTab !== "draft" && centerTab !== "yaml") {
+          setCenterTab("card");
+        }
         // Keep environment selector aligned with selected primary mode.
         const envForMode = environments.find((e) => e.supported_modes.includes(section));
         if (envForMode) setSelectedEnvId(envForMode.environment_id);
@@ -512,7 +626,11 @@ export function App() {
           setSelectedEnvId(compatibleEnv.environment_id);
         }
 
-        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}`;
+        const usesFullmagProvision = compatibleEnv.capabilities.includes("fullmag-checkout-provision");
+        const effectiveCheckout = usesFullmagProvision ? selectedCheckout || "master" : null;
+        const effectiveProvisionMode = usesFullmagProvision ? provisionMode : null;
+
+        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}`;
         if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
           runIdemRef.current = {
             signature,
@@ -525,16 +643,19 @@ export function App() {
           version_id: versionId,
           environment_id: compatibleEnv.environment_id,
           requested_profile: targetVer.profile,
+          target_checkout: effectiveCheckout,
+          provision_mode: effectiveProvisionMode,
           requested_by: "operator",
           idempotency_key: runIdemRef.current.key,
         });
 
         runIdemRef.current = null;
+        setRuns((prev) => [res.run, ...prev.filter((r) => r.lab_run_id !== res.lab_run_id)]);
         setSelectedRunId(res.lab_run_id);
+        setCenterTab("queue");
         setBottomTab("events");
-        setLayout((prev) => ({ ...prev, bottomExpanded: true }));
         setBannerNotice(
-          `Dodano zlecenie ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name} (${compatibleEnv.environment_id}).`,
+          `Uruchomiono pipeline ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name}${effectiveCheckout ? ` · checkout ${effectiveCheckout}` : ""}.`,
         );
         await refreshPortal();
       } catch (error) {
@@ -548,7 +669,7 @@ export function App() {
         setQueueingRun(false);
       }
     },
-    [environments, queueingRun, refreshPortal, selectedEnvId, selectedScenario],
+    [environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
   );
 
   const handleCancelRun = useCallback(
@@ -1054,7 +1175,37 @@ export function App() {
                                 onClick={() => setCenterTab("queue")}
                               >
                                 <ListChecks size={13} aria-hidden="true" />
-                                <span>Kolejka ({runs.length})</span>
+                                <span>Pipeline / Kolejka ({runs.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                className="tl-center-tab"
+                                aria-selected={centerTab === "suites"}
+                                onClick={() => setCenterTab("suites")}
+                              >
+                                <Workflow size={13} aria-hidden="true" />
+                                <span>Zestawy ({suites.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                className="tl-center-tab"
+                                aria-selected={centerTab === "schedules"}
+                                onClick={() => setCenterTab("schedules")}
+                              >
+                                <CalendarClock size={13} aria-hidden="true" />
+                                <span>Harmonogramy ({schedules.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                className="tl-center-tab"
+                                aria-selected={centerTab === "environments"}
+                                onClick={() => setCenterTab("environments")}
+                              >
+                                <Server size={13} aria-hidden="true" />
+                                <span>Środowiska</span>
                               </button>
                             </div>
 
@@ -1117,6 +1268,51 @@ export function App() {
                                 selectedRunId={selectedRunId}
                                 onSelectRun={setSelectedRunId}
                                 onCancelRun={(id) => void handleCancelRun(id)}
+                                onRunUpdated={(updatedRun) =>
+                                  setRuns((prev) =>
+                                    prev.map((r) =>
+                                      r.lab_run_id === updatedRun.lab_run_id ? updatedRun : r,
+                                    ),
+                                  )
+                                }
+                                onRefresh={() => void refreshPortal()}
+                              />
+                            ) : centerTab === "suites" ? (
+                              <SuitesPipelinesView
+                                scenarios={scenarios}
+                                suites={suites}
+                                pipelines={pipelines}
+                                pipelineRuns={pipelineRuns}
+                                selectedEnvId={selectedEnvId}
+                                selectedCheckout={selectedCheckout}
+                                onRefresh={() => void refreshPortal()}
+                                onOpenRun={(rid) => {
+                                  setSelectedRunId(rid);
+                                  setCenterTab("queue");
+                                }}
+                                onNotice={setBannerNotice}
+                              />
+                            ) : centerTab === "schedules" ? (
+                              <SchedulesView
+                                schedules={schedules}
+                                scenarios={scenarios}
+                                suites={suites}
+                                pipelines={pipelines}
+                                selectedEnvId={selectedEnvId}
+                                selectedCheckout={selectedCheckout}
+                                onRefresh={() => void refreshPortal()}
+                                onNotice={setBannerNotice}
+                              />
+                            ) : centerTab === "environments" ? (
+                              <EnvironmentsView
+                                environments={environments}
+                                workers={workers}
+                                provisionerAvailable={provisionerAvailable}
+                                provisionerReason={provisionerReason}
+                                checkouts={checkouts}
+                                selectedCheckout={selectedCheckout}
+                                onSelectCheckout={setSelectedCheckout}
+                                onSelectEnvironment={setSelectedEnvId}
                                 onRefresh={() => void refreshPortal()}
                               />
                             ) : centerTab === "yaml" && selectedVersionObj ? (
@@ -1150,6 +1346,14 @@ export function App() {
                                 onRollbackVersion={() => void handleRollbackVersion()}
                                 onOpenYamlTab={() => setCenterTab("yaml")}
                                 queueing={queueingRun}
+                                environments={environments}
+                                selectedEnvironmentId={selectedEnvId}
+                                onSelectEnvironment={setSelectedEnvId}
+                                checkouts={checkouts}
+                                selectedCheckout={selectedCheckout}
+                                onSelectCheckout={setSelectedCheckout}
+                                provisionMode={provisionMode}
+                                onSelectProvisionMode={setProvisionMode}
                               />
                             ) : (
                               <div className="tl-surface-card" data-testid="empty-workspace-card">

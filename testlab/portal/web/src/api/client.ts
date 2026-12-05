@@ -1,10 +1,15 @@
 import type {
   AttemptArtifactRecord,
   AttemptEventRecord,
+  AttemptLogEntry,
+  AttemptStageRecord,
   CertifiedAttemptResult,
   EnvironmentRecord,
   LabRunRecord,
+  PipelineRunRecord,
   PortalStatusSnapshot,
+  ProvisionerCheckoutInfo,
+  ReconcileAttemptInput,
   ReferenceArtifactInput,
   ReferenceArtifactRecord,
   ScenarioDetailRecord,
@@ -13,6 +18,13 @@ import type {
   ScenarioRecord,
   ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
+  ScheduleInput,
+  ScheduleOccurrenceRecord,
+  ScheduleRecord,
+  TestPipelineInput,
+  TestPipelineRecord,
+  TestSuiteInput,
+  TestSuiteRecord,
   ValidationIssue,
   VersionActivationRecord,
   VersionQualificationRecord,
@@ -139,6 +151,8 @@ export const testlabApi = {
     version_id?: string;
     environment_id?: string;
     requested_profile?: string;
+    target_checkout?: string | null;
+    provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
     requested_by?: string;
     idempotency_key?: string;
   }): Promise<{ lab_run_id: string; attempt_id: string | null; reused: boolean; run: LabRunRecord }> {
@@ -147,6 +161,158 @@ export const testlabApi = {
       headers: input.idempotency_key ? { "Idempotency-Key": input.idempotency_key } : undefined,
       body: JSON.stringify(input),
     });
+  },
+
+  async getRun(labRunId: string): Promise<LabRunRecord> {
+    const res = await apiRequest<{ run: LabRunRecord }>(`/api/runs/${encodeURIComponent(labRunId)}`);
+    return res.run;
+  },
+
+  async listAttemptStages(attemptId: string): Promise<AttemptStageRecord[]> {
+    const res = await apiRequest<{ stages: AttemptStageRecord[] }>(
+      `/api/attempts/${encodeURIComponent(attemptId)}/stages`,
+    );
+    return res.stages;
+  },
+
+  async listAttemptLogs(
+    attemptId: string,
+    options: { stage?: string; afterId?: number; limit?: number } = {},
+  ): Promise<AttemptLogEntry[]> {
+    const search = new URLSearchParams();
+    if (options.stage) search.set("stage", options.stage);
+    if (options.afterId) search.set("after_id", String(options.afterId));
+    if (options.limit) search.set("limit", String(options.limit));
+    const qs = search.toString();
+    const res = await apiRequest<{ logs: AttemptLogEntry[] }>(
+      `/api/attempts/${encodeURIComponent(attemptId)}/logs${qs ? `?${qs}` : ""}`,
+    );
+    return res.logs;
+  },
+
+  liveFrameUrl(attemptId: string, seq?: number): string {
+    return `/api/attempts/${encodeURIComponent(attemptId)}/live-frame${seq ? `?seq=${seq}` : ""}`;
+  },
+
+  async reconcileAttempt(attemptId: string, input: ReconcileAttemptInput): Promise<LabRunRecord> {
+    const res = await apiRequest<{ run: LabRunRecord }>(
+      `/api/attempts/${encodeURIComponent(attemptId)}/reconcile`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    return res.run;
+  },
+
+  async readArtifactText(attemptId: string, relativePath: string): Promise<string> {
+    const res = await fetch(this.artifactDownloadUrl(attemptId, relativePath));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  },
+
+  async listProvisionerCheckouts(): Promise<{
+    available: boolean;
+    reason?: string;
+    checkouts: ProvisionerCheckoutInfo[];
+  }> {
+    return apiRequest("/api/provisioner/checkouts");
+  },
+
+  async listSuites(): Promise<TestSuiteRecord[]> {
+    const res = await apiRequest<{ suites: TestSuiteRecord[] }>("/api/suites");
+    return res.suites;
+  },
+
+  async createSuite(input: TestSuiteInput): Promise<TestSuiteRecord> {
+    const res = await apiRequest<{ suite: TestSuiteRecord }>("/api/suites", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return res.suite;
+  },
+
+  async runSuite(
+    suiteId: string,
+    input: { environment_id?: string | null; target_checkout?: string | null } = {},
+  ): Promise<{ suite: TestSuiteRecord; runs: LabRunRecord[] }> {
+    return apiRequest(`/api/suites/${encodeURIComponent(suiteId)}/run`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  async listPipelines(): Promise<TestPipelineRecord[]> {
+    const res = await apiRequest<{ pipelines: TestPipelineRecord[] }>("/api/pipelines");
+    return res.pipelines;
+  },
+
+  async createPipeline(input: TestPipelineInput): Promise<TestPipelineRecord> {
+    const res = await apiRequest<{ pipeline: TestPipelineRecord }>("/api/pipelines", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return res.pipeline;
+  },
+
+  async startPipelineRun(
+    pipelineId: string,
+    input: { environment_id?: string | null; target_checkout?: string | null } = {},
+  ): Promise<{ pipeline_run: PipelineRunRecord; reused: boolean }> {
+    return apiRequest(`/api/pipelines/${encodeURIComponent(pipelineId)}/run`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  async listPipelineRuns(): Promise<PipelineRunRecord[]> {
+    const res = await apiRequest<{ pipeline_runs: PipelineRunRecord[] }>("/api/pipeline-runs");
+    return res.pipeline_runs;
+  },
+
+  async listSchedules(): Promise<ScheduleRecord[]> {
+    const res = await apiRequest<{ schedules: ScheduleRecord[] }>("/api/schedules");
+    return res.schedules;
+  },
+
+  async createSchedule(input: ScheduleInput): Promise<ScheduleRecord> {
+    const res = await apiRequest<{ schedule: ScheduleRecord }>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return res.schedule;
+  },
+
+  async updateSchedule(
+    scheduleId: string,
+    patch: Partial<ScheduleInput>,
+  ): Promise<ScheduleRecord> {
+    const res = await apiRequest<{ schedule: ScheduleRecord }>(
+      `/api/schedules/${encodeURIComponent(scheduleId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+    return res.schedule;
+  },
+
+  async listScheduleOccurrences(scheduleId: string): Promise<ScheduleOccurrenceRecord[]> {
+    const res = await apiRequest<{ occurrences: ScheduleOccurrenceRecord[] }>(
+      `/api/schedules/${encodeURIComponent(scheduleId)}/occurrences`,
+    );
+    return res.occurrences;
+  },
+
+  async tickSchedules(): Promise<ScheduleOccurrenceRecord[]> {
+    const res = await apiRequest<{ occurrences: ScheduleOccurrenceRecord[] }>(
+      "/api/schedules/tick",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    );
+    return res.occurrences;
   },
 
   async cancelRun(labRunId: string): Promise<LabRunRecord> {

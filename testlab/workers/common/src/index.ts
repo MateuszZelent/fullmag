@@ -1,7 +1,10 @@
 import type {
   AttemptArtifactRecord,
   AttemptEventRecord,
+  AttemptLogEntry,
+  AttemptStageRecord,
   LabRunRecord,
+  LiveFrameRecord,
   PackageBundleRecord,
   RunAttemptRecord,
   WorkerArtifactUploadRequest,
@@ -10,8 +13,11 @@ import type {
   WorkerCompleteAttemptRequest,
   WorkerEventBatchRequest,
   WorkerHeartbeatRequest,
+  WorkerLiveFrameRequest,
+  WorkerLogBatchRequest,
   WorkerRegisterInput,
   WorkerRegistrationRecord,
+  WorkerStageUpdateRequest,
 } from "@testlab/contracts";
 
 export {
@@ -27,6 +33,7 @@ export {
   type AttemptExecutionContext,
   type AttemptExecutionResult,
   type AttemptExecutor,
+  type ProvisionedTargetResult,
   type WorkerRunnerLoopOptions,
 } from "./runner.js";
 
@@ -136,6 +143,82 @@ export class WorkerProtocolClient {
       input,
     );
     return data!.events;
+  }
+
+  async updateStage(
+    attemptId: string,
+    input: WorkerStageUpdateRequest,
+  ): Promise<AttemptStageRecord> {
+    const { data } = await this.requestJson<{ stage: AttemptStageRecord }>(
+      "POST",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/stage`,
+      input,
+    );
+    return data!.stage;
+  }
+
+  async appendLogs(
+    attemptId: string,
+    input: WorkerLogBatchRequest,
+  ): Promise<AttemptLogEntry[]> {
+    const { data } = await this.requestJson<{ logs: AttemptLogEntry[] }>(
+      "POST",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/logs`,
+      input,
+    );
+    return data!.logs;
+  }
+
+  async pushLiveFrame(
+    attemptId: string,
+    input: WorkerLiveFrameRequest,
+  ): Promise<LiveFrameRecord> {
+    const { data } = await this.requestJson<{ frame: LiveFrameRecord }>(
+      "POST",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/live-frame`,
+      input,
+    );
+    return data!.frame;
+  }
+
+  async requestProvision(
+    attemptId: string,
+    input: {
+      worker_id: string;
+      checkout_id: string;
+      mode?: "reuse_or_build" | "rebuild";
+      gpu_access?: "auto" | "disabled" | "required";
+    },
+  ): Promise<{ job_id: string; status: string }> {
+    const { data } = await this.requestJson<{ job: { job_id: string; status: string } }>(
+      "POST",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/provision`,
+      input,
+    );
+    return data!.job;
+  }
+
+  async getProvisionJob(
+    attemptId: string,
+    jobId: string,
+  ): Promise<{
+    job_id: string;
+    status: "pending" | "running" | "ready" | "failed";
+    result: Record<string, unknown> | null;
+    error: string | null;
+  }> {
+    const { data } = await this.requestJson<{
+      job: {
+        job_id: string;
+        status: "pending" | "running" | "ready" | "failed";
+        result: Record<string, unknown> | null;
+        error: string | null;
+      };
+    }>(
+      "GET",
+      `/api/workers/attempts/${encodeURIComponent(attemptId)}/provision/${encodeURIComponent(jobId)}`,
+    );
+    return data!.job;
   }
 
   async fetchPackage(packageSha256: string): Promise<PackageBundleRecord> {

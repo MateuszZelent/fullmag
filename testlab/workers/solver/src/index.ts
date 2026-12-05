@@ -148,6 +148,17 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     const { assignment } = ctx;
     const scriptPath = path.join(ctx.packageDir, "scenario.py");
     if (!existsSync(scriptPath)) {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: "Pominięto — brak pliku scenario.py.",
+      });
+      await ctx.updateStage("readiness", "skipped", {
+        summary: "Pominięto — brak pliku wykonawczego.",
+      });
+      await ctx.updateStage("execution", "failed", {
+        summary: "Brak pliku scenario.py w pakiecie wersji.",
+      });
+      ctx.appendLog("execution", "BŁĄD: Pakiet scenariusza nie zawiera pliku scenario.py.", "stderr");
+      await ctx.flushLogs();
       await ctx.emitEvent({
         level: "error",
         event_type: "solver.missing_entrypoint",
@@ -163,8 +174,64 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
+    // Stage 1: Optional Fullmag checkout provisioning when targeting Fullmag Docker DEV
+    let provisionedSoftwareLabel: string | null = null;
+    const wantsFullmagProvision =
+      Boolean(assignment.target_checkout) ||
+      assignment.environment.capabilities.includes("fullmag-checkout-provision");
+    if (wantsFullmagProvision) {
+      const checkoutId = assignment.target_checkout || "master";
+      const provMode = assignment.provision_mode === "rebuild" ? "rebuild" : "reuse_or_build";
+      await ctx.updateStage("checkout_build", "running", {
+        title: `Budowanie i start kontenera Fullmag (${checkoutId})`,
+        summary: `Przygotowywanie grupy Docker Compose dla checkoutu '${checkoutId}'...`,
+      });
+      try {
+        const provisioned = await ctx.provisionFullmagCheckout({
+          checkoutId,
+          mode: provMode,
+          stageKey: "checkout_build",
+        });
+        provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
+        await ctx.updateStage("checkout_build", "completed", {
+          summary: provisioned.reusedRunningGroup
+            ? `Użyto aktywnej grupy ${provisioned.composeProject} (${provisionedSoftwareLabel})`
+            : `Zbudowano i uruchomiono ${provisioned.composeProject} (${provisionedSoftwareLabel})`,
+          targetCommit: provisioned.commitSha || null,
+          targetSoftwareVersion: provisionedSoftwareLabel,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        ctx.appendLog("checkout_build", `Niepowodzenie przygotowania kontenera: ${detail}`, "stderr");
+        await ctx.updateStage("checkout_build", "failed", { summary: detail.slice(0, 240) });
+        await ctx.updateStage("readiness", "skipped", { summary: "Pominięto po błędzie budowania." });
+        await ctx.updateStage("execution", "skipped", { summary: "Pominięto po błędzie budowania." });
+        await ctx.flushLogs();
+        return {
+          status: "failed",
+          verdict: "infra_error",
+          verifyArtifacts: true,
+          solverCompleted: false,
+          targetExecutionId: null,
+          message: `Błąd przygotowania kontenera Fullmag (${checkoutId}): ${detail}`,
+        };
+      }
+    } else {
+      await ctx.updateStage("checkout_build", "skipped", {
+        summary: `Środowisko neutralne (${assignment.environment.environment_id}) — bez przebudowy checkoutu`,
+      });
+    }
+
+    // Stage 2: Solver runtime readiness
+    await ctx.updateStage("readiness", "running", {
+      summary: "Sprawdzanie interpretera Python i środowiska wykonawczego...",
+    });
     const readiness = await this.checkReady();
     if (!readiness.ready) {
+      ctx.appendLog("readiness", `Interpreter Pythona nie jest gotowy: ${readiness.detail}`, "stderr");
+      await ctx.updateStage("readiness", "failed", { summary: readiness.detail });
+      await ctx.updateStage("execution", "skipped", { summary: "Pominięto — środowisko niegotowe." });
+      await ctx.flushLogs();
       return {
         status: "failed",
         verdict: "infra_error",
@@ -174,6 +241,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         message: `Interpreter Pythona nie jest gotowy: ${readiness.detail}`,
       };
     }
+    ctx.appendLog("readiness", `Środowisko solvera gotowe: ${readiness.detail}`, "system");
+    await ctx.updateStage("readiness", "completed", {
+      summary: `Gotowe (${provisionedSoftwareLabel ?? readiness.detail})`,
+    });
+
+    // Stage 3: Execute solver script with live stdout/stderr streaming
+    await ctx.updateStage("execution", "running", {
+      summary: `Uruchamianie scenario.py (profil: ${assignment.requested_profile})...`,
+    });
 
     const { targetExecutionId } = await this.submitAttempt(assignment);
     // Persist target_execution_id with Portal before launching process
@@ -221,6 +297,13 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     const startNs = process.hrtime.bigint();
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutPartial = "";
+    let stderrPartial = "";
+    ctx.appendLog(
+      "execution",
+      `▶ Start scenario.py (target_execution_id=${targetExecutionId}, profil=${assignment.requested_profile})`,
+      "step",
+    );
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       const child = spawn(this.pythonBin, [wrapperPath, scriptPath, rusagePath], {
@@ -234,8 +317,24 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         telemetry.start(child.pid);
       }
 
-      child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+        stdoutPartial += chunk.toString("utf8");
+        const lines = stdoutPartial.split(/\r?\n/);
+        stdoutPartial = lines.pop() ?? "";
+        for (const l of lines) {
+          if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+        }
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+        stderrPartial += chunk.toString("utf8");
+        const lines = stderrPartial.split(/\r?\n/);
+        stderrPartial = lines.pop() ?? "";
+        for (const l of lines) {
+          if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+        }
+      });
 
       const onAbort = () => {
         killProcessGroup(child.pid, "SIGTERM");
@@ -262,10 +361,19 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       });
     });
 
+    if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
+    if (stderrPartial.length > 0) ctx.appendLog("execution", stderrPartial, "stderr");
+
     const solverDurationMs = Math.max(
       1,
       Math.round(Number((process.hrtime.bigint() - startNs) / 1_000_000n)),
     );
+    ctx.appendLog(
+      "execution",
+      `${exitCode === 0 ? "✓" : "✗"} Zakończono scenario.py (exit=${String(exitCode)}, czas=${solverDurationMs} ms)`,
+      exitCode === 0 ? "step" : "stderr",
+    );
+    await ctx.flushLogs();
 
     let fallbackRusage: { cpuTimeS: number; ramPeakBytes: number } | null = null;
     if (existsSync(rusagePath)) {
@@ -335,6 +443,19 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       },
     });
 
+    const ok = exitCode === 0;
+    await ctx.updateStage(
+      "execution",
+      ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
+      {
+        summary: ctx.isCancelled()
+          ? "Anulowano przez operatora"
+          : ok
+            ? `Wykonano scenario.py w ${solverDurationMs} ms (${outputFiles.length} artefaktów)`
+            : `Skrypt scenario.py zakończył się błędem (exit=${String(exitCode)})`,
+      },
+    );
+
     if (ctx.isCancelled()) {
       return {
         status: "cancelled",
@@ -343,7 +464,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         solverCompleted: false,
         solverExitCode: exitCode,
         resolvedProfile: assignment.requested_profile,
-        targetSoftwareVersion: this.cachedSoftwareVersion ?? undefined,
+        targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
         targetExecutionId,
         solverDurationMs,
         telemetry: collectedTelemetry.summary,
@@ -360,7 +481,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         solverExitCode: exitCode,
         targetConfirmedStopped: true,
         resolvedProfile: assignment.requested_profile,
-        targetSoftwareVersion: this.cachedSoftwareVersion ?? undefined,
+        targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
         targetExecutionId,
         solverDurationMs,
         telemetry: collectedTelemetry.summary,
@@ -368,7 +489,6 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
-    const ok = exitCode === 0;
     return {
       status: ok ? "completed" : "failed",
       verifyArtifacts: true,
@@ -376,7 +496,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       solverExitCode: exitCode,
       targetConfirmedStopped: true,
       resolvedProfile: assignment.requested_profile,
-      targetSoftwareVersion: this.cachedSoftwareVersion ?? undefined,
+      targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
       targetExecutionId,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,

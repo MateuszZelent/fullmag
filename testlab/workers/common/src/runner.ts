@@ -5,15 +5,29 @@ import path from "node:path";
 import type {
   AttemptArtifactRecord,
   AttemptEvidenceRecord,
+  AttemptLogStream,
+  AttemptStageKey,
+  AttemptStageStatus,
   AttemptTelemetrySummary,
   ScenarioMode,
   Verdict,
   WorkerClaimAssignment,
   WorkerEventInput,
+  WorkerLogLineInput,
   WorkerType,
 } from "@testlab/contracts";
 
 import { WorkerProtocolClient } from "./index.js";
+
+export interface ProvisionedTargetResult {
+  readonly targetUrl: string;
+  readonly hostUrl: string | null;
+  readonly checkoutId: string;
+  readonly branch: string;
+  readonly commitSha: string;
+  readonly composeProject: string;
+  readonly reusedRunningGroup: boolean;
+}
 
 export interface AttemptExecutionContext {
   readonly assignment: WorkerClaimAssignment;
@@ -25,6 +39,40 @@ export interface AttemptExecutionContext {
   readonly isTimedOut: () => boolean;
   readonly setTargetExecutionId: (targetExecutionId: string) => Promise<void>;
   readonly emitEvent: (event: WorkerEventInput) => Promise<void>;
+  readonly updateStage: (
+    stageKey: AttemptStageKey,
+    status: AttemptStageStatus,
+    options?: {
+      title?: string;
+      position?: number;
+      summary?: string | null;
+      targetCommit?: string | null;
+      targetSoftwareVersion?: string | null;
+    },
+  ) => Promise<void>;
+  readonly appendLog: (
+    stageKey: AttemptStageKey,
+    line: string,
+    stream?: AttemptLogStream,
+  ) => void;
+  readonly appendLogs: (lines: readonly WorkerLogLineInput[]) => Promise<void>;
+  readonly flushLogs: () => Promise<void>;
+  readonly pushLiveFrame: (frame: {
+    contentBase64: string;
+    mimeType?: "image/jpeg" | "image/png";
+    width?: number | null;
+    height?: number | null;
+    url?: string | null;
+    activeStep?: string | null;
+    activeAction?: string | null;
+    capturedAt?: string;
+  }) => Promise<void>;
+  readonly provisionFullmagCheckout: (options: {
+    checkoutId: string;
+    mode?: "reuse_or_build" | "rebuild";
+    gpuAccess?: "auto" | "disabled" | "required";
+    stageKey?: AttemptStageKey;
+  }) => Promise<ProvisionedTargetResult>;
   readonly uploadArtifact: (
     relativePath: string,
     content: Buffer | string,
@@ -297,6 +345,152 @@ export class WorkerRunnerLoop {
         await sendHeartbeat();
       };
 
+      const logBuffer: WorkerLogLineInput[] = [];
+      let flushPromise: Promise<void> | null = null;
+      const flushLogs = async (): Promise<void> => {
+        if (flushPromise) {
+          await flushPromise;
+        }
+        if (logBuffer.length === 0) return;
+        const batch = logBuffer.splice(0, 200);
+        flushPromise = this.options.client
+          .appendLogs(assignment.attempt_id, {
+            worker_id: this.options.workerId,
+            lease_token: assignment.lease_token,
+            lease_generation: assignment.lease_generation,
+            lines: batch,
+          })
+          .then(() => undefined)
+          .catch(() => {
+            // Non-fatal: keep running even if a single live log flush races with completion.
+          })
+          .finally(() => {
+            flushPromise = null;
+          });
+        await flushPromise;
+        if (logBuffer.length > 0) {
+          await flushLogs();
+        }
+      };
+
+      const logFlushTimer = setInterval(() => {
+        if (logBuffer.length > 0) {
+          void flushLogs();
+        }
+      }, 200);
+      logFlushTimer.unref();
+
+      const appendLog = (
+        stageKey: AttemptStageKey,
+        line: string,
+        stream: AttemptLogStream = "stdout",
+      ): void => {
+        const clean = line.replace(/\r$/, "");
+        if (!clean && stream !== "stdout") return;
+        logBuffer.push({
+          stage_key: stageKey,
+          stream,
+          line: clean,
+          created_at: new Date().toISOString(),
+        });
+        if (logBuffer.length >= 40) {
+          void flushLogs();
+        }
+      };
+
+      const appendLogs = async (lines: readonly WorkerLogLineInput[]): Promise<void> => {
+        if (lines.length === 0) return;
+        logBuffer.push(...lines);
+        await flushLogs();
+      };
+
+      const updateStage: AttemptExecutionContext["updateStage"] = async (
+        stageKey,
+        status,
+        options = {},
+      ) => {
+        await flushLogs();
+        await this.options.client.updateStage(assignment.attempt_id, {
+          worker_id: this.options.workerId,
+          lease_token: assignment.lease_token,
+          lease_generation: assignment.lease_generation,
+          stage_key: stageKey,
+          status,
+          title: options.title,
+          position: options.position,
+          summary: options.summary,
+          target_commit: options.targetCommit,
+          target_software_version: options.targetSoftwareVersion,
+        });
+      };
+
+      const pushLiveFrame: AttemptExecutionContext["pushLiveFrame"] = async (frame) => {
+        try {
+          await this.options.client.pushLiveFrame(assignment.attempt_id, {
+            worker_id: this.options.workerId,
+            lease_token: assignment.lease_token,
+            lease_generation: assignment.lease_generation,
+            content_base64: frame.contentBase64,
+            mime_type: frame.mimeType ?? "image/jpeg",
+            width: frame.width ?? null,
+            height: frame.height ?? null,
+            url: frame.url ?? null,
+            active_step: frame.activeStep ?? null,
+            active_action: frame.activeAction ?? null,
+            captured_at: frame.capturedAt ?? new Date().toISOString(),
+          });
+        } catch {
+          // Best-effort live preview; never abort a test run if one preview frame drops.
+        }
+      };
+
+      const provisionFullmagCheckout: AttemptExecutionContext["provisionFullmagCheckout"] = async (
+        options,
+      ) => {
+        const stageKey = options.stageKey ?? "checkout_build";
+        appendLog(
+          stageKey,
+          `Zlecanie przygotowania checkoutu Fullmag '${options.checkoutId}' (tryb: ${options.mode ?? "reuse_or_build"}) do hostowego agenta provisionera...`,
+          "system",
+        );
+        await flushLogs();
+
+        const job = await this.options.client.requestProvision(assignment.attempt_id, {
+          worker_id: this.options.workerId,
+          checkout_id: options.checkoutId,
+          mode: options.mode ?? "reuse_or_build",
+          gpu_access: options.gpuAccess ?? "auto",
+        });
+
+        while (!abortController.signal.aborted) {
+          const state = await this.options.client.getProvisionJob(
+            assignment.attempt_id,
+            job.job_id,
+          );
+          if (state.status === "failed") {
+            throw new Error(state.error || "Provisioner Fullmaga zgłosił niepowodzenie.");
+          }
+          if (state.status === "ready" && state.result) {
+            const evt = state.result;
+            const ready: ProvisionedTargetResult = {
+              targetUrl: String(evt.target_url ?? ""),
+              hostUrl: typeof evt.host_url === "string" ? evt.host_url : null,
+              checkoutId: String(evt.checkout_id ?? options.checkoutId),
+              branch: String(evt.branch ?? options.checkoutId),
+              commitSha: String(evt.commit_sha ?? ""),
+              composeProject: String(evt.compose_project ?? ""),
+              reusedRunningGroup: Boolean(evt.reused_running_group),
+            };
+            if (!ready.targetUrl) {
+              throw new Error("Provisioner nie zwrócił docelowego adresu URL kontenera Fullmag.");
+            }
+            return ready;
+          }
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        throw new Error("Anulowano lub przekroczono czas oczekiwania na provisioner Fullmaga.");
+      };
+
       const ctx: AttemptExecutionContext = {
         assignment,
         workDir,
@@ -307,6 +501,12 @@ export class WorkerRunnerLoop {
         isTimedOut: () => timedOut,
         setTargetExecutionId,
         emitEvent,
+        updateStage,
+        appendLog,
+        appendLogs,
+        flushLogs,
+        pushLiveFrame,
+        provisionFullmagCheckout,
         uploadArtifact,
         uploadFile,
       };
@@ -321,7 +521,13 @@ export class WorkerRunnerLoop {
         },
       });
 
-      const outcome = await this.options.executor(ctx);
+      let outcome: AttemptExecutionResult;
+      try {
+        outcome = await this.options.executor(ctx);
+      } finally {
+        clearInterval(logFlushTimer);
+        await flushLogs();
+      }
 
       clearInterval(hbTimer);
       clearTimeout(timeoutTimer);

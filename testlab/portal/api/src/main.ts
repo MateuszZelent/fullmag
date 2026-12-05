@@ -42,7 +42,9 @@ function loadWorkerCredentialsFromEnv(): WorkerCredentialBinding[] {
   const solverToken = process.env.TESTLAB_SOLVER_WORKER_TOKEN?.trim();
   if (solverToken) {
     const solverId = process.env.TESTLAB_SOLVER_WORKER_ID?.trim() || "runner-solver-1";
-    const solverEnvs = (process.env.TESTLAB_SOLVER_WORKER_ENVS ?? "env-solver-cpu,env-solver-gpu")
+    const solverEnvs = (
+      process.env.TESTLAB_SOLVER_WORKER_ENVS ?? "env-solver-cpu,env-solver-gpu,env-fullmag-solver"
+    )
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
@@ -57,7 +59,7 @@ function loadWorkerCredentialsFromEnv(): WorkerCredentialBinding[] {
   const uiToken = process.env.TESTLAB_UI_WORKER_TOKEN?.trim();
   if (uiToken) {
     const uiId = process.env.TESTLAB_UI_WORKER_ID?.trim() || "runner-ui-1";
-    const uiEnvs = (process.env.TESTLAB_UI_WORKER_ENVS ?? "env-app-ui")
+    const uiEnvs = (process.env.TESTLAB_UI_WORKER_ENVS ?? "env-app-ui,env-fullmag-ui")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
@@ -78,6 +80,8 @@ const dbPath = process.env.TESTLAB_DB_PATH ?? "/var/lib/testlab/db/testlab.sqlit
 const artifactsDir = process.env.TESTLAB_ARTIFACTS_DIR ?? "/var/lib/testlab/artifacts";
 const webDistDir =
   process.env.TESTLAB_WEB_DIST_DIR ?? path.resolve(__dirname, "../../web/dist");
+const provisionerUrl = process.env.TESTLAB_PROVISIONER_URL?.trim() || null;
+const provisionerToken = process.env.TESTLAB_PROVISIONER_TOKEN?.trim() || null;
 const workerCredentials = loadWorkerCredentialsFromEnv();
 
 const store = new TestLabStore({ dbPath, artifactsDir });
@@ -85,7 +89,24 @@ const server = createPortalServer({
   store,
   webDistDir,
   workerCredentials,
+  provisionerUrl,
+  provisionerToken,
 });
+
+// Background scheduler ticker (idempotent logical keys guard against duplicates across restarts).
+const scheduleTimer = setInterval(() => {
+  try {
+    store.tickSchedules();
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "testlab.portal.scheduler_error",
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+}, 15_000);
+scheduleTimer.unref();
 
 server.listen(port, host, () => {
   console.log(

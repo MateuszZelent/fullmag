@@ -360,6 +360,59 @@ export interface ResourceReservationRecord {
   readonly released_at: string | null;
 }
 
+export type AttemptStageKey =
+  | "checkout_build"
+  | "readiness"
+  | "execution"
+  | "verification"
+  | (string & {});
+
+export type AttemptStageStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export type AttemptLogStream = "build" | "system" | "step" | "stdout" | "stderr" | "verify";
+
+export interface AttemptStageRecord {
+  readonly stage_id: string;
+  readonly attempt_id: string;
+  readonly stage_key: AttemptStageKey;
+  readonly title: string;
+  readonly position: number;
+  readonly status: AttemptStageStatus;
+  readonly summary: string | null;
+  readonly started_at: string | null;
+  readonly finished_at: string | null;
+  readonly duration_ms: number | null;
+  readonly updated_at: string;
+}
+
+export interface AttemptLogEntry {
+  readonly log_id: number;
+  readonly attempt_id: string;
+  readonly stage_key: AttemptStageKey;
+  readonly stream: AttemptLogStream;
+  readonly line: string;
+  readonly created_at: string;
+}
+
+export interface LiveFrameRecord {
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly seq: number;
+  readonly mime_type: "image/jpeg" | "image/png";
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly url: string | null;
+  readonly active_step: string | null;
+  readonly active_action: string | null;
+  readonly captured_at: string;
+}
+
 export interface RunAttemptRecord {
   readonly attempt_id: string;
   readonly lab_run_id: string;
@@ -371,6 +424,9 @@ export interface RunAttemptRecord {
   readonly environment_id: string;
   readonly requested_profile: string;
   readonly resolved_profile: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly target_software_version: string | null;
   readonly target_execution_id: string | null;
   readonly status: AttemptStatus;
@@ -385,6 +441,7 @@ export interface RunAttemptRecord {
   readonly started_at: string | null;
   readonly finished_at: string | null;
   readonly solver_duration_ms: number | null;
+  readonly stages: readonly AttemptStageRecord[];
   readonly reservations: readonly ResourceReservationRecord[];
   readonly evidence: readonly AttemptEvidenceRecord[];
   readonly telemetry: AttemptTelemetrySummary | null;
@@ -401,6 +458,9 @@ export interface LabRunRecord {
   readonly ui_scope: UiScope | null;
   readonly environment_id: string;
   readonly requested_profile: string;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly status: RunStatus;
   readonly verdict: Verdict | null;
   readonly idempotency_key: string | null;
@@ -461,6 +521,8 @@ export interface WorkerClaimAssignment {
   readonly ui_scope: UiScope | null;
   readonly environment: EnvironmentRecord;
   readonly requested_profile: string;
+  readonly target_checkout?: string | null;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
   readonly timeout_s: number;
   readonly manifest: ScenarioManifestV1;
   readonly manifest_yaml: string;
@@ -493,6 +555,47 @@ export interface WorkerEventBatchRequest {
   readonly lease_token: string;
   readonly lease_generation: number;
   readonly events: readonly WorkerEventInput[];
+}
+
+export interface WorkerStageUpdateRequest {
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly stage_key: AttemptStageKey;
+  readonly title?: string;
+  readonly position?: number;
+  readonly status: AttemptStageStatus;
+  readonly summary?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_software_version?: string | null;
+}
+
+export interface WorkerLogLineInput {
+  readonly stage_key: AttemptStageKey;
+  readonly stream?: AttemptLogStream;
+  readonly line: string;
+  readonly created_at?: string;
+}
+
+export interface WorkerLogBatchRequest {
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly lines: readonly WorkerLogLineInput[];
+}
+
+export interface WorkerLiveFrameRequest {
+  readonly worker_id: string;
+  readonly lease_token: string;
+  readonly lease_generation: number;
+  readonly mime_type?: "image/jpeg" | "image/png";
+  readonly content_base64: string;
+  readonly width?: number | null;
+  readonly height?: number | null;
+  readonly url?: string | null;
+  readonly active_step?: string | null;
+  readonly active_action?: string | null;
+  readonly captured_at?: string;
 }
 
 export interface WorkerArtifactUploadRequest {
@@ -663,4 +766,149 @@ export interface ScenarioVersionDiffRecord {
   };
   readonly yaml_diff: readonly VersionDiffLine[];
   readonly entrypoint_diff: readonly VersionDiffLine[];
+}
+
+// ── Stage 4: Suites, Pipelines, Schedules, CI & Fullmag Provisioner ──
+
+export interface TestSuiteRecord {
+  readonly suite_id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly version_number: number;
+  readonly scenario_ids: readonly string[];
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface TestSuiteInput {
+  readonly suite_id?: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly scenario_ids: readonly string[];
+  readonly created_by?: string;
+}
+
+export interface PipelineStageDefinition {
+  readonly stage_id: string;
+  readonly name: string;
+  readonly suite_id?: string | null;
+  readonly scenario_ids?: readonly string[];
+  readonly depends_on: readonly string[];
+  readonly required: boolean;
+}
+
+export interface TestPipelineRecord {
+  readonly pipeline_id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly version_number: number;
+  readonly stages: readonly PipelineStageDefinition[];
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface TestPipelineInput {
+  readonly pipeline_id?: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly stages: readonly PipelineStageDefinition[];
+  readonly created_by?: string;
+}
+
+export interface PipelineStageExecutionState {
+  readonly stage_id: string;
+  readonly name: string;
+  readonly status: "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
+  readonly blocked_reason: string | null;
+  readonly run_ids: readonly string[];
+}
+
+export interface PipelineRunRecord {
+  readonly pipeline_run_id: string;
+  readonly pipeline_id: string;
+  readonly pipeline_version: number;
+  readonly trigger_source: RunTriggerSource;
+  readonly environment_id: string | null;
+  readonly target_checkout: string | null;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly verdict: Verdict | null;
+  readonly stages: readonly PipelineStageExecutionState[];
+  readonly run_ids: readonly string[];
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface ScheduleRecord {
+  readonly schedule_id: string;
+  readonly name: string;
+  readonly target_kind: "scenario" | "suite" | "pipeline";
+  readonly target_id: string;
+  readonly environment_id: string | null;
+  readonly target_checkout: string | null;
+  readonly version_policy: "active" | "latest";
+  readonly interval_minutes: number;
+  readonly timezone: string;
+  readonly enabled: boolean;
+  readonly last_triggered_at: string | null;
+  readonly next_run_at: string;
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface ScheduleInput {
+  readonly name: string;
+  readonly target_kind: "scenario" | "suite" | "pipeline";
+  readonly target_id: string;
+  readonly environment_id?: string | null;
+  readonly target_checkout?: string | null;
+  readonly version_policy?: "active" | "latest";
+  readonly interval_minutes: number;
+  readonly timezone?: string;
+  readonly enabled?: boolean;
+  readonly created_by?: string;
+}
+
+export interface ScheduleOccurrenceRecord {
+  readonly occurrence_id: string;
+  readonly schedule_id: string;
+  readonly logical_key: string;
+  readonly scheduled_for: string;
+  readonly status: "triggered" | "skipped_overlap" | "failed";
+  readonly lab_run_id: string | null;
+  readonly pipeline_run_id: string | null;
+  readonly detail: string | null;
+  readonly created_at: string;
+}
+
+export interface ProvisionerCheckoutInfo {
+  readonly checkout_id: string;
+  readonly label: string;
+  readonly path: string;
+  readonly branch: string;
+  readonly commit_sha: string;
+  readonly compose_project: string;
+  readonly is_main: boolean;
+  readonly running: boolean;
+  readonly healthy: boolean;
+  readonly frontend_port: number | null;
+}
+
+export interface PortalStreamMessage {
+  readonly type:
+    | "snapshot"
+    | "run.updated"
+    | "stage.updated"
+    | "log.appended"
+    | "event.created"
+    | "live_frame.updated"
+    | "worker.updated"
+    | "pipeline_run.updated";
+  readonly lab_run_id?: string;
+  readonly attempt_id?: string;
+  readonly payload: unknown;
+  readonly emitted_at: string;
 }

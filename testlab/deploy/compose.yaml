@@ -15,10 +15,14 @@ services:
       TESTLAB_WEB_DIST_DIR: /app/portal/web/dist
       TESTLAB_SOLVER_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
       TESTLAB_SOLVER_WORKER_ID: runner-solver-1
-      TESTLAB_SOLVER_WORKER_ENVS: env-solver-cpu,env-solver-gpu
+      TESTLAB_SOLVER_WORKER_ENVS: env-solver-cpu,env-solver-gpu,env-fullmag-solver
       TESTLAB_UI_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
       TESTLAB_UI_WORKER_ID: runner-ui-1
-      TESTLAB_UI_WORKER_ENVS: env-app-ui
+      TESTLAB_UI_WORKER_ENVS: env-app-ui,env-fullmag-ui
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - testlab_sqlite_data:/var/lib/testlab/db
       - testlab_artifacts_data:/var/lib/testlab/artifacts
@@ -37,9 +41,13 @@ services:
       TESTLAB_PORTAL_URL: http://portal:8080
       TESTLAB_WORKER_ID: runner-solver-1
       TESTLAB_WORKER_TOKEN: ${TESTLAB_SOLVER_WORKER_TOKEN:-testlab-local-solver-token-v1}
-      TESTLAB_ENVIRONMENT_IDS: env-solver-cpu,env-solver-gpu
+      TESTLAB_ENVIRONMENT_IDS: env-solver-cpu,env-solver-gpu,env-fullmag-solver
       TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
       TESTLAB_DISABLE_GPU_PROBE: ${TESTLAB_DISABLE_GPU_PROBE:-0}
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     networks:
       - testlab-internal
@@ -56,8 +64,12 @@ services:
       TESTLAB_PORTAL_URL: http://portal:8080
       TESTLAB_WORKER_ID: runner-ui-1
       TESTLAB_WORKER_TOKEN: ${TESTLAB_UI_WORKER_TOKEN:-testlab-local-ui-token-v1}
-      TESTLAB_ENVIRONMENT_IDS: env-app-ui
+      TESTLAB_ENVIRONMENT_IDS: env-app-ui,env-fullmag-ui
       TESTLAB_POLL_INTERVAL_MS: ${TESTLAB_POLL_INTERVAL_MS:-1000}
+      TESTLAB_PROVISIONER_URL: ${TESTLAB_PROVISIONER_URL:-http://host.docker.internal:4189}
+      TESTLAB_PROVISIONER_TOKEN: ${TESTLAB_PROVISIONER_TOKEN:-testlab-local-provisioner-token-v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     networks:
       - testlab-internal

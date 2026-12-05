@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,6 +16,11 @@ import {
   type AttemptArtifactRecord,
   type AttemptEvidenceRecord,
   type AttemptEventRecord,
+  type AttemptLogEntry,
+  type AttemptLogStream,
+  type AttemptStageKey,
+  type AttemptStageRecord,
+  type AttemptStageStatus,
   type AttemptTelemetrySummary,
   type AuthoringClientId,
   type AuthoringSessionActionRecord,
@@ -23,9 +29,14 @@ import {
   type EnvironmentRecord,
   type GpuDeviceTelemetrySummary,
   type LabRunRecord,
+  type LiveFrameRecord,
   type NumericCloseAssertion,
   type PackageBundleRecord,
+  type PipelineRunRecord,
+  type PipelineStageDefinition,
+  type PipelineStageExecutionState,
   type PortalStatusSnapshot,
+  type PortalStreamMessage,
   type ReconcileAttemptInput,
   type ReferenceArtifactInput,
   type ReferenceArtifactRecord,
@@ -39,6 +50,13 @@ import {
   type ScenarioRecord,
   type ScenarioVersionDiffRecord,
   type ScenarioVersionRecord,
+  type ScheduleInput,
+  type ScheduleOccurrenceRecord,
+  type ScheduleRecord,
+  type TestPipelineInput,
+  type TestPipelineRecord,
+  type TestSuiteInput,
+  type TestSuiteRecord,
   type UiScope,
   type Verdict,
   type VersionActivationRecord,
@@ -49,8 +67,11 @@ import {
   type WorkerCompleteAttemptRequest,
   type WorkerEventBatchRequest,
   type WorkerHeartbeatRequest,
+  type WorkerLiveFrameRequest,
+  type WorkerLogBatchRequest,
   type WorkerRegisterInput,
   type WorkerRegistrationRecord,
+  type WorkerStageUpdateRequest,
   type WorkerType,
 } from "@testlab/contracts";
 import {
@@ -81,6 +102,8 @@ export interface EnqueueRunInput {
   readonly version_id?: string | null;
   readonly environment_id?: string | null;
   readonly requested_profile?: string | null;
+  readonly target_checkout?: string | null;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
   readonly trigger_source?: RunTriggerSource;
   readonly requested_by?: string;
   readonly idempotency_key?: string | null;
@@ -250,14 +273,42 @@ function addSecondsIso(seconds: number): string {
   return new Date(Date.now() + seconds * 1000).toISOString();
 }
 
+export interface StoredLiveFrame {
+  readonly meta: LiveFrameRecord;
+  readonly buffer: Buffer;
+}
+
+const MAX_CACHED_LIVE_FRAMES = 32;
+const MAX_LIVE_FRAME_BYTES = 2 * 1024 * 1024;
+const VALID_STAGE_STATUSES: ReadonlySet<AttemptStageStatus> = new Set([
+  "pending",
+  "running",
+  "completed",
+  "failed",
+  "skipped",
+  "cancelled",
+]);
+const VALID_LOG_STREAMS: ReadonlySet<AttemptLogStream> = new Set([
+  "build",
+  "system",
+  "step",
+  "stdout",
+  "stderr",
+  "verify",
+]);
+
 export class TestLabStore {
   readonly dbPath: string;
   readonly artifactsDir: string;
   private readonly db: DatabaseSync;
+  private readonly streamBus = new EventEmitter();
+  private readonly liveFrames = new Map<string, StoredLiveFrame>();
+  private liveFrameSeq = 0;
 
   constructor(options: TestLabStoreOptions) {
     this.dbPath = options.dbPath;
     this.artifactsDir = options.artifactsDir;
+    this.streamBus.setMaxListeners(128);
 
     if (options.dbPath !== ":memory:") {
       mkdirSync(path.dirname(options.dbPath), { recursive: true });
@@ -271,7 +322,31 @@ export class TestLabStore {
     seedDefaultEnvironments(this.db);
   }
 
+  subscribe(listener: (message: PortalStreamMessage) => void): () => void {
+    this.streamBus.on("message", listener);
+    return () => {
+      this.streamBus.off("message", listener);
+    };
+  }
+
+  private emitStream(
+    type: PortalStreamMessage["type"],
+    payload: unknown,
+    scope?: { lab_run_id?: string; attempt_id?: string },
+  ): void {
+    const message: PortalStreamMessage = {
+      type,
+      ...(scope?.lab_run_id ? { lab_run_id: scope.lab_run_id } : {}),
+      ...(scope?.attempt_id ? { attempt_id: scope.attempt_id } : {}),
+      payload,
+      emitted_at: nowIso(),
+    };
+    this.streamBus.emit("message", message);
+  }
+
   close(): void {
+    this.streamBus.removeAllListeners();
+    this.liveFrames.clear();
     this.db.close();
   }
 
@@ -1157,6 +1232,12 @@ export class TestLabStore {
           "SELECT * FROM attempt_artifacts WHERE attempt_id = ? ORDER BY created_at ASC, relative_path ASC",
         )
         .all(attemptId) as Record<string, unknown>[];
+      const stageRows = this.db
+        .prepare(
+          "SELECT * FROM attempt_stages WHERE attempt_id = ? ORDER BY position ASC, stage_id ASC",
+        )
+        .all(attemptId) as Record<string, unknown>[];
+      const stages: AttemptStageRecord[] = stageRows.map((s) => this.mapAttemptStage(s));
       const artifacts = artifactRows.map((a) => this.mapAttemptArtifact(a));
       const parsedResult =
         typeof row.result_json === "string" && row.result_json.length > 0
@@ -1259,6 +1340,18 @@ export class TestLabStore {
         environment_id: String(row.environment_id),
         requested_profile: String(row.requested_profile),
         resolved_profile: row.resolved_profile === null ? null : String(row.resolved_profile),
+        target_checkout:
+          row.target_checkout === null || row.target_checkout === undefined
+            ? null
+            : String(row.target_checkout),
+        target_commit:
+          row.target_commit === null || row.target_commit === undefined
+            ? null
+            : String(row.target_commit),
+        provision_mode:
+          row.provision_mode === null || row.provision_mode === undefined
+            ? null
+            : (String(row.provision_mode) as RunAttemptRecord["provision_mode"]),
         target_software_version:
           row.target_software_version === null ? null : String(row.target_software_version),
         target_execution_id:
@@ -1277,6 +1370,7 @@ export class TestLabStore {
         finished_at: row.finished_at === null ? null : String(row.finished_at),
         solver_duration_ms:
           row.solver_duration_ms === null ? null : Number(row.solver_duration_ms),
+        stages,
         reservations,
         evidence,
         telemetry,
@@ -1284,6 +1378,23 @@ export class TestLabStore {
         result: parsedResult,
       };
     });
+  }
+
+  private mapAttemptStage(row: Record<string, unknown>): AttemptStageRecord {
+    return {
+      stage_id: String(row.stage_id),
+      attempt_id: String(row.attempt_id),
+      stage_key: String(row.stage_key) as AttemptStageKey,
+      title: String(row.title),
+      position: Number(row.position),
+      status: String(row.status) as AttemptStageStatus,
+      summary: row.summary === null || row.summary === undefined ? null : String(row.summary),
+      started_at: row.started_at === null || row.started_at === undefined ? null : String(row.started_at),
+      finished_at: row.finished_at === null || row.finished_at === undefined ? null : String(row.finished_at),
+      duration_ms:
+        row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
+      updated_at: String(row.updated_at),
+    };
   }
 
   private mapRun(row: Record<string, unknown>): LabRunRecord {
@@ -1299,6 +1410,18 @@ export class TestLabStore {
       ui_scope: row.ui_scope === null ? null : (row.ui_scope as UiScope),
       environment_id: String(row.environment_id),
       requested_profile: String(row.requested_profile),
+      target_checkout:
+        row.target_checkout === null || row.target_checkout === undefined
+          ? null
+          : String(row.target_checkout),
+      target_commit:
+        row.target_commit === null || row.target_commit === undefined
+          ? null
+          : String(row.target_commit),
+      provision_mode:
+        row.provision_mode === null || row.provision_mode === undefined
+          ? null
+          : (String(row.provision_mode) as LabRunRecord["provision_mode"]),
       status: row.status as LabRunRecord["status"],
       verdict: row.verdict === null ? null : (row.verdict as LabRunRecord["verdict"]),
       idempotency_key: row.idempotency_key === null ? null : String(row.idempotency_key),
@@ -1330,6 +1453,16 @@ export class TestLabStore {
       typeof input.requested_profile === "string" && input.requested_profile.trim().length > 0
         ? input.requested_profile.trim()
         : null;
+    const rawTargetCheckout =
+      typeof input.target_checkout === "string" && input.target_checkout.trim().length > 0
+        ? input.target_checkout.trim()
+        : null;
+    const rawProvisionMode =
+      input.provision_mode === "reuse_or_build" ||
+      input.provision_mode === "rebuild" ||
+      input.provision_mode === "none"
+        ? input.provision_mode
+        : null;
     const triggerSource: RunTriggerSource = input.trigger_source ?? "portal";
     const requestedBy =
       typeof input.requested_by === "string" && input.requested_by.trim().length > 0
@@ -1346,6 +1479,8 @@ export class TestLabStore {
       version_id: rawVersionId,
       environment_id: rawEnvironmentId,
       requested_profile: rawRequestedProfile,
+      ...(rawTargetCheckout ? { target_checkout: rawTargetCheckout } : {}),
+      ...(rawProvisionMode ? { provision_mode: rawProvisionMode } : {}),
       trigger_source: triggerSource,
       requested_by: requestedBy,
     });
@@ -1431,10 +1566,15 @@ export class TestLabStore {
       } else {
         const compatible = envs.filter(envSatisfiesCapabilities);
         resolvedEnv =
+          (rawTargetCheckout
+            ? compatible.find(
+                (e) => e.status === "online" && e.capabilities.includes("fullmag-checkout-provision"),
+              )
+            : undefined) ??
+          compatible.find((e) => e.status === "online" && e.target_key === version.target) ??
+          compatible.find((e) => e.status === "online" && e.default_profile === requestedProfile) ??
           compatible.find(
-            (e) =>
-              e.status === "online" &&
-              (e.target_key === version.target || e.default_profile === requestedProfile),
+            (e) => e.status === "online" && !e.capabilities.includes("fullmag-checkout-provision"),
           ) ??
           compatible.find((e) => e.status === "online") ??
           compatible[0];
@@ -1472,9 +1612,10 @@ export class TestLabStore {
         .prepare(
           `INSERT INTO lab_runs (
             lab_run_id, trigger_source, scenario_id, version_id, mode, ui_scope,
-            environment_id, requested_profile, status, verdict, idempotency_key,
+            environment_id, requested_profile, target_checkout, target_commit, provision_mode,
+            status, verdict, idempotency_key,
             request_payload_hash, requested_by, cancel_requested_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           labRunId,
@@ -1485,6 +1626,8 @@ export class TestLabStore {
           version.ui_scope,
           resolvedEnv.environment_id,
           requestedProfile,
+          rawTargetCheckout,
+          rawProvisionMode,
           key,
           payloadHash,
           requestedBy,
@@ -1497,8 +1640,9 @@ export class TestLabStore {
           `INSERT INTO run_attempts (
             attempt_id, lab_run_id, attempt_number, scenario_id, version_id,
             mode, ui_scope, environment_id, requested_profile,
+            target_checkout, target_commit, provision_mode,
             status, wait_reason, lease_generation, queued_at, created_at, updated_at
-          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
+          ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', ?, 0, ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1509,9 +1653,66 @@ export class TestLabStore {
           version.ui_scope,
           resolvedEnv.environment_id,
           requestedProfile,
+          rawTargetCheckout,
+          rawProvisionMode,
           initialWaitReason,
           now,
           now,
+          now,
+        );
+
+      const defaultStages: Array<{ key: AttemptStageKey; title: string; position: number }> = [
+        {
+          key: "checkout_build",
+          title: rawTargetCheckout
+            ? `Przygotowanie checkoutu (${rawTargetCheckout}) i budowanie kontenera`
+            : "Przygotowanie środowiska i kontenera celu",
+          position: 1,
+        },
+        {
+          key: "readiness",
+          title: "Gotowość celu i healthcheck",
+          position: 2,
+        },
+        {
+          key: "execution",
+          title:
+            version.mode === "ui"
+              ? "Wykonanie testu UI (Playwright Chromium)"
+              : "Wykonanie testu solverowego (Python)",
+          position: 3,
+        },
+        {
+          key: "verification",
+          title: "Weryfikacja portalu i certyfikacja wyniku",
+          position: 4,
+        },
+      ];
+      const stageStmt = this.db.prepare(
+        `INSERT INTO attempt_stages (
+          stage_id, attempt_id, stage_key, title, position, status, summary,
+          started_at, finished_at, duration_ms, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, ?)`,
+      );
+      for (const st of defaultStages) {
+        stageStmt.run(
+          `stg_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          attemptId,
+          st.key,
+          st.title,
+          st.position,
+          now,
+        );
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO attempt_logs (attempt_id, stage_key, stream, line, created_at)
+           VALUES (?, 'checkout_build', 'system', ?, ?)`,
+        )
+        .run(
+          attemptId,
+          `Zlecono wykonanie ${labRunId} (${version.version_id}) w środowisku ${resolvedEnv.environment_id}${rawTargetCheckout ? ` [checkout: ${rawTargetCheckout}]` : ""}. ${initialWaitReason}.`,
           now,
         );
 
@@ -1539,6 +1740,9 @@ export class TestLabStore {
     const run = this.getRun(outcome.labRunId);
     if (!run) {
       throw new Error("Failed to read newly queued run.");
+    }
+    if (!outcome.reused) {
+      this.emitStream("run.updated", { run }, { lab_run_id: run.lab_run_id });
     }
     return { run, reused: outcome.reused };
   }
@@ -1677,6 +1881,7 @@ export class TestLabStore {
     if (!updated) {
       throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
     }
+    this.emitStream("run.updated", { run: updated }, { lab_run_id: updated.lab_run_id });
     return updated;
   }
 
@@ -1876,7 +2081,7 @@ export class TestLabStore {
     const allowedMode = allowedModes[0]!;
     const leaseTtlS = parseLeaseTtlSeconds(request.lease_ttl_s);
 
-    return this.runInTransaction(() => {
+    const assignment = this.runInTransaction(() => {
       const now = nowIso();
       this.transitionExpiredLeasesToReconciling(now);
 
@@ -2129,6 +2334,14 @@ export class TestLabStore {
           ui_scope: version.ui_scope,
           environment,
           requested_profile: String(candidate.requested_profile),
+          target_checkout:
+            candidate.target_checkout === null || candidate.target_checkout === undefined
+              ? null
+              : String(candidate.target_checkout),
+          provision_mode:
+            candidate.provision_mode === null || candidate.provision_mode === undefined
+              ? null
+              : (String(candidate.provision_mode) as WorkerClaimAssignment["provision_mode"]),
           timeout_s: version.timeout_s,
           manifest: version.manifest,
           manifest_yaml: version.manifest_yaml,
@@ -2143,6 +2356,18 @@ export class TestLabStore {
 
       return null;
     });
+
+    if (assignment) {
+      const updatedRun = this.getRun(assignment.lab_run_id);
+      if (updatedRun) {
+        this.emitStream(
+          "run.updated",
+          { run: updatedRun },
+          { lab_run_id: assignment.lab_run_id, attempt_id: assignment.attempt_id },
+        );
+      }
+    }
+    return assignment;
   }
 
   private assertValidLease(
@@ -2261,7 +2486,7 @@ export class TestLabStore {
     }
     this.reconcileExpiredLeases();
 
-    return this.runInTransaction(() => {
+    const createdEvents = this.runInTransaction(() => {
       const now = nowIso();
       const attempt = this.assertValidLease(
         attemptId,
@@ -2285,8 +2510,319 @@ export class TestLabStore {
           }),
         );
       }
-      return created;
+      return { labRunId, created };
     });
+
+    for (const evt of createdEvents.created) {
+      this.emitStream("event.created", { event: evt }, { lab_run_id: createdEvents.labRunId, attempt_id: attemptId });
+    }
+    return createdEvents.created;
+  }
+
+  listAttemptStages(attemptId: string): AttemptStageRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM attempt_stages WHERE attempt_id = ? ORDER BY position ASC, stage_id ASC")
+      .all(attemptId) as Record<string, unknown>[];
+    return rows.map((row) => this.mapAttemptStage(row));
+  }
+
+  listAttemptLogs(
+    attemptId: string,
+    options: { stageKey?: string | null; afterLogId?: number; limit?: number } = {},
+  ): AttemptLogEntry[] {
+    const clauses: string[] = ["attempt_id = ?"];
+    const params: Array<string | number> = [attemptId];
+    if (options.stageKey) {
+      clauses.push("stage_key = ?");
+      params.push(options.stageKey);
+    }
+    if (typeof options.afterLogId === "number" && Number.isFinite(options.afterLogId) && options.afterLogId > 0) {
+      clauses.push("log_id > ?");
+      params.push(Math.floor(options.afterLogId));
+    }
+    const bounded = Math.max(1, Math.min(2000, Math.floor(options.limit ?? 800)));
+    params.push(bounded);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM attempt_logs
+          WHERE ${clauses.join(" AND ")}
+          ORDER BY log_id ASC
+          LIMIT ?`,
+      )
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      log_id: Number(row.log_id),
+      attempt_id: String(row.attempt_id),
+      stage_key: String(row.stage_key) as AttemptStageKey,
+      stream: String(row.stream) as AttemptLogStream,
+      line: String(row.line),
+      created_at: String(row.created_at),
+    }));
+  }
+
+  updateAttemptStage(attemptId: string, req: WorkerStageUpdateRequest): AttemptStageRecord {
+    const stageKey = typeof req.stage_key === "string" ? req.stage_key.trim() : "";
+    if (!stageKey) {
+      throw new ValidationError("stage_key jest wymagany.");
+    }
+    if (!VALID_STAGE_STATUSES.has(req.status)) {
+      throw new ValidationError(`Nieprawidłowy status etapu '${String(req.status)}'.`);
+    }
+    this.reconcileExpiredLeases();
+
+    const result = this.runInTransaction(() => {
+      const now = nowIso();
+      const attempt = this.assertValidLease(
+        attemptId,
+        req.worker_id,
+        req.lease_token,
+        req.lease_generation,
+        now,
+      );
+      const labRunId = String(attempt.lab_run_id);
+
+      const existing = this.db
+        .prepare("SELECT * FROM attempt_stages WHERE attempt_id = ? AND stage_key = ?")
+        .get(attemptId, stageKey) as Record<string, unknown> | undefined;
+
+      const isTerminal =
+        req.status === "completed" ||
+        req.status === "failed" ||
+        req.status === "skipped" ||
+        req.status === "cancelled";
+
+      if (existing) {
+        const startedAt =
+          existing.started_at !== null && existing.started_at !== undefined
+            ? String(existing.started_at)
+            : req.status === "running" || isTerminal
+              ? now
+              : null;
+        const finishedAt = isTerminal ? now : null;
+        const durationMs =
+          startedAt && finishedAt
+            ? Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt))
+            : null;
+        this.db
+          .prepare(
+            `UPDATE attempt_stages
+                SET title = COALESCE(?, title),
+                    status = ?,
+                    summary = COALESCE(?, summary),
+                    started_at = ?,
+                    finished_at = ?,
+                    duration_ms = ?,
+                    updated_at = ?
+              WHERE stage_id = ?`,
+          )
+          .run(
+            req.title ?? null,
+            req.status,
+            req.summary !== undefined ? req.summary : null,
+            startedAt,
+            finishedAt,
+            durationMs,
+            now,
+            String(existing.stage_id),
+          );
+      } else {
+        const maxPos = this.db
+          .prepare("SELECT COALESCE(MAX(position), 0) AS mp FROM attempt_stages WHERE attempt_id = ?")
+          .get(attemptId) as { mp: number };
+        const pos = typeof req.position === "number" ? req.position : Number(maxPos.mp) + 1;
+        const startedAt = req.status === "running" || isTerminal ? now : null;
+        const finishedAt = isTerminal ? now : null;
+        this.db
+          .prepare(
+            `INSERT INTO attempt_stages (
+              stage_id, attempt_id, stage_key, title, position, status, summary,
+              started_at, finished_at, duration_ms, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            `stg_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            attemptId,
+            stageKey,
+            req.title ?? stageKey,
+            pos,
+            req.status,
+            req.summary ?? null,
+            startedAt,
+            finishedAt,
+            startedAt && finishedAt ? 0 : null,
+            now,
+          );
+      }
+
+      if (req.target_commit || req.target_software_version) {
+        this.db
+          .prepare(
+            `UPDATE run_attempts
+                SET target_commit = COALESCE(?, target_commit),
+                    target_software_version = COALESCE(?, target_software_version),
+                    updated_at = ?
+              WHERE attempt_id = ?`,
+          )
+          .run(req.target_commit ?? null, req.target_software_version ?? null, now, attemptId);
+        if (req.target_commit) {
+          this.db
+            .prepare("UPDATE lab_runs SET target_commit = ?, updated_at = ? WHERE lab_run_id = ?")
+            .run(req.target_commit, now, labRunId);
+        }
+      }
+
+      const stageRow = this.db
+        .prepare("SELECT * FROM attempt_stages WHERE attempt_id = ? AND stage_key = ?")
+        .get(attemptId, stageKey) as Record<string, unknown>;
+      return { labRunId, stage: this.mapAttemptStage(stageRow) };
+    });
+
+    this.emitStream(
+      "stage.updated",
+      { stage: result.stage },
+      { lab_run_id: result.labRunId, attempt_id: attemptId },
+    );
+    const updatedRun = this.getRun(result.labRunId);
+    if (updatedRun) {
+      this.emitStream("run.updated", { run: updatedRun }, { lab_run_id: result.labRunId, attempt_id: attemptId });
+    }
+    return result.stage;
+  }
+
+  appendAttemptLogs(attemptId: string, req: WorkerLogBatchRequest): AttemptLogEntry[] {
+    if (!Array.isArray(req.lines) || req.lines.length === 0) {
+      throw new ValidationError("lines musi być niepustą tablicą wierszy logu.");
+    }
+    this.reconcileExpiredLeases();
+
+    const result = this.runInTransaction(() => {
+      const now = nowIso();
+      const attempt = this.assertValidLease(
+        attemptId,
+        req.worker_id,
+        req.lease_token,
+        req.lease_generation,
+        now,
+      );
+      const labRunId = String(attempt.lab_run_id);
+      const stmt = this.db.prepare(
+        `INSERT INTO attempt_logs (attempt_id, stage_key, stream, line, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      const entries: AttemptLogEntry[] = [];
+      for (const item of req.lines.slice(0, 500)) {
+        const stageKey = typeof item.stage_key === "string" && item.stage_key.trim() ? item.stage_key.trim() : "execution";
+        const stream: AttemptLogStream =
+          item.stream && VALID_LOG_STREAMS.has(item.stream) ? item.stream : "stdout";
+        const line = String(item.line ?? "").slice(0, 8192);
+        const createdAt = typeof item.created_at === "string" && item.created_at ? item.created_at : now;
+        const info = stmt.run(attemptId, stageKey, stream, line, createdAt);
+        entries.push({
+          log_id: Number(info.lastInsertRowid),
+          attempt_id: attemptId,
+          stage_key: stageKey as AttemptStageKey,
+          stream,
+          line,
+          created_at: createdAt,
+        });
+      }
+      return { labRunId, entries };
+    });
+
+    this.emitStream(
+      "log.appended",
+      { entries: result.entries },
+      { lab_run_id: result.labRunId, attempt_id: attemptId },
+    );
+    return result.entries;
+  }
+
+  appendProvisionerLogs(
+    attemptId: string,
+    lines: readonly { stage_key?: string; stream?: AttemptLogStream; line: string; created_at?: string }[],
+  ): AttemptLogEntry[] {
+    if (!Array.isArray(lines) || lines.length === 0) return [];
+    const attempt = this.db
+      .prepare("SELECT lab_run_id FROM run_attempts WHERE attempt_id = ?")
+      .get(attemptId) as { lab_run_id: string } | undefined;
+    if (!attempt) return [];
+    const labRunId = String(attempt.lab_run_id);
+    const now = nowIso();
+    const entries: AttemptLogEntry[] = [];
+    this.runInTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO attempt_logs (attempt_id, stage_key, stream, line, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const item of lines.slice(0, 500)) {
+        const stageKey = (item.stage_key?.trim() || "checkout_build") as AttemptStageKey;
+        const stream: AttemptLogStream =
+          item.stream && VALID_LOG_STREAMS.has(item.stream) ? item.stream : "build";
+        const line = String(item.line ?? "").slice(0, 8192);
+        const createdAt = item.created_at || now;
+        const info = stmt.run(attemptId, stageKey, stream, line, createdAt);
+        entries.push({
+          log_id: Number(info.lastInsertRowid),
+          attempt_id: attemptId,
+          stage_key: stageKey,
+          stream,
+          line,
+          created_at: createdAt,
+        });
+      }
+    });
+    this.emitStream("log.appended", { entries }, { lab_run_id: labRunId, attempt_id: attemptId });
+    return entries;
+  }
+
+  setLiveFrame(attemptId: string, req: WorkerLiveFrameRequest): LiveFrameRecord {
+    if (typeof req.content_base64 !== "string" || req.content_base64.length === 0) {
+      throw new ValidationError("content_base64 jest wymagany dla podglądu na żywo.");
+    }
+    const buf = Buffer.from(req.content_base64, "base64");
+    if (buf.length === 0 || buf.length > MAX_LIVE_FRAME_BYTES) {
+      throw new ValidationError("Rozmiar klatki podglądu musi mieścić się w zakresie 1 B .. 2 MiB.");
+    }
+
+    const now = nowIso();
+    const attempt = this.assertValidLease(
+      attemptId,
+      req.worker_id,
+      req.lease_token,
+      req.lease_generation,
+      now,
+    );
+    const labRunId = String(attempt.lab_run_id);
+    const seq = ++this.liveFrameSeq;
+    const mimeType = req.mime_type === "image/png" ? "image/png" : "image/jpeg";
+    const meta: LiveFrameRecord = {
+      attempt_id: attemptId,
+      lab_run_id: labRunId,
+      seq,
+      mime_type: mimeType,
+      width: typeof req.width === "number" ? req.width : null,
+      height: typeof req.height === "number" ? req.height : null,
+      url: typeof req.url === "string" ? req.url : null,
+      active_step: typeof req.active_step === "string" ? req.active_step : null,
+      active_action: typeof req.active_action === "string" ? req.active_action : null,
+      captured_at: typeof req.captured_at === "string" ? req.captured_at : now,
+    };
+
+    if (this.liveFrames.size >= MAX_CACHED_LIVE_FRAMES && !this.liveFrames.has(attemptId)) {
+      const oldestKey = this.liveFrames.keys().next().value;
+      if (oldestKey) this.liveFrames.delete(oldestKey);
+    }
+    this.liveFrames.set(attemptId, { meta, buffer: buf });
+    this.emitStream(
+      "live_frame.updated",
+      { frame: meta },
+      { lab_run_id: labRunId, attempt_id: attemptId },
+    );
+    return meta;
+  }
+
+  getLiveFrame(attemptId: string): StoredLiveFrame | null {
+    return this.liveFrames.get(attemptId) ?? null;
   }
 
   completeAttempt(attemptId: string, req: WorkerCompleteAttemptRequest): LabRunRecord {
@@ -3076,6 +3612,70 @@ export class TestLabStore {
         .prepare("UPDATE workers SET status = 'online', last_heartbeat_at = ? WHERE worker_id = ?")
         .run(now, req.worker_id);
 
+      // Finalize any still-running worker stages and record the portal verification stage cleanly.
+      const terminalFallbackStatus: AttemptStageStatus =
+        req.status === "cancelled"
+          ? "cancelled"
+          : finalVerdict === "passed"
+            ? "completed"
+            : "failed";
+      const runningStages = this.db
+        .prepare("SELECT stage_id, started_at FROM attempt_stages WHERE attempt_id = ? AND status = 'running'")
+        .all(attemptId) as Array<{ stage_id: string; started_at: string | null }>;
+      for (const st of runningStages) {
+        const dur = st.started_at ? Math.max(0, Date.parse(now) - Date.parse(st.started_at)) : 0;
+        this.db
+          .prepare(
+            `UPDATE attempt_stages
+                SET status = ?, finished_at = ?, duration_ms = ?, updated_at = ?
+              WHERE stage_id = ?`,
+          )
+          .run(terminalFallbackStatus, now, dur, now, st.stage_id);
+      }
+
+      const verifyStageStatus: AttemptStageStatus =
+        req.status === "cancelled"
+          ? "cancelled"
+          : finalVerdict === "passed"
+            ? "completed"
+            : "failed";
+      const verifySummary =
+        evaluationReasons.length > 0
+          ? `Werdykt: ${finalVerdict} (${evaluationReasons.join(", ")})`
+          : `Werdykt portalu: ${finalVerdict} (${persistedEvidence.filter((e) => e.passed).length}/${persistedEvidence.length} asercji OK)`;
+
+      this.db
+        .prepare(
+          `UPDATE attempt_stages
+              SET status = ?,
+                  summary = ?,
+                  started_at = COALESCE(started_at, ?),
+                  finished_at = ?,
+                  duration_ms = COALESCE(duration_ms, 0),
+                  updated_at = ?
+            WHERE attempt_id = ? AND stage_key = 'verification'`,
+        )
+        .run(verifyStageStatus, verifySummary, now, now, now, attemptId);
+
+      const verifyLines: string[] = [
+        `[PORTAL VERIFIER] Certyfikacja próby ${attemptId} (${String(attempt.version_id)})`,
+        `  status=${nextAttemptStatus} · verdict=${finalVerdict} · profile=${certifiedResult.resolved_profile ?? certifiedResult.requested_profile}`,
+        `  assertions=${persistedEvidence.filter((e) => e.passed).length}/${persistedEvidence.length} passed · telemetry=${telemetryComplete === null ? "n/a" : telemetryComplete ? "complete" : "incomplete"}`,
+      ];
+      if (evaluationReasons.length > 0) {
+        verifyLines.push(`  reasons=${evaluationReasons.join(", ")}`);
+      }
+      if (req.message) {
+        verifyLines.push(`  worker_note=${req.message}`);
+      }
+      const vLogStmt = this.db.prepare(
+        `INSERT INTO attempt_logs (attempt_id, stage_key, stream, line, created_at)
+         VALUES (?, 'verification', 'verify', ?, ?)`,
+      );
+      for (const line of verifyLines) {
+        vLogStmt.run(attemptId, line, now);
+      }
+
       this.appendEventInternal({
         lab_run_id: String(attempt.lab_run_id),
         attempt_id: attemptId,
@@ -3103,8 +3703,11 @@ export class TestLabStore {
       return String(attempt.lab_run_id);
     });
 
+    this.advancePipelineRunsForRun(labRunId);
+
     const run = this.getRun(labRunId);
     if (!run) throw new NotFoundError(`Nie znaleziono wykonania '${labRunId}'.`);
+    this.emitStream("run.updated", { run }, { lab_run_id: labRunId, attempt_id: attemptId });
     return run;
   }
 
@@ -4064,6 +4667,830 @@ export class TestLabStore {
       },
       server_started_at: serverStartedAt,
       now: nowIso(),
+    };
+  }
+
+  // ── Stage 4: Suites, Pipelines (DAG + dependency gating), Schedules & Consistent Backup ──
+
+  private mapSuite(row: Record<string, unknown>): TestSuiteRecord {
+    return {
+      suite_id: String(row.suite_id),
+      name: String(row.name),
+      description: String(row.description ?? ""),
+      version_number: Number(row.version_number),
+      scenario_ids: JSON.parse(String(row.scenario_ids_json)) as string[],
+      created_by: String(row.created_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listSuites(): TestSuiteRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM test_suites ORDER BY updated_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSuite(r));
+  }
+
+  getSuite(suiteId: string): TestSuiteRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM test_suites WHERE suite_id = ?")
+      .get(suiteId) as Record<string, unknown> | undefined;
+    return row ? this.mapSuite(row) : null;
+  }
+
+  createSuite(input: TestSuiteInput): TestSuiteRecord {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name) throw new ValidationError("Nazwa zestawu jest wymagana.");
+    const scenarioIds = Array.isArray(input.scenario_ids)
+      ? Array.from(new Set(input.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
+      : [];
+    if (scenarioIds.length === 0) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    }
+    for (const sid of scenarioIds) {
+      if (!this.getScenario(sid)) {
+        throw new ValidationError(`Scenariusz '${sid}' nie istnieje w katalogu.`);
+      }
+    }
+    const suiteId =
+      typeof input.suite_id === "string" && /^[a-z0-9][a-z0-9-_]{1,62}$/.test(input.suite_id.trim())
+        ? input.suite_id.trim()
+        : `suite_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const now = nowIso();
+    this.runInTransaction(() => {
+      if (this.getSuite(suiteId)) {
+        throw new ConflictError(`Zestaw '${suiteId}' już istnieje.`, "SUITE_EXISTS");
+      }
+      this.db
+        .prepare(
+          `INSERT INTO test_suites (
+            suite_id, name, description, version_number, scenario_ids_json,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+        )
+        .run(
+          suiteId,
+          name,
+          typeof input.description === "string" ? input.description.trim() : "",
+          JSON.stringify(scenarioIds),
+          input.created_by?.trim() || "operator",
+          now,
+          now,
+        );
+    });
+    return this.getSuite(suiteId)!;
+  }
+
+  updateSuite(suiteId: string, patch: Partial<TestSuiteInput>): TestSuiteRecord {
+    const existing = this.getSuite(suiteId);
+    if (!existing) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
+    const nextName =
+      typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : existing.name;
+    const nextDesc =
+      typeof patch.description === "string" ? patch.description.trim() : existing.description;
+    const nextScenarioIds = Array.isArray(patch.scenario_ids)
+      ? Array.from(new Set(patch.scenario_ids.map((s) => String(s).trim()).filter(Boolean)))
+      : [...existing.scenario_ids];
+    if (nextScenarioIds.length === 0) {
+      throw new ValidationError("Zestaw musi zawierać co najmniej jeden scenariusz.");
+    }
+    for (const sid of nextScenarioIds) {
+      if (!this.getScenario(sid)) {
+        throw new ValidationError(`Scenariusz '${sid}' nie istnieje w katalogu.`);
+      }
+    }
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE test_suites
+            SET name = ?, description = ?, version_number = version_number + 1,
+                scenario_ids_json = ?, updated_at = ?
+          WHERE suite_id = ?`,
+      )
+      .run(nextName, nextDesc, JSON.stringify(nextScenarioIds), now, suiteId);
+    return this.getSuite(suiteId)!;
+  }
+
+  runSuite(
+    suiteId: string,
+    options: {
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+      trigger_source?: RunTriggerSource;
+      requested_by?: string;
+      idempotency_key?: string | null;
+    } = {},
+  ): { suite: TestSuiteRecord; runs: LabRunRecord[] } {
+    const suite = this.getSuite(suiteId);
+    if (!suite) throw new NotFoundError(`Nie znaleziono zestawu '${suiteId}'.`);
+    const runs: LabRunRecord[] = [];
+    for (const sid of suite.scenario_ids) {
+      const scenario = this.getScenario(sid);
+      if (!scenario) continue;
+      const envForScenario =
+        options.environment_id &&
+        this.getEnvironment(options.environment_id)?.supported_modes.includes(scenario.mode)
+          ? options.environment_id
+          : null;
+      const { run } = this.enqueueRun({
+        scenario_id: sid,
+        environment_id: envForScenario,
+        target_checkout: options.target_checkout ?? null,
+        provision_mode: options.provision_mode ?? null,
+        trigger_source: options.trigger_source ?? "portal",
+        requested_by: options.requested_by ?? "operator",
+        idempotency_key: options.idempotency_key ? `${options.idempotency_key}:${sid}` : null,
+      });
+      runs.push(run);
+    }
+    return { suite, runs };
+  }
+
+  private validatePipelineDag(stages: readonly PipelineStageDefinition[]): PipelineStageDefinition[] {
+    if (!Array.isArray(stages) || stages.length === 0) {
+      throw new ValidationError("Pipeline musi zawierać co najmniej jeden etap.");
+    }
+    const normalized: PipelineStageDefinition[] = [];
+    const ids = new Set<string>();
+    for (const raw of stages) {
+      const stageId = typeof raw.stage_id === "string" ? raw.stage_id.trim() : "";
+      const name = typeof raw.name === "string" ? raw.name.trim() : "";
+      if (!stageId || !name) {
+        throw new ValidationError("Każdy etap pipeline'u wymaga stage_id oraz name.");
+      }
+      if (ids.has(stageId)) {
+        throw new ValidationError(`Zduplikowany identyfikator etapu '${stageId}'.`);
+      }
+      ids.add(stageId);
+      const deps: string[] = Array.isArray(raw.depends_on)
+        ? Array.from(new Set(raw.depends_on.map((d: unknown) => String(d).trim()).filter(Boolean)))
+        : [];
+      const scenarioIds: string[] = Array.isArray(raw.scenario_ids)
+        ? Array.from(new Set(raw.scenario_ids.map((s: unknown) => String(s).trim()).filter(Boolean)))
+        : [];
+      const suiteId = typeof raw.suite_id === "string" && raw.suite_id.trim() ? raw.suite_id.trim() : null;
+      if (!suiteId && scenarioIds.length === 0) {
+        throw new ValidationError(`Etap '${stageId}' musi wskazywać suite_id albo scenario_ids.`);
+      }
+      if (suiteId && !this.getSuite(suiteId)) {
+        throw new ValidationError(`Etap '${stageId}' wskazuje nieistniejący zestaw '${suiteId}'.`);
+      }
+      for (const sid of scenarioIds) {
+        if (!this.getScenario(sid)) {
+          throw new ValidationError(`Etap '${stageId}' wskazuje nieistniejący scenariusz '${sid}'.`);
+        }
+      }
+      normalized.push({
+        stage_id: stageId,
+        name,
+        suite_id: suiteId,
+        scenario_ids: scenarioIds,
+        depends_on: deps,
+        required: raw.required !== false,
+      });
+    }
+
+    // Reject unknown dependencies and cycles (Kahn / DFS three-color check) per v3.2 §6.
+    const byId = new Map(normalized.map((s) => [s.stage_id, s]));
+    for (const st of normalized) {
+      for (const dep of st.depends_on) {
+        if (!byId.has(dep)) {
+          throw new ValidationError(`Etap '${st.stage_id}' zależy od nieistniejącego etapu '${dep}'.`);
+        }
+        if (dep === st.stage_id) {
+          throw new ValidationError(`Wykryto cykl zależności w etapie '${st.stage_id}'.`, [
+            { field: "stages", code: "PIPELINE_CYCLE", message: `Cykl w etapie '${st.stage_id}'.` },
+          ]);
+        }
+      }
+    }
+    const color = new Map<string, 0 | 1 | 2>();
+    const visit = (id: string): void => {
+      color.set(id, 1);
+      const node = byId.get(id)!;
+      for (const dep of node.depends_on) {
+        const c = color.get(dep) ?? 0;
+        if (c === 1) {
+          throw new ValidationError(`Wykryto cykl zależności w definicji pipeline'u (${id} -> ${dep}).`, [
+            { field: "stages", code: "PIPELINE_CYCLE", message: "Definicja pipeline'u zawiera cykl." },
+          ]);
+        }
+        if (c === 0) visit(dep);
+      }
+      color.set(id, 2);
+    };
+    for (const st of normalized) {
+      if ((color.get(st.stage_id) ?? 0) === 0) visit(st.stage_id);
+    }
+    return normalized;
+  }
+
+  private mapPipeline(row: Record<string, unknown>): TestPipelineRecord {
+    return {
+      pipeline_id: String(row.pipeline_id),
+      name: String(row.name),
+      description: String(row.description ?? ""),
+      version_number: Number(row.version_number),
+      stages: JSON.parse(String(row.stages_json)) as PipelineStageDefinition[],
+      created_by: String(row.created_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listPipelines(): TestPipelineRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM test_pipelines ORDER BY updated_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapPipeline(r));
+  }
+
+  getPipeline(pipelineId: string): TestPipelineRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM test_pipelines WHERE pipeline_id = ?")
+      .get(pipelineId) as Record<string, unknown> | undefined;
+    return row ? this.mapPipeline(row) : null;
+  }
+
+  createPipeline(input: TestPipelineInput): TestPipelineRecord {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name) throw new ValidationError("Nazwa pipeline'u jest wymagana.");
+    const stages = this.validatePipelineDag(input.stages);
+    const pipelineId =
+      typeof input.pipeline_id === "string" && /^[a-z0-9][a-z0-9-_]{1,62}$/.test(input.pipeline_id.trim())
+        ? input.pipeline_id.trim()
+        : `pipe_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const now = nowIso();
+    this.runInTransaction(() => {
+      if (this.getPipeline(pipelineId)) {
+        throw new ConflictError(`Pipeline '${pipelineId}' już istnieje.`, "PIPELINE_EXISTS");
+      }
+      this.db
+        .prepare(
+          `INSERT INTO test_pipelines (
+            pipeline_id, name, description, version_number, stages_json,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+        )
+        .run(
+          pipelineId,
+          name,
+          typeof input.description === "string" ? input.description.trim() : "",
+          JSON.stringify(stages),
+          input.created_by?.trim() || "operator",
+          now,
+          now,
+        );
+    });
+    return this.getPipeline(pipelineId)!;
+  }
+
+  updatePipeline(pipelineId: string, patch: Partial<TestPipelineInput>): TestPipelineRecord {
+    const existing = this.getPipeline(pipelineId);
+    if (!existing) throw new NotFoundError(`Nie znaleziono pipeline'u '${pipelineId}'.`);
+    const nextName =
+      typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : existing.name;
+    const nextDesc =
+      typeof patch.description === "string" ? patch.description.trim() : existing.description;
+    const nextStages = patch.stages ? this.validatePipelineDag(patch.stages) : existing.stages;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE test_pipelines
+            SET name = ?, description = ?, version_number = version_number + 1,
+                stages_json = ?, updated_at = ?
+          WHERE pipeline_id = ?`,
+      )
+      .run(nextName, nextDesc, JSON.stringify(nextStages), now, pipelineId);
+    return this.getPipeline(pipelineId)!;
+  }
+
+  private mapPipelineRun(row: Record<string, unknown>): PipelineRunRecord {
+    return {
+      pipeline_run_id: String(row.pipeline_run_id),
+      pipeline_id: String(row.pipeline_id),
+      pipeline_version: Number(row.pipeline_version),
+      trigger_source: row.trigger_source as RunTriggerSource,
+      environment_id: row.environment_id === null ? null : String(row.environment_id),
+      target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      status: row.status as PipelineRunRecord["status"],
+      verdict: row.verdict === null ? null : (row.verdict as Verdict),
+      stages: JSON.parse(String(row.stage_states_json)) as PipelineStageExecutionState[],
+      run_ids: JSON.parse(String(row.run_ids_json)) as string[],
+      requested_by: String(row.requested_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listPipelineRuns(limit = 50): PipelineRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM pipeline_runs ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapPipelineRun(r));
+  }
+
+  getPipelineRun(pipelineRunId: string): PipelineRunRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM pipeline_runs WHERE pipeline_run_id = ?")
+      .get(pipelineRunId) as Record<string, unknown> | undefined;
+    return row ? this.mapPipelineRun(row) : null;
+  }
+
+  startPipelineRun(
+    pipelineId: string,
+    options: {
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+      trigger_source?: RunTriggerSource;
+      requested_by?: string;
+      idempotency_key?: string | null;
+    } = {},
+  ): { pipeline_run: PipelineRunRecord; reused: boolean } {
+    const pipeline = this.getPipeline(pipelineId);
+    if (!pipeline) throw new NotFoundError(`Nie znaleziono pipeline'u '${pipelineId}'.`);
+    const key = options.idempotency_key?.trim() || null;
+    const payloadHash = sha256Json({
+      pipeline_id: pipelineId,
+      environment_id: options.environment_id ?? null,
+      target_checkout: options.target_checkout ?? null,
+      trigger_source: options.trigger_source ?? "portal",
+      requested_by: options.requested_by ?? "operator",
+    });
+
+    if (key) {
+      const existing = this.db
+        .prepare("SELECT pipeline_run_id, request_payload_hash FROM pipeline_runs WHERE idempotency_key = ?")
+        .get(key) as { pipeline_run_id: string; request_payload_hash: string | null } | undefined;
+      if (existing) {
+        if (existing.request_payload_hash !== payloadHash) {
+          throw new ConflictError(
+            "Powtórzony klucz idempotencji z inną treścią żądania pipeline'u.",
+            "IDEMPOTENCY_CONFLICT",
+          );
+        }
+        return { pipeline_run: this.getPipelineRun(existing.pipeline_run_id)!, reused: true };
+      }
+    }
+
+    const now = nowIso();
+    const pipelineRunId = `prun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const initialStages: PipelineStageExecutionState[] = pipeline.stages.map((st) => ({
+      stage_id: st.stage_id,
+      name: st.name,
+      status: "pending",
+      blocked_reason: null,
+      run_ids: [],
+    }));
+
+    this.db
+      .prepare(
+        `INSERT INTO pipeline_runs (
+          pipeline_run_id, pipeline_id, pipeline_version, trigger_source,
+          environment_id, target_checkout, status, verdict,
+          stage_states_json, run_ids_json, requested_by,
+          idempotency_key, request_payload_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, '[]', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        pipelineRunId,
+        pipeline.pipeline_id,
+        pipeline.version_number,
+        options.trigger_source ?? "portal",
+        options.environment_id ?? null,
+        options.target_checkout ?? null,
+        JSON.stringify(initialStages),
+        options.requested_by ?? "operator",
+        key,
+        payloadHash,
+        now,
+        now,
+      );
+
+    this.advanceSinglePipelineRun(pipelineRunId, options.provision_mode ?? null);
+    const finalRecord = this.getPipelineRun(pipelineRunId)!;
+    this.emitStream("pipeline_run.updated", { pipeline_run: finalRecord });
+    return { pipeline_run: finalRecord, reused: false };
+  }
+
+  private advancePipelineRunsForRun(labRunId: string): void {
+    const activeRows = this.db
+      .prepare("SELECT pipeline_run_id, run_ids_json FROM pipeline_runs WHERE status IN ('queued', 'running')")
+      .all() as Array<{ pipeline_run_id: string; run_ids_json: string }>;
+    for (const row of activeRows) {
+      const runIds = JSON.parse(row.run_ids_json) as string[];
+      if (runIds.includes(labRunId)) {
+        this.advanceSinglePipelineRun(row.pipeline_run_id, null);
+      }
+    }
+  }
+
+  private advanceSinglePipelineRun(
+    pipelineRunId: string,
+    provisionMode: "reuse_or_build" | "rebuild" | "none" | null,
+  ): void {
+    const prun = this.getPipelineRun(pipelineRunId);
+    if (!prun || prun.status === "completed" || prun.status === "cancelled") return;
+    const pipeline = this.getPipeline(prun.pipeline_id);
+    if (!pipeline) return;
+
+    const defsById = new Map(pipeline.stages.map((s) => [s.stage_id, s]));
+    const states: PipelineStageExecutionState[] = prun.stages.map((s) => ({ ...s, run_ids: [...s.run_ids] }));
+    const allRunIds = new Set<string>(prun.run_ids);
+
+    // 1. Refresh running stages from their underlying LabRuns
+    for (let i = 0; i < states.length; i += 1) {
+      const st = states[i]!;
+      if (st.status !== "running") continue;
+      const runs = st.run_ids.map((id) => this.getRun(id)).filter((r): r is LabRunRecord => r !== null);
+      if (runs.length === 0) continue;
+      const allTerminal = runs.every((r) => r.status === "completed" || r.status === "cancelled");
+      if (!allTerminal) continue;
+      const allPassed = runs.every((r) => r.verdict === "passed");
+      states[i] = {
+        ...st,
+        status: allPassed ? "passed" : "failed",
+      };
+    }
+
+    // 2. Evaluate pending stages: block if required dependency failed/blocked, dispatch if all deps satisfied
+    let progress = true;
+    while (progress) {
+      progress = false;
+      const byId = new Map(states.map((s) => [s.stage_id, s]));
+      for (let i = 0; i < states.length; i += 1) {
+        const st = states[i]!;
+        if (st.status !== "pending") continue;
+        const def = defsById.get(st.stage_id);
+        if (!def) continue;
+
+        const failedDep = def.depends_on.find((depId) => {
+          const depState = byId.get(depId);
+          const depDef = defsById.get(depId);
+          return (
+            depState &&
+            (depState.status === "failed" || depState.status === "blocked") &&
+            depDef?.required !== false
+          );
+        });
+        if (failedDep) {
+          states[i] = {
+            ...st,
+            status: "blocked",
+            blocked_reason: `Zatrzymany przez niezaliczony wymagany etap '${failedDep}'.`,
+          };
+          progress = true;
+          continue;
+        }
+
+        const depsReady = def.depends_on.every((depId) => {
+          const depState = byId.get(depId);
+          return depState && (depState.status === "passed" || (depState.status === "failed" && defsById.get(depId)?.required === false));
+        });
+        if (!depsReady) continue;
+
+        // Dispatch scenarios for this stage!
+        const scenarioIds: string[] = [];
+        if (def.suite_id) {
+          const suite = this.getSuite(def.suite_id);
+          if (suite) scenarioIds.push(...suite.scenario_ids);
+        }
+        if (def.scenario_ids) {
+          scenarioIds.push(...def.scenario_ids);
+        }
+        const uniqueScenarioIds = Array.from(new Set(scenarioIds));
+        const dispatchedIds: string[] = [];
+        for (const sid of uniqueScenarioIds) {
+          const scenario = this.getScenario(sid);
+          if (!scenario) continue;
+          const envForScenario =
+            prun.environment_id &&
+            this.getEnvironment(prun.environment_id)?.supported_modes.includes(scenario.mode)
+              ? prun.environment_id
+              : null;
+          const { run } = this.enqueueRun({
+            scenario_id: sid,
+            environment_id: envForScenario,
+            target_checkout: prun.target_checkout,
+            provision_mode: provisionMode,
+            trigger_source: prun.trigger_source,
+            requested_by: prun.requested_by,
+          });
+          dispatchedIds.push(run.lab_run_id);
+          allRunIds.add(run.lab_run_id);
+        }
+        states[i] = {
+          ...st,
+          status: dispatchedIds.length > 0 ? "running" : "skipped",
+          run_ids: dispatchedIds,
+        };
+        progress = true;
+      }
+    }
+
+    const anyActive = states.some((s) => s.status === "pending" || s.status === "running");
+    let finalStatus: PipelineRunRecord["status"] = anyActive ? "running" : "completed";
+    let finalVerdict: Verdict | null = null;
+    if (!anyActive) {
+      const requiredFailed = states.some(
+        (s) =>
+          (s.status === "failed" || s.status === "blocked") &&
+          defsById.get(s.stage_id)?.required !== false,
+      );
+      finalVerdict = requiredFailed ? "failed" : "passed";
+      finalStatus = "completed";
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE pipeline_runs
+            SET status = ?, verdict = ?, stage_states_json = ?, run_ids_json = ?, updated_at = ?
+          WHERE pipeline_run_id = ?`,
+      )
+      .run(
+        finalStatus,
+        finalVerdict,
+        JSON.stringify(states),
+        JSON.stringify(Array.from(allRunIds)),
+        now,
+        pipelineRunId,
+      );
+
+    const updated = this.getPipelineRun(pipelineRunId);
+    if (updated) {
+      this.emitStream("pipeline_run.updated", { pipeline_run: updated });
+    }
+  }
+
+  private mapSchedule(row: Record<string, unknown>): ScheduleRecord {
+    return {
+      schedule_id: String(row.schedule_id),
+      name: String(row.name),
+      target_kind: row.target_kind as ScheduleRecord["target_kind"],
+      target_id: String(row.target_id),
+      environment_id: row.environment_id === null ? null : String(row.environment_id),
+      target_checkout: row.target_checkout === null ? null : String(row.target_checkout),
+      version_policy: row.version_policy as ScheduleRecord["version_policy"],
+      interval_minutes: Number(row.interval_minutes),
+      timezone: String(row.timezone),
+      enabled: Number(row.enabled) === 1,
+      last_triggered_at: row.last_triggered_at === null ? null : String(row.last_triggered_at),
+      next_run_at: String(row.next_run_at),
+      created_by: String(row.created_by),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listSchedules(): ScheduleRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM schedules ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSchedule(r));
+  }
+
+  getSchedule(scheduleId: string): ScheduleRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM schedules WHERE schedule_id = ?")
+      .get(scheduleId) as Record<string, unknown> | undefined;
+    return row ? this.mapSchedule(row) : null;
+  }
+
+  listScheduleOccurrences(scheduleId: string, limit = 30): ScheduleOccurrenceRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM schedule_occurrences WHERE schedule_id = ? ORDER BY created_at DESC LIMIT ?")
+      .all(scheduleId, Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      occurrence_id: String(r.occurrence_id),
+      schedule_id: String(r.schedule_id),
+      logical_key: String(r.logical_key),
+      scheduled_for: String(r.scheduled_for),
+      status: r.status as ScheduleOccurrenceRecord["status"],
+      lab_run_id: r.lab_run_id === null ? null : String(r.lab_run_id),
+      pipeline_run_id: r.pipeline_run_id === null ? null : String(r.pipeline_run_id),
+      detail: r.detail === null ? null : String(r.detail),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  createSchedule(input: ScheduleInput): ScheduleRecord {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name) throw new ValidationError("Nazwa harmonogramu jest wymagana.");
+    if (input.target_kind !== "scenario" && input.target_kind !== "suite" && input.target_kind !== "pipeline") {
+      throw new ValidationError("target_kind musi być 'scenario', 'suite' albo 'pipeline'.");
+    }
+    const targetId = typeof input.target_id === "string" ? input.target_id.trim() : "";
+    if (!targetId) throw new ValidationError("target_id jest wymagany.");
+    if (input.target_kind === "scenario" && !this.getScenario(targetId)) {
+      throw new NotFoundError(`Nie znaleziono scenariusza '${targetId}'.`);
+    }
+    if (input.target_kind === "suite" && !this.getSuite(targetId)) {
+      throw new NotFoundError(`Nie znaleziono zestawu '${targetId}'.`);
+    }
+    if (input.target_kind === "pipeline" && !this.getPipeline(targetId)) {
+      throw new NotFoundError(`Nie znaleziono pipeline'u '${targetId}'.`);
+    }
+    if (!Number.isInteger(input.interval_minutes) || input.interval_minutes < 1 || input.interval_minutes > 43200) {
+      throw new ValidationError("interval_minutes musi być liczbą całkowitą z zakresu 1..43200.");
+    }
+    const now = nowIso();
+    const nextRunAt = new Date(Date.now() + input.interval_minutes * 60_000).toISOString();
+    const scheduleId = `sch_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.db
+      .prepare(
+        `INSERT INTO schedules (
+          schedule_id, name, target_kind, target_id, environment_id, target_checkout,
+          version_policy, interval_minutes, timezone, enabled,
+          last_triggered_at, next_run_at, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      )
+      .run(
+        scheduleId,
+        name,
+        input.target_kind,
+        targetId,
+        input.environment_id ?? null,
+        input.target_checkout ?? null,
+        input.version_policy === "latest" ? "latest" : "active",
+        input.interval_minutes,
+        input.timezone?.trim() || "Europe/Warsaw",
+        input.enabled === false ? 0 : 1,
+        nextRunAt,
+        input.created_by?.trim() || "operator",
+        now,
+        now,
+      );
+    return this.getSchedule(scheduleId)!;
+  }
+
+  updateSchedule(
+    scheduleId: string,
+    patch: Partial<Pick<ScheduleInput, "name" | "enabled" | "interval_minutes" | "timezone" | "environment_id" | "target_checkout" | "version_policy">>,
+  ): ScheduleRecord {
+    const existing = this.getSchedule(scheduleId);
+    if (!existing) throw new NotFoundError(`Nie znaleziono harmonogramu '${scheduleId}'.`);
+    const nextInterval = patch.interval_minutes ?? existing.interval_minutes;
+    if (!Number.isInteger(nextInterval) || nextInterval < 1 || nextInterval > 43200) {
+      throw new ValidationError("interval_minutes musi być liczbą całkowitą z zakresu 1..43200.");
+    }
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE schedules
+            SET name = ?, enabled = ?, interval_minutes = ?, timezone = ?,
+                environment_id = ?, target_checkout = ?, version_policy = ?, updated_at = ?
+          WHERE schedule_id = ?`,
+      )
+      .run(
+        patch.name?.trim() || existing.name,
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        nextInterval,
+        patch.timezone?.trim() || existing.timezone,
+        patch.environment_id !== undefined ? patch.environment_id : existing.environment_id,
+        patch.target_checkout !== undefined ? patch.target_checkout : existing.target_checkout,
+        patch.version_policy ?? existing.version_policy,
+        now,
+        scheduleId,
+      );
+    return this.getSchedule(scheduleId)!;
+  }
+
+  tickSchedules(referenceTimeIso = nowIso()): ScheduleOccurrenceRecord[] {
+    const dueRows = this.db
+      .prepare("SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ?")
+      .all(referenceTimeIso) as Record<string, unknown>[];
+    const triggered: ScheduleOccurrenceRecord[] = [];
+
+    for (const row of dueRows) {
+      const sched = this.mapSchedule(row);
+      const scheduledFor = sched.next_run_at;
+      const logicalKey = `${sched.schedule_id}:${scheduledFor}`;
+      const already = this.db
+        .prepare("SELECT 1 FROM schedule_occurrences WHERE logical_key = ?")
+        .get(logicalKey);
+      if (already) continue;
+
+      const occId = `occ_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const now = referenceTimeIso;
+      const nextMs = Math.max(Date.parse(scheduledFor), Date.parse(now)) + sched.interval_minutes * 60_000;
+      const nextRunAt = new Date(nextMs).toISOString();
+
+      let labRunId: string | null = null;
+      let pipelineRunId: string | null = null;
+      let status: ScheduleOccurrenceRecord["status"] = "triggered";
+      let detail: string | null = null;
+
+      try {
+        if (sched.target_kind === "scenario") {
+          const scenario = this.getScenario(sched.target_id);
+          if (!scenario) throw new Error(`Brak scenariusza ${sched.target_id}`);
+          const versionId =
+            sched.version_policy === "active"
+              ? (scenario.active_version_id ?? scenario.latest_version_id)
+              : scenario.latest_version_id;
+          const activeOverlap = this.db
+            .prepare(
+              "SELECT lab_run_id FROM lab_runs WHERE scenario_id = ? AND status IN ('queued', 'running', 'reconciling') LIMIT 1",
+            )
+            .get(sched.target_id) as { lab_run_id: string } | undefined;
+          if (activeOverlap) {
+            status = "skipped_overlap";
+            detail = `Pominięto z powodu aktywnego wykonania ${activeOverlap.lab_run_id}.`;
+          } else {
+            const { run } = this.enqueueRun({
+              scenario_id: sched.target_id,
+              version_id: versionId,
+              environment_id: sched.environment_id,
+              target_checkout: sched.target_checkout,
+              trigger_source: "schedule",
+              requested_by: `schedule:${sched.schedule_id}`,
+              idempotency_key: `sched:${logicalKey}`,
+            });
+            labRunId = run.lab_run_id;
+            detail = `Uruchomiono ${run.lab_run_id} (${run.version_id}).`;
+          }
+        } else if (sched.target_kind === "suite") {
+          const res = this.runSuite(sched.target_id, {
+            environment_id: sched.environment_id,
+            target_checkout: sched.target_checkout,
+            trigger_source: "schedule",
+            requested_by: `schedule:${sched.schedule_id}`,
+            idempotency_key: `sched:${logicalKey}`,
+          });
+          labRunId = res.runs[0]?.lab_run_id ?? null;
+          detail = `Zlecono zestaw '${res.suite.name}' (${res.runs.length} scenariuszy).`;
+        } else {
+          const activeOverlap = this.db
+            .prepare(
+              "SELECT pipeline_run_id FROM pipeline_runs WHERE pipeline_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            )
+            .get(sched.target_id) as { pipeline_run_id: string } | undefined;
+          if (activeOverlap) {
+            status = "skipped_overlap";
+            detail = `Pominięto z powodu aktywnego pipeline'u ${activeOverlap.pipeline_run_id}.`;
+          } else {
+            const res = this.startPipelineRun(sched.target_id, {
+              environment_id: sched.environment_id,
+              target_checkout: sched.target_checkout,
+              trigger_source: "schedule",
+              requested_by: `schedule:${sched.schedule_id}`,
+              idempotency_key: `sched:${logicalKey}`,
+            });
+            pipelineRunId = res.pipeline_run.pipeline_run_id;
+            detail = `Uruchomiono pipeline ${pipelineRunId}.`;
+          }
+        }
+      } catch (err) {
+        status = "failed";
+        detail = err instanceof Error ? err.message : String(err);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO schedule_occurrences (
+            occurrence_id, schedule_id, logical_key, scheduled_for, status,
+            lab_run_id, pipeline_run_id, detail, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(occId, sched.schedule_id, logicalKey, scheduledFor, status, labRunId, pipelineRunId, detail, now);
+
+      this.db
+        .prepare("UPDATE schedules SET last_triggered_at = ?, next_run_at = ?, updated_at = ? WHERE schedule_id = ?")
+        .run(now, nextRunAt, now, sched.schedule_id);
+
+      triggered.push({
+        occurrence_id: occId,
+        schedule_id: sched.schedule_id,
+        logical_key: logicalKey,
+        scheduled_for: scheduledFor,
+        status,
+        lab_run_id: labRunId,
+        pipeline_run_id: pipelineRunId,
+        detail,
+        created_at: now,
+      });
+    }
+    return triggered;
+  }
+
+  exportSqliteBackup(destFilePath: string): { path: string; size_bytes: number; sha256: string } {
+    const resolved = path.resolve(destFilePath);
+    mkdirSync(path.dirname(resolved), { recursive: true });
+    if (existsSync(resolved)) {
+      rmSync(resolved, { force: true });
+    }
+    // Consistent online SQLite snapshot safe under WAL mode.
+    const escaped = resolved.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}';`);
+    const buf = readFileSync(resolved);
+    return {
+      path: resolved,
+      size_bytes: buf.length,
+      sha256: sha256Buffer(buf),
     };
   }
 }
