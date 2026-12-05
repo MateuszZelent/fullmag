@@ -1,0 +1,137 @@
+{
+  "document": {
+    "path": "docs/physics/0406-thermal-noise.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The strict GPU planner rejects the Brown bath used by this observable."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "The finite-k publication uses the P1 FEM magnetic cross-section operator."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The finite-k publication uses the P1 FEM magnetic cross-section operator."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-thermal-cross-section",
+      "symbols": [
+        "s_c",
+        "m_c",
+        "M_s",
+        "A_x",
+        "dA",
+        "x",
+        "t",
+        "c"
+      ],
+      "sources": [
+        "cross-section",
+        "capture"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "s_c",
+      "latex": "s_c",
+      "meaning": "cross-section average of reduced magnetization",
+      "si_unit": "1"
+    },
+    {
+      "id": "m_c",
+      "latex": "m_c",
+      "meaning": "local reduced magnetization component",
+      "si_unit": "1"
+    },
+    {
+      "id": "M_s",
+      "latex": "M_s",
+      "meaning": "local saturation magnetization",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "A_x",
+      "latex": "A_x",
+      "meaning": "magnetic cross-section at coordinate $x$",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "dA",
+      "latex": "\\mathrm{d}A",
+      "meaning": "cross-section area measure",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "x",
+      "latex": "x",
+      "meaning": "coordinate along the sample",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "physical time",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "c",
+      "latex": "c",
+      "meaning": "selected Cartesian component index",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "cross-section",
+      "path": "crates/fullmag-runner/src/spin_wave_sampling.rs",
+      "symbol": "build_p1_x_cross_section_operator",
+      "responsibility": "Integrates saturation-weighted basis functions on each cross-section."
+    },
+    {
+      "id": "capture",
+      "path": "crates/fullmag-runner/src/spin_wave_sampling.rs",
+      "symbol": "ThermalSpectrumCapture",
+      "responsibility": "Samples the finite film and publishes thermally excited spectral power."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "FiniteKResponseAnalysis.thermal_sample_period_s",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{s}",
+        "validation": "finite and positive when set",
+        "meaning": "physical sampling period for thermal power",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "problem_meta.runtime_metadata.spin_wave_response.thermal_sample_period_s"
+      },
+      {
+        "python": "FiniteKResponseAnalysis.thermal_warmup_s",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{s}",
+        "validation": "finite and nonnegative; requires thermal sampling when nonzero",
+        "meaning": "physical warmup before the first sample",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "problem_meta.runtime_metadata.spin_wave_response.thermal_warmup_s"
+      }
+    ]
+  }
+}

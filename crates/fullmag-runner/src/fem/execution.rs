@@ -471,6 +471,7 @@ fn execute_native_fem(
             &mut steps,
             &mut energy_plateau,
             last_preview_revision,
+            None,
         )?;
         latest_stats = outcome.latest_stats;
         backend_completion = outcome.backend_completion;

@@ -141,6 +141,9 @@ fn bound_dynamic_structure_factor(
     let (f_indices, k_indices) =
         dynamic_structure_factor_axis_indices(original_nf, original_nk, max_cells);
     let project = |values: &[f64]| {
+        if values.is_empty() {
+            return vec![];
+        }
         f_indices
             .iter()
             .flat_map(|f| {
@@ -265,7 +268,7 @@ mod tests {
             frequency_count: 100,
             wavevector_count: 100,
         };
-        let bounded = bound_dynamic_structure_factor(resource, 4096);
+        let bounded = bound_dynamic_structure_factor(resource.clone(), 4096);
         assert!(bounded.bounded);
         assert!(bounded.frequency_count * bounded.wavevector_count <= 4096);
         assert_eq!(
@@ -273,6 +276,22 @@ mod tests {
             bounded.frequency_count * bounded.wavevector_count
         );
         assert_eq!(bounded.artifact_ref, "analysis/full.json");
+        let thermal = bound_dynamic_structure_factor(DynamicStructureFactorResource {
+            source_observable: "brown_thermal_equilibrium".into(),
+            source_unit: String::new(),
+            source_power: vec![],
+            source_spectrum_real: vec![],
+            source_spectrum_imag: vec![],
+            spectrum_real: vec![],
+            spectrum_imag: vec![],
+            ..resource
+        }, 4096);
+        assert_eq!(thermal.power, bounded.power);
+        assert!(thermal.source_power.is_empty());
+        assert!(thermal.source_spectrum_real.is_empty());
+        assert!(thermal.source_spectrum_imag.is_empty());
+        assert!(thermal.spectrum_real.is_empty());
+        assert!(thermal.spectrum_imag.is_empty());
         assert_eq!(
             (
                 bounded.original_frequency_count,

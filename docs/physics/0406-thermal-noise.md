@@ -5,6 +5,7 @@
 - Public owner: `public_docs/site/physics/interactions/thermal-noise/index.md`
 - Python owner: `public_docs/site/python-api/interactions/thermal-noise.md`
 
+(thermal-brown-problem-statement)=
 ## 1. Scope and ownership
 
 Fullmag represents thermal noise as an additive Brown stochastic effective field
@@ -19,6 +20,7 @@ law is the discrete standard deviation used by the current implementations;
 the stochastic-calculus and statistical-qualification claims remain separate
 from source-level implementation claims.
 
+(thermal-brown-governing-equations)=
 ## 2. Implemented discrete law
 
 For a magnetic degree of freedom `i`, the sampled field is
@@ -106,6 +108,7 @@ E_{\mathrm{therm}}\ \text{is not defined by the public interaction contract};
 \mathbf H_{\mathrm{therm}}\ \text{is a stochastic field drive only}.
 ```
 
+(thermal-brown-symbols-and-si-units)=
 ## 3. Symbols and SI units
 
 | Symbol | Definition | SI unit |
@@ -134,6 +137,7 @@ E_{\mathrm{therm}}\ \text{is not defined by the public interaction contract};
 The unit in the `\mu_0` row is written as `\mathrm{N\,A^{-2}}`; the field
 amplitude returned by the source is in `\mathrm{A\,m^{-1}}`, not tesla.
 
+(thermal-brown-assumptions-and-validity)=
 ## 4. Assumptions, validity, and non-claims
 
 The current contract assumes a quasistatic material parameter set over each
@@ -169,7 +173,71 @@ The matrix is a support statement, not a promise that source presence equals
 runtime qualification. Requested solver/device/precision and resolved planner
 outcome remain separate provenance values.
 
+(thermal-brown-python-api)=
 ## 6. Python API
+
+(finite-fem-thermal-spectrum)=
+### Thermal spin-wave spectrum of a finite film
+
+The finite sample is evolved by the FEM CPU stochastic LLG with the Brown field above.
+The equilibrium spectrum is estimated after a thermal warmup with the static bias applied.
+Open exchange boundaries and the magnetostatic field of the finite sample are retained.
+A wavevector labels the spatial Fourier projection of the fluctuations in the finite
+sample. The actual normal modes can contain several spatial Fourier components.
+
+The observable is the reduced magnetization component averaged over each magnetic cross-section.
+
+```{math}
+:label: eq-thermal-cross-section
+s_c(x,t) = \frac{\int_{A_x} M_s m_c\,\mathrm{d}A}{\int_{A_x} M_s\,\mathrm{d}A}.
+```
+
+| Symbol | Definition | SI unit |
+|---|---|---|
+| $s_c$ | cross-section average of reduced magnetization | $1$ |
+| $m_c$ | local reduced magnetization component | $1$ |
+| $M_s$ | local saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $A_x$ | magnetic cross-section at coordinate $x$ | $\mathrm{m^2}$ |
+| $\mathrm{d}A$ | cross-section area measure | $\mathrm{m^2}$ |
+| $x$ | coordinate along the sample | $\mathrm{m}$ |
+| $t$ | physical time | $\mathrm{s}$ |
+| $c$ | selected Cartesian component index | $1$ |
+
+The mean over the sampled time trace is removed at each probe. The temporal and
+spatial Hann windows and one-sided power normalization follow the finite-k dynamic
+structure factor contract. The use of a transverse average sets the detection
+weighting. Comparing peak heights with BLS requires the experimental optical
+weighting and frequency resolution.
+
+`fm.FiniteKResponseAnalysis` accepts `thermal_sample_period_s` and
+`thermal_warmup_s` in seconds. A positive sample period opts in explicitly.
+Warmup defaults to zero and must be finite and nonnegative. Both values are
+serialized without conversion in `problem_meta.runtime_metadata.spin_wave_response`
+under the same names. The stage must be a FEM CPU time-evolution stage with a
+positive Brown temperature, positive Gilbert damping, open boundaries, and a
+P1 tetrahedral mesh. The thermal spectrum path rejects a driven configuration.
+Only the selected component needs to be projected and no field autosave is required.
+
+| Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| FiniteKResponseAnalysis.thermal_sample_period_s | float \| None | None | $\mathrm{s}$ | finite and positive when set | physical sampling period for thermal power | FEM CPU double | problem_meta.runtime_metadata.spin_wave_response.thermal_sample_period_s |
+| FiniteKResponseAnalysis.thermal_warmup_s | float | 0.0 | $\mathrm{s}$ | finite and nonnegative; requires thermal sampling when nonzero | physical warmup before the first sample | FEM CPU double | problem_meta.runtime_metadata.spin_wave_response.thermal_warmup_s |
+
+The computation reuses the P1 cross-section operator and signed finite-k FFT in
+`crates/fullmag-runner/src/spin_wave_sampling.rs`. Acceptance requires the
+synthetic transform and authoring regression checks, followed by stochastic
+convergence in sampling length, timestep, mesh and seed ensemble on an executed
+open sample. The FEM GPU status of the Brown field remains as in the table above.
+The FDM lanes do not currently publish this finite-k observable.
+
+The sample clock limits the integration step to hit each output time. A completed
+record requires at least four samples and at most 4,194,304 samples times probes.
+The reduced trace stays in memory. Qualification includes varying the probe clock to check for temporal aliasing. The output contains one-sided power per bin
+and its axes in `analysis/dynamic_structure_factor.1d.v1.json`. Its source type
+is `brown_thermal_equilibrium`. Antenna-source and phase arrays are absent.
+The reference configuration is `examples/fem_cofeb_finite_thermal_spectrum.py`.
+
+Reference: [Slöetjes, Hjörvarsson and Kapaklis, Appl. Phys. Lett. 118, 142407 (2021)](https://doi.org/10.1063/5.0048789).
 
 The canonical public object is `fullmag.ThermalNoise`. The flat scripting API
 and `StudyBuilder` convenience method configure the same canonical object.
@@ -205,7 +273,13 @@ solver run or statistical test has been executed.
 but it does not by itself establish that two different solver/device lanes
 produce identical trajectories.
 
+(thermal-brown-problem-ir)=
 ## 7. ProblemIR, normalization, and failure semantics
+
+(thermal-brown-round-trip-and-failure-semantics)=
+### Round trip and execution validation
+
+The requested intent survives canonical Python and scene export. The resolved execution for thermal finite-k is the open FEM CPU double lane. Validation errors identify unsupported combinations such as missing temperature or a driven stage.
 
 The explicit object lowers to the following canonical term fragment:
 
@@ -247,6 +321,7 @@ The following combinations fail closed:
 | Direct FDM `H_therm` output | planner rejects direct materialization in the current CPU/CUDA observable contract. |
 | FEM relaxation with Brown temperature | current relaxation validation rejects thermal noise where a conservative equilibrium contract is required. |
 
+(thermal-brown-discrete-realization)=
 ## 8. Solver family: FDM
 
 ### 8.1 Execution backend: CPU — Thermal noise interaction
@@ -313,6 +388,7 @@ rejects the lane before execution because the capability is pending
 `CAP-THERM-GPU-001`. Consequently, the kernel source is an implementation
 artifact and not evidence that public FEM GPU ThermalNoise is executable.
 
+(thermal-brown-implementation-mapping)=
 ## 10. Implementation mapping
 
 The implementation is intentionally split by responsibility. The aggregate
@@ -327,6 +403,7 @@ thermal behavior to one ambiguous “thermal” file.
 | Field composition | CPU effective-field path | fused CUDA effective-field kernel | `add_thermal_brown_field` | RK thermal-field wrapper/kernel |
 | Public planner gate | `plan_fdm` | `plan_fdm` plus runtime qualification | `plan_fem` | `plan_fem` rejects `CAP-THERM-GPU-001` |
 
+(thermal-brown-validation)=
 ## 11. Validation
 
 The current validation evidence is layered:
@@ -348,6 +425,7 @@ versus `T`, `V`, `M_s`, `\alpha`, and `\Delta t`, a macrospin equilibrium or
 Boltzmann acceptance artifact, deterministic replay evidence, and a CPU/GPU
 comparison under an explicitly matched numerical law.
 
+(thermal-brown-limitations)=
 ## 12. Limitations and deferred qualification
 
 - No standalone thermal energy is reported.
@@ -378,7 +456,7 @@ comparison under an explicitly matched numerical law.
 (source-code-index)=
 ## 14. Source-code index
 
-The adjacent `index.source-map.json` is the machine-readable source map. Its
+The adjacent `0406-thermal-noise.source-map.json` is the machine-readable source map. Its
 stable identity is repository-relative path plus symbol; line links must be
 generated from the immutable revision under review and never replace the
 symbol identity.
@@ -398,6 +476,8 @@ symbol identity.
 | FEM CPU sigma | `backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp` | `thermal_brown_sigma` | nodal Brown standard deviation |
 | FEM CPU sampler | `backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp` | `refresh_thermal_brown_field` | volumes, RNG, cache, retry, mask |
 | FEM CPU field addition | `backends/fem/cpu/mfem/interactions/thermal_brown_field.cpp` | `add_thermal_brown_field` | additive `H_eff` composition |
+| Compact thermal spectrum | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `ThermalSpectrumCapture` | samples a finite mesh on the physical time clock and publishes projected power |
+| Thermal interpolation | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `build_p1_x_cross_section_operator` | integrates P1 magnetization with the saturation weights of each section |
 | FEM GPU source | `backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu` | `thermal_field_blocks_kernel` | device source kernel, not public support |
 | FEM GPU gate | `backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu` | `gpu_rk_compute_thermal_field_contribution` | device dispatch and fail-closed checks |
 | FEM contract tests | `backends/fem/tests/thermal_brown_contract.cpp` | `thermal_brown_gamma_convention_is_documented` | source and physical contract regression |
