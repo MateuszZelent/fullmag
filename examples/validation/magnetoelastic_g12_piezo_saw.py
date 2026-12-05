@@ -2015,7 +2015,8 @@ def build_g12_3_ni_linbo3_eigen_ir(
         s.pbc(x=True, y=True, z=False)
     else:
         s.objects.mesh.defaults(hmax=max(lx, dz_m), order=1)
-        s.pbc(x=1, y=1, z=0)
+        if stage_kind != "relax":
+            s.pbc(x=1, y=1, z=0)
 
     sub = s.solid(
         fm.Box(lx, ly, h_sub_m).translate((0.5 * lx, 0.5 * ly, 0.5 * h_sub_m)),
@@ -2024,6 +2025,9 @@ def build_g12_3_ni_linbo3_eigen_ir(
     )
     sub.material = fm.PiezoelectricMaterial.yz_linbo3()
     sub.mechanical_bc.clamped(faces=("z-",))
+    if engine == "fem" and stage_kind == "relax":
+        sub.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
+        sub.electric_bc.open_circuit(faces=("x-", "x+", "y-", "y+"))
     sub.electric_bc.grounded(faces=("z-",))
 
     ni = s.geometry(
@@ -2044,6 +2048,8 @@ def build_g12_3_ni_linbo3_eigen_ir(
         anisotropy_reference="clamped",
     )
     ni.mechanical_bc.traction_free(faces=("z+",))
+    if engine == "fem" and stage_kind == "relax":
+        ni.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
 
     s.exchange()
     s.disable_demag()
@@ -2086,7 +2092,7 @@ def build_g12_3_ni_linbo3_eigen_ir(
             dx=lx,
             dy=ly,
             dz=dz_m,
-            periodic_axes=(True, True, False),
+            periodic_axes=(False, False, False) if stage_kind == "relax" else (True, True, False),
             mesh_name="g12_3d_ni_linbo3_eigen_tet4",
         )
         ir["geometry_assets"] = assets
@@ -2137,7 +2143,8 @@ def build_g12_3_ni_linbo3_idt_fr_ir(
         s.pbc(x=True, y=True, z=False)
     else:
         s.objects.mesh.defaults(hmax=max(dx, dy, dz_m), order=1)
-        s.pbc(x=1, y=1, z=0)
+        if stage_kind != "relax":
+            s.pbc(x=1, y=1, z=0)
 
     # Ni film at bottom z in [0, t_ni_m] (clamped z-); YZ-LiNbO3 above z in [t_ni_m, lz_tot] (IDT on exterior z+!)
     ni = s.geometry(
@@ -2163,6 +2170,8 @@ def build_g12_3_ni_linbo3_idt_fr_ir(
         anisotropy_reference="clamped",
     )
     ni.mechanical_bc.clamped(faces=("z-",))
+    if engine == "fem" and stage_kind == "relax":
+        ni.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
 
     sub = s.solid(
         fm.Box(lx, ly, h_sub_m).translate((0.5 * lx, 0.5 * ly, t_ni_m + 0.5 * h_sub_m)),
@@ -2173,6 +2182,9 @@ def build_g12_3_ni_linbo3_idt_fr_ir(
         damping=RayleighDamping(alpha_r_per_s=1.0e9, beta_r_s=0.0)
     )
     sub.mechanical_bc.traction_free(faces=("z+",))
+    if engine == "fem" and stage_kind == "relax":
+        sub.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
+        sub.electric_bc.open_circuit(faces=("x-", "x+", "y-", "y+"))
     if stage_kind == "relax":
         sub.electric_bc.grounded(faces=("z+",))
     else:
@@ -2236,7 +2248,7 @@ def build_g12_3_ni_linbo3_idt_fr_ir(
             dx=dx,
             dy=dy,
             dz=dz_m,
-            periodic_axes=(True, True, False),
+            periodic_axes=(False, False, False) if stage_kind == "relax" else (True, True, False),
             mesh_name="g12_3d_ni_linbo3_idt_fr_tet4",
         )
         ir["geometry_assets"] = assets
