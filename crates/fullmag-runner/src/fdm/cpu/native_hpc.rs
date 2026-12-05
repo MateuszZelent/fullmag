@@ -424,7 +424,10 @@ mod native_impl {
 
         let gauss_solver_policy = match elasto.requested_linear_solver {
             FdmMechanicalSolverKindIR::DirectCudssMkl => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_DIRECT,
-            FdmMechanicalSolverKindIR::MatrixFreePcg => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG,
+            FdmMechanicalSolverKindIR::GeometricMg
+            | FdmMechanicalSolverKindIR::SpectralZThomasPcg => {
+                ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG
+            }
             _ => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO,
         };
         let gauss_rel_tol = elasto
