@@ -2880,8 +2880,7 @@ bool configure_cpu_mechanics_from_abi(
         ? static_cast<int>(desc.displacement_order)
         : 1;
     if (!rt->mesh_space.build_from_parent(
-            ctx.mesh, mech_markers, fm_markers, disp_order, error,
-            schoenberg_specs.empty() ? nullptr : &schoenberg_specs)) {
+            ctx.mesh, mech_markers, fm_markers, disp_order, error, schoenberg_specs)) {
         return false;
     }
 

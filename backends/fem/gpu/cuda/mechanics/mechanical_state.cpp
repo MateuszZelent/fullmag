@@ -3234,8 +3234,7 @@ bool configure_gpu_mechanics_from_abi(
                                : 1;
     rt->mesh_space = std::make_unique<MechanicalSubMeshSpace>();
     if (!rt->mesh_space->build_from_parent(
-            ctx.mesh, mech_markers, fm_markers, disp_order, error,
-            schoenberg_specs.empty() ? nullptr : &schoenberg_specs)) {
+            ctx.mesh, mech_markers, fm_markers, disp_order, error, schoenberg_specs)) {
         return false;
     }
     if (rt->mode == kFemMechModeQuasistatic && !rt->mesh_space->validate_quasistatic_topology(error)) {
