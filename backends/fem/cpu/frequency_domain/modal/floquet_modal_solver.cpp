@@ -8238,15 +8238,19 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         static_cast<PetscReal>(resolved_tuning.eps_prefilter_abs);
     const PetscReal shifted_ksp_tolerance =
         static_cast<PetscReal>(resolved_tuning.shifted_ksp_rtol);
-    const char *requested_shifted_ksp_type = resolved_tuning.shifted_ksp_type;
+    const bool shifted_ksp_type_override_requested =
+        std::getenv("FULLMAG_MODAL_SHIFTED_KSP_TYPE") != nullptr ||
+        std::getenv("FULLMAG_FLOQUET_SHIFTED_KSP_TYPE") != nullptr;
+    const char *base_shifted_ksp_type = resolved_tuning.shifted_ksp_type;
     const PetscInt requested_gmres_restart =
         static_cast<PetscInt>(resolved_tuning.gmres_restart);
-    result.ksp_type = requested_shifted_ksp_type;
-    if (std::strcmp(requested_shifted_ksp_type, KSPFGMRES) == 0) {
-        // FGMRES does not use the GMRES residual-gap breakdown control.
-        result.ksp_breakdown_tolerance =
-            std::numeric_limits<double>::quiet_NaN();
-    }
+    const auto set_ksp_type_diagnostics = [&](const char *ksp_type) {
+        result.ksp_type = ksp_type;
+        result.ksp_breakdown_tolerance = std::strcmp(ksp_type, KSPGMRES) == 0
+            ? static_cast<double>(kFloquetShiftedGmresBreakdownTolerance)
+            : std::numeric_limits<double>::quiet_NaN();
+    };
+    set_ksp_type_diagnostics(base_shifted_ksp_type);
     result.eps_normalized_absolute_tolerance =
         static_cast<double>(eps_absolute_tolerance);
     const PetscInt configured_max_outer = spectral_request.max_outer_iterations > 0
@@ -8255,6 +8259,12 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     // Recreate EPS/ST/KSP on each attempt while retaining the normalized
     // operator and Poisson context; every retry keeps the initial NCV/MPD.
     for (;;) {
+        // A refill attempt may follow one that activated the augmented owner.
+        // Reset diagnostics before any early return, then select the actual
+        // KSP once the current attempt's owner is resolved below.
+        set_ksp_type_diagnostics(base_shifted_ksp_type);
+        result.pc_type = "lu";
+        result.factorization_package = "petsc_default_lu";
         if (cancellation_context_owner->cancel_requested != nullptr &&
             cancellation_context_owner->cancel_requested(
                 cancellation_context_owner->user_data) != 0) {
@@ -8418,9 +8428,17 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
             }
         }
     }
+    const char *requested_shifted_ksp_type =
+        select_shifted_ksp_type_for_augmented_shift(
+            base_shifted_ksp_type,
+            shifted_ksp_type_override_requested,
+            augmented_shift != nullptr);
+    set_ksp_type_diagnostics(requested_shifted_ksp_type);
     if (augmented_shift != nullptr) {
         result.factorization_shift_policy = "augmented_exact_shift_mumps";
         result.factorization_shift_amount = 0.0;
+        result.pc_type = "shell";
+        result.factorization_package = "mumps";
     }
     // The explicit magnetic shifted pencil remains a preconditioner only; the
     // shell is the eigensolver operator. A Jacobi diagonal is invalid here

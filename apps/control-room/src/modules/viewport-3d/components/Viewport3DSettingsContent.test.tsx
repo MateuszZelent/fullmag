@@ -493,4 +493,44 @@ describe("Viewport3DSettingsContent", () => {
       await quality.cleanup();
     }
   });
+
+  it("exposes 3D Trim & Cutaway and Dynamic Camera Peel controls in View settings", async () => {
+    const view = await mountContent("view");
+    try {
+      expect(view.container.textContent).toContain("3D Trim & Cutaway");
+      expect(view.container.textContent).toContain("Dynamic Camera Peel");
+
+      const peelSwitch = findElement(
+        view.container,
+        (element) =>
+          element.getAttribute("role") === "switch" &&
+          element.getAttribute("aria-label") === "Dynamic proximity peel",
+        "Dynamic proximity peel switch",
+      );
+      expect(peelSwitch.getAttribute("aria-checked")).toBe("false");
+      await act(async () => peelSwitch.click());
+      expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(true);
+
+      await act(async () => viewport3dStore.applyTrimPreset("half-x"));
+      expect(elementById(view.container, "fm-view-trim-position")).toBeDefined();
+
+      const resetTrim = findElement(
+        view.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Reset 3D trim",
+        "Reset 3D trim",
+      );
+      await act(async () => resetTrim.click());
+      expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("off");
+
+      const resetPeel = findElement(
+        view.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Reset camera peel",
+        "Reset camera peel",
+      );
+      await act(async () => resetPeel.click());
+      expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(false);
+    } finally {
+      await view.cleanup();
+    }
+  });
 });

@@ -16,6 +16,7 @@
 
 #include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_kernels.hpp"
+#include "gpu/cuda/demag_poisson/hypre_pcg_graph_solver.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -109,6 +110,14 @@ struct GpuDemagPoissonWorkspace {
     // shared_ptr keeps the deleter, so the type may stay incomplete here.
     std::shared_ptr<GpuDemagCudssDirectSolver> direct_solver;
     GpuDemagCudssDirectStats direct_solver_stats{};
+    // GPU-resident CUDA-Graph batched PCG + BoomerAMG V-cycle fast path
+    // (Issue #584 Finding 4). Holds non-owning device CSR views into
+    // preconditioner/A_par, so it is declared after them and reset first in
+    // destroy_demag_poisson_operators.
+    std::shared_ptr<GpuDemagHyprePcgGraphSolver> pcg_graph_solver;
+    GpuDemagHyprePcgGraphStats pcg_graph_stats{};
+    GpuDemagHyprePcgGraphSolveResult last_pcg_graph_result{};
+    bool last_solve_used_pcg_graph = false;
     uint64_t device_bytes = 0;
     uint64_t solver_setup_count = 0;
     uint64_t fresh_zero_guess_count = 0;

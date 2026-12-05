@@ -11,6 +11,7 @@ use super::eigen_types::AcceptedEquilibriumCriterion;
 use super::equilibrium_identity::constant_uniaxial_descriptor;
 use crate::types::ExecutedRun;
 use crate::types::RunError;
+use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
 use fullmag_engine::fem::FemLlgProblem;
 use fullmag_engine::fem::MeshTopology;
 use fullmag_engine::EffectiveFieldObservables;
@@ -21,15 +22,13 @@ use fullmag_engine::TimeIntegrator;
 use fullmag_engine::Vector3;
 use fullmag_engine::{CubicAnisotropyConfig, UniaxialAnisotropyConfig};
 
-// The relaxation producer and the modal consumer evaluate the same static
-// fields through different native code paths.  A pure absolute tolerance
-// rejects otherwise identical fields once the applied field is large, while a
-// pure relative tolerance is unsafe around a zero field.  Keep both terms
-// explicit so the handoff contract remains auditable in SI units.
-// The exchange field can be mathematically zero for a uniform equilibrium,
-// while the accepted and recomputed FEM vectors still differ by a few ulps
-// after projection through the shared mesh.  Keep this floor tiny relative to
-// physical fields (~1e5 A/m), but above that representation noise.
+// The reference and native FEM exchange operators compute the same weak
+// stiffness action, but assemble and sum it through different sparse paths.
+// For uniform magnetization the exact exchange field is zero; cancellation
+// residue can become visible after nodal mass projection.  Use the existing
+// linearization certificate floor only while both compared exchange fields
+// are at that near-zero scale.  Resolved physical fields retain the stricter
+// reference-check floor and its relative term.
 const FIELD_HANDOFF_ABS_TOL_A_PER_M: f64 = 1.0e-7;
 const FIELD_HANDOFF_REL_TOL: f64 = 1.0e-12;
 
@@ -105,6 +104,18 @@ fn field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
         return None;
     }
     Some(FIELD_HANDOFF_ABS_TOL_A_PER_M + FIELD_HANDOFF_REL_TOL * scale_a_per_m.max(1.0))
+}
+
+fn exchange_field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
+    if !scale_a_per_m.is_finite() || scale_a_per_m < 0.0 {
+        return None;
+    }
+    let absolute_tolerance = if scale_a_per_m <= FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M {
+        FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M
+    } else {
+        FIELD_HANDOFF_ABS_TOL_A_PER_M
+    };
+    Some(absolute_tolerance + FIELD_HANDOFF_REL_TOL * scale_a_per_m.max(1.0))
 }
 use fullmag_ir::EquilibriumSourceIR;
 use fullmag_ir::FemEigenPlanIR;
@@ -775,7 +786,10 @@ fn materialize_equilibrium_uncached(
             state.magnetization().len(),
         )?;
         let require_recomputed_match =
-            |label: &str, accepted: &[Vector3], recomputed: &[Vector3]| {
+            |label: &str,
+             accepted: &[Vector3],
+             recomputed: &[Vector3],
+             tolerance_for_scale: fn(f64) -> Option<f64>| {
                 let difference = max_vector_field_difference(accepted, recomputed).ok_or_else(|| {
                     RunError {
                         message: format!(
@@ -790,7 +804,7 @@ fn materialize_equilibrium_uncached(
                         ),
                     }
                 })?;
-                let tolerance = field_handoff_tolerance(scale).ok_or_else(|| RunError {
+                let tolerance = tolerance_for_scale(scale).ok_or_else(|| RunError {
                     message: format!(
                         "relax_stage_handoff_{label}_recompute_mismatch: accepted/recomputed field scale is not finite"
                     ),
@@ -813,6 +827,7 @@ fn materialize_equilibrium_uncached(
                 "h_ex0",
                 &handoff.certified_fields.h_ex_a_per_m,
                 &observables.exchange_field,
+                exchange_field_handoff_tolerance,
             )?;
         }
         let uniaxial = constant_uniaxial_descriptor(&plan.material)?;
@@ -832,7 +847,12 @@ fn materialize_equilibrium_uncached(
                     let projection = m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2];
                     axis.map(|component| amplitude * projection * component)
                 }).collect();
-            require_recomputed_match("h_anisotropy0", accepted, &recomputed)?;
+            require_recomputed_match(
+                "h_anisotropy0",
+                accepted,
+                &recomputed,
+                field_handoff_tolerance,
+            )?;
         }
         let h_ext_difference = max_vector_field_difference_on_magnetic_nodes(
             &handoff.certified_fields.h_ext_a_per_m,
@@ -878,11 +898,13 @@ fn materialize_equilibrium_uncached(
                 "h_demag0",
                 &handoff.certified_fields.h_demag_a_per_m,
                 &observables.demag_field,
+                field_handoff_tolerance,
             )?;
             require_recomputed_match(
                 "h_eff0",
                 &handoff.certified_fields.h_eff_a_per_m,
                 &observables.effective_field,
+                field_handoff_tolerance,
             )?;
         }
         observables.magnetization = state.magnetization().to_vec();
@@ -1392,7 +1414,38 @@ fn load_equilibrium_artifact(path: &str, expected_len: usize) -> Result<Vec<Vect
 
 #[cfg(test)]
 mod magnetic_field_replay_tests {
-    use super::max_vector_field_difference_on_magnetic_nodes;
+    use super::{
+        exchange_field_handoff_tolerance, field_handoff_tolerance,
+        max_vector_field_amplitude, max_vector_field_difference_on_magnetic_nodes,
+        FIELD_HANDOFF_ABS_TOL_A_PER_M, FIELD_HANDOFF_REL_TOL,
+    };
+    use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
+
+    #[test]
+    fn near_zero_exchange_uses_roundoff_floor_without_loosening_resolved_fields() {
+        let accepted = [[1.948e-7_f64, 0.0, 0.0]];
+        let recomputed = [[-0.767e-7, 0.0, 0.0]];
+        let observed_difference = (accepted[0][0] - recomputed[0][0]).abs();
+        let observed_scale = max_vector_field_amplitude(&accepted, &recomputed).unwrap();
+        assert_eq!(observed_scale, 1.948e-7);
+        let near_zero_tolerance = exchange_field_handoff_tolerance(observed_scale).unwrap();
+        assert!(observed_difference <= near_zero_tolerance);
+
+        let larger_mismatch = 1.0001e-6;
+        assert!(larger_mismatch > exchange_field_handoff_tolerance(0.5001e-6).unwrap());
+
+        let resolved_field_scale = 521_000.0;
+        let resolved_tolerance = exchange_field_handoff_tolerance(resolved_field_scale).unwrap();
+        assert_eq!(resolved_tolerance, field_handoff_tolerance(resolved_field_scale).unwrap());
+        assert_eq!(
+            resolved_tolerance,
+            FIELD_HANDOFF_ABS_TOL_A_PER_M
+                + FIELD_HANDOFF_REL_TOL * resolved_field_scale.max(1.0)
+        );
+        assert!(6.0e-7 <= resolved_tolerance);
+        assert!(6.3e-7 > resolved_tolerance);
+        assert_eq!(FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M, 1.0e-6);
+    }
 
     #[test]
     fn finite_air_extension_does_not_change_magnetic_comparison() {

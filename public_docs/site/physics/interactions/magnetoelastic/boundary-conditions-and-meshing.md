@@ -22,15 +22,17 @@ This page complements {doc}`index` (continuum physics and constitutive laws) and
 architecture).
 
 :::{important}
-**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode.**
+**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode (`G1`–`G11`).**
 All eight typed `MechanicalBoundaryCondition` kinds (`traction_free`, `clamped`,
 `prescribed_displacement`, `prescribed_traction`, `roller_symmetry`, `periodic` with affine
 macrostrain / Bloch–Floquet phase, `lysmer_kuhlemeyer`, and `ade_cfs_pml`), volumetric acoustic
 sponge collars (`SpatialAbsorbingLayer` via `elasticity.absorbing_boundary(...)`), conforming
 FM+NM multidomain FEM `mfem::SubMesh` / FDM supergrid lowering, multi-component Fredholm RBM
-compatibility checks, and locking-free `Prism6` (`MITC6/ANS + EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$)
-formulations are implemented and validated across all four execution lanes against `G1`–`G8` and
-the pure-phonon isolated-wave benchmarks ({doc}`../../../examples/magnetoelastic/isolated-phonons/index`).
+compatibility checks, locking-free `Prism6` (`MITC6/ANS + EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$),
+and v2.1 near-incompressible mixed $u$–$p$ formulations (FEM Taylor–Hood `P2/P1` and staggered
+FDM mixed $u$–$p$ for $\nu_{\mathrm{eff}} \ge 0.499$) are implemented and validated across all four
+execution lanes against `G1`–`G11` and the pure-phonon isolated-wave benchmarks
+({doc}`../../../examples/magnetoelastic/isolated-phonons/index`).
 :::
 
 (magnetoelastic-bc-problem-statement)=
@@ -500,7 +502,7 @@ average bulk and shear moduli $(K_{\mathrm{VRH}}, G_{\mathrm{VRH}})$:
 \nu_{\mathrm{eff}} = \frac{3 K_{\mathrm{VRH}} - 2 G_{\mathrm{VRH}}}{2(3 K_{\mathrm{VRH}} + G_{\mathrm{VRH}})}.
 ```
 
-FullMag v2 enforces a three-tier locking policy for tetrahedral meshes:
+FullMag v2/v2.1 enforces a three-tier locking policy for tetrahedral meshes and near-incompressible solids:
 
 - **`Tet4` ($P_1$):** standard displacement formulation for $\nu_{\mathrm{eff}} < 0.48$; **hard
   fail-closed rejection** for $\nu_{\mathrm{eff}} \ge 0.48$ (`tet4_volumetric_locking_exceeds_limit`)
@@ -511,9 +513,43 @@ FullMag v2 enforces a three-tier locking policy for tetrahedral meshes:
   element-averaged projection $\overline{\operatorname{tr}\boldsymbol{\varepsilon}}_e = \frac{1}{\lvert K_e\rvert}\int_{K_e}\operatorname{tr}\boldsymbol{\varepsilon}\,dV$,
   yielding a strictly symmetric positive-definite element stiffness $\mathbf{K}_e^{\bar{\mathbf{B}}} \succ 0$
   free of volumetric locking.
-- **Near-incompressible regime ($\nu_{\mathrm{eff}} \ge 0.499$):** fails closed with
-  `incompressible_taylor_hood_deferred_to_v2_1` (mixed $P_2/P_1$ Taylor–Hood saddle-point
-  elements are deferred to v2.1).
+- **Near-incompressible regime ($\nu_{\mathrm{eff}} \ge 0.499$, Gate `G11`, validated across all 4 lanes):**
+  FullMag decomposes every isotropic or anisotropic stiffness tensor via the Reuss
+  volumetric–deviatoric split $\mathbf{C}_K = \mathbf{C}_{\mathrm{red},K} + \lambda_{\mathrm{split},K}\mathbf{m}_{\mathrm{tr}}\mathbf{m}_{\mathrm{tr}}^\top$
+  and automatically activates a mixed displacement–pressure ($u$–$p$) saddle-point formulation
+  exporting native `"pressure"` ($p$, $\mathrm{Pa}$) snapshots:
+  - **FEM (`Tet10`/`P1` Taylor–Hood, $[H^1(P_2)]^3 \times H^1(P_1^{\mathrm{cont}})$):** the
+    planner automatically elevates mechanical displacement to $P_2$ (`displacement_order = 2`,
+    `use_taylor_hood_p2_p1 = true`) with continuous $P_1$ pressure while keeping magnetic
+    interpolation at $P_1$, assembling the inf-sup-stable symmetric indefinite saddle-point system:
+
+```{math}
+:label: eq-mel-fem-taylor-hood-v21
+\begin{bmatrix}
+\mathbf{K}_{\mathrm{red}} & -\mathbf{B}^\top \\
+-\mathbf{B} & -\mathbf{M}_p^{(\lambda^{-1})}
+\end{bmatrix}
+\begin{bmatrix}
+\mathbf{u} \\ p
+\end{bmatrix}
+=
+\begin{bmatrix}
+\mathbf{f} \\ \mathbf{0}
+\end{bmatrix},
+\qquad
+\mathbf{B}_{IJ} = \int_{\Omega_{\mathrm{mech}}} q_I\,(\nabla\cdot\mathbf{v}_J)\,dV,
+\qquad
+(\mathbf{M}_p^{(\lambda^{-1})})_{IK} = \int_{\Omega_{\mathrm{mech}}} \lambda_{\mathrm{split}}^{-1}\,q_I q_K\,dV,
+```
+
+    solved via `oneMKL PARDISO mtype = -2` / `MUMPS SYM = 2` on FEM CPU and `cuDSS`
+    (`CUDSS_MTYPE_SYMMETRIC` + scaled pivoting + 2-step iterative refinement) on FEM GPU across
+    quasistatic and Generalized-$\alpha$ time-domain stages.
+  - **FDM (3D Virieux staggered mixed $u$–$p$, `use_mixed_up_incompressible = true`):** solves the
+    staggered MAC/Virieux pressure–velocity/displacement saddle point via Augmented-Lagrangian
+    Uzawa (`fdm_cpu_reference`), `oneMKL PARDISO mtype = -2` (`fdm_cpu_native_hpc`), and `cuDSS`
+    (`CUDSS_MTYPE_SYMMETRIC`, `fdm_gpu_cuda`) with locking-free $\mathcal{O}(h^2)$ accuracy across
+    $\nu \in [0.499, 0.49999]$.
 
 #### Thin-film swept wedges (`Prism6`): `MITC6/ANS + EAS-1` and 12-point quadrature
 
@@ -582,6 +618,7 @@ remains strictly SPD on the non-RBM subspace.
 | $N_{\mathrm{free\_comp}}$ | number of unconstrained disconnected elastic components | $1$ |
 | $\mathbf{C}_V^{\mathrm{2D}}$ | plane-stress Schur-condensed $3\times 3$ stiffness matrix | $\mathrm{Pa}$ |
 | $\nu_{\mathrm{eff}}$ | Voigt–Reuss–Hill effective isotropic Poisson ratio | $1$ |
+| $p$ | mixed-formulation pressure field in near-incompressible $u$–$p$ elasticity | $\mathrm{Pa}$ |
 | $\ell_{\mathrm{ex}}$ | micromagnetic exchange length | $\mathrm{m}$ |
 | $\lambda_{\min}$ | shortest resolved acoustic wavelength | $\mathrm{m}$ |
 
@@ -596,20 +633,22 @@ remains strictly SPD on the non-RBM subspace.
    stretched axis; otherwise M-PML stabilization (`mpml_transverse_ratio`) or unconditionally
    dissipative acoustic ABL (`elasticity.absorbing_boundary(...)`) must be used.
 3. **Thin-film plane-stress reduction:** automatic 2D Schur condensation applies only when
-   $N_z = 1$ with traction-free top and bottom surfaces and wavelength $\lambda \gg d_{\mathrm{FM}}$.
+   $N_z = 1$ with traction-free top and bottom surfaces and wavelength $\lambda \gg d_{\mathrm{FM}}$
+   (fails closed when `include_shape_rotation=True` with non-in-plane `shape_normal`).
 4. **Element locking boundaries:** `Tet4` is restricted to $\nu_{\mathrm{eff}} < 0.48$, `Tet10`
    $\bar{\mathbf{B}}$ covers $0.45 < \nu_{\mathrm{eff}} < 0.499$, and $\nu_{\mathrm{eff}} \ge 0.499$
-   fails closed pending v2.1 Taylor–Hood mixed elements.
+   automatically activates mixed $u$–$p$ Taylor–Hood `P2/P1` on FEM and staggered mixed $u$–$p$ on
+   3D Virieux FDM (`G11`, validated across $\nu \in [0.499, 0.49999]$).
 
 (magnetoelastic-bc-discrete-realization)=
 ## Backend capability matrix
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: Virieux supergrid with Schur/BDF2 viscous free-surface closure, $\Gamma_{\mathrm{FM/NM}}$ total-traction jump, periodic/Floquet, `ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML` | `G1`–`G8` + pure-phonon Lamb/Rayleigh/Love/Sezawa verified | Double precision; Bécache anisotropic PML slowness guard fails closed when $s_j v_{g,j} < 0$ without M-PML stabilization |
-| FDM | GPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels with receipt-accounted zero hot-loop host transfers | `G1`–`G8` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Strict CUDA residency with zero silent CPU fallback; unsupported combinations fail closed |
-| FEM | CPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet4`/`Prism6` (`MITC6/ANS + EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$), multi-component Fredholm RBM checks | `G1`–`G8` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Conforming FM/NM meshes; `v2.1` Taylor–Hood ($\nu_{\mathrm{eff}} \ge 0.499$) and non-conforming mortar interfaces fail closed |
-| FEM | GPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: GPU-assembled `SubMesh` operators, `GpuElasticCudssSolver` & `libCEED` PA + `Hypre 3.1.0` `BoomerAMG` with essential BC elimination and absorbing boundaries | `G1`–`G8` + pure-phonon Bulk verified on RTX 4080 SUPER | Strict FP64 device execution; unsupported combinations fail closed |
+| FDM | CPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: Virieux supergrid with Schur/BDF2 viscous free-surface closure, $\Gamma_{\mathrm{FM/NM}}$ total-traction jump, staggered mixed $u$–$p$ ($\nu_{\mathrm{eff}} \ge 0.499$), periodic/Floquet, `ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML` | `G1`–`G11` + pure-phonon Lamb/Rayleigh/Love/Sezawa verified | Double precision; Bécache anisotropic PML slowness guard, `PlaneStress2D` + out-of-plane `shape_normal`, and `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$ fail closed |
+| FDM | GPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels and staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$) with receipt-accounted zero hot-loop host transfers | `G1`–`G11` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Strict CUDA residency with zero silent CPU fallback; unsupported combinations fail closed |
+| FEM | CPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet4`/`Prism6` (`MITC6/ANS + EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$)/Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), multi-component Fredholm RBM checks | `G1`–`G11` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Conforming FM/NM meshes; Taylor–Hood with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM spectral, and non-conforming mortar interfaces fail closed |
+| FEM | GPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: GPU-assembled `SubMesh` operators, `GpuElasticCudssSolver` (including symmetric indefinite Taylor–Hood `P2/P1`, $\nu_{\mathrm{eff}} \ge 0.499$) & `libCEED` PA + `Hypre 3.1.0` `BoomerAMG` with essential BC elimination and absorbing boundaries | `G1`–`G11` + pure-phonon Bulk verified on RTX 4080 SUPER | Strict FP64 device execution; unsupported combinations fail closed |
 
 (magnetoelastic-bc-python-api)=
 ## Python API and stage-first example
@@ -700,7 +739,8 @@ and FEM element-formulation metadata (`tet10_bbar_threshold=0.45`, `tet4_locking
   formulation request verbatim in `ProblemIR`.
 - **Resolved execution** records the materialized `SubMesh`/`ParSubMesh` DOF counts, `FaceKey`
   attribute map, selected FDM grid topology (`virieux_split_anis` vs. `lebedev` vs.
-  `plane_stress_2d`), FEM locking projection (`standard`, `tet10_bbar`, `prism6_mitc6_eas1`), and
+  `plane_stress_2d`), mixed $u$–$p$ flags (`use_mixed_up_incompressible`, `use_taylor_hood_p2_p1`),
+  FEM locking projection (`standard`, `tet10_bbar`, `taylor_hood_p2_p1`, `prism6_mitc6_eas1`), and
   per-component RBM nullspace dimension $d_{\mathrm{null}}$.
 - **Validation errors** reject unknown surface names, ambiguous object aliases, conflicting
   overlapping essential BCs on the same boundary patch, non-finite displacement/traction vectors,
@@ -708,14 +748,23 @@ and FEM element-formulation metadata (`tet10_bbar_threshold=0.45`, `tet4_locking
   ABL/PML collar thicknesses, or non-conforming magnetic/substrate meshes.
 - **Unsupported combinations** fail closed before execution:
   - `tet4_volumetric_locking_exceeds_limit` when `Tet4` is paired with $\nu_{\mathrm{eff}} \ge 0.48$;
-  - `incompressible_taylor_hood_deferred_to_v2_1` when $\nu_{\mathrm{eff}} \ge 0.499$;
+  - `taylor_hood_incompatible_with_explicit_central_difference`,
+    `taylor_hood_requires_symmetric_indefinite_direct_solver`, and
+    `fem_coupled_spectral_taylor_hood_unsupported` when FEM Taylor–Hood `P2/P1` is paired with
+    explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral
+    stages;
+  - `fdm_gmg_unsupported_for_incompressible_nu_ge_0_499` and
+    `fdm_spectral_pcg_unsupported_for_incompressible_nu_ge_0_499` when FDM `GeometricMg` or
+    `SpectralZThomasPcg` is requested at $\nu_{\mathrm{eff}} \ge 0.499$;
+  - `shape_rotation_requires_3d_virieux_thickness_ge_2` when `include_shape_rotation=True` with
+    non-in-plane `shape_normal` is requested on a `PlaneStress2D` ($N_z = 1$) FDM monolayer;
   - `anisotropic_pml_slowness_instability` when `"ade_cfs_pml"` violates the Bécache–Fauqueux–Joly
     condition on a crystal slowness sheet without stabilization;
   - `quasistatic_unbalanced_external_load_on_free_component` when a free component carries
     unbalanced external force/torque in quasistatic mode;
   - `free_body_rotational_torque_requires_clamped_bc_or_elastodynamics` when an unconstrained
     component in quasistatic mode carries nonzero magnetic rotational torque or indefinite tangent;
-  - non-conforming mortar interfaces and deferred v2.1 options fail closed at the planner boundary.
+  - non-conforming mortar interfaces fail closed at the planner boundary.
 
 (magnetoelastic-bc-implementation-mapping)=
 ## Implementation mapping
@@ -753,8 +802,11 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
      strictly positive eigenvalues, zero hourglass modes) and thin-plate flexural Lamb-wave match;
    - `Prism6` 12-point `IntRules(PRISM, 3)` vs. 6-point quadrature test confirming elimination of
      the $1.852\%$ cubic $L_1^3$ integration error;
-   - `Tet10` $\bar{\mathbf{B}}$ bending/compression convergence at $\nu_{\mathrm{eff}} = 0.49$ and
-     fail-closed rejection of `Tet4` at $\nu_{\mathrm{eff}} = 0.48$.
+   - `Tet10` $\bar{\mathbf{B}}$ bending/compression convergence at $\nu_{\mathrm{eff}} = 0.49$,
+     fail-closed rejection of `Tet4` at $\nu_{\mathrm{eff}} = 0.48$, and Gate `G11` (`30/30` PASS)
+     verifying FEM Taylor–Hood `P2/P1` (`u: 1.79e-14–1.82e-12`, `p: 5.19e-16–2.68e-12`) and
+     staggered FDM mixed $u$–$p$ ($\mathcal{O}(h^{2.002})$, cantilever locking drift `0.0665%`–`0.1015%`)
+     across $\nu \in \{0.499, 0.4999, 0.49999\}$.
 5. **Multi-component Fredholm RBM test:** disconnected two-body free mesh verifying
    $d_{\mathrm{null}} = 12$ without rotational coupling, $d_{\mathrm{null}} = 8$ under collinear
    uniaxial rotational coupling, and fail-closed rejection under unbalanced external loads or
@@ -763,10 +815,13 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
 (magnetoelastic-bc-limitations)=
 ## Limitations
 
-- Mixed $P_2/P_1$ Taylor–Hood elements for strictly incompressible solids ($\nu_{\mathrm{eff}} \ge 0.499$)
-  are deferred to v2.1 and fail closed if requested.
+- Near-incompressible FEM Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$) requires symmetric
+  indefinite sparse direct solves (`oneMKL PARDISO mtype=-2`, `MUMPS SYM=2`, or `cuDSS`) and
+  implicit Generalized-$\alpha$ or quasistatic stages; pairing Taylor–Hood with explicit
+  `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain spectral stages fails
+  closed.
 - Frictional contact, interfacial delamination, and non-conforming mortar/Nitsche tied interfaces
-  between independently meshed bodies are outside v2 scope (meshes across $\Gamma_{\mathrm{FM/NM}}$
+  between independently meshed bodies are outside current scope (meshes across $\Gamma_{\mathrm{FM/NM}}$
   must be topologically conforming).
 
 (magnetoelastic-bc-scientific-bibliography)=
@@ -817,13 +872,16 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
 
 | Repository path | Stable symbol / area | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/mechanics.py`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/packages/fullmag-py/src/fullmag/model/mechanics.py#L135) | `class MechanicalBoundaryCondition` | Python authoring and validation of mechanical boundary conditions |
-| [`crates/fullmag-ir/src/mechanics.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-ir/src/mechanics.rs#L66) | `MechanicalBoundaryConditionIR` | Canonical Rust IR serialization for mechanical boundary conditions |
-| [`crates/fullmag-ir/src/mechanics.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-ir/src/mechanics.rs#L37) | `ElasticBodyIR` | Elastic body geometry-to-material IR record |
-| [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/9dee602ba086f95b1ae7477f1b0ea69e2d9cef50/crates/fullmag-plan/src/fem.rs#L2900) | `resolve_fem_magnetoelastic_plan` | FEM mechanics capability boundary and fail-closed planner checks |
-| Specification contract (v2) | {ref}`Eight mechanical BCs <magnetoelastic-v2-bc-catalog-contract>` | Planned v2 contract for all 8 mechanical boundary conditions and acoustic ABL |
-| Specification contract (v2) | {ref}`Rayleigh ABL and ADE CFS-PML <magnetoelastic-v2-absorbing-boundaries-contract>` | Planned v2 contract for Rayleigh sponge ABL, Lysmer–Kuhlemeyer impedance, and ADE CFS-PML |
-| Specification contract (v2) | {ref}`Multilayer interfaces <magnetoelastic-v2-interfaces-contract>` | Planned v2 contract for multilayer interface jumps and conditional FDM stabilizer |
-| Specification contract (v2) | {ref}`Fredholm RBM well-posedness <magnetoelastic-v2-fredholm-rbm-contract>` | Planned v2 contract for multi-component Fredholm well-posedness and RBM nullspace |
-| Specification contract (v2) | {ref}`FDM staggered and Lebedev grids <magnetoelastic-v2-fdm-meshing-contract>` | Planned v2 contract for Virieux, 4-grid Lebedev, and 2D plane-stress Schur condensation |
-| Specification contract (v2) | {ref}`FEM SubMesh and locking policy <magnetoelastic-v2-fem-meshing-contract>` | Planned v2 contract for FEM SubMesh, `FaceKey`, `Tet10` B-bar, and `Prism6` `MITC6+EAS-1` |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class MechanicalBoundaryCondition` | Python authoring and validation of all 8 mechanical boundary condition kinds |
+| `packages/fullmag-py/src/fullmag/world.py` | `class MechanicalBoundaryHandle` | Object-scoped `body.mechanical_bc.*` facade for ferromagnetic and non-magnetic solids |
+| `crates/fullmag-ir/src/mechanics.rs` | `MechanicalBoundaryConditionIR` | Canonical Rust IR serialization for mechanical boundary conditions |
+| `crates/fullmag-ir/src/mechanics.rs` | `ElasticBodyIR` | Elastic body geometry-to-material IR record |
+| `crates/fullmag-plan/src/fem.rs` | `resolve_fem_magnetoelastic_plan` | FEM mechanics capability boundary and fail-closed planner checks |
+| `crates/fullmag-plan/src/mechanics.rs` | `lower_fdm_mechanics` | FDM mechanics lowering, Fredholm RBM analysis, and anisotropic PML slowness checks |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `StaggeredVirieuxGrid` | 3D staggered Virieux grid, interface stabilizer $\theta_c$, and 2D plane-stress Schur condensation |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs` | `Lebedev4Grid` | 4-subgrid Lisitsa–Vishnevskiy Lebedev staggered scheme for general 21-constant anisotropy |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs` | `solve_boundary_ghost_closure` | Schur and viscoelastic BDF2 free-surface ghost elimination on faces and edges |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form ADE-CFS-PML, sponge ABL, and Lysmer–Kuhlemeyer impedance |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs` | `solve_quasistatic_equilibrium` | Multi-component Fredholm RBM projection and quasistatic PCG equilibrium |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` BC tags, and RBM builder |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | Anti-locking `Prism6` (`MITC6/ANS + EAS-1`), `Tet10` $\bar{\mathbf{B}}$, and 12-pt quadrature |

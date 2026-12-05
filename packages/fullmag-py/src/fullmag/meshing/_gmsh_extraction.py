@@ -1671,6 +1671,176 @@ def _tetra_abs_volumes(
     return np.abs(signed)
 
 
+_REGULAR_TET4_REF_INV = np.linalg.inv(
+    np.asarray(
+        [
+            [1.0, 0.5, 0.5],
+            [0.0, np.sqrt(3.0) / 2.0, np.sqrt(3.0) / 6.0],
+            [0.0, 0.0, np.sqrt(2.0 / 3.0)],
+        ],
+        dtype=np.float64,
+    )
+)
+
+
+def _tet4_gmsh_quality_arrays(
+    nodes: NDArray[np.float64],
+    elements: NDArray[np.int32],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute exact Gmsh-equivalent ``minSICN``, ``gamma``, and ``volume`` for tet4 cells.
+
+    For linear tetrahedra:
+      - ``volume`` is the signed element volume ``det(J) / 6``.
+      - ``minSICN`` is the signed inverse condition number of ``S = J @ W_ideal^-1``:
+        ``3 * det(S) / (||S||_F * ||cof(S)||_F)``.
+      - ``gamma`` is ``3 * r_in / R_circ = 54 * |V|^2 / (A_surface * sqrt(heron))``.
+    """
+    coords = np.asarray(nodes, dtype=np.float64)
+    conn = np.asarray(elements, dtype=np.int64)
+    if conn.ndim != 2 or conn.shape[1] != 4:
+        raise ValueError("tet4 quality recertification requires (N, 4) connectivity")
+    if conn.shape[0] == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty, empty
+
+    p0 = coords[conn[:, 0]]
+    p1 = coords[conn[:, 1]]
+    p2 = coords[conn[:, 2]]
+    p3 = coords[conn[:, 3]]
+
+    e01 = p1 - p0
+    e02 = p2 - p0
+    e03 = p3 - p0
+    e12 = p2 - p1
+    e13 = p3 - p1
+    e23 = p3 - p2
+
+    c02_03 = np.cross(e02, e03)
+    det_j = np.einsum("ij,ij->i", e01, c02_03)
+    signed_vol = det_j / 6.0
+
+    # Scaled inverse condition number (exact Gmsh minSICN for linear tet4).
+    jac = np.stack([e01, e02, e03], axis=2)
+    s_mat = jac @ _REGULAR_TET4_REF_INV
+    s0 = s_mat[:, :, 0]
+    s1 = s_mat[:, :, 1]
+    s2 = s_mat[:, :, 2]
+    cof0 = np.cross(s1, s2)
+    cof1 = np.cross(s2, s0)
+    cof2 = np.cross(s0, s1)
+    det_s = np.einsum("ij,ij->i", s0, cof0)
+    frob_s = np.sqrt(np.sum(s_mat * s_mat, axis=(1, 2)))
+    frob_cof = np.sqrt(
+        np.sum(cof0 * cof0, axis=1)
+        + np.sum(cof1 * cof1, axis=1)
+        + np.sum(cof2 * cof2, axis=1)
+    )
+    sicn_denom = frob_s * frob_cof
+    sicn = np.full(conn.shape[0], np.nan, dtype=np.float64)
+    valid_sicn = sicn_denom > 0.0
+    sicn[valid_sicn] = (3.0 * det_s[valid_sicn]) / sicn_denom[valid_sicn]
+
+    # Inscribed-to-circumscribed radius ratio (exact Gmsh gamma for linear tet4).
+    area0 = 0.5 * np.linalg.norm(np.cross(e12, e13), axis=1)
+    area1 = 0.5 * np.linalg.norm(c02_03, axis=1)
+    area2 = 0.5 * np.linalg.norm(np.cross(e01, e03), axis=1)
+    area3 = 0.5 * np.linalg.norm(np.cross(e01, e02), axis=1)
+    surface_area = area0 + area1 + area2 + area3
+
+    la = np.linalg.norm(e01, axis=1) * np.linalg.norm(e23, axis=1)
+    lb = np.linalg.norm(e02, axis=1) * np.linalg.norm(e13, axis=1)
+    lc = np.linalg.norm(e03, axis=1) * np.linalg.norm(e12, axis=1)
+    semi = 0.5 * (la + lb + lc)
+    heron = np.maximum(0.0, semi * (semi - la) * (semi - lb) * (semi - lc))
+    gamma_denom = surface_area * np.sqrt(heron)
+    abs_vol = np.abs(signed_vol)
+    gamma = np.full(conn.shape[0], np.nan, dtype=np.float64)
+    valid_gamma = (gamma_denom > 0.0) & (abs_vol > 0.0)
+    gamma[valid_gamma] = (54.0 * (abs_vol[valid_gamma] ** 2)) / gamma_denom[valid_gamma]
+
+    return sicn, gamma, signed_vol
+
+
+def recertify_tet4_quality_reports(
+    nodes: NDArray[np.float64],
+    elements: NDArray[np.int32],
+    element_markers: NDArray[np.uint32],
+    *,
+    source_quality: MeshQualityReport | None = None,
+    keep_mask: NDArray[np.bool_] | None = None,
+) -> tuple[MeshQualityReport, dict[int, MeshQualityReport]]:
+    """Recompute certified Gmsh-equivalent global and per-domain quality for tet4 cells."""
+    if source_quality is not None and source_quality.quality_source != "gmsh":
+        raise ValueError(
+            f"cannot recertify tet4 quality with non-gmsh quality_source={source_quality.quality_source!r}"
+        )
+    conn = np.asarray(elements, dtype=np.int32)
+    markers = np.asarray(element_markers, dtype=np.uint32)
+    if conn.ndim != 2 or conn.shape[1] != 4 or conn.shape[0] == 0:
+        raise ValueError("tet4 quality recertification requires a non-empty (N, 4) element array")
+    if markers.shape != (conn.shape[0],):
+        raise ValueError("tet4 quality recertification element_markers length mismatch")
+
+    sicn, gamma, vols = _tet4_gmsh_quality_arrays(nodes, conn)
+    if not (np.all(np.isfinite(sicn)) and np.all(np.isfinite(gamma)) and np.all(np.isfinite(vols))):
+        raise ValueError("recertified tet4 quality contains non-finite values")
+
+    sicn_hist, _ = np.histogram(sicn, bins=20, range=(-1.0, 1.0))
+    gamma_hist, _ = np.histogram(gamma, bins=20, range=(0.0, 1.0))
+    families = np.full(conn.shape[0], "tet4", dtype=np.str_)
+    quality_by_family = {
+        "tet4": _gmsh_quality_family_summary("tet4", sicn, gamma),
+    }
+
+    retain_per_element = (
+        source_quality is not None and source_quality.element_sicn is not None
+    )
+    retained_tags: list[int] | None = None
+    if source_quality is not None and source_quality.element_tags is not None:
+        if keep_mask is not None and len(source_quality.element_tags) == len(keep_mask):
+            retained_tags = [
+                int(tag)
+                for tag, kept in zip(source_quality.element_tags, keep_mask, strict=True)
+                if bool(kept)
+            ]
+        elif keep_mask is None and len(source_quality.element_tags) == conn.shape[0]:
+            retained_tags = [int(tag) for tag in source_quality.element_tags]
+
+    report = MeshQualityReport(
+        n_elements=int(conn.shape[0]),
+        sicn_min=float(np.min(sicn)),
+        sicn_max=float(np.max(sicn)),
+        sicn_mean=float(np.mean(sicn)),
+        sicn_p5=float(np.percentile(sicn, 5)),
+        sicn_histogram=sicn_hist.tolist(),
+        gamma_min=float(np.min(gamma)),
+        gamma_mean=float(np.mean(gamma)),
+        gamma_histogram=gamma_hist.tolist(),
+        volume_min=float(np.min(vols)),
+        volume_max=float(np.max(vols)),
+        volume_mean=float(np.mean(vols)),
+        volume_std=float(np.std(vols)),
+        avg_quality=float(np.mean(sicn)),
+        element_sicn=sicn.tolist() if retain_per_element else None,
+        element_gamma=(
+            gamma.tolist()
+            if (source_quality is not None and source_quality.element_gamma is not None)
+            else None
+        ),
+        element_volume=(
+            vols.tolist()
+            if (source_quality is not None and source_quality.element_volume is not None)
+            else None
+        ),
+        element_tags=retained_tags,
+        quality_source="gmsh",
+        gamma_element_count=int(conn.shape[0]),
+        quality_by_family=quality_by_family,
+    )
+    per_domain = extract_per_domain_quality(markers, sicn, gamma, vols, families)
+    return report, per_domain
+
+
 def build_per_domain_quality_from_mesh_arrays(
     nodes: NDArray[np.float64],
     elements: NDArray[np.int32],

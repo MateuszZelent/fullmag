@@ -1314,3 +1314,171 @@ layer.Aex = AEX_PY
         "inserting non-newline text after trailing \\n must increment line_count by 1"
     );
 }
+
+#[test]
+fn attr_assignments_populate_parsed_args_and_live_schema_routes_handles_and_chains() {
+    let schema_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json");
+    let raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let schema = DslSchema::from_json_str_enriched(&raw)
+        .expect("live dsl_schema.v1.json must deserialize cleanly");
+
+    let source = r#"import fullmag as fm
+
+MS_PY = 800e3
+
+def build():
+    return None
+
+study = fm.study("routing_check")
+study.engine("fem")
+study.device("gpu", precision="double")
+study.airbox.visualization(visible=True)
+film = study.geometry(
+    fm.Box(size=(100e-9, 100e-9, 10e-9)).translate((0.0, 0.0, 5e-9)),
+    name="film",
+)
+film.Ms = MS_PY
+film.Aex = 13e-12
+film.m = fm.texture.neel_skyrmion(radius=20e-9)
+film.mesh(maximum_element_size=5e-9)
+study.monitors.add_planar(name="slice", origin=(0.0, 0.0, 0.0))
+study.stages.add_relax(tolA=1e-4).tableautosave(1e-12)
+build()
+"#;
+
+    // 1. Literal attribute assignment populates parsed_args & active_param with exact RHS span.
+    let aex_pos = source.find("film.Aex = 13e-12").unwrap() + 6;
+    let aex_analysis = analyze_script(source, Some(aex_pos), &schema, None);
+    assert!(!aex_analysis.has_syntax_errors);
+    assert_eq!(aex_analysis.cursor_context.kind, CursorContextKind::Command);
+    assert_eq!(aex_analysis.cursor_context.attribute_name.as_deref(), Some("Aex"));
+    assert_eq!(
+        aex_analysis.cursor_context.command_id.as_deref(),
+        Some("MagnetHandle.Aex")
+    );
+    assert_eq!(aex_analysis.cursor_context.active_param.as_deref(), Some("Aex"));
+    assert_eq!(aex_analysis.cursor_context.parsed_args.len(), 1);
+    let aex_arg = &aex_analysis.cursor_context.parsed_args[0];
+    assert_eq!(aex_arg.name.as_deref(), Some("Aex"));
+    assert_eq!(aex_arg.value_text, "13e-12");
+    assert_eq!(aex_arg.value_span.slice(source), Some("13e-12"));
+    assert_eq!(aex_arg.editability, EditabilityClass::Literal);
+    assert_eq!(aex_arg.evaluated_value, Some(serde_json::json!(13e-12)));
+    let aex_cmd = aex_analysis
+        .commands
+        .iter()
+        .find(|c| c.attribute_name.as_deref() == Some("Aex"))
+        .expect("film.Aex command must be present");
+    assert_eq!(aex_cmd.args.len(), 1);
+
+    // 2. SingleConstRef attribute assignment preserves Option-A classification on parsed_args[0].
+    let ms_pos = source.find("film.Ms = MS_PY").unwrap() + 6;
+    let ms_analysis = analyze_script(source, Some(ms_pos), &schema, None);
+    assert_eq!(ms_analysis.cursor_context.command_id.as_deref(), Some("MagnetHandle.Ms"));
+    assert_eq!(ms_analysis.cursor_context.parsed_args.len(), 1);
+    assert_eq!(ms_analysis.cursor_context.parsed_args[0].value_span.slice(source), Some("MS_PY"));
+    assert!(matches!(
+        &ms_analysis.cursor_context.parsed_args[0].editability,
+        EditabilityClass::SingleConstRef { symbol, .. } if symbol == "MS_PY"
+    ));
+
+    // 3. Per-object mesh call resolves to GeometryMeshHandle.configure (not ObjectRegion.mesh).
+    let mesh_pos = source.find("film.mesh(maximum_element_size=5e-9)").unwrap() + 6;
+    let mesh_analysis = analyze_script(source, Some(mesh_pos), &schema, None);
+    assert_eq!(
+        mesh_analysis.cursor_context.command_id.as_deref(),
+        Some("GeometryMeshHandle.configure")
+    );
+
+    // 4. Sub-handle namespaces, chained calls, fluent geometry ops, and fm.texture presets resolve cleanly.
+    let airbox_pos = source.find("study.airbox.visualization").unwrap() + 14;
+    assert_eq!(
+        analyze_script(source, Some(airbox_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        Some("study.airbox.visualization")
+    );
+
+    let mon_pos = source.find("study.monitors.add_planar").unwrap() + 16;
+    assert_eq!(
+        analyze_script(source, Some(mon_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        Some("study.monitors.add_planar")
+    );
+
+    let tas_pos = source.find(".tableautosave(1e-12)").unwrap() + 4;
+    assert_eq!(
+        analyze_script(source, Some(tas_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        Some("RelaxStageBuilder.tableautosave")
+    );
+
+    let tex_pos = source.find("fm.texture.neel_skyrmion").unwrap() + 12;
+    assert_eq!(
+        analyze_script(source, Some(tex_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        Some("fm.texture.neel_skyrmion")
+    );
+
+    let trans_pos = source.find(".translate((0.0, 0.0, 5e-9))").unwrap() + 3;
+    assert_eq!(
+        analyze_script(source, Some(trans_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        Some("Geometry.translate")
+    );
+
+    // 5. Bare non-DSL `build()` must NEVER falsely resolve to `GeometryMeshHandle.build`.
+    let build_pos = source.rfind("build()").unwrap() + 2;
+    assert_eq!(
+        analyze_script(source, Some(build_pos), &schema, None)
+            .cursor_context
+            .command_id
+            .as_deref(),
+        None
+    );
+
+    // 6. Helper-defined `st = fm.study(...)` resolves `st.engine` while keeping Option-A HelperIndirected.
+    let helper_src = "\
+import fullmag as fm
+def make_study():
+    st = fm.study(\"helper_demo\")
+    st.engine(\"fdm\")
+    return st
+";
+    let eng_pos = helper_src.find("st.engine").unwrap() + 4;
+    let helper_analysis = analyze_script(helper_src, Some(eng_pos), &schema, None);
+    assert_eq!(
+        helper_analysis.cursor_context.command_id.as_deref(),
+        Some("study.engine")
+    );
+    assert_eq!(
+        helper_analysis.cursor_context.editability,
+        Some(EditabilityClass::HelperIndirected)
+    );
+
+    // 7. FlatModule `fm.geometry(...)` tracks entity_id for subsequent attribute assignments.
+    let flat_src = "\
+import fullmag as fm
+slab = fm.geometry(fm.Box(size=(1e-7, 1e-7, 1e-8)), name=\"slab\")
+slab.Ms = 800e3
+";
+    let slab_pos = flat_src.find("slab.Ms = 800e3").unwrap() + 5;
+    let flat_analysis = analyze_script(flat_src, Some(slab_pos), &schema, None);
+    assert_eq!(flat_analysis.cursor_context.entity_id.as_deref(), Some("slab"));
+    assert_eq!(
+        flat_analysis.cursor_context.command_id.as_deref(),
+        Some("MagnetHandle.Ms")
+    );
+}

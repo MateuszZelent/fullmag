@@ -217,6 +217,7 @@ export function syncVectorGlyphMaterialStyle({
   material,
   materialColor,
   materialOpacity,
+  peelAlphaActive = false,
   toneMapped,
   useInstanceColors,
 }: {
@@ -224,11 +225,13 @@ export function syncVectorGlyphMaterialStyle({
   material: MeshBasicMaterial;
   materialColor: string;
   materialOpacity: number;
+  peelAlphaActive?: boolean;
   toneMapped: boolean;
   useInstanceColors: boolean;
 }) {
   material.opacity = materialOpacity;
-  material.transparent = glyphTransparent || materialOpacity < 0.99;
+  material.transparent =
+    glyphTransparent || peelAlphaActive || materialOpacity < 0.99;
   material.toneMapped = toneMapped;
   material.vertexColors = useInstanceColors;
   material.color.set(useInstanceColors ? "white" : materialColor);

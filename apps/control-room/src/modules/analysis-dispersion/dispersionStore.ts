@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
+import type { PlotExportMode } from "@/shared/export-3d";
 import type {
   DispersionModelId,
   DispersionPathKind,
@@ -15,6 +16,11 @@ import {
   type DispersionSelectedPoint,
   type DispersionUiRegime,
 } from "./dispersionModel";
+
+export interface DispersionExportDialogState {
+  readonly target: "3d" | "ifc-2d";
+  readonly mode: PlotExportMode;
+}
 
 export interface DispersionModuleState {
   readonly uiRegime: DispersionUiRegime;
@@ -32,6 +38,7 @@ export interface DispersionModuleState {
   readonly elevationDeg: number;
   readonly zoom: number;
   readonly selectedPoint: DispersionSelectedPoint | null;
+  readonly exportDialog: DispersionExportDialogState | null;
 }
 
 export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
@@ -53,6 +60,7 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   elevationDeg: 28,
   zoom: 1.0,
   selectedPoint: null,
+  exportDialog: null,
 };
 
 type Listener = () => void;
@@ -217,6 +225,15 @@ export class DispersionModuleStore {
 
   setSelectedPoint(selectedPoint: DispersionSelectedPoint | null): void {
     this.commit({ ...this.state, selectedPoint });
+  }
+
+  openExportDialog(target: "3d" | "ifc-2d", mode: PlotExportMode): void {
+    this.commit({ ...this.state, exportDialog: { target, mode } });
+  }
+
+  closeExportDialog(): void {
+    if (this.state.exportDialog === null) return;
+    this.commit({ ...this.state, exportDialog: null });
   }
 
   private commit(next: DispersionModuleState): void {

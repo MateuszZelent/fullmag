@@ -38,6 +38,7 @@ struct ElastodynamicsStepDiagnostics {
     double dt_s = 0.0;
     double dt_cfl_s = 0.0;
     double linear_rel_residual = 0.0;
+    double pressure_residual_rel = 0.0;
     int linear_iterations = 0;
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
@@ -48,6 +49,7 @@ struct ElastodynamicsStateBackup {
     mfem::Vector u;
     mfem::Vector v;
     mfem::Vector a;
+    mfem::Vector p;
     mfem::Vector f_prev;
     bool initialized_accel = false;
     double current_time_s = 0.0;
@@ -69,13 +71,14 @@ public:
         QuadratureFdtLangevin *fdt_noise,
         std::string &error);
 
-    /// Compute exact initial acceleration A^0 from M A^0 = f^0 - K U^0 - D V^0.
+    /// Compute exact initial acceleration A^0 from M A^0 = f^0 - K U^0 - D V^0 (and C_pp P^0 = B U^0 for Taylor-Hood).
     bool initialize_acceleration(
         double t0_s,
         const double *m_parent_soa,
         uint32_t n_parent_nodes,
         const mfem::Vector *f_ext_opt,
-        std::string &error);
+        std::string &error,
+        const double *dm_dt_parent_soa = nullptr);
 
     /// Advance mechanical state (U^n, V^n, A^n) -> (U^{n+1}, V^{n+1}, A^{n+1}) over [t_n, t_n + dt]
     /// given end-of-step magnetization m_next_soa (or nullptr for pure elastic test).
@@ -86,13 +89,20 @@ public:
         uint32_t n_parent_nodes,
         const mfem::Vector *f_ext_next_opt,
         ElastodynamicsStepDiagnostics &out_diag,
-        std::string &error);
+        std::string &error,
+        const double *dm_dt_next_soa = nullptr);
 
     /// Stiffness-filtered Taylor predictor U_pred(t_n + c * dt) for magnetic RK sub-stage evaluation.
     void predict_displacement_at_stage(
         double stage_fraction_c,
         double dt_s,
         mfem::Vector &out_u_stage) const;
+
+    /// Stiffness-filtered velocity predictor V_pred(t_n + c * dt) for Barnett gyromagnetic RK stages.
+    void predict_velocity_at_stage(
+        double stage_fraction_c,
+        double dt_s,
+        mfem::Vector &out_v_stage) const;
 
     /// Cubic Hermite interpolation U(s) on [t_n, t_n + dt] between (u0, v0) and (u1, v1)
     /// for 1-iteration Defect-Correction coupled RK4 / RK45.
@@ -104,6 +114,16 @@ public:
         double stage_fraction_s,
         double dt_s,
         mfem::Vector &out_u_stage);
+
+    /// Cubic Hermite velocity derivative V(s) = (1/dt) dU_H/ds on [t_n, t_n + dt] for Barnett DC.
+    static void hermite_interpolate_velocity(
+        const mfem::Vector &u0,
+        const mfem::Vector &v0,
+        const mfem::Vector &u1,
+        const mfem::Vector &v1,
+        double stage_fraction_s,
+        double dt_s,
+        mfem::Vector &out_v_stage);
 
     /// Stiffness filter phi_stiff(dt / dt_CFL) = 1 / (1 + (dt / dt_CFL)^2).
     double stiffness_filter(double dt_s) const noexcept;
@@ -121,9 +141,11 @@ public:
     const mfem::Vector &u() const { return u_; }
     const mfem::Vector &v() const { return v_; }
     const mfem::Vector &a() const { return a_; }
+    const mfem::Vector &p() const { return p_; }
     const mfem::Vector &f_prev() const { return f_prev_; }
     mfem::Vector &u_mut() { return u_; }
     mfem::Vector &v_mut() { return v_; }
+    double max_pressure_residual_rel() const noexcept { return max_pressure_residual_rel_; }
     uint32_t time_scheme() const noexcept { return time_scheme_; }
     double dt_cfl_s() const noexcept { return dt_cfl_s_; }
     double rho_inf() const noexcept { return rho_inf_; }
@@ -174,28 +196,48 @@ private:
     double dt_cfl_s_ = 0.0;
     bool has_damping_remainder_ = false;
 
+    bool advance_step_taylor_hood(
+        double t_next_s,
+        double dt_s,
+        const double *m_next_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_next_opt,
+        const double *dm_dt_next_soa,
+        ElastodynamicsStepDiagnostics &out_diag,
+        std::string &error);
+
     mfem::Vector u_;
     mfem::Vector v_;
     mfem::Vector a_;
+    mfem::Vector p_; // Taylor-Hood continuous P1 pressure DOFs (empty when !use_taylor_hood)
     mfem::Vector f_prev_;
     bool initialized_accel_ = false;
     double current_time_s_ = 0.0;
+    double max_pressure_residual_rel_ = 0.0;
+    double rho_ref_kg_m3_ = 0.0;
 
     // Cached K_eff (already rotated into roller_plan_ frame when oblique rollers exist).
     double cached_keff_dt_ = -1.0;
+    double cached_th_dt_ = -1.0;
+    double cached_th_alpha_p_ = 1.0;
     uint32_t dt_refactor_count_ = 0u;
     uint32_t max_pcg_iters_ = 0u;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_elim_;
+    std::unique_ptr<mfem::SparseMatrix> cached_th_saddle_;
 
     // Persistent HPC direct/Frozen-Factor PCG solvers for Generalized-alpha.
     std::unique_ptr<CpuMklPardisoSolver> mkl_dyn_solver_;
     bool mkl_dyn_initialized_ = false;
+    std::unique_ptr<CpuMklPardisoSolver> mkl_th_solver_;
+    bool mkl_th_valid_ = false;
     std::vector<uint8_t> mkl_ess_mask_;
     std::vector<int64_t> mkl_union_ia_;
     std::vector<int64_t> mkl_union_ja_;
     std::unique_ptr<MpiMumpsElasticSolver> mumps_dyn_solver_;
     bool mumps_dyn_valid_ = false;
+    std::unique_ptr<MpiMumpsElasticSolver> mumps_th_solver_;
+    bool mumps_th_valid_ = false;
     std::string resolved_solver_label_;
 };
 

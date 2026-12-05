@@ -4540,6 +4540,7 @@ fn synthesize_solid_elasticity_module(
     scene: &SceneDocument,
     object_id: &str,
     properties: &fullmag_authoring::ScriptBuilderMaterialState,
+    rotation_patch: Option<Option<[[f64; 3]; 3]>>,
 ) -> Result<fullmag_ir::ObjectElasticityModuleIR, ApiError> {
     let mut module = properties
         .to_elasticity_module_ir(object_id)
@@ -4550,7 +4551,9 @@ fn synthesize_solid_elasticity_module(
         .find(|entry| entry.object_id == object_id)
     {
         module.id = existing.id.clone();
-        module.crystal_rotation_so3 = existing.crystal_rotation_so3;
+        if module.crystal_rotation_so3.is_none() && rotation_patch != Some(None) {
+            module.crystal_rotation_so3 = existing.crystal_rotation_so3;
+        }
         module.absorbing_boundary = existing.absorbing_boundary.clone();
         module.thermal_bath_enabled = existing.thermal_bath_enabled;
     }
@@ -4633,7 +4636,8 @@ fn apply_create_material_transaction(
     let solid_elasticity_module = if material_class == fullmag_authoring::MaterialClass::ElasticSolid {
         if let Some(index) = target_index {
             let object_id = scene.objects[index].id.clone();
-            let module = synthesize_solid_elasticity_module(scene, &object_id, &builder_properties)?;
+            let module =
+                synthesize_solid_elasticity_module(scene, &object_id, &builder_properties, None)?;
             let mut candidate_el = scene.elasticity_modules.clone();
             candidate_el.retain(|entry| entry.object_id != object_id);
             candidate_el.push(module.clone());
@@ -4744,6 +4748,10 @@ fn apply_patch_material_transaction(
         .as_ref()
         .map(|_| scene.materials[mat_idx].properties.clone());
     let previous_class = scene.materials[mat_idx].material_class;
+    let rotation_patch = patch
+        .properties
+        .as_ref()
+        .and_then(|props| props.crystal_rotation_so3);
     let mut candidate = scene.materials[mat_idx].clone();
     apply_material_patch_to_asset(&mut candidate, patch)?;
 
@@ -4773,8 +4781,12 @@ fn apply_patch_material_transaction(
         let mut candidate_el = scene.elasticity_modules.clone();
         for (idx, object) in scene.objects.iter().enumerate() {
             if object.material_ref == material_id && object.role == "solid" {
-                let module =
-                    synthesize_solid_elasticity_module(scene, &object.id, &candidate.properties)?;
+                let module = synthesize_solid_elasticity_module(
+                    scene,
+                    &object.id,
+                    &candidate.properties,
+                    rotation_patch,
+                )?;
                 candidate_el.retain(|entry| entry.object_id != object.id);
                 candidate_el.push(module.clone());
                 solid_updates.push((idx, module));
@@ -4881,10 +4893,34 @@ fn apply_material_patch_to_asset(
         apply_nullable_f64_patch(&mut material.properties.c13_pa, properties.c13_pa);
         apply_nullable_f64_patch(&mut material.properties.c33_pa, properties.c33_pa);
         apply_nullable_f64_patch(&mut material.properties.c14_pa, properties.c14_pa);
+        apply_nullable_f64_patch(&mut material.properties.c22_pa, properties.c22_pa);
+        apply_nullable_f64_patch(&mut material.properties.c23_pa, properties.c23_pa);
+        apply_nullable_f64_patch(&mut material.properties.c55_pa, properties.c55_pa);
+        apply_nullable_f64_patch(&mut material.properties.c66_pa, properties.c66_pa);
+        if let Some(value) = properties.voigt_21_pa {
+            material.properties.voigt_21_pa = value;
+        }
+        if let Some(value) = properties.crystal_rotation_so3 {
+            material.properties.crystal_rotation_so3 = value;
+        }
+        let setting_eta = matches!(
+            properties.mechanical_damping_eta_m_per_s,
+            Some(NullableF64PatchValue::Value(_))
+        );
+        let setting_structured = matches!(properties.mechanical_damping, Some(Some(_)));
+        if setting_structured && properties.mechanical_damping_eta_m_per_s.is_none() {
+            material.properties.mechanical_damping_eta_m_per_s = None;
+        }
+        if setting_eta && properties.mechanical_damping.is_none() {
+            material.properties.mechanical_damping = None;
+        }
         apply_nullable_f64_patch(
             &mut material.properties.mechanical_damping_eta_m_per_s,
             properties.mechanical_damping_eta_m_per_s,
         );
+        if let Some(value) = properties.mechanical_damping {
+            material.properties.mechanical_damping = value;
+        }
         if let Some(value) = properties.magnetoelastic_kind {
             material.properties.magnetoelastic_kind = value;
         }
@@ -5604,8 +5640,12 @@ fn apply_object_patch(
             .map_err(ApiError::bad_request)?;
             if material.material_class == fullmag_authoring::MaterialClass::ElasticSolid {
                 let target_id = scene.objects[object_idx].id.clone();
-                let module =
-                    synthesize_solid_elasticity_module(scene, &target_id, &material.properties)?;
+                let module = synthesize_solid_elasticity_module(
+                    scene,
+                    &target_id,
+                    &material.properties,
+                    None,
+                )?;
                 let mut candidate_el = scene.elasticity_modules.clone();
                 candidate_el.retain(|entry| entry.object_id != target_id);
                 candidate_el.push(module.clone());

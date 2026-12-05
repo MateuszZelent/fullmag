@@ -1187,9 +1187,11 @@ function workspaceQueryParams(query: WorkspaceItemsQuery): Record<string, unknow
   return wire;
 }
 
+const FULLMAG_SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
+
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
   return options.sessionScopeKey
-    ? { "x-fullmag-session-scope": options.sessionScopeKey }
+    ? { [FULLMAG_SESSION_SCOPE_HEADER]: options.sessionScopeKey }
     : {};
 }
 
@@ -1422,6 +1424,7 @@ export class ControlRoomApi {
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
   private readonly getDiagnosticSessionScope: () => string | null;
+  private readonly retiredSessionScopeKeys = new Set<string>();
   private readonly maxGetRetries: number;
   private readonly retryDelayMs: number;
   private readonly requestIdFactory: () => string;
@@ -1459,12 +1462,20 @@ export class ControlRoomApi {
     },
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
-    create: (input: CreateSessionRequest, options?: RequestOptions) =>
-      this.postJson<CreateSessionResponse, CreateSessionRequest>(
+    create: async (input: CreateSessionRequest, options?: RequestOptions) => {
+      const previousSessionScopeKey = input.replace_current
+        ? this.getDiagnosticSessionScope()
+        : null;
+      const response = await this.postJson<CreateSessionResponse, CreateSessionRequest>(
         SESSIONS_PATH,
         input,
         options,
-      ),
+      );
+      if (previousSessionScopeKey) {
+        this.retiredSessionScopeKeys.add(previousSessionScopeKey);
+      }
+      return response;
+    },
     current: {
       status: (options?: RequestOptions) =>
         this.requestJson<LiveStatusResource>(SESSION_STATUS_PATH, options),
@@ -4877,13 +4888,16 @@ export class ControlRoomApi {
     options: BinaryRequestOptions = {},
     pathParams?: PathParams,
   ): Promise<BinaryResourceResult<DecodedTopology>> {
-    const headerResult = await this.requestBinaryBytes(
+    const readTopologyFingerprint = (response: Response) =>
+      response.headers.get("x-fullmag-mesh-topology-hash");
+    const headerResult = await this.requestBinaryResource(
       path,
-      {
-        ...options,
-        range: `bytes=0-${FMMT_HEADER_LEN - 1}`,
-      },
+      "raw-bytes",
+      (buffer) => buffer,
+      { ...options, range: `bytes=0-${FMMT_HEADER_LEN - 1}` },
       pathParams,
+      undefined,
+      readTopologyFingerprint,
     );
     if (headerResult.status !== "ready") {
       return headerResult;
@@ -4921,13 +4935,20 @@ export class ControlRoomApi {
       );
     }
     if (expectedByteLength <= CHUNKED_TOPOLOGY_THRESHOLD_BYTES) {
-      return this.requestBinaryResource(
+      const result = await this.requestBinaryResource(
         path,
         "topology",
         decodeTopology,
         options,
         pathParams,
+        undefined,
+        readTopologyFingerprint,
       );
+      if (result.status !== "ready") return result;
+      return {
+        ...result,
+        data: { ...result.data, topologyFingerprint: result.responseMetadata },
+      };
     }
 
     const data = await this.loadTopologySectionsByRange(
@@ -4941,7 +4962,7 @@ export class ControlRoomApi {
     this.requireApiInstanceCurrent();
     return {
       byteLength: expectedByteLength,
-      data,
+      data: { ...data, topologyFingerprint: headerResult.responseMetadata },
       etag: headerResult.etag,
       status: "ready",
     };
@@ -5648,16 +5669,26 @@ export class ControlRoomApi {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
     const requestId = this.requestIdFactory();
-    const sessionScopeKey = headers.get("x-fullmag-session-scope") ?? this.getDiagnosticSessionScope();
+    const sessionScopeKey =
+      headers.get(FULLMAG_SESSION_SCOPE_HEADER) ?? this.getDiagnosticSessionScope();
     headers.set("x-request-id", requestId);
 
     const started = Date.now();
     const path = pathFromUrl(url);
     const maxAttempts = method === "GET" ? this.maxGetRetries + 1 : 1;
     let lastError: unknown = null;
+    let localAbortDetail: string | null = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
+        const requestedSessionScopeKey = headers.get(FULLMAG_SESSION_SCOPE_HEADER);
+        if (
+          requestedSessionScopeKey &&
+          this.retiredSessionScopeKeys.has(requestedSessionScopeKey)
+        ) {
+          localAbortDetail = "session scope retired after current-session replacement";
+          throw new DOMException(localAbortDetail, "AbortError");
+        }
         if (this.apiInstanceMismatch) {
           throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, null, "API_INSTANCE_MISMATCH");
         }
@@ -5772,7 +5803,7 @@ export class ControlRoomApi {
       byteLength: null,
       channel: "http",
       contentType: null,
-      detail: null,
+      detail: localAbortDetail,
       direction: "rx",
       durationMs: Date.now() - started,
       etag: null,

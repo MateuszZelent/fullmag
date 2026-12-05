@@ -39,6 +39,7 @@ struct GpuDemagCudssResolution {
     GpuDemagSolverStrategy requested_strategy = GpuDemagSolverStrategy::Auto;
     GpuDemagSolverStrategy effective_strategy = GpuDemagSolverStrategy::Auto;
     bool resolved_direct = false;
+    bool deterministic_mode = false;
     GpuDemagFallbackReason fallback_reason = GpuDemagFallbackReason::None;
     int64_t estimated_device_peak_bytes = 0;
     uint64_t device_budget_bytes = 0;
@@ -73,6 +74,7 @@ struct GpuDemagCudssDirectStats {
     int64_t estimated_device_stable_bytes = 0;
     GpuDemagCudssDeviceBudget budget{};
     bool factorization_started = false;
+    bool deterministic_mode = false;
 };
 
 /* Process environment override for GPU demag direct-solver strategy. */
@@ -87,8 +89,25 @@ inline constexpr const char *kDemagCudssDeviceBudgetCapEnv =
 inline constexpr const char *kDemagCudssMaxVramMibEnv =
     "FULLMAG_FEM_DEMAG_CUDSS_MAX_VRAM_MIB";
 
+/* Optional cuDSS >= 0.7/0.8 bitwise deterministic mode (CUDSS_CONFIG_DETERMINISTIC_MODE). */
+inline constexpr const char *kDemagCudssDeterministicEnv =
+    "FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC";
+
 /* True when the process environment requests the cuDSS direct realization. */
 bool demag_gpu_direct_solver_requested();
+
+/*
+ * Resolves FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC (default false). Accepts
+ * 1/true/on/yes or 0/false/off/no (empty/unset -> false); malformed values fail
+ * closed naming the environment variable.
+ */
+bool resolve_demag_cudss_deterministic_mode(
+    const char *env_value,
+    bool &deterministic_mode,
+    std::string &error);
+
+/* True when built against cuDSS >= 0.7 headers supporting CUDSS_CONFIG_DETERMINISTIC_MODE. */
+bool demag_cudss_deterministic_mode_supported() noexcept;
 
 /*
  * Resolves the effective GPU demag solver strategy from the requested plan

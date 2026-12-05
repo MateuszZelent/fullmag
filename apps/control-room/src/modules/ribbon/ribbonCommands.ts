@@ -116,6 +116,10 @@ export const RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND =
   "ribbon.physics.create-spin-interface";
 export const RIBBON_PHYSICS_CREATE_FROZEN_SPINS_COMMAND =
   "ribbon.physics.create-frozen-spins";
+export const RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND =
+  "ribbon.physics.create-mechanical-bc";
+export const RIBBON_PHYSICS_CREATE_ACOUSTIC_DRIVE_COMMAND =
+  "ribbon.physics.create-acoustic-drive";
 export const RIBBON_CROSS_SECTION_BEGIN_DRAFT_COMMAND =
   "ribbon.cross-section.begin-draft";
 export const RIBBON_GEOMETRY_MOVE_SELECTED_COMMAND = "geometry.move-selected";
@@ -673,6 +677,30 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
       ? null
       : "Selection controller is not available.",
     run: createFieldDriveFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND,
+    title: "Create Mechanical Boundary Condition",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createMechanicalBcFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_ACOUSTIC_DRIVE_COMMAND,
+    title: "Create Acoustic Drive",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createAcousticDriveFromCommand,
   },
   {
     id: RIBBON_PHYSICS_CREATE_MASK_ANTENNA_COMMAND,
@@ -1810,6 +1838,76 @@ function createSpinInterfaceFromCommand(context: CommandContext): CommandResult 
         kind: "physics.spin-interface",
         nodeId,
         type: "spin-interface",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createMechanicalBcFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const nodeId = defaultKind
+    ? `model:physics:mechanical-bcs:draft:${defaultKind}`
+    : "model:physics:mechanical-bcs:draft";
+  context.selection.set(
+    {
+      kind: "physics.mechanical-bc",
+      label: "New mechanical BC",
+      nodeId,
+      objectId: null,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.mechanical-bc",
+        nodeId,
+        type: "mechanical-bc",
+      },
+    },
+    context.source,
+  );
+  return { status: "completed" };
+}
+
+function createAcousticDriveFromCommand(context: CommandContext): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  const inputRec = asRecord(context.input);
+  const defaultKind =
+    typeof inputRec?.kind === "string" && inputRec.kind.trim().length > 0
+      ? inputRec.kind.trim()
+      : undefined;
+  const current = context.selection.get() as Selection | null;
+  const objectId = current?.objectId ?? null;
+  const nodeId = defaultKind
+    ? `model:physics:acoustic-drives:draft:${defaultKind}`
+    : "model:physics:acoustic-drives:draft";
+  context.selection.set(
+    {
+      kind: "physics.acoustic-drive",
+      label: "New acoustic drive",
+      nodeId,
+      objectId,
+      ref: {
+        ...(defaultKind ? { defaultKind } : {}),
+        draft: true,
+        kind: "physics.acoustic-drive",
+        nodeId,
+        type: "acoustic-drive",
       },
     },
     context.source,

@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "7e4a8a06ab661f6a70981134e0a901de8b99d1ee",
-    "reviewed_at": "2026-11-30",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04",
     "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
     "title": "Magnetoelastic boundary conditions and spatial meshing",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "All 8 MechanicalBoundaryCondition kinds, Schur/BDF2 viscous free-surface closure, FM/NM traction jump, periodic/Floquet, ABL, Lysmer-Kuhlemeyer, ADE-CFS-PML, and elastic_only verified against G1-G8 and Lamb/Rayleigh/Love/Sezawa."
+      "reason": "All 8 MechanicalBoundaryCondition kinds, Schur/BDF2 viscous free-surface closure, FM/NM traction jump, staggered mixed u-p (nu_eff >= 0.499, G11), periodic/Floquet, ABL, Lysmer-Kuhlemeyer, ADE-CFS-PML, and elastic_only verified against G1-G11 and Lamb/Rayleigh/Love/Sezawa."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels and elastic_only verified on RTX 4080 SUPER against G1-G8 with CPU/GPU parity < 1e-14."
+      "reason": "GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels, staggered mixed u-p cuDSS (nu_eff >= 0.499, G11), and elastic_only verified on RTX 4080 SUPER against G1-G11 with CPU/GPU parity < 1e-14."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "MFEM SubMesh extraction excluding air/Pyramid5, FaceKey BC tagging, Tet4/Prism6 MITC6+EAS-1/Tet10 B-bar, multi-component Fredholm RBM checks, 4-rank MPI G8, and elastic_only verified against G1-G8."
+      "reason": "MFEM SubMesh extraction excluding air/Pyramid5, FaceKey BC tagging, Tet4/Prism6 MITC6+EAS-1/Tet10 B-bar/Taylor-Hood P2/P1 (nu_eff >= 0.499, G11), multi-component Fredholm RBM checks, 4-rank MPI G8, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GPU-assembled SubMesh operators, essential BC elimination, absorbing boundaries, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "GPU-assembled SubMesh operators, Taylor-Hood P2/P1 cuDSS (nu_eff >= 0.499, G11), essential BC elimination, absorbing boundaries, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     }
   ],
   "sources": [
@@ -37,7 +37,13 @@
       "id": "py-mech-bc",
       "path": "packages/fullmag-py/src/fullmag/model/mechanics.py",
       "symbol": "class MechanicalBoundaryCondition",
-      "responsibility": "Own Python authoring and validation of mechanical boundary conditions."
+      "responsibility": "Own Python authoring and validation of all 8 mechanical boundary condition kinds."
+    },
+    {
+      "id": "py-mech-bc-handle",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class MechanicalBoundaryHandle",
+      "responsibility": "Provide object-scoped body.mechanical_bc.* helpers for ferromagnetic and non-magnetic solids."
     },
     {
       "id": "ir-mech-bc",
@@ -58,46 +64,52 @@
       "responsibility": "Enforce fail-closed mechanics capability boundaries at planning time."
     },
     {
-      "id": "v2-bc-catalog",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-bc-catalog-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify all 8 mechanical boundary conditions and natural total-traction semantics."
+      "id": "plan-fdm-mech",
+      "path": "crates/fullmag-plan/src/mechanics.rs",
+      "symbol": "lower_fdm_mechanics",
+      "responsibility": "Enforce FDM BC validation, multi-component Fredholm RBM checks, and anisotropic PML slowness guards."
     },
     {
-      "id": "v2-absorbing-bc",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-absorbing-boundaries-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify Rayleigh sponge ABL and ADE CFS-PML with anisotropic slowness stability guard."
+      "id": "fdm-virieux",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "StaggeredVirieuxGrid",
+      "responsibility": "Implement 3D staggered Virieux grid, interface stabilizer theta_c, and 2D plane-stress Schur condensation."
     },
     {
-      "id": "v2-interfaces",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-interfaces-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify multilayer FM/NM traction jump, acoustic impedance, and conditional FDM stabilizer."
+      "id": "fdm-lebedev4",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs",
+      "symbol": "Lebedev4Grid",
+      "responsibility": "Implement 4-subgrid Lisitsa-Vishnevskiy Lebedev staggered scheme for general 21-constant anisotropy."
     },
     {
-      "id": "v2-fredholm-rbm",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-fredholm-rbm-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify multi-component Fredholm compatibility and rigid-body-mode projection."
+      "id": "fdm-bc-closure",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs",
+      "symbol": "solve_boundary_ghost_closure",
+      "responsibility": "Implement Schur and viscoelastic BDF2 free-surface ghost elimination on faces and edges."
     },
     {
-      "id": "v2-fdm-meshing",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-fdm-meshing-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify Virieux staggered grid, 4-grid Lebedev scheme, and 2D plane-stress Schur condensation."
+      "id": "fdm-absorbers",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs",
+      "symbol": "AdeCfsPmlEngine",
+      "responsibility": "Implement displacement-form ADE-CFS-PML, sponge ABL, and Lysmer-Kuhlemeyer impedance."
     },
     {
-      "id": "v2-fem-meshing",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-fem-meshing-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify FEM SubMesh airbox stripping, FaceKey BC tags, Tet10 B-bar, and Prism6 MITC6+EAS-1."
+      "id": "fdm-quasistatic",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs",
+      "symbol": "solve_quasistatic_equilibrium",
+      "responsibility": "Implement multi-component Fredholm RBM projection and quasistatic PCG equilibrium."
+    },
+    {
+      "id": "fem-submesh",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "build_from_parent",
+      "responsibility": "Extract vacuum-free mfem::SubMesh (zero Pyramid5), reconstruct FaceKey BC tags, and build RBM vectors."
+    },
+    {
+      "id": "fem-prism6",
+      "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
+      "symbol": "compute_prism6_mitc6_eas1_element_stiffness",
+      "responsibility": "Assemble anti-locking Prism6 MITC6/ANS + EAS-1 stiffness, Tet10 B-bar, and 12-pt quadrature."
     }
   ],
   "symbols": [
@@ -115,24 +127,26 @@
     { "id": "N_free", "latex": "$N_{\\mathrm{free\\_comp}}$", "meaning": "number of unconstrained disconnected elastic components", "si_unit": "$1$" },
     { "id": "C_2D", "latex": "$\\mathbf{C}_V^{\\mathrm{2D}}$", "meaning": "plane-stress Schur-condensed $3\\times 3$ stiffness matrix", "si_unit": "$\\mathrm{Pa}$" },
     { "id": "nu_eff", "latex": "$\\nu_{\\mathrm{eff}}$", "meaning": "Voigt–Reuss–Hill effective isotropic Poisson ratio", "si_unit": "$1$" },
+    { "id": "p_hyd", "latex": "$p$", "meaning": "mixed-formulation pressure field in near-incompressible $u$–$p$ elasticity", "si_unit": "$\\mathrm{Pa}$" },
     { "id": "l_ex", "latex": "$\\ell_{\\mathrm{ex}}$", "meaning": "micromagnetic exchange length", "si_unit": "$\\mathrm{m}$" },
     { "id": "lambda_min", "latex": "$\\lambda_{\\min}$", "meaning": "shortest resolved acoustic wavelength", "si_unit": "$\\mathrm{m}$" }
   ],
   "equations": [
-    { "id": "eq-mel-bc-traction-free-mag", "symbols": ["n_hat"], "sources": ["v2-bc-catalog"] },
-    { "id": "eq-mel-bc-floquet-bloch", "symbols": ["k_bloch", "n_hat"], "sources": ["v2-bc-catalog"] },
-    { "id": "eq-mel-bc-abl-ramp", "symbols": ["L_abs", "R0"], "sources": ["v2-absorbing-bc"] },
-    { "id": "eq-mel-bc-cfs-pml-stretch", "symbols": ["s_pml", "pml_profiles", "L_abs"], "sources": ["v2-absorbing-bc"] },
-    { "id": "eq-mel-bc-cfs-pml-alpha-dmax", "symbols": ["pml_profiles", "L_abs", "R0"], "sources": ["v2-absorbing-bc"] },
-    { "id": "eq-mel-bc-cfs-pml-ade", "symbols": ["pml_profiles"], "sources": ["v2-absorbing-bc"] },
-    { "id": "eq-mel-interface-jump", "symbols": ["n_hat"], "sources": ["v2-interfaces"] },
-    { "id": "eq-mel-acoustic-impedance-fresnel", "symbols": ["Z_a", "fresnel"], "sources": ["v2-interfaces"] },
-    { "id": "eq-mel-fdm-conditional-stabilizer", "symbols": ["theta_c"], "sources": ["v2-interfaces"] },
-    { "id": "eq-mel-fredholm-compatibility", "symbols": ["t_bar"], "sources": ["v2-fredholm-rbm"] },
-    { "id": "eq-mel-fdm-checkerboard-vs-staggered", "symbols": ["k_bloch"], "sources": ["v2-fdm-meshing"] },
-    { "id": "eq-mel-fdm-plane-stress-schur", "symbols": ["C_2D"], "sources": ["v2-fdm-meshing"] },
-    { "id": "eq-mel-fem-nu-eff", "symbols": ["nu_eff"], "sources": ["v2-fem-meshing"] },
-    { "id": "eq-mel-fem-prism6-eas1", "symbols": ["nu_eff"], "sources": ["v2-fem-meshing"] }
+    { "id": "eq-mel-bc-traction-free-mag", "symbols": ["n_hat"], "sources": ["ir-mech-bc", "fdm-bc-closure"] },
+    { "id": "eq-mel-bc-floquet-bloch", "symbols": ["k_bloch", "n_hat"], "sources": ["ir-mech-bc", "plan-fdm-mech"] },
+    { "id": "eq-mel-bc-abl-ramp", "symbols": ["L_abs", "R0"], "sources": ["fdm-absorbers", "plan-fdm-mech"] },
+    { "id": "eq-mel-bc-cfs-pml-stretch", "symbols": ["s_pml", "pml_profiles", "L_abs"], "sources": ["fdm-absorbers"] },
+    { "id": "eq-mel-bc-cfs-pml-alpha-dmax", "symbols": ["pml_profiles", "L_abs", "R0"], "sources": ["fdm-absorbers"] },
+    { "id": "eq-mel-bc-cfs-pml-ade", "symbols": ["pml_profiles"], "sources": ["fdm-absorbers"] },
+    { "id": "eq-mel-interface-jump", "symbols": ["n_hat"], "sources": ["fdm-virieux", "fem-submesh"] },
+    { "id": "eq-mel-acoustic-impedance-fresnel", "symbols": ["Z_a", "fresnel"], "sources": ["fdm-virieux", "fem-submesh"] },
+    { "id": "eq-mel-fdm-conditional-stabilizer", "symbols": ["theta_c"], "sources": ["fdm-virieux"] },
+    { "id": "eq-mel-fredholm-compatibility", "symbols": ["t_bar"], "sources": ["plan-fdm-mech", "fdm-quasistatic"] },
+    { "id": "eq-mel-fdm-checkerboard-vs-staggered", "symbols": ["k_bloch"], "sources": ["fdm-virieux", "fdm-lebedev4"] },
+    { "id": "eq-mel-fdm-plane-stress-schur", "symbols": ["C_2D"], "sources": ["fdm-virieux"] },
+    { "id": "eq-mel-fem-nu-eff", "symbols": ["nu_eff"], "sources": ["fem-submesh", "fem-prism6"] },
+    { "id": "eq-mel-fem-taylor-hood-v21", "symbols": ["nu_eff", "p_hyd"], "sources": ["fem-submesh", "fem-prism6", "plan-fdm-mech"] },
+    { "id": "eq-mel-fem-prism6-eas1", "symbols": ["nu_eff"], "sources": ["fem-prism6"] }
   ],
   "public_api": {
     "parameters": [

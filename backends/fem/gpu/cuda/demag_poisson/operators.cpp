@@ -1088,7 +1088,11 @@ uint64_t release_demag_poisson_operator_host_arrays(GpuDemagPoissonWorkspace &wo
 
 void destroy_demag_poisson_operators(GpuDemagPoissonWorkspace &workspace)
 {
-    // The cuDSS handle is bound to the HYPRE stream; release it first.
+    // Release solvers bound to the HYPRE stream / hierarchy before freeing them.
+    workspace.pcg_graph_solver.reset();
+    workspace.pcg_graph_stats = GpuDemagHyprePcgGraphStats{};
+    workspace.last_pcg_graph_result = GpuDemagHyprePcgGraphSolveResult{};
+    workspace.last_solve_used_pcg_graph = false;
     workspace.direct_solver.reset();
 #if FULLMAG_HAS_CUDA_RUNTIME
     fullmag_cuda_demag_validation_scratch_destroy(workspace.validation_scratch);

@@ -3,12 +3,19 @@ import type {
   MaterialClass,
   MaterialElasticSymmetry,
   MaterialMagnetoelasticKind,
+  MaterialMechanicalDamping,
   MaterialReferenceResource,
   MaterialResource,
   SceneResource,
 } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
-import { resolveMaterialClass } from "@/shared/domain/material/materialLibrary";
+import {
+  defaultVoigt21FromSymmetry,
+  type Matrix3x3,
+  resolveMaterialClass,
+  resolveMaterialMechanicalDamping,
+  VOIGT21_DIAGONAL_INDICES,
+} from "@/shared/domain/material/materialLibrary";
 import {
   isElasticSolidRole,
   isMagneticRole,
@@ -31,22 +38,31 @@ import type {
 } from "./materialDraftTypes";
 import {
   asRecord,
-  buildCanonicalElasticityModuleIR,
-  buildCanonicalMagnetoelasticModuleIR,
-  buildConstitutiveMergePatch,
   computeEffectiveC11Pa,
+  computeEffectivePoissonRatioForDraft,
   computeLongitudinalWaveSpeedMetersPerSec,
+  draftToMaterialMechanicalDamping,
+  draftToStiffness6x6,
   finiteNumberOrNull,
   firstFiniteNumber,
   normalizeAnisotropyReference,
   normalizeElasticSymmetry,
   normalizeMagnetoelasticKind,
+  patchDraftFromMechanicalDamping,
   resolveDraftMaterialClass,
   resolveMaterialPropertiesFromDraft,
   validateBornCubicStability,
   validateDraftBornStability,
+  validateDraftCrystalOrientation,
+  validateDraftMechanicalDamping,
+  validateDraftShapeNormal,
   youngsAndPoissonFromLame,
 } from "./materialMechanicsHelpers";
+import {
+  buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildConstitutiveMergePatch,
+} from "./materialMechanicsIrBuilders";
 import {
   type BuiltInReferenceMaterial,
   REFERENCE_MATERIALS_CATALOG,
@@ -58,7 +74,11 @@ export {
   buildConstitutiveMergePatch,
   type BuiltInReferenceMaterial,
   computeEffectiveC11Pa,
+  computeEffectivePoissonRatioForDraft,
   computeLongitudinalWaveSpeedMetersPerSec,
+  draftToMaterialMechanicalDamping,
+  draftToStiffness6x6,
+  patchDraftFromMechanicalDamping,
   REFERENCE_MATERIALS_CATALOG,
   resolveDraftMaterialClass,
   resolveMaterialPropertiesFromDraft,
@@ -66,6 +86,9 @@ export {
   type UnifiedObjectMaterialDraft,
   validateBornCubicStability,
   validateDraftBornStability,
+  validateDraftCrystalOrientation,
+  validateDraftMechanicalDamping,
+  validateDraftShapeNormal,
 };
 
 /* ── Pure Magnetic Physics & Validation Helpers (Exported for Unit Tests) ── */
@@ -461,18 +484,138 @@ export function buildBaselineMaterialDraft(
   const c33 =
     firstFiniteNumber([canonicalElStiffness?.c33_pa, props.c33_pa], (n) => n > 0) ?? 245e9;
   const c14 = firstFiniteNumber([canonicalElStiffness?.c14_pa, props.c14_pa]) ?? 9e9;
+  const c22 =
+    firstFiniteNumber([canonicalElStiffness?.c22_pa, props.c22_pa], (n) => n > 0) ?? c11;
+  const c23 = firstFiniteNumber([canonicalElStiffness?.c23_pa, props.c23_pa]) ?? c12;
+  const c55 =
+    firstFiniteNumber([canonicalElStiffness?.c55_pa, props.c55_pa], (n) => n > 0) ?? c44;
+  const c66 =
+    firstFiniteNumber([canonicalElStiffness?.c66_pa, props.c66_pa], (n) => n > 0) ?? c44;
 
-  const mechanicalDampingEta =
-    firstFiniteNumber(
-      [
-        canonicalElDamping?.kind === "mass_proportional" ||
-        canonicalElDamping?.kind === "combined"
-          ? canonicalElDamping.eta_m_per_s
-          : null,
-        props.mechanical_damping_eta_m_per_s,
-      ],
-      (n) => n >= 0,
-    ) ?? 0;
+  const parseVoigt21 = (raw: unknown): number[] | null =>
+    Array.isArray(raw) &&
+    raw.length === 21 &&
+    raw.every((v) => typeof v === "number" && Number.isFinite(v))
+      ? [...(raw as number[])]
+      : null;
+
+  const voigt21Pa =
+    parseVoigt21(canonicalElStiffness?.upper_triangle_pa) ??
+    parseVoigt21(props.voigt_21_pa) ??
+    defaultVoigt21FromSymmetry({
+      elastic_symmetry: elasticSymmetry,
+      youngs_modulus_pa: youngsModulusPa,
+      poissons_ratio: poissonsRatio,
+      c11_pa: c11,
+      c12_pa: c12,
+      c44_pa: c44,
+      c13_pa: c13,
+      c33_pa: c33,
+      c14_pa: c14,
+      c22_pa: c22,
+      c23_pa: c23,
+      c55_pa: c55,
+      c66_pa: c66,
+    });
+
+  const parseMatrix3x3 = (raw: unknown): Matrix3x3 | null =>
+    Array.isArray(raw) &&
+    raw.length === 3 &&
+    raw.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 3 &&
+        row.every((v) => typeof v === "number" && Number.isFinite(v)),
+    )
+      ? [
+          [raw[0][0] as number, raw[0][1] as number, raw[0][2] as number],
+          [raw[1][0] as number, raw[1][1] as number, raw[1][2] as number],
+          [raw[2][0] as number, raw[2][1] as number, raw[2][2] as number],
+        ]
+      : null;
+
+  const crystalRotationSo3 =
+    parseMatrix3x3(canonicalElModule?.crystal_rotation_so3) ??
+    parseMatrix3x3(props.crystal_rotation_so3) ??
+    null;
+
+  const defaultVisc21 = (() => {
+    const arr = new Array<number>(21).fill(0);
+    for (const idx of VOIGT21_DIAGONAL_INDICES) arr[idx] = 1e-3;
+    return arr;
+  })();
+
+  const propsDamping = resolveMaterialMechanicalDamping(
+    props as unknown as Parameters<typeof resolveMaterialMechanicalDamping>[0],
+  );
+  let mechanicalDampingKind: MaterialMechanicalDamping["kind"] = propsDamping.kind;
+  let mechanicalDampingEta =
+    propsDamping.kind === "mass_proportional" || propsDamping.kind === "combined"
+      ? propsDamping.eta_m_per_s
+      : 0;
+  let kelvinVoigtMode: "fq" | "voigt21" =
+    propsDamping.kind === "kelvin_voigt" && Array.isArray(propsDamping.viscosity_voigt_pa_s)
+      ? "voigt21"
+      : "fq";
+  let kelvinVoigtFqL =
+    propsDamping.kind === "kelvin_voigt" && typeof propsDamping.fq_longitudinal_hz === "number"
+      ? propsDamping.fq_longitudinal_hz
+      : 1e13;
+  let kelvinVoigtFqT =
+    propsDamping.kind === "kelvin_voigt" && typeof propsDamping.fq_transverse_hz === "number"
+      ? propsDamping.fq_transverse_hz
+      : 1e13;
+  let kelvinVoigtPaS: number[] =
+    (propsDamping.kind === "kelvin_voigt" && parseVoigt21(propsDamping.viscosity_voigt_pa_s)) ||
+    (propsDamping.kind === "combined" && parseVoigt21(propsDamping.viscosity_voigt_pa_s)) ||
+    defaultVisc21;
+  let rayleighAlphaR = propsDamping.kind === "rayleigh" ? propsDamping.alpha_r_per_s : 0;
+  let rayleighBetaR = propsDamping.kind === "rayleigh" ? propsDamping.beta_r_s : 0;
+
+  if (canonicalElDamping && typeof canonicalElDamping.kind === "string") {
+    switch (canonicalElDamping.kind) {
+      case "none":
+        mechanicalDampingKind = "none";
+        mechanicalDampingEta = 0;
+        break;
+      case "mass_proportional": {
+        const eta = finiteNumberOrNull(canonicalElDamping.eta_m_per_s) ?? 0;
+        mechanicalDampingKind = eta > 0 ? "mass_proportional" : "none";
+        mechanicalDampingEta = eta;
+        break;
+      }
+      case "kelvin_voigt": {
+        mechanicalDampingKind = "kelvin_voigt";
+        const visc = parseVoigt21(canonicalElDamping.viscosity_voigt_pa_s);
+        if (visc) kelvinVoigtPaS = visc;
+        // Preserve fQ mode if the catalog material asset carries fQ parameters
+        if (
+          propsDamping.kind === "kelvin_voigt" &&
+          propsDamping.fq_longitudinal_hz != null &&
+          propsDamping.fq_transverse_hz != null
+        ) {
+          kelvinVoigtMode = "fq";
+          kelvinVoigtFqL = propsDamping.fq_longitudinal_hz;
+          kelvinVoigtFqT = propsDamping.fq_transverse_hz;
+        } else {
+          kelvinVoigtMode = "voigt21";
+        }
+        break;
+      }
+      case "rayleigh":
+        mechanicalDampingKind = "rayleigh";
+        rayleighAlphaR = finiteNumberOrNull(canonicalElDamping.alpha_r_per_s) ?? 0;
+        rayleighBetaR = finiteNumberOrNull(canonicalElDamping.beta_r_s) ?? 0;
+        break;
+      case "combined": {
+        mechanicalDampingKind = "combined";
+        mechanicalDampingEta = finiteNumberOrNull(canonicalElDamping.eta_m_per_s) ?? 0;
+        const visc = parseVoigt21(canonicalElDamping.viscosity_voigt_pa_s);
+        if (visc) kelvinVoigtPaS = visc;
+        break;
+      }
+    }
+  }
 
   const magnetoelasticEnabled = isMagneticBody
     ? Boolean(canonicalMelModule) ||
@@ -524,9 +667,30 @@ export function buildBaselineMaterialDraft(
   const includeLatticeRotation =
     typeof canonicalMelModule?.include_lattice_rotation === "boolean"
       ? canonicalMelModule.include_lattice_rotation
-      : typeof props.include_lattice_rotation === "boolean"
-        ? props.include_lattice_rotation
-        : true;
+      : typeof stackMagneto?.params.include_lattice_rotation === "boolean"
+        ? stackMagneto.params.include_lattice_rotation
+        : typeof props.include_lattice_rotation === "boolean"
+          ? props.include_lattice_rotation
+          : true;
+
+  const includeBarnettGyromagnetic =
+    typeof canonicalMelModule?.include_barnett_gyromagnetic === "boolean"
+      ? canonicalMelModule.include_barnett_gyromagnetic
+      : typeof stackMagneto?.params.include_barnett_gyromagnetic === "boolean"
+        ? stackMagneto.params.include_barnett_gyromagnetic
+        : false;
+
+  const includeShapeRotation =
+    typeof canonicalMelModule?.include_shape_rotation === "boolean"
+      ? canonicalMelModule.include_shape_rotation
+      : typeof stackMagneto?.params.include_shape_rotation === "boolean"
+        ? stackMagneto.params.include_shape_rotation
+        : false;
+
+  const shapeNormal = readVec3(
+    canonicalMelModule?.shape_normal ?? stackMagneto?.params.shape_normal,
+    [0, 0, 1],
+  );
 
   const materialClass: MaterialClass = isElasticSolidBody
     ? "elastic_solid"
@@ -604,7 +768,20 @@ export function buildBaselineMaterialDraft(
     c13,
     c33,
     c14,
+    c22,
+    c23,
+    c55,
+    c66,
+    voigt21Pa,
+    crystalRotationSo3,
+    mechanicalDampingKind,
     mechanicalDampingEta,
+    kelvinVoigtMode,
+    kelvinVoigtFqL,
+    kelvinVoigtFqT,
+    kelvinVoigtPaS,
+    rayleighAlphaR,
+    rayleighBetaR,
     magnetoelasticEnabled,
     magnetoelasticKind,
     lambdaS,
@@ -614,6 +791,9 @@ export function buildBaselineMaterialDraft(
     b4,
     anisotropyReference,
     includeLatticeRotation,
+    includeBarnettGyromagnetic,
+    includeShapeRotation,
+    shapeNormal,
     activateRequiredPhysics: false,
   };
 }

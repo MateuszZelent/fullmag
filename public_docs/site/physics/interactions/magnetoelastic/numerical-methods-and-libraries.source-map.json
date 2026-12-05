@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "7e4a8a06ab661f6a70981134e0a901de8b99d1ee",
-    "reviewed_at": "2026-11-30",
+    "reviewed_revision": "8611d4a8d2a3dc621d78972768f767e5c9398648",
+    "reviewed_at": "2026-12-04",
     "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
     "title": "Magnetoelastic numerical methods, HPC optimization, and solver libraries",
     "interaction": "magnetoelastic"
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G8 and analytical dispersion oracles."
+      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), staggered mixed u-p (G11), Barnett/EdH (G9), Nanson shape rotation (G10), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G11 and analytical dispersion oracles."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "validated",
-      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, staggered mixed u-p cuDSS (G11), Barnett/EdH (G9), Nanson shape rotation (G10), cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "validated",
-      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G8."
+      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), oneMKL PARDISO (mtype=2/-2/13), parallel MUMPS inertia, SLEPc EPS_GNHEP, coupled FrequencyResponse, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G11."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "validated",
-      "reason": "GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz/driven response, and elastic_only verified on RTX 4080 SUPER against G1-G8."
+      "reason": "GpuElasticCudssSolver Frozen-Factor PCG and symmetric indefinite Taylor-Hood P2/P1 (G11), Barnett/EdH (G9), Nanson shape rotation (G10), libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz and coupled FrequencyResponse, and elastic_only verified on RTX 4080 SUPER against G1-G11."
     }
   ],
   "sources": [
@@ -37,7 +37,7 @@
       "id": "plan-fem-mel",
       "path": "crates/fullmag-plan/src/fem.rs",
       "symbol": "resolve_fem_magnetoelastic_plan",
-      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on deferred v2.1 or unsupported mechanics modes."
+      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on unsupported mechanics modes."
     },
     {
       "id": "fem-cpu-mel",
@@ -82,39 +82,64 @@
       "responsibility": "Synchronize thread-safe PETSc and SLEPc process initialization and finalization."
     },
     {
-      "id": "v2-cabi",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-cabi-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify C ABI v1 contracts and 23 FDM / 17 FEM capability bitmasks."
+      "id": "cabi-fdm-elasto",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_context_bind_elastodynamics_ext_v1",
+      "responsibility": "Bind FDM C ABI v1 elastodynamics descriptor."
     },
     {
-      "id": "v2-fdm-integrators",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-fdm-integrators-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify Kelvin-Mandel CFL, Velocity-Verlet + Hermite multirate, HEVI IMEX-z PC2, and FDM quasistatics."
+      "id": "cabi-fem-mech",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_configure_mechanics_ext_v1",
+      "responsibility": "Bind FEM C ABI v1 mechanics descriptor."
     },
     {
-      "id": "v2-fem-integrators",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-fem-integrators-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify FEM variational adjoint, Chung-Hulbert Generalized-alpha, and Frozen-Factor PCG."
+      "id": "fdm-verlet",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs",
+      "symbol": "step_verlet_substep",
+      "responsibility": "Execute symplectic Velocity-Verlet, Kelvin-Mandel CFL, and Hermite multirate coupling."
     },
     {
-      "id": "v2-eigen-congruence",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-eigen-congruence-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify coupled (k,omega) pencil, diagonal congruence scaling, SLEPc EPS_GNHEP, MUMPS inertia, and 1D-z Floquet-Bloch."
+      "id": "fdm-imex-z",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/imex_z_hevi.rs",
+      "symbol": "step_imex_z_hevi",
+      "responsibility": "Execute viscous HEVI IMEX-z PC2 integrator with adaptive alpha_KV_z."
     },
     {
-      "id": "v2-hpc-stack",
-      "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
-      "symbol": "DOC-ANCHOR:magnetoelastic-v2-hpc-stack-contract",
-      "evidence_status": "planned_contract",
-      "responsibility": "Specify CUDA 3.5D ping-pong, AVX-512, MPI decompositions, and pinned solver library threading hygiene."
+      "id": "fdm-gpu-verlet",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu",
+      "symbol": "elasto_verlet_substep_fp64",
+      "responsibility": "Execute 3.5D ping-pong SMEM CUDA FP64 Velocity-Verlet kernel."
+    },
+    {
+      "id": "fdm-mkl-pardiso",
+      "path": "backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp",
+      "symbol": "MklPardisoElasticSolver",
+      "responsibility": "Run Intel oneMKL PARDISO (libgomp.so.1 only) In-Core and NVMe OOC sparse direct solves."
+    },
+    {
+      "id": "fem-gen-alpha",
+      "path": "backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp",
+      "symbol": "advance_step",
+      "responsibility": "Run FEM Central Difference and Chung-Hulbert Generalized-alpha time stepping."
+    },
+    {
+      "id": "fem-gpu-frozen-pcg",
+      "path": "backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp",
+      "symbol": "run_frozen_pcg_device",
+      "responsibility": "Run GPU cuDSS Frozen-Factor PCG with explicit Euclidean residual certification."
+    },
+    {
+      "id": "fem-mp-congruence",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "build_congruent_scaling",
+      "responsibility": "Build diagonal congruence scaling for the coupled (k, omega) magnon-polaron pencil."
+    },
+    {
+      "id": "fem-mp-gpu-ritz",
+      "path": "backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu",
+      "symbol": "solve_magnon_polaron_gpu_block_ritz",
+      "responsibility": "Run complex cuDSS (CUDSS_C_64F) GPU Block-Ritz eigensolver and driven response."
     }
   ],
   "symbols": [
@@ -134,16 +159,16 @@
     { "id": "df_split", "latex": "$\\Delta f_{\\mathrm{1D}}, \\Delta f_{\\mathrm{3D}}$", "meaning": "single-TA vs. full-3D doublet magnon–polaron anticrossing gap", "si_unit": "$\\mathrm{Hz}$" }
   ],
   "equations": [
-    { "id": "eq-mel-num-fdm-cfl", "symbols": ["dt_limits", "S_cfl"], "sources": ["v2-fdm-integrators"] },
-    { "id": "eq-mel-num-fdm-verlet", "symbols": ["N_sub"], "sources": ["v2-fdm-integrators"] },
-    { "id": "eq-mel-num-hermite-multirate", "symbols": ["N_sub"], "sources": ["v2-fdm-integrators"] },
-    { "id": "eq-mel-num-hevi-alpha-kv", "symbols": ["alpha_kv_z"], "sources": ["v2-fdm-integrators"] },
-    { "id": "eq-mel-num-fem-adjoint", "symbols": ["f_mel"], "sources": ["v2-fem-integrators", "fem-cpu-mel", "fem-gpu-kernel"] },
-    { "id": "eq-mel-num-gen-alpha-params", "symbols": ["rho_inf", "gen_alpha_p"], "sources": ["v2-fem-integrators"] },
-    { "id": "eq-mel-num-gen-alpha-keff", "symbols": ["K_eff", "MDK", "gen_alpha_p"], "sources": ["v2-fem-integrators"] },
-    { "id": "eq-mel-num-frozen-factor-pcg", "symbols": ["r_k", "K_eff", "eps_rel"], "sources": ["v2-fem-integrators"] },
-    { "id": "eq-mel-num-coupled-pencil", "symbols": ["MDK", "lambda_eig"], "sources": ["v2-eigen-congruence", "gpu-cudss-modal", "petsc-slepc-rt"] },
-    { "id": "eq-mel-num-congruence-scaling", "symbols": ["S_cong"], "sources": ["v2-eigen-congruence"] }
+    { "id": "eq-mel-num-fdm-cfl", "symbols": ["dt_limits", "S_cfl"], "sources": ["fdm-verlet"] },
+    { "id": "eq-mel-num-fdm-verlet", "symbols": ["N_sub"], "sources": ["fdm-verlet", "fdm-gpu-verlet"] },
+    { "id": "eq-mel-num-hermite-multirate", "symbols": ["N_sub"], "sources": ["fdm-verlet", "fdm-gpu-verlet"] },
+    { "id": "eq-mel-num-hevi-alpha-kv", "symbols": ["alpha_kv_z"], "sources": ["fdm-imex-z"] },
+    { "id": "eq-mel-num-fem-adjoint", "symbols": ["f_mel"], "sources": ["fem-gen-alpha", "fem-cpu-mel", "fem-gpu-kernel"] },
+    { "id": "eq-mel-num-gen-alpha-params", "symbols": ["rho_inf", "gen_alpha_p"], "sources": ["fem-gen-alpha"] },
+    { "id": "eq-mel-num-gen-alpha-keff", "symbols": ["K_eff", "MDK", "gen_alpha_p"], "sources": ["fem-gen-alpha"] },
+    { "id": "eq-mel-num-frozen-factor-pcg", "symbols": ["r_k", "K_eff", "eps_rel"], "sources": ["fem-gpu-frozen-pcg"] },
+    { "id": "eq-mel-num-coupled-pencil", "symbols": ["MDK", "lambda_eig"], "sources": ["fem-mp-congruence", "fem-mp-gpu-ritz", "gpu-cudss-modal", "petsc-slepc-rt"] },
+    { "id": "eq-mel-num-congruence-scaling", "symbols": ["S_cong"], "sources": ["fem-mp-congruence"] }
   ],
   "public_api": {
     "parameters": [

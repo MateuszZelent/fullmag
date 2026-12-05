@@ -264,9 +264,11 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     };
     std::vector<Triplet> entries;
     entries.reserve(static_cast<size_t>(
-        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() + pencil.A_qphi_s.nnz() +
-        pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() + pencil.A_qu_s.nnz() +
-        pencil.A_uq_s.nnz() + pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
+        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() +
+        pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
+        pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
+        pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
+        pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
 
     for (int i = 0; i < n; ++i) {
         entries.push_back({i, i, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}});
@@ -289,18 +291,20 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     };
 
     // Z_tilde(w_s) = L + (i * w_s) * B1 - w_s^2 * M2
-    // Row 1: A_qq_s - i*w_s * B_qq_s, A_qphi_s, A_qu_s  => B1_qq = -B_qq_s
+    // Row 1: A_qq_s - i*w_s * B_qq_s, A_qphi_s, A_qu_s + i*w_s * D_qu_barnett_s => B1_qq = -B_qq_s, B1_qu = +D_qu_barnett_s
     push_mat(pencil.A_qq_s, 0, 0, 0, +1.0);
     push_mat(pencil.B_qq_s, 0, 0, 1, -1.0);
     push_mat(pencil.A_qphi_s, 0, off_phi, 0, +1.0);
     push_mat(pencil.A_qu_s, 0, off_u, 0, +1.0);
+    push_mat(pencil.D_qu_barnett_s, 0, off_u, 1, +1.0);
 
     // Row 2: A_phiq_s, P_phi_s
     push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
 
-    // Row 3: A_uq_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s => B1_uu = +D_uu_s, M2_uu = +M_uu_s
+    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s => B1_uq = +D_uq_barnett_s, B1_uu = +D_uu_s, M2_uu = +M_uu_s
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
+    push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
     push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
     push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
     push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);
@@ -662,16 +666,40 @@ bool read_cudss_pivot_count(cudssHandle_t handle, cudssData_t data, bool hermiti
                             int32_t &count, std::string &error) {
     size_t written = 0;
     count = -1;
-    const auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count, sizeof(count), &written);
+    int32_t count32 = -1;
+    auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count32, sizeof(count32), &written);
+    int64_t raw_count = -1;
+    if (status == CUDSS_STATUS_SUCCESS) {
+        if (written != sizeof(count32) || count32 < 0) {
+            error = "cuDSS returned invalid int32 NPIVOTS diagnostic (written=" +
+                    std::to_string(written) + ", count=" + std::to_string(count32) + ")";
+            return false;
+        }
+        raw_count = static_cast<int64_t>(count32);
+    } else if (status == CUDSS_STATUS_INVALID_VALUE) {
+        int64_t count64 = -1;
+        written = 0;
+        status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count64, sizeof(count64), &written);
+        if (status == CUDSS_STATUS_SUCCESS) {
+            if (written != sizeof(count64) || count64 < 0) {
+                error = "cuDSS returned invalid int64 NPIVOTS diagnostic (written=" +
+                        std::to_string(written) + ", count=" + std::to_string(count64) + ")";
+                return false;
+            }
+            raw_count = count64;
+        }
+    }
     if (status == CUDSS_STATUS_NOT_SUPPORTED && !hermitian) {
         count = -1;
         return true;
     }
-    if (status != CUDSS_STATUS_SUCCESS || written != sizeof(count) || count < 0) {
+    if (status != CUDSS_STATUS_SUCCESS || raw_count < 0) {
         error = "cuDSS failed to return a complete NPIVOTS diagnostic (status=" +
                 std::to_string(static_cast<int>(status)) + ")";
         return false;
     }
+    const int64_t max_i32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    count = static_cast<int32_t>(std::min(raw_count, max_i32));
     return true;
 }
 

@@ -538,9 +538,20 @@ function runPhase(
   stages: readonly RunStepRow[],
 ): RunPhase {
   if (preparation?.state === "failed") return "failed";
+  const currentRun = input.currentRun;
+  const stageExecution = input.stageExecution;
   const runState = normalizeRunStepState(
-    input.currentRun?.status ?? input.stageExecution?.runtime_state ?? input.sessionSolverState,
+    currentRun?.status ?? stageExecution?.runtime_state ?? input.sessionSolverState,
   );
+  const executionState = normalizeRunStepState(stageExecution?.runtime_state);
+  if (
+    runState === "active" && executionState === "completed" &&
+    currentRun && stageExecution &&
+    currentRun.run_id === stageExecution.run_id &&
+    currentRun.session_id === stageExecution.session_id
+  ) {
+    return "completed";
+  }
   if (stages.some((stage) => stage.state === "failed") || runState === "failed") return "failed";
   if (preparation?.state === "active" && runState !== "active") return "preparing";
   if (runState === "active" || stages.some((stage) => stage.state === "active")) return "running";

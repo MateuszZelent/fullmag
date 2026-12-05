@@ -10,7 +10,7 @@ import {
   type VisualizationTargetSettings,
 } from "@/kernel/visualization/ObjectVisualizationController";
 
-import { createMeshPartSurfaceGeometry, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, resolveMeshPartBoundaryFaceIndexForPick, resolveMeshPartVisibleScalarColorState, resolveRetainedMeshPartScalarColors, resolveMeshPartScalarColors, resolveMeshPartVectorLayerInput, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, recordMeshPartSurfaceAdoption, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, MESH_PART_SURFACE_USER_DATA } from "./MeshPartLayer.model";
+import { buildSharedFemInterfaceFaceKeys, createMeshPartSurfaceGeometry, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, resolveMeshPartBoundaryFaceIndexForPick, resolveMeshPartVisibleScalarColorState, resolveRetainedMeshPartScalarColors, resolveMeshPartScalarColors, resolveMeshPartVectorLayerInput, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, recordMeshPartSurfaceAdoption, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, suppressSharedFemInterfaceTriangles, MESH_PART_SURFACE_USER_DATA } from "./MeshPartLayer.model";
 import { resolveMeshPartSurfaceMaterialPlan } from "./viewport3DSurfaceMaterialPlans";
 import {
   buildMeshPartScalarColorRetentionKey,
@@ -1758,6 +1758,64 @@ buildReference: null,
       tracker.release("material", materials.back);
       tracker.release("material", materials.front);
       expect(tracker.getSnapshot().materials).toBe(0);
+    });
+  });
+
+  describe("bilayer shared FEM interface suppression", () => {
+    it("suppresses coplanar shared internal triangles between two visible opaque bilayer parts while preserving faceIndex count", () => {
+      // Layer A has outer face (0,1,2) and shared interface face (3,4,5)
+      // Layer B has shared interface face (5,4,3) (reversed winding) and outer face (6,7,8)
+      const partA = {
+        opaque: true,
+        partId: "layer-a",
+        surfaceIndices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+      };
+      const partB = {
+        opaque: true,
+        partId: "layer-b",
+        surfaceIndices: new Uint32Array([5, 4, 3, 6, 7, 8]),
+      };
+
+      const shared = buildSharedFemInterfaceFaceKeys([partA, partB]);
+      expect(shared.opaqueToOpaque.size).toBe(1);
+
+      const filteredA = suppressSharedFemInterfaceTriangles(
+        partA.surfaceIndices,
+        shared.opaqueToOpaque,
+      );
+      const filteredB = suppressSharedFemInterfaceTriangles(
+        partB.surfaceIndices,
+        shared.opaqueToOpaque,
+      );
+      // Preserves exact length so facetIndex & expanded vertex buffers remain aligned
+      expect(filteredA.length).toBe(6);
+      expect(filteredB.length).toBe(6);
+      expect(Array.from(filteredA)).toEqual([0, 1, 2, 3, 3, 3]);
+      expect(Array.from(filteredB)).toEqual([5, 5, 5, 6, 7, 8]);
+    });
+
+    it("suppresses only the transparent part's coplanar face when layered over an opaque part", () => {
+      const opaqueBottom = {
+        opaque: true,
+        partId: "bottom",
+        surfaceIndices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+      };
+      const transparentTop = {
+        opaque: false,
+        partId: "top",
+        surfaceIndices: new Uint32Array([5, 4, 3, 6, 7, 8]),
+      };
+
+      const shared = buildSharedFemInterfaceFaceKeys([opaqueBottom, transparentTop]);
+      expect(shared.opaqueToOpaque.size).toBe(0);
+      expect(shared.opaqueSurfaceFaces.size).toBe(2);
+
+      // Opaque bottom keeps its interface face untouched; transparent top drops coplanar face
+      const filteredTop = suppressSharedFemInterfaceTriangles(
+        transparentTop.surfaceIndices,
+        shared.opaqueSurfaceFaces,
+      );
+      expect(Array.from(filteredTop)).toEqual([5, 5, 5, 6, 7, 8]);
     });
   });
 });

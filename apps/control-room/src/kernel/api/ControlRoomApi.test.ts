@@ -4108,6 +4108,77 @@ describe("ControlRoomApi", () => {
     ]);
   });
 
+  it("stops requests using the replaced session scope before they reach HTTP", async () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const previousScope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
+    const nextScope = "session=session-b&epoch=epoch-b&request_scope_epoch=api%3A2";
+    let activeScope = previousScope;
+    const requests: Array<{ path: string; scope: string | null }> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      diagnostics,
+      getDiagnosticSessionScope: () => activeScope,
+      fetchImpl: async (url, init) => {
+        requests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse({ session_id: "session-b" }, { status: 201 });
+        }
+        return jsonResponse({});
+      },
+    });
+
+    await api.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replacement",
+      precision: "double",
+      replace_current: true,
+    } as never);
+
+    await expect(
+      api.sessions.current.status({ sessionScopeKey: previousScope }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(requests).toEqual([{ path: SESSIONS_PATH, scope: null }]);
+    expect(diagnostics.list().filter(isRequestDiagnosticFailure)).toEqual([]);
+    expect(diagnostics.list()).toContainEqual(
+      expect.objectContaining({
+        detail: "session scope retired after current-session replacement",
+        outcome: "aborted",
+        path: "/v2/sessions/current/status",
+        sessionScopeKey: previousScope,
+        status: null,
+      }),
+    );
+
+    activeScope = nextScope;
+    await api.sessions.current.status({ sessionScopeKey: nextScope });
+    expect(requests.at(-1)).toEqual({
+      path: "/v2/sessions/current/status",
+      scope: nextScope,
+    });
+  });
+
+  it("keeps the active scope available during ordinary same-session status refresh", async () => {
+    const scope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
+    const requests: Array<string | null> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      getDiagnosticSessionScope: () => scope,
+      fetchImpl: async (_url, init) => {
+        requests.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+        return jsonResponse({});
+      },
+    });
+
+    await api.sessions.current.status();
+    await api.sessions.current.status({ sessionScopeKey: scope });
+
+    expect(requests).toEqual([null, scope]);
+  });
+
   it("keeps an unexpected HTTP 409 on another resource as an error", async () => {
     const diagnostics = new RequestDiagnosticsController();
     const api = new ControlRoomApi({
@@ -4412,6 +4483,7 @@ describe("ControlRoomApi", () => {
           headers: {
             "content-range": `bytes ${start}-${end}/${topologyBuffer.byteLength}`,
             etag: '"topology-large"',
+            "x-fullmag-mesh-topology-hash": "sha256:published-topology",
             ...contractHeaders,
           },
           status: 206,
@@ -4428,6 +4500,7 @@ describe("ControlRoomApi", () => {
     }
     expect(result.byteLength).toBe(topologyBuffer.byteLength);
     expect(result.data.nodeCount).toBe(700_000);
+    expect(result.data.topologyFingerprint).toBe("sha256:published-topology");
     expect(result.data.indices.length).toBe(4);
     expect(result.data.boundaryFaces.length).toBe(3);
     expect(observedRanges[0]).toBe("bytes=0-63");

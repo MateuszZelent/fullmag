@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,7 @@ void clear_cudss_env()
     check(unsetenv(kDemagGpuDirectSolverEnv) == 0, "strategy env must be clearable");
     check(unsetenv(kDemagCudssDeviceBudgetCapEnv) == 0, "byte cap env must be clearable");
     check(unsetenv(kDemagCudssMaxVramMibEnv) == 0, "MiB cap env must be clearable");
+    check(unsetenv(kDemagCudssDeterministicEnv) == 0, "deterministic env must be clearable");
 }
 
 void budget_keeps_the_larger_margin_and_only_lowers_with_a_cap()
@@ -184,6 +186,32 @@ void factor_fit_check_names_the_estimate_and_the_budget()
     check(!check_demag_cudss_factor_fits(0, budget, 100, -1, error) &&
               contains(error, "no device peak estimate"),
           "a missing estimate must fail closed");
+}
+
+void deterministic_mode_env_validation()
+{
+    bool det = true;
+    std::string error;
+
+    for (const char *off_val : {static_cast<const char *>(nullptr), "", "  ", "0", "false", "OFF", " no "}) {
+        det = true;
+        error.clear();
+        check(resolve_demag_cudss_deterministic_mode(off_val, det, error) && !det,
+              "unset/0/false/off/no must disable cuDSS deterministic mode");
+    }
+    for (const char *on_val : {"1", "true", "TRUE", "on", " Yes "}) {
+        det = false;
+        error.clear();
+        check(resolve_demag_cudss_deterministic_mode(on_val, det, error) && det,
+              "1/true/on/yes must enable cuDSS deterministic mode");
+    }
+    for (const char *invalid : {"2", "auto", "deterministic", "maybe", "-1"}) {
+        error.clear();
+        check(!resolve_demag_cudss_deterministic_mode(invalid, det, error),
+              "malformed FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC must fail closed");
+        check(contains(error, kDemagCudssDeterministicEnv),
+              "malformed deterministic mode error must name env var");
+    }
 }
 
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
@@ -468,6 +496,108 @@ void fem_bem_pair_atomic_budget_and_failure_cleanup()
           "FEM/BEM pair failure on u2 must destroy u1_solver atomically");
 }
 
+// 2D 5-point Dirichlet Laplacian (nx x ny) with non-trivial Cholesky fill-in.
+std::unique_ptr<mfem::SparseMatrix> laplacian_2d(int nx, int ny)
+{
+    const int n = nx * ny;
+    auto matrix = std::make_unique<mfem::SparseMatrix>(n, n);
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const int row = iy * nx + ix;
+            matrix->Add(row, row, 4.0);
+            if (ix > 0)      matrix->Add(row, row - 1, -1.0);
+            if (ix + 1 < nx) matrix->Add(row, row + 1, -1.0);
+            if (iy > 0)      matrix->Add(row, row - nx, -1.0);
+            if (iy + 1 < ny) matrix->Add(row, row + nx, -1.0);
+        }
+    }
+    matrix->Finalize();
+    return matrix;
+}
+
+void deterministic_mode_reproduces_120_solves_bitwise()
+{
+    if (!demag_cudss_deterministic_mode_supported()) {
+        std::printf("SKIP: cuDSS deterministic mode test requires cuDSS >= 0.7\n");
+        return;
+    }
+    constexpr int nx = 20;
+    constexpr int ny = 20;
+    constexpr int n = nx * ny;
+    constexpr int steps = 120;
+    const auto matrix = laplacian_2d(nx, ny);
+    clear_cudss_env();
+
+    // Malformed deterministic env must fail closed even on CgAmg strategy.
+    check(setenv(kDemagCudssDeterministicEnv, "bogus", 1) == 0, "set bad det env");
+    {
+        std::shared_ptr<GpuDemagCudssDirectSolver> bad_solver;
+        GpuDemagCudssDirectStats bad_stats;
+        GpuDemagCudssResolution bad_res;
+        std::string bad_error;
+        check(!try_initialize_demag_cudss_direct(
+                  GpuDemagSolverStrategy::CgAmg, *matrix, bad_solver, bad_stats, bad_res, bad_error) &&
+                  contains(bad_error, kDemagCudssDeterministicEnv),
+              "malformed FULLMAG_FEM_DEMAG_CUDSS_DETERMINISTIC must fail closed on all strategies");
+    }
+
+    // Two independent deterministic cuDSS runs across 120 chained solves must match bit-for-bit.
+    check(setenv(kDemagCudssDeterministicEnv, "1", 1) == 0, "enable deterministic mode");
+    auto run_chain = [&]() -> std::vector<double> {
+        std::shared_ptr<GpuDemagCudssDirectSolver> solver;
+        GpuDemagCudssDirectStats stats;
+        GpuDemagCudssResolution resolution;
+        std::string error;
+        check(try_initialize_demag_cudss_direct(
+                  GpuDemagSolverStrategy::Cudss, *matrix, solver, stats, resolution, error),
+              ("deterministic cuDSS init must succeed: " + error).c_str());
+        check(solver != nullptr && stats.deterministic_mode && resolution.deterministic_mode,
+              "deterministic cuDSS must record deterministic_mode=true");
+
+        double *d_b = nullptr;
+        double *d_x = nullptr;
+        check(cudaMalloc(reinterpret_cast<void **>(&d_b), n * sizeof(double)) == cudaSuccess &&
+                  cudaMalloc(reinterpret_cast<void **>(&d_x), n * sizeof(double)) == cudaSuccess,
+              "deterministic test vectors must allocate");
+
+        std::vector<double> b(n, 0.0);
+        std::vector<double> x(n, 0.0);
+        for (int i = 0; i < n; ++i) {
+            b[static_cast<size_t>(i)] = std::sin(0.07 * static_cast<double>(i + 1));
+        }
+
+        for (int step = 0; step < steps; ++step) {
+            check(cudaMemcpy(d_b, b.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "upload RHS");
+            check(solve_demag_cudss_direct(*solver, nullptr, d_b, d_x, error),
+                  ("deterministic solve must succeed: " + error).c_str());
+            check(cudaDeviceSynchronize() == cudaSuccess &&
+                      cudaMemcpy(x.data(), d_x, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "download solution");
+            double norm = 0.0;
+            for (double v : x) {
+                norm += v * v;
+            }
+            norm = std::sqrt(std::max(norm, 1.0e-30));
+            for (int i = 0; i < n; ++i) {
+                b[static_cast<size_t>(i)] =
+                    x[static_cast<size_t>(i)] / norm +
+                    0.1 * std::cos(0.03 * static_cast<double>(i + step));
+            }
+        }
+        cudaFree(d_b);
+        cudaFree(d_x);
+        return x;
+    };
+
+    const std::vector<double> run_a = run_chain();
+    const std::vector<double> run_b = run_chain();
+    check(std::memcmp(run_a.data(), run_b.data(), n * sizeof(double)) == 0,
+          "two independent cuDSS deterministic runs must match bit-for-bit after 120 solves");
+    std::printf("cuDSS deterministic mode: 120-solve 20x20 chain bit-identical PASS\n");
+    clear_cudss_env();
+}
+
 #endif
 
 } // namespace
@@ -477,10 +607,12 @@ int main()
     budget_keeps_the_larger_margin_and_only_lowers_with_a_cap();
     strategy_env_precedence_and_validation();
     factor_fit_check_names_the_estimate_and_the_budget();
+    deterministic_mode_env_validation();
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
     in_budget_factor_solves_and_capped_budget_rejects_after_analysis();
     three_state_strategy_fallback_and_singular_rejection();
     fem_bem_pair_atomic_budget_and_failure_cleanup();
+    deterministic_mode_reproduces_120_solves_bitwise();
 #else
     std::printf("SKIP: cuDSS factorization part needs a FEM GPU build with cuDSS\n");
 #endif

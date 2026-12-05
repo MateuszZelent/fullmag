@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
+  DEFAULT_VIEWPORT_3D_TRIM_STATE,
+} from "./viewport3dTrimModel";
 
 import { buildViewport3DPersistedPreferences } from "./viewport3dAppearancePreferences";
 import {
@@ -198,6 +202,7 @@ describe("viewport3dStore", () => {
       dimensionFrameAnnotation: "ticks",
       dimensionFrameDensity: "auto",
       dimensionFrameMode: "floor",
+      dynamicCameraPeel: DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
       effectAmbientOcclusion: false,
       effectAntialias: true,
       effectBloom: false,
@@ -214,6 +219,7 @@ describe("viewport3dStore", () => {
       scaleUnitMode: "auto",
       export3dDialogOpen: false,
       settingsDialogOpen: false,
+      trim: DEFAULT_VIEWPORT_3D_TRIM_STATE,
       viewCubeVisible: true,
     });
   });
@@ -231,6 +237,7 @@ describe("viewport3dStore", () => {
       dimensionFrameAnnotation: "ticks",
       dimensionFrameDensity: "auto",
       dimensionFrameMode: "floor",
+      dynamicCameraPeel: DEFAULT_VIEWPORT_3D_DYNAMIC_CAMERA_PEEL_STATE,
       effectAmbientOcclusion: false,
       effectAntialias: true,
       effectBloom: false,
@@ -247,6 +254,7 @@ describe("viewport3dStore", () => {
       scaleUnitMode: "auto",
       export3dDialogOpen: false,
       settingsDialogOpen: false,
+      trim: DEFAULT_VIEWPORT_3D_TRIM_STATE,
       viewCubeVisible: false,
     });
   });
@@ -452,5 +460,50 @@ describe("viewport3dStore", () => {
     expect(viewport3dStore.getSnapshot().widgets.export3dDialogOpen).toBe(false);
     expect(viewport3dStore.getSnapshot().quickExport3DRequest).toBeNull();
     expect(viewport3dStore.getSnapshot().export3DError).toBeNull();
+  });
+
+  it("manages 3D trim presets, custom cut parameters, and dynamic camera peel widget state", () => {
+    viewport3dStore.resetForTest();
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("off");
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(false);
+
+    viewport3dStore.applyTrimPreset("octant");
+    expect(viewport3dStore.getSnapshot().widgets.trim).toMatchObject({
+      mode: "corner",
+      showCap: true,
+    });
+
+    viewport3dStore.setTrim({ scope: "selected", position: 0.25, azimuthDeg: 30 });
+    expect(viewport3dStore.getSnapshot().widgets.trim).toMatchObject({
+      scope: "selected",
+      position: 0.25,
+      azimuthDeg: 30,
+    });
+
+    viewport3dStore.toggleTrim();
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("off");
+    viewport3dStore.toggleTrim();
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("plane");
+
+    viewport3dStore.toggleDynamicCameraPeel();
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(true);
+    viewport3dStore.setDynamicCameraPeel({
+      mode: "radial-sphere",
+      style: "dither",
+      depthFraction: 0.9,
+      softnessFraction: 0.45,
+    });
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel).toMatchObject({
+      enabled: true,
+      mode: "radial-sphere",
+      style: "dither",
+      depthFraction: 0.9,
+      softnessFraction: 0.45,
+    });
+
+    viewport3dStore.resetTrim();
+    viewport3dStore.resetDynamicCameraPeel();
+    expect(viewport3dStore.getSnapshot().widgets.trim.mode).toBe("off");
+    expect(viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled).toBe(false);
   });
 });

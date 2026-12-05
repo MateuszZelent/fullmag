@@ -4059,6 +4059,27 @@ impl NativeFemBackend {
         Self::create_with_initial_effective_field(plan, true)
     }
 
+    pub(crate) fn create_for_coupled_spectral(
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Result<Self, RunError> {
+        #[cfg(feature = "fem-gpu")]
+        {
+            Self::create_backend_with_options(plan, false, false)
+        }
+        #[cfg(not(feature = "fem-gpu"))]
+        {
+            if native_fem_plan_requests_gpu_mfem_device(plan) {
+                return Err(RunError {
+                    message: "native FEM CPU execution cannot satisfy an explicit GPU device request; select the fem-gpu feature and GPU engine"
+                        .to_string(),
+                });
+            }
+            let mut cpu_plan = plan.clone();
+            cpu_plan.mfem_device_string = Some("cpu".to_string());
+            Self::create_backend_with_options(&cpu_plan, false, false)
+        }
+    }
+
     pub fn create_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
@@ -4092,6 +4113,14 @@ impl NativeFemBackend {
     fn create_backend_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
+    ) -> Result<Self, RunError> {
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true)
+    }
+
+    fn create_backend_with_options(
+        plan: &fullmag_ir::FemPlanIR,
+        eager_initial_effective_field: bool,
+        configure_time_domain_mechanics: bool,
     ) -> Result<Self, RunError> {
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
@@ -4968,7 +4997,9 @@ impl NativeFemBackend {
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
         backend.mtj_transport_info = mtj_transport::configure_from_plan(backend.handle, plan)?;
-        backend.configure_cpu_mechanics_if_needed(plan)?;
+        if configure_time_domain_mechanics {
+            backend.configure_cpu_mechanics_if_needed(plan)?;
+        }
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
                 ffi::fullmag_fem_backend_set_gpu_bb_preconditioner(backend.handle, policy.native_id())
@@ -5131,6 +5162,7 @@ impl NativeFemBackend {
 
         let mut object_to_marker: HashMap<String, u32> = HashMap::new();
         let mut region_descs: Vec<ffi::fullmag_fem_elastic_region_desc_v1> = Vec::new();
+        let mut region_v21_descs: Vec<ffi::fullmag_fem_region_v21_physics_v1> = Vec::new();
         if !mech.materials_voigt_lab.is_empty() {
             for mat in &mech.materials_voigt_lab {
                 let cell_marker = resolve_object_marker(
@@ -5204,6 +5236,13 @@ impl NativeFemBackend {
                     include_lattice_rotation: u32::from(mat.include_lattice_rotation),
                     reserved_pad: 0,
                 });
+                region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                    cell_marker,
+                    include_barnett_gyromagnetic: u32::from(mat.include_barnett_gyromagnetic),
+                    include_shape_rotation: u32::from(mat.include_shape_rotation),
+                    reserved0: 0,
+                    shape_normal_lab: mat.shape_normal,
+                });
             }
         } else {
             let cell_marker = distinct_nonzero_markers.first().copied().unwrap_or(1);
@@ -5246,6 +5285,13 @@ impl NativeFemBackend {
                 b_mel_constants_pa: b_mel,
                 include_lattice_rotation: 0,
                 reserved_pad: 0,
+            });
+            region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                cell_marker,
+                include_barnett_gyromagnetic: 0,
+                include_shape_rotation: 0,
+                reserved0: 0,
+                shape_normal_lab: [0.0, 0.0, 1.0],
             });
         }
 
@@ -5736,7 +5782,7 @@ impl NativeFemBackend {
             abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_desc_v1>() as u32,
             mode: mode_code,
-            displacement_order: plan.fe_order.clamp(1, 2) as u32,
+            displacement_order: mech.displacement_order.clamp(1, 2),
             time_scheme: time_scheme_code,
             linear_solver_policy: solver_policy_code,
             rho_inf: mech.rho_inf.unwrap_or(0.8),
@@ -5790,14 +5836,82 @@ impl NativeFemBackend {
             mech_abs_tol: 1.0e-30,
         };
 
-        let rc = unsafe {
-            ffi::fullmag_fem_backend_configure_mechanics_ext_v1(self.handle, &desc, &ext)
+        let any_v21 = mech.use_taylor_hood_p2_p1
+            || region_v21_descs.iter().any(|r| {
+                r.include_barnett_gyromagnetic != 0 || r.include_shape_rotation != 0
+            });
+        let rc = if any_v21 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_v21_v1(self.handle, &desc, &ext, &v21)
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fem_backend_configure_mechanics_ext_v1(self.handle, &desc, &ext)
+            }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM CPU mechanics configuration failed"));
         }
         self.has_cpu_mechanics = true;
         Ok(())
+    }
+
+    pub(crate) fn get_mechanics_v21_telemetry(
+        &self,
+    ) -> Result<ffi::fullmag_fem_mechanics_v21_telemetry_v1, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: "FEM mechanics v2.1 telemetry requested without active mechanics runtime"
+                    .to_string(),
+            });
+        }
+        let mut out = ffi::fullmag_fem_mechanics_v21_telemetry_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_telemetry_v1>() as u32,
+            ..Default::default()
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_v21_telemetry_v1(self.handle, &mut out)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM mechanics v2.1 telemetry query failed"));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn mechanics_v21_telemetry_provenance(
+        &self,
+    ) -> Result<Option<crate::types::FemMechanicsV21Telemetry>, RunError> {
+        if !self.has_cpu_mechanics {
+            return Ok(None);
+        }
+        let raw = self.get_mechanics_v21_telemetry()?;
+        let taylor_hood_active = raw.taylor_hood_active != 0;
+        let barnett_active = raw.barnett_active != 0;
+        let shape_rotation_active = raw.shape_rotation_active != 0;
+        if !taylor_hood_active && !barnett_active && !shape_rotation_active {
+            return Ok(None);
+        }
+        Ok(Some(crate::types::FemMechanicsV21Telemetry {
+            taylor_hood_active,
+            barnett_active,
+            shape_rotation_active,
+            displacement_dofs: raw.displacement_dofs,
+            pressure_dofs: raw.pressure_dofs,
+            max_pressure_residual_rel: raw.max_pressure_residual_rel,
+        }))
     }
 
     pub(crate) fn copy_mech_vertex_to_parent(&self) -> Result<Vec<u32>, RunError> {
@@ -5864,6 +5978,7 @@ impl NativeFemBackend {
         let mech = req.mech;
         let mut object_to_marker: HashMap<String, u32> = HashMap::new();
         let mut region_descs: Vec<ffi::fullmag_fem_elastic_region_desc_v1> = Vec::new();
+        let mut region_v21_descs: Vec<ffi::fullmag_fem_region_v21_physics_v1> = Vec::new();
         if !mech.materials_voigt_lab.is_empty() {
             for mat in &mech.materials_voigt_lab {
                 let cell_marker = resolve_object_marker(
@@ -5936,6 +6051,13 @@ impl NativeFemBackend {
                     include_lattice_rotation: u32::from(mat.include_lattice_rotation),
                     reserved_pad: 0,
                 });
+                region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                    cell_marker,
+                    include_barnett_gyromagnetic: u32::from(mat.include_barnett_gyromagnetic),
+                    include_shape_rotation: u32::from(mat.include_shape_rotation),
+                    reserved0: 0,
+                    shape_normal_lab: mat.shape_normal,
+                });
             }
         } else {
             let cell_marker = distinct_nonzero_markers.first().copied().unwrap_or(1);
@@ -5978,6 +6100,13 @@ impl NativeFemBackend {
                 b_mel_constants_pa: b_mel,
                 include_lattice_rotation: 0,
                 reserved_pad: 0,
+            });
+            region_v21_descs.push(ffi::fullmag_fem_region_v21_physics_v1 {
+                cell_marker,
+                include_barnett_gyromagnetic: 0,
+                include_shape_rotation: 0,
+                reserved0: 0,
+                shape_normal_lab: [0.0, 0.0, 1.0],
             });
         }
 
@@ -6194,7 +6323,7 @@ impl NativeFemBackend {
             abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_desc_v1>() as u32,
             mode: 3, // Elastodynamic coupled spectral
-            displacement_order: req.fe_order.clamp(1, 2),
+            displacement_order: mech.displacement_order.clamp(1, 2),
             time_scheme: 1,
             linear_solver_policy: if req.use_gpu { 1 } else { 2 },
             rho_inf: mech.rho_inf.unwrap_or(0.8),
@@ -6310,19 +6439,53 @@ impl NativeFemBackend {
         let mut max_pivots = -2;
         let mut branch_ids = if is_driven { Vec::new() } else { vec![u32::MAX; n_items] };
         let mut tracking_omega_ref_rad_s = 0.0;
-        let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
-                &mp_desc,
-                &mp_ext.base,
-                &mut mp_out,
-                &mut max_pivots,
-                if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
-                branch_ids.len() as u64,
-                if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
-                strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-                tensor_len as u64,
-            )
+        let any_v21 = mech.use_taylor_hood_p2_p1
+            || region_v21_descs.iter().any(|r| {
+                r.include_barnett_gyromagnetic != 0 || r.include_shape_rotation != 0
+            });
+        let rc = if any_v21 {
+            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+                reserved0: 0,
+                region_physics: if region_v21_descs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    region_v21_descs.as_ptr()
+                },
+                region_physics_count: region_v21_descs.len() as u64,
+            };
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    &v21,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+                    &mp_desc,
+                    &mp_ext.base,
+                    &mut mp_out,
+                    &mut max_pivots,
+                    if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                    branch_ids.len() as u64,
+                    if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                    strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                    tensor_len as u64,
+                )
+            }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Coupled FEM magnon-polaron solve failed"));
@@ -6496,6 +6659,9 @@ impl NativeFemBackend {
             "eden_kin_el" => (6u32, 1usize, "scalar"),
             "omega_rot" => (7u32, 3usize, "yz,xz,xy"),
             "sigma_rot" => (8u32, 3usize, "yz,xz,xy"),
+            "pressure" => (9u32, 1usize, "scalar"),
+            "omega_lat_dot" => (10u32, 3usize, "xyz"),
+            "sigma_edh" => (11u32, 3usize, "yz,xz,xy"),
             other => {
                 return Err(RunError {
                     message: format!("unsupported FEM CPU mechanics field snapshot '{other}'"),

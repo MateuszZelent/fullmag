@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -1716,5 +1718,69 @@ describe("TextureTransformGizmo & 3D surface preview synchronization", () => {
     expect(minZ).toBeLessThan(0);
     expect(maxZ).toBeGreaterThan(0);
     expect(maxZ).toBeLessThan(50e-9);
+  });
+
+  it("aligns authored texture preview polygonOffset with solidSurface and respects fdmSurfaceObjectIds", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("./TextureTransformGizmo.tsx", import.meta.url)),
+      "utf8",
+    );
+    expect(source).not.toContain("polygonOffsetFactor={0.5}");
+    expect(source).not.toContain("polygonOffsetUnits={0.5}");
+    expect(source).toContain("polygonOffsetFactor={1}");
+    expect(source).toContain("polygonOffsetUnits={1}");
+
+    const scene = {
+      revision: 1,
+      objects: [
+        {
+          id: "layer-bottom",
+          name: "Bottom layer",
+          role: "magnet",
+          geometry: {
+            geometry_kind: "Box",
+            geometry_params: { size: [100e-9, 100e-9, 10e-9] },
+          },
+          transform: { position: [0, 0, 5e-9] },
+        },
+      ],
+      magnetization_assets: [],
+    } as unknown as SceneResource;
+    const primitiveModel = buildViewport3DPrimitiveRenderModel(scene, null);
+    const targetBounds = resolveTargetBoundsMeters(scene, {
+      kind: "object",
+      objectId: "layer-bottom",
+    });
+    const authoredDraft = createDefaultMagneticTextureDraft("object", targetBounds);
+    const model = {
+      getAuthoredDraft: (objectId: string) =>
+        objectId === "layer-bottom" ? { bounds: targetBounds, draft: authoredDraft } : null,
+      hasAuthoredMagnetization: (objectId: string) => objectId === "layer-bottom",
+      sampleSurfaceColors: () => null,
+      sampleVectors: () => null,
+    };
+    const getObjectSettings = () => ({
+      ...DEFAULT_OBJECT_VISUALIZATION,
+      shaderVisible: true,
+      visible: true,
+    });
+    const withoutFdm = resolveActiveAuthoredTextureSurfaceObjectIds({
+      activeLiveSurfaceKey: null,
+      getObjectSettings,
+      primitiveModel,
+      selectedObjectId: null,
+      textureTransformModel: model,
+    });
+    expect(withoutFdm.has("layer-bottom")).toBe(true);
+
+    const withFdm = resolveActiveAuthoredTextureSurfaceObjectIds({
+      activeLiveSurfaceKey: null,
+      fdmSurfaceObjectIds: new Set(["layer-bottom"]),
+      getObjectSettings,
+      primitiveModel,
+      selectedObjectId: null,
+      textureTransformModel: model,
+    });
+    expect(withFdm.has("layer-bottom")).toBe(false);
   });
 });

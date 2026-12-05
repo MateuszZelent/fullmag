@@ -581,6 +581,9 @@ export interface PhysicsModuleDraft {
   melLawKind: "cubic" | "isotropic" | "hexagonal";
   melLambdaS: number;
   melIncludeLatticeRotation: boolean;
+  melIncludeBarnettGyromagnetic: boolean;
+  melIncludeShapeRotation: boolean;
+  melShapeNormal: readonly [number, number, number];
   melAnisotropyReference: "stress_free" | "clamped";
   rawMagnetoelasticParams: JsonObject | null;
   elasticSymmetry:
@@ -626,7 +629,7 @@ export interface PhysicsModuleDraft {
   temperatureK: number;
   thermalSeed: string;
   pbcAxes: readonly string[];
-  pbcDemag: "truncated_images" | "open";
+  pbcDemag: "truncated_images" | "periodic_airbox_k0" | "open";
   pbcImagesX: number;
   pbcImagesY: number;
   pbcImagesZ: number;

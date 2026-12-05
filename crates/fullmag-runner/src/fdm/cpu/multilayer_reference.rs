@@ -359,6 +359,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
+        fem_mechanics_v21_telemetry: None,
         executed_physics_kinds: Vec::new(),
         executed_physics_module_ids: Vec::new(),
         execution_engine: "cpu_reference_multilayer".to_string(),
@@ -510,6 +511,20 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             .map_err(|e| RunError {
                 message: format!("initializing multilayer FDM CPU elastodynamics engine: {e}"),
             })?;
+        let mut mat_gamma0 = Vec::with_capacity(elasto_plan.materials_voigt_lab.len());
+        let mut mat_alpha = Vec::with_capacity(elasto_plan.materials_voigt_lab.len());
+        for row in &elasto_plan.materials_voigt_lab {
+            let matched = plan.layers.iter().find(|layer| {
+                layer.object_id == row.object_id || layer.magnet_name == row.geometry_name
+            });
+            mat_gamma0.push(if row.is_ferromagnet {
+                plan.gyromagnetic_ratio
+            } else {
+                0.0
+            });
+            mat_alpha.push(matched.map_or(0.0, |layer| layer.material.damping));
+        }
+        engine.set_barnett_material_params(&mat_gamma0, &mat_alpha);
         let mut mech_state = engine.initial_state();
         let mapping =
             MultilayerMagneticMapping::from_multilayer_plan(plan, &engine.grid).map_err(|e| {
@@ -3714,11 +3729,86 @@ fn step_multilayer(
                 Some(&layer_h_mel),
                 None,
             )?;
+            let pure_damping = contexts
+                .first()
+                .is_some_and(|ctx| !ctx.problem.dynamics.precession_enabled);
+            if eng_in.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                && !pure_damping
+                && eng_in.has_any_barnett()
+            {
+                let omega_mech = eng_in.compute_cell_omega_lat(mst_in);
+                let mut omega_layers: Vec<Vec<[f64; 3]>> = map
+                    .layer_cells
+                    .iter()
+                    .map(|&[nx, ny, nz]| vec![[0.0; 3]; nx * ny * nz])
+                    .collect();
+                for (c_mech, overlaps) in map.table.cell_overlaps.iter().enumerate() {
+                    let mid = eng_in.grid.material_id_mask[c_mech];
+                    if mid == 0 {
+                        continue;
+                    }
+                    let mat = &eng_in.grid.materials[mid as usize - 1];
+                    if !mat.is_ferromagnet || !mat.include_barnett_gyromagnetic {
+                        continue;
+                    }
+                    let w_c = omega_mech[c_mech];
+                    for ov in overlaps {
+                        let weight = ov.overlap_vol / map.table.layer_native_volumes[ov.layer];
+                        let dst = &mut omega_layers[ov.layer][ov.native_idx];
+                        dst[0] += weight * w_c[0];
+                        dst[1] += weight * w_c[1];
+                        dst[2] += weight * w_c[2];
+                    }
+                }
+                for (l, ctx) in contexts.iter().enumerate() {
+                    for i in 0..constrained[l].len() {
+                        let active = ctx
+                            .problem
+                            .active_mask
+                            .as_ref()
+                            .is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
+                        if !active {
+                            continue;
+                        }
+                        let alpha = ctx.problem.alpha_at(i);
+                        if alpha > 0.0 {
+                            let tau = FdmCpuElastodynamicsEngine::eval_barnett_torque(
+                                constrained[l][i],
+                                omega_layers[l][i],
+                                alpha,
+                            );
+                            rhs[l][i][0] += tau[0];
+                            rhs[l][i][1] += tau[1];
+                            rhs[l][i][2] += tau[2];
+                        }
+                    }
+                }
+            }
             if let Some(frozen) = frozen_spins {
                 zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)?;
             }
             Ok(rhs)
         };
+
+        let push_ml_dm_dt_to_mech =
+            |eng_in: &FdmCpuElastodynamicsEngine, k_layers: &[Vec<[f64; 3]>]| -> Vec<[f64; 3]> {
+                let mut dm_dt_mech = vec![[0.0; 3]; eng_in.grid.cell_count()];
+                for (c_mech, overlaps) in map.table.cell_overlaps.iter().enumerate() {
+                    let mut vol_sum = 0.0_f64;
+                    let mut acc = [0.0_f64; 3];
+                    for ov in overlaps {
+                        vol_sum += ov.overlap_vol;
+                        let v = k_layers[ov.layer][ov.native_idx];
+                        acc[0] += ov.overlap_vol * v[0];
+                        acc[1] += ov.overlap_vol * v[1];
+                        acc[2] += ov.overlap_vol * v[2];
+                    }
+                    if vol_sum > 0.0 {
+                        dm_dt_mech[c_mech] = [acc[0] / vol_sum, acc[1] / vol_sum, acc[2] / vol_sum];
+                    }
+                }
+                dm_dt_mech
+            };
 
         let mut corrected: Vec<Vec<[f64; 3]>> = match integrator {
             IntegratorChoice::Heun => {
@@ -3730,10 +3820,19 @@ fn step_multilayer(
                 let mech_pre = mst.clone();
                 let refs0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
                 let refs_p: Vec<&[[f64; 3]]> = m_pred.iter().map(|v| v.as_slice()).collect();
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k1);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 eng.advance_stage_subcycled_multilayer(mst, map, t_now, dt, &refs0, &refs_p)
                     .map_err(|e| RunError {
                         message: format!("multilayer Heun stage mechanics failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, None);
+                }
                 let k2 = eval_ml_rhs(eng, mst, &m_pred, t_now + dt)?;
                 let mut m_next = combine_abm3_normalized(&m0, &[(&k1, 0.5), (&k2, 0.5)], dt)?;
                 if let Some(frozen) = frozen_spins {
@@ -3759,6 +3858,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer Heun Hermite corrector failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k2);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 m_next
             }
             IntegratorChoice::Rk4 => {
@@ -3772,6 +3876,15 @@ fn step_multilayer(
                 {
                     let r0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
                     let r2: Vec<&[[f64; 3]]> = m2.iter().map(|v| v.as_slice()).collect();
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k1);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     eng.advance_stage_subcycled_multilayer(
                         &mut mech_work,
                         map,
@@ -3783,6 +3896,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 stage 2 mechanics failed: {e}"),
                     })?;
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                 }
                 let k2 = eval_ml_rhs(eng, &mut mech_work, &m2, t_now + 0.5 * dt)?;
                 let mut m3 = combine_abm3_normalized(&m0, &[(&k2, 0.5)], dt)?;
@@ -3797,6 +3915,15 @@ fn step_multilayer(
                 {
                     let r3: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
                     let r4: Vec<&[[f64; 3]]> = m4.iter().map(|v| v.as_slice()).collect();
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k3);
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(
+                            &mut mech_work,
+                            Some(&dm_dt_mech),
+                        );
+                    }
                     eng.advance_stage_subcycled_multilayer(
                         &mut mech_work,
                         map,
@@ -3808,6 +3935,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 stage 4 mechanics failed: {e}"),
                     })?;
+                    if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+                        && eng.has_any_barnett()
+                    {
+                        FdmCpuElastodynamicsEngine::set_dm_dt_mech(&mut mech_work, None);
+                    }
                 }
                 let k4 = eval_ml_rhs(eng, &mut mech_work, &m4, t_now + dt)?;
                 let mut m_next = combine_abm3_normalized(
@@ -3843,6 +3975,11 @@ fn step_multilayer(
                     .map_err(|e| RunError {
                         message: format!("multilayer RK4 Hermite corrector failed: {e}"),
                     })?;
+                if eng.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic && eng.has_any_barnett()
+                {
+                    let dm_dt_mech = push_ml_dm_dt_to_mech(eng, &k4);
+                    FdmCpuElastodynamicsEngine::set_dm_dt_mech(mst, Some(&dm_dt_mech));
+                }
                 m_next
             }
             IntegratorChoice::Rk23 | IntegratorChoice::Rk45 => {

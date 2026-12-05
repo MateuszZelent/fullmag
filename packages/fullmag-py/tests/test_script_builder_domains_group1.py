@@ -473,6 +473,7 @@ class DomainGroup1EmitterTests(unittest.TestCase):
                         "id": "mag_1",
                         "name": "permalloy",
                         "role": "magnet",
+                        "region_name": "core",
                         "geometry": {
                             "geometry_kind": "Box",
                             "geometry_params": {"size": [100e-9, 50e-9, 10e-9]},
@@ -564,6 +565,7 @@ class DomainGroup1EmitterTests(unittest.TestCase):
         self.assertIn('substrate = study.geometry_object(', fragment)
         self.assertIn('type="nonmagnetic"', fragment)
         self.assertNotIn("auxiliary_geometry", fragment)
+        self.assertIn('permalloy.region_name = "core"', fragment)
         self.assertIn("permalloy.Ms = 800000.0", fragment)
         self.assertIn("permalloy.Aex = 1.3e-11", fragment)
         self.assertIn("permalloy.alpha = 0.01", fragment)

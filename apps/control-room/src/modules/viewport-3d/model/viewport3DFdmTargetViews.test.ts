@@ -14,6 +14,7 @@ import {
   memoizeViewport3DFdmTargetRenderView,
   memoizeViewport3DFdmTargetSurfaceColors,
   memoizeViewport3DFdmSurfaceColors,
+  partitionRenderedFdmTargetViews,
   resolveFdmConductorRegionIds,
   type Viewport3DFdmTargetRenderView,
 } from "./viewport3DFdmTargetViews";
@@ -629,5 +630,73 @@ describe("buildViewport3DFdmTargetViews", () => {
       expect(result.views[0]?.instanceOrdinals.length).toBe(totalCells);
       expect(result.views[0]?.surfaceInstanceOrdinals.length).toBeGreaterThan(0);
     }
+  });
+
+  it("partitions rendered FDM object and region views so no bilayer cell is drawn twice", () => {
+    const source = model([1, 1, 2, 2]);
+    const built = buildViewport3DFdmTargetViews({
+      membership: membership({
+        object_ids: ["bilayer"],
+        region_legend: [
+          { numeric_id: 1, object_id: "bilayer", priority: 0, region_id: "bottom" },
+          { numeric_id: 2, object_id: "bilayer", priority: 1, region_id: "top" },
+        ],
+      }),
+      model: source,
+      realizedRegionIds: Uint32Array.from([1, 1, 2, 2]),
+    });
+    expect(built.status).toBe("ready");
+    const makeRenderView = (
+      view: (typeof built.views)[number],
+      settingsOverride: Partial<typeof DEFAULT_OBJECT_VISUALIZATION> = {},
+      colorFill = 0.5,
+    ): Viewport3DFdmTargetRenderView => ({
+      ...view,
+      fieldBuffer: null,
+      fieldVector: null,
+      settings: { ...DEFAULT_OBJECT_VISUALIZATION, ...settingsOverride },
+      surfaceColors: {
+        colors: new Float32Array(view.instanceOrdinals.length * 3).fill(colorFill),
+        colorMode: "orientation",
+        colorPalette: "hsl",
+        quantityId: "m",
+        range: { max: 1, min: -1 },
+      },
+      vectorBuildReference: null,
+      vectorColors: null,
+      vectorGlyphColors: null,
+      vectorSegments: null,
+    });
+
+    // Case 1: Regions share identical settings with owner -> render only owner (0 overlap)
+    const uniformViews = built.views.map((view) => makeRenderView(view));
+    const uniformRendered = partitionRenderedFdmTargetViews(uniformViews);
+    expect(uniformRendered.map((v) => v.target.id)).toEqual(["object:bilayer"]);
+    expect(Array.from(uniformRendered[0]!.instanceOrdinals)).toEqual([0, 1, 2, 3]);
+
+    // Case 2: Top region overrides opacity -> subtract top cells from owner, draw owner (0,1) + top (2,3)
+    const splitViews = built.views.map((view) =>
+      view.target.id === "region:bilayer:top"
+        ? makeRenderView(view, { surfaceOpacityPercent: 45 }, 0.9)
+        : makeRenderView(view, {}, 0.2),
+    );
+    const splitRendered = partitionRenderedFdmTargetViews(splitViews);
+    expect(splitRendered.map((v) => v.target.id)).toEqual([
+      "object:bilayer",
+      "region:bilayer:top",
+    ]);
+    expect(Array.from(splitRendered[0]!.instanceOrdinals)).toEqual([0, 1]);
+    expect(splitRendered[0]!.surfaceColors?.colors.length).toBe(2 * 3);
+    expect(Array.from(splitRendered[1]!.instanceOrdinals)).toEqual([2, 3]);
+
+    // Case 3: Top region hidden -> owner draws only bottom cells (0,1), top omitted
+    const hiddenTopViews = built.views.map((view) =>
+      view.target.id === "region:bilayer:top"
+        ? makeRenderView(view, { visible: false })
+        : makeRenderView(view),
+    );
+    const hiddenTopRendered = partitionRenderedFdmTargetViews(hiddenTopViews);
+    expect(hiddenTopRendered.map((v) => v.target.id)).toEqual(["object:bilayer"]);
+    expect(Array.from(hiddenTopRendered[0]!.instanceOrdinals)).toEqual([0, 1]);
   });
 });

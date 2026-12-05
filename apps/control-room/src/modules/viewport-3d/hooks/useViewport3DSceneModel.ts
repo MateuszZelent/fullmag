@@ -465,6 +465,7 @@ import {
   isViewport3DTopologyCurrent,
   isViewport3DTopologyRenderable,
   resolveViewport3DTopologyFreshnessLabel,
+  resolveTopologyManifestRefreshKey,
   resolveUnknownTopologyProvenanceRefreshKey,
   resolveViewport3DTopologyFreshness,
   type Viewport3DTopologyFreshness,
@@ -3750,7 +3751,7 @@ export function useViewport3DSceneModel({
   );
   const sharedDomainTopologyFingerprint =
     sharedDomainManifest.data?.topology_fingerprint ?? null;
-  const unknownTopologyProvenanceRefreshRef = useRef<string | null>(null);
+  const topologyManifestRefreshRef = useRef<string | null>(null);
   const topology = useViewport3DDomainTopology(
     liveViewportResourcesEnabled && femLaneActive,
   );
@@ -4161,22 +4162,30 @@ export function useViewport3DSceneModel({
       ),
     [domainMeta.data, scene.data, sharedDomainManifest.data, topology.data],
   );
+  const topologyManifestRefreshKey = resolveTopologyManifestRefreshKey(
+    sharedDomainManifest.data,
+    { domainMeta: domainMeta.data, topology: topology.data },
+  );
   useEffect(() => {
     if (!femLaneActive) return;
-    const refreshKey = resolveUnknownTopologyProvenanceRefreshKey(
+    const refreshKey = topologyManifestRefreshKey ?? resolveUnknownTopologyProvenanceRefreshKey(
       scene.data,
       sharedDomainManifest.data,
     );
-    if (
-      !refreshKey ||
-      unknownTopologyProvenanceRefreshRef.current === refreshKey
-    ) {
+    if (!refreshKey) {
+      topologyManifestRefreshRef.current = null;
       return;
     }
+    const scopedRefreshKey = JSON.stringify([sessionRequestScopeKey(sessionIdentity), refreshKey]);
+    if (topologyManifestRefreshRef.current === scopedRefreshKey) return;
 
-    unknownTopologyProvenanceRefreshRef.current = refreshKey;
+    topologyManifestRefreshRef.current = scopedRefreshKey;
     sharedDomainManifest.refetch();
-  }, [femLaneActive, scene.data, sharedDomainManifest]);
+    if (topologyManifestRefreshKey) {
+      topology.refetch();
+      domainMeta.refetch();
+    }
+  }, [domainMeta, femLaneActive, scene.data, sessionIdentity, sharedDomainManifest, topology, topologyManifestRefreshKey]);
   const domainRenderLane = resolveViewport3DDomainRenderLane({
     discretization: viewportDataDiscretization,
     femDomain,
@@ -4924,10 +4933,17 @@ export function useViewport3DSceneModel({
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
+      const trimActiveForFdm =
+        commandState.widgets.trim.mode !== "off" ||
+        commandState.widgets.dynamicCameraPeel.enabled;
+      const effectiveSettings =
+        trimActiveForFdm && settings.geometryScope === "surface"
+          ? { ...settings, geometryScope: "full" as const }
+          : settings;
       const objectMatches = preparedObjectId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId);
       settingsById.set(definition.target.id,
-        objectMatches && !preparedRegionId ? showPreparedMagnetizationOnTarget(settings) : settings);
+        objectMatches && !preparedRegionId ? showPreparedMagnetizationOnTarget(effectiveSettings) : effectiveSettings);
     }
     for (const definition of fdmTargetDefinitionsResult.definitions) {
       if (definition.target.kind !== "region") continue;
@@ -4941,13 +4957,22 @@ export function useViewport3DSceneModel({
         visualizationState: renderingState,
       }).effectiveSettings;
       const settings = resolveFdmViewportVisualizationSettings(resolved, true);
+      const trimActiveForFdm =
+        commandState.widgets.trim.mode !== "off" ||
+        commandState.widgets.dynamicCameraPeel.enabled;
+      const effectiveSettings =
+        trimActiveForFdm && settings.geometryScope === "surface"
+          ? { ...settings, geometryScope: "full" as const }
+          : settings;
       const regionMatches = preparedObjectId && preparedRegionId &&
         definition.target.id === visualizationTargetIdForSceneObject(preparedObjectId, preparedRegionId);
       settingsById.set(definition.target.id,
-        regionMatches ? showPreparedMagnetizationOnTarget(settings) : settings);
+        regionMatches ? showPreparedMagnetizationOnTarget(effectiveSettings) : effectiveSettings);
     }
     return settingsById;
   }, [
+    commandState.widgets.dynamicCameraPeel.enabled,
+    commandState.widgets.trim.mode,
     preparedObjectId,
     preparedRegionId,
     fdmConductorTargets,
@@ -5356,7 +5381,13 @@ export function useViewport3DSceneModel({
     magneticPartFieldQueries,
     liveViewportResourcesEnabled &&
       preparedPreviewAvailable && femLaneActive && magneticPartFieldQueries.size > 0,
-    { pauseLoad: waitingForAuthoredFieldCatalog, preparedSource, selectedTargetId: selectedVisualizationTargetId, tracker },
+    {
+      liveGenerationId: fieldCompatibleTopologyRenderModel?.meshGenerationId,
+      pauseLoad: waitingForAuthoredFieldCatalog,
+      preparedSource,
+      selectedTargetId: selectedVisualizationTargetId,
+      tracker,
+    },
   );
   const targetQuantityFieldVectors = useViewport3DQuantityFieldVectors(
     targetQuantityFieldRequests,
@@ -6005,22 +6036,35 @@ export function useViewport3DSceneModel({
     hysteresisReplayMeshCompatibility,
     primaryFieldQuantityId,
   ]);
+  const scopedFdmFieldResource = fdmObjectFieldsActive && targetQuantityFieldRequests.size > 0
+    ? targetQuantityFieldVectors
+    : null;
+  const reportedFieldResource = scopedFdmFieldResource ?? fieldVector;
+  const hasFieldRefreshDemand = scopedFdmFieldResource !== null || fieldVectorEnabled;
   const fieldRefresh = useMemo<Viewport3DFieldRefreshState>(
     () => ({
-      enabled: !pinnedObservationActive && !preparedSource && computeRunning && fieldVectorEnabled,
-      payloadRevision: fieldVector.payloadRevision ?? null,
+      enabled:
+        !pinnedObservationActive &&
+        (Boolean(femLaneActive && topologyManifestRefreshKey) ||
+          (hasFieldRefreshDemand && (
+            reportedFieldResource.status === "loading" || reportedFieldResource.status === "stale" ||
+            (!preparedSource && computeRunning)
+          ))),
+      payloadRevision: reportedFieldResource.payloadRevision ?? null,
       quantityId: primaryFieldQuantityId,
       resourceKey: fieldVectorResourceKey,
-      revision: fieldVector.revision,
-      requestedRevision: fieldVector.revision,
-      status: fieldVector.status,
+      revision: reportedFieldResource.revision,
+      requestedRevision: reportedFieldResource.revision,
+      status: femLaneActive && topologyManifestRefreshKey ? "loading" : reportedFieldResource.status,
     }),
     [
       computeRunning,
-      fieldVector.revision,
-      fieldVector.payloadRevision,
-      fieldVector.status,
-      fieldVectorEnabled,
+      femLaneActive,
+      topologyManifestRefreshKey,
+      reportedFieldResource.revision,
+      reportedFieldResource.payloadRevision,
+      reportedFieldResource.status,
+      hasFieldRefreshDemand,
       fieldVectorResourceKey,
       pinnedObservationActive,
       preparedSource,
@@ -8216,10 +8260,6 @@ export function useViewport3DSceneModel({
         view.fieldBuffer !== null &&
         (view.surfaceColors !== null || view.vectorSegments !== null),
     )?.fieldBuffer ?? fdmAirboxFieldBuffer;
-  const scopedFdmFieldResource = fdmObjectFieldsActive && targetQuantityFieldRequests.size > 0
-    ? targetQuantityFieldVectors
-    : null;
-  const reportedFieldResource = scopedFdmFieldResource ?? fieldVector;
   const reportedFieldDisplayedRevision = scopedFdmFieldResource
     ? adoptedFdmFieldBuffer?.fieldRevision ?? null
     : fieldVectorDisplayedRevision;

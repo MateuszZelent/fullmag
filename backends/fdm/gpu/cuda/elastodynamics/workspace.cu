@@ -256,6 +256,127 @@ void build_plane_stress_condensation(DeviceElasticMaterial &mat) {
     }
 }
 
+/* Exact Section 3.1 volumetric-deviatoric split (matches staggered_grid.rs::compute_volumetric_deviatoric_split). */
+bool invert_6x6_host(const double a_in[6][6], double inv_out[6][6]) {
+    double a[6][12]{};
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) {
+            a[i][j] = a_in[i][j];
+            a[i][6 + j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 6; ++col) {
+        int piv = col;
+        double best = std::abs(a[col][col]);
+        for (int r = col + 1; r < 6; ++r) {
+            const double v = std::abs(a[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (!(best > 1.0e-30) || !std::isfinite(best)) return false;
+        if (piv != col) {
+            for (int k = 0; k < 12; ++k) std::swap(a[col][k], a[piv][k]);
+        }
+        const double inv_p = 1.0 / a[col][col];
+        for (int k = col; k < 12; ++k) a[col][k] *= inv_p;
+        for (int r = 0; r < 6; ++r) {
+            if (r == col) continue;
+            const double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int k = col; k < 12; ++k) a[r][k] -= f * a[col][k];
+        }
+    }
+    for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+            inv_out[i][j] = a[i][6 + j];
+    return true;
+}
+
+double min_eigenvalue_sym_6x6_host(const double m_in[6][6]) {
+    double a[6][6];
+    for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+            a[i][j] = 0.5 * (m_in[i][j] + m_in[j][i]);
+    for (int sweep = 0; sweep < 32; ++sweep) {
+        double max_off = 0.0;
+        for (int p = 0; p < 6; ++p) {
+            for (int q = p + 1; q < 6; ++q) {
+                const double apq = a[p][q];
+                const double abs_apq = std::abs(apq);
+                if (abs_apq > max_off) max_off = abs_apq;
+                if (abs_apq <= 1.0e-30) continue;
+                const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                const double t = (tau >= 0.0)
+                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                const double app = a[p][p] - t * apq;
+                const double aqq = a[q][q] + t * apq;
+                a[p][p] = app;
+                a[q][q] = aqq;
+                a[p][q] = a[q][p] = 0.0;
+                for (int r = 0; r < 6; ++r) {
+                    if (r == p || r == q) continue;
+                    const double arp = a[r][p];
+                    const double arq = a[r][q];
+                    a[r][p] = a[p][r] = c * arp - s * arq;
+                    a[r][q] = a[q][r] = s * arp + c * arq;
+                }
+            }
+        }
+        if (max_off <= 1.0e-15 * std::max(1.0, std::abs(a[0][0]))) break;
+    }
+    double min_ev = a[0][0];
+    for (int i = 1; i < 6; ++i) min_ev = std::min(min_ev, a[i][i]);
+    return min_ev;
+}
+
+void compute_volumetric_deviatoric_split_host(DeviceElasticMaterial &mat) {
+    const auto &c = mat.c_voigt;
+    const double mu_eff = std::max(
+        ((c[0][0] + c[1][1] + c[2][2]) - (c[0][1] + c[0][2] + c[1][2])) / 15.0 +
+        (c[3][3] + c[4][4] + c[5][5]) / 5.0,
+        1.0e-30);
+    double s_inv[6][6]{};
+    double kappa_reuss = 0.0;
+    if (invert_6x6_host(c, s_inv)) {
+        double sum_s = 0.0;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) sum_s += s_inv[i][j];
+        if (sum_s > 1.0e-30 && std::isfinite(sum_s)) {
+            kappa_reuss = 1.0 / sum_s;
+        }
+    }
+    if (!(kappa_reuss > 0.0)) {
+        kappa_reuss = std::max(
+            (c[0][0] + c[1][1] + c[2][2] + 2.0 * (c[0][1] + c[0][2] + c[1][2])) / 9.0,
+            1.0e-30);
+    }
+    const double lam_try = kappa_reuss - (2.0 / 3.0) * mu_eff;
+    double lam_split = std::max(0.5 * kappa_reuss, 1.0e-30);
+    if (lam_try > 0.0) {
+        double c_try[6][6];
+        for (int i = 0; i < 6; ++i) {
+            for (int j = 0; j < 6; ++j) {
+                c_try[i][j] = c[i][j] - ((i < 3 && j < 3) ? lam_try : 0.0);
+            }
+        }
+        if (min_eigenvalue_sym_6x6_host(c_try) >= 0.05 * mu_eff) {
+            lam_split = lam_try;
+        }
+    }
+    mat.mu_eff = mu_eff;
+    mat.lambda_split = lam_split;
+    mat.gamma_al = std::min(20.0 * mu_eff, lam_split);
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) {
+            const double tr_ij = (i < 3 && j < 3) ? 1.0 : 0.0;
+            mat.c_red[i][j] = c[i][j] - lam_split * tr_ij;
+            mat.c_al[i][j] = mat.c_red[i][j] + mat.gamma_al * tr_ij;
+        }
+    }
+}
+
 /* ── Host Virieux Topology Builder (1-to-1 with Task 7 StaggeredVirieuxGrid::build) ── */
 struct BcSpec {
     uint32_t kind;
@@ -877,6 +998,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     const double *__restrict__ cell_drive_stress,
     const double *__restrict__ static_cell_stress,
     bool plane_stress_2d,
+    const double *__restrict__ cell_pressure,
     double *__restrict__ cell_eps_voigt,
     double *__restrict__ cell_sigma_voigt,
     double *__restrict__ cell_sigma_rot,
@@ -1000,17 +1122,39 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
 
     const double omega[3] = {om_yz_avg, om_xz_avg, om_xy_avg};
     const auto magnetic = evaluate_magnetic_cell(mat, quadrature, c, m_mech, e_v, omega, cell_h_mel_mech);
-    const auto &sig_mel = magnetic.stress;
-    for (int j = 0; j < 3; ++j) cell_sigma_rot[3*c + j] = magnetic.rotation_stress[j];
+    double sig_mel[6];
+    for (int j = 0; j < 6; ++j) sig_mel[j] = magnetic.stress[j];
+    double sig_rot_total[3] = {
+        magnetic.rotation_stress[0],
+        magnetic.rotation_stress[1],
+        magnetic.rotation_stress[2],
+    };
+    double eden_mel = magnetic.energy;
+    if (mat.include_shape_rotation) {
+        double e_shape = 0.0, sig_shape_sym[6]{}, sig_shape_rot[3]{};
+        eval_shape_rotation_cell_device(
+            mat, quadrature, c, m_mech, e_v, omega, false,
+            e_shape, sig_shape_sym, sig_shape_rot, cell_h_mel_mech);
+        eden_mel += e_shape;
+        for (int j = 0; j < 6; ++j) sig_mel[j] += sig_shape_sym[j];
+        for (int j = 0; j < 3; ++j) sig_rot_total[j] += sig_shape_rot[j];
+    }
+    for (int j = 0; j < 3; ++j) cell_sigma_rot[3*c + j] = sig_rot_total[j];
 
-    /* Full symmetric Cauchy stress sigma = C_h * e + sigma_mel + static_stress */
+    /* Full symmetric Cauchy stress sigma = C_h * e + sigma_mel + static_stress
+     * (or oscillation-free C_red * e - p_c * m_tr + ... when mixed u-p pressure is active). */
     const double th = theta_cell[c];
+    const bool use_p = (!plane_stress_2d && cell_pressure != nullptr);
+    const double p_c = use_p ? cell_pressure[c] : 0.0;
     for (int i = 0; i < 6; ++i) {
         double s = sig_mel[i] + (static_cell_stress ? static_cell_stress[6u*c+i] : 0.0)
                                   + (cell_drive_stress ? cell_drive_stress[6u*c+i] : 0.0);
+        if (use_p && i < 3) s -= p_c;
         for (int j = 0; j < 6; ++j) {
             const bool is_ortho = (i < 3 && j < 3) || (i >= 3 && i == j);
-            const double cij = is_ortho ? mat.c_voigt[i][j] : (th * mat.delta_c_anis[i][j]);
+            const double cij = is_ortho
+                ? ((use_p && i < 3 && j < 3) ? mat.c_red[i][j] : mat.c_voigt[i][j])
+                : (th * mat.delta_c_anis[i][j]);
             s += cij * e_v[j];
         }
         cell_sigma_voigt[6u * c + i] = s + snapshot_viscous_stress(mat, plane_stress_2d, i, th,
@@ -1018,7 +1162,8 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     }
 
     /* Exact discrete elastic energy density matching discrete stiffness K_h:
-     *   0.5 * e_norm^T C_nn e_norm + edge_shear_energy + 0.5 * theta_c * e^T DeltaC_anis e */
+     *   0.5 * e_norm^T C_nn e_norm + edge_shear_energy + 0.5 * theta_c * e^T DeltaC_anis e
+     *   (or 0.5 * e_norm^T C_red_nn e_norm + 0.5 * p_c^2 / lambda_split + ... in mixed u-p). */
     double e_el_norm = 0.0;
     if (plane_stress_2d) {
         const double ea[3] = {e_v[0], e_v[1], e_v[5]};
@@ -1036,6 +1181,20 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j) recovered += pb[i]*mat.ps2d_c_oo_inv[i][j]*pb[j];
         e_el_norm = 0.5*(planar + recovered) + e_el_edge_share;
+    } else if (use_p) {
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                e_el_norm += 0.5 * e_v[i] * mat.c_red[i][j] * e_v[j];
+        if (mat.lambda_split > 0.0) {
+            e_el_norm += 0.5 * (p_c * p_c) / mat.lambda_split;
+        }
+        double e_anis = 0.0;
+        if (mat.has_aniso_coupling) {
+            for (int i = 0; i < 6; ++i)
+                for (int j = 0; j < 6; ++j)
+                    e_anis += 0.5 * th * e_v[i] * mat.delta_c_anis[i][j] * e_v[j];
+        }
+        e_el_norm += e_el_edge_share + e_anis;
     } else {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j)
@@ -1058,7 +1217,6 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     const double vzp = plane_stress_2d ? 0.0 : vz[dims.idx_fz_xyz(ix, iy, izp)];
     const double eden_kin = 0.25 * mat.rho * (vxm*vxm + vxp*vxp + vym*vym + vyp*vyp + vzm*vzm + vzp*vzp);
 
-    const double eden_mel = magnetic.energy;
     cell_eden_el[c] = e_el_norm;
     cell_eden_mel[c] = eden_mel;
     cell_eden_kin[c] = eden_kin;
@@ -1635,6 +1793,16 @@ bool elasto_bind_workspace(
         for (int r = 0; r < 6; ++r) c_diag_max = std::max(c_diag_max, mat.c_voigt[r][r]);
         mat.v_max = std::sqrt(std::max(c_diag_max, 0.0) / std::max(mat.rho, 1.0e-30));
 
+        /* v2.1 defaults (updated via elasto_set_v21_physics_c when v2.1 physics are enabled) */
+        mat.shape_normal[0] = 0.0;
+        mat.shape_normal[1] = 0.0;
+        mat.shape_normal[2] = 1.0;
+        mat.gamma0_m_a_s = ctx.gamma;
+        mat.alpha_llg = ctx.alpha;
+        mat.include_barnett = 0u;
+        mat.include_shape_rotation = 0u;
+        compute_volumetric_deviatoric_split_host(mat);
+
         if (ws->plane_stress_2d) build_plane_stress_condensation(mat);
         ws->h_materials[mid] = mat;
     }
@@ -1962,6 +2130,210 @@ bool elasto_bind_workspace(
     return true;
 }
 
+bool elasto_set_v21_physics_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) {
+        ctx.last_error = "elastodynamics_v21: elastodynamics workspace is not bound";
+        return false;
+    }
+    if (desc.abi_version != FULLMAG_FDM_ELASTODYNAMICS_V21_PHYSICS_ABI_V1 ||
+        desc.struct_size != sizeof(fullmag_fdm_elastodynamics_v21_physics_desc_v1)) {
+        ctx.last_error = "elastodynamics_v21: ABI version or struct_size mismatch";
+        return false;
+    }
+    if (desc.material_count != ws->material_count) {
+        ctx.last_error = "elastodynamics_v21: material_count mismatch with bound elastodynamics workspace";
+        return false;
+    }
+    if (desc.use_mixed_up_incompressible > 1u) {
+        ctx.last_error = "elastodynamics_v21: use_mixed_up_incompressible must be 0 or 1";
+        return false;
+    }
+    if (ctx.step_count != 0 || ctx.gpu_workspace_observed_step_count != 0) {
+        ctx.last_error = "elastodynamics_v21: must be configured during setup before step 1";
+        return false;
+    }
+
+    const bool prev_mixed_up = ws->use_mixed_up_incompressible;
+    const bool new_mixed_up = (desc.use_mixed_up_incompressible != 0u) && !ws->plane_stress_2d;
+
+    bool any_barnett = false;
+    bool any_shape = false;
+    std::vector<DeviceElasticMaterial> updated_mats = ws->h_materials;
+    for (uint32_t i = 0; i < desc.material_count; ++i) {
+        const uint32_t mid = i + 1u;
+        auto &mat = updated_mats[mid];
+        const uint8_t inc_b =
+            (desc.mat_include_barnett_gyromagnetic != nullptr && desc.mat_include_barnett_gyromagnetic[i] != 0u)
+                ? 1u : 0u;
+        const uint8_t inc_s =
+            (desc.mat_include_shape_rotation != nullptr && desc.mat_include_shape_rotation[i] != 0u)
+                ? 1u : 0u;
+
+        double nx = 0.0, ny = 0.0, nz = 1.0;
+        if (desc.mat_shape_normal_xyz != nullptr) {
+            nx = desc.mat_shape_normal_xyz[3u * i + 0u];
+            ny = desc.mat_shape_normal_xyz[3u * i + 1u];
+            nz = desc.mat_shape_normal_xyz[3u * i + 2u];
+            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
+                ctx.last_error = "elastodynamics_v21: non-finite shape_normal_xyz";
+                return false;
+            }
+            const double norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (norm > 1.0e-12) {
+                nx /= norm;
+                ny /= norm;
+                nz /= norm;
+            } else if (inc_s != 0u) {
+                ctx.last_error = "elastodynamics_v21: shape_normal_xyz must be non-zero when include_shape_rotation=1";
+                return false;
+            } else {
+                nx = 0.0; ny = 0.0; nz = 1.0;
+            }
+        }
+
+        double gamma0 = (desc.mat_gamma0_m_a_s != nullptr) ? desc.mat_gamma0_m_a_s[i] : ctx.gamma;
+        double alpha_llg = (desc.mat_alpha_llg != nullptr) ? desc.mat_alpha_llg[i] : ctx.alpha;
+        if (!std::isfinite(gamma0) || gamma0 < 0.0 || !std::isfinite(alpha_llg) || alpha_llg < 0.0) {
+            ctx.last_error = "elastodynamics_v21: gamma0_m_a_s and alpha_llg must be finite and non-negative";
+            return false;
+        }
+        if (inc_b != 0u && mat.ms > 0.0 && !(gamma0 > 0.0)) {
+            ctx.last_error = "elastodynamics_v21: positive gamma0_m_a_s required when include_barnett_gyromagnetic=1";
+            return false;
+        }
+
+        if ((inc_b != 0u || inc_s != 0u) && mat.ms > 0.0) {
+            mat.is_magnetic |= 1u;
+        }
+        mat.include_barnett = inc_b;
+        mat.include_shape_rotation = inc_s;
+        mat.shape_normal[0] = nx;
+        mat.shape_normal[1] = ny;
+        mat.shape_normal[2] = nz;
+        mat.gamma0_m_a_s = gamma0;
+        mat.alpha_llg = alpha_llg;
+        compute_volumetric_deviatoric_split_host(mat);
+
+        if (inc_b != 0u) any_barnett = true;
+        if (inc_s != 0u) any_shape = true;
+    }
+
+    if (any_barnett && ctx.precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ctx.last_error =
+            "fdm_gpu_barnett_fp32_unsupported: Barnett gyromagnetic coupling requires FP64 precision on fdm_gpu_cuda";
+        return false;
+    }
+
+    /* Temporarily reopen setup allocation gate so all v2.1 buffers count strictly as setup allocations
+     * (step_device_allocation_count == 0). */
+    const bool prev_setup_complete = ctx.gpu_workspace_setup_complete;
+    ctx.gpu_workspace_setup_complete = false;
+    auto reseal = [&]() {
+        if (prev_setup_complete) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+
+    ws->h_materials = std::move(updated_mats);
+    ws->use_mixed_up_incompressible = new_mixed_up;
+    ws->has_any_barnett = any_barnett;
+    ws->has_any_shape_rotation = any_shape;
+    ws->cell_pressure_valid = false;
+    ws->cell_pressure_valid_pre = false;
+    ws->cell_pressure_valid_pred = false;
+    ws->has_dm_dt = false;
+    ws->has_dm_dt_end = false;
+
+    bool ok = ws_h2d(ctx, ws->d_materials, ws->h_materials.data(), ws->h_materials.size(), "elasto.v21.materials.h2d");
+    auto ensure_buf = [&](double *&ptr, uint64_t count, const char *label) -> bool {
+        if (ptr != nullptr || count == 0u) return true;
+        return ws_alloc(ctx, ptr, count, label);
+    };
+    if (ok) {
+        ok = ensure_buf(ws->d_cell_omega_lat, 3u * ws->n_cells, "elasto.v21.omega_lat") &&
+             ensure_buf(ws->d_cell_sigma_edh, 3u * ws->n_cells, "elasto.v21.sigma_edh") &&
+             ensure_buf(ws->d_cell_pressure, ws->n_cells, "elasto.v21.pressure") &&
+             ensure_buf(ws->d_cell_pressure_pre, ws->n_cells, "elasto.v21.pressure_pre") &&
+             ensure_buf(ws->d_cell_pressure_pred, ws->n_cells, "elasto.v21.pressure_pred") &&
+             ensure_buf(ws->d_cell_dm_dt, 3u * ws->magnetic_sample_count, "elasto.v21.dm_dt") &&
+             ensure_buf(ws->d_cell_dm_dt_end, 3u * ws->magnetic_sample_count, "elasto.v21.dm_dt_end") &&
+             ensure_buf(ws->d_edge_omega_dot[0], ws->n_edges[0], "elasto.v21.edge_omega_dot_yz") &&
+             ensure_buf(ws->d_edge_omega_dot[1], ws->n_edges[1], "elasto.v21.edge_omega_dot_xz") &&
+             ensure_buf(ws->d_edge_omega_dot[2], ws->n_edges[2], "elasto.v21.edge_omega_dot_xy");
+    }
+    if (ok && any_barnett && ctx.has_multilayer_plan_v2 && ws->magnetic_sample_count > 0u &&
+        ws->d_magnetic_offsets != nullptr) {
+        if (ws->d_barnett_sample_mech_cell == nullptr) {
+            ok = ws_alloc(ctx, ws->d_barnett_sample_mech_cell, ws->magnetic_sample_count,
+                          "elasto.v21.barnett_sample_mech_cell");
+        }
+        if (ok) {
+            std::vector<uint32_t> h_offsets(ws->n_cells + 1u, 0u);
+            ok = ws_d2h(ctx, h_offsets.data(), ws->d_magnetic_offsets, ws->n_cells + 1u,
+                        "elasto.v21.barnett_offsets.d2h");
+            if (ok) {
+                std::vector<uint32_t> h_sample_cell(ws->magnetic_sample_count, 0u);
+                for (uint64_t c = 0; c < ws->n_cells; ++c) {
+                    const uint32_t b = h_offsets[c];
+                    const uint32_t e = h_offsets[c + 1u];
+                    for (uint32_t k = b; k < e && k < ws->magnetic_sample_count; ++k) {
+                        h_sample_cell[k] = static_cast<uint32_t>(c);
+                    }
+                }
+                ok = ws_h2d(ctx, ws->d_barnett_sample_mech_cell, h_sample_cell.data(),
+                            ws->magnetic_sample_count, "elasto.v21.barnett_sample_mech_cell.h2d");
+            }
+        }
+    }
+
+    /* Rebuild RBM curvature workspace if shape-rotation activates rotational curvature on free components. */
+    if (ok && ws->has_any_shape_rotation && ws->rbm.has_any && ws->rbm.d_gram == nullptr) {
+        elasto_rbm_free(ctx);
+        ok = elasto_rbm_build(ctx);
+    }
+
+    /* Switch / re-initialize quasistatic direct cuDSS (mixed u-p CUDSS_MTYPE_SYMMETRIC) or HHT AL buffers. */
+    if (ok && ws->use_mixed_up_incompressible != prev_mixed_up) {
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (ws->use_mixed_up_incompressible) {
+                elasto_cudss_free(ctx);
+                elasto_gmg_free(ctx);
+                elasto_spectral_pcg_free(ctx);
+                bool resource_limited = false;
+                ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
+                ctx.elasto_solver_resolved = ws->solver_resolved;
+                ok = elasto_cudss_init(ctx, resource_limited);
+                if (!ok && ctx.last_error.empty()) {
+                    ctx.last_error = "elastodynamics_v21: mixed u-p cuDSS initialization failed";
+                }
+            } else if (ws->cudss.initialized) {
+                elasto_cudss_free(ctx);
+                bool resource_limited = false;
+                ok = elasto_cudss_init(ctx, resource_limited);
+            }
+        } else if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT && ws->hht.initialized) {
+            elasto_hht_free(ctx);
+            ok = elasto_hht_init(ctx);
+        }
+    }
+
+    /* Refresh t=0 H_mel / energies if shape rotation or Barnett changed initial magnetic coupling. */
+    if (ok && ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC && (ws->has_any_shape_rotation || ws->has_any_barnett)) {
+        const bool has_m = ctx.has_multilayer_plan_v2
+            ? !ctx.multilayer_layers.empty()
+            : (ctx.cell_count > 0u && ctx.m.x != nullptr);
+        ok = elasto_compute_h_mel_and_energies(ctx, ctx.current_time, has_m, nullptr);
+        if (ok) cudaDeviceSynchronize();
+    }
+
+    reseal();
+    return ok;
+}
+
 void elasto_free_workspace(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return;
@@ -2059,12 +2431,21 @@ void elasto_free_workspace(Context &ctx) {
     ws_free(ctx, ws->d_cell_eden_mel);
     ws_free(ctx, ws->d_cell_eden_kin);
     ws_free(ctx, ws->d_energy_reduce);
+    ws_free(ctx, ws->d_cell_omega_lat);
+    ws_free(ctx, ws->d_cell_sigma_edh);
+    ws_free(ctx, ws->d_cell_pressure);
+    ws_free(ctx, ws->d_cell_pressure_pre);
+    ws_free(ctx, ws->d_cell_pressure_pred);
+    ws_free(ctx, ws->d_cell_dm_dt);
+    ws_free(ctx, ws->d_cell_dm_dt_end);
+    ws_free(ctx, ws->d_barnett_sample_mech_cell);
 
     for (int fam = 0; fam < 3; ++fam) {
         ws_free(ctx, ws->d_edges[fam]);
         ws_free(ctx, ws->d_edge_eps[fam]);
         ws_free(ctx, ws->d_edge_eps_rate[fam]);
         ws_free(ctx, ws->d_edge_omega[fam]);
+        ws_free(ctx, ws->d_edge_omega_dot[fam]);
         ws_free(ctx, ws->d_edge_sigma_sym[fam]);
         ws_free(ctx, ws->d_edge_sigma_rot[fam]);
     }
@@ -2138,24 +2519,34 @@ __global__ void gather_layer_magnetic_samples(
     out[3*k+2] = mz[i];
 }
 
-bool elasto_push_multilayer_m_to_mech(Context &ctx, double *out, cudaStream_t stream)
+bool elasto_push_multilayer_field_to_mech(
+    Context &ctx,
+    DeviceVectorField DeviceMultilayerLayer::*field,
+    double *out,
+    cudaStream_t stream)
 {
     auto *ws = ctx.elasto_ws;
-    if (!ws || !ws->push_map.active || !ws->push_map.entry_count) return true;
+    if (!ws || !ws->push_map.active || !ws->push_map.entry_count || out == nullptr) return true;
     const uint64_t count = ws->push_map.entry_count;
     const uint32_t blocks = static_cast<uint32_t>((count + 255) / 256);
     for (uint32_t l = 0; l < ctx.multilayer_layers.size(); ++l) {
-        const auto &m = ctx.multilayer_layers[l].m;
+        const auto &vec = ctx.multilayer_layers[l].*field;
+        if (vec.x == nullptr || vec.y == nullptr || vec.z == nullptr) continue;
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE)
             gather_layer_magnetic_samples<<<blocks, 256, 0, stream>>>(ws->push_map.entries, count, l,
-                static_cast<const double *>(m.x), static_cast<const double *>(m.y), static_cast<const double *>(m.z), out);
+                static_cast<const double *>(vec.x), static_cast<const double *>(vec.y), static_cast<const double *>(vec.z), out);
         else
             gather_layer_magnetic_samples<<<blocks, 256, 0, stream>>>(ws->push_map.entries, count, l,
-                static_cast<const float *>(m.x), static_cast<const float *>(m.y), static_cast<const float *>(m.z), out);
+                static_cast<const float *>(vec.x), static_cast<const float *>(vec.y), static_cast<const float *>(vec.z), out);
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_cuda_error(ctx, "gather_layer_magnetic_samples", err); return false; }
     return true;
+}
+
+bool elasto_push_multilayer_m_to_mech(Context &ctx, double *out, cudaStream_t stream)
+{
+    return elasto_push_multilayer_field_to_mech(ctx, &DeviceMultilayerLayer::m, out, stream);
 }
 
 bool elasto_compute_h_mel_and_energies(
@@ -2182,10 +2573,24 @@ bool elasto_compute_h_mel_and_energies(
     /* Solve exact static boundary ghost shear closure matching Task 7 CPU mod.rs:1933
      * whenever non-viscous or at t=0 (bdf2_valid_steps == 0) so H_mel & E_el/E_mel are exact! */
     if (ws->n_ghost > 0u && (!ws->has_any_kv || ws->bdf2_valid_steps == 0u)) {
+        const double *sigma_edh_ptr = nullptr;
+        if (ws->has_any_barnett &&
+            ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
+            ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED_STRAIN &&
+            ws->d_cell_omega_lat != nullptr && ws->d_cell_sigma_edh != nullptr) {
+            if (!elasto_compute_cell_omega_lat_fp64(
+                    ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream) ||
+                !elasto_compute_cell_sigma_edh_fp64(
+                    ctx, ws->d_cell_m_mech, ws->has_dm_dt ? ws->d_cell_dm_dt : nullptr,
+                    ws->d_cell_omega_lat, ws->d_cell_sigma_edh, stream)) {
+                return false;
+            }
+            sigma_edh_ptr = ws->d_cell_sigma_edh;
+        }
         const bool saved_kv = ws->has_any_kv;
         ws->has_any_kv = false;
         const bool ok_ghost = elasto_solve_boundary_ghost_shear_fp64(
-            ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream);
+            ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream, kStiffFull, sigma_edh_ptr, nullptr);
         ws->has_any_kv = saved_kv;
         if (!ok_ghost) return false;
     }
@@ -2204,6 +2609,11 @@ bool elasto_compute_h_mel_and_energies(
 
     if (!elasto_snapshot_strain_rates(ctx, stream)) return false;
     cudaMemsetAsync(ws->d_energy_reduce, 0, 8u * sizeof(double), stream);
+    const double *cell_p_ptr =
+        (ws->use_mixed_up_incompressible && ws->cell_pressure_valid &&
+         !ws->plane_stress_2d && ws->d_cell_pressure != nullptr)
+            ? ws->d_cell_pressure
+            : nullptr;
     const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     compute_cell_h_mel_and_energies_kernel<<<cblocks, threads, 0, stream>>>(
         dims, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
@@ -2215,7 +2625,7 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_cell_m_mech, ws->magnetic_quadrature(),
         ws->d_cell_edot_voigt, ws->d_edge_eps_rate[0], ws->d_edge_eps_rate[1], ws->d_edge_eps_rate[2],
         ws->drives.has_cell_stresses ? ws->d_cell_drive_stress : nullptr,
-        ws->d_static_cell_stress_voigt, ws->plane_stress_2d,
+        ws->d_static_cell_stress_voigt, ws->plane_stress_2d, cell_p_ptr,
         ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_mel_rot,
         ws->d_cell_h_mel_mech,
         ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
@@ -2433,11 +2843,56 @@ bool elasto_reconstruct_and_copy_field_f64(
 
     uint32_t comps = 1u;
     if (field_id == kMechFieldU || field_id == kMechFieldUDot ||
-        field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot) comps = 3u;
+        field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot ||
+        field_id == kMechFieldOmegaLatDot || field_id == kMechFieldSigmaEdh) comps = 3u;
     else if (field_id == kMechFieldEps || field_id == kMechFieldSigma) comps = 6u;
     if (host_len != static_cast<uint64_t>(comps) * ws->n_cells) {
         ctx.last_error = "mechanical snapshot output buffer size mismatch";
         return false;
+    }
+
+    if (field_id == kMechFieldOmegaLatDot) {
+        double *omega_dst = (ws->d_cell_omega_lat != nullptr) ? ws->d_cell_omega_lat : ws->d_cell_vector_scratch;
+        if (!elasto_compute_cell_omega_lat_fp64(
+                ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, omega_dst, stream)) {
+            return false;
+        }
+        cudaStreamSynchronize(stream);
+        return ws_d2h(ctx, host_out, omega_dst, host_len, "elasto.copy.omega_lat");
+    }
+    if (field_id == kMechFieldSigmaEdh) {
+        if (!ws->has_any_barnett ||
+            ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC ||
+            ws->mode == FULLMAG_FDM_MECH_MODE_PRESCRIBED_STRAIN ||
+            ws->d_cell_sigma_edh == nullptr || ws->d_cell_omega_lat == nullptr) {
+            std::fill(host_out, host_out + host_len, 0.0);
+            return true;
+        }
+        if (!elasto_compute_cell_omega_lat_fp64(
+                ctx, ws->v.x, ws->v.y, ws->v.z, nullptr, ws->d_cell_omega_lat, stream) ||
+            !elasto_compute_cell_sigma_edh_fp64(
+                ctx, ws->d_cell_m_mech, ws->has_dm_dt ? ws->d_cell_dm_dt : nullptr,
+                ws->d_cell_omega_lat, ws->d_cell_sigma_edh, stream)) {
+            return false;
+        }
+        cudaStreamSynchronize(stream);
+        return ws_d2h(ctx, host_out, ws->d_cell_sigma_edh, host_len, "elasto.copy.sigma_edh");
+    }
+    if (field_id == kMechFieldPressure) {
+        if (ws->use_mixed_up_incompressible && ws->cell_pressure_valid && ws->d_cell_pressure != nullptr) {
+            return ws_d2h(ctx, host_out, ws->d_cell_pressure, host_len, "elasto.copy.pressure");
+        }
+        std::vector<double> sig_host(6u * ws->n_cells, 0.0);
+        if (!ws_d2h(ctx, sig_host.data(), ws->d_cell_sigma_voigt, sig_host.size(), "elasto.copy.pressure.sigma")) {
+            return false;
+        }
+        for (uint64_t c = 0; c < ws->n_cells; ++c) {
+            const uint16_t mid = (c < ws->h_material_id_mask.size()) ? ws->h_material_id_mask[c] : 0u;
+            host_out[c] = (mid != 0u)
+                ? (-(sig_host[6u * c + 0u] + sig_host[6u * c + 1u] + sig_host[6u * c + 2u]) / 3.0)
+                : 0.0;
+        }
+        return true;
     }
 
     /* Snapshot reconstruction uses a mechanical-cell vector. The magnetic sample
@@ -2543,6 +2998,10 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->hht.d_az_pre, ws->hht.d_az, ws->n_fz, stream, "snap.hht.az");
         ws->hht.accel_init_pre = ws->hht.accel_initialized;
     }
+    if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pre != nullptr) {
+        ok = ws_d2d_async(ctx, ws->d_cell_pressure_pre, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pre");
+        ws->cell_pressure_valid_pre = ws->cell_pressure_valid;
+    }
     ws->bdf2_valid_steps_pre = ws->bdf2_valid_steps;
     ws->bdf2_last_dt_pre = ws->bdf2_last_dt;
     ws->forces_valid_pre = ws->forces_valid;
@@ -2584,6 +3043,10 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->hht.d_az, ws->hht.d_az_pre, ws->n_fz, stream, "rest.hht.az");
         ws->hht.accel_initialized = ws->hht.accel_init_pre;
     }
+    if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pre != nullptr) {
+        ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pre, ws->n_cells, stream, "rest.p_pre");
+        ws->cell_pressure_valid = ws->cell_pressure_valid_pre;
+    }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pre;
     ws->bdf2_last_dt = ws->bdf2_last_dt_pre;
     ws->forces_valid = ws->forces_valid_pre;
@@ -2619,6 +3082,10 @@ bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->hht.d_az_pred, ws->hht.d_az, ws->n_fz, stream, "snap.hht.pred.az");
         ws->hht.accel_init_pred = ws->hht.accel_initialized;
     }
+    if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pred != nullptr) {
+        ok = ws_d2d_async(ctx, ws->d_cell_pressure_pred, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pred");
+        ws->cell_pressure_valid_pred = ws->cell_pressure_valid;
+    }
     ws->bdf2_valid_steps_pred = ws->bdf2_valid_steps;
     ws->bdf2_last_dt_pred = ws->bdf2_last_dt;
     ws->forces_valid_pred = ws->forces_valid;
@@ -2653,6 +3120,10 @@ bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->hht.d_ay, ws->hht.d_ay_pred, ws->n_fy, stream, "rest.hht.pred.ay") &&
              ws_d2d_async(ctx, ws->hht.d_az, ws->hht.d_az_pred, ws->n_fz, stream, "rest.hht.pred.az");
         ws->hht.accel_initialized = ws->hht.accel_init_pred;
+    }
+    if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pred != nullptr) {
+        ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pred, ws->n_cells, stream, "rest.p_pred");
+        ws->cell_pressure_valid = ws->cell_pressure_valid_pred;
     }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pred;
     ws->bdf2_last_dt = ws->bdf2_last_dt_pred;

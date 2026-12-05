@@ -210,13 +210,21 @@ export function formatKPathWithSamples(
   if (!trimmed) {
     return `Gamma:0,0,0; X:2.5e7,0,0 | samples=${safeSamples}`;
   }
-  if (/\|\s*samples\s*=/i.test(trimmed)) {
-    return trimmed.replace(
-      /\|\s*samples\s*=\s*(\d+)(?!\s*,)/i,
-      `| samples=${safeSamples}`,
-    );
+  const optionsStart = trimmed.indexOf("|");
+  if (optionsStart < 0) {
+    return `${trimmed} | samples=${safeSamples}`;
   }
-  return `${trimmed} | samples=${safeSamples}`;
+  const points = trimmed.slice(0, optionsStart).trimEnd();
+  const options = trimmed.slice(optionsStart + 1).trim().replace(/;$/, "").trimEnd();
+  if (!/(?:^|;)\s*samples(?:_per_segment)?\s*=/i.test(options)) {
+    const prefix = options ? `${options}; ` : "";
+    return `${points} | ${prefix}samples=${safeSamples}`;
+  }
+  const updatedOptions = options.replace(
+    /((?:^|;)\s*samples(?:_per_segment)?\s*=\s*)\d+(?=\s*(?:;|$))/i,
+    (_, prefix: string) => `${prefix}${safeSamples}`,
+  );
+  return `${points} | ${updatedOptions}`;
 }
 
 export function parseKGridMetadata(

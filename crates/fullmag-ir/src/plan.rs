@@ -1226,6 +1226,15 @@ pub struct ResolvedElasticMaterialPlanIR {
     /// Whether elastic thermal bath (Langevin stress) is active for this object.
     #[serde(default)]
     pub thermal_bath_enabled: bool,
+    /// Whether Xu et al. Nanson surface-tilt shape-anisotropy coupling is enabled.
+    #[serde(default)]
+    pub include_shape_rotation: bool,
+    /// Normalized lab-frame reference surface normal `n_0` for Nanson shape-rotation coupling.
+    #[serde(default = "crate::default_shape_normal")]
+    pub shape_normal: [f64; 3],
+    /// Whether Barnett / Einstein-de Haas gyromagnetic coupling is enabled.
+    #[serde(default)]
+    pub include_barnett_gyromagnetic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1312,6 +1321,10 @@ pub struct FdmElastodynamicsPlanIR {
     pub mechanical_dt: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absorbing_layers: Vec<ResolvedAbsorbingLayerPlanIR>,
+    /// Whether near-incompressible (`nu_eff >= 0.499`, non-PlaneStress2D) staggered mixed `u-p`
+    /// saddle-point formulation is active.
+    #[serde(default)]
+    pub use_mixed_up_incompressible: bool,
 }
 
 /// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
@@ -2139,6 +2152,16 @@ pub struct FemMechanicalPlanIR {
     pub thermal_rng_seed: u64,
     #[serde(default, alias = "absorbing_layers")]
     pub absorbing_boundaries: Vec<ResolvedAbsorbingLayerPlanIR>,
+    /// Displacement finite-element polynomial order (`1` for P1/Q1, `2` for P2/Tet10).
+    #[serde(default = "default_displacement_order")]
+    pub displacement_order: u32,
+    /// Whether LBB-stable Taylor-Hood `[H1(P2)]^3 x H1(P1^cont)` mixed `u-p` formulation is active.
+    #[serde(default)]
+    pub use_taylor_hood_p2_p1: bool,
+}
+
+fn default_displacement_order() -> u32 {
+    1
 }
 
 fn default_de_bv_dispersion_max_relative_error() -> f64 {

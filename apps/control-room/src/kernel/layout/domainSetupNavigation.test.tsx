@@ -29,14 +29,20 @@ async function mountProbe() {
   const container = dom.document.createElement("div");
   dom.document.body.appendChild(container);
   let root = createRoot(container as unknown as Element);
-  const layout = { setPanelVisible: vi.fn() };
+  const layout = {
+    setActiveTab: vi.fn(),
+    setActiveViewportMainModule: vi.fn(),
+    setPanelVisible: vi.fn(),
+  };
   const selection = { set: vi.fn() };
-  const kernel = { layout, selection } as unknown as KernelApi;
+  const bus = { emit: vi.fn() };
+  const kernel = { bus, layout, selection } as unknown as KernelApi;
   const render = async (sessionId: string | null, scopeKey: string | null) => {
     await act(async () => root.render(<Probe kernel={kernel} sessionId={sessionId} scopeKey={scopeKey} />));
   };
   return {
     layout,
+    bus,
     selection,
     render,
     remount: async () => {
@@ -64,6 +70,13 @@ describe("domain setup navigation", () => {
 
       await probe.render("new-session", "session=new-session");
       expect(probe.layout.setPanelVisible).toHaveBeenCalledWith("right", true);
+      expect(probe.layout.setPanelVisible).toHaveBeenCalledWith("left", true);
+      expect(probe.layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
+      expect(probe.layout.setActiveTab).toHaveBeenCalledWith("geometry");
+      expect(probe.bus.emit).toHaveBeenCalledWith("explorer:tab-requested", {
+        source: "explorer",
+        tab: "model",
+      });
       expect(probe.selection.set).toHaveBeenCalledTimes(1);
       expect(probe.selection.set).toHaveBeenCalledWith(
         expect.objectContaining({ kind: "universe.root", nodeId: "model:universe" }),
@@ -84,6 +97,28 @@ describe("domain setup navigation", () => {
       await probe.render("new-session", "session=new-session");
       expect(probe.selection.set).not.toHaveBeenCalled();
       expect(probe.layout.setPanelVisible).not.toHaveBeenCalled();
+      expect(probe.layout.setActiveViewportMainModule).not.toHaveBeenCalled();
+      expect(probe.bus.emit).not.toHaveBeenCalled();
+    } finally {
+      await probe.dispose();
+    }
+  });
+
+  it("opens the new session on the model workspace when setup is deferred", async () => {
+    const probe = await mountProbe();
+    try {
+      requestDomainSetupNavigation("new-session", "model");
+      await probe.render("new-session", "session=new-session");
+
+      expect(probe.layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
+      expect(probe.layout.setActiveTab).toHaveBeenCalledWith("geometry");
+      expect(probe.layout.setPanelVisible).toHaveBeenCalledWith("left", true);
+      expect(probe.layout.setPanelVisible).toHaveBeenCalledWith("right", true);
+      expect(probe.bus.emit).toHaveBeenCalledWith("explorer:tab-requested", {
+        source: "explorer",
+        tab: "model",
+      });
+      expect(probe.selection.set).not.toHaveBeenCalled();
     } finally {
       await probe.dispose();
     }

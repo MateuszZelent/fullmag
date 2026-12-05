@@ -18,12 +18,37 @@ export function resolveViewport3DTopologyFreshness(
   } = {},
 ): Viewport3DTopologyFreshness {
   if (
-    asRecord(context.domainMeta)?.discretization === "fem" &&
-    !asRecord(manifest)
+    resolveTopologyManifestRefreshKey(manifest, context) ||
+    (asRecord(context.domainMeta)?.discretization === "fem" && !asRecord(manifest))
   ) {
     return "unknown";
   }
   return resolveVisualizationTopologyFreshness(scene, manifest);
+}
+
+export function resolveTopologyManifestRefreshKey(
+  manifest: unknown,
+  context: { domainMeta?: unknown; topology?: unknown },
+): string | null {
+  const published = asRecord(manifest);
+  const domain = asRecord(context.domainMeta);
+  const topologyFingerprint = asRecord(context.topology)?.topologyFingerprint;
+  if (
+    typeof topologyFingerprint === "string" &&
+    typeof published?.topology_fingerprint === "string" &&
+    topologyFingerprint !== published.topology_fingerprint
+  ) {
+    return `topology:${topologyFingerprint}`;
+  }
+  if (
+    domain?.discretization === "fem" &&
+    typeof domain.generation_id === "string" &&
+    typeof published?.generation_id === "string" &&
+    domain.generation_id !== published.generation_id
+  ) {
+    return `domain:${domain.generation_id}`;
+  }
+  return null;
 }
 
 export function isViewport3DTopologyCurrent(

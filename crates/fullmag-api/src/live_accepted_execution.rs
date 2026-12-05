@@ -148,9 +148,9 @@ enum LiveAcceptedSubmission {
     },
 }
 
-/// Submit while the caller already owns the live transition fence. The
-/// command handler uses this form so durable RunIntent publication and the
-/// accepted command-journal record share one atomic session transition.
+/// Compatibility entry point for internal callers that do not manage the
+/// session transition guard. The HTTP command route uses the owned-guard form
+/// below so accepted preparation can release the transition while it waits.
 pub(crate) async fn submit_live_command_with_transition(
     state: &Arc<AppState>,
     command: &SessionCommand,
@@ -158,6 +158,71 @@ pub(crate) async fn submit_live_command_with_transition(
     request_idempotency_key: Option<String>,
     request_receipt: Option<fullmag_session::LiveComputeRequestReceipt>,
 ) -> Result<Option<(AcceptedLiveExecution, SessionStateResponse)>, ApiError> {
+    submit_live_command_with_optional_transition(
+        state,
+        command,
+        context,
+        request_idempotency_key,
+        request_receipt,
+        None,
+    )
+    .await
+    .map(|(accepted, _, _)| accepted)
+}
+
+pub(crate) async fn submit_live_command_with_owned_transition(
+    state: &Arc<AppState>,
+    command: &SessionCommand,
+    context: &CurrentLiveRequestContext,
+    request_idempotency_key: Option<String>,
+    request_receipt: Option<fullmag_session::LiveComputeRequestReceipt>,
+    headers: &axum::http::HeaderMap,
+    transition: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<
+    (
+        Option<(AcceptedLiveExecution, SessionStateResponse)>,
+        tokio::sync::OwnedMutexGuard<()>,
+        bool,
+    ),
+    ApiError,
+> {
+    let (accepted, transition, has_preparation_reservation) =
+        submit_live_command_with_optional_transition(
+        state,
+        command,
+        context,
+        request_idempotency_key,
+        request_receipt,
+        Some((headers, transition)),
+    )
+    .await?;
+    let (_, transition) = transition.ok_or_else(|| {
+        ApiError::internal("accepted Compute lost its session transition guard")
+    })?;
+    Ok((accepted, transition, has_preparation_reservation))
+}
+
+async fn submit_live_command_with_optional_transition<'a>(
+    state: &Arc<AppState>,
+    command: &SessionCommand,
+    context: &CurrentLiveRequestContext,
+    request_idempotency_key: Option<String>,
+    request_receipt: Option<fullmag_session::LiveComputeRequestReceipt>,
+    mut transition: Option<(
+        &'a axum::http::HeaderMap,
+        tokio::sync::OwnedMutexGuard<()>,
+    )>,
+) -> Result<
+    (
+        Option<(AcceptedLiveExecution, SessionStateResponse)>,
+        Option<(
+            &'a axum::http::HeaderMap,
+            tokio::sync::OwnedMutexGuard<()>,
+        )>,
+        bool,
+    ),
+    ApiError,
+> {
     let (scene, source_script_path, previous_run_id, geometry_reuse, prepared_capture, applied_script) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
@@ -278,9 +343,15 @@ pub(crate) async fn submit_live_command_with_transition(
                         let admission = crate::router_v2::handlers::simulation::commands::accepted_command_admission_snapshot(
                             state, context, command,
                         ).await?;
-                        return release_accepted_live_study_with_request(
-                            state, context, &command.command_id, request_receipt,
-                        ).await.map(|accepted| accepted.map(|execution| (execution, admission)));
+                        let accepted = release_accepted_live_study_with_request(
+                            state,
+                            context,
+                            &command.command_id,
+                            request_receipt,
+                        )
+                        .await
+                        .map(|accepted| accepted.map(|execution| (execution, admission)))?;
+                        return Ok((accepted, transition, false));
                     }
                     if command.kind == "resume" {
                         return Err(ApiError::conflict_with_code(
@@ -311,9 +382,14 @@ pub(crate) async fn submit_live_command_with_transition(
             let admission = crate::router_v2::handlers::simulation::commands::accepted_command_admission_snapshot(
                 state, context, command,
             ).await?;
-            return release_waiting_live_study_with_transition(state, context, &command.command_id)
+            let accepted = release_waiting_live_study_with_transition(
+                state,
+                context,
+                &command.command_id,
+            )
                 .await
-                .map(|accepted| accepted.map(|execution| (execution, admission)));
+                .map(|accepted| accepted.map(|execution| (execution, admission)))?;
+            return Ok((accepted, transition, false));
         }
     }
 
@@ -350,7 +426,7 @@ pub(crate) async fn submit_live_command_with_transition(
         // legacy intent, including an authored GPU request.  The accepted-v2
         // adapter is a Docker API-only bridge; it must not turn the absence of
         // a published profile into a new native routing policy.
-        return Ok(None);
+        return Ok((None, transition, false));
     }
 
     if !matches!(command.kind.as_str(), "run" | "relax" | "solve") {
@@ -363,9 +439,9 @@ pub(crate) async fn submit_live_command_with_transition(
         ));
     }
 
-    // This is intentionally before any RunIntent/CAS write. The transition
-    // fence held above keeps the journal preconditions and capacity stable
-    // through the durable accepted publication.
+    // Capture command admission before any RunIntent/CAS write. The HTTP path
+    // reserves this command under the transition fence before releasing that
+    // fence for expensive preparation, then checks the journal revision again.
     let admission = crate::router_v2::handlers::simulation::commands::accepted_command_admission_snapshot(
         state, context, command,
     )
@@ -384,109 +460,220 @@ pub(crate) async fn submit_live_command_with_transition(
     let api_instance_id = state.request_scope_instance_id.clone();
     let backlog_limit = state.submit_backlog_limit;
     let captured_context = context.clone();
-    let command = command.clone();
+    let preparation_command = command.clone();
+    let command_for_admission = preparation_command.clone();
+    let scene_for_fence = scene.clone();
     let prepared_fence = prepared_capture.clone();
     let domain_fence = command.precondition.as_ref()
         .and_then(|precondition| precondition.domain_generation_id.clone());
 
     let solver_profile = next_solver_profile_admission_config(state, context).await?;
     let allow_canonical_scene_fallback = command.allow_canonical_scene_fallback;
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare_live_accepted(
-            &repo_root,
-            &workspace_root,
-            None,
-            &store_root,
-            backlog_limit,
-            &api_instance_id,
-            &captured_context,
-            &scene,
-            source_script_path,
-            LiveAcceptedSubmission::Command {
+    let receipt_for_terminal = request_receipt.clone();
+    let journal_revision_before = if let Some((headers, _)) = transition.as_ref() {
+        Some(
+            crate::router_v2::handlers::simulation::commands::reserve_accepted_compute_preparation_under_transition(
+                state,
+                headers,
                 command,
-                request_idempotency_key,
-                request_receipt,
-                previous_run_id,
-                geometry_reuse,
-                prepared_capture,
-            },
-            None,
-            solver_profile,
-            None,
-            applied_script,
-            allow_canonical_scene_fallback,
+                context,
+                request_receipt.as_ref(),
+            )
+            .await?,
         )
-    })
-    .await
-    .map_err(|error| {
-        ApiError::internal(format!("accepted live execution preparation task failed: {error}"))
-    })??;
+    } else {
+        None
+    };
 
-    // The durable identity carries the captured API/session/epoch/scene and
-    // command fence. Recheck the mutable current pointer before the caller
-    // commits RunIntent/CAS so a replaced workspace cannot publish a detached
-    // accepted run after an HTTP cancellation.
-    validate_live_scene_for_context(state, context, &prepared.scene).await?;
-    if prepared_fence.is_some() || domain_fence.is_some() {
-        let current = state.current_live_state.read().await;
-        let snapshot = current.as_ref()
+    let preparation = async move {
+        tokio::task::spawn_blocking(move || {
+            prepare_live_accepted(
+                &repo_root,
+                &workspace_root,
+                None,
+                &store_root,
+                backlog_limit,
+                &api_instance_id,
+                &captured_context,
+                &scene,
+                source_script_path,
+                LiveAcceptedSubmission::Command {
+                    command: preparation_command,
+                    request_idempotency_key,
+                    request_receipt,
+                    previous_run_id,
+                    geometry_reuse,
+                    prepared_capture,
+                },
+                None,
+                solver_profile,
+                None,
+                applied_script,
+                allow_canonical_scene_fallback,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("accepted live execution preparation task failed: {error}"))
+        })?
+    };
+    let prepared_result = if let Some((headers, guard)) = transition.take() {
+        let (result, guard) = await_preparation_without_session_transition(
+            state,
+            context,
+            &scene_for_fence,
+            guard,
+            preparation,
+        )
+        .await;
+        transition = Some((headers, guard));
+        result
+    } else {
+        preparation.await
+    };
+    let prepared = match prepared_result {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if journal_revision_before.is_some() {
+                crate::router_v2::handlers::simulation::commands::fail_accepted_compute_preparation_under_transition(
+                    state,
+                    &command_for_admission,
+                    context,
+                    receipt_for_terminal.as_ref(),
+                    &error,
+                )
+                .await;
+            }
+            return Err(error);
+        }
+    };
+
+    let commit_result = async {
+        if let Some(journal_revision_before) = journal_revision_before {
+            crate::router_v2::handlers::simulation::commands::validate_accepted_compute_preparation_commit(
+                state,
+                &command_for_admission,
+                context,
+                &admission,
+                journal_revision_before,
+            )
+            .await?;
+        }
+
+        // The durable identity carries the captured API/session/epoch/scene
+        // and command fence. Recheck the mutable current pointer before the
+        // caller commits RunIntent/CAS so a replaced workspace cannot publish
+        // a detached accepted run after an HTTP cancellation.
+        validate_live_scene_for_context(state, context, &prepared.scene).await?;
+        if prepared_fence.is_some() || domain_fence.is_some() {
+            let current = state.current_live_state.read().await;
+            let snapshot = current.as_ref()
+                .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+            crate::router_v2::handlers::simulation::commands::validate_command_domain_precondition(
+                snapshot, domain_fence.as_deref(),
+            )?;
+            if let Some(fence) = prepared_fence {
+                fence.validate(snapshot)?;
+            }
+        }
+        if let Some((run_id, request_id)) = superseded_start {
+            retire_superseded_live_start(
+                state, &context.session_id, context.session_epoch, &run_id, &request_id,
+            ).await?;
+            validate_live_scene_for_context(state, context, &prepared.scene).await?;
+        }
+        if prepared.step_ids.is_empty() {
+            return Err(ApiError::internal("accepted live command has no materialized step"));
+        }
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current.as_mut()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         crate::router_v2::handlers::simulation::commands::validate_command_domain_precondition(
             snapshot, domain_fence.as_deref(),
         )?;
-        if let Some(fence) = prepared_fence {
-            fence.validate(snapshot)?;
+        let mut next = crate::router_v2::handlers::simulation::commands::prepare_accepted_live_compute_snapshot(
+            snapshot,
+            context,
+            state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire),
+            &prepared.run_id,
+            &prepared.step_ids,
+        )?;
+        let accepted = commit_prepared_live_accepted(&prepared)?;
+        // The projector must follow the committed run even if the HTTP future
+        // is dropped or journal publication fails. Install the prevalidated
+        // view under the same guards as the durable commit, before the next await.
+        if let Some(preparation_error) = accepted.preparation_error.as_ref() {
+            next.metadata = Some(accepted_preparation_failure_metadata(
+                &next, &accepted.run_id, &accepted.step_ids, preparation_error,
+            ).into());
+            let realtime_snapshot = next.clone();
+            *snapshot = next;
+            drop(current);
+            let recovery_error = ApiError::unprocessable_with_code(
+                "accepted_run_recovery_required",
+                format!(
+                    "accepted run `{}` is durable but preparation is incomplete; no solve or retry was started: {}: {}",
+                    accepted.run_id, preparation_error.code, preparation_error.message
+                ),
+            );
+            let accepted_context = CurrentLiveRequestContext {
+                run_id: Some(accepted.run_id.clone()),
+                ..context.clone()
+            };
+            crate::router_v2::handlers::simulation::commands::fail_accepted_compute_preparation_under_transition(
+                state,
+                &command_for_admission,
+                &accepted_context,
+                receipt_for_terminal.as_ref(),
+                &recovery_error,
+            )
+            .await;
+            if let Err(error) = publish_preparation_failure_realtime(state, &realtime_snapshot).await {
+                tracing::warn!(run_id = %accepted.run_id, error = %error, "failed to publish Compute recovery status");
+            }
+            return Err(recovery_error);
         }
-    }
-    if let Some((run_id, request_id)) = superseded_start {
-        retire_superseded_live_start(
-            state, &context.session_id, context.session_epoch, &run_id, &request_id,
-        ).await?;
-        validate_live_scene_for_context(state, context, &prepared.scene).await?;
-    }
-    if prepared.step_ids.is_empty() {
-        return Err(ApiError::internal("accepted live command has no materialized step"));
-    }
-    let mut current = state.current_live_state.write().await;
-    let snapshot = current.as_mut()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-    crate::router_v2::handlers::simulation::commands::validate_command_domain_precondition(
-        snapshot, domain_fence.as_deref(),
-    )?;
-    let mut next = crate::router_v2::handlers::simulation::commands::prepare_accepted_live_compute_snapshot(
-        snapshot,
-        context,
-        state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire),
-        &prepared.run_id,
-        &prepared.step_ids,
-    )?;
-    let accepted = commit_prepared_live_accepted(&prepared)?;
-    // The projector must follow the committed run even if the HTTP future is
-    // dropped or journal publication fails. Install the prevalidated view
-    // under the same guards as the durable commit, before the next await.
-    if let Some(preparation_error) = accepted.preparation_error.as_ref() {
-        next.metadata = Some(accepted_preparation_failure_metadata(
-            &next, &accepted.run_id, &accepted.step_ids, preparation_error,
-        ).into());
-        let realtime_snapshot = next.clone();
+        crate::router_v2::handlers::simulation::commands::complete_accepted_compute_preparation_in_snapshot(
+            &mut next,
+            &command_for_admission.command_id,
+            u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX),
+        );
         *snapshot = next;
-        drop(current);
-        if let Err(error) = publish_preparation_failure_realtime(state, &realtime_snapshot).await {
-            tracing::warn!(run_id = %accepted.run_id, error = %error, "failed to publish Compute recovery status");
-        }
-        return Err(ApiError::unprocessable_with_code(
-            "accepted_run_recovery_required",
-            format!(
-                "accepted run `{}` is durable but preparation is incomplete; no solve or retry was started: {}: {}",
-                accepted.run_id, preparation_error.code, preparation_error.message
-            ),
-        ));
+        Ok(Some((AcceptedLiveExecution {
+            run_id: accepted.run_id,
+            selected_step_id: prepared.selected_step_id,
+        }, admission.clone())))
     }
-    *snapshot = next;
-    Ok(Some((AcceptedLiveExecution {
-        run_id: accepted.run_id,
-        selected_step_id: prepared.selected_step_id,
-    }, admission)))
+    .await;
+
+    match commit_result {
+        Ok(accepted) => {
+            if let Some(receipt) = receipt_for_terminal.as_ref() {
+                let mut pending = state.current_live_compute_preparations.lock().await;
+                if pending.get(&receipt.key_sha256).is_some_and(|entry| {
+                    entry.command_id == command_for_admission.command_id
+                        && entry.session_id == context.session_id
+                        && entry.session_epoch == context.session_epoch
+                }) {
+                    pending.remove(&receipt.key_sha256);
+                }
+            }
+            Ok((accepted, transition, journal_revision_before.is_some()))
+        }
+        Err(error) => {
+            if journal_revision_before.is_some() {
+                crate::router_v2::handlers::simulation::commands::fail_accepted_compute_preparation_under_transition(
+                    state,
+                    &command_for_admission,
+                    context,
+                    receipt_for_terminal.as_ref(),
+                    &error,
+                )
+                .await;
+            }
+            Err(error)
+        }
+    }
 }
 
 fn accepted_preparation_recovery_error(
@@ -1152,6 +1339,34 @@ async fn prepare_live_study_with_source_paths(
     .await
     .map_err(|error| ApiError::internal(format!("accepted startup execution task failed: {error}")))??;
     Ok(prepared)
+}
+
+/// Await expensive accepted-run preparation without holding the global session
+/// transition fence, then reacquire it and reject work prepared for stale scene
+/// or session state.
+async fn await_preparation_without_session_transition<T, F>(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    scene: &fullmag_authoring::SceneDocument,
+    transition: tokio::sync::OwnedMutexGuard<()>,
+    preparation: F,
+) -> (Result<T, ApiError>, tokio::sync::OwnedMutexGuard<()>)
+where
+    F: std::future::Future<Output = Result<T, ApiError>>,
+{
+    drop(transition);
+    let result = preparation.await;
+    let transition = state
+        .current_live_session_transition
+        .clone()
+        .lock_owned()
+        .await;
+    let scene_fence = validate_live_scene_for_context(state, context, scene).await;
+    let result = match scene_fence {
+        Err(error) => Err(error),
+        Ok(()) => result,
+    };
+    (result, transition)
 }
 
 /// Check the immutable scene captured before preparation against the current
@@ -1955,6 +2170,14 @@ fn resolve_applied_script_execution(
 
     let revision_mismatch = applied.scene_revision != scene.revision;
     if applied.unpatched_scene_drift || revision_mismatch {
+        if applied.generated_canonical {
+            // Untouched Fullmag-generated starter/canonical script fell behind
+            // GUI authoring (e.g. while physics was incomplete or before the
+            // frontend auto-sync finished). Because the user never applied custom
+            // Python, Compute uses the canonical SceneDocument directly instead
+            // of raising a spurious 409 script_scene_unpatched_conflict.
+            return Ok(AppliedScriptResolution::None);
+        }
         let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
             (true, true) => format!(
                 "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
@@ -2503,7 +2726,9 @@ fn prepare_live_accepted(
         ));
     }
     let source_bound_pipeline = closed_loop
-        || (selected_step_id.is_none() && has_sequential_physical_pipeline(scene));
+        || (selected_step_id.is_none()
+            && (has_sequential_physical_pipeline(scene)
+                || has_authored_fem_relax_eigen_handoff_pipeline(&effective_scene)));
 
     // ADR 0091 Option 1A (single-capture guarantee):
     // - When `source_bound_pipeline == false`, execute `S2_applied` ONCE via
@@ -3926,7 +4151,87 @@ mod tests {
         bounded_recovery_error, bounded_fdm_gpu_bb_plan, explicit_fdm_projected_bb,
         request_accepted_stop_for_catalog, validate_scene_revision_and_content,
         AcceptedLiveStudyExecution, AcceptedLiveStudyPreparationError, MAX_RECOVERY_ERROR_CHARS,
+        await_preparation_without_session_transition,
     };
+
+    #[tokio::test]
+    async fn accepted_compute_preparation_releases_transition_and_rejects_competing_scene_edit() {
+        use std::time::Duration;
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let context = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("live request context");
+        let captured_scene = crate::router_v2::tests::sample_scene_document();
+        {
+            let mut current = state.current_live_state.write().await;
+            current
+                .as_mut()
+                .expect("test session")
+                .scene_document = Some(captured_scene.clone());
+        }
+
+        let transition = state.current_live_session_transition.clone().lock_owned().await;
+        let preparation_state = std::sync::Arc::clone(&state);
+        let preparation_context = context.clone();
+        let preparation_scene = captured_scene.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+        let preparation = tokio::spawn(async move {
+            await_preparation_without_session_transition(
+                &preparation_state,
+                &preparation_context,
+                &preparation_scene,
+                transition,
+                async move {
+                    let _ = started_tx.send(());
+                    let _ = continue_rx.await;
+                    Ok::<_, crate::error::ApiError>(())
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("preparation should start without retaining the transition")
+            .expect("preparation start signal");
+
+        {
+            let _transition = tokio::time::timeout(
+                Duration::from_secs(1),
+                state.current_live_session_transition.lock(),
+            )
+            .await
+            .expect("session reads must acquire the transition during preparation");
+            let current = state.current_live_state.read().await;
+            assert_eq!(
+                current
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.scene_document.as_ref())
+                    .map(|scene| scene.revision),
+                Some(captured_scene.revision)
+            );
+        }
+
+        {
+            let _transition = state.current_live_session_transition.lock().await;
+            let mut current = state.current_live_state.write().await;
+            current
+                .as_mut()
+                .expect("test session")
+                .scene_document
+                .as_mut()
+                .expect("captured scene")
+                .revision += 1;
+        }
+        continue_tx.send(()).expect("preparation gate is waiting");
+
+        let (result, _transition) = preparation.await.expect("preparation task");
+        assert_eq!(
+            result.expect_err("scene changes during preparation must fence commit").message,
+            "startup_scene_revision_or_content_changed"
+        );
+    }
 
     fn grid_refresh_predecessor_snapshot(
         run_status: &str,
@@ -5690,6 +5995,134 @@ fn sequential_physical_pipeline_counts_only_enabled_physical_steps() {
     }
 }
 
+/// Route authored Relax→Eigenmodes pipelines through the immutable source
+/// capture and typed accepted-pipeline compiler. The durable scene projection
+/// can bind magnetic State edges, but only that compiler declares the exact
+/// `relax_handoff` Artifact edge required by FemEigen preparation.
+fn has_authored_fem_relax_eigen_handoff_pipeline(scene: &fullmag_authoring::SceneDocument) -> bool {
+    if !scene.study.requested_backend.eq_ignore_ascii_case("fem") {
+        return false;
+    }
+    fn contains_handoff(
+        nodes: &[fullmag_authoring::StudyPipelineNode],
+        previous_task: &mut Option<fullmag_authoring::StudyPrimitiveStageKind>,
+    ) -> bool {
+        use fullmag_authoring::{StudyPipelineNode, StudyPrimitiveStageKind};
+
+        for node in nodes {
+            match node {
+                StudyPipelineNode::Primitive(node) if node.enabled => {
+                    let kind = node.stage_kind;
+                    if kind.is_pipeline_input_configuration()
+                        || kind == StudyPrimitiveStageKind::SaveState
+                    {
+                        continue;
+                    }
+                    if kind == StudyPrimitiveStageKind::Eigenmodes
+                        && *previous_task == Some(StudyPrimitiveStageKind::Relax)
+                    {
+                        return true;
+                    }
+                    *previous_task = Some(kind);
+                }
+                StudyPipelineNode::Macro(node) if node.enabled => {
+                    // This first-slice application graph is compiled from
+                    // authored primitive snapshots; a macro is a task-order
+                    // boundary until it has the same typed compilation path.
+                    *previous_task = None;
+                }
+                StudyPipelineNode::Group(node) if node.enabled => {
+                    if contains_handoff(&node.children, previous_task) {
+                        return true;
+                    }
+                }
+                StudyPipelineNode::Primitive(_)
+                | StudyPipelineNode::Macro(_)
+                | StudyPipelineNode::Group(_) => {}
+            }
+        }
+        false
+    }
+
+    scene.study.study_pipeline.as_ref().is_some_and(|pipeline| {
+        let mut previous_task = None;
+        contains_handoff(&pipeline.nodes, &mut previous_task)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn fem_relax_eigen_pipeline_uses_authored_enabled_task_order_for_source_capture() {
+    let mut scene = fullmag_authoring::SceneDocument::default();
+    scene.study.requested_backend = "fem".into();
+    let relax = serde_json::json!({
+        "node_kind": "primitive", "id": "relax", "label": "Relax",
+        "stage_kind": "relax", "payload": {"max_steps": 4}
+    });
+    let eigen = serde_json::json!({
+        "node_kind": "primitive", "id": "eigen", "label": "Floquet modes",
+        "stage_kind": "eigenmodes", "payload": {"eigen_calculation_mode": "dispersion_modal"}
+    });
+    let config = serde_json::json!({
+        "node_kind": "primitive", "id": "table", "label": "Table",
+        "stage_kind": "table_autosave", "payload": {}
+    });
+    let run = serde_json::json!({
+        "node_kind": "primitive", "id": "run", "label": "Run",
+        "stage_kind": "run", "payload": {"until_seconds": 1e-12}
+    });
+    let cases = [
+        (vec![relax.clone(), eigen.clone()], true),
+        (vec![relax.clone(), config, eigen.clone()], true),
+        (vec![eigen.clone(), relax.clone()], false),
+        (vec![run, eigen.clone()], false),
+        (
+            vec![
+                {
+                    let mut disabled = relax.clone();
+                    disabled["enabled"] = serde_json::json!(false);
+                    disabled
+                },
+                eigen.clone(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                relax.clone(),
+                serde_json::json!({
+                    "node_kind": "primitive", "id": "export", "label": "Export",
+                    "stage_kind": "export", "payload": {}
+                }),
+                eigen.clone(),
+            ],
+            false,
+        ),
+    ];
+
+    for (nodes, expected) in cases {
+        scene.study.study_pipeline = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": "study_pipeline.v1", "nodes": nodes
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            has_authored_fem_relax_eigen_handoff_pipeline(&scene),
+            expected
+        );
+    }
+
+    scene.study.requested_backend = "fdm".into();
+    scene.study.study_pipeline = Some(
+        serde_json::from_value(serde_json::json!({
+            "version": "study_pipeline.v1", "nodes": [relax, eigen]
+        }))
+        .unwrap(),
+    );
+    assert!(!has_authored_fem_relax_eigen_handoff_pipeline(&scene));
+}
+
 fn has_closed_loop_inspection_pipeline(scene: &fullmag_authoring::SceneDocument) -> bool {
     fn enabled_closed_antenna(scene: &fullmag_authoring::SceneDocument,
         nodes: &[fullmag_authoring::StudyPipelineNode]) -> bool {
@@ -5868,6 +6301,7 @@ mod applied_script_compute {
             runtime_trace,
             unpatched_scene_drift: false,
             dependency_fingerprints,
+            generated_canonical: false,
         };
         (scene, snapshot)
     }
@@ -6281,6 +6715,24 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         .expect_err("applied.scene_revision != scene.revision must fail closed");
         assert_eq!(rev_err.status, StatusCode::CONFLICT);
         assert_eq!(rev_err.code.as_deref(), Some("script_scene_unpatched_conflict"));
+
+        // Case 2b: untouched Fullmag-generated scratch script (`generated_canonical=true`)
+        // never blocks Compute with a spurious 409 — Compute falls through to SceneDocument directly.
+        let mut generated_behind = applied_drifted.clone();
+        generated_behind.generated_canonical = true;
+        let gen_res = resolve_applied_script_execution(
+            Some(&generated_behind),
+            &scene_v2,
+            Some(&logical_script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("untouched generated_canonical script behind scene must not fail with 409");
+        assert!(
+            matches!(gen_res, AppliedScriptResolution::None),
+            "expected AppliedScriptResolution::None for untouched generated_canonical script"
+        );
 
         // Case 3: StructuredCommandRequest wire JSON -> command_from_structured ->
         // submit_live_command_with_transition enforces 409 without flag,

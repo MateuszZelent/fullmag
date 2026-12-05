@@ -39,7 +39,8 @@ bool has_local_field_operator(const Context &ctx)
 bool has_direct_torque_operator(const Context &ctx)
 {
     return ctx.stt.slonczewski_enabled || ctx.stt.zhang_li_enabled || ctx.sot.enabled ||
-        (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled);
+           gpu_mechanics_has_barnett_direct_torque(ctx) ||
+           (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled);
 }
 
 // The linear-solve bit follows the realization the device Poisson workspace
@@ -249,6 +250,12 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
          ctx.gpu_state.device.fields.h_mel.y == nullptr ||
          ctx.gpu_state.device.fields.h_mel.z == nullptr)) {
         reason = "GPU RK device-resident bidirectional mechanics requires device H_mel buffers";
+        return plan;
+    }
+    if (gpu_mechanics_has_barnett_direct_torque(ctx) &&
+        !ctx.material_fields.alpha_field.empty() &&
+        ctx.gpu_state.device.materials.alpha == nullptr) {
+        reason = "GPU RK Barnett torque requires device-resident alpha when alpha_field is set";
         return plan;
     }
     if ((ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field) && ctx.oersted.h_xyz.empty()) {

@@ -5264,6 +5264,85 @@ FULLMAG_FEM_API void fullmag_fem_steady_transport_session_invalidate_v1(
 FULLMAG_FEM_API void fullmag_fem_steady_transport_session_destroy_v1(
     fullmag_fem_steady_transport_session_v1 *session);
 
+/* ── Append-only PR 2 (v2.1) FEM Mechanics Extensions (Barnett/EdH,
+ *    Nanson Shape Rotation, Mixed u-p Taylor-Hood P2/P1) ── */
+#define FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION 1u
+#define FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION 1u
+/* Append-only field_kind IDs for fullmag_fem_backend_copy_mechanics_field_f64_v1:
+ *   9=pressure(1) [Pa], 10=omega_lat_dot(3) [rad/s], 11=sigma_edh(3) [Pa]. */
+
+typedef struct fullmag_fem_region_v21_physics_v1 {
+    uint32_t cell_marker;
+    uint32_t include_barnett_gyromagnetic;     /* 0 or 1 */
+    uint32_t include_shape_rotation;           /* 0 or 1 */
+    uint32_t reserved0;
+    double   shape_normal_lab[3];              /* unit vector, default {0,0,1} */
+} fullmag_fem_region_v21_physics_v1;
+
+typedef struct fullmag_fem_mechanics_v21_ext_v1 {
+    uint32_t abi_version;                      /* FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION */
+    uint32_t struct_size;                      /* sizeof(fullmag_fem_mechanics_v21_ext_v1) */
+    uint32_t use_taylor_hood_p2_p1;            /* 0 or 1: [H1(P2)]^3 x H1(P1^cont) */
+    uint32_t reserved0;
+    const fullmag_fem_region_v21_physics_v1 *region_physics;
+    uint64_t region_physics_count;
+} fullmag_fem_mechanics_v21_ext_v1;
+
+typedef struct fullmag_fem_mechanics_v21_telemetry_v1 {
+    uint32_t abi_version;                      /* FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION */
+    uint32_t struct_size;
+    uint32_t taylor_hood_active;
+    uint32_t barnett_active;
+    uint32_t shape_rotation_active;
+    uint32_t reserved0;
+    uint64_t displacement_dofs;
+    uint64_t pressure_dofs;
+    double   max_pressure_residual_rel;
+} fullmag_fem_mechanics_v21_telemetry_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_v21_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21);
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_v21_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v21_telemetry_v1 *out_telemetry);
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_region_v21_physics_v1) == 40,
+              "fullmag_fem_region_v21_physics_v1 size mismatch");
+static_assert(alignof(fullmag_fem_region_v21_physics_v1) == 8,
+              "fullmag_fem_region_v21_physics_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_region_v21_physics_v1, shape_normal_lab) == 16,
+              "shape_normal_lab offset mismatch");
+static_assert(sizeof(fullmag_fem_mechanics_v21_ext_v1) == 32,
+              "fullmag_fem_mechanics_v21_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v21_ext_v1) == 8,
+              "fullmag_fem_mechanics_v21_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_ext_v1, region_physics) == 16,
+              "region_physics offset mismatch");
+static_assert(sizeof(fullmag_fem_mechanics_v21_telemetry_v1) == 48,
+              "fullmag_fem_mechanics_v21_telemetry_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_v21_telemetry_v1) == 8,
+              "fullmag_fem_mechanics_v21_telemetry_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_telemetry_v1, displacement_dofs) == 24,
+              "displacement_dofs offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_v21_telemetry_v1, max_pressure_residual_rel) == 40,
+              "max_pressure_residual_rel offset mismatch");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

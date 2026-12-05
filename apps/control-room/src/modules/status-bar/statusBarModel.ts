@@ -102,6 +102,7 @@ export interface StatusBarEngineModel {
 
 export interface StatusBarMeshModelInput {
   activeBuildStatus?: string | null;
+  domainGenerationId?: string | null;
   manifestSourceSceneRevision?: number | string | null;
   meshBuildRevision: number | string | null;
   meshRevision: number | string | null;
@@ -135,6 +136,7 @@ export function buildStatusBarMeshModel(
   const title = [
     `mesh_revision=${meshRevision ?? "unavailable"}`,
     `mesh_build_revision=${meshBuildRevision ?? "unavailable"}`,
+    `domain_generation_id=${input.domainGenerationId ?? "unavailable"}`,
     `scene_revision=${sceneRevision ?? "unavailable"}`,
     `manifest_source_scene_revision=${sourceSceneRevision ?? "unavailable"}`,
     `active_build_status=${activeStatus ?? "none"}`,
@@ -148,16 +150,16 @@ export function buildStatusBarMeshModel(
     };
   }
 
+  if (meshRevision === "0" || (input.domainGenerationId === "0" && sourceSceneRevision === null)) {
+    return { label: "Mesh not built", state: "not-built", title };
+  }
+
   if (meshRevision === null) {
     return {
       label: "Mesh revision unavailable",
       state: "unknown",
       title,
     };
-  }
-
-  if (meshRevision === "0") {
-    return { label: "Mesh not built", state: "not-built", title };
   }
 
   if (sceneRevision && sourceSceneRevision && sceneRevision === sourceSceneRevision) {

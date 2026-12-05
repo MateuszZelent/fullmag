@@ -740,6 +740,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
         current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
         current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+        current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
         current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
         current_control_events: control_events_tx,
         current_control_next_seq: Arc::new(Mutex::new(0)),
@@ -3553,6 +3554,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
         current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
         current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
+        current_live_compute_preparations: Arc::new(Mutex::new(HashMap::new())),
         current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
         current_control_events: control_events_tx,
         current_control_next_seq: Arc::new(Mutex::new(0)),
@@ -3699,7 +3701,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
 
 /// Read the response body into bytes.
 pub(crate) async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
-    axum::body::to_bytes(response.into_body(), 1024 * 1024)
+    axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("failed to read response body")
         .to_vec()
@@ -18992,6 +18994,7 @@ async fn authoring_transactions_merge_patch_commits_document() {
     let app = build_v2_router().with_state(state.clone());
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -19004,6 +19007,12 @@ async fn authoring_transactions_merge_patch_commits_document() {
                         "merge_patch": {
                             "scene": {
                                 "name": "Transaction Patch Scene"
+                            },
+                            "study": {
+                                "fdm": {
+                                    "default_cell": null,
+                                    "grid_shape": [300, 160, 6]
+                                }
                             }
                         }
                     })
@@ -19020,6 +19029,52 @@ async fn authoring_transactions_merge_patch_commits_document() {
     assert_eq!(
         json["committed_scene"]["scene"]["name"],
         "Transaction Patch Scene"
+    );
+    assert_eq!(
+        json["committed_scene"]["study"]["fdm"]["grid_shape"],
+        serde_json::json!([300, 160, 6]),
+        "the transaction ACK must retain the authored FDM cell counts",
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/model/transactions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "merge_patch",
+                        "base_revision": json["scene_revision"],
+                        "merge_patch": {
+                            "study": {
+                                "fdm": {
+                                    "default_cell": [2e-9, 3e-9, 4e-9],
+                                    "grid_shape": null
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let spacing_json = body_json(response).await;
+    assert_eq!(spacing_json["transaction_kind"], "merge_patch");
+    assert_eq!(
+        spacing_json["committed_scene"]["study"]["fdm"]["default_cell"],
+        serde_json::json!([2e-9, 3e-9, 4e-9]),
+        "switching to cell-size mode must preserve its authored spacing",
+    );
+    assert!(
+        spacing_json["committed_scene"]["study"]["fdm"]
+            .get("grid_shape")
+            .is_none(),
+        "switching to cell-size mode must clear the inactive count field",
     );
 }
 

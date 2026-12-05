@@ -13,6 +13,8 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { MaterialCatalogSelection } from "@/shared/domain/material/materialLibrary";
+import { resetSharedResourceRuntimeStoreForTests, sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
 import {
@@ -199,6 +201,7 @@ const mocks = vi.hoisted(() => ({
   sceneRefetch: vi.fn(),
   materialRefetch: vi.fn(),
   uniaxialRefetch: vi.fn(),
+  useObjectInteractionResource: vi.fn(),
   sessionIdentity: {
     sessionId: "s1",
     sessionEpoch: "e1",
@@ -226,6 +229,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/kernel/KernelContext", () => ({
   useKernel: () => ({
     api: {
+      resourceCacheScope: "object-material-client",
       model: {
         scene: mocks.sceneLoad,
         createMaterial: mocks.createMaterial,
@@ -248,6 +252,7 @@ vi.mock("@/kernel/KernelContext", () => ({
       setPanelVisible: vi.fn(),
     },
     resources: {
+      getRevision: () => null,
       invalidate: mocks.invalidate,
       invalidatePrefix: mocks.invalidatePrefix,
     },
@@ -286,12 +291,19 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
     error: null,
     refetch: mocks.materialRefetch,
   }),
-  useObjectInteractionResource: () => ({
-    data: null,
-    status: "idle",
-    error: null,
-    refetch: mocks.uniaxialRefetch,
-  }),
+  useObjectInteractionResource: (
+    objectId: string | null,
+    kind: string,
+    options?: { readonly enabled?: boolean },
+  ) => {
+    mocks.useObjectInteractionResource(objectId, kind, options);
+    return {
+      data: null,
+      status: "idle",
+      error: null,
+      refetch: mocks.uniaxialRefetch,
+    };
+  },
 }));
 
 vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
@@ -308,7 +320,10 @@ vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
 }));
 
 import {
+  buildBaselineMaterialDraft,
   buildCanonicalElasticityModuleIR,
+  buildCanonicalMagnetoelasticModuleIR,
+  buildMaterialHeaderFacts,
   buildSessionMaterialOptions,
   buildUniaxialInteractionPayload,
   classifyUniaxialAnisotropyRegime,
@@ -377,6 +392,23 @@ function makeSelection(objectId = "disk-a"): Selection {
   };
 }
 
+const MATERIAL_AUTHORING_SESSION_SCOPE_KEY =
+  "session=s1&epoch=e1&request_scope_epoch=r1";
+
+async function seedMaterialAuthoringClientSceneCache(): Promise<string> {
+  const actual = await vi.importActual<
+    typeof import("@/kernel/resources/geometryLifecycleResources")
+  >("@/kernel/resources/geometryLifecycleResources");
+  mocks.publishCommittedSceneResource.mockImplementation(actual.publishCommittedSceneResource);
+  const runtimeKey = resourceRuntimeKeyForClientScope(
+    MATERIAL_AUTHORING_SESSION_SCOPE_KEY + "|" + MODEL_SCENE_PATH,
+    "object-material-client",
+  );
+  sharedResourceRuntimeStore.subscribe(runtimeKey, () => undefined);
+  sharedResourceRuntimeStore.updateData(runtimeKey, mocks.sceneData, mocks.sceneData.revision ?? 0);
+  return runtimeKey;
+}
+
 function assertNoTemplateInvalidationKeys(): void {
   for (const [resourceKey] of mocks.invalidate.mock.calls as [string, unknown][]) {
     expect(resourceKey).not.toBe(MODEL_MATERIAL_PATH);
@@ -391,6 +423,8 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   let mounted: ReturnType<typeof mountWave4TestElement> | null = null;
 
   beforeEach(() => {
+    resetSharedResourceRuntimeStoreForTests();
+    mocks.publishCommittedSceneResource.mockReset();
     mocks.sceneData = defaultSceneFixture();
     mocks.lastDialogProps = null;
     mocks.sceneLoad.mockImplementation(async () => mocks.sceneData);
@@ -417,6 +451,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   afterEach(() => {
     mounted?.unmount();
     mounted = null;
+    resetSharedResourceRuntimeStoreForTests();
     vi.clearAllMocks();
   });
 
@@ -498,6 +533,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   });
 
   it("renders Ku2, Bk readout, shared-material warning, and commits Cobalt preset with Ku2 & constitutive properties via Apply", async () => {
+    const sceneRuntimeKey = await seedMaterialAuthoringClientSceneCache();
     mounted = mountWave4TestElement(
       <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
     );
@@ -588,6 +624,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       { sessionScopeKey: "session=s1&epoch=e1&request_scope_epoch=r1" },
     );
     expect(mocks.historyRecord).toHaveBeenCalledTimes(1);
+    expect(sharedResourceRuntimeStore.getSnapshot<SceneResource>(sceneRuntimeKey).data?.revision).toBe(23);
     assertNoTemplateInvalidationKeys();
   });
 
@@ -846,6 +883,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
               include_shape_rotation: false,
               include_barnett_gyromagnetic: false,
               anisotropy_reference: "stress_free",
+              shape_normal: [0, 0, 1],
             },
           ],
           objects: expect.arrayContaining([
@@ -943,6 +981,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
   });
 
   it("wires MaterialLibraryDialog with modelMaterial and onUseMaterial (with provenance, history, and invalidation)", async () => {
+    const sceneRuntimeKey = await seedMaterialAuthoringClientSceneCache();
     mounted = mountWave4TestElement(
       <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
     );
@@ -1014,6 +1053,9 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       }),
     });
     expect(mocks.historyRecord).toHaveBeenCalledTimes(1);
+    expect(sharedResourceRuntimeStore.getSnapshot<SceneResource>(sceneRuntimeKey).data).toEqual(
+      expect.objectContaining({ revision: 22, materials: expect.arrayContaining([expect.objectContaining({ id: createdId })]) }),
+    );
     expect(mocks.invalidate).toHaveBeenCalledWith(
       `/v2/sessions/current/model/materials/${encodeURIComponent(createdId)}`,
       22,
@@ -1866,6 +1908,7 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       elastic_symmetry: "isotropic",
       youngs_modulus_pa: 73e9,
       poissons_ratio: 0.17,
+      crystal_rotation_so3: rotation,
     });
     expect("c11_pa" in updatedMatProps).toBe(false);
     expect("c14_pa" in updatedMatProps).toBe(false);
@@ -2002,5 +2045,370 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
         activeMaterialId: "mat:py",
       }).map((o) => o.id),
     ).toEqual(["mat:py", "mat:ggg"]);
+  });
+
+  it("gates optional uniaxial_anisotropy interaction GET on physics_stack membership to prevent spurious 404s", () => {
+    mocks.useObjectInteractionResource.mockClear();
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("disk-b")} />,
+    );
+    expect(mocks.useObjectInteractionResource).toHaveBeenCalledWith(
+      "disk-b",
+      "uniaxial_anisotropy",
+      { enabled: false },
+    );
+
+    mounted.unmount();
+    mounted = null;
+    mocks.useObjectInteractionResource.mockClear();
+
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("disk-a")} />,
+    );
+    expect(mocks.useObjectInteractionResource).toHaveBeenCalledWith(
+      "disk-a",
+      "uniaxial_anisotropy",
+      { enabled: true },
+    );
+  });
+
+  it("authors tetragonal_4mmm, orthorhombic, anisotropic Voigt-21, SO(3) Miller orientation, and Rayleigh/Kelvin-Voigt damping on a solid object", async () => {
+    mocks.sceneData = {
+      ...mocks.sceneData,
+      objects: [
+        {
+          id: "sub-21",
+          name: "Aniso Substrate",
+          role: "solid",
+          physics_stack: [],
+          material_ref: "mat-sub-21",
+        },
+      ],
+      materials: [
+        {
+          id: "mat-sub-21",
+          name: "GGG Substrate",
+          material_class: "elastic_solid",
+          properties: {
+            Ms: null,
+            Aex: null,
+            Dind: null,
+            Dbulk: null,
+            density_kg_m3: 7080,
+            elastic_symmetry: "cubic",
+            c11_pa: 285.7e9,
+            c12_pa: 114.9e9,
+            c44_pa: 90.2e9,
+          },
+        },
+      ],
+      elasticity_modules: [],
+      magnetoelastic_modules: [],
+    } as SceneResource;
+
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("sub-21")} />,
+    );
+
+    const symRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "elasticSymmetry",
+      "elasticSymmetry row",
+    );
+
+    // 1. Switch to tetragonal_4mmm and confirm c66 row renders
+    const tetItem = findElement(
+      symRow,
+      (el) => el.getAttribute("data-select-item-value") === "tetragonal_4mmm",
+      "tetragonal_4mmm select item",
+    );
+    act(() => {
+      tetItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(findElements(mounted.host, (el) => el.getAttribute("data-row") === "c66")).toHaveLength(1);
+
+    // 2. Switch to orthorhombic and confirm c22, c23, c55, c66 rows render
+    const orthoItem = findElement(
+      symRow,
+      (el) => el.getAttribute("data-select-item-value") === "orthorhombic",
+      "orthorhombic select item",
+    );
+    act(() => {
+      orthoItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    for (const key of ["c22", "c23", "c55", "c66"]) {
+      expect(findElements(mounted.host, (el) => el.getAttribute("data-row") === key)).toHaveLength(1);
+    }
+
+    // 3. Switch to anisotropic and verify Voigt-21 matrix editor seeds SPD values
+    const anisoItem = findElement(
+      symRow,
+      (el) => el.getAttribute("data-select-item-value") === "anisotropic",
+      "anisotropic select item",
+    );
+    act(() => {
+      anisoItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    const voigtEditor = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-slot") === "voigt21-matrix-editor",
+      "Voigt-21 matrix editor",
+    );
+    expect(voigtEditor.getAttribute("data-valid")).toBe("true");
+    expect(voigtEditor.textContent).toContain("Born SPD ✓");
+
+    // 4. Enable CrystalOrientationEditor and build R from Miller [1,-1,0] / [1,1,1]
+    const so3Toggle = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "INPUT" &&
+        el.getAttribute("aria-label") === "Custom crystal orientation (SO(3))",
+      "SO(3) toggle",
+    );
+    act(() => {
+      so3Toggle.click();
+    });
+    const buildMillerBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Build R from Miller",
+      "Build R from Miller button",
+    );
+    act(() => {
+      buildMillerBtn.click();
+    });
+    expect(mounted.host.textContent).toContain("SO(3) valid ✓");
+
+    // 5. Switch damping to kelvin_voigt (verify Akhiezer f·Q preview), then to rayleigh + Q-window helper
+    const dampingSelect = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "SELECT" &&
+        el.getAttribute("aria-label") === "Mechanical damping model",
+      "Mechanical damping select",
+    );
+    act(() => {
+      dampingSelect.value = "kelvin_voigt";
+      dampingSelect.dispatchEvent(new TestEvent("change", { bubbles: true }));
+    });
+    const fqPreview = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-slot") === "kelvin-voigt-fq-preview",
+      "Kelvin-Voigt fQ preview",
+    );
+    expect(fqPreview.textContent).toContain("η₁₁");
+    expect(fqPreview.textContent).toContain("η₄₄");
+
+    act(() => {
+      dampingSelect.value = "rayleigh";
+      dampingSelect.dispatchEvent(new TestEvent("change", { bubbles: true }));
+    });
+    const applyQWindowBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Apply α_R, β_R",
+      "Apply Q window button",
+    );
+    act(() => {
+      applyQWindowBtn.click();
+    });
+
+    // 6. Apply transaction and verify BOTH materials and elasticity_modules emit canonical v2.1 IR
+    const applyBtn = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        Boolean(el.textContent?.includes("Apply")) &&
+        !el.textContent.includes("α_R"),
+      "Apply button",
+    );
+    await act(async () => {
+      applyBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.commitTransaction).toHaveBeenCalledTimes(1);
+    const [tx] = mocks.commitTransaction.mock.calls[0] as [
+      {
+        merge_patch: {
+          materials: Array<{ properties: Record<string, unknown> }>;
+          elasticity_modules: Array<Record<string, unknown>>;
+        };
+      },
+    ];
+    const matProps = tx.merge_patch.materials[0]!.properties;
+    expect(matProps.elastic_symmetry).toBe("anisotropic");
+    expect(Array.isArray(matProps.voigt_21_pa)).toBe(true);
+    expect((matProps.voigt_21_pa as number[]).length).toBe(21);
+    expect(Array.isArray(matProps.crystal_rotation_so3)).toBe(true);
+    expect(matProps.mechanical_damping).toMatchObject({
+      kind: "rayleigh",
+      alpha_r_per_s: expect.any(Number),
+      beta_r_s: expect.any(Number),
+    });
+    expect("mechanical_damping_eta_m_per_s" in matProps).toBe(false);
+
+    expect(tx.merge_patch.elasticity_modules[0]).toMatchObject({
+      id: "sub-21_elasticity",
+      stiffness: {
+        symmetry: "anisotropic_voigt21",
+        upper_triangle_pa: matProps.voigt_21_pa,
+      },
+      crystal_rotation_so3: matProps.crystal_rotation_so3,
+      damping: matProps.mechanical_damping,
+    });
+  });
+
+  it("emits exact fullmag-ir symmetry tags and resolved damping payloads in buildCanonicalElasticityModuleIR", () => {
+    const baseDraft = {
+      density: 4250,
+      elasticSymmetry: "tetragonal_4mmm" as const,
+      youngsModulusPa: 200e9,
+      poissonsRatio: 0.3,
+      c11: 268e9,
+      c22: 210e9,
+      c12: 175e9,
+      c13: 147e9,
+      c23: 80e9,
+      c14: 9e9,
+      c33: 484e9,
+      c44: 124e9,
+      c55: 68e9,
+      c66: 190e9,
+      voigt21Pa: [
+        268e9, 175e9, 147e9, 0, 0, 0,
+        268e9, 147e9, 0, 0, 0,
+        484e9, 0, 0, 0,
+        124e9, 0, 0,
+        124e9, 0,
+        190e9,
+      ],
+      crystalRotationSo3: null,
+      mechanicalDampingKind: "kelvin_voigt" as const,
+      mechanicalDampingEta: 0,
+      kelvinVoigtMode: "fq" as const,
+      kelvinVoigtFqL: 1e13,
+      kelvinVoigtFqT: 1e13,
+      kelvinVoigtPaS: new Array<number>(21).fill(0),
+      rayleighAlphaR: 0,
+      rayleighBetaR: 0,
+    };
+
+    const tetIr = buildCanonicalElasticityModuleIR("obj-tet", baseDraft, null);
+    expect(tetIr?.stiffness).toEqual({
+      symmetry: "tetragonal4mmm",
+      c11_pa: 268e9,
+      c12_pa: 175e9,
+      c13_pa: 147e9,
+      c33_pa: 484e9,
+      c44_pa: 124e9,
+      c66_pa: 190e9,
+    });
+    expect(tetIr?.damping).toMatchObject({
+      kind: "kelvin_voigt",
+      viscosity_voigt_pa_s: expect.any(Array),
+    });
+    expect(
+      (tetIr?.damping as { viscosity_voigt_pa_s: number[] }).viscosity_voigt_pa_s,
+    ).toHaveLength(21);
+
+    const orthoIr = buildCanonicalElasticityModuleIR(
+      "obj-ortho",
+      {
+        ...baseDraft,
+        elasticSymmetry: "orthorhombic",
+        c11: 250e9,
+        c22: 210e9,
+        c33: 230e9,
+        c12: 95e9,
+        c13: 85e9,
+        c23: 80e9,
+        c44: 72e9,
+        c55: 68e9,
+        c66: 75e9,
+        mechanicalDampingKind: "combined",
+        mechanicalDampingEta: 350,
+        kelvinVoigtPaS: (tetIr?.damping as { viscosity_voigt_pa_s: number[] })
+          .viscosity_voigt_pa_s,
+      },
+      null,
+    );
+    expect(orthoIr?.stiffness).toEqual({
+      symmetry: "orthorhombic",
+      c11_pa: 250e9,
+      c22_pa: 210e9,
+      c33_pa: 230e9,
+      c12_pa: 95e9,
+      c13_pa: 85e9,
+      c23_pa: 80e9,
+      c44_pa: 72e9,
+      c55_pa: 68e9,
+      c66_pa: 75e9,
+    });
+    expect(orthoIr?.damping).toEqual({
+      kind: "combined",
+      eta_m_per_s: 350,
+      viscosity_voigt_pa_s: (tetIr?.damping as { viscosity_voigt_pa_s: number[] })
+        .viscosity_voigt_pa_s,
+    });
+  });
+
+  it("hydrates and commits v2.1 Barnett/EdH, Nanson shape rotation, normalized shape_normal, and Taylor-Hood P2/P1 header fact", () => {
+    const scene = {
+      revision: 9,
+      objects: [
+        { id: "yig-v21", name: "YIG Film", role: "magnet", material_ref: "mat-yig", physics_stack: [] },
+        { id: "pdms-sub", name: "PDMS Elastomer", role: "solid", material_ref: "mat-pdms", physics_stack: [] },
+      ],
+      materials: [
+        { id: "mat-yig", name: "YIG", material_class: "magnetoelastic", properties: { Ms: 140e3, Aex: 3.7e-12, alpha: 0.001 } },
+        {
+          id: "mat-pdms",
+          name: "PDMS",
+          material_class: "elastic_solid",
+          properties: {
+            density_kg_m3: 970,
+            elastic_symmetry: "isotropic",
+            youngs_modulus_pa: 3e6,
+            poissons_ratio: 0.4995,
+          },
+        },
+      ],
+      magnetoelastic_modules: [
+        {
+          id: "yig-v21_magnetoelastic",
+          object_id: "yig-v21",
+          law: { kind: "cubic", name: "yig_mel", b1: 3.48e5, b2: 6.96e5 },
+          include_lattice_rotation: true,
+          include_barnett_gyromagnetic: true,
+          include_shape_rotation: true,
+          anisotropy_reference: "stress_free",
+          shape_normal: [0, 0.6, 0.8],
+        },
+      ],
+    } as never;
+
+    const melDraft = buildBaselineMaterialDraft("yig-v21", "YIG Film", scene);
+    expect(melDraft.includeBarnettGyromagnetic).toBe(true);
+    expect(melDraft.includeShapeRotation).toBe(true);
+    expect(melDraft.shapeNormal).toEqual([0, 0.6, 0.8]);
+
+    const rebuilt = buildCanonicalMagnetoelasticModuleIR(
+      "yig-v21",
+      {
+        ...melDraft,
+        includeBarnettGyromagnetic: false,
+        includeShapeRotation: true,
+        shapeNormal: [0, 3, 4],
+      },
+      null,
+    );
+    expect(rebuilt.include_barnett_gyromagnetic).toBe(false);
+    expect(rebuilt.include_shape_rotation).toBe(true);
+    expect(rebuilt.shape_normal).toEqual([0, 0.6, 0.8]);
+
+    // Near-incompressible elastomer surfaces automatic Taylor-Hood P2/P1 fact in header
+    const pdmsDraft = buildBaselineMaterialDraft("pdms-sub", "PDMS Elastomer", scene);
+    const pdmsFacts = buildMaterialHeaderFacts(pdmsDraft);
+    expect(pdmsFacts.some((f) => f.id === "taylor-hood" && String(f.value).includes("Taylor-Hood P2/P1"))).toBe(
+      true,
+    );
   });
 }, 25_000);

@@ -107,7 +107,7 @@ pub use physics_graph::{
     resolve_physics_modules, ResolvedPhysicsModule,
 };
 pub use preparation::{
-    assess_selective_reuse, NativeFemMeshSpaceEvidence, PreparationCertificate,
+    accepted_fem_eigen_preparation_plan, assess_selective_reuse, NativeFemMeshSpaceEvidence, PreparationCertificate,
     PreparationJacobianQualityCertificate, PreparationMarkerCertificate,
     PreparationMaterialization, PreparationPlan, PreparationPlanError, PreparationPlanSource,
     PreparationProducer, PreparationProducerKind, PreparationQualityCertificate,

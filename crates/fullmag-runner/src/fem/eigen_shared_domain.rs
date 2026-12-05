@@ -1,3 +1,7 @@
+use super::eigen_capability::{
+    native_cpu_modal_window_has_floquet_dynamic_demag_path,
+    native_shared_domain_cpu_modal_supported,
+};
 use super::eigen_certificate::{
     build_owned_modal_certificate_v6_binding, modal_v6_error, MODAL_CERTIFICATE_BINDING_ACCEPTED,
 };
@@ -5,7 +9,7 @@ use super::eigen_constants::{
     MODAL_LINEARIZATION_TERM_ANISOTROPY,
     MODAL_LINEARIZATION_TERM_DEMAG, MODAL_LINEARIZATION_TERM_EXCHANGE,
     MODAL_LINEARIZATION_TERM_FIELD, SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL,
-    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON,
+    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON, GAMMA_K_TOLERANCE_RAD_PER_M,
 };
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use fullmag_fem_sys as ffi;
@@ -497,6 +501,7 @@ use super::eigen_math::vector_norm;
 use super::eigen_policy::{
     k0_kittel_periodic_airbox_validation_requested, native_modal_target_frequency_hz,
     open_airbox_k0_modal_requested, resolved_demag_realization,
+    shared_domain_k0_modal_requested,
 };
 use super::eigen_projection::tangent_bases;
 use super::eigen_reduction::validate_shared_domain_tangent_frame_transport;
@@ -507,7 +512,9 @@ use super::eigen_shared_domain_geometry::{
     OwnedModalEigenCsrMatrix, OwnedModalEigenPoissonAirboxBlockProblem,
 };
 use super::eigen_types::SharedDomainLinearizationState;
-use super::equilibrium_identity::equilibrium_material_signature;
+use super::equilibrium_identity::{
+    constant_uniaxial_descriptor, equilibrium_material_signature,
+};
 use crate::native_fem;
 use crate::types::RunError;
 use fullmag_engine::fem::FemLlgProblem;
@@ -1779,6 +1786,36 @@ pub(super) fn full_physical_magnetic_reduction_map(topology: &MeshTopology) -> R
     }
 }
 
+fn shared_domain_floquet_uniform_ku1_admitted(plan: &FemEigenPlanIR) -> bool {
+    if !plan
+        .material
+        .uniaxial_anisotropy
+        .is_some_and(|coefficient| coefficient != 0.0)
+        || plan.material.ku_field.is_some()
+        || !constant_uniaxial_descriptor(&plan.material)
+            .is_ok_and(|descriptor| descriptor.is_some())
+        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+    {
+        return false;
+    }
+
+    let nonzero_cpu_floquet =
+        native_cpu_modal_window_has_floquet_dynamic_demag_path(plan);
+    let normalized_gamma_cpu_k0 = matches!(
+        plan.spin_wave_bc.kind(),
+        fullmag_ir::SpinWaveBoundaryKindIR::Periodic
+    ) && matches!(
+        plan.k_sampling.as_ref(),
+        Some(fullmag_ir::KSamplingIR::Single { k_vector })
+            if k_vector.iter().all(|value| {
+                value.is_finite() && value.abs() <= GAMMA_K_TOLERANCE_RAD_PER_M
+            })
+    ) && shared_domain_k0_modal_requested(plan)
+        && native_shared_domain_cpu_modal_supported(plan);
+
+    nonzero_cpu_floquet || normalized_gamma_cpu_k0
+}
+
 pub(super) fn validate_shared_domain_modal_scope(
     plan: &FemEigenPlanIR,
     topology: &MeshTopology,
@@ -1852,8 +1889,11 @@ pub(super) fn validate_shared_domain_modal_scope(
             });
         }
     }
+    let active_ku1 = plan
+        .material
+        .uniaxial_anisotropy
+        .is_some_and(|coefficient| coefficient != 0.0);
     let unsupported_anisotropy = [
-        plan.material.uniaxial_anisotropy,
         plan.material.uniaxial_anisotropy_k2,
         plan.material.cubic_anisotropy_kc1,
         plan.material.cubic_anisotropy_kc2,
@@ -1872,7 +1912,8 @@ pub(super) fn validate_shared_domain_modal_scope(
         .into_iter()
         .flatten()
         .flatten()
-        .any(|value| *value != 0.0);
+        .any(|value| *value != 0.0)
+        || (active_ku1 && !shared_domain_floquet_uniform_ku1_admitted(plan));
     let unsupported_local_term = unsupported_anisotropy
         || (plan.material.a_field.is_some() && plan.mtj_interfaces.is_none())
         || plan.material.dind_field.is_some()

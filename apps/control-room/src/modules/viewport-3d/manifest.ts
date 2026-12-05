@@ -23,6 +23,7 @@ import type {
   Viewport3DScaleUnitMode,
 } from "./viewport3dStore";
 import type { Viewport3DAppearanceSection } from "./viewport3dAppearancePreferences";
+import type { Viewport3DTrimPreset } from "./viewport3dTrimModel";
 import type { Viewport3DVisualProfileId } from "./viewport3dVisualProfile";
 
 function isSavedMaterializedDatasetSelection(context: CommandContext): boolean {
@@ -213,6 +214,42 @@ const FDM_TOPOGRAPHY_COMPONENT_COMMANDS: Array<{
     title: "Use Y FDM Topography",
   },
 ];
+const TRIM_PRESET_COMMANDS: Array<{
+  id: string;
+  preset: Viewport3DTrimPreset;
+  title: string;
+}> = [
+  {
+    id: "viewport-3d.trim-preset-half-x",
+    preset: "half-x",
+    title: "Trim 3D Scene: Half X",
+  },
+  {
+    id: "viewport-3d.trim-preset-half-y",
+    preset: "half-y",
+    title: "Trim 3D Scene: Half Y",
+  },
+  {
+    id: "viewport-3d.trim-preset-half-z",
+    preset: "half-z",
+    title: "Trim 3D Scene: Half Z",
+  },
+  {
+    id: "viewport-3d.trim-preset-quarter",
+    preset: "quarter",
+    title: "Trim 3D Scene: Quarter Cutaway",
+  },
+  {
+    id: "viewport-3d.trim-preset-octant",
+    preset: "octant",
+    title: "Trim 3D Scene: Octant Cutaway",
+  },
+  {
+    id: "viewport-3d.trim-preset-slab-z",
+    preset: "slab-z",
+    title: "Trim 3D Scene: Z Slab",
+  },
+];
 
 function fdmTopographyDisabledReason(context: CommandContext): string | null {
   const resource = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
@@ -364,6 +401,63 @@ export const viewport3dManifest: ModuleManifest = {
         isActive: () => viewport3dStore.getSnapshot().widgets.inspectEnabled,
         run: () => {
           viewport3dStore.toggleInspect();
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.trim-toggle",
+        title: "Toggle 3D Trim Cutaway",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        isActive: () => viewport3dStore.getSnapshot().widgets.trim.mode !== "off",
+        run: () => {
+          viewport3dStore.toggleTrim();
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.trim-reset",
+        title: "Reset 3D Trim Cutaway",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        run: () => {
+          viewport3dStore.resetTrim();
+          return { status: "completed" };
+        },
+      },
+      ...TRIM_PRESET_COMMANDS.map((command) => ({
+        id: command.id,
+        title: command.title,
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport" as const,
+        run: () => {
+          viewport3dStore.applyTrimPreset(command.preset);
+          return { status: "completed" as const };
+        },
+      })),
+      {
+        id: "viewport-3d.dynamic-camera-peel-toggle",
+        title: "Toggle Dynamic Camera Proximity Peel",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        isActive: () => viewport3dStore.getSnapshot().widgets.dynamicCameraPeel.enabled,
+        run: () => {
+          viewport3dStore.toggleDynamicCameraPeel();
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "viewport-3d.dynamic-camera-peel-reset",
+        title: "Reset Dynamic Camera Proximity Peel",
+        group: "viewport-3d",
+        category: "Viewport",
+        scope: "viewport",
+        run: () => {
+          viewport3dStore.resetDynamicCameraPeel();
           return { status: "completed" };
         },
       },

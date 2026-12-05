@@ -25,6 +25,7 @@ import type { PendingForm } from "@/kernel/authoring/PendingFormRegistry";
 import { useKernel } from "@/kernel/KernelContext";
 import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
 import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import { isScriptCursorSelectionKind } from "@/kernel/selection/selectionTypes";
 import {
   sessionRequestScopeKey,
   sessionResourceIdentityFromStatus,
@@ -73,6 +74,7 @@ import {
   type ScriptEditorActionResult,
   type ScriptSaveActionInput,
 } from "./scriptEditorHostActions";
+import { buildScriptCursorSelection } from "./scriptCursorBridge";
 import {
   scriptEditorStore,
   useScriptEditorState,
@@ -146,7 +148,9 @@ export function ScriptAuthoringSessionBridge() {
   );
 
   const hydrated = useScriptEditorState((s) => s.hydrated);
+  const origin = useScriptEditorState((s) => s.origin);
   const bufferSource = useScriptEditorState((s) => s.bufferSource);
+  const appliedSource = useScriptEditorState((s) => s.appliedSource);
   const bufferRevision = useScriptEditorState((s) => s.bufferRevision);
   const cursorByteOffset = useScriptEditorState((s) => s.cursorByteOffset);
   const syncState = useScriptEditorState((s) => s.syncState);
@@ -466,6 +470,21 @@ export function ScriptAuthoringSessionBridge() {
           scriptEditorStore.setAnalysis(response.analysis, {
             bufferRevision: capturedRevision,
           });
+          // Sync authoritative CST CursorContext into SelectionController whenever
+          // the user is actively inspecting a script cursor target so the inspector
+          // never stays one-click behind `/analyze`.
+          const latestSnap = scriptEditorStore.getSnapshot();
+          const currentSel = kernel.selection?.get?.();
+          if (
+            currentSel &&
+            isScriptCursorSelectionKind(currentSel.kind) &&
+            latestSnap.cursorByteOffset === capturedCursor
+          ) {
+            kernel.selection.set(
+              buildScriptCursorSelection(latestSnap, capturedCursor),
+              "script-editor",
+            );
+          }
         })
         .catch(() => {
           // Aborted or transient failure; next edit re-analyzes cleanly.
@@ -476,7 +495,7 @@ export function ScriptAuthoringSessionBridge() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api]);
+  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api, kernel.selection]);
 
   // 8. Auto-sync surgical `/patch` when SceneDocument advances in IN_SYNC
   //    (or right after an approved Disjoint-Span Rebase).
@@ -503,8 +522,12 @@ export function ScriptAuthoringSessionBridge() {
     const approvedRebase =
       pendingRebaseAfterSceneRevRef.current !== null &&
       liveSceneRevision > pendingRebaseAfterSceneRevRef.current;
+    const cleanBuffer = snap.bufferSource === snap.appliedSource;
     const cleanInSync =
-      snap.bufferSource === snap.appliedSource && !snap.unpatchedSceneDrift;
+      cleanBuffer &&
+      (!snap.unpatchedSceneDrift ||
+        snap.origin === "generated" ||
+        snap.origin === "none");
     if (!cleanInSync && !approvedRebase) {
       return;
     }
@@ -750,6 +773,99 @@ export function ScriptAuthoringSessionBridge() {
     }
   }, [kernel.layout]);
 
+  const syncUnpatchedScript = useCallback(async (): Promise<ScriptEditorActionResult> => {
+    const snap = scriptEditorStore.getSnapshot();
+    if (snap.runLocked) {
+      return {
+        status: "failed",
+        message:
+          snap.runLockedReason ??
+          "Cannot sync script while a simulation run is active.",
+      };
+    }
+
+    // Only apply the editor buffer back onto SceneDocument when the user has
+    // actually edited the script buffer to reconcile the unpatched UI changes.
+    if (snap.bufferSource !== snap.appliedSource) {
+      return applyToSceneRef.current();
+    }
+
+    // For Fullmag-managed generated/scratch scripts whose buffer has no local
+    // edits, regenerate the script FROM the current SceneDocument instead of
+    // re-applying the stale buffer (which would overwrite the user's UI edits!).
+    if (
+      snap.origin !== "user_file" &&
+      typeof kernel.api?.model?.syncAuthoringScript === "function"
+    ) {
+      try {
+        const expectedRev =
+          sceneRevisionOf(liveSceneRef.current) ??
+          snap.liveSceneRevision ??
+          undefined;
+        await kernel.api.model.syncAuthoringScript(
+          expectedRev !== undefined
+            ? { expected_scene_revision: expectedRev }
+            : {},
+          sessionScopeKeyRef.current
+            ? { sessionScopeKey: sessionScopeKeyRef.current }
+            : undefined,
+        );
+        if (typeof kernel.api?.model?.getScript === "function") {
+          const fresh = await kernel.api.model.getScript(
+            sessionScopeKeyRef.current
+              ? { sessionScopeKey: sessionScopeKeyRef.current }
+              : undefined,
+          );
+          const effectiveLiveRev =
+            sceneRevisionOf(liveSceneRef.current) ??
+            fresh.scene_revision ??
+            snap.liveSceneRevision;
+          scriptEditorStore.hydrateFromServer(
+            buildHydrationPayloadFromResponse(fresh, {
+              sessionId: sessionIdRef.current,
+              liveSceneRevision: effectiveLiveRev,
+              forceReplaceBuffer: true,
+            }),
+          );
+          if (typeof effectiveLiveRev === "number") {
+            lastSyncedSceneRevRef.current = effectiveLiveRev;
+          }
+          if (
+            typeof fresh.script_revision === "number" &&
+            Number.isFinite(fresh.script_revision)
+          ) {
+            kernel.authoringHistory?.syncScriptRevision(fresh.script_revision);
+          }
+        } else {
+          refetchScript();
+        }
+        return {
+          status: "completed",
+          message: "Synchronized canonical script from the current scene.",
+        };
+      } catch (error) {
+        return {
+          status: "failed",
+          message: errorMessageOf(error),
+        };
+      }
+    }
+
+    // Untouched user_file behind the scene: open the editor for manual
+    // reconciliation rather than overwriting the scene with stale Python.
+    reviewUnpatchedInScript();
+    return {
+      status: "cancelled",
+      message:
+        "Edit your script to reflect the UI changes before applying, or choose canonical scene fallback.",
+    };
+  }, [
+    kernel.api,
+    kernel.authoringHistory,
+    refetchScript,
+    reviewUnpatchedInScript,
+  ]);
+
   // 10. Register live host actions.
   useEffect(() => {
     return registerScriptEditorHostActions({
@@ -757,7 +873,7 @@ export function ScriptAuthoringSessionBridge() {
       saveToDisk,
       reloadFromDisk,
       keepBuffer,
-      syncUnpatchedScript: () => applyToScene(),
+      syncUnpatchedScript,
       reviewUnpatchedInScript,
       requestAnalyze: async (input) => {
         if (typeof kernel.api?.model?.analyzeScript !== "function") return;
@@ -779,6 +895,7 @@ export function ScriptAuthoringSessionBridge() {
     saveToDisk,
     reloadFromDisk,
     keepBuffer,
+    syncUnpatchedScript,
     reviewUnpatchedInScript,
     kernel.api,
   ]);
@@ -1258,15 +1375,20 @@ export function ScriptAuthoringSessionBridge() {
     setUnpatchedComputeBusy("sync");
     setUnpatchedComputeError(null);
     try {
-      const result = await applyToSceneRef.current();
+      const result = await syncUnpatchedScript();
       if (result.status === "completed") {
+        setUnpatchedComputePrompt(null);
+        setUnpatchedComputeError(null);
+        return;
+      }
+      if (result.status === "cancelled") {
         setUnpatchedComputePrompt(null);
         setUnpatchedComputeError(null);
         return;
       }
       if (result.status === "failed") {
         setUnpatchedComputeError(
-          result.message ?? "Applying script edits did not complete.",
+          result.message ?? "Synchronizing script did not complete.",
         );
       }
     } catch (error) {
@@ -1274,7 +1396,7 @@ export function ScriptAuthoringSessionBridge() {
     } finally {
       setUnpatchedComputeBusy(null);
     }
-  }, []);
+  }, [syncUnpatchedScript]);
 
   const handleUnpatchedComputeFallback = useCallback(async () => {
     if (!unpatchedComputePrompt) return;
@@ -1350,6 +1472,10 @@ export function ScriptAuthoringSessionBridge() {
         <ScriptUnpatchedComputeDialog
           open
           unpatchedItems={unpatchedItems}
+          canRegenerateFromScene={
+            origin !== "user_file" && bufferSource === appliedSource
+          }
+          hasBufferEdits={bufferSource !== appliedSource}
           busyAction={unpatchedComputeBusy}
           errorMessage={unpatchedComputeError}
           onSyncScript={handleUnpatchedComputeSync}

@@ -65,6 +65,7 @@ function publishScene(
   scene: SceneResource,
   rev: number | string | null | undefined,
   sessionScopeKey: string | null,
+  resourceCacheScope: string | null | undefined,
 ) {
   publishCommittedSceneResource(
     resources,
@@ -73,6 +74,7 @@ function publishScene(
     undefined,
     true,
     sessionScopeKey,
+    resourceCacheScope,
   );
 }
 
@@ -295,7 +297,7 @@ export async function syncMaterialPhysicsAutoActivation(
           latestRevision = studyTx.scene_revision;
           latestCommittedScene = studyTx.committed_scene;
           interactionTouched = true;
-          publishScene(resources, studyTx.committed_scene, studyTx.scene_revision, sessionScopeKey);
+          publishScene(resources, studyTx.committed_scene, studyTx.scene_revision, sessionScopeKey, api.resourceCacheScope);
         } catch (error) {
           const labels = [
             ...(enableDemag ? ["Demag"] : []),
@@ -406,7 +408,20 @@ export async function commitObjectMaterialDraft({
         draft.c13 !== prev.c13 ||
         draft.c33 !== prev.c33 ||
         draft.c14 !== prev.c14 ||
-        draft.mechanicalDampingEta !== prev.mechanicalDampingEta));
+        draft.c22 !== prev.c22 ||
+        draft.c23 !== prev.c23 ||
+        draft.c55 !== prev.c55 ||
+        draft.c66 !== prev.c66 ||
+        JSON.stringify(draft.voigt21Pa) !== JSON.stringify(prev.voigt21Pa) ||
+        JSON.stringify(draft.crystalRotationSo3) !== JSON.stringify(prev.crystalRotationSo3) ||
+        draft.mechanicalDampingKind !== prev.mechanicalDampingKind ||
+        draft.mechanicalDampingEta !== prev.mechanicalDampingEta ||
+        draft.kelvinVoigtMode !== prev.kelvinVoigtMode ||
+        draft.kelvinVoigtFqL !== prev.kelvinVoigtFqL ||
+        draft.kelvinVoigtFqT !== prev.kelvinVoigtFqT ||
+        JSON.stringify(draft.kelvinVoigtPaS) !== JSON.stringify(prev.kelvinVoigtPaS) ||
+        draft.rayleighAlphaR !== prev.rayleighAlphaR ||
+        draft.rayleighBetaR !== prev.rayleighBetaR));
 
   const magnetoelasticParamsChanged =
     effectiveMagnetoelasticActive !== prevMagnetoelasticActive ||
@@ -418,7 +433,10 @@ export async function commitObjectMaterialDraft({
         draft.b3 !== prev.b3 ||
         draft.b4 !== prev.b4 ||
         draft.anisotropyReference !== prev.anisotropyReference ||
-        draft.includeLatticeRotation !== prev.includeLatticeRotation));
+        draft.includeLatticeRotation !== prev.includeLatticeRotation ||
+        draft.includeBarnettGyromagnetic !== prev.includeBarnettGyromagnetic ||
+        draft.includeShapeRotation !== prev.includeShapeRotation ||
+        JSON.stringify(draft.shapeNormal) !== JSON.stringify(prev.shapeNormal)));
 
   const needsElasticityModuleSync =
     !isExplicitUnassign &&
@@ -543,7 +561,7 @@ export async function commitObjectMaterialDraft({
     latestRevision = tx.scene_revision;
     latestCommittedScene = tx.committed_scene;
     const rev = fallbackRevision(latestRevision);
-    publishScene(resources, tx.committed_scene, rev, sessionScopeKey);
+    publishScene(resources, tx.committed_scene, rev, sessionScopeKey, api.resourceCacheScope);
     invalidateMaterialCommitResources(
       resources,
       objectId,
@@ -573,7 +591,7 @@ export async function commitObjectMaterialDraft({
     latestRevision = patchedScene.revision ?? latestRevision;
     latestCommittedScene = patchedScene;
     materialTouched = true;
-    publishScene(resources, patchedScene, patchedScene.revision, sessionScopeKey);
+    publishScene(resources, patchedScene, patchedScene.revision, sessionScopeKey, api.resourceCacheScope);
   } else {
     if (shouldCreateNewMaterial && resolvedMatId) {
       const createdName = draft.materialName.trim() || `Material (${draft.objectName})`;
@@ -601,7 +619,7 @@ export async function commitObjectMaterialDraft({
           [],
           authoringWriteOptions(latestRevision, sessionScopeKey),
         );
-        publishScene(resources, tx.committed_scene, tx.scene_revision, sessionScopeKey);
+        publishScene(resources, tx.committed_scene, tx.scene_revision, sessionScopeKey, api.resourceCacheScope);
         try {
           const patchedScene = await api.model.patchObject(
             objectId,
@@ -622,7 +640,7 @@ export async function commitObjectMaterialDraft({
         }
       }
       materialTouched = true;
-      publishScene(resources, latestCommittedScene, latestRevision, sessionScopeKey);
+      publishScene(resources, latestCommittedScene, latestRevision, sessionScopeKey, api.resourceCacheScope);
     } else if (resolvedMatId) {
       if (materialReassigned) {
         const patchedScene = await api.model.patchObject(
@@ -633,7 +651,7 @@ export async function commitObjectMaterialDraft({
         latestRevision = patchedScene.revision ?? latestRevision;
         latestCommittedScene = patchedScene;
         materialTouched = true;
-        publishScene(resources, patchedScene, patchedScene.revision, sessionScopeKey);
+        publishScene(resources, patchedScene, patchedScene.revision, sessionScopeKey, api.resourceCacheScope);
       }
       if (constantsChanged) {
         const existingMat = sceneData?.materials?.find((m) => m.id === resolvedMatId);
@@ -668,7 +686,7 @@ export async function commitObjectMaterialDraft({
         latestRevision = tx.scene_revision;
         latestCommittedScene = tx.committed_scene;
         materialTouched = true;
-        publishScene(resources, tx.committed_scene, tx.scene_revision, sessionScopeKey);
+        publishScene(resources, tx.committed_scene, tx.scene_revision, sessionScopeKey, api.resourceCacheScope);
       }
     }
 
@@ -698,7 +716,7 @@ export async function commitObjectMaterialDraft({
       latestRevision = mergeTx.scene_revision;
       latestCommittedScene = mergeTx.committed_scene;
       materialTouched = true;
-      publishScene(resources, mergeTx.committed_scene, mergeTx.scene_revision, sessionScopeKey);
+      publishScene(resources, mergeTx.committed_scene, mergeTx.scene_revision, sessionScopeKey, api.resourceCacheScope);
     }
   }
 

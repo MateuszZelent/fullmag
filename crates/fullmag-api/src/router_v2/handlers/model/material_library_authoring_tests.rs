@@ -446,3 +446,258 @@ fn object_patch_allows_legacy_ferromagnet_on_conductor_and_rejects_elastic_or_ma
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert_eq!(value, before);
 }
+
+#[test]
+fn solid_material_patch_exclusivity_for_damping_and_crystal_rotation_precedence() {
+    let mut value = solid_scene();
+    // 1. Create GGG with legacy scalar mechanical_damping_eta_m_per_s and assign to solid.
+    let create_ggg: AuthoringTransactionRequest = serde_json::from_value(json!({
+        "kind": "create_material",
+        "base_revision": 4,
+        "material_id": "mat:ggg_damped",
+        "name": "GGG Damped",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 7080.0,
+            "elastic_symmetry": "cubic",
+            "c11_pa": 285.7e9,
+            "c12_pa": 114.9e9,
+            "c44_pa": 90.2e9,
+            "mechanical_damping_eta_m_per_s": 2500.0
+        },
+        "assign_to_object_id": "substrate"
+    }))
+    .unwrap();
+    apply_authoring_transaction(&mut value, create_ggg).unwrap();
+    assert_eq!(
+        value.elasticity_modules[0].damping,
+        fullmag_ir::MechanicalDampingIR::MassProportional {
+            eta_m_per_s: 2500.0
+        }
+    );
+
+    // 2. Single-PATCH switch from legacy scalar eta_m to Rayleigh automatically clears eta_m
+    //    and updates ObjectElasticityModuleIR.
+    let to_rayleigh: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": {
+            "mechanical_damping": {
+                "kind": "rayleigh",
+                "alpha_r_per_s": 120.0,
+                "beta_r_s": 2.5e-12
+            }
+        }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", to_rayleigh).unwrap();
+    assert!(value.materials[0]
+        .properties
+        .mechanical_damping_eta_m_per_s
+        .is_none());
+    assert_eq!(
+        value.elasticity_modules[0].damping,
+        fullmag_ir::MechanicalDampingIR::Rayleigh {
+            alpha_r_per_s: 120.0,
+            beta_r_s: 2.5e-12,
+        }
+    );
+
+    // 3. Single-PATCH switch to Kelvin-Voigt from_fQ materializes viscosity into ObjectElasticityModuleIR.
+    let to_kv_fq: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": {
+            "mechanical_damping": {
+                "kind": "kelvin_voigt",
+                "fq_longitudinal_hz": 1.0e13,
+                "fq_transverse_hz": 5.0e12
+            }
+        }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", to_kv_fq).unwrap();
+    assert!(matches!(
+        value.elasticity_modules[0].damping,
+        fullmag_ir::MechanicalDampingIR::KelvinVoigt { .. }
+    ));
+
+    // 4. Single-PATCH switch back to scalar mechanical_damping_eta_m_per_s automatically clears mechanical_damping.
+    let back_to_eta: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": { "mechanical_damping_eta_m_per_s": 900.0 }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", back_to_eta).unwrap();
+    assert!(value.materials[0].properties.mechanical_damping.is_none());
+    assert_eq!(
+        value.materials[0].properties.mechanical_damping_eta_m_per_s,
+        Some(900.0)
+    );
+    assert_eq!(
+        value.elasticity_modules[0].damping,
+        fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s: 900.0 }
+    );
+
+    // 5. Explicitly sending BOTH conflicting damping fields in the same PATCH fails closed (400) without mutation.
+    let before_conflict = value.clone();
+    let conflicting_patch: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": {
+            "mechanical_damping_eta_m_per_s": 900.0,
+            "mechanical_damping": {
+                "kind": "rayleigh",
+                "alpha_r_per_s": 50.0,
+                "beta_r_s": 1.0e-12
+            }
+        }
+    }))
+    .unwrap();
+    let err = apply_patch_material_transaction(
+        &mut value,
+        Some(4),
+        "mat:ggg_damped",
+        conflicting_patch,
+    )
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(value, before_conflict);
+
+    // 6. Crystal rotation SO(3) precedence:
+    //    (a) Patching crystal_rotation_so3 flows into ObjectElasticityModuleIR instead of being clobbered.
+    let rot_a = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let set_rot_a: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": { "crystal_rotation_so3": rot_a }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", set_rot_a).unwrap();
+    assert_eq!(value.materials[0].properties.crystal_rotation_so3, Some(rot_a));
+    assert_eq!(value.elasticity_modules[0].crystal_rotation_so3, Some(rot_a));
+
+    //    (b) Patching crystal_rotation_so3 to a different SO(3) updates ObjectElasticityModuleIR.
+    let rot_b = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let set_rot_b: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": { "crystal_rotation_so3": rot_b }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", set_rot_b).unwrap();
+    assert_eq!(value.elasticity_modules[0].crystal_rotation_so3, Some(rot_b));
+
+    //    (c) Explicitly clearing crystal_rotation_so3 via null clears ObjectElasticityModuleIR too.
+    let clear_rot: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": { "crystal_rotation_so3": null }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", clear_rot).unwrap();
+    assert!(value.materials[0].properties.crystal_rotation_so3.is_none());
+    assert!(value.elasticity_modules[0].crystal_rotation_so3.is_none());
+
+    //    (d) When material has no crystal_rotation_so3 but the object's module has an existing orientation,
+    //        patching an unrelated constant preserves the existing module orientation.
+    value.elasticity_modules[0].crystal_rotation_so3 = Some(rot_a);
+    let patch_c11: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": { "c11_pa": 290.0e9 }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:ggg_damped", patch_c11).unwrap();
+    assert_eq!(value.elasticity_modules[0].crystal_rotation_so3, Some(rot_a));
+}
+
+#[test]
+fn solid_material_create_and_patch_supports_tetragonal_orthorhombic_and_anisotropic_ir() {
+    let mut value = solid_scene();
+    let rot = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut visc = [0.0_f64; 21];
+    for idx in fullmag_authoring::VOIGT21_DIAGONAL_INDICES {
+        visc[idx] = 1.5e-3;
+    }
+
+    // Create Tetragonal 4/mmm + SO(3) + Combined damping directly assigned to solid.
+    let create_tet: AuthoringTransactionRequest = serde_json::from_value(json!({
+        "kind": "create_material",
+        "base_revision": 4,
+        "material_id": "mat:rutile",
+        "name": "Rutile",
+        "material_class": "elastic_solid",
+        "properties": {
+            "density_kg_m3": 4250.0,
+            "elastic_symmetry": "tetragonal_4mmm",
+            "c11_pa": 268.0e9,
+            "c12_pa": 175.0e9,
+            "c13_pa": 147.0e9,
+            "c33_pa": 484.0e9,
+            "c44_pa": 124.0e9,
+            "c66_pa": 190.0e9,
+            "crystal_rotation_so3": rot,
+            "mechanical_damping": {
+                "kind": "combined",
+                "eta_m_per_s": 300.0,
+                "viscosity_voigt_pa_s": visc
+            }
+        },
+        "assign_to_object_id": "substrate"
+    }))
+    .unwrap();
+    apply_authoring_transaction(&mut value, create_tet).unwrap();
+    assert!(matches!(
+        value.elasticity_modules[0].stiffness,
+        fullmag_ir::StiffnessTensorIR::Tetragonal4mmm { c66_pa, .. } if c66_pa == 190.0e9
+    ));
+    assert_eq!(value.elasticity_modules[0].crystal_rotation_so3, Some(rot));
+    assert_eq!(
+        value.elasticity_modules[0].damping,
+        fullmag_ir::MechanicalDampingIR::Combined {
+            eta_m_per_s: 300.0,
+            viscosity_voigt_pa_s: visc,
+        }
+    );
+
+    // Switch symmetry to Orthorhombic via PATCH.
+    let to_ortho: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": {
+            "elastic_symmetry": "orthorhombic",
+            "c11_pa": 220.0e9,
+            "c12_pa": 60.0e9,
+            "c13_pa": 50.0e9,
+            "c22_pa": 200.0e9,
+            "c23_pa": 55.0e9,
+            "c33_pa": 240.0e9,
+            "c44_pa": 70.0e9,
+            "c55_pa": 65.0e9,
+            "c66_pa": 80.0e9
+        }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:rutile", to_ortho).unwrap();
+    assert!(matches!(
+        value.elasticity_modules[0].stiffness,
+        fullmag_ir::StiffnessTensorIR::Orthorhombic { c22_pa, c55_pa, .. }
+            if c22_pa == 200.0e9 && c55_pa == 65.0e9
+    ));
+
+    // Switch symmetry to Anisotropic Voigt-21 (clearing scalar stiffness fields) via PATCH.
+    let voigt_21 = [
+        203.0e9, 53.0e9, 75.0e9, 9.0e9, 0.0, 0.0,
+        203.0e9, 75.0e9, -9.0e9, 0.0, 0.0,
+        245.0e9, 0.0, 0.0, 0.0,
+        60.0e9, 0.0, 0.0,
+        60.0e9, 9.0e9,
+        75.0e9,
+    ];
+    let to_aniso: MaterialPatchRequest = serde_json::from_value(json!({
+        "properties": {
+            "elastic_symmetry": "anisotropic",
+            "c11_pa": null,
+            "c12_pa": null,
+            "c13_pa": null,
+            "c22_pa": null,
+            "c23_pa": null,
+            "c33_pa": null,
+            "c44_pa": null,
+            "c55_pa": null,
+            "c66_pa": null,
+            "voigt_21_pa": voigt_21
+        }
+    }))
+    .unwrap();
+    apply_patch_material_transaction(&mut value, Some(4), "mat:rutile", to_aniso).unwrap();
+    assert!(matches!(
+        value.elasticity_modules[0].stiffness,
+        fullmag_ir::StiffnessTensorIR::AnisotropicVoigt21 { upper_triangle_pa }
+            if upper_triangle_pa == voigt_21
+    ));
+}

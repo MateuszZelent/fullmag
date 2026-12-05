@@ -158,10 +158,22 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
   const isMagneticBody = isMagneticRole(role);
 
   const materialResource = useMaterialResource(activeSceneMatId);
+  const hasUniaxialInStack = useMemo(() => {
+    const stack = sceneObj?.physics_stack;
+    if (!Array.isArray(stack)) return false;
+    return stack.some((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      return (
+        String((entry as Record<string, unknown>).kind ?? "")
+          .trim()
+          .toLowerCase() === "uniaxial_anisotropy"
+      );
+    });
+  }, [sceneObj?.physics_stack]);
   const uniaxialResource = useObjectInteractionResource(
     objectId || null,
     "uniaxial_anisotropy",
-    { enabled: Boolean(objectId) && isMagneticBody },
+    { enabled: Boolean(objectId) && isMagneticBody && hasUniaxialInStack },
   );
 
   const resolvedMaterialResource = useMemo<MaterialResource | null>(() => {
@@ -243,8 +255,10 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     setActivationErrors([]);
     void scene.refetch?.();
     void materialResource.refetch?.();
-    void uniaxialResource.refetch?.();
-  }, [materialResource, scene, uniaxialResource]);
+    if (hasUniaxialInStack) {
+      void uniaxialResource.refetch?.();
+    }
+  }, [hasUniaxialInStack, materialResource, scene, uniaxialResource]);
 
   const handleRetryFailedAssignment = useCallback(
     async (ctx: InspectorActionContext<UnifiedObjectMaterialDraft>) => {
@@ -279,6 +293,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(
@@ -307,6 +322,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
     [
       conflictState?.pendingAssignmentError,
       kernel.api.model,
+      kernel.api.resourceCacheScope,
       kernel.resources,
       makeHistoryContext,
       objectId,
@@ -423,6 +439,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
                 undefined,
                 true,
                 sessionScopeKey,
+                kernel.api.resourceCacheScope,
               );
               try {
                 const patched = await kernel.api.model.patchObject(
@@ -477,6 +494,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(
@@ -587,6 +605,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
               undefined,
               true,
               sessionScopeKey,
+              kernel.api.resourceCacheScope,
             );
             let patched: SceneResource;
             try {
@@ -622,6 +641,7 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
           undefined,
           true,
           sessionScopeKey,
+          kernel.api.resourceCacheScope,
         );
         invalidateAuthoringMutationDependents(kernel.resources, "material", rev);
         kernel.resources.invalidate(resolveMaterialResourceKey(asset.materialId), rev);

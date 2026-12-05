@@ -36,6 +36,11 @@ const PARAM_LABELS: Record<string, string> = {
   size_factor: "Size factor",
   airbox_hmax: "Max element size (Hmax)",
   airbox_hmin: "Min element size (Hmin)",
+  hmax: "Max element size (h_max)",
+  hmin: "Min element size (h_min)",
+  padding: "Airbox padding",
+  size: "Manual Airbox size",
+  mode: "Airbox mode",
 };
 
 const LENGTH_PARAMETERS = new Set([
@@ -48,6 +53,13 @@ const LENGTH_PARAMETERS = new Set([
   "transition_distance", "boundary_layer_thickness", "thickness",
   "near_element_size", "far_element_size",
 ]);
+
+function humanizeParameterLabel(row: MeshPolicyDiffRow): string {
+  const mapped = PARAM_LABELS[row.path] ?? PARAM_LABELS[row.path.split(".").at(-1) ?? ""];
+  if (mapped) return mapped;
+  const leaf = row.path.split(".").at(-1) ?? row.path;
+  return leaf.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
 
 function formatPolicyValue(path: string, value: string): string {
   const trimmed = value.trim();
@@ -132,13 +144,13 @@ export function MeshBuildParameterDiff({ rows }: MeshBuildParameterDiffProps) {
               key={`${row.scope}:${row.path}`}
             >
               <td className="fm-mesh-build-confirm__cell fm-mesh-build-confirm__cell--scope">
-                {row.scope}
+                {row.scope === "shared-domain" ? "Shared domain" : row.scope}
               </td>
               <td
                 className="fm-mesh-build-confirm__cell fm-mesh-build-confirm__cell--label font-bold"
                 data-path={row.path}
               >
-                {PARAM_LABELS[row.path.split(".").at(-1) ?? row.path] ?? row.label}
+                {humanizeParameterLabel(row)}
               </td>
               <td className="fm-mesh-build-confirm__cell fm-mesh-build-confirm__cell--current">
                 {formatPolicyValue(row.path, row.currentValue)}

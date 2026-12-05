@@ -93,6 +93,7 @@ import {
   utf8ByteRangeToCm6Range,
   type ByteRange,
   type ScriptDiffMode,
+  type ScriptMaterialCatalogItem,
   type ScriptOrigin,
   type ScriptSyncState,
 } from "./scriptEditorStore";
@@ -257,6 +258,7 @@ function buildEditorExtensions(
     createScriptDiffExtension(initialDiff),
     createDslAutocompleteExtension(
       () => scriptEditorStore.getSnapshot().dslSchema,
+      () => scriptEditorStore.getSnapshot().materialLibraryEntries,
     ),
     Prec.high(
       keymap.of([
@@ -367,6 +369,75 @@ export function ScriptEditorModule({
   const [isSaving, setIsSaving] = useState(false);
   const [isResolvingConflict, setIsResolvingConflict] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Lazily hydrate Material Library ONLY when the Script Editor panel is mounted,
+  // avoiding extra GET requests on non-script views while powering `fm.materials.*`
+  // autocomplete and the Script Command Inspector Material Library picker.
+  useEffect(() => {
+    const workspaceApi = kernel?.api?.workspace;
+    if (
+      !workspaceApi ||
+      typeof workspaceApi.listMaterials !== "function" ||
+      scriptEditorStore.getSnapshot().materialLibraryEntries.length > 0
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    void workspaceApi
+      .listMaterials({ signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted || !data || typeof data !== "object") {
+          return;
+        }
+        const projected: ScriptMaterialCatalogItem[] = [];
+        for (const entry of data.entries ?? []) {
+          const builtinFamily = entry.id.startsWith("builtin:")
+            ? entry.id.slice("builtin:".length)
+            : null;
+          projected.push({
+            id: entry.id,
+            name: entry.name,
+            summary: entry.summary ?? null,
+            kind: entry.kind,
+            materialClass: entry.material_class ?? null,
+            family: builtinFamily,
+            version: builtinFamily ? "v1" : null,
+            pythonRef: builtinFamily
+              ? `fm.materials.builtins.${builtinFamily}`
+              : null,
+            properties: (entry.properties ?? {}) as Record<string, unknown>,
+          });
+        }
+        for (const published of data.versions ?? []) {
+          if (published.archived) continue;
+          const ver = published.source?.version;
+          const family = ver?.family ?? null;
+          const version = ver?.version ?? null;
+          projected.push({
+            id: published.source.catalog_id,
+            name: published.display_name || published.source.name,
+            summary: null,
+            kind: "published",
+            materialClass: published.source.material_class ?? null,
+            family,
+            version,
+            pythonRef:
+              family && version ? `fm.materials.${family}.${version}` : null,
+            properties: (published.source.properties ?? {}) as Record<
+              string,
+              unknown
+            >,
+          });
+        }
+        scriptEditorStore.setMaterialLibraryEntries(projected);
+      })
+      .catch(() => {
+        // Non-fatal: editor continues cleanly if workspace catalog is unavailable.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [kernel?.api]);
 
   const publishCursorSelection = useCallback(
     (cursorByteOffset: number, immediate: boolean) => {
@@ -1020,6 +1091,8 @@ export function ScriptEditorModule({
 
       <ScriptEditorBannerStack
         scriptPath={scriptPath}
+        origin={origin}
+        hasBufferEdits={bufferSource !== appliedSource}
         syncState={syncState}
         diskConflict={diskConflict}
         diskSha256={diskSha256}

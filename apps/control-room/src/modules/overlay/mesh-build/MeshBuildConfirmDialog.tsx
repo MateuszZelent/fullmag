@@ -110,6 +110,8 @@ export function MeshBuildConfirmDialogContent({
   currentSummary,
   diffRows,
   errorMessage,
+  preflightBlockReason,
+  onConfigureAirbox,
   globalHmaxLabel,
   hideFooter = false,
   mode,
@@ -132,6 +134,8 @@ export function MeshBuildConfirmDialogContent({
   currentSummary: readonly MeshBuildSummaryRow[];
   diffRows: readonly MeshPolicyDiffRow[];
   errorMessage?: string | null;
+  preflightBlockReason?: string | null;
+  onConfigureAirbox?: () => void;
   globalHmaxLabel?: string | null;
   hideFooter?: boolean;
   mode?: "pre-build" | "submitting" | "waiting" | "post-build" | "error";
@@ -212,6 +216,33 @@ export function MeshBuildConfirmDialogContent({
         ))}
       </div>
 
+      {preflightBlockReason && phase === "pre-build" ? (
+        <section
+          aria-label="Required Airbox configuration"
+          className="flex items-start gap-2.5 rounded-md border border-[var(--fm-danger)] bg-[color-mix(in_srgb,var(--fm-danger)_10%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          role="alert"
+        >
+          <AlertTriangle
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-[var(--fm-danger-text)]"
+            size={15}
+          />
+          <div className="min-w-0 space-y-1.5">
+            <h3 className="m-0 text-xs font-semibold text-[var(--fm-danger-text)]">
+              Airbox setup required
+            </h3>
+            <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+              {preflightBlockReason}
+            </p>
+            {onConfigureAirbox ? (
+              <Button size="sm" type="button" variant="secondary" onClick={onConfigureAirbox}>
+                Configure Airbox
+              </Button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
       {/* Status banners */}
       {(phase === "error" || phase === "waiting") && errorMessage ? (
         <section
@@ -275,7 +306,7 @@ export function MeshBuildConfirmDialogContent({
         </section>
       ) : null}
 
-      {!ready && phase === "pre-build" ? (
+      {!ready && phase === "pre-build" && !preflightBlockReason ? (
         <div className="flex items-center gap-2 rounded-md border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2 text-xs text-[var(--fm-text-muted)]">
           <Loader2
             aria-hidden="true"

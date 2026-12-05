@@ -59,6 +59,13 @@ pub(crate) use crate::fem::eigen_output::modal_tangent_transport_diagnostics;
 pub(crate) use crate::fem::eigen_progress::{FemEigenProgress, FemEigenProgressCallback};
 pub(crate) use crate::fem::eigen_shared_domain::native_shared_domain_magnetic_assembly_available;
 
+/// Validate the narrow passive FEM Relax source scope used by accepted modal handoffs.
+pub fn validate_fem_relaxation_producer_source_scope(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), crate::types::RunError> {
+    crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+}
+
 pub fn validate_recomputed_fem_linearization_certificate(
     plan: &fullmag_ir::FemPlanIR,
     source_mesh: &crate::types::FemMeshPayload,

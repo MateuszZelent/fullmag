@@ -501,14 +501,17 @@ const MAGNETIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
 const MAGNETOELASTIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
   { value: "H_mel", label: "Magnetoelastic field H_mel", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
   { value: "sigma_rot", label: "Magnetorotational stress \u03c3_rot", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
+  { value: "sigma_edh", label: "Einstein-de Haas stress \u03c3_EdH", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
   { value: "eden_mel", label: "Magnetoelastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
 ];
 
 const MECHANICAL_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
   { value: "u", label: "Displacement u", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "sigma", label: "Cauchy stress tensor \u03c3", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "pressure", label: "Hydrostatic pressure p", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "eps", label: "Strain tensor \u03b5", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "u_dot", label: "Mechanical velocity u_dot", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "omega_lat_dot", label: "Lattice angular velocity \u03a9_lat", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
   { value: "eden_el", label: "Elastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
 ];
 

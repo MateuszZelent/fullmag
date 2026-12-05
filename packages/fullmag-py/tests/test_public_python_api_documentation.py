@@ -219,10 +219,10 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
         publisher = WORKFLOW.read_text(encoding="utf-8")
         builder = WORKFLOW.with_name("documentation-build.yml").read_text(encoding="utf-8")
         rules = json.loads((REPOSITORY_ROOT / ".github/ci-required-paths.json").read_text())
-        self.assertIn('"packages/fullmag-py/**"', publisher)
+        self.assertIn("uses: ./.github/workflows/documentation-build.yml", publisher)
         self.assertIn("packages/fullmag-py/**", rules["documentation"])
+        self.assertIn("public_docs/site/python-api/**", rules["documentation"])
         self.assertIn("test_public_python_api_documentation.py", builder)
-        self.assertIn("public_docs/site/python-api", publisher)
 
 
 def _load_stdlib_module(fqname: str, rel_path: Path):
@@ -562,6 +562,95 @@ class DslSchemaV1ContractTests(unittest.TestCase):
                 out_path.read_text(encoding="utf-8"),
                 dsl_mod.DSL_SCHEMA_V1_PATH.read_text(encoding="utf-8"),
             )
+
+    def test_dsl_schema_completeness_clean_units_enums_and_all_textures(self) -> None:
+        dsl_mod = _load_stdlib_module(
+            "fullmag.runtime.dsl_schema", Path("fullmag/runtime/dsl_schema.py")
+        )
+        schema = dsl_mod.build_dsl_schema_v1(REPOSITORY_ROOT)
+        commands: dict[str, dict[str, object]] = schema["commands"]
+        attributes: dict[str, dict[str, object]] = schema["attributes"]
+        enums: dict[str, dict[str, object]] = schema["enums"]
+
+        # All 21 real fm.texture.* presets present and bogus from_function absent
+        tex_cmds = {k for k in commands if k.startswith("fm.texture.")}
+        self.assertEqual(len(tex_cmds), 21)
+        self.assertNotIn("fm.texture.from_function", commands)
+        for preset in ("vortex", "neel_skyrmion", "bloch_skyrmion", "bimeron", "domain_wall", "hopfion"):
+            self.assertIn(f"fm.texture.{preset}", commands)
+
+        # Previously missing active handles, fluent geometry ops, factories, and model classes
+        for required_cmd in (
+            "study.monitors.add_planar",
+            "study.airbox.visualization",
+            "study.field_drives.add",
+            "study.terms.add",
+            "study.add_simpleantenna.arbitrary_mask",
+            "AlphaControl.absorbing_boundary",
+            "MechanicalBoundaryHandle.clamped",
+            "MagnetizationHandle.set",
+            "Geometry.translate",
+            "Geometry.rotate",
+            "fm.ElasticMaterial",
+            "fm.MagnetoelasticMaterial",
+            "fm.fields.linear",
+            "fm.RegionRef",
+            "fm.MonitorTarget.object",
+            "fm.PlanarExtent.target_bounds",
+            "fm.PlanarFrame.xy",
+            "fm.Simulation",
+        ):
+            self.assertIn(required_cmd, commands, f"missing command {required_cmd}")
+        self.assertIn("SolidHandle.material", attributes)
+        self.assertEqual(attributes["MagnetHandle.Ms"].get("quantity_id"), "mat_ms")
+
+        # 0 broken LaTeX units, 0 single-choice ["auto"] traps, 0 empty meanings
+        for cmd_id, cmd in commands.items():
+            for param in cmd["params"]:  # type: ignore[index]
+                unit = param.get("unit")
+                if unit is not None:
+                    self.assertNotIn("\\", str(unit), f"broken LaTeX unit on {cmd_id}.{param['name']}: {unit}")
+                self.assertNotEqual(
+                    param.get("choices"),
+                    ["auto"],
+                    f"float | Literal['auto'] collapsed into single-option select on {cmd_id}.{param['name']}",
+                )
+                self.assertTrue(
+                    str(param.get("meaning") or "").strip(),
+                    f"missing meaning on {cmd_id}.{param['name']}",
+                )
+
+        # Hybrid float | Literal["auto"] controls use quantity_or_auto with SI unit "s"
+        for cmd_id, pname in (
+            ("study.stages.add_relax", "dt"),
+            ("study.tableautosave", "every"),
+            ("study.save", "every"),
+            ("fm.SaveField", "every"),
+        ):
+            param = next(p for p in commands[cmd_id]["params"] if p["name"] == pname)  # type: ignore[index]
+            self.assertEqual(param.get("control"), "quantity_or_auto", f"{cmd_id}.{pname}")
+            self.assertEqual(param.get("unit"), "s", f"{cmd_id}.{pname}")
+
+        # Key runtime/study enums are wired and all enums carry human-readable labels
+        for cmd_id, pname, expected_enum in (
+            ("study.engine", "backend", "BackendTarget"),
+            ("study.device", "spec", "ExecutionDevice"),
+            ("study.device", "precision", "ExecutionPrecision"),
+            ("study.mode", "execution_mode", "ExecutionMode"),
+            ("study.demag", "realization", "DemagRealization"),
+        ):
+            param = next(p for p in commands[cmd_id]["params"] if p["name"] == pname)  # type: ignore[index]
+            self.assertEqual(param.get("choices_ref"), expected_enum, f"{cmd_id}.{pname}")
+        for enum_id, enum_spec in enums.items():
+            labels = enum_spec.get("labels")
+            self.assertIsInstance(labels, dict, f"missing labels map on enum {enum_id}")
+            self.assertGreater(len(labels), 0, f"empty labels map on enum {enum_id}")
+
+        # doc_path no longer polluted by cross-referenced parameter tables
+        self.assertNotEqual(
+            commands["study.stages.add_relax"].get("doc_path"),
+            "python-api/interactions/magnetoelastic.md",
+        )
 
 
 if __name__ == "__main__":

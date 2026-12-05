@@ -226,6 +226,12 @@ pub(crate) struct AppState {
     pub current_control_queue: Arc<Mutex<VecDeque<SessionCommand>>>,
     /// Recent idempotent command responses keyed by request identity.
     pub current_command_responses: Arc<Mutex<VecDeque<(String, CommandResponse)>>>,
+    /// Idempotency receipts for accepted Compute requests currently preparing
+    /// outside the session transition fence. Entries are process-local and are
+    /// retired when preparation commits or fails; the command journal carries
+    /// the visible status and restart recovery terminalizes abandoned entries.
+    pub current_live_compute_preparations:
+        Arc<Mutex<HashMap<String, PendingLiveComputePreparation>>>,
     /// Recovered projection of the durable command journal used by
     /// resource-first command status endpoints.
     pub current_command_ledger: Arc<Mutex<VecDeque<TrackedCommandRecord>>>,
@@ -1073,6 +1079,11 @@ pub(crate) struct AppliedScriptSnapshot {
     pub unpatched_scene_drift: bool,
     #[serde(default)]
     pub dependency_fingerprints: BTreeMap<String, String>,
+    /// `true` when this snapshot was synthesized purely by Fullmag from the
+    /// canonical `SceneDocument` (starter template, canonical re-render, or
+    /// canonical sync) rather than explicitly edited/applied by the user.
+    #[serde(default)]
+    pub generated_canonical: bool,
 }
 
 /// Complete server-owned historical snapshot for atomic non-executing
@@ -2222,6 +2233,15 @@ pub(crate) struct TrackedCommandRecord {
     pub completion_status: Option<CommandCompletionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLiveComputePreparation {
+    pub request_sha256: String,
+    pub command_id: String,
+    pub request_id: Option<String>,
+    pub session_id: String,
+    pub session_epoch: u64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

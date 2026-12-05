@@ -620,6 +620,50 @@ fn exact_producer_handoff_replays_imported_v1_and_declared_ku_zero_v2() {
 }
 
 #[test]
+fn accepted_modal_path_carries_verified_m0_and_authored_relax_source() {
+    let mut eigen = minimal_native_modal_plan();
+    eigen.material.uniaxial_anisotropy = Some(0.0);
+    eigen.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    eigen.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    eigen.k_sampling = Some(KSamplingIR::Path {
+        points: vec![
+            KPointIR::gamma(),
+            KPointIR { label: None, k_vector: [1.0e7, 0.0, 0.0] },
+        ],
+        samples_per_segment: vec![1],
+        closed: false,
+    });
+    let fixture = exact_producer_fixture_for_plan(eigen.clone());
+    let handoff = verified_exact_handoff_from_fixture(
+        &fixture,
+        fixture.producer_provenance.clone(),
+        fixture.exact_artifacts.clone(),
+    )
+    .expect("verified Relax source");
+    let (_, mut target) = materialized_k0_execution_plan(fullmag_ir::ExecutionDevice::Cpu);
+    eigen.equilibrium_magnetization.fill([0.0, 1.0, 0.0]);
+    target.backend_plan = fullmag_ir::BackendPlanIR::FemEigen(eigen.clone());
+    let bound = crate::materialize_accepted_fem_eigen_relax_handoff(
+        &target,
+        &handoff,
+        &fixture.equilibrium_magnetization,
+    )
+    .expect("accepted modal path must bind the exact converged equilibrium");
+    let fullmag_ir::BackendPlanIR::FemEigen(bound) = bound.backend_plan else {
+        panic!("expected a FEM modal plan");
+    };
+    assert_eq!(bound.equilibrium, EquilibriumSourceIR::RelaxedInitialState);
+    assert_eq!(bound.equilibrium_magnetization, fixture.equilibrium_magnetization);
+    assert_eq!(target.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(eigen.clone()));
+    assert!(crate::materialize_accepted_fem_eigen_relax_handoff(
+        &target,
+        &handoff,
+        &eigen.equilibrium_magnetization,
+    )
+    .is_err());
+}
+
+#[test]
 fn exact_producer_handoff_preserves_imported_sidecar_bytes() {
     let fixture = exact_producer_fixture(false);
     let canonical = serde_json::to_vec_pretty(&fixture.producer_provenance)
@@ -8244,6 +8288,365 @@ fn shared_domain_modal_scope_rejects_uncertified_local_tangent_terms() {
     )
     .expect_err("uncertified anisotropy tangent must be rejected");
     assert!(error.message.contains("anisotropy and DMI tangent terms"));
+}
+
+#[test]
+fn native_modal_window_completeness_policy_is_best_effort_only_for_cpu_sparse_floquet() {
+    let mut floquet = bounded_floquet_dynamic_demag_execution_plan();
+    floquet.count = 1;
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        0,
+        "the shared-domain sparse CPU Floquet window has no independent count certificate"
+    );
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            false,
+        ),
+        1,
+        "without the shared-domain operator, retain certified-count admission"
+    );
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &floquet,
+            native_fem::NativeModalExecutionTarget::ProductionGpu,
+            true,
+        ),
+        1,
+        "the CPU sparse policy must not change GPU behavior"
+    );
+
+    let mut zero_k_floquet = floquet.clone();
+    zero_k_floquet.k_sampling = Some(KSamplingIR::Single {
+        k_vector: [0.0, 0.0, 0.0],
+    });
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &zero_k_floquet,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "zero k on the otherwise identical Floquet plan retains certified-count policy"
+    );
+
+    let mut nearest = floquet.clone();
+    nearest.target = fullmag_ir::EigenTargetIR::Nearest {
+        frequency_hz: 2.0e9,
+    };
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &nearest,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "nearest-frequency selection does not request a window count policy"
+    );
+
+    let gamma = bounded_k0_execution_plan();
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &gamma,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "Gamma/K0 retains its existing certified-count policy"
+    );
+
+    let mut single_precision = floquet;
+    single_precision.precision = fullmag_ir::ExecutionPrecision::Single;
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &single_precision,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "the narrow best-effort policy applies only to the FP64 production adapter"
+    );
+}
+
+#[test]
+fn shared_domain_floquet_uniform_ku1_is_limited_to_cpu_nonzero_and_normalized_gamma() {
+    const KU1_J_PER_M3: f64 = 161_950.0;
+    const MS_A_PER_M: f64 = 521_000.0;
+
+    let mut plan = bounded_floquet_dynamic_demag_execution_plan();
+    plan.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+    plan.material.saturation_magnetisation = MS_A_PER_M;
+    plan.material.exchange_stiffness = 15.0e-12;
+    plan.material.uniaxial_anisotropy = Some(KU1_J_PER_M3);
+    plan.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    plan.k_sampling = Some(KSamplingIR::Path {
+        points: vec![
+            KPointIR { label: Some("Γ".to_string()), k_vector: [0.0, 0.0, 0.0] },
+            KPointIR { label: Some("+k".to_string()), k_vector: [60.0e6, 0.0, 0.0] },
+            KPointIR { label: Some("-k".to_string()), k_vector: [-60.0e6, 0.0, 0.0] },
+        ],
+        samples_per_segment: vec![2, 2],
+        closed: false,
+    });
+    assert!(native_cpu_modal_window_has_floquet_dynamic_demag_path(&plan));
+
+    let topology = MeshTopology::from_ir(&plan.mesh).expect("periodic shared-domain mesh is valid");
+    let observables = scope_observables(plan.mesh.nodes.len(), 0.0);
+    validate_shared_domain_modal_scope(
+        &plan,
+        &topology,
+        &plan.equilibrium_magnetization,
+        &observables,
+    )
+    .expect("uniform Ku1 with uniform Ms is admitted on the CPU signed Floquet path");
+
+    let gamma = crate::eigen::KSampleDescriptor {
+        sample_index: 0,
+        label: Some("Γ".to_string()),
+        segment_index: Some(0),
+        path_s: 0.0,
+        t_in_segment: 0.0,
+        k_vector: [0.0, 0.0, 0.0],
+    };
+    let gamma_plan = super::eigen_path::test_support::eigen_path_single_k_point_plan(
+        &plan,
+        &gamma,
+        false,
+        None,
+    )
+    .expect("the signed path Γ point normalizes to the shared-domain K0 lane");
+    assert_eq!(gamma_plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Periodic);
+    assert_eq!(
+        gamma_plan.magnetostatic_bc,
+        fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox,
+        "the path origin marker distinguishes normalized Floquet Γ from ordinary periodic K0"
+    );
+    assert_eq!(gamma_plan.material.uniaxial_anisotropy, Some(KU1_J_PER_M3));
+    assert_eq!(gamma_plan.equilibrium, plan.equilibrium);
+    assert!(native_shared_domain_cpu_modal_supported(&gamma_plan));
+    assert_eq!(
+        native_modal_window_completeness_policy(
+            &gamma_plan,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            true,
+        ),
+        1,
+        "the Γ sample normalized from this signed path retains certified-count policy"
+    );
+    validate_shared_domain_modal_scope(
+        &gamma_plan,
+        &topology,
+        &gamma_plan.equilibrium_magnetization,
+        &observables,
+    )
+    .expect("normalized Γ preserves uniform Ku1 on the CPU periodic-airbox lane");
+
+    let mut ordinary_k0 = bounded_k0_execution_plan();
+    ordinary_k0.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0;
+    ordinary_k0.material.uniaxial_anisotropy = Some(KU1_J_PER_M3);
+    ordinary_k0.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    let error = validate_shared_domain_modal_scope(
+        &ordinary_k0,
+        &topology,
+        &ordinary_k0.equilibrium_magnetization,
+        &observables,
+    )
+    .expect_err("ordinary periodic-airbox K0 must not inherit Floquet Ku1 admission");
+    assert!(error.message.contains("anisotropy and DMI tangent terms"));
+
+    for (name, mutate) in [("Ku2", 0), ("cubic", 1), ("nodal Ku1", 2), ("nodal Ms", 3)] {
+        let mut unsupported = plan.clone();
+        match mutate {
+            0 => unsupported.material.uniaxial_anisotropy_k2 = Some(1.0),
+            1 => unsupported.material.cubic_anisotropy_kc1 = Some(1.0),
+            2 => unsupported.material.ku_field = Some(vec![KU1_J_PER_M3; unsupported.mesh.nodes.len()]),
+            _ => unsupported.material.ms_field = Some(vec![MS_A_PER_M; unsupported.mesh.nodes.len()]),
+        }
+        let error = validate_shared_domain_modal_scope(
+            &unsupported,
+            &topology,
+            &unsupported.equilibrium_magnetization,
+            &observables,
+        )
+        .expect_err("unsupported nonuniform/other anisotropy must fail closed");
+        assert!(
+            error.message.contains("anisotropy and DMI tangent terms"),
+            "{name}: {}",
+            error.message
+        );
+    }
+
+    let mut gpu = bounded_floquet_gpu_execution_plan();
+    gpu.material.uniaxial_anisotropy = Some(KU1_J_PER_M3);
+    gpu.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    assert!(
+        !native_gpu_modal_window_has_floquet_dynamic_demag_path(&gpu),
+        "the new scalar Ku1 admission is CPU-only"
+    );
+}
+
+#[test]
+fn shared_domain_floquet_ku1_payload_preserves_static_and_dynamic_terms() {
+    const KU1_J_PER_M3: f64 = 161_950.0;
+    const MS_A_PER_M: f64 = 521_000.0;
+
+    let mut plan = bounded_floquet_dynamic_demag_execution_plan();
+    plan.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+    plan.material.saturation_magnetisation = MS_A_PER_M;
+    plan.material.exchange_stiffness = 15.0e-12;
+    plan.material.uniaxial_anisotropy = Some(KU1_J_PER_M3);
+    plan.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    plan.k_sampling = Some(KSamplingIR::Path {
+        points: vec![
+            KPointIR { label: Some("Γ".to_string()), k_vector: [0.0, 0.0, 0.0] },
+            KPointIR { label: Some("+k".to_string()), k_vector: [60.0e6, 0.0, 0.0] },
+            KPointIR { label: Some("-k".to_string()), k_vector: [-60.0e6, 0.0, 0.0] },
+        ],
+        samples_per_segment: vec![2, 2],
+        closed: false,
+    });
+    let fixture = exact_producer_fixture_for_plan(plan.clone());
+    let handoff = verified_exact_handoff_from_fixture(
+        &fixture,
+        fixture.producer_provenance.clone(),
+        fixture.exact_artifacts.clone(),
+    )
+    .expect("a Ku1-bearing relax fixture must produce a certified handoff");
+    let topology = MeshTopology::from_ir(&plan.mesh).expect("periodic shared-domain mesh is valid");
+    let (ku1, axis) = crate::fem::equilibrium_identity::constant_uniaxial_descriptor(&plan.material)
+        .expect("uniform Ku1 descriptor is valid")
+        .expect("nonzero Ku1 must materialize");
+    let material = MaterialParameters::new(
+        plan.material.saturation_magnetisation,
+        plan.material.exchange_stiffness,
+        plan.material.damping,
+    )
+    .expect("CoFeB material is valid");
+    let dynamics = LlgConfig::new(plan.gyromagnetic_ratio, TimeIntegrator::RK23)
+        .expect("LLG dynamics are valid");
+    let problem = FemLlgProblem::with_terms(
+        topology.clone(),
+        material,
+        dynamics,
+        EffectiveFieldTerms {
+            uniaxial_anisotropy: Some(fullmag_engine::UniaxialAnisotropyConfig {
+                ku1,
+                ku2: 0.0,
+                axis,
+            }),
+            ..EffectiveFieldTerms::default()
+        },
+    );
+    let equilibrium = handoff.equilibrium_magnetization.clone();
+    let state = problem.new_state(equilibrium.clone()).expect("certified m0 shape is valid");
+    let observables = problem.observe(&state).expect("static anisotropy observables are valid");
+    let epsilon = 0.1_f64;
+    let tilted = vec![[(1.0 - epsilon * epsilon).sqrt(), 0.0, epsilon]; topology.n_nodes];
+    let tilted_state = problem.new_state(tilted).expect("tilted state is normalized");
+    let tilted_observables = problem
+        .observe(&tilted_state)
+        .expect("tilted anisotropy observables are valid");
+    let magnetic_volume = topology.magnetic_node_volumes.iter().sum::<f64>();
+    let expected_anisotropy_energy = -KU1_J_PER_M3 * epsilon * epsilon * magnetic_volume;
+    assert!(
+        (tilted_observables.anisotropy_energy_joules - expected_anisotropy_energy).abs()
+            <= expected_anisotropy_energy.abs() * 1.0e-10 + 1.0e-30,
+        "the static Ku1 energy curvature must remain present"
+    );
+
+    let positive_k = crate::eigen::KSampleDescriptor {
+        sample_index: 1,
+        label: Some("+k".to_string()),
+        segment_index: Some(0),
+        path_s: 0.5,
+        t_in_segment: 0.5,
+        k_vector: [60.0e6, 0.0, 0.0],
+    };
+    let positive_plan = super::eigen_path::test_support::eigen_path_single_k_point_plan(
+        &plan,
+        &positive_k,
+        false,
+        None,
+    )
+    .expect("signed +k sample preserves the Floquet CPU route");
+    let linearization = build_shared_domain_linearization_state(
+        &positive_plan,
+        &topology,
+        &problem,
+        None,
+        Some(&handoff),
+        &equilibrium,
+        &observables,
+    )
+    .expect("certified equilibrium linearization keeps the static Ku1 term");
+    let nonzero_payload = build_native_shared_domain_modal_problem(
+        &positive_plan,
+        &topology,
+        &equilibrium,
+        &observables,
+        Some(&linearization),
+        0,
+    )
+    .expect("uniform Ku1 is passed into the CPU Floquet native descriptor");
+    let expected_hk = 2.0 * (KU1_J_PER_M3 / (MU0 * MS_A_PER_M));
+    assert_eq!(
+        nonzero_payload.term_presence_mask & MODAL_LINEARIZATION_TERM_ANISOTROPY,
+        MODAL_LINEARIZATION_TERM_ANISOTROPY
+    );
+    assert_eq!(nonzero_payload.uniaxial_axis_xyz.len(), 3 * topology.n_nodes);
+    assert!(nonzero_payload
+        .uniaxial_axis_xyz
+        .chunks_exact(3)
+        .all(|axis| axis == [0.0, 0.0, 1.0]));
+    assert_eq!(nonzero_payload.uniaxial_anisotropy_field_a_per_m, vec![expected_hk]);
+    assert!(nonzero_payload.anisotropy_term_digest.is_some());
+
+    let gamma = crate::eigen::KSampleDescriptor {
+        sample_index: 0,
+        label: Some("Γ".to_string()),
+        segment_index: Some(0),
+        path_s: 0.0,
+        t_in_segment: 0.0,
+        k_vector: [0.0, 0.0, 0.0],
+    };
+    let gamma_plan = super::eigen_path::test_support::eigen_path_single_k_point_plan(
+        &plan,
+        &gamma,
+        false,
+        None,
+    )
+    .expect("signed-path Γ normalizes without dropping Ku1");
+    let gamma_linearization = build_shared_domain_linearization_state(
+        &gamma_plan,
+        &topology,
+        &problem,
+        None,
+        Some(&handoff),
+        &equilibrium,
+        &observables,
+    )
+    .expect("the same certified static Ku1 state is used at normalized Γ");
+    let gamma_payload = build_native_shared_domain_modal_problem(
+        &gamma_plan,
+        &topology,
+        &equilibrium,
+        &observables,
+        Some(&gamma_linearization),
+        0,
+    )
+    .expect("normalized Γ uses the existing CPU periodic-airbox K0 descriptor");
+    assert_eq!(gamma_payload.uniaxial_axis_xyz, nonzero_payload.uniaxial_axis_xyz);
+    assert_eq!(
+        gamma_payload.uniaxial_anisotropy_field_a_per_m,
+        nonzero_payload.uniaxial_anisotropy_field_a_per_m
+    );
+    assert_eq!(gamma_payload.anisotropy_term_digest, nonzero_payload.anisotropy_term_digest);
 }
 
 #[test]

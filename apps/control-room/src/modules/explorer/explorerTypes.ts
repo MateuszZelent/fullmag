@@ -136,6 +136,10 @@ export type ExplorerNodeKind =
   | "physics.couplings"
   | "physics.coupling"
   | "physics.field-drives"
+  | "physics.mechanical-bcs"
+  | "physics.mechanical-bc"
+  | "physics.acoustic-drives"
+  | "physics.acoustic-drive"
   | "physics.module"
   | "physics.structured-current-closure"
   | "physics.structured-current-source-cut"
@@ -459,6 +463,8 @@ export interface ExplorerNode {
     | "spectrum";
   observableId?: string;
   couplingId?: string;
+  mechanicalBcIndex?: number;
+  acousticDriveId?: string;
   currentTransportId?: string;
   physicsModuleId?: string;
   physicsModuleKind?: string;
@@ -600,6 +606,21 @@ export interface ModelTreeFieldDriveSnapshot {
   targetRegionId?: string;
 }
 
+export interface ModelTreeMechanicalBcSnapshot {
+  index: number;
+  kind: string;
+  label: string;
+  badge: string;
+}
+
+export interface ModelTreeAcousticDriveSnapshot {
+  driveId: string;
+  kind: string;
+  label: string;
+  objectId: string;
+  badge: string;
+}
+
 export interface ModelTreeSnapshot {
   /** DomainMeta remains available when a derived presentation is loading or degraded. */
   domainMeta?: DomainMetaResource | null;
@@ -610,6 +631,8 @@ export interface ModelTreeSnapshot {
   fdmMultilayerLayoutStatus?: ResourceStatus;
   couplings?: readonly ModelTreeCouplingSnapshot[];
   fieldDrives?: readonly ModelTreeFieldDriveSnapshot[];
+  mechanicalBcs?: readonly ModelTreeMechanicalBcSnapshot[];
+  acousticDrives?: readonly ModelTreeAcousticDriveSnapshot[];
   crossSections?: ModelTreeCrossSectionSnapshot | null;
   materials?: readonly ModelTreeMaterialSnapshot[];
   mesh?: ModelTreeMeshSnapshot | null;

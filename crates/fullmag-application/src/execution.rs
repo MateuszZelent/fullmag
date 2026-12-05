@@ -1387,6 +1387,12 @@ fn is_supported_study_artifact_codec(data_kind: &str, codec_id: &str, version: &
                 crate::study_frequency_response_artifact::FREQUENCY_RESPONSE_INDEX_CODEC_ID
                 | crate::study_frequency_response_artifact::FREQUENCY_RESPONSE_POINT_CODEC_ID)
             && version == crate::study_frequency_response_artifact::FREQUENCY_RESPONSE_CODEC_VERSION)
+        || (data_kind == "artifact"
+            && codec_id == crate::fem_equilibrium_handoff::FEM_RELAX_STAGE_HANDOFF_CODEC_ID
+            && version == crate::fem_equilibrium_handoff::FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION)
+        || (data_kind == "artifact"
+            && codec_id == crate::modal_eigen_bundle::MODAL_EIGEN_BUNDLE_CODEC_ID
+            && version == crate::modal_eigen_bundle::MODAL_EIGEN_BUNDLE_CODEC_VERSION)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

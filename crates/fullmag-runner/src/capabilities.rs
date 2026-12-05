@@ -862,6 +862,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -891,6 +894,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -945,6 +951,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                     QuantityId::EdenKinEl,
                     QuantityId::OmegaRot,
                     QuantityId::SigmaRot,
+                    QuantityId::Pressure,
+                    QuantityId::OmegaLatDot,
+                    QuantityId::SigmaEdh,
                     QuantityId::EdenTotal,
                 ]),
                 FdmCapabilityProfile::Multilayer => quantity_names(&[
@@ -971,6 +980,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                     QuantityId::EdenKinEl,
                     QuantityId::OmegaRot,
                     QuantityId::SigmaRot,
+                    QuantityId::Pressure,
+                    QuantityId::OmegaLatDot,
+                    QuantityId::SigmaEdh,
                     QuantityId::EdenTotal,
                 ]),
             };
@@ -1043,6 +1055,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1071,6 +1086,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1231,6 +1249,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1258,6 +1279,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1326,6 +1350,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1352,6 +1379,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::EdenKinEl,
                 QuantityId::OmegaRot,
                 QuantityId::SigmaRot,
+                QuantityId::Pressure,
+                QuantityId::OmegaLatDot,
+                QuantityId::SigmaEdh,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
