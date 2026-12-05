@@ -45,6 +45,7 @@ import {
   interactionSpecsForDiscretization,
   normalizeInteractionDiscretization,
 } from "@/shared/domain/physics/interactions";
+import { buildCanonicalPiezoelectricModuleIR } from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import {
@@ -563,6 +564,74 @@ export function PhysicsModuleInspectorPanel({
                   draft.moduleKind
                 ) {
                   const targetObjId = draft.objectId;
+
+                  if (draft.moduleKind === "piezoelectricity") {
+                    await runAuthoringMutationWithHistory(
+                      {
+                        api: kernel.api,
+                        authoringHistory: kernel.authoringHistory,
+                        sessionScopeKey,
+                      },
+                      draft.present && draft.enabled
+                        ? `Update ${titleLabel}`
+                        : `Remove ${titleLabel}`,
+                      async ({ baseRevision }) => {
+                        const existingModules = Array.isArray(scene.data?.piezoelectric_modules)
+                          ? scene.data.piezoelectric_modules
+                          : [];
+                        const existingEntry =
+                          existingModules.find(
+                            (entry) => asJsonRecord(entry)?.object_id === targetObjId,
+                          ) ?? null;
+                        const preserved = existingModules.filter(
+                          (entry) => asJsonRecord(entry)?.object_id !== targetObjId,
+                        );
+                        const nextList =
+                          draft.present && draft.enabled
+                            ? [
+                                ...preserved,
+                                buildCanonicalPiezoelectricModuleIR(
+                                  targetObjId,
+                                  {
+                                    eVoigtCPerM2: draft.piezoEVoigtCPerM2,
+                                    epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
+                                    freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,
+                                    crystalRotationSo3: draft.piezoCrystalRotationSo3,
+                                  },
+                                  asJsonRecord(existingEntry),
+                                ),
+                              ]
+                            : preserved;
+                        const tx = await kernel.api.model.commitTransaction(
+                          {
+                            kind: "merge_patch",
+                            base_revision: baseRevision ?? sceneBaseRevision,
+                            merge_patch: {
+                              piezoelectric_modules: structuredClone(nextList) as JsonObject[],
+                            },
+                          },
+                          sessionScopeKey ? { sessionScopeKey } : undefined,
+                        );
+                        const rev = acknowledgedAuthoringSceneRevision(tx);
+                        if (tx.committed_scene) {
+                          publishCommittedSceneResource(
+                            kernel.resources,
+                            tx.committed_scene,
+                            rev,
+                            undefined,
+                            true,
+                            sessionScopeKey,
+                            kernel.api.resourceCacheScope,
+                          );
+                        }
+                        invalidateAuthoringMutationDependents(kernel.resources, "interaction", rev);
+                        kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, rev);
+                        return tx;
+                      },
+                    );
+                    return true;
+                  }
+
                   const targetKind = draft.moduleKind as ObjectInteractionKind;
 
                   if (!draft.present) {

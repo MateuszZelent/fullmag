@@ -704,12 +704,12 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
     mocks.openDocs.mockClear();
   });
 
-  it("wires 36 distinct route IDs and components in MODEL_PHYSICS_ROUTES", () => {
-    expect(MODEL_PHYSICS_ROUTES).toHaveLength(36);
+  it("wires 40 distinct route IDs and components in MODEL_PHYSICS_ROUTES", () => {
+    expect(MODEL_PHYSICS_ROUTES).toHaveLength(40);
     const ids = new Set(MODEL_PHYSICS_ROUTES.map((r) => r.id));
     const components = new Set(MODEL_PHYSICS_ROUTES.map((r) => r.component));
-    expect(ids.size).toBe(36);
-    expect(components.size).toBe(36);
+    expect(ids.size).toBe(40);
+    expect(components.size).toBe(40);
   });
 
   it("preserves authored params on ObjectPhysics toggle, supports Present removal, blocks Magnetoelastic HTTP 400, and passes typed creation refs", async () => {

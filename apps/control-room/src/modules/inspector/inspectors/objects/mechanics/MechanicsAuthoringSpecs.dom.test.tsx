@@ -287,6 +287,8 @@ describe("Mechanical BCs & Acoustic Drives Explorer, Ribbon, Inspector DOM, and 
     expect(mechGroup?.actions.map((a) => a.id)).toEqual([
       "physics-add-mechanical-bc",
       "physics-add-acoustic-drive",
+      "physics-add-electric-bc",
+      "physics-add-mechanical-interface",
     ]);
 
     const selections: unknown[] = [];

@@ -122,6 +122,8 @@ const MODEL_SCOPE_IDS: Readonly<Partial<Record<ExplorerNode["kind"], string>>> =
   "physics.field-drives": "field-drives",
   "physics.mechanical-bcs": "mechanical-bcs",
   "physics.acoustic-drives": "acoustic-drives",
+  "physics.electric-bcs": "electric-bcs",
+  "physics.mechanical-interfaces": "mechanical-interfaces",
   "physics.scope.global": "global",
   "physics.scope.cross-object": "cross-object",
   "physics.scope.unresolved": "unresolved",
@@ -709,6 +711,24 @@ export function selectionRefFromNode(node: ExplorerNode): SelectionRef | null {
       kind: "physics.acoustic-drive",
       nodeId: node.id,
       type: "acoustic-drive",
+    };
+  }
+
+  if (node.kind === "physics.electric-bc" && node.electricBcIndex !== undefined) {
+    return {
+      electricBcIndex: node.electricBcIndex,
+      kind: "physics.electric-bc",
+      nodeId: node.id,
+      type: "electric-bc",
+    };
+  }
+
+  if (node.kind === "physics.mechanical-interface" && node.mechanicalInterfaceId) {
+    return {
+      kind: "physics.mechanical-interface",
+      mechanicalInterfaceId: node.mechanicalInterfaceId,
+      nodeId: node.id,
+      type: "mechanical-interface",
     };
   }
 

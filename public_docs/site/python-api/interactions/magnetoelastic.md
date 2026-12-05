@@ -237,7 +237,9 @@ Nanson shape rotation `G10`, near-incompressible Taylor–Hood/mixed $u$–$p$ `
 piezoelectricity & SAW-FMR `G12`, and FEM Taylor–Hood spectral, Schoenberg linear-slip interfaces &
 finite-strain Green–Lagrange elasticity `G13`) and
 `examples/validation/test_task15b_pure_phonon_elastic_only.py`.
-See {doc}`../../examples/magnetoelastic/index` for worked scripts and measured results.
+See {doc}`../../examples/magnetoelastic/index`,
+{doc}`../../examples/magnetoelastic/v21-advanced-physics/index`, and
+{doc}`../../examples/magnetoelastic/v22-piezo-nonlinear/index` for worked scripts and measured results.
 
 (python-api-interactions-magnetoelastic-limitations)=
 ## Limitations and Control Room

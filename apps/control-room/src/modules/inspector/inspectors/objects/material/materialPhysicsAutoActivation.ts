@@ -421,7 +421,21 @@ export async function commitObjectMaterialDraft({
         draft.kelvinVoigtFqT !== prev.kelvinVoigtFqT ||
         JSON.stringify(draft.kelvinVoigtPaS) !== JSON.stringify(prev.kelvinVoigtPaS) ||
         draft.rayleighAlphaR !== prev.rayleighAlphaR ||
-        draft.rayleighBetaR !== prev.rayleighBetaR));
+        draft.rayleighBetaR !== prev.rayleighBetaR ||
+        draft.elasticKinematics !== prev.elasticKinematics ||
+        draft.finiteStrainConstitutiveModel !== prev.finiteStrainConstitutiveModel));
+
+  const effectivePiezoelectricActive = effectiveElasticityActive && draft.piezoelectricEnabled;
+  const prevPiezoelectricActive = prevElasticityActive && prev.piezoelectricEnabled;
+  const piezoParamsChanged =
+    effectivePiezoelectricActive !== prevPiezoelectricActive ||
+    (effectivePiezoelectricActive &&
+      (JSON.stringify(draft.piezoEVoigtCPerM2) !== JSON.stringify(prev.piezoEVoigtCPerM2) ||
+        JSON.stringify(draft.piezoEpsilonSUpperFPerM) !==
+          JSON.stringify(prev.piezoEpsilonSUpperFPerM) ||
+        draft.piezoFreeChargeDensityCPerM3 !== prev.piezoFreeChargeDensityCPerM3 ||
+        JSON.stringify(draft.piezoCrystalRotationSo3) !==
+          JSON.stringify(prev.piezoCrystalRotationSo3)));
 
   const magnetoelasticParamsChanged =
     effectiveMagnetoelasticActive !== prevMagnetoelasticActive ||
@@ -446,6 +460,9 @@ export async function commitObjectMaterialDraft({
   const needsMagnetoelasticModuleSync =
     !isExplicitUnassign &&
     (magnetoelasticParamsChanged || (shouldCreateNewMaterial && effectiveMagnetoelasticActive));
+  const needsPiezoelectricModuleSync =
+    !isExplicitUnassign &&
+    (piezoParamsChanged || (shouldCreateNewMaterial && effectivePiezoelectricActive));
 
   const constantsChanged =
     !isExplicitUnassign &&
@@ -501,7 +518,8 @@ export async function commitObjectMaterialDraft({
     enableDemag ||
     enableExchange ||
     needsElasticityModuleSync ||
-    needsMagnetoelasticModuleSync;
+    needsMagnetoelasticModuleSync ||
+    needsPiezoelectricModuleSync;
   const totalMutationSteps =
     (isExplicitUnassign ? 1 : 0) +
     (shouldCreateNewMaterial ? (draft.isMagneticBody || draft.isElasticSolidBody ? 1 : 2) : 0) +
@@ -512,6 +530,7 @@ export async function commitObjectMaterialDraft({
     (cubicChanged ? 1 : 0) +
     (needsElasticityModuleSync ? 1 : 0) +
     (needsMagnetoelasticModuleSync ? 1 : 0) +
+    (needsPiezoelectricModuleSync ? 1 : 0) +
     optInObjectInteractions.length;
 
   const canCommitAtomically =
@@ -538,6 +557,8 @@ export async function commitObjectMaterialDraft({
       effectiveElasticityActive,
       needsMagnetoelasticModuleSync,
       effectiveMagnetoelasticActive,
+      needsPiezoelectricModuleSync,
+      effectivePiezoelectricActive,
       effectiveUniaxialDraft,
       uniaxialChanged,
       effectiveCubicEnabled,
