@@ -2060,7 +2060,8 @@ def build_g12_3_ni_linbo3_eigen_ir(
         s.stages.add_relax(
             algorithm="projected_gradient_bb",
             max_steps=20,
-            tolT=1.0e-10,
+            # Above IEEE-754 FP64 unit-sphere retraction floor sqrt(eps_mach)*mu0*H0 (~4.9e-9 T)
+            tolT=1.0e-7,
             mechanics="quasistatic",
             mechanical_solver="direct",
             elastic_rtol=1.0e-12,
@@ -2212,7 +2213,8 @@ def build_g12_3_ni_linbo3_idt_fr_ir(
         s.stages.add_relax(
             algorithm="projected_gradient_bb",
             max_steps=20,
-            tolT=1.0e-10,
+            # Above IEEE-754 FP64 unit-sphere retraction floor sqrt(eps_mach)*mu0*H0 (~4.9e-9 T)
+            tolT=1.0e-7,
             mechanics="quasistatic",
             mechanical_solver="direct",
             elastic_rtol=1.0e-12,
