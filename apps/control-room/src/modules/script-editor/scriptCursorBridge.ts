@@ -43,11 +43,50 @@ const SEQUENCE_CONTROL_KINDS = new Set([
   "vec3",
   "sequence",
   "list",
+  "string_list",
 ]);
 
 const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:_\d+)*(?:\.\d*(?:_\d+)*)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$/;
 const UNIT_SCALED_TOKEN_RE =
-  /^(?:[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*\*\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*\*\s*[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/;
+  /^(?:[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*\*\s*[A-Za-z_][\w.]*|[A-Za-z_][\w.]*\s*\*\s*[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/;
+const QUOTED_STRING_TOKEN_RE = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/;
+
+function quotePythonString(value: string, quote: "'" | '"'): string {
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(new RegExp(quote, "g"), `\\${quote}`);
+  return `${quote}${escaped}${quote}`;
+}
+
+function splitTopLevelCsv(inner: string): string[] {
+  const parts: string[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < inner.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === "," && depth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  return parts;
+}
 
 function isSequenceOrTupleField(
   currentValueText: string,
@@ -107,7 +146,7 @@ function formatTupleOrSequenceString(
     return hadExplicitParens ? (useBrackets ? "[]" : "()") : null;
   }
 
-  const rawParts = inner.split(",");
+  const rawParts = splitTopLevelCsv(inner);
   // Allow optional trailing comma (e.g. `(10e-9,)` or `(1, 2, 3,)`).
   const trailingComma = rawParts.length > 1 && rawParts[rawParts.length - 1]?.trim() === "";
   const parts = (trailingComma ? rawParts.slice(0, -1) : rawParts).map((p) => p.trim());
@@ -128,6 +167,10 @@ function formatTupleOrSequenceString(
       continue;
     }
     if (UNIT_SCALED_TOKEN_RE.test(part)) {
+      formattedItems.push(part);
+      continue;
+    }
+    if (QUOTED_STRING_TOKEN_RE.test(part)) {
       formattedItems.push(part);
       continue;
     }
@@ -166,18 +209,50 @@ export function formatPythonValuePreservingStyle(
 
   if (Array.isArray(nextValue)) {
     const useBrackets = trimmed.startsWith("[");
+    const quote: "'" | '"' = trimmed.includes("'") && !trimmed.includes('"') ? "'" : '"';
     const preferSci = /[eE][+-]?\d/.test(trimmed);
-    const items = nextValue.map((item) =>
-      typeof item === "number"
-        ? formatCleanNumeric(item, preferSci)
-        : String(item),
-    );
+    const useUnitFactor =
+      editability.kind === "unit_scaled_literal" &&
+      editability.scale_si > 0 &&
+      Number.isFinite(editability.scale_si);
+    const items = nextValue.map((item) => {
+      if (typeof item === "number") {
+        if (useUnitFactor && editability.kind === "unit_scaled_literal") {
+          const scaled = item / editability.scale_si;
+          if (scaled === 0) return "0.0";
+          const numText = formatCleanNumeric(scaled, false);
+          return `${numText} * ${editability.factor_symbol}`;
+        }
+        const sci =
+          preferSci ||
+          (item !== 0 && (Math.abs(item) >= 1e5 || Math.abs(item) < 1e-3));
+        return formatCleanNumeric(item, sci);
+      }
+      if (typeof item === "boolean") {
+        return item ? "True" : "False";
+      }
+      if (typeof item === "string") {
+        return quotePythonString(item, quote);
+      }
+      return String(item);
+    });
+    if (items.length === 0) {
+      return useBrackets ? "[]" : "()";
+    }
     const inner =
       items.length === 1 && !useBrackets ? `${items[0]},` : items.join(", ");
     return useBrackets ? `[${inner}]` : `(${inner})`;
   }
 
   if (typeof nextValue === "string") {
+    const control = paramSpec?.control?.trim().toLowerCase() ?? "";
+    if (
+      (control === "quantity_or_auto" || control === "number_or_auto") &&
+      nextValue.trim() === "auto"
+    ) {
+      const quote: "'" | '"' = trimmed.startsWith("'") ? "'" : '"';
+      return quotePythonString("auto", quote);
+    }
     if (isSequence) {
       const formattedTuple = formatTupleOrSequenceString(
         currentValueText,
@@ -185,11 +260,8 @@ export function formatPythonValuePreservingStyle(
       );
       return formattedTuple ?? currentValueText;
     }
-    const quote = trimmed.startsWith("'") ? "'" : '"';
-    const escaped = nextValue
-      .replace(/\\/g, "\\\\")
-      .replace(new RegExp(quote, "g"), `\\${quote}`);
-    return `${quote}${escaped}${quote}`;
+    const quote: "'" | '"' = trimmed.startsWith("'") ? "'" : '"';
+    return quotePythonString(nextValue, quote);
   }
 
   if (typeof nextValue === "number") {
@@ -399,9 +471,15 @@ export function buildScriptCursorSelection(
   cursorByteOffset: number,
 ): Omit<Selection, "moduleSource"> {
   const analysis = state.analysis;
-  const ctx = analysis?.cursor_context;
+  const freshAnalysis =
+    analysis !== null &&
+    (state.analyzedBufferRevision === null ||
+      state.analyzedBufferRevision === state.bufferRevision);
+  const ctx = freshAnalysis ? analysis.cursor_context : null;
 
-  if (ctx) {
+  // Use authoritative CST cursor_context ONLY when its cursor_byte matches the
+  // requested cursor position (eliminates the one-click-behind stale selection bug).
+  if (ctx && ctx.cursor_byte === cursorByteOffset) {
     const kind = mapContextKindToSelectionKind(ctx.kind);
     const label =
       ctx.callee ??
@@ -434,6 +512,100 @@ export function buildScriptCursorSelection(
       objectId: ctx.entity_id ?? null,
       ref,
     };
+  }
+
+  // Instant CST span lookup on fresh analysis while `/analyze` for the new
+  // cursor byte is in-flight: resolves commands, attributes, constants, and
+  // cells immediately with zero one-click lag.
+  if (freshAnalysis && analysis) {
+    const containingCommands = analysis.commands.filter(
+      (cmd) =>
+        cursorByteOffset >= cmd.span.start && cursorByteOffset <= cmd.span.end,
+    );
+    if (containingCommands.length > 0) {
+      containingCommands.sort(
+        (a, b) =>
+          a.span.end - a.span.start - (b.span.end - b.span.start) ||
+          b.span.start - a.span.start,
+      );
+      const best = containingCommands[0]!;
+      const kind: ScriptCursorSelectionKind = best.is_incomplete
+        ? "script.incomplete"
+        : "script.command";
+      const nodeId = `script:${best.is_incomplete ? "incomplete" : "command"}:${best.start.line}:${best.span.start}`;
+      return {
+        kind,
+        label: best.callee,
+        nodeId,
+        objectId: best.entity_id ?? null,
+        ref: {
+          type: "script-cursor",
+          kind,
+          nodeId,
+          line: best.start.line,
+          column: best.start.column,
+          byteStart: best.span.start,
+          byteEnd: best.span.end,
+          callee: best.callee,
+          commandId: best.command_id ?? null,
+          domain: best.domain ?? null,
+          entityId: best.entity_id ?? null,
+          handleVar: best.handle_var ?? null,
+          attributeName: best.attribute_name ?? null,
+        },
+      };
+    }
+
+    const matchingConst = analysis.constants.find(
+      (c) =>
+        cursorByteOffset >= c.def_span.start &&
+        cursorByteOffset <= c.def_span.end,
+    );
+    if (matchingConst) {
+      const nodeId = `script:constant:${matchingConst.line}:${matchingConst.def_span.start}`;
+      return {
+        kind: "script.constant",
+        label: matchingConst.name,
+        nodeId,
+        objectId: null,
+        ref: {
+          type: "script-cursor",
+          kind: "script.constant",
+          nodeId,
+          line: matchingConst.line,
+          column: 1,
+          byteStart: matchingConst.def_span.start,
+          byteEnd: matchingConst.def_span.end,
+          constName: matchingConst.name,
+        },
+      };
+    }
+
+    const matchingCell = analysis.cells.find(
+      (cell) =>
+        cursorByteOffset >= cell.header_span.start &&
+        cursorByteOffset <= cell.header_span.end,
+    );
+    if (matchingCell) {
+      const nodeId = `script:cell:${matchingCell.start_line}:${matchingCell.header_span.start}`;
+      return {
+        kind: "script.cell",
+        label: matchingCell.title,
+        nodeId,
+        objectId: null,
+        ref: {
+          type: "script-cursor",
+          kind: "script.cell",
+          nodeId,
+          line: matchingCell.start_line,
+          column: 1,
+          byteStart: matchingCell.header_span.start,
+          byteEnd: matchingCell.header_span.end,
+          cellIndex: matchingCell.index,
+          cellTitle: matchingCell.title,
+        },
+      };
+    }
   }
 
   // Lightweight local fallback when Rust `/analyze` has not run yet.
@@ -493,6 +665,34 @@ export function buildScriptCursorSelection(
         byteStart: spanStart,
         byteEnd: spanEnd,
         constName,
+      },
+    };
+  }
+
+  const attrAssignMatch = /^\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.([A-Za-z_]\w*)\s*=(?!=)/.exec(
+    lineText,
+  );
+  if (attrAssignMatch?.[1] && attrAssignMatch[2]) {
+    const handleVar = attrAssignMatch[1];
+    const attributeName = attrAssignMatch[2];
+    const callee = `${handleVar}.${attributeName}`;
+    const nodeId = `script:command:${line}:${spanStart}`;
+    return {
+      kind: "script.command",
+      label: callee,
+      nodeId,
+      objectId: null,
+      ref: {
+        type: "script-cursor",
+        kind: "script.command",
+        nodeId,
+        line,
+        column,
+        byteStart: spanStart,
+        byteEnd: spanEnd,
+        callee,
+        handleVar,
+        attributeName,
       },
     };
   }

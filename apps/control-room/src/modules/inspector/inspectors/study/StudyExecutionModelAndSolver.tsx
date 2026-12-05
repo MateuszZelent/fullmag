@@ -204,7 +204,10 @@ export function buildHydratedStudyExecutionBaseline({
       defaultIntegrator:
         globalDraft.solver.integrator === "heun" ||
         globalDraft.solver.integrator === "rk23" ||
-        globalDraft.solver.integrator === "rk45"
+        globalDraft.solver.integrator === "rk4" ||
+        globalDraft.solver.integrator === "rk45" ||
+        globalDraft.solver.integrator === "abm3" ||
+        globalDraft.solver.integrator === "coupled_imex_ark2"
           ? globalDraft.solver.integrator
           : "auto",
       defaultTimestepMode: globalDraft.solver.timestepMode || "auto",
@@ -465,7 +468,13 @@ export function buildStudyDefaultSolverSection(): InspectorSectionSpec<StudyExec
                 { value: "auto", label: "Engine default (RK23)" },
                 { value: "rk23", label: "RK23 Bogacki–Shampine" },
                 { value: "rk45", label: "RK45 Dormand–Prince" },
+                { value: "rk4", label: "RK4 Classic Runge–Kutta" },
                 { value: "heun", label: "Heun / RK2" },
+                { value: "abm3", label: "ABM3 Adams–Bashforth–Moulton" },
+                {
+                  value: "coupled_imex_ark2",
+                  label: "Coupled IMEX ARK2 (Magnetoelastic)",
+                },
               ],
             },
             {
@@ -616,6 +625,7 @@ export function buildStudyDefaultSolverSection(): InspectorSectionSpec<StudyExec
                 { value: "llg_overdamped", label: "Damped LLG" },
                 { value: "projected_gradient_bb", label: "LLG Projected Gradient BB" },
                 { value: "nonlinear_cg", label: "Nonlinear Conjugate Gradient" },
+                { value: "tangent_plane_implicit", label: "Tangent-plane implicit" },
               ],
             },
             {

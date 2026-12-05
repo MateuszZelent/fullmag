@@ -301,6 +301,18 @@ export interface DslSchema {
   readonly quantities: readonly QuantitySchemaEntry[];
 }
 
+export interface ScriptMaterialCatalogItem {
+  readonly id: string;
+  readonly name: string;
+  readonly summary?: string | null;
+  readonly kind: "builtin" | "custom" | "modified" | "published";
+  readonly materialClass?: string | null;
+  readonly family?: string | null;
+  readonly version?: string | null;
+  readonly pythonRef?: string | null;
+  readonly properties: Readonly<Record<string, unknown>>;
+}
+
 // ============================================================================
 // Exact UTF-16 <-> UTF-8 byte offset conversion & atomic TextEdit application
 // (Integration Risk #4: BOM + CRLF + non-BMP emoji + sourceRevision guard)
@@ -911,6 +923,7 @@ export interface ScriptEditorState {
   /** Buffer revision that `analysis` byte spans were computed against (`null` when unanalyzed). */
   readonly analyzedBufferRevision: number | null;
   readonly dslSchema: DslSchema | null;
+  readonly materialLibraryEntries: readonly ScriptMaterialCatalogItem[];
   readonly cursorByteOffset: number;
 
   /** Editor presentation preferences and transient flash/navigation markers. */
@@ -931,6 +944,7 @@ const EMPTY_BINDINGS: readonly ScriptEntityBinding[] = Object.freeze([]);
 const EMPTY_UNPATCHED: readonly UnpatchableItem[] = Object.freeze([]);
 const EMPTY_FLASH_RANGES: readonly ByteRange[] = Object.freeze([]);
 const EMPTY_INSPECTOR_PATCHES: readonly ScriptInspectorPatchTransaction[] = Object.freeze([]);
+const EMPTY_MATERIAL_LIBRARY: readonly ScriptMaterialCatalogItem[] = Object.freeze([]);
 
 export const INITIAL_SCRIPT_EDITOR_STATE: ScriptEditorState = Object.freeze({
   hydrated: false,
@@ -964,6 +978,7 @@ export const INITIAL_SCRIPT_EDITOR_STATE: ScriptEditorState = Object.freeze({
   analysis: null,
   analyzedBufferRevision: null,
   dslSchema: null,
+  materialLibraryEntries: EMPTY_MATERIAL_LIBRARY,
   cursorByteOffset: 0,
   lineWrap: false,
   diffMode: "off",
@@ -1986,6 +2001,17 @@ export class ScriptEditorStore {
     });
   }
 
+  setMaterialLibraryEntries(entries: readonly ScriptMaterialCatalogItem[]): void {
+    const prev = this.state;
+    if (prev.materialLibraryEntries === entries) {
+      return;
+    }
+    this.commit({
+      ...prev,
+      materialLibraryEntries: entries.length === 0 ? EMPTY_MATERIAL_LIBRARY : [...entries],
+    });
+  }
+
   setCursorByteOffset(cursorByteOffset: number): void {
     const prev = this.state;
     if (prev.cursorByteOffset === cursorByteOffset) {
@@ -2239,12 +2265,16 @@ export class ScriptEditorStore {
   ): void {
     const prevLineWrap = options?.resetPreferences ? false : this.state.lineWrap;
     const prevDslSchema = options?.resetPreferences ? null : this.state.dslSchema;
+    const prevMaterialLibrary = options?.resetPreferences
+      ? EMPTY_MATERIAL_LIBRARY
+      : this.state.materialLibraryEntries;
     this.savedEditorState = null;
     this.commit({
       ...INITIAL_SCRIPT_EDITOR_STATE,
       sessionId: nextSessionId,
       lineWrap: prevLineWrap,
       dslSchema: prevDslSchema,
+      materialLibraryEntries: prevMaterialLibrary,
     });
   }
 

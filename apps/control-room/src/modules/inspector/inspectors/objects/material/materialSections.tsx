@@ -729,6 +729,7 @@ export function buildMaterialSpecSections({
           ),
           units: DMI_UNITS,
           defaultDisplayUnit: "mJ/m\u00b2",
+          showWhen: (d) => d.dindSet,
         },
         {
           key: "dbulkSet",
@@ -747,6 +748,7 @@ export function buildMaterialSpecSections({
           ),
           units: DMI_UNITS,
           defaultDisplayUnit: "mJ/m\u00b2",
+          showWhen: (d) => d.dbulkSet,
         },
         {
           type: "readonly",

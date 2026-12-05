@@ -72,6 +72,7 @@ export function buildObjectExplorerNode(
   const objectId = object.id;
   const parentId = `model:object:${objectId}`;
   const meshStatus = object.meshStatus ?? "primitive-only";
+  const meshBadge = meshStatus === "mesh-stale" ? "mesh build required" : meshStatusBadge(meshStatus);
   const createObjectMonitorInput = planarMonitorObjectCreationInput(resources, objectId);
   if (object.objectRole === "antenna") {
     const regional = antennaRegionalSources(resources.scene ?? null, objectId);
@@ -145,7 +146,7 @@ export function buildObjectExplorerNode(
           kind: "object.mesh",
           label: "Mesh",
           parentId,
-          badge: meshStatusBadge(meshStatus),
+          badge: meshBadge,
           icon: "mesh",
           objectId,
           objectRole: object.objectRole,
@@ -270,7 +271,7 @@ export function buildObjectExplorerNode(
         kind: "object.mesh",
         label: "Mesh",
         parentId,
-        badge: meshStatusBadge(meshStatus),
+        badge: meshBadge,
         icon: "mesh",
         objectId,
         status: meshStatus,

@@ -1049,4 +1049,71 @@ describe("Alt+Z line wrap toggle, flash highlights & zero global shortcut leak",
     expect(updatedEntries.statusByLine.get(13)?.kind).toBe("option_a");
     expect(updatedEntries.statusByLine.get(14)).toBeUndefined();
   });
+
+  it("autocompletes live Material Library families, builtins, and published versions under fm.materials.*", () => {
+    const materials = [
+      {
+        id: "builtin:permalloy",
+        name: "Permalloy",
+        summary: "Soft NiFe",
+        kind: "builtin" as const,
+        materialClass: "ferromagnet",
+        family: "permalloy",
+        version: "v1",
+        pythonRef: "fm.materials.builtins.permalloy",
+        properties: { Ms: 800_000, Aex: 13e-12, alpha: 0.01 },
+      },
+      {
+        id: "published:permalloy:v2_lab",
+        name: "Permalloy Lab v2",
+        summary: "Custom annealed Py",
+        kind: "published" as const,
+        materialClass: "ferromagnet",
+        family: "permalloy",
+        version: "v2_lab",
+        pythonRef: "fm.materials.permalloy.v2_lab",
+        properties: { Ms: 820_000, Aex: 12.5e-12, alpha: 0.008 },
+      },
+    ];
+    const emptySchema: DslSchema = {
+      schema_version: "dsl_schema.v1",
+      schema_sha256: "a".repeat(64),
+      commands: {
+        "fm.study": {
+          id: "fm.study",
+          name: "study",
+          owner: "fm",
+          domain: "study",
+          summary: "Create a study",
+          params: [],
+        },
+      },
+      attributes: {},
+      enums: {},
+      param_groups: {},
+      quantities: [],
+    };
+    const source = createDslCompletionSource(
+      () => emptySchema,
+      () => materials,
+    );
+
+    const runAt = (doc: string) => {
+      const state = EditorState.create({ doc, extensions: [python()] });
+      const ctx = new CompletionContext(state, doc.length, true);
+      const res = source(ctx);
+      return (res && "options" in res ? res.options : []).map((o) => o.label);
+    };
+
+    expect(runAt("import fullmag as fm\nfm.")).toContain("materials");
+    expect(runAt("import fullmag as fm\nfm.materials.")).toEqual(
+      expect.arrayContaining(["builtins", "permalloy"]),
+    );
+    expect(runAt("import fullmag as fm\nfm.materials.builtins.")).toContain(
+      "permalloy",
+    );
+    expect(runAt("import fullmag as fm\nfm.materials.permalloy.")).toEqual(
+      expect.arrayContaining(["v1", "v2_lab"]),
+    );
+  });
 });

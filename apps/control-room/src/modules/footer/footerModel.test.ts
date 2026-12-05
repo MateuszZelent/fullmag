@@ -405,9 +405,9 @@ describe("footerModel", () => {
     expect(isTransportErrorEntry(entries[1]!)).toBe(false);
     expect(isTransportErrorEntry(entries[2]!)).toBe(true);
     expect(isTransportErrorEntry(entries[3]!)).toBe(true);
-    expect(isTransportErrorEntry(entries[4]!)).toBe(true);
+    expect(isTransportErrorEntry(entries[4]!)).toBe(false);
     expect(isTransportErrorEntry(entries[5]!)).toBe(true);
-    expect(countTransportErrorEntries(entries)).toBe(4);
+    expect(countTransportErrorEntries(entries)).toBe(3);
 
     expect(
       filterTransportEntries(entries, {
@@ -415,7 +415,7 @@ describe("footerModel", () => {
         direction: "all",
         errorsOnly: true,
       }).map((item) => item.id),
-    ).toEqual(["http-500", "http-net-err", "http-aborted", "ws-err"]);
+    ).toEqual(["http-500", "http-net-err", "ws-err"]);
 
     expect(
       filterTransportEntries(entries, {

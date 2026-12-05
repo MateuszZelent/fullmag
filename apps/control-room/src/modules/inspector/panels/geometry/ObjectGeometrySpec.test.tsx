@@ -549,7 +549,7 @@ describe("ObjectOverviewSpec & ObjectGeometrySpec (Wave 4 Parity)", () => {
     ).toHaveLength(0);
   });
 
-  it("renders GeometryObjectInspectorPanel with mesh-stale warning and distinct BuilderPrimitiveInspectorPanel", () => {
+  it("renders GeometryObjectInspectorPanel with a mesh-build notice and distinct BuilderPrimitiveInspectorPanel", () => {
     const geomSel: Selection = {
       kind: "object.geometry",
       label: "Geometry",
@@ -560,7 +560,7 @@ describe("ObjectOverviewSpec & ObjectGeometrySpec (Wave 4 Parity)", () => {
     };
     mounted = mountWave4TestElement(<GeometryObjectInspectorPanel selection={geomSel} />);
 
-    expect(mounted.host.textContent).toContain("Geometry edits invalidate realized mesh");
+    expect(mounted.host.textContent).toContain("Build the mesh after changing geometry");
     expect(mounted.host.textContent).toContain("Centerline arc radius");
     expect(GeometryObjectInspectorPanel).not.toBe(BuilderPrimitiveInspectorPanel);
 

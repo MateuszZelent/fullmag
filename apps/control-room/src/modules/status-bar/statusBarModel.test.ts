@@ -177,6 +177,17 @@ describe("statusBarModel", () => {
     });
   });
 
+  it("shows that geometry revisions have no mesh before domain publication", () => {
+    expect(
+      buildStatusBarMeshModel({
+        domainGenerationId: "0",
+        meshBuildRevision: 5,
+        meshRevision: 5,
+        sceneRevision: 5,
+      }),
+    ).toMatchObject({ label: "Mesh not built", state: "not-built" });
+  });
+
   it("summarizes missing and active mesh builds for the status bar", () => {
     expect(
       buildStatusBarMeshModel({

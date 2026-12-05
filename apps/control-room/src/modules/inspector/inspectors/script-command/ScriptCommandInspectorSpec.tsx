@@ -1,6 +1,6 @@
 "use client";
 
-import { Braces, Play, Plus, Trash2 } from "lucide-react";
+import { ArrowUpRight, Braces, Database, Play, Plus } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 
 import {
@@ -8,8 +8,6 @@ import {
   type ScriptCursorSelectionKind,
 } from "@/kernel/selection/selectionTypes";
 import {
-  buildInsertKwargEdit,
-  buildRemoveKwargEdit,
   formatPythonValuePreservingStyle,
   invokeScriptApplyToScene,
   ScriptEditRevisionMismatchError,
@@ -35,19 +33,35 @@ import {
 } from "../../shared";
 
 import {
+  NestedCommandJumpControl,
+  OptionalParamsControls,
+  QuantityOrAutoControl,
+  ScriptMaterialLibrarySection,
+  StringListControl,
+  Vec2Control,
+} from "./scriptCommandControls";
+import {
   UNIT_CATALOG_BY_SI,
-  defaultSnippetForParam,
+  buildDomainSelectionForScriptContext,
   describeProtectionReason,
   findActiveCell,
   findActiveCommand,
   findActiveConstant,
-  findCommandSpecForCursor,
+  findCommandOrAttributeSpecForCursor,
+  findNestedCommandInSpan,
   isDirectlyEditable,
+  isMaterialScriptContext,
   lineNumberForByteOffset,
   mapScriptDomainToInspectorDomain,
   parseLiteralDraftValue,
   parseNumericLiteral,
+  parseStringListLiteral,
+  parseVec2Literal,
+  parseVec3Literal,
   resolveCursorRef,
+  resolveEnumOptions,
+  resolveParamSymbolInfo,
+  resolveParamUnit,
   syncStateTone,
   type ScriptInspectorDraft,
 } from "./scriptCommandHelpers";
@@ -89,9 +103,15 @@ export function ScriptCommandInspectorPanel({
     [cursorRef, editorState],
   );
 
-  const commandSpec = useMemo(
+  const resolvedAttributeName =
+    cursorRef?.attributeName ??
+    activeCommand?.attribute_name ??
+    editorState.analysis?.cursor_context.attribute_name ??
+    null;
+
+  const resolvedSpec = useMemo(
     () =>
-      findCommandSpecForCursor(
+      findCommandOrAttributeSpecForCursor(
         editorState.dslSchema,
         cursorRef?.commandId ??
           activeCommand?.command_id ??
@@ -100,16 +120,39 @@ export function ScriptCommandInspectorPanel({
           activeCommand?.callee ??
           editorState.analysis?.cursor_context.callee,
         editorState.analysis?.style.study_var,
+        resolvedAttributeName,
       ),
-    [activeCommand, cursorRef, editorState.analysis, editorState.dslSchema],
+    [
+      activeCommand,
+      cursorRef,
+      editorState.analysis,
+      editorState.dslSchema,
+      resolvedAttributeName,
+    ],
   );
+  const commandSpec = resolvedSpec?.spec ?? null;
+  const isAttributeSite = resolvedSpec?.isAttribute ?? Boolean(resolvedAttributeName);
 
   const parsedArgs: readonly ParsedCallArg[] = useMemo(() => {
     if (activeCommand?.args && activeCommand.args.length > 0) {
       return activeCommand.args;
     }
-    return editorState.analysis?.cursor_context.parsed_args ?? [];
-  }, [activeCommand, editorState.analysis]);
+    const ctx = editorState.analysis?.cursor_context;
+    if (
+      ctx &&
+      cursorRef &&
+      ctx.span.start === cursorRef.byteStart &&
+      ctx.span.end === cursorRef.byteEnd &&
+      ctx.parsed_args &&
+      ctx.parsed_args.length > 0
+    ) {
+      return ctx.parsed_args;
+    }
+    if (!activeCommand && ctx?.parsed_args && ctx.parsed_args.length > 0) {
+      return ctx.parsed_args;
+    }
+    return [];
+  }, [activeCommand, cursorRef, editorState.analysis]);
 
   const activeSpan: ByteRange = useMemo(() => {
     if (activeCommand) return activeCommand.span;
@@ -311,16 +354,52 @@ export function ScriptCommandInspectorPanel({
       ],
     };
 
-    // ── Context 1: `script.command` ───────────────────────────────────────
+    // ── Context 1: `script.command` (calls AND handle attribute assignments) ──
     if (contextKind === "script.command") {
       const notices: InspectorNotice<ScriptInspectorDraft>[] = [];
       const paramRows: InspectorRowSpec<ScriptInspectorDraft>[] = [];
       const usedParamNames = new Set<string>();
+      const allCommands = editorState.analysis?.commands ?? [];
+
+      if (commandSpec?.summary) {
+        notices.push({
+          id: "script-command-summary",
+          tone: "info",
+          title: commandSpec.id,
+          text: commandSpec.summary,
+        });
+      }
 
       for (const [paramName, { arg, param }] of argMap.entries()) {
         usedParamNames.add(paramName);
         const overrideId = `${activeSpan.start}:${paramName}`;
         const overridden = localOverrideKeys.has(overrideId);
+        const symbolInfo = resolveParamSymbolInfo(param, editorState.dslSchema);
+
+        // Nested DSL call (e.g. `shape=fm.Box(...)`, `m=fm.texture.neel_skyrmion(...)`):
+        // offer direct 1-click navigation into that nested call's interactive inspector!
+        const nestedCommand = findNestedCommandInSpan(
+          allCommands,
+          arg.value_span,
+          activeSpan,
+        );
+        if (nestedCommand && !isDirectlyEditable(arg.editability) && !overridden) {
+          paramRows.push({
+            type: "custom",
+            label: paramName,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
+            wide: true,
+            render: () => (
+              <NestedCommandJumpControl
+                nestedCommand={nestedCommand}
+                rawText={arg.value_text}
+                onJump={(span, line) => jumpToSpan(span, line)}
+              />
+            ),
+          });
+          continue;
+        }
 
         if (arg.editability.kind === "single_const_ref" && !overridden) {
           const constRef = arg.editability;
@@ -333,6 +412,8 @@ export function ScriptCommandInspectorPanel({
           paramRows.push({
             type: "custom",
             label: paramName,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
             wide: true,
             render: () => (
               <div
@@ -425,40 +506,118 @@ export function ScriptCommandInspectorPanel({
             type: "readonly",
             label: paramName,
             mono: true,
+            symbolInfo,
             format: () => arg.value_text,
             hint: describeProtectionReason(arg.editability),
           });
           continue;
         }
 
-        const unitKey = param?.unit ?? null;
+        const controlKind = param?.control?.trim().toLowerCase() ?? "";
+        const unitKey = resolveParamUnit(param, editorState.dslSchema);
         const unitOptions = unitKey ? UNIT_CATALOG_BY_SI[unitKey] : undefined;
-        const enumValues =
-          param?.choices && param.choices.length > 0
-            ? param.choices
-            : param?.choices_ref
-              ? (editorState.dslSchema?.enums[param.choices_ref]?.values ?? [])
-              : [];
+        const enumOptions = resolveEnumOptions(param, editorState.dslSchema);
+        const draftValue = baseline[paramName];
 
-        if (enumValues.length > 0) {
+        if (
+          controlKind === "quantity_or_auto" ||
+          controlKind === "number_or_auto"
+        ) {
+          paramRows.push({
+            type: "custom",
+            label: paramName,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
+            wide: true,
+            render: () => (
+              <QuantityOrAutoControl
+                paramName={paramName}
+                units={unitOptions}
+                unitSuffix={unitKey}
+                value={draftValue}
+                onChange={(next) => handleFieldPatch(paramName, next)}
+              />
+            ),
+          });
+        } else if (
+          controlKind === "string_list" ||
+          (Array.isArray(draftValue) &&
+            draftValue.every((item) => typeof item === "string"))
+        ) {
+          const currentItems =
+            parseStringListLiteral(arg) ??
+            (Array.isArray(draftValue)
+              ? (draftValue as string[])
+              : []);
+          paramRows.push({
+            type: "custom",
+            label: paramName,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
+            wide: true,
+            render: () => (
+              <StringListControl
+                items={currentItems}
+                options={enumOptions}
+                paramName={paramName}
+                onChange={(next) => handleFieldPatch(paramName, next)}
+              />
+            ),
+          });
+        } else if (enumOptions.length > 0) {
           paramRows.push({
             type: "select",
             key: paramName,
             label: paramName,
             hint: param?.meaning ?? undefined,
-            options: enumValues.map((val) => ({
-              value: String(val),
-              label: String(val),
-            })),
+            symbolInfo,
+            options: enumOptions,
           });
-        } else if (typeof baseline[paramName] === "boolean") {
+        } else if (typeof draftValue === "boolean") {
           paramRows.push({
             type: "switch",
             key: paramName,
             label: paramName,
             hint: param?.meaning ?? undefined,
+            symbolInfo,
           });
-        } else if (typeof baseline[paramName] === "number" && unitOptions) {
+        } else if (
+          (controlKind === "vec3" ||
+            controlKind === "vector3" ||
+            (Array.isArray(draftValue) && draftValue.length === 3)) &&
+          parseVec3Literal(arg) !== null
+        ) {
+          paramRows.push({
+            type: "vector3",
+            key: paramName,
+            label: paramName,
+            units: unitOptions,
+            unitSuffix: !unitOptions && unitKey ? unitKey : undefined,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
+          });
+        } else if (
+          (controlKind === "vec2" || controlKind === "vector2") &&
+          parseVec2Literal(arg) !== null
+        ) {
+          const vec2 = parseVec2Literal(arg)!;
+          paramRows.push({
+            type: "custom",
+            label: paramName,
+            hint: param?.meaning ?? undefined,
+            symbolInfo,
+            wide: true,
+            render: () => (
+              <Vec2Control
+                paramName={paramName}
+                units={unitOptions}
+                unitSuffix={unitKey}
+                value={vec2}
+                onChange={(next) => handleFieldPatch(paramName, next)}
+              />
+            ),
+          });
+        } else if (typeof draftValue === "number" && unitOptions) {
           paramRows.push({
             type: "quantity",
             key: paramName,
@@ -468,16 +627,19 @@ export function ScriptCommandInspectorPanel({
             max: param?.max ?? undefined,
             minExclusive: param?.exclusive_min,
             hint: param?.meaning ?? undefined,
+            symbolInfo,
           });
-        } else if (typeof baseline[paramName] === "number") {
+        } else if (typeof draftValue === "number") {
           paramRows.push({
             type: "number",
             key: paramName,
             label: paramName,
-            unitSuffix: param?.unit ?? undefined,
+            integer: controlKind === "integer",
+            unitSuffix: unitKey ?? undefined,
             min: param?.min ?? undefined,
             max: param?.max ?? undefined,
             hint: param?.meaning ?? undefined,
+            symbolInfo,
           });
         } else {
           paramRows.push({
@@ -485,6 +647,7 @@ export function ScriptCommandInspectorPanel({
             key: paramName,
             label: paramName,
             hint: param?.meaning ?? undefined,
+            symbolInfo,
           });
         }
       }
@@ -492,7 +655,7 @@ export function ScriptCommandInspectorPanel({
       if (
         activeCommand &&
         !isDirectlyEditable(activeCommand.editability) &&
-        notices.length === 0
+        !notices.some((n) => n.id.startsWith("option-a-"))
       ) {
         notices.push({
           id: "option-a-command-protected",
@@ -502,24 +665,28 @@ export function ScriptCommandInspectorPanel({
         });
       }
 
-      const optionalParams = (commandSpec?.params ?? []).filter(
-        (p) =>
-          p.name !== "self" &&
-          p.name !== "cls" &&
-          p.kind !== "var_keyword" &&
-          p.kind !== "var_positional" &&
-          !usedParamNames.has(p.name),
-      );
-      const removableArgs = parsedArgs.filter(
-        (a) =>
-          Boolean(a.name) &&
-          !commandSpec?.params.find((p) => p.name === a.name)?.required,
-      );
+      const optionalParams = isAttributeSite
+        ? []
+        : (commandSpec?.params ?? []).filter(
+            (p) =>
+              p.name !== "self" &&
+              p.name !== "cls" &&
+              p.kind !== "var_keyword" &&
+              p.kind !== "var_positional" &&
+              !usedParamNames.has(p.name),
+          );
+      const removableArgs = isAttributeSite
+        ? []
+        : parsedArgs.filter(
+            (a) =>
+              Boolean(a.name) &&
+              !commandSpec?.params.find((p) => p.name === a.name)?.required,
+          );
 
       const sections: InspectorSectionSpec<ScriptInspectorDraft>[] = [
         {
           id: "script-command-params",
-          title: "Parameters",
+          title: isAttributeSite ? "Attribute value" : "Parameters",
           icon: Braces,
           live: true,
           rows:
@@ -528,7 +695,7 @@ export function ScriptCommandInspectorPanel({
               : [
                   {
                     type: "readonly",
-                    label: "Call",
+                    label: isAttributeSite ? "Attribute" : "Call",
                     mono: true,
                     format: () =>
                       cursorRef?.callee ?? activeCommand?.callee ?? "DSL call",
@@ -537,10 +704,40 @@ export function ScriptCommandInspectorPanel({
         },
       ];
 
+      if (
+        isMaterialScriptContext(
+          commandSpec,
+          resolvedAttributeName,
+          cursorRef?.callee ?? activeCommand?.callee,
+        )
+      ) {
+        sections.push({
+          id: "script-command-material-library",
+          title: "Material Library",
+          icon: Database,
+          defaultOpen: true,
+          live: true,
+          rows: [
+            {
+              type: "custom",
+              wide: true,
+              render: () => (
+                <ScriptMaterialLibrarySection
+                  activeCommand={activeCommand}
+                  analysis={editorState.analysis}
+                  cursorRef={cursorRef}
+                  entries={editorState.materialLibraryEntries}
+                />
+              ),
+            },
+          ],
+        });
+      }
+
       if (optionalParams.length > 0 || removableArgs.length > 0) {
         sections.push({
           id: "script-command-optional",
-          title: "Optional parameters",
+          title: `Optional parameters (${optionalParams.length})`,
           icon: Plus,
           defaultOpen: true,
           live: true,
@@ -549,75 +746,12 @@ export function ScriptCommandInspectorPanel({
               type: "custom",
               wide: true,
               render: () => (
-                <div
-                  className="fm-script-inspector__actions"
-                  data-testid="optional-params-controls"
-                >
-                  {optionalParams.slice(0, 8).map((param) => (
-                    <Button
-                      key={`add-${param.name}`}
-                      size="sm"
-                      type="button"
-                      variant="secondary"
-                      onClick={() => {
-                        const snap = scriptEditorStore.getSnapshot();
-                        if (
-                          snap.analyzedBufferRevision === null ||
-                          snap.analyzedBufferRevision !== snap.bufferRevision
-                        ) {
-                          return;
-                        }
-                        const edit = buildInsertKwargEdit(
-                          snap.bufferSource,
-                          activeSpan,
-                          param.name,
-                          defaultSnippetForParam(param),
-                        );
-                        if (edit) {
-                          scriptEditorStore.applyInspectorTextPatch({
-                            edits: [edit],
-                            expectedBufferRevision: snap.analyzedBufferRevision,
-                            requireFreshAnalysis: true,
-                          });
-                        }
-                      }}
-                    >
-                      <Plus aria-hidden="true" size={12} />
-                      <span>{param.name}</span>
-                    </Button>
-                  ))}
-                  {removableArgs.map((arg) => (
-                    <Button
-                      key={`remove-${arg.name}`}
-                      size="sm"
-                      type="button"
-                      variant="ghost"
-                      onClick={() => {
-                        const snap = scriptEditorStore.getSnapshot();
-                        if (
-                          snap.analyzedBufferRevision === null ||
-                          snap.analyzedBufferRevision !== snap.bufferRevision
-                        ) {
-                          return;
-                        }
-                        const edit = buildRemoveKwargEdit(
-                          snap.bufferSource,
-                          arg.span,
-                        );
-                        if (edit) {
-                          scriptEditorStore.applyInspectorTextPatch({
-                            edits: [edit],
-                            expectedBufferRevision: snap.analyzedBufferRevision,
-                            requireFreshAnalysis: true,
-                          });
-                        }
-                      }}
-                    >
-                      <Trash2 aria-hidden="true" size={12} />
-                      <span>{`Remove ${arg.name}`}</span>
-                    </Button>
-                  ))}
-                </div>
+                <OptionalParamsControls
+                  activeSpan={activeSpan}
+                  optionalParams={optionalParams}
+                  removableArgs={removableArgs}
+                  schema={editorState.dslSchema}
+                />
               ),
             },
           ],
@@ -626,10 +760,19 @@ export function ScriptCommandInspectorPanel({
 
       const calleeLabel =
         cursorRef?.callee ?? activeCommand?.callee ?? selection.label ?? "Command";
+      const domainTarget = buildDomainSelectionForScriptContext(
+        cursorRef,
+        activeCommand,
+        commandSpec,
+      );
       const facts: InspectorFact[] = [
         { id: "line", label: "Line", value: cursorRef ? `L${cursorRef.line}` : null },
         { id: "domain", label: "Domain", value: domain },
-        { id: "args", label: "Arguments", value: String(parsedArgs.length) },
+        {
+          id: "args",
+          label: isAttributeSite ? "Kind" : "Arguments",
+          value: isAttributeSite ? "Attribute" : String(parsedArgs.length),
+        },
       ];
 
       return {
@@ -640,12 +783,24 @@ export function ScriptCommandInspectorPanel({
             { id: "command", label: calleeLabel },
           ],
           searchable: paramRows.length >= 4,
+          ...(domainTarget
+            ? {
+                primaryHeaderAction: {
+                  label: domainTarget.label,
+                  icon: ArrowUpRight,
+                  variant: "outline" as const,
+                  onRun: (ctx) => {
+                    ctx.selectNode(domainTarget.selection);
+                  },
+                },
+              }
+            : {}),
         },
         identity: {
           domain,
           icon: Braces,
           title: () => calleeLabel,
-          kindLabel: "Script command",
+          kindLabel: isAttributeSite ? "Script attribute" : "Script command",
           entityId: cursorRef?.entityId ?? activeCommand?.entity_id ?? undefined,
           statePill: () => pill,
         },
@@ -693,9 +848,12 @@ export function ScriptCommandInspectorPanel({
     contextKind,
     cursorRef,
     editorState,
+    handleFieldPatch,
+    isAttributeSite,
     jumpToSpan,
     localOverrideKeys,
     parsedArgs,
+    resolvedAttributeName,
     selection.label,
   ]);
 
