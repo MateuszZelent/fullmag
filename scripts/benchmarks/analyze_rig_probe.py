@@ -73,7 +73,9 @@ def solver_choice(record: dict) -> str:
 def describe(record: dict, rates: dict) -> dict:
     wall = record["wall_s"]
     cpu = cpu_s(record)
-    total = pcie_total(record, rates)
+    tx = pcie(record, "pcie_tx_bytes", rates)
+    rx = pcie(record, "pcie_rx_bytes", rates)
+    total = None if tx is None or rx is None else tx + rx
     return {
         "label": record["label"],
         "rc": record["returncode"],
@@ -87,6 +89,8 @@ def describe(record: dict, rates: dict) -> dict:
         "vol_switches": record["rusage"]["voluntary_switches"],
         "invol_switches": record["rusage"]["involuntary_switches"],
         "affinity": record.get("affinity_last"),
+        "pcie_tx_mb": round(tx / 1e6, 2) if tx is not None else None,
+        "pcie_rx_mb": round(rx / 1e6, 2) if rx is not None else None,
         "pcie_mb": round(total / 1e6, 1) if total is not None else None,
         "pcie_x1_gen3_s": round(total / X1_GEN3_BYTES_PER_S, 2) if total is not None else None,
         "gpu_mem_before_mib": record.get("gpu_memory_before_mib"),
@@ -110,6 +114,12 @@ def differenced(short: dict, long: dict, rates: dict, steps_short: int, steps_lo
         "setup_wall_s": round(short["wall_s"] - steps_short * step_wall, 2),
         "setup_cpu_s": round(cpu_s(short) - steps_short * step_cpu, 2),
     }
+    tx_short, tx_long = pcie(short, "pcie_tx_bytes", rates), pcie(long, "pcie_tx_bytes", rates)
+    rx_short, rx_long = pcie(short, "pcie_rx_bytes", rates), pcie(long, "pcie_rx_bytes", rates)
+    if tx_short is not None and tx_long is not None:
+        out["step_pcie_tx_kb"] = round(((tx_long - tx_short) / n) / 1e3, 1)
+    if rx_short is not None and rx_long is not None:
+        out["step_pcie_rx_kb"] = round(((rx_long - rx_short) / n) / 1e3, 1)
     p_short, p_long = pcie_total(short, rates), pcie_total(long, rates)
     if p_short is not None and p_long is not None:
         step_bytes = (p_long - p_short) / n
@@ -138,8 +148,8 @@ def main() -> int:
                 summary["e2_differenced"][f"{strategy}_{config}"] = differenced(short, long, rates, 10, 110)
     print(json.dumps({k: v for k, v in summary.items() if k != "runs"}, indent=1))
     header = ["label", "rc", "wall_s", "cpu_s", "cpu_load", "peak_rss_mib", "threads_peak",
-              "vol_switches", "invol_switches", "pcie_mb", "pcie_x1_gen3_s", "gpu_mem_peak_sampled_mib",
-              "solver"]
+              "vol_switches", "invol_switches", "pcie_tx_mb", "pcie_rx_mb", "pcie_mb",
+              "pcie_x1_gen3_s", "gpu_mem_peak_sampled_mib", "solver"]
     print("\t".join(header))
     for row in summary["runs"].values():
         print("\t".join(str(row.get(h)) for h in header))

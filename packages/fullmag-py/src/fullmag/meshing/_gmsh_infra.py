@@ -180,18 +180,26 @@ def _resolve_gmsh_thread_count(requested_threads: int | None = None) -> int:
         # rank authors bit-for-bit identical node/element counts before distributed solves,
         # even when container defaults set FULLMAG_CPU_THREADS > 1.
         return 1
-    cpu_threads = os.environ.get("FULLMAG_CPU_THREADS")
-    if cpu_threads:
-        try:
-            parsed = int(cpu_threads)
-            if parsed >= 1:
-                return parsed
-        except ValueError:
-            pass
     if requested_threads is not None and requested_threads >= 1:
         return requested_threads
-    cpu_total = os.cpu_count() or 1
-    return max(1, cpu_total)
+    # Default to single-threaded deterministic Gmsh meshing. Multi-threaded 2D/3D
+    # meshing in Gmsh is non-deterministic across runs (even with Mesh.Reproducible=1)
+    # and can trigger degenerate thin-film slivers that fail strict OCC quality gates.
+    # Callers who explicitly want multi-threaded meshing can opt in via
+    # FULLMAG_GMSH_THREADS=<N> or requested_threads=<N>.
+    return 1
+
+
+def _configure_gmsh_determinism(gmsh: Any) -> None:
+    """Apply fixed deterministic Gmsh RNG/reproducibility options."""
+    for option_name, value in (
+        ("Mesh.RandomSeed", 1),
+        ("Mesh.Reproducible", 1),
+    ):
+        try:
+            gmsh.option.setNumber(option_name, value)
+        except Exception:
+            pass
 
 
 def _configure_gmsh_threads(
@@ -209,7 +217,11 @@ def _configure_gmsh_threads(
     gmsh.option.setNumber("Mesh.MaxNumThreads1D", thread_count)
     gmsh.option.setNumber("Mesh.MaxNumThreads2D", thread_count)
     gmsh.option.setNumber("Mesh.MaxNumThreads3D", thread_count)
-    emit_progress(f"Gmsh: multithreading enabled ({thread_count} threads)")
+    _configure_gmsh_determinism(gmsh)
+    if thread_count == 1:
+        emit_progress("Gmsh: deterministic single-threaded meshing enabled (1 thread)")
+    else:
+        emit_progress(f"Gmsh: multithreading enabled ({thread_count} threads)")
     return thread_count
 
 

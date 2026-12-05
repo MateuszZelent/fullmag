@@ -15,6 +15,8 @@
 #include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/hypre_device_solver.hpp"
+#include "gpu/cuda/demag_poisson/hypre_pcg_graph_solver.hpp"
+#include "gpu/cuda/demag_poisson/hypre_residual_certification.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
 #include "gpu/cuda/demag_poisson/operators.hpp"
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
@@ -360,7 +362,31 @@ bool compute_device_demag_for_device_stage_impl(
                             reason)) {
                         return false;
                     }
+                } else if (workspace->pcg_graph_solver != nullptr &&
+                           ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_CG) {
+                    const double solver_tol =
+                        certification_solver_tolerance(ctx.demag.solver.relative_tolerance);
+                    const double abs_tol = ctx.demag.solver.has_absolute_tolerance
+                        ? std::max(0.0, ctx.demag.solver.absolute_tolerance)
+                        : 0.0;
+                    GpuDemagHyprePcgGraphSolveResult graph_result{};
+                    if (!solve_demag_hypre_pcg_graph(
+                            *workspace->pcg_graph_solver,
+                            workspace->stream_interop.hypre_stream,
+                            gpu.demag_poisson.poisson_rhs,
+                            gpu.demag_poisson.poisson_solution,
+                            solver_tol,
+                            abs_tol,
+                            static_cast<int>(ctx.demag.solver.max_iterations),
+                            reset_initial_solution,
+                            graph_result,
+                            reason)) {
+                        return false;
+                    }
+                    workspace->last_pcg_graph_result = graph_result;
+                    workspace->last_solve_used_pcg_graph = true;
                 } else {
+                    workspace->last_solve_used_pcg_graph = false;
                     workspace->solver->Mult(*workspace->b_par, *workspace->x_par);
                 }
                 if (timings.enabled) {
