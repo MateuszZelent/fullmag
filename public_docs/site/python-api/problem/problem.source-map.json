@@ -336,6 +336,16 @@
         "problem_ir": "mechanical_bcs"
       },
       {
+        "python": "Problem.mechanical_interfaces",
+        "type": "Sequence[SchoenbergInterface]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)",
+        "meaning": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)",
+        "backend_support": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)",
+        "problem_ir": "mechanical_interfaces"
+      },
+      {
         "python": "Problem.mechanical_loads",
         "type": "sequence",
         "default": "()",

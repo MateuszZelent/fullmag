@@ -70,6 +70,8 @@ pub struct SceneDocument {
     pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default)]
     pub study: SceneStudyState,
     #[serde(default)]
@@ -113,6 +115,7 @@ impl Default for SceneDocument {
             electric_bcs: Vec::new(),
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),

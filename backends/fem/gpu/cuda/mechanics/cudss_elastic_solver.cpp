@@ -1049,6 +1049,7 @@ bool GpuElasticCudssSolver::initialize(
     cK_ref_ = cK_ref;
     reference_has_krot_ = config_.symmetric_indefinite ? (has_krot_lower && has_krot_full) : false;
     krot_dirty_ = false;
+    k_dirty_ = false;
     max_pcg_iters_observed_ = 0u;
     dt_refactor_count_ = 0u;
     max_rel_residual_observed_ = 0.0;
@@ -1558,6 +1559,7 @@ bool GpuElasticCudssSolver::solve(
         const bool same_matrix =
             (cM == cM_ref_ && cD == cD_ref_ && cK == cK_ref_ &&
              krot_avail == reference_has_krot_ &&
+             !k_dirty_ &&
              (!krot_avail || !krot_dirty_));
         if (same_matrix) {
             if (!run_direct_solve_device(d_b, d_x, stream, error) ||
@@ -1575,6 +1577,7 @@ bool GpuElasticCudssSolver::solve(
         }
         reference_has_krot_ = krot_avail;
         krot_dirty_ = false;
+        k_dirty_ = false;
         if (!run_direct_solve_device(d_b, d_x, stream, error) ||
             !certify_solution(d_b, d_x, cM, cD, cK, krot_avail, stream, transfer_audit, out_result, error) ||
             !refine_direct_solution()) {
@@ -1606,7 +1609,7 @@ bool GpuElasticCudssSolver::solve(
     }
 
     // cK can be of order dt^2. An absolute tolerance here aliases distinct time steps.
-    if (!force_pcg && !use_krot && !reference_has_krot_ &&
+    if (!force_pcg && !use_krot && !reference_has_krot_ && !k_dirty_ &&
         cM == cM_ref_ && cD == cD_ref_ && cK == cK_ref_) {
         if (!run_direct_solve_device(d_b, d_x, stream, error) ||
             !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error) ||

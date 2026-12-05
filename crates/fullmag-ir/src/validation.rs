@@ -1454,6 +1454,12 @@ pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<
         &object_region_ids,
         &mut errors,
     );
+    validate_v22_mechanics_extensions(
+        &problem.elasticity_modules,
+        &problem.mechanical_interfaces,
+        &object_ids,
+        &mut errors,
+    );
     validate_v2_piezoelectric_components(
         &problem.elasticity_modules,
         &problem.piezoelectric_modules,
@@ -4554,6 +4560,36 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         .iter()
         .map(|(owner, region_id)| (owner.as_str(), *region_id))
         .collect();
+    let canonical_interfaces: Vec<crate::MechanicalInterfaceIR> = problem
+        .mechanical_interfaces
+        .iter()
+        .enumerate()
+        .map(|(index, iface)| {
+            let mut cloned = iface.clone();
+            match &mut cloned {
+                crate::MechanicalInterfaceIR::SchoenbergLinearSlip {
+                    object_a, object_b, ..
+                } => {
+                    for (field, target) in [
+                        ("object_a", object_a),
+                        ("object_b", object_b),
+                    ] {
+                        match alias_table.resolve(
+                            target,
+                            &format!("mechanical_interfaces[{index}].{field}"),
+                        ) {
+                            Ok(canonical) => *target = canonical.to_string(),
+                            Err(err) if err.contains("ambiguous legacy object alias") => {
+                                errors.push(err);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            cloned
+        })
+        .collect();
     validate_v2_mechanics_components(
         &canonical_elasticity,
         &canonical_magnetoelastic,
@@ -4565,6 +4601,23 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         &v03_object_region_ids,
         errors,
     );
+    validate_v22_mechanics_extensions(
+        &canonical_elasticity,
+        &canonical_interfaces,
+        &known_v03_owners,
+        errors,
+    );
+    let has_v22_green_lagrange = canonical_elasticity
+        .iter()
+        .any(|m| m.kinematics == crate::ElasticKinematicsIR::GreenLagrange);
+    if (!canonical_interfaces.is_empty() || has_v22_green_lagrange)
+        && problem.backend_policy.execution_precision != crate::ExecutionPrecision::Double
+    {
+        errors.push(
+            "v22_mechanics_requires_fp64: Track B2 v2.2 mechanics features (Schoenberg interfaces and finite-strain Green-Lagrange kinematics) require FP64 (execution_precision='double') across all 4 lanes"
+                .to_string(),
+        );
+    }
     let canonical_piezo: Vec<crate::ObjectPiezoelectricModuleIR> = problem
         .piezoelectric_modules
         .iter()
@@ -5583,6 +5636,148 @@ pub fn validate_v2_mechanics_components<'a>(
 
     if let Some(state) = equilibrium_mechanical_state {
         validate_equilibrium_mechanical_state("equilibrium_mechanical_state", state, errors);
+    }
+}
+
+/// Shared v2.2 mechanics validation across ProblemIR v0.3, ProblemIRV04, and SceneDocument:
+/// - Finite-strain Green-Lagrange constitutive compatibility (`neo_hookean` requires `green_lagrange`
+///   and `isotropic` stiffness),
+/// - Compliant Schoenberg linear-slip interfaces (`K_n, K_t1, K_t2 > 0`, `D_n, D_t1, D_t2 >= 0`,
+///   distinct known elastic objects, unique IDs and object pairs, valid optional normal/tangent triad).
+pub fn validate_v22_mechanics_extensions<'a>(
+    elasticity_modules: &[crate::ObjectElasticityModuleIR],
+    mechanical_interfaces: &[crate::MechanicalInterfaceIR],
+    known_object_ids: &BTreeSet<&'a str>,
+    errors: &mut Vec<String>,
+) {
+    let elasticity_objects: BTreeSet<&str> = elasticity_modules
+        .iter()
+        .map(|m| m.object_id.as_str())
+        .collect();
+    let has_v2_elasticity = !elasticity_modules.is_empty();
+
+    for (index, module) in elasticity_modules.iter().enumerate() {
+        let label = format!("elasticity_modules[{index}]");
+        if module.constitutive_model == crate::FiniteStrainConstitutiveModelIR::NeoHookean {
+            if module.kinematics != crate::ElasticKinematicsIR::GreenLagrange {
+                errors.push(format!(
+                    "neo_hookean_requires_green_lagrange_kinematics: {label}.constitutive_model='neo_hookean' requires kinematics='green_lagrange'"
+                ));
+            }
+            if !matches!(module.stiffness, crate::StiffnessTensorIR::Isotropic { .. }) {
+                errors.push(format!(
+                    "neo_hookean_requires_isotropic_stiffness: {label}.constitutive_model='neo_hookean' requires isotropic stiffness tensor"
+                ));
+            }
+        }
+    }
+
+    let mut seen_interface_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_object_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (index, iface) in mechanical_interfaces.iter().enumerate() {
+        let label = format!("mechanical_interfaces[{index}]");
+        match iface {
+            crate::MechanicalInterfaceIR::SchoenbergLinearSlip {
+                id,
+                object_a,
+                object_b,
+                k_n_pa_per_m,
+                k_t1_pa_per_m,
+                k_t2_pa_per_m,
+                d_n_pa_s_per_m,
+                d_t1_pa_s_per_m,
+                d_t2_pa_s_per_m,
+                normal,
+                tangent_axis,
+            } => {
+                if id.trim().is_empty() || !seen_interface_ids.insert(id.as_str()) {
+                    errors.push(format!("{label}.id must be non-empty and unique"));
+                }
+                for (field, owner) in [("object_a", object_a.as_str()), ("object_b", object_b.as_str())] {
+                    if owner.trim().is_empty() || !known_object_ids.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_interface_owner: {label}.{field} references unknown object '{owner}'"
+                        ));
+                    } else if has_v2_elasticity && !elasticity_objects.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_interface_owner: {label}.{field} references object '{owner}' which has no elasticity module"
+                        ));
+                    }
+                }
+                if !object_a.trim().is_empty() && object_a == object_b {
+                    errors.push(format!(
+                        "invalid_schoenberg_interface_self_pair: {label} requires distinct object_a and object_b (got '{object_a}')"
+                    ));
+                } else if !object_a.trim().is_empty() && !object_b.trim().is_empty() {
+                    let pair = if object_a <= object_b {
+                        (object_a.as_str(), object_b.as_str())
+                    } else {
+                        (object_b.as_str(), object_a.as_str())
+                    };
+                    if !seen_object_pairs.insert(pair) {
+                        errors.push(format!(
+                            "duplicate_schoenberg_interface_pair: {label} duplicates compliant interface between '{}' and '{}'",
+                            pair.0, pair.1
+                        ));
+                    }
+                }
+                for (field, val) in [
+                    ("k_n_pa_per_m", *k_n_pa_per_m),
+                    ("k_t1_pa_per_m", *k_t1_pa_per_m),
+                    ("k_t2_pa_per_m", *k_t2_pa_per_m),
+                ] {
+                    if !val.is_finite() || val <= 0.0 {
+                        errors.push(format!(
+                            "invalid_schoenberg_interface_stiffness: {label}.{field} must be finite and strictly > 0 [N/m^3] (got {val:e})"
+                        ));
+                    }
+                }
+                for (field, val) in [
+                    ("d_n_pa_s_per_m", *d_n_pa_s_per_m),
+                    ("d_t1_pa_s_per_m", *d_t1_pa_s_per_m),
+                    ("d_t2_pa_s_per_m", *d_t2_pa_s_per_m),
+                ] {
+                    if !val.is_finite() || val < 0.0 {
+                        errors.push(format!(
+                            "invalid_schoenberg_interface_damping: {label}.{field} must be finite and >= 0 [Pa*s/m] (got {val:e})"
+                        ));
+                    }
+                }
+                let mut norm_n: Option<[f64; 3]> = None;
+                if let Some(n) = normal {
+                    let n_norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    if !vector3_is_finite(n) || !n_norm.is_finite() || n_norm <= 1.0e-12 {
+                        errors.push(format!(
+                            "invalid_schoenberg_interface_normal: {label}.normal must be a finite non-zero 3D vector"
+                        ));
+                    } else {
+                        norm_n = Some([n[0] / n_norm, n[1] / n_norm, n[2] / n_norm]);
+                    }
+                }
+                if let Some(t) = tangent_axis {
+                    let t_norm = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                    if !vector3_is_finite(t) || !t_norm.is_finite() || t_norm <= 1.0e-12 {
+                        errors.push(format!(
+                            "invalid_schoenberg_interface_tangent: {label}.tangent_axis must be a finite non-zero 3D vector"
+                        ));
+                    } else if let Some(n) = norm_n {
+                        let th = [t[0] / t_norm, t[1] / t_norm, t[2] / t_norm];
+                        let cross = [
+                            n[1] * th[2] - n[2] * th[1],
+                            n[2] * th[0] - n[0] * th[2],
+                            n[0] * th[1] - n[1] * th[0],
+                        ];
+                        let c_norm =
+                            (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+                        if c_norm <= 1.0e-9 {
+                            errors.push(format!(
+                                "invalid_schoenberg_interface_tangent: {label}.tangent_axis must not be collinear with normal"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

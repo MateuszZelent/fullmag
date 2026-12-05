@@ -26,6 +26,7 @@ pub mod probes;
 pub mod quasistatic;
 pub mod prescribed;
 pub mod staggered_grid;
+pub mod v22_mechanics;
 pub mod verlet_multirate;
 
 use fullmag_ir::{
@@ -53,6 +54,7 @@ use self::staggered_grid::{
     CellMagneticAnisotropy, EdgeFamily, ElasticStiffnessMode, MechanicalMagneticSource,
     MultilayerCellOverlap, MultilayerOverlapTable, StaggeredVirieuxGrid,
 };
+pub use self::v22_mechanics::{FdmV22Telemetry, V22MechanicalState};
 use self::verlet_multirate::{
     compute_explicit_cfl_s, compute_hermite_eta_u, compute_imex_z_cfl_s, eval_cubic_hermite_m,
     eval_cubic_hermite_m_and_dm_dt, step_verlet_substep_v21, ForceEvalScratch,
@@ -87,6 +89,8 @@ pub struct StaggeredMechanicalState {
     pub cell_pressure_valid: bool,
     /// Optional magnetization time derivative `dm/dt` [s^-1] on `mech_grid` for Barnett/EdH stress.
     pub dm_dt_mech: Vec<[f64; 3]>,
+    /// Track B2 (v2.2) Schoenberg interface split/slip state, Green-Lagrange ghost state, and telemetry.
+    pub v22: V22MechanicalState,
     /// Cell-centered electric potential `phi_e` [V] on `mech_grid` (empty when piezo inactive).
     pub phi_e: Vec<f64>,
     /// Cell-centered electric field `E = -grad(phi_e)` [V/m] on `mech_grid`.
@@ -140,6 +144,7 @@ impl StaggeredMechanicalState {
             cell_pressure: vec![0.0; nc],
             cell_pressure_valid: false,
             dm_dt_mech: Vec::new(),
+            v22: V22MechanicalState::zeros(&grid.v22, grid.ghost_edges.len()),
             phi_e,
             e_field,
             d_field,
@@ -234,6 +239,12 @@ pub struct ReconstructedCellMechanics {
     pub sigma_edh: Vec<[f64; 3]>,
     /// Cell-centered pressure `p_c` [Pa] (mixed `u-p` pressure DOF when incompressible, else `-tr(sigma)/3`).
     pub pressure: Vec<f64>,
+    /// v2.2 Green-Lagrange strain in engineering Voigt `[E11, E22, E33, 2E23, 2E13, 2E12]`.
+    pub gl_strain_voigt: Vec<[f64; 6]>,
+    /// v2.2 Second Piola-Kirchhoff stress in Voigt `[S11, S22, S33, S23, S13, S12]` [Pa].
+    pub pk2_stress_voigt: Vec<[f64; 6]>,
+    /// v2.2 First Piola-Kirchhoff stress in row-major 3x3 `[P11,P12,P13,P21,P22,P23,P31,P32,P33]` [Pa].
+    pub pk1_stress_9: Vec<[f64; 9]>,
     /// Cell-centered quasi-electrostatic potential `phi_e` [V] (Track B1 / Gate G12).
     pub phi_e: Vec<f64>,
     /// Cell-centered electric field `E = -grad(phi_e)` [V/m].
@@ -894,6 +905,11 @@ impl FdmCpuElastodynamicsEngine {
         eval_barnett_torque(m, omega_lat, alpha)
     }
 
+    /// Return Track B2 (v2.2) Schoenberg & Green-Lagrange mechanics telemetry.
+    pub fn v22_telemetry(&self, state: &StaggeredMechanicalState) -> FdmV22Telemetry {
+        v22_mechanics::get_v22_telemetry(&self.grid, state)
+    }
+
     /// Solve quasistatic mechanical equilibrium `K_FDM u^* = f_mel(m) + f_ext(t)` at time `t_s`.
     pub fn solve_quasistatic(
         &mut self,
@@ -902,6 +918,17 @@ impl FdmCpuElastodynamicsEngine {
         ani_mech: Option<&[CellMagneticAnisotropy]>,
         t_s: f64,
     ) -> Result<QuasistaticSolveReport, EngineError> {
+        if self.grid.v22.has_v22 {
+            return v22_mechanics::solve_v22_quasistatic(
+                &self.grid,
+                state,
+                MechanicalMagneticSource::from_option(m_mech, ani_mech),
+                &self.drives,
+                t_s,
+                self.picard_tolerance,
+                &mut self.scratch,
+            );
+        }
         if let Some(leb) = &self.lebedev {
             let nc = self.grid.cell_count();
             let ng = self.grid.ghost_edges.len();
@@ -974,6 +1001,20 @@ impl FdmCpuElastodynamicsEngine {
             return Err(EngineError::new(
                 "Lebedev4Grid is not supported on multilayer grids yet",
             ));
+        }
+        if self.grid.v22.has_v22 {
+            return v22_mechanics::solve_v22_quasistatic(
+                &self.grid,
+                state,
+                MechanicalMagneticSource::Multilayer {
+                    table: &mapping.table,
+                    layer_ms,
+                },
+                &self.drives,
+                t_s,
+                self.picard_tolerance,
+                &mut self.scratch,
+            );
         }
         let report = solve_quasistatic_equilibrium_with_pressure_src(
             &self.grid,
@@ -1177,95 +1218,142 @@ impl FdmCpuElastodynamicsEngine {
 
             match self.mode {
                 FdmMechanicalModeIR::VerletSubcycled => {
-                    step_verlet_substep_v21(
-                        &self.grid,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.fx_cache,
-                        &mut state.fy_cache,
-                        &mut state.fz_cache,
-                        &mut state.forces_valid,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm0_opt,
-                        dm1_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_verlet_substep(
+                            &self.grid,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_verlet_substep_v21(
+                            &self.grid,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.fx_cache,
+                            &mut state.fy_cache,
+                            &mut state.fz_cache,
+                            &mut state.forces_valid,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm0_opt,
+                            dm1_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                        )?;
+                    }
                 }
                 FdmMechanicalModeIR::ImexZHevi => {
-                    step_imex_z_hevi_v21(
-                        &self.grid,
-                        &self.vert_ops,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.imex_hist,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm0_opt,
-                        dm1_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_implicit_hht(
+                            &self.grid,
+                            self.hht_alpha,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.drives,
+                            t_sub,
+                            dt_sub,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_imex_z_hevi_v21(
+                            &self.grid,
+                            &self.vert_ops,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.imex_hist,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm0_opt,
+                            dm1_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                        )?;
+                    }
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::ImplicitHht => {
-                    step_implicit_hht_v21(
-                        &self.grid,
-                        self.hht_alpha,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.hht_state,
-                        &mut state.cell_pressure,
-                        &mut state.cell_pressure_valid,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm0_opt,
-                        dm1_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                        1.0e-11,
-                        self.grid.total_face_dofs() * 2 + 128,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_implicit_hht(
+                            &self.grid,
+                            self.hht_alpha,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.drives,
+                            t_sub,
+                            dt_sub,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_implicit_hht_v21(
+                            &self.grid,
+                            self.hht_alpha,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.hht_state,
+                            &mut state.cell_pressure,
+                            &mut state.cell_pressure_valid,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm0_opt,
+                            dm1_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                            1.0e-11,
+                            self.grid.total_face_dofs() * 2 + 128,
+                        )?;
+                    }
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain => {}
@@ -1362,95 +1450,142 @@ impl FdmCpuElastodynamicsEngine {
 
             match self.mode {
                 FdmMechanicalModeIR::VerletSubcycled => {
-                    step_verlet_substep_v21(
-                        &self.grid,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.fx_cache,
-                        &mut state.fy_cache,
-                        &mut state.fz_cache,
-                        &mut state.forces_valid,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm_opt,
-                        dm_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_verlet_substep(
+                            &self.grid,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_verlet_substep_v21(
+                            &self.grid,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.fx_cache,
+                            &mut state.fy_cache,
+                            &mut state.fz_cache,
+                            &mut state.forces_valid,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm_opt,
+                            dm_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                        )?;
+                    }
                 }
                 FdmMechanicalModeIR::ImexZHevi => {
-                    step_imex_z_hevi_v21(
-                        &self.grid,
-                        &self.vert_ops,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.imex_hist,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm_opt,
-                        dm_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_implicit_hht(
+                            &self.grid,
+                            self.hht_alpha,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.drives,
+                            t_sub,
+                            dt_sub,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_imex_z_hevi_v21(
+                            &self.grid,
+                            &self.vert_ops,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.imex_hist,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm_opt,
+                            dm_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                        )?;
+                    }
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::ImplicitHht => {
-                    step_implicit_hht_v21(
-                        &self.grid,
-                        self.hht_alpha,
-                        &mut state.ux,
-                        &mut state.uy,
-                        &mut state.uz,
-                        &mut state.vx,
-                        &mut state.vy,
-                        &mut state.vz,
-                        &mut state.hht_state,
-                        &mut state.cell_pressure,
-                        &mut state.cell_pressure_valid,
-                        &mut state.ghost_eps,
-                        &mut state.bdf2_hist,
-                        &mut state.pml_state,
-                        &mut self.scratch,
-                        src0,
-                        src1,
-                        dm_opt,
-                        dm_opt,
-                        &self.abl,
-                        &self.pml,
-                        &self.drives,
-                        &self.thermal,
-                        t_sub,
-                        dt_sub,
-                        step_id,
-                        1.0e-11,
-                        self.grid.total_face_dofs() * 2 + 128,
-                    )?;
+                    if self.grid.v22.has_v22 {
+                        v22_mechanics::step_v22_implicit_hht(
+                            &self.grid,
+                            self.hht_alpha,
+                            state,
+                            src0,
+                            src1,
+                            &self.abl,
+                            &self.drives,
+                            t_sub,
+                            dt_sub,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        step_implicit_hht_v21(
+                            &self.grid,
+                            self.hht_alpha,
+                            &mut state.ux,
+                            &mut state.uy,
+                            &mut state.uz,
+                            &mut state.vx,
+                            &mut state.vy,
+                            &mut state.vz,
+                            &mut state.hht_state,
+                            &mut state.cell_pressure,
+                            &mut state.cell_pressure_valid,
+                            &mut state.ghost_eps,
+                            &mut state.bdf2_hist,
+                            &mut state.pml_state,
+                            &mut self.scratch,
+                            src0,
+                            src1,
+                            dm_opt,
+                            dm_opt,
+                            &self.abl,
+                            &self.pml,
+                            &self.drives,
+                            &self.thermal,
+                            t_sub,
+                            dt_sub,
+                            step_id,
+                            1.0e-11,
+                            self.grid.total_face_dofs() * 2 + 128,
+                        )?;
+                    }
                     state.forces_valid = false;
                 }
                 FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain => {}
@@ -1628,95 +1763,142 @@ impl FdmCpuElastodynamicsEngine {
 
                 match self.mode {
                     FdmMechanicalModeIR::VerletSubcycled => {
-                        step_verlet_substep_v21(
-                            &self.grid,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.fx_cache,
-                            &mut state_corr.fy_cache,
-                            &mut state_corr.fz_cache,
-                            &mut state_corr.forces_valid,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_verlet_substep(
+                                &self.grid,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_verlet_substep_v21(
+                                &self.grid,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.fx_cache,
+                                &mut state_corr.fy_cache,
+                                &mut state_corr.fz_cache,
+                                &mut state_corr.forces_valid,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                            )?;
+                        }
                     }
                     FdmMechanicalModeIR::ImexZHevi => {
-                        step_imex_z_hevi_v21(
-                            &self.grid,
-                            &self.vert_ops,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.imex_hist,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_implicit_hht(
+                                &self.grid,
+                                self.hht_alpha,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.drives,
+                                t_sub,
+                                dt_sub,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_imex_z_hevi_v21(
+                                &self.grid,
+                                &self.vert_ops,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.imex_hist,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                            )?;
+                        }
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::ImplicitHht => {
-                        step_implicit_hht_v21(
-                            &self.grid,
-                            self.hht_alpha,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.hht_state,
-                            &mut state_corr.cell_pressure,
-                            &mut state_corr.cell_pressure_valid,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                            1.0e-11,
-                            self.grid.total_face_dofs() * 2 + 128,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_implicit_hht(
+                                &self.grid,
+                                self.hht_alpha,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.drives,
+                                t_sub,
+                                dt_sub,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_implicit_hht_v21(
+                                &self.grid,
+                                self.hht_alpha,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.hht_state,
+                                &mut state_corr.cell_pressure,
+                                &mut state_corr.cell_pressure_valid,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                                1.0e-11,
+                                self.grid.total_face_dofs() * 2 + 128,
+                            )?;
+                        }
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain => {}
@@ -1943,95 +2125,142 @@ impl FdmCpuElastodynamicsEngine {
 
                 match self.mode {
                     FdmMechanicalModeIR::VerletSubcycled => {
-                        step_verlet_substep_v21(
-                            &self.grid,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.fx_cache,
-                            &mut state_corr.fy_cache,
-                            &mut state_corr.fz_cache,
-                            &mut state_corr.forces_valid,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_verlet_substep(
+                                &self.grid,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_verlet_substep_v21(
+                                &self.grid,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.fx_cache,
+                                &mut state_corr.fy_cache,
+                                &mut state_corr.fz_cache,
+                                &mut state_corr.forces_valid,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                            )?;
+                        }
                     }
                     FdmMechanicalModeIR::ImexZHevi => {
-                        step_imex_z_hevi_v21(
-                            &self.grid,
-                            &self.vert_ops,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.imex_hist,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_implicit_hht(
+                                &self.grid,
+                                self.hht_alpha,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.drives,
+                                t_sub,
+                                dt_sub,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_imex_z_hevi_v21(
+                                &self.grid,
+                                &self.vert_ops,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.imex_hist,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                            )?;
+                        }
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::ImplicitHht => {
-                        step_implicit_hht_v21(
-                            &self.grid,
-                            self.hht_alpha,
-                            &mut state_corr.ux,
-                            &mut state_corr.uy,
-                            &mut state_corr.uz,
-                            &mut state_corr.vx,
-                            &mut state_corr.vy,
-                            &mut state_corr.vz,
-                            &mut state_corr.hht_state,
-                            &mut state_corr.cell_pressure,
-                            &mut state_corr.cell_pressure_valid,
-                            &mut state_corr.ghost_eps,
-                            &mut state_corr.bdf2_hist,
-                            &mut state_corr.pml_state,
-                            &mut self.scratch,
-                            src0,
-                            src1,
-                            dm0_opt,
-                            dm1_opt,
-                            &self.abl,
-                            &self.pml,
-                            &self.drives,
-                            &self.thermal,
-                            t_sub,
-                            dt_sub,
-                            step_id,
-                            1.0e-11,
-                            self.grid.total_face_dofs() * 2 + 128,
-                        )?;
+                        if self.grid.v22.has_v22 {
+                            v22_mechanics::step_v22_implicit_hht(
+                                &self.grid,
+                                self.hht_alpha,
+                                state_corr,
+                                src0,
+                                src1,
+                                &self.abl,
+                                &self.drives,
+                                t_sub,
+                                dt_sub,
+                                &mut self.scratch,
+                            )?;
+                        } else {
+                            step_implicit_hht_v21(
+                                &self.grid,
+                                self.hht_alpha,
+                                &mut state_corr.ux,
+                                &mut state_corr.uy,
+                                &mut state_corr.uz,
+                                &mut state_corr.vx,
+                                &mut state_corr.vy,
+                                &mut state_corr.vz,
+                                &mut state_corr.hht_state,
+                                &mut state_corr.cell_pressure,
+                                &mut state_corr.cell_pressure_valid,
+                                &mut state_corr.ghost_eps,
+                                &mut state_corr.bdf2_hist,
+                                &mut state_corr.pml_state,
+                                &mut self.scratch,
+                                src0,
+                                src1,
+                                dm0_opt,
+                                dm1_opt,
+                                &self.abl,
+                                &self.pml,
+                                &self.drives,
+                                &self.thermal,
+                                t_sub,
+                                dt_sub,
+                                step_id,
+                                1.0e-11,
+                                self.grid.total_face_dofs() * 2 + 128,
+                            )?;
+                        }
                         state_corr.forces_valid = false;
                     }
                     FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain => {}
@@ -2189,6 +2418,18 @@ impl FdmCpuElastodynamicsEngine {
         t_s: f64,
         h_mel_mech_out: &mut Vec<[f64; 3]>,
     ) -> Result<MechanicalEnergySummary, EngineError> {
+        if self.grid.v22.has_v22 {
+            return v22_mechanics::eval_v22_h_mel_and_energies(
+                &self.grid,
+                state,
+                MechanicalMagneticSource::SingleGrid { m_mech, ani_mech },
+                &self.drives,
+                t_s,
+                &mut self.scratch,
+                Some(h_mel_mech_out),
+                None,
+            );
+        }
         self.scratch.ensure_sizes(&self.grid);
         let nc = self.grid.cell_count();
         let ng = self.grid.ghost_edges.len();
@@ -2410,6 +2651,21 @@ impl FdmCpuElastodynamicsEngine {
                 "Lebedev4Grid is not supported on multilayer grids yet",
             ));
         }
+        if self.grid.v22.has_v22 {
+            return v22_mechanics::eval_v22_h_mel_and_energies(
+                &self.grid,
+                state,
+                MechanicalMagneticSource::Multilayer {
+                    table: &mapping.table,
+                    layer_ms,
+                },
+                &self.drives,
+                t_s,
+                &mut self.scratch,
+                None,
+                Some(layer_h_out),
+            );
+        }
         self.scratch.ensure_sizes(&self.grid);
         let nc = self.grid.cell_count();
         let ng = self.grid.ghost_edges.len();
@@ -2568,6 +2824,15 @@ impl FdmCpuElastodynamicsEngine {
             let e_kin_el = leb.kinetic_energy(&ls.v);
             let (u, u_dot, eps_tensor, sigma_tensor, eden_el, eden_mel, eden_kin_el, omega_rot, sigma_rot) =
                 leb.reconstruct_cell_fields(ls, m_mech, ani_mech, cell_drv_opt);
+            let gl_strain_voigt: Vec<[f64; 6]> = eps_tensor
+                .iter()
+                .map(|e| [e[0], e[1], e[2], 2.0 * e[3], 2.0 * e[4], 2.0 * e[5]])
+                .collect();
+            let pk2_stress_voigt = sigma_tensor.clone();
+            let pk1_stress_9: Vec<[f64; 9]> = sigma_tensor
+                .iter()
+                .map(|s| [s[0], s[5], s[4], s[5], s[1], s[3], s[4], s[3], s[2]])
+                .collect();
             return Ok(ReconstructedCellMechanics {
                 mech_cells: [self.grid.nx, self.grid.ny, self.grid.nz],
                 mech_cell_m: self.grid.cell_m,
@@ -2584,6 +2849,9 @@ impl FdmCpuElastodynamicsEngine {
                 omega_lat_dot: vec![[0.0; 3]; nc],
                 sigma_edh: vec![[0.0; 3]; nc],
                 pressure: vec![0.0; nc],
+                gl_strain_voigt,
+                pk2_stress_voigt,
+                pk1_stress_9,
                 phi_e: vec![0.0; nc],
                 e_field: vec![[0.0; 3]; nc],
                 d_field: vec![[0.0; 3]; nc],
@@ -2647,6 +2915,18 @@ impl FdmCpuElastodynamicsEngine {
         t_s: f64,
         native_density: Option<&mut [Vec<f64>]>,
     ) -> Result<ReconstructedCellMechanics, EngineError> {
+        if self.grid.v22.has_v22 {
+            let (rec, _, _, _) = v22_mechanics::reconstruct_v22_cell_observables(
+                &self.grid,
+                state,
+                mag_src,
+                &self.drives,
+                t_s,
+                &mut self.scratch,
+                native_density,
+            )?;
+            return Ok(rec);
+        }
         self.scratch.ensure_sizes(&self.grid);
         let nc = self.grid.cell_count();
         let ng = self.grid.ghost_edges.len();
@@ -3000,6 +3280,15 @@ impl FdmCpuElastodynamicsEngine {
             p_out
         };
 
+        let gl_strain_voigt: Vec<[f64; 6]> = eps_tensor
+            .iter()
+            .map(|e| [e[0], e[1], e[2], 2.0 * e[3], 2.0 * e[4], 2.0 * e[5]])
+            .collect();
+        let pk2_stress_voigt = sigma_tensor.clone();
+        let pk1_stress_9: Vec<[f64; 9]> = sigma_tensor
+            .iter()
+            .map(|s| [s[0], s[5], s[4], s[5], s[1], s[3], s[4], s[3], s[2]])
+            .collect();
         let h_piezo = if self.grid.piezo.is_some() {
             e_el + e_coup - e_elec
         } else {
@@ -3032,6 +3321,9 @@ impl FdmCpuElastodynamicsEngine {
             omega_lat_dot,
             sigma_edh,
             pressure,
+            gl_strain_voigt,
+            pk2_stress_voigt,
+            pk1_stress_9,
             phi_e,
             e_field,
             d_field,

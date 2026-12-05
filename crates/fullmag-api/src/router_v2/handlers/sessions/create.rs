@@ -278,6 +278,7 @@ pub(crate) fn create_empty_scene_document(
         electric_bcs: Vec::new(),
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
+        mechanical_interfaces: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: None,
             requested_backend: request.backend.clone(),

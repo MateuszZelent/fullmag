@@ -503,10 +503,18 @@ bool GeneralizedAlphaStepper::initialize_acceleration(
         }
     }
 
-    // Residual r0 = f^0 - K U^0 - K_rot U^0 (- B^T P^0) (- K_u_phi Phi^0) - D V^0
+    // Residual r0 = f^0 - R_int(U^0) - K_rot U^0 (- B^T P^0) (- K_u_phi Phi^0) - D V^0
     mfem::Vector r0(f_prev_);
     mfem::Vector tmp(n);
-    ops_->stiffness_matrix().Mult(u_, tmp);
+    if (ops_->has_any_green_lagrange()) {
+        double e_el0 = 0.0, min_j0 = 1.0, max_e0 = 0.0;
+        if (!ops_->assemble_green_lagrange_internal_force_and_tangent(
+                u_, tmp, nullptr, e_el0, min_j0, max_e0, error)) {
+            return false;
+        }
+    } else {
+        ops_->stiffness_matrix().Mult(u_, tmp);
+    }
     r0 -= tmp;
     if (ops_->k_rot_matrix() != nullptr) {
         ops_->k_rot_matrix()->Mult(u_, tmp);
@@ -683,7 +691,17 @@ bool GeneralizedAlphaStepper::advance_step(
         }
 
         mfem::Vector ku(n);
-        ops_->stiffness_matrix().Mult(u_, ku);
+        double gl_e_el = 0.0;
+        double gl_min_j = 1.0;
+        double gl_max_e = 0.0;
+        if (ops_->has_any_green_lagrange()) {
+            if (!ops_->assemble_green_lagrange_internal_force_and_tangent(
+                    u_, ku, nullptr, gl_e_el, gl_min_j, gl_max_e, error)) {
+                return false;
+            }
+        } else {
+            ops_->stiffness_matrix().Mult(u_, ku);
+        }
         if (ops_->k_rot_matrix() != nullptr) {
             mfem::Vector kru(n);
             ops_->k_rot_matrix()->Mult(u_, kru);
@@ -722,8 +740,11 @@ bool GeneralizedAlphaStepper::advance_step(
         current_time_s_ = t_next_s;
         out_diag.linear_rel_residual = 0.0;
         out_diag.linear_iterations = 1;
-        out_diag.e_el_j = ops_->compute_elastic_energy(u_);
+        out_diag.e_el_j = ops_->has_any_green_lagrange() ? gl_e_el : ops_->compute_elastic_energy(u_);
         out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, true);
+        out_diag.interface_energy_j = ops_->compute_interface_energy(u_);
+        out_diag.min_deformation_jacobian = gl_min_j;
+        out_diag.max_green_lagrange_strain = gl_max_e;
         if (piezo_ops_ != nullptr && piezo_ops_->active()) {
             const PiezoTelemetrySnapshot pt = piezo_ops_->evaluate_telemetry(u_, phi_, out_diag.e_el_j);
             out_diag.e_elec_j = pt.e_elec_j;
@@ -734,6 +755,11 @@ bool GeneralizedAlphaStepper::advance_step(
         }
         out_diag.resolved_linear_solver = resolved_solver_label_;
         return true;
+    }
+
+    if (ops_->has_any_green_lagrange()) {
+        return advance_step_green_lagrange(
+            t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, dm_dt_next_soa, out_diag, error);
     }
 
     // Implicit Generalized-alpha in mass-scaled [kg] form:
@@ -1148,6 +1174,7 @@ bool GeneralizedAlphaStepper::advance_step(
     out_diag.linear_iterations = max_pass_iters;
     out_diag.e_el_j = ops_->compute_elastic_energy(u_);
     out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
+    out_diag.interface_energy_j = ops_->compute_interface_energy(u_);
     out_diag.resolved_linear_solver = resolved_solver_label_;
     return true;
 }
@@ -1616,6 +1643,308 @@ bool GeneralizedAlphaStepper::advance_step_taylor_hood(
     out_diag.linear_iterations = max_pass_iters;
     out_diag.e_el_j = ops_->compute_elastic_energy(u_, &p_);
     out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
+    out_diag.interface_energy_j = ops_->compute_interface_energy(u_);
+    out_diag.resolved_linear_solver = resolved_solver_label_;
+    return true;
+}
+
+bool GeneralizedAlphaStepper::advance_step_green_lagrange(
+    double t_next_s,
+    double dt_s,
+    const double *m_next_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *f_ext_next_opt,
+    const double *dm_dt_next_soa,
+    ElastodynamicsStepDiagnostics &out_diag,
+    std::string &error)
+{
+    const int n = ops_->n_vdofs();
+    const double c_m = 1.0 - alpha_m_;
+    const double c_f = 1.0 - alpha_f_;
+    const double c_d_step = c_f * gamma_ * dt_s;
+    const double c_k_step = c_f * beta_ * dt_s * dt_s;
+    const uint32_t max_iters = std::max(1u, nonlinear_cfg_.max_iterations);
+    const double rtol = (nonlinear_cfg_.rtol > 0.0 && std::isfinite(nonlinear_cfg_.rtol))
+        ? nonlinear_cfg_.rtol
+        : 1.0e-10;
+    const double atol = (nonlinear_cfg_.atol > 0.0 && std::isfinite(nonlinear_cfg_.atol))
+        ? nonlinear_cfg_.atol
+        : 1.0e-12;
+
+    if (ops_->has_any_rotation() && m_next_soa != nullptr) {
+        if (!ops_->assemble_rotational_stiffness(m_next_soa, n_parent_nodes, error)) {
+            return false;
+        }
+    }
+
+    mfem::Vector u_prev(u_);
+    mfem::Vector v_prev(v_);
+    mfem::Vector a_prev(a_);
+
+    mfem::Vector u_pred(n);
+    mfem::Vector v_pred(n);
+    const double half_m_beta = 0.5 - beta_;
+    const double one_m_gamma = 1.0 - gamma_;
+    for (int i = 0; i < n; ++i) {
+        u_pred(i) = u_prev(i) + dt_s * v_prev(i) + dt_s * dt_s * half_m_beta * a_prev(i);
+        v_pred(i) = v_prev(i) + dt_s * one_m_gamma * a_prev(i);
+    }
+    for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+        const int d = constraints_.essential_dofs[k];
+        if (d >= 0 && d < n) {
+            u_pred(d) = (k < constraints_.essential_values.size())
+                ? constraints_.essential_values[k]
+                : 0.0;
+            v_pred(d) = 0.0;
+        }
+    }
+    if (!roller_plan_.node_roller_normals.empty()) {
+        project_vector_oblique_rollers(roller_plan_, u_pred);
+        project_vector_oblique_rollers(roller_plan_, v_pred);
+    }
+
+    mfem::Vector f_base_next(n);
+    if (!assemble_base_rhs(
+            t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, f_base_next, error)) {
+        return false;
+    }
+
+    const mfem::SparseMatrix &m_mat = ops_->mass_matrix();
+    const mfem::SparseMatrix &d_mat = ops_->damping_matrix();
+    std::vector<double> zero_ess(roller_plan_.rotated_ess_dofs.size(), 0.0);
+
+    // Start Newton corrector from a_next = a_prev (or 0 if predictor inverts an element).
+    mfem::Vector a_next(a_prev);
+    mfem::Vector u_next(n), v_next(n);
+    mfem::Vector u_alpha(n), v_alpha(n), a_alpha(n);
+    auto update_kinematics = [&](const mfem::Vector &a_cand) {
+        for (int i = 0; i < n; ++i) {
+            u_next(i) = u_pred(i) + beta_ * dt_s * dt_s * a_cand(i);
+            v_next(i) = v_pred(i) + gamma_ * dt_s * a_cand(i);
+            u_alpha(i) = c_f * u_next(i) + alpha_f_ * u_prev(i);
+            v_alpha(i) = c_f * v_next(i) + alpha_f_ * v_prev(i);
+            a_alpha(i) = c_m * a_cand(i) + alpha_m_ * a_prev(i);
+        }
+        if (!roller_plan_.node_roller_normals.empty()) {
+            project_vector_oblique_rollers(roller_plan_, u_next);
+            project_vector_oblique_rollers(roller_plan_, v_next);
+            project_vector_oblique_rollers(roller_plan_, u_alpha);
+            project_vector_oblique_rollers(roller_plan_, v_alpha);
+            project_vector_oblique_rollers(roller_plan_, a_alpha);
+        }
+    };
+
+    update_kinematics(a_next);
+    {
+        mfem::Vector r_probe;
+        double e_p = 0.0, mj_p = 1.0, me_p = 0.0;
+        std::string probe_err;
+        if (!ops_->assemble_green_lagrange_internal_force_and_tangent(
+                u_alpha, r_probe, nullptr, e_p, mj_p, me_p, probe_err)) {
+            a_next = 0.0;
+            update_kinematics(a_next);
+        }
+    }
+
+    auto eval_dyn_residual = [&](
+            const mfem::Vector &a_cand,
+            mfem::Vector &out_r_int,
+            std::unique_ptr<mfem::SparseMatrix> *out_k_tan,
+            mfem::Vector &out_res_rot,
+            double &out_free_norm,
+            double &out_rel_res,
+            mfem::Vector &out_f_next_full,
+            std::string &eval_err) -> bool {
+        update_kinematics(a_cand);
+        double e_tmp = 0.0, mj_tmp = 1.0, me_tmp = 0.0;
+        if (!ops_->assemble_green_lagrange_internal_force_and_tangent(
+                u_alpha, out_r_int, out_k_tan, e_tmp, mj_tmp, me_tmp, eval_err)) {
+            return false;
+        }
+        if (ops_->k_rot_matrix() != nullptr) {
+            mfem::Vector kru(n);
+            ops_->k_rot_matrix()->Mult(u_alpha, kru);
+            out_r_int += kru;
+            if (out_k_tan != nullptr && *out_k_tan) {
+                std::unique_ptr<mfem::SparseMatrix> ks(mfem::Add(1.0, **out_k_tan, 1.0, *ops_->k_rot_matrix()));
+                ks->Finalize();
+                *out_k_tan = std::move(ks);
+            }
+        }
+
+        out_f_next_full = f_base_next;
+        if (ops_->has_any_barnett() && m_next_soa != nullptr) {
+            mfem::Vector f_edh;
+            if (!ops_->assemble_barnett_edh_rhs(
+                    m_next_soa, dm_dt_next_soa, n_parent_nodes, &v_next, f_edh, true, eval_err)) {
+                return false;
+            }
+            out_f_next_full += f_edh;
+        }
+        if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+            pml_state_->add_pml_rhs_correction(u_next, out_f_next_full);
+        }
+
+        mfem::Vector f_alpha(n);
+        for (int i = 0; i < n; ++i) {
+            f_alpha(i) = c_f * out_f_next_full(i) + alpha_f_ * f_prev_(i);
+        }
+        mfem::Vector ma(n), dv(n);
+        m_mat.Mult(a_alpha, ma);
+        d_mat.Mult(v_alpha, dv);
+
+        // G_rhs = f_alpha - M a_alpha - D v_alpha - R_int(u_alpha)
+        mfem::Vector res_lab(f_alpha);
+        res_lab -= ma;
+        res_lab -= dv;
+        res_lab -= out_r_int;
+
+        if (!roller_plan_.node_rotations.empty()) {
+            rotate_vector_lab_to_local(roller_plan_.node_rotations, res_lab, out_res_rot);
+        } else {
+            out_res_rot = res_lab;
+        }
+        double free_r2 = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (mkl_ess_mask_[static_cast<size_t>(i)] == 0u) {
+                free_r2 += out_res_rot(i) * out_res_rot(i);
+            }
+        }
+        out_free_norm = std::sqrt(free_r2);
+        const double scale = std::max({f_alpha.Norml2(), ma.Norml2(), out_r_int.Norml2(), 1.0e-30});
+        out_rel_res = (scale > 1.0e-30) ? (out_free_norm / scale) : out_free_norm;
+        return true;
+    };
+
+    bool converged = false;
+    uint32_t newton_iters = 0u;
+    int total_lin_iters = 0;
+    double last_rel_res = 0.0;
+    mfem::Vector f_next_final(f_base_next);
+
+    for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+        mfem::Vector r_int;
+        std::unique_ptr<mfem::SparseMatrix> k_tan;
+        mfem::Vector res_rot;
+        double free_norm = 0.0;
+        double rel_res = 0.0;
+        if (!eval_dyn_residual(
+                a_next, r_int, &k_tan, res_rot, free_norm, rel_res, f_next_final, error)) {
+            return false;
+        }
+        last_rel_res = rel_res;
+        if (rel_res <= rtol || free_norm <= atol) {
+            converged = true;
+            break;
+        }
+
+        // Effective mass-scaled dynamic tangent:
+        //   K_eff_T = (1-alpha_m) * M + (1-alpha_f)*gamma*dt * D + (1-alpha_f)*beta*dt^2 * K_T(u_alpha)
+        std::unique_ptr<mfem::SparseMatrix> md(mfem::Add(c_m, m_mat, c_d_step, d_mat));
+        std::unique_ptr<mfem::SparseMatrix> keff(mfem::Add(1.0, *md, c_k_step, *k_tan));
+        keff->Finalize();
+
+        mfem::SparseMatrix keff_rot;
+        const mfem::SparseMatrix *keff_solve = keff.get();
+        if (!roller_plan_.node_rotations.empty()) {
+            apply_nodal_rotations_to_sparse_matrix(*keff, roller_plan_.node_rotations, keff_rot);
+            keff_solve = &keff_rot;
+        }
+
+        mfem::Vector da_rot(n);
+        double lin_rel = 0.0;
+        int lin_iters = 0;
+        if (!solve_cpu_symmetric_linear_system(
+                *keff_solve, res_rot, roller_plan_.rotated_ess_dofs, zero_ess,
+                policy_, &ops_->u_fespace(), true,
+                da_rot, lin_rel, lin_iters, error)) {
+            return false;
+        }
+        total_lin_iters += lin_iters;
+        max_pcg_iters_ = std::max(max_pcg_iters_, static_cast<uint32_t>(lin_iters));
+
+        mfem::Vector da_lab;
+        if (!roller_plan_.node_rotations.empty()) {
+            rotate_vector_local_to_lab(roller_plan_.node_rotations, da_rot, da_lab);
+        } else {
+            da_lab = da_rot;
+        }
+
+        // Backtracking line search enforcing J > 0 on u_alpha.
+        bool accepted = false;
+        double step_len = 1.0;
+        std::string last_inv_err;
+        mfem::Vector a_trial(n);
+        for (int ls = 0; ls < 10; ++ls) {
+            a_trial = a_next;
+            a_trial.Add(step_len, da_lab);
+            mfem::Vector r_t, res_t, fn_t;
+            double fnrm_t = 0.0, rel_t = 0.0;
+            std::string t_err;
+            if (!eval_dyn_residual(a_trial, r_t, nullptr, res_t, fnrm_t, rel_t, fn_t, t_err)) {
+                last_inv_err = t_err;
+                step_len *= 0.5;
+                continue;
+            }
+            if (fnrm_t <= 1.05 * free_norm || rel_t <= rtol || fnrm_t <= atol || ls == 9) {
+                a_next = a_trial;
+                f_next_final = fn_t;
+                last_rel_res = rel_t;
+                ++newton_iters;
+                accepted = true;
+                if (rel_t <= rtol || fnrm_t <= atol) {
+                    converged = true;
+                }
+                break;
+            }
+            step_len *= 0.5;
+        }
+        if (!accepted) {
+            error = !last_inv_err.empty()
+                ? last_inv_err
+                : "element_inversion_negative_jacobian: dynamic Newton corrector could not maintain det(F) > 0";
+            return false;
+        }
+        if (converged) {
+            break;
+        }
+    }
+
+    if (!converged) {
+        error = "green_lagrange_dynamic_newton_did_not_converge: reached max_iterations=" +
+                std::to_string(max_iters) + " with rel_residual=" + std::to_string(last_rel_res);
+        return false;
+    }
+
+    update_kinematics(a_next);
+    u_ = u_next;
+    v_ = v_next;
+    a_ = a_next;
+    enforce_essential_bcs_on_state();
+
+    // Certify J > 0 and exact Total-Lagrangian elastic energy at end-of-step u^{n+1}.
+    mfem::Vector r_end;
+    double e_el_end = 0.0, min_j_end = 1.0, max_e_end = 0.0;
+    if (!ops_->assemble_green_lagrange_internal_force_and_tangent(
+            u_, r_end, nullptr, e_el_end, min_j_end, max_e_end, error)) {
+        return false;
+    }
+
+    if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+        pml_state_->advance_memory(u_prev, u_, v_prev, v_, dt_s);
+    }
+    f_prev_ = f_next_final;
+    current_time_s_ = t_next_s;
+
+    out_diag.linear_rel_residual = last_rel_res;
+    out_diag.linear_iterations = total_lin_iters;
+    out_diag.newton_iterations = newton_iters;
+    out_diag.newton_rel_residual = last_rel_res;
+    out_diag.e_el_j = e_el_end;
+    out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
+    out_diag.interface_energy_j = ops_->compute_interface_energy(u_);
+    out_diag.min_deformation_jacobian = min_j_end;
+    out_diag.max_green_lagrange_strain = max_e_end;
     out_diag.resolved_linear_solver = resolved_solver_label_;
     return true;
 }

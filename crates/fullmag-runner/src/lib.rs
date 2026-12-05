@@ -2109,6 +2109,7 @@ fn require_supported_mixed_v2_runtime_scope(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2818,6 +2819,9 @@ fn require_supported_fem_topology(
     }
     if !problem.mechanical_bcs.is_empty() {
         failed_predicates.push("mechanical_bcs_present");
+    }
+    if !problem.mechanical_interfaces.is_empty() {
+        failed_predicates.push("mechanical_interfaces_present");
     }
     if !problem.mechanical_loads.is_empty() {
         failed_predicates.push("mechanical_loads_present");

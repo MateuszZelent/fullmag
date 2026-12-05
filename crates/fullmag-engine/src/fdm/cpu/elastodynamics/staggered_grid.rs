@@ -1782,6 +1782,8 @@ pub struct StaggeredVirieuxGrid {
     pub n_components: usize,
     /// Global uniform prescribed strain/stress loads (if any).
     pub prescribed_stress_load: [f64; 6],
+    /// Track B2 (v2.2) Schoenberg linear-slip interface & Green-Lagrange kinematics metadata.
+    pub v22: super::v22_mechanics::V22GridExtension,
     /// Optional coupled quasi-electrostatic piezoelectric system (Track B1 / Gate G12).
     pub piezo: Option<PiezoSystem>,
 }
@@ -2692,8 +2694,10 @@ impl StaggeredVirieuxGrid {
             cell_component,
             n_components,
             prescribed_stress_load,
+            v22: super::v22_mechanics::V22GridExtension::default(),
             piezo: None,
         };
+        super::v22_mechanics::build_v22_extension(plan, &mut grid)?;
         grid.piezo = PiezoSystem::build(plan, &grid)?;
         Ok(grid)
     }

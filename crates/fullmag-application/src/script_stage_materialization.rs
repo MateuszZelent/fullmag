@@ -1020,6 +1020,7 @@ fn same_runtime_state_topology(previous: &ProblemIR, current: &ProblemIR) -> boo
         && previous.elastic_bodies == current.elastic_bodies
         && previous.magnetostriction_laws == current.magnetostriction_laws
         && previous.mechanical_bcs == current.mechanical_bcs
+        && previous.mechanical_interfaces == current.mechanical_interfaces
         && previous.mechanical_loads == current.mechanical_loads
         && previous.elasticity_modules == current.elasticity_modules
         && previous.magnetoelastic_modules == current.magnetoelastic_modules

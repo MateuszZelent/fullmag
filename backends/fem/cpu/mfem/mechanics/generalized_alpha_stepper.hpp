@@ -48,6 +48,12 @@ struct ElastodynamicsStepDiagnostics {
     double h_piezo_j = 0.0;
     double max_abs_phi_e_v = 0.0;
     std::string resolved_linear_solver;
+    // v2.2 finite-strain & Schoenberg telemetry:
+    uint32_t newton_iterations = 0u;
+    double newton_rel_residual = 0.0;
+    double interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 };
 
 struct ElastodynamicsStateBackup {
@@ -164,6 +170,8 @@ public:
     bool is_explicit() const noexcept {
         return time_scheme_ == kFemMechSchemeCentralDifference;
     }
+    void set_nonlinear_config(const NonlinearMechanicsConfig &cfg) noexcept { nonlinear_cfg_ = cfg; }
+    const NonlinearMechanicsConfig &nonlinear_config() const noexcept { return nonlinear_cfg_; }
 
 private:
     bool assemble_base_rhs(
@@ -205,6 +213,16 @@ private:
     double beta_ = 0.25;
     double dt_cfl_s_ = 0.0;
     bool has_damping_remainder_ = false;
+
+    bool advance_step_green_lagrange(
+        double t_next_s,
+        double dt_s,
+        const double *m_next_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_next_opt,
+        const double *dm_dt_next_soa,
+        ElastodynamicsStepDiagnostics &out_diag,
+        std::string &error);
 
     bool advance_step_taylor_hood(
         double t_next_s,
@@ -270,6 +288,7 @@ private:
     std::unique_ptr<MpiMumpsElasticSolver> mumps_piezo_solver_;
     bool mumps_piezo_valid_ = false;
     std::string resolved_solver_label_;
+    NonlinearMechanicsConfig nonlinear_cfg_{};
 };
 
 #endif // FULLMAG_HAS_MFEM_STACK

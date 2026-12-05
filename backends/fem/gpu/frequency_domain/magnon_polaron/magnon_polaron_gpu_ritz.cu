@@ -254,7 +254,8 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     UnionImpedanceCsr out;
     const int n = pencil.n_aug();
     const int off_phi = pencil.n_q;
-    const int off_u = pencil.n_q + pencil.n_phi;
+    const int off_p = pencil.n_q + pencil.n_phi;
+    const int off_u = pencil.n_q + pencil.n_alg();
     out.n = n;
     out.lower_only = lower_only;
 
@@ -268,6 +269,7 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
         pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
         pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
         pencil.A_uphi_s.nnz() + pencil.A_phiu_s.nnz() +
+        pencil.C_pp_s.nnz() + pencil.B_pu_s.nnz() + pencil.B_up_s.nnz() +
         pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
         pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
 
@@ -304,10 +306,19 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
     push_mat(pencil.A_phiu_s, off_phi, off_u, 0, +1.0);
 
-    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, A_uphi_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s
+    // Row 2b (Taylor-Hood pressure constraint): C_pp_s (< 0), B_pu_s
+    if (pencil.n_p > 0) {
+        push_mat(pencil.C_pp_s, off_p, off_p, 0, +1.0);
+        push_mat(pencil.B_pu_s, off_p, off_u, 0, +1.0);
+    }
+
+    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, A_uphi_s, B_up_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
     push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
     push_mat(pencil.A_uphi_s, off_u, off_phi, 0, +1.0);
+    if (pencil.n_p > 0) {
+        push_mat(pencil.B_up_s, off_u, off_p, 0, +1.0);
+    }
     push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
     push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
     push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);
@@ -1159,14 +1170,14 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
     for (int restart = 0; restart < max_restarts; ++restart) {
         int s = 0;
         int accepted = 0;
-        // Apply 1 initial shift-invert step so V enters the physical range of B (deflating phi nullspace!)
+        // Apply 1 initial shift-invert step so V enters the physical range of B (deflating phi & p algebraic nullspace!)
         if (!spmm_device(d_iB, d_V.ptr, d_R_full.ptr, block_size)) {
             cleanup();
             error = "solve_magnon_polaron_gpu_block_ritz: initial iB SpMM failed";
             return false;
         }
         form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
-            pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+            pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_R_full.ptr, d_R_hat.ptr);
         if (cudaGetLastError() != cudaSuccess) {
             cleanup();
@@ -1179,7 +1190,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
             return false;
         }
         recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
-            pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+            pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
         if (cudaGetLastError() != cudaSuccess) {
             cleanup();
@@ -1226,7 +1237,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
                 return false;
             }
             form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
-                pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+                pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_R_full.ptr, d_R_hat.ptr);
             if (cudaGetLastError() != cudaSuccess) {
                 cleanup();
@@ -1239,7 +1250,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
                 return false;
             }
             recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
-                pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
+                pencil.n_q, pencil.n_alg(), pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
             if (cudaGetLastError() != cudaSuccess) {
                 cleanup();
@@ -1373,17 +1384,20 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
         }
 
         // Unscale and certify every lifted Ritz mode on the original SI descriptor!
-        const int off_u = pencil.n_q + pencil.n_phi;
+        const int off_p = pencil.n_q + pencil.n_phi;
+        const int off_u = pencil.n_q + pencil.n_alg();
         std::vector<UnscaledModeCertification> certified;
         certified.reserve(static_cast<size_t>(k_lift));
         for (int j = 0; j < k_lift; ++j) {
             const Complex *col_ptr = h_X.data() + static_cast<size_t>(j) * static_cast<size_t>(n_full);
             std::vector<Complex> qt(col_ptr, col_ptr + pencil.n_q);
-            std::vector<Complex> phit(col_ptr + pencil.n_q, col_ptr + off_u);
+            std::vector<Complex> phit(col_ptr + pencil.n_q, col_ptr + off_p);
+            std::vector<Complex> pt(col_ptr + off_p, col_ptr + off_u);
             std::vector<Complex> ut(col_ptr + off_u, col_ptr + n_aug);
             std::vector<Complex> vt(col_ptr + n_aug, col_ptr + n_full);
             UnscaledModeCertification mode = unscale_and_certify_mode(
-                pencil, cands[static_cast<size_t>(j)].omega_rad_s, qt, phit, ut, &vt);
+                pencil, cands[static_cast<size_t>(j)].omega_rad_s, qt, phit, ut, &vt,
+                pencil.n_p > 0 ? &pt : nullptr);
             certified.push_back(std::move(mode));
         }
 
@@ -1619,11 +1633,14 @@ bool solve_magnon_polaron_gpu_block_ritz(
             pending.pop_back();
             const int count = w.nu_hi - w.nu_lo;
             if (count <= 0) continue;
-            if (count <= max_per_win || (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
+            if ((count <= max_per_win && (count <= 1 || w.w_hi <= 2.5 * w.w_lo)) ||
+                (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
                 leaves.push_back(w);
                 continue;
             }
-            const double w_mid = 0.5 * (w.w_lo + w.w_hi);
+            const double w_mid = (w.w_lo > 0.0 && w.w_hi > 2.5 * w.w_lo)
+                ? std::sqrt(w.w_lo * w.w_hi)
+                : 0.5 * (w.w_lo + w.w_hi);
             int nu_mid = 0, npiv_mid = 0;
             double w_mid_eval = w_mid;
             if (!compute_lossless_sylvester_inertia_cudss(
@@ -1638,24 +1655,32 @@ bool solve_magnon_polaron_gpu_block_ritz(
         std::sort(leaves.begin(), leaves.end(), [](const SliceWindow &a, const SliceWindow &b) {
             return a.w_lo < b.w_lo;
         });
-        out_result.window_count = static_cast<int>(leaves.size());
 
         std::vector<UnscaledModeCertification> collected;
-        for (const auto &leaf : leaves) {
+        std::vector<SliceWindow> work_queue(leaves.rbegin(), leaves.rend());
+        int adaptive_splits = 0;
+        const int max_adaptive_splits = std::max(32, 4 * total_modes + 16);
+        int solved_leaves = 0;
+        while (!work_queue.empty()) {
+            const SliceWindow leaf = work_queue.back();
+            work_queue.pop_back();
             const int expected = leaf.nu_hi - leaf.nu_lo;
+            if (expected <= 0) continue;
             std::vector<UnscaledModeCertification> win_modes;
-            const std::array<double, 3> shifts{{
+            const std::array<double, 5> shifts{{
                 0.5 * (leaf.w_lo + leaf.w_hi),
                 leaf.w_lo + 0.25 * (leaf.w_hi - leaf.w_lo),
                 leaf.w_lo + 0.75 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.10 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.90 * (leaf.w_hi - leaf.w_lo),
             }};
-            for (int si = 0; si < 3 && static_cast<int>(win_modes.size()) < expected; ++si) {
+            for (int si = 0; si < 5 && static_cast<int>(win_modes.size()) < expected; ++si) {
                 std::vector<UnscaledModeCertification> cand;
                 int npiv_s = 0;
-                // M2: oversample block size (expected + 4) while stopping early once
+                // M2: oversample block size while stopping early once
                 // all `expected` distinct Sylvester-certified modes in the leaf converge!
                 if (!solve_magnon_polaron_gpu_block_ritz_single_shift(
-                        pencil, shifts[static_cast<size_t>(si)], expected + 4, expected,
+                        pencil, shifts[static_cast<size_t>(si)], expected + (si >= 3 ? 10 : 4), expected,
                         true, leaf.w_lo, leaf.w_hi, resid_tol, cand, npiv_s, error)) {
                     return false;
                 }
@@ -1665,6 +1690,26 @@ bool solve_magnon_polaron_gpu_block_ritz(
                 }
                 deduplicate_physical_modes(win_modes, pencil.scales.u_ref_m);
             }
+            if (static_cast<int>(win_modes.size()) < expected &&
+                adaptive_splits < max_adaptive_splits &&
+                (leaf.w_hi - leaf.w_lo) > 1.0e-6 * leaf.w_hi) {
+                ++adaptive_splits;
+                const double w_mid = (leaf.w_lo > 0.0 && leaf.w_hi > 2.0 * leaf.w_lo)
+                    ? std::sqrt(leaf.w_lo * leaf.w_hi)
+                    : 0.5 * (leaf.w_lo + leaf.w_hi);
+                int nu_mid = 0, npiv_mid = 0;
+                double w_mid_eval = w_mid;
+                if (!compute_lossless_sylvester_inertia_cudss(
+                        pencil, w_mid, nu_mid, npiv_mid, error, &w_mid_eval)) {
+                    return false;
+                }
+                max_npiv = std::max(max_npiv, npiv_mid);
+                if (w_mid_eval > leaf.w_lo && w_mid_eval < leaf.w_hi) {
+                    work_queue.push_back({w_mid_eval, leaf.w_hi, nu_mid, leaf.nu_hi});
+                    work_queue.push_back({leaf.w_lo, w_mid_eval, leaf.nu_lo, nu_mid});
+                    continue;
+                }
+            }
             if (static_cast<int>(win_modes.size()) < expected) {
                 error = "solve_magnon_polaron_gpu_block_ritz: GPU Block-Ritz found " +
                         std::to_string(win_modes.size()) + " modes in leaf window [" +
@@ -1673,10 +1718,12 @@ bool solve_magnon_polaron_gpu_block_ritz(
                         std::to_string(expected);
                 return false;
             }
+            ++solved_leaves;
             for (auto &m : win_modes) {
                 collected.push_back(std::move(m));
             }
         }
+        out_result.window_count = std::max(1, solved_leaves);
         deduplicate_physical_modes(collected, pencil.scales.u_ref_m);
         std::sort(collected.begin(), collected.end(),
                   [](const UnscaledModeCertification &a, const UnscaledModeCertification &b) {

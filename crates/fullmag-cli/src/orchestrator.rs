@@ -19947,6 +19947,7 @@ mod tests {
             elastic_bodies: Vec::new(),
             magnetostriction_laws: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             mechanical_loads: Vec::new(),
             air_box_policy: None,
             pbc: None,

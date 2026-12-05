@@ -166,6 +166,7 @@ struct CongruenceScales {
     double u_ref_m = 1.0;
     double v_ref_m_s = 1.0;
     double phi_ref_a = 1.0;
+    double p_ref_pa = 1.0;
     double phi_e_ref_v = 1.0;
     double e_scale_j = 1.0;
     double raw_si_scale_ratio = 1.0;
@@ -173,17 +174,22 @@ struct CongruenceScales {
 };
 
 /// Complete unscaled + congruently-scaled coupled magnon-polaron pencil in block order:
-///   4-block state: z = [q (N_q), phi (N_phi = N_phi_demag + N_phi_e), u (N_u), v (N_u)]
-///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), u (N_u)], N_aug = N_q + N_phi + N_u.
+///   4-block state: z = [q (N_q), phi (N_phi = N_phi_demag + N_phi_e), p (N_p), u (N_u), v (N_u)]
+///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), p (N_p), u (N_u)],
+///     N_alg = N_phi + N_p, N_aug = N_q + N_phi + N_p + N_u.
 struct CoupledMagnonPolaronPencil {
     fullmag::spectral::CartesianMagneticProbes uniform_rf;
     int n_q = 0;         // 2 * n_fm_reduced
     int n_phi = 0;       // n_phi_demag + n_phi_e (total algebraic potential DOFs)
     int n_phi_demag = 0; // magnetostatic potential DOFs (0 when demag disabled)
     int n_phi_e = 0;     // free + condensed floating piezoelectric potential DOFs (0 when piezo disabled)
+    int n_p = 0;         // free P1 pressure DOFs (0 when Taylor-Hood disabled)
     int n_u = 0;         // free mechanical DOFs (essential Dirichlet BCs eliminated)
-    int n_aug() const noexcept { return n_q + n_phi + n_u; }
-    int n_full() const noexcept { return n_q + n_phi + 2 * n_u; }
+    int u_fe_order = 1;  // 1 (P1) or 2 (P2 Taylor-Hood)
+    bool use_taylor_hood = false;
+    int n_alg() const noexcept { return n_phi + n_p; }
+    int n_aug() const noexcept { return n_q + n_phi + n_p + n_u; }
+    int n_full() const noexcept { return n_q + n_phi + n_p + 2 * n_u; }
 
     bool lossless = true; // true iff alpha == 0 and D_uu == 0
     bool has_piezo = false;
@@ -206,9 +212,12 @@ struct CoupledMagnonPolaronPencil {
     ComplexCsrMatrix K_phi_e;       // [C/V] Hermitian SPD dielectric stiffness (n_phi_e x n_phi_e)
     ComplexCsrMatrix A_qu;          // [N = J/m] cross-coupling (conjugation strictly on N_i*)
     ComplexCsrMatrix A_uq;          // [N = J/m] = A_qu^H
-    ComplexCsrMatrix K_uu;          // [N/m] Hermitian (K_el + K_rot + K_shape)
-    ComplexCsrMatrix D_uu;          // [N*s/m] Hermitian PSD mechanical damping (incl. D_uu^Barnett)
+    ComplexCsrMatrix K_uu;          // [N/m] Hermitian (K_el [or K_red_el] + K_if + K_rot + K_shape)
+    ComplexCsrMatrix D_uu;          // [N*s/m] Hermitian PSD mechanical damping (incl. D_if & D_uu^Barnett)
     ComplexCsrMatrix M_uu;          // [kg] Hermitian SPD mechanical mass
+    ComplexCsrMatrix B_pu;          // [m^2] Taylor-Hood divergence: -int q_a* (D_k . N_J) dV
+    ComplexCsrMatrix B_up;          // [m^2] = B_pu^H
+    ComplexCsrMatrix C_pp;          // [m^3/Pa] Taylor-Hood pressure mass: +int (1/lambda_split) q_a* q_b dV
 
     // Congruent scaling factors (always computed before solve/factorization).
     CongruenceScales scales{};
@@ -225,6 +234,9 @@ struct CoupledMagnonPolaronPencil {
     ComplexCsrMatrix P_phi_s;        // diag(-mu0*phi_ref^2/E_scale * P_phi, -phi_e_ref^2/E_scale * K_phi_e) < 0
     ComplexCsrMatrix A_uphi_s;       // E_scale^{-1} * u_ref * phi_e_ref * A_uphi (n_u x n_phi)
     ComplexCsrMatrix A_phiu_s;       // E_scale^{-1} * u_ref * phi_e_ref * A_phiu == A_uphi_s^H (n_phi x n_u)
+    ComplexCsrMatrix B_pu_s;         // E_scale^{-1} * p_ref * u_ref * B_pu
+    ComplexCsrMatrix B_up_s;         // E_scale^{-1} * p_ref * u_ref * B_up == B_pu_s^H
+    ComplexCsrMatrix C_pp_s;         // E_scale^{-1} * (-p_ref^2) * C_pp (strictly negative definite!)
     ComplexCsrMatrix A_qu_s;
     ComplexCsrMatrix A_uq_s;
     ComplexCsrMatrix K_uu_s;
@@ -234,6 +246,8 @@ struct CoupledMagnonPolaronPencil {
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
     std::vector<int> full_u_dof_to_free;       // [n_mech_vdofs] -> free u index or -1
+    std::vector<int> full_p_dof_to_free;       // [n_p_scalar] -> free p index or -1
+    std::vector<int> u_vertex_to_scalar_dof;   // [n_mech_vertices] -> scalar DOF index in u space (P1/P2 projection)
     std::vector<int> mech_vertex_to_piezo_free; // [n_mech_vertices] -> free/floating piezo index in [0, n_phi_e) or -1
     std::vector<Complex> mech_vertex_phi_e_dirichlet; // [n_mech_vertices] harmonic Dirichlet/IDT voltage phasor [V]
     std::vector<Complex> piezo_dirichlet_lift_f_u;    // [n_u] = -K_{u,phi_e,fD}(k) * phi_D [N]
@@ -287,40 +301,45 @@ struct UnscaledModeCertification {
     double e_kin_mech_j = 0.0;
     double eps_q = 0.0;
     double eps_phi = 0.0;
+    double eps_p = 0.0;
     double eps_u = 0.0;
     double max_block_residual = 0.0;
 
-    // Unscaled physical eigenvectors (SI units): q [1], phi [A], u [m], v [m/s]
+    // Unscaled physical eigenvectors (SI units): q [1], phi [A], p [Pa], u [m], v [m/s]
     std::vector<Complex> q;
     std::vector<Complex> phi;
+    std::vector<Complex> p;
     std::vector<Complex> u;
     std::vector<Complex> v;
 };
 
-/// Unscale a dimensionless 4-block eigenvector z_tilde = [q_t, phi_t, u_t, v_t]
-/// (or 3-block [q_t, phi_t, u_t] with v = i*omega*u) strictly via Psi = S * Psi_tilde,
+/// Unscale a dimensionless 4-block eigenvector z_tilde = [q_t, phi_t, p_t, u_t, v_t]
+/// (or 3-block [q_t, phi_t, p_t, u_t] with v = i*omega*u) strictly via Psi = S * Psi_tilde,
 /// then compute physical chi_ph in [0, 1] and original-descriptor block residuals
-/// eps_q, eps_phi, eps_u (04 §3.4.5).
+/// eps_q, eps_phi, eps_p, eps_u (04 §3.4.5).
 UnscaledModeCertification unscale_and_certify_mode(
     const CoupledMagnonPolaronPencil &pencil,
     Complex omega_rad_s,
     const std::vector<Complex> &q_tilde,
     const std::vector<Complex> &phi_tilde,
     const std::vector<Complex> &u_tilde,
-    const std::vector<Complex> *v_tilde_opt = nullptr);
+    const std::vector<Complex> *v_tilde_opt = nullptr,
+    const std::vector<Complex> *p_tilde_opt = nullptr);
 
-/// Unscale a dimensionless 3-block driven response [q_t, phi_t, u_t] at angular frequency omega
+/// Unscale a dimensionless 3-block driven response [q_t, phi_t, p_t, u_t] at angular frequency omega
 /// and evaluate unscaled block residuals and absorbed power P_abs(omega).
 struct UnscaledDrivenResponsePoint {
     double frequency_hz = 0.0;
     double omega_rad_s = 0.0;
     double eps_q = 0.0;
     double eps_phi = 0.0;
+    double eps_p = 0.0;
     double eps_u = 0.0;
     double max_block_residual = 0.0;
     double absorbed_power_w = 0.0;
     std::vector<Complex> q;   // [n_q] unscaled
     std::vector<Complex> phi; // [n_phi] unscaled
+    std::vector<Complex> p;   // [n_p] unscaled (Pa)
     std::vector<Complex> u;   // [n_u] unscaled (free DOFs)
     std::vector<Complex> u_full; // [n_mech_vdofs] unscaled including zero Dirichlet DOFs
 };
@@ -333,7 +352,8 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     const std::vector<Complex> &u_tilde,
     const std::vector<Complex> &f_q_drive,
     const std::vector<Complex> &f_u_drive,
-    const std::vector<Complex> *f_phi_drive_opt = nullptr);
+    const std::vector<Complex> *f_phi_drive_opt = nullptr,
+    const std::vector<Complex> *p_tilde_opt = nullptr);
 
 // Columns are contiguous in cuDSS column-major layout. Column zero carries
 // the authored magnetic/acoustic/piezo load; columns 1:3 carry unit magnetic fields.
@@ -398,6 +418,7 @@ struct HarmonicElementOperators {
     bool need_stress = false;
     ComplexCsrMatrix strain_u;
     ComplexCsrMatrix magnetic_stress_q;
+    ComplexCsrMatrix pressure_p; // [n_elem x n_p] element volume-mean pressure for Taylor-Hood stress
     ComplexCsrMatrix piezo_stress_phi_e;     // [6*n_mech_elems x n_phi_e]: (1/V_e) int e^T D_k psi dV
     std::vector<Complex> piezo_stress_dirichlet; // [6*n_mech_elems]: (1/V_e) int e^T D_k phi_D dV
     std::vector<size_t> material_index;
@@ -406,6 +427,7 @@ struct HarmonicElementOperators {
 /// 3D coupled FEM assembly descriptor.
 struct MagnonPolaron3DAssemblyOptions {
     bool assemble_uniform_rf = false;
+    bool use_taylor_hood_p2_p1 = false;
     HarmonicElementOperators *harmonic_elements = nullptr;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;

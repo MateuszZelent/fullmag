@@ -43,6 +43,39 @@ ElasticSymmetry: TypeAlias = Literal[
 
 MagnetoelasticKind: TypeAlias = Literal["cubic", "isotropic", "hexagonal"]
 AnisotropyReference: TypeAlias = Literal["stress_free", "clamped"]
+ElasticKinematics: TypeAlias = Literal["small_strain", "green_lagrange"]
+FiniteStrainConstitutiveModel: TypeAlias = Literal["saint_venant_kirchhoff", "neo_hookean"]
+
+_KINEMATICS_ALIASES: dict[str, ElasticKinematics] = {
+    "small_strain": "small_strain",
+    "green_lagrange": "green_lagrange",
+}
+
+_CONSTITUTIVE_MODEL_ALIASES: dict[str, FiniteStrainConstitutiveModel] = {
+    "saint_venant_kirchhoff": "saint_venant_kirchhoff",
+    "svk": "saint_venant_kirchhoff",
+    "neo_hookean": "neo_hookean",
+}
+
+
+def _normalize_elastic_kinematics(value: object) -> ElasticKinematics:
+    raw = str(value).strip().lower()
+    canonical = _KINEMATICS_ALIASES.get(raw)
+    if canonical is None:
+        raise ValueError(
+            f"kinematics must be 'small_strain' or 'green_lagrange', got {value!r}"
+        )
+    return canonical
+
+
+def _normalize_constitutive_model(value: object) -> FiniteStrainConstitutiveModel:
+    raw = str(value).strip().lower()
+    canonical = _CONSTITUTIVE_MODEL_ALIASES.get(raw)
+    if canonical is None:
+        raise ValueError(
+            f"constitutive_model must be 'saint_venant_kirchhoff' or 'neo_hookean', got {value!r}"
+        )
+    return canonical
 
 
 def _require_finite_scalar(value: object, name: str) -> float:
@@ -662,6 +695,8 @@ class Elasticity:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics = "small_strain",
+        constitutive_model: FiniteStrainConstitutiveModel = "saint_venant_kirchhoff",
     ) -> None:
         raw_sym = str(symmetry).strip().lower()
         canonical_sym = _SYMMETRY_ALIASES.get(raw_sym)
@@ -695,6 +730,19 @@ class Elasticity:
         if absorbing_boundary is not None and not isinstance(absorbing_boundary, SpatialAbsorbingLayer):
             raise TypeError("absorbing_boundary must be a SpatialAbsorbingLayer or None")
         self._absorbing_boundary: SpatialAbsorbingLayer | None = absorbing_boundary
+        self.kinematics: ElasticKinematics = _normalize_elastic_kinematics(kinematics)
+        self.constitutive_model: FiniteStrainConstitutiveModel = _normalize_constitutive_model(
+            constitutive_model
+        )
+        if self.constitutive_model == "neo_hookean":
+            if self.kinematics != "green_lagrange":
+                raise ValueError(
+                    "Elasticity constitutive_model='neo_hookean' requires kinematics='green_lagrange'"
+                )
+            if self.symmetry != "isotropic":
+                raise ValueError(
+                    "Elasticity constitutive_model='neo_hookean' requires isotropic stiffness symmetry"
+                )
 
         self.C11: float | None = None
         self.C12: float | None = None
@@ -1138,6 +1186,10 @@ class Elasticity:
             payload["crystal_rotation_so3"] = self.crystal_axes.to_ir()
         if self._absorbing_boundary is not None:
             payload["absorbing_boundary"] = self._absorbing_boundary.to_ir()
+        if self.kinematics != "small_strain":
+            payload["kinematics"] = self.kinematics
+        if self.constitutive_model != "saint_venant_kirchhoff":
+            payload["constitutive_model"] = self.constitutive_model
         return payload
 
     @classmethod
@@ -1206,6 +1258,10 @@ class Elasticity:
         kwargs["thermal_bath"] = bool(raw.get("thermal_bath_enabled", False))
         if raw.get("absorbing_boundary") is not None:
             kwargs["absorbing_boundary"] = SpatialAbsorbingLayer.from_ir(raw["absorbing_boundary"])  # type: ignore[arg-type]
+        if raw.get("kinematics") is not None:
+            kwargs["kinematics"] = str(raw["kinematics"])
+        if raw.get("constitutive_model") is not None:
+            kwargs["constitutive_model"] = str(raw["constitutive_model"])
         return module_id, object_id, cls(**kwargs)  # type: ignore[arg-type]
 
     @classmethod
@@ -1222,6 +1278,8 @@ class Elasticity:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics = "small_strain",
+        constitutive_model: FiniteStrainConstitutiveModel = "saint_venant_kirchhoff",
     ) -> Elasticity:
         return cls(
             symmetry="isotropic",
@@ -1235,6 +1293,8 @@ class Elasticity:
             damping=damping,
             thermal_bath=thermal_bath,
             absorbing_boundary=absorbing_boundary,
+            kinematics=kinematics,
+            constitutive_model=constitutive_model,
         )
 
     @classmethod
@@ -1249,6 +1309,8 @@ class Elasticity:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics = "small_strain",
+        constitutive_model: FiniteStrainConstitutiveModel = "saint_venant_kirchhoff",
     ) -> Elasticity:
         return cls(
             symmetry="cubic",
@@ -1260,6 +1322,8 @@ class Elasticity:
             damping=damping,
             thermal_bath=thermal_bath,
             absorbing_boundary=absorbing_boundary,
+            kinematics=kinematics,
+            constitutive_model=constitutive_model,
         )
 
     @classmethod
@@ -1276,6 +1340,8 @@ class Elasticity:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics = "small_strain",
+        constitutive_model: FiniteStrainConstitutiveModel = "saint_venant_kirchhoff",
     ) -> Elasticity:
         return cls(
             symmetry="hexagonal",
@@ -1289,6 +1355,8 @@ class Elasticity:
             damping=damping,
             thermal_bath=thermal_bath,
             absorbing_boundary=absorbing_boundary,
+            kinematics=kinematics,
+            constitutive_model=constitutive_model,
         )
 
     @classmethod
@@ -1306,6 +1374,8 @@ class Elasticity:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics = "small_strain",
+        constitutive_model: FiniteStrainConstitutiveModel = "saint_venant_kirchhoff",
     ) -> Elasticity:
         return cls(
             symmetry="trigonal_3m",
@@ -1320,6 +1390,8 @@ class Elasticity:
             damping=damping,
             thermal_bath=thermal_bath,
             absorbing_boundary=absorbing_boundary,
+            kinematics=kinematics,
+            constitutive_model=constitutive_model,
         )
 
 
@@ -2705,6 +2777,8 @@ class ElasticMaterial:
         damping: MechanicalDampingSpec | None = None,
         thermal_bath: bool = False,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics | None = None,
+        constitutive_model: FiniteStrainConstitutiveModel | None = None,
         elasticity: Elasticity | None = None,
     ) -> None:
         resolved_name = require_non_empty(name, "name")
@@ -2733,6 +2807,8 @@ class ElasticMaterial:
                     ("crystal_axes", crystal_axes),
                     ("damping", damping),
                     ("absorbing_boundary", absorbing_boundary),
+                    ("kinematics", kinematics),
+                    ("constitutive_model", constitutive_model),
                 )
                 if val is not None
             ]
@@ -2787,6 +2863,10 @@ class ElasticMaterial:
                 damping=resolved_damping,
                 thermal_bath=thermal_bath,
                 absorbing_boundary=absorbing_boundary,
+                kinematics="small_strain" if kinematics is None else kinematics,
+                constitutive_model=(
+                    "saint_venant_kirchhoff" if constitutive_model is None else constitutive_model
+                ),
             )
 
         resolved_eta = (
@@ -2815,6 +2895,8 @@ class ElasticMaterial:
         object.__setattr__(self, "damping", resolved_elasticity.damping)
         object.__setattr__(self, "thermal_bath", resolved_elasticity.thermal_bath)
         object.__setattr__(self, "absorbing_boundary", resolved_elasticity.absorbing_layer)
+        object.__setattr__(self, "kinematics", resolved_elasticity.kinematics)
+        object.__setattr__(self, "constitutive_model", resolved_elasticity.constitutive_model)
         object.__setattr__(self, "eta_mech", resolved_eta)
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -2936,6 +3018,8 @@ class MagnetoelasticMaterial:
         crystal_axes: CrystalOrientation | None = None,
         thermal_bath: bool | None = None,
         absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        kinematics: ElasticKinematics | None = None,
+        constitutive_model: FiniteStrainConstitutiveModel | None = None,
         # Flat coupling kwargs
         magnetoelastic_kind: MagnetoelasticKind | None = None,
         B1: float | None = None,
@@ -2991,6 +3075,8 @@ class MagnetoelasticMaterial:
             ("crystal_axes", crystal_axes),
             ("thermal_bath", thermal_bath),
             ("absorbing_boundary", absorbing_boundary),
+            ("kinematics", kinematics),
+            ("constitutive_model", constitutive_model),
             ("magnetoelastic_kind", magnetoelastic_kind),
             ("B1", B1),
             ("B2", B2),
@@ -3110,6 +3196,10 @@ class MagnetoelasticMaterial:
                 damping=resolved_damping,
                 thermal_bath=False if thermal_bath is None else thermal_bath,
                 absorbing_boundary=absorbing_boundary,
+                kinematics="small_strain" if kinematics is None else kinematics,
+                constitutive_model=(
+                    "saint_venant_kirchhoff" if constitutive_model is None else constitutive_model
+                ),
             )
             if magnetoelastic_kind is not None:
                 resolved_mel_kind = magnetoelastic_kind
@@ -3252,6 +3342,14 @@ class MagnetoelasticMaterial:
     @property
     def symmetry(self) -> ElasticSymmetry:
         return self._elasticity.symmetry
+
+    @property
+    def kinematics(self) -> ElasticKinematics:
+        return self._elasticity.kinematics
+
+    @property
+    def constitutive_model(self) -> FiniteStrainConstitutiveModel:
+        return self._elasticity.constitutive_model
 
     @property
     def magnetoelastic_kind(self) -> MagnetoelasticKind:
@@ -3503,6 +3601,395 @@ class MechanicalBoundaryCondition:
             u=raw.get("u"),  # type: ignore[arg-type]
             t=raw.get("t"),  # type: ignore[arg-type]
         )
+
+
+# ── Compliant Schoenberg linear-slip acoustic interfaces ──
+
+
+def _resolve_interface_object_id(obj: object, field_name: str) -> str:
+    if isinstance(obj, str):
+        return require_non_empty(obj, field_name)
+    for attr in ("_object_id", "object_id", "_name", "name"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    raise TypeError(
+        f"{field_name} must be a non-empty object ID string or a MagnetHandle/SolidHandle"
+    )
+
+
+def _normalize_unit_vec3(vec: Sequence[float], field_name: str) -> tuple[float, float, float]:
+    v = as_vector3(vec, field_name)
+    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if not math.isfinite(norm) or norm <= 1.0e-15:
+        raise ValueError(f"{field_name} must be a finite non-zero 3-vector")
+    return (v[0] / norm, v[1] / norm, v[2] / norm)
+
+
+def _build_interface_triad(
+    normal: Sequence[float],
+    tangent_axis: Sequence[float] | None = None,
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+]:
+    n = _normalize_unit_vec3(normal, "normal")
+    if tangent_axis is not None:
+        t_raw = as_vector3(tangent_axis, "tangent_axis")
+        t_norm = math.sqrt(t_raw[0] ** 2 + t_raw[1] ** 2 + t_raw[2] ** 2)
+        if not math.isfinite(t_norm) or t_norm <= 1.0e-15:
+            raise ValueError("tangent_axis must be a finite non-zero 3-vector")
+        dot = t_raw[0] * n[0] + t_raw[1] * n[1] + t_raw[2] * n[2]
+        proj = (t_raw[0] - dot * n[0], t_raw[1] - dot * n[1], t_raw[2] - dot * n[2])
+        p_norm = math.sqrt(proj[0] ** 2 + proj[1] ** 2 + proj[2] ** 2)
+        if not math.isfinite(p_norm) or p_norm <= 1.0e-12 * t_norm:
+            raise ValueError("tangent_axis must not be collinear with normal")
+        t1 = (proj[0] / p_norm, proj[1] / p_norm, proj[2] / p_norm)
+    else:
+        ax = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
+        dot = ax[0] * n[0] + ax[1] * n[1] + ax[2] * n[2]
+        proj = (ax[0] - dot * n[0], ax[1] - dot * n[1], ax[2] - dot * n[2])
+        p_norm = math.sqrt(proj[0] ** 2 + proj[1] ** 2 + proj[2] ** 2)
+        t1 = (proj[0] / p_norm, proj[1] / p_norm, proj[2] / p_norm)
+    t2 = (
+        n[1] * t1[2] - n[2] * t1[1],
+        n[2] * t1[0] - n[0] * t1[2],
+        n[0] * t1[1] - n[1] * t1[0],
+    )
+    t2_norm = math.sqrt(t2[0] ** 2 + t2[1] ** 2 + t2[2] ** 2)
+    t2 = (t2[0] / t2_norm, t2[1] / t2_norm, t2[2] / t2_norm)
+    return n, t1, t2
+
+
+@dataclass(frozen=True, slots=True)
+class SchoenbergInterface:
+    """Compliant Schoenberg linear-slip acoustic interface between two elastic bodies.
+
+    Enforces continuous traction ``[[sigma . n]] = 0`` across the internal interface
+    ``Gamma_if`` between ``object_a`` and ``object_b`` while allowing a traction-proportional
+    displacement jump ``[[u]] = u_b - u_a`` governed by:
+
+        t = K_if [[u]] + D_if [[u_dot]]
+
+    where ``K_if = K_n (n x n) + K_t1 (t1 x t1) + K_t2 (t2 x t2)`` is symmetric positive
+    definite (``K_n, K_t1, K_t2 > 0`` in ``N/m^3 = Pa/m``) and ``D_if`` is passive
+    positive semi-definite (``D_n, D_t1, D_t2 >= 0`` in ``Pa*s/m``).
+    """
+
+    id: str
+    object_a: str
+    object_b: str
+    k_n: float
+    k_t1: float
+    k_t2: float
+    d_n: float = 0.0
+    d_t1: float = 0.0
+    d_t2: float = 0.0
+    normal: tuple[float, float, float] | None = None
+    tangent_axis: tuple[float, float, float] | None = None
+
+    def __init__(
+        self,
+        id: str,
+        object_a: object,
+        object_b: object,
+        *,
+        k_n: float,
+        k_t: float | None = None,
+        k_t1: float | None = None,
+        k_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> None:
+        resolved_id = require_non_empty(id, "id")
+        resolved_a = _resolve_interface_object_id(object_a, "object_a")
+        resolved_b = _resolve_interface_object_id(object_b, "object_b")
+        if resolved_a == resolved_b:
+            raise ValueError(
+                f"SchoenbergInterface '{resolved_id}' requires two distinct elastic objects "
+                f"(got {resolved_a!r} for both object_a and object_b)"
+            )
+        if k_t is not None and (k_t1 is not None or k_t2 is not None):
+            raise ValueError("SchoenbergInterface accepts either k_t or (k_t1, k_t2), not both")
+        if k_t is not None:
+            resolved_kt1 = _require_positive_scalar(k_t, "k_t")
+            resolved_kt2 = resolved_kt1
+        else:
+            if k_t1 is None or k_t2 is None:
+                raise ValueError(
+                    "SchoenbergInterface requires either k_t or both k_t1 and k_t2"
+                )
+            resolved_kt1 = _require_positive_scalar(k_t1, "k_t1")
+            resolved_kt2 = _require_positive_scalar(k_t2, "k_t2")
+
+        if d_t is not None and (d_t1 is not None or d_t2 is not None):
+            raise ValueError("SchoenbergInterface accepts either d_t or (d_t1, d_t2), not both")
+        if d_t is not None:
+            resolved_dt1 = _require_non_negative_scalar(d_t, "d_t")
+            resolved_dt2 = resolved_dt1
+        else:
+            resolved_dt1 = _require_non_negative_scalar(0.0 if d_t1 is None else d_t1, "d_t1")
+            resolved_dt2 = _require_non_negative_scalar(0.0 if d_t2 is None else d_t2, "d_t2")
+
+        resolved_kn = _require_positive_scalar(k_n, "k_n")
+        resolved_dn = _require_non_negative_scalar(d_n, "d_n")
+
+        resolved_normal: tuple[float, float, float] | None = None
+        if normal is not None:
+            resolved_normal = _normalize_unit_vec3(normal, "normal")
+
+        resolved_tangent: tuple[float, float, float] | None = None
+        if tangent_axis is not None:
+            resolved_tangent = _normalize_unit_vec3(tangent_axis, "tangent_axis")
+            if resolved_normal is not None:
+                _build_interface_triad(resolved_normal, resolved_tangent)
+
+        object.__setattr__(self, "id", resolved_id)
+        object.__setattr__(self, "object_a", resolved_a)
+        object.__setattr__(self, "object_b", resolved_b)
+        object.__setattr__(self, "k_n", resolved_kn)
+        object.__setattr__(self, "k_t1", resolved_kt1)
+        object.__setattr__(self, "k_t2", resolved_kt2)
+        object.__setattr__(self, "d_n", resolved_dn)
+        object.__setattr__(self, "d_t1", resolved_dt1)
+        object.__setattr__(self, "d_t2", resolved_dt2)
+        object.__setattr__(self, "normal", resolved_normal)
+        object.__setattr__(self, "tangent_axis", resolved_tangent)
+
+    @classmethod
+    def isotropic(
+        cls,
+        id: str,
+        object_a: object,
+        object_b: object,
+        *,
+        k_n: float,
+        k_t: float,
+        d_n: float = 0.0,
+        d_t: float = 0.0,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        return cls(
+            id=id,
+            object_a=object_a,
+            object_b=object_b,
+            k_n=k_n,
+            k_t=k_t,
+            d_n=d_n,
+            d_t=d_t,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+
+    @classmethod
+    def from_compliance(
+        cls,
+        id: str,
+        object_a: object,
+        object_b: object,
+        *,
+        z_n: float,
+        z_t: float | None = None,
+        z_t1: float | None = None,
+        z_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        """Construct from Schoenberg interface compliances ``Z = K^{-1}`` [m/Pa = m^3/N]."""
+        zn = _require_positive_scalar(z_n, "z_n")
+        if z_t is not None and (z_t1 is not None or z_t2 is not None):
+            raise ValueError("from_compliance accepts either z_t or (z_t1, z_t2), not both")
+        if z_t is not None:
+            zt = _require_positive_scalar(z_t, "z_t")
+            return cls(
+                id=id,
+                object_a=object_a,
+                object_b=object_b,
+                k_n=1.0 / zn,
+                k_t=1.0 / zt,
+                d_n=d_n,
+                d_t=d_t,
+                d_t1=d_t1,
+                d_t2=d_t2,
+                normal=normal,
+                tangent_axis=tangent_axis,
+            )
+        if z_t1 is None or z_t2 is None:
+            raise ValueError("from_compliance requires either z_t or both z_t1 and z_t2")
+        zt1 = _require_positive_scalar(z_t1, "z_t1")
+        zt2 = _require_positive_scalar(z_t2, "z_t2")
+        return cls(
+            id=id,
+            object_a=object_a,
+            object_b=object_b,
+            k_n=1.0 / zn,
+            k_t1=1.0 / zt1,
+            k_t2=1.0 / zt2,
+            d_n=d_n,
+            d_t=d_t,
+            d_t1=d_t1,
+            d_t2=d_t2,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+
+    @classmethod
+    def from_thin_layer(
+        cls,
+        id: str,
+        object_a: object,
+        object_b: object,
+        *,
+        thickness_m: float,
+        E: float | None = None,
+        nu: float | None = None,
+        lam: float | None = None,
+        mu: float | None = None,
+        d_n: float = 0.0,
+        d_t: float = 0.0,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        """Exact asymptotic thin-bond-layer limit: ``K_n = (lambda + 2*mu)/h``, ``K_t = mu/h``."""
+        h = _require_positive_scalar(thickness_m, "thickness_m")
+        has_e_nu = E is not None or nu is not None
+        has_lame = lam is not None or mu is not None
+        if has_e_nu and has_lame:
+            raise ValueError("from_thin_layer accepts either (E, nu) or (lam, mu), not both")
+        if has_e_nu:
+            if E is None or nu is None:
+                raise ValueError("from_thin_layer requires both E and nu")
+            e_val = _require_positive_scalar(E, "E")
+            nu_val = _require_finite_scalar(nu, "nu")
+            if nu_val <= -1.0 or nu_val >= 0.5:
+                raise ValueError(f"from_thin_layer requires -1 < nu < 0.5, got nu={nu_val!r}")
+            lam_val = (e_val * nu_val) / ((1.0 + nu_val) * (1.0 - 2.0 * nu_val))
+            mu_val = e_val / (2.0 * (1.0 + nu_val))
+        elif has_lame:
+            if lam is None or mu is None:
+                raise ValueError("from_thin_layer requires both lam and mu")
+            lam_val = _require_finite_scalar(lam, "lam")
+            mu_val = _require_positive_scalar(mu, "mu")
+            if 3.0 * lam_val + 2.0 * mu_val <= 0.0:
+                raise ValueError("from_thin_layer requires positive bulk modulus 3*lam + 2*mu > 0")
+        else:
+            raise ValueError("from_thin_layer requires either (E, nu) or (lam, mu)")
+        p_wave_modulus = lam_val + 2.0 * mu_val
+        return cls(
+            id=id,
+            object_a=object_a,
+            object_b=object_b,
+            k_n=p_wave_modulus / h,
+            k_t=mu_val / h,
+            d_n=d_n,
+            d_t=d_t,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+
+    def orthonormal_triad(
+        self,
+        normal: Sequence[float] | None = None,
+    ) -> tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]:
+        eff_normal = normal if normal is not None else self.normal
+        if eff_normal is None:
+            raise ValueError(
+                "orthonormal_triad requires either self.normal or an explicit normal argument"
+            )
+        return _build_interface_triad(eff_normal, self.tangent_axis)
+
+    def stiffness_matrix_3x3(
+        self,
+        normal: Sequence[float] | None = None,
+    ) -> list[list[float]]:
+        """Assemble exact lab-frame SPD 3x3 interface stiffness ``K_if`` [N/m^3]."""
+        n, t1, t2 = self.orthonormal_triad(normal)
+        return [
+            [
+                self.k_n * n[i] * n[j]
+                + self.k_t1 * t1[i] * t1[j]
+                + self.k_t2 * t2[i] * t2[j]
+                for j in range(3)
+            ]
+            for i in range(3)
+        ]
+
+    def damping_matrix_3x3(
+        self,
+        normal: Sequence[float] | None = None,
+    ) -> list[list[float]]:
+        """Assemble exact lab-frame PSD 3x3 interface damping ``D_if`` [Pa*s/m]."""
+        n, t1, t2 = self.orthonormal_triad(normal)
+        return [
+            [
+                self.d_n * n[i] * n[j]
+                + self.d_t1 * t1[i] * t1[j]
+                + self.d_t2 * t2[i] * t2[j]
+                for j in range(3)
+            ]
+            for i in range(3)
+        ]
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "schoenberg_linear_slip",
+            "id": self.id,
+            "object_a": self.object_a,
+            "object_b": self.object_b,
+            "k_n_pa_per_m": self.k_n,
+            "k_t1_pa_per_m": self.k_t1,
+            "k_t2_pa_per_m": self.k_t2,
+        }
+        if self.d_n != 0.0:
+            payload["d_n_pa_s_per_m"] = self.d_n
+        if self.d_t1 != 0.0:
+            payload["d_t1_pa_s_per_m"] = self.d_t1
+        if self.d_t2 != 0.0:
+            payload["d_t2_pa_s_per_m"] = self.d_t2
+        if self.normal is not None:
+            payload["normal"] = list(self.normal)
+        if self.tangent_axis is not None:
+            payload["tangent_axis"] = list(self.tangent_axis)
+        return payload
+
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> SchoenbergInterface:
+        if not isinstance(raw, Mapping):
+            raise ValueError("mechanical_interface payload must be a mapping")
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind != "schoenberg_linear_slip":
+            raise ValueError(f"unsupported mechanical_interface kind {kind!r}")
+        return cls(
+            id=str(raw["id"]),
+            object_a=str(raw["object_a"]),
+            object_b=str(raw["object_b"]),
+            k_n=float(raw["k_n_pa_per_m"]),  # type: ignore[arg-type]
+            k_t1=float(raw["k_t1_pa_per_m"]),  # type: ignore[arg-type]
+            k_t2=float(raw["k_t2_pa_per_m"]),  # type: ignore[arg-type]
+            d_n=float(raw.get("d_n_pa_s_per_m", 0.0)),  # type: ignore[arg-type]
+            d_t1=float(raw.get("d_t1_pa_s_per_m", 0.0)),  # type: ignore[arg-type]
+            d_t2=float(raw.get("d_t2_pa_s_per_m", 0.0)),  # type: ignore[arg-type]
+            normal=raw.get("normal"),  # type: ignore[arg-type]
+            tangent_axis=raw.get("tangent_axis"),  # type: ignore[arg-type]
+        )
+
+
+def mechanical_interface_from_ir(raw: Mapping[str, object]) -> SchoenbergInterface:
+    return SchoenbergInterface.from_ir(raw)
 
 
 # ── Mechanical loads ──────────────────────────────────────
@@ -4777,11 +5264,13 @@ __all__ = [
     "CrystalOrientation",
     "EPSILON_0_F_PER_M",
     "ElasticBody",
+    "ElasticKinematics",
     "ElasticMaterial",
     "ElasticSymmetry",
     "Elasticity",
     "ElectricBoundary",
     "EquilibriumMechanicalState",
+    "FiniteStrainConstitutiveModel",
     "HarmonicSurfaceTraction",
     "IdtSurfaceTraction",
     "KelvinVoigtDamping",
@@ -4802,6 +5291,7 @@ __all__ = [
     "Piezoelectricity",
     "RayleighDamping",
     "SO3_TOLERANCE",
+    "SchoenbergInterface",
     "VOIGT21_DIAGONAL_INDICES",
     "acoustic_drive_from_ir",
     "coupling_from_catalog_properties",
@@ -4811,6 +5301,7 @@ __all__ = [
     "mechanical_damping_from_catalog_properties",
     "mechanical_damping_from_ir",
     "mechanical_damping_to_catalog_properties",
+    "mechanical_interface_from_ir",
     "piezo_constitutive",
     "piezo_enthalpy_density",
     "rotate_permittivity_3x3",

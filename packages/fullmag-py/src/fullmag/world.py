@@ -157,6 +157,7 @@ from fullmag.model.mechanics import (
     PiezoelectricMaterial,
     Piezoelectricity,
     RayleighDamping,
+    SchoenbergInterface,
     coupling_to_catalog_properties,
     elasticity_to_catalog_properties,
 )
@@ -1209,6 +1210,178 @@ class StudyAcousticDriveRegistry:
 
     def __getitem__(self, index: int) -> AcousticDrive:
         return _state._acoustic_drives[index]
+
+
+class StudyMechanicalInterfaceRegistry:
+    """Study-scoped registry for compliant Schoenberg linear-slip acoustic interfaces."""
+
+    def _resolve_object_id(self, target: object, field_name: str, method: str) -> str:
+        if isinstance(target, MagnetHandle):
+            target._assert_active_context()
+            return target._object_id if target._object_id is not None else target._name
+        if isinstance(target, SolidHandle):
+            target._assert_active_context()
+            return target._object_id
+        if isinstance(target, str):
+            resolved = require_non_empty(target, field_name)
+        else:
+            raise TypeError(
+                f"{method}({field_name}=...) expects MagnetHandle, SolidHandle, or object ID string"
+            )
+        known_ids = {
+            *(m._object_id if m._object_id is not None else m._name for m in _state._magnets),
+            *_state._auxiliary_geometry_object_ids.values(),
+        }
+        if known_ids and resolved not in known_ids:
+            raise ValueError(f"{method}() references unknown object_id {resolved!r}")
+        return resolved
+
+    def _register(self, iface: SchoenbergInterface) -> SchoenbergInterface:
+        if not isinstance(iface, SchoenbergInterface):
+            raise TypeError("mechanical interface must be a SchoenbergInterface instance")
+        if any(existing.id == iface.id for existing in _state._mechanical_interfaces):
+            raise ValueError(f"duplicate mechanical interface id {iface.id!r}")
+        pair = (
+            (iface.object_a, iface.object_b)
+            if iface.object_a <= iface.object_b
+            else (iface.object_b, iface.object_a)
+        )
+        for existing in _state._mechanical_interfaces:
+            ep = (
+                (existing.object_a, existing.object_b)
+                if existing.object_a <= existing.object_b
+                else (existing.object_b, existing.object_a)
+            )
+            if ep == pair:
+                raise ValueError(
+                    f"duplicate mechanical interface pair {pair!r} (already registered as {existing.id!r})"
+                )
+        _state._mechanical_interfaces.append(iface)
+        return iface
+
+    def add(self, interface: SchoenbergInterface) -> SchoenbergInterface:
+        """Register a pre-built :class:`SchoenbergInterface`."""
+        return self._register(interface)
+
+    def add_schoenberg(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        k_n: float,
+        k_t: float | None = None,
+        k_t1: float | None = None,
+        k_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_schoenberg")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_schoenberg")
+        iface = SchoenbergInterface(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            k_n=k_n,
+            k_t=k_t,
+            k_t1=k_t1,
+            k_t2=k_t2,
+            d_n=d_n,
+            d_t=d_t,
+            d_t1=d_t1,
+            d_t2=d_t2,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def add_from_compliance(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        z_n: float,
+        z_t: float | None = None,
+        z_t1: float | None = None,
+        z_t2: float | None = None,
+        d_n: float = 0.0,
+        d_t: float | None = None,
+        d_t1: float | None = None,
+        d_t2: float | None = None,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_from_compliance")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_from_compliance")
+        iface = SchoenbergInterface.from_compliance(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            z_n=z_n,
+            z_t=z_t,
+            z_t1=z_t1,
+            z_t2=z_t2,
+            d_n=d_n,
+            d_t=d_t,
+            d_t1=d_t1,
+            d_t2=d_t2,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def add_from_thin_layer(
+        self,
+        id: str,
+        object_a: "MagnetHandle | SolidHandle | str",
+        object_b: "MagnetHandle | SolidHandle | str",
+        *,
+        thickness_m: float,
+        E: float | None = None,
+        nu: float | None = None,
+        lam: float | None = None,
+        mu: float | None = None,
+        d_n: float = 0.0,
+        d_t: float = 0.0,
+        normal: Sequence[float] | None = None,
+        tangent_axis: Sequence[float] | None = None,
+    ) -> SchoenbergInterface:
+        oid_a = self._resolve_object_id(object_a, "object_a", "add_from_thin_layer")
+        oid_b = self._resolve_object_id(object_b, "object_b", "add_from_thin_layer")
+        iface = SchoenbergInterface.from_thin_layer(
+            id=id,
+            object_a=oid_a,
+            object_b=oid_b,
+            thickness_m=thickness_m,
+            E=E,
+            nu=nu,
+            lam=lam,
+            mu=mu,
+            d_n=d_n,
+            d_t=d_t,
+            normal=normal,
+            tangent_axis=tangent_axis,
+        )
+        return self._register(iface)
+
+    def __len__(self) -> int:
+        return len(_state._mechanical_interfaces)
+
+    def __iter__(self):
+        return iter(_state._mechanical_interfaces)
+
+    def __getitem__(self, index: int) -> SchoenbergInterface:
+        return _state._mechanical_interfaces[index]
+
+
+def add_mechanical_interface(interface: SchoenbergInterface) -> SchoenbergInterface:
+    """Register a compliant Schoenberg linear-slip interface on the active study world."""
+    return StudyMechanicalInterfaceRegistry().add(interface)
 
 
 class MagnetHandle:
@@ -3510,6 +3683,7 @@ class _WorldState:
     _auxiliary_geometry_object_ids: dict[str, str] = field(default_factory=dict)
     _acoustic_drives: list[AcousticDrive] = field(default_factory=list)
     _mechanical_bcs: list[MechanicalBoundaryCondition] = field(default_factory=list)
+    _mechanical_interfaces: list[SchoenbergInterface] = field(default_factory=list)
     _electric_bcs: list[ElectricBoundary] = field(default_factory=list)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
     _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
@@ -3896,6 +4070,11 @@ class RelaxStageSpec:
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = 1e-10
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3913,6 +4092,11 @@ class RunStageSpec:
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     elastic_rtol: float = 1e-10
     mechanical_dt: float | None = None
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None
+    newton_max_iterations: int | None = None
+    newton_rtol: float | None = None
+    newton_atol: float | None = None
+    load_steps: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4285,6 +4469,11 @@ def relax_stage(
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     elastic_rtol: float = 1e-10,
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 ) -> RelaxStageSpec:
     (
         resolved_stop,
@@ -4354,6 +4543,11 @@ def relax_stage(
         mechanics=mechanics,
         elastic_rtol=elastic_rtol,
         mechanical_solver=mechanical_solver,
+        kinematics=kinematics,
+        newton_max_iterations=newton_max_iterations,
+        newton_rtol=newton_rtol,
+        newton_atol=newton_atol,
+        load_steps=load_steps,
     )
 
 
@@ -4373,6 +4567,11 @@ def run_stage(
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     elastic_rtol: float = 1e-10,
     mechanical_dt: float | None = None,
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 ) -> RunStageSpec:
     if until <= 0.0:
         raise ValueError("run_stage(until) requires a positive stop time")
@@ -4383,6 +4582,11 @@ def run_stage(
         mechanical_solver=mechanical_solver,
         elastic_rtol=elastic_rtol,
         mechanical_dt=mechanical_dt,
+        kinematics=kinematics,
+        newton_max_iterations=newton_max_iterations,
+        newton_rtol=newton_rtol,
+        newton_atol=newton_atol,
+        load_steps=load_steps,
     )
 
 
@@ -4604,6 +4808,11 @@ def _relax_problem_from_spec(spec: RelaxStageSpec) -> Problem:
         relax_mechanics=spec.mechanics,
         relax_elastic_rtol=spec.elastic_rtol,
         relax_mechanical_solver=spec.mechanical_solver,
+        relax_kinematics=spec.kinematics,
+        relax_newton_max_iterations=spec.newton_max_iterations,
+        relax_newton_rtol=spec.newton_rtol,
+        relax_newton_atol=spec.newton_atol,
+        relax_load_steps=spec.load_steps,
     )
     if spec.algorithm != "llg_overdamped" or spec.relax_alpha is None:
         return problem
@@ -4661,6 +4870,11 @@ def _capture_stage(
             run_mechanical_solver=stage_spec.mechanical_solver,
             run_elastic_rtol=stage_spec.elastic_rtol,
             run_mechanical_dt=stage_spec.mechanical_dt,
+            run_kinematics=stage_spec.kinematics,
+            run_newton_max_iterations=stage_spec.newton_max_iterations,
+            run_newton_rtol=stage_spec.newton_rtol,
+            run_newton_atol=stage_spec.newton_atol,
+            run_load_steps=stage_spec.load_steps,
         )
         if not isinstance(problem.study, TimeEvolution):
             raise TypeError("run stage requires a time-evolution study")
@@ -5493,6 +5707,11 @@ class StudyStagesBuilder:
             Literal["auto", "direct", "iterative"],
             ParamMeta(choices_ref="SUPPORTED_MECHANICAL_SOLVERS"),
         ] = "auto",
+        kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+        newton_max_iterations: int | None = None,
+        newton_rtol: float | None = None,
+        newton_atol: float | None = None,
+        load_steps: int | None = None,
     ) -> RelaxStageBuilder:
         resolved_id = self._allocate_stage_id("relax", stage_id)
         is_elastic_only = (
@@ -5538,6 +5757,11 @@ class StudyStagesBuilder:
                 mechanics=resolved_mechanics,
                 elastic_rtol=elastic_rtol,
                 mechanical_solver=mechanical_solver,
+                kinematics=kinematics,
+                newton_max_iterations=newton_max_iterations,
+                newton_rtol=newton_rtol,
+                newton_atol=newton_atol,
+                load_steps=load_steps,
             )
         )
         captured_stage, merged_constraints = self._capture_with_constraints(
@@ -5565,6 +5789,11 @@ class StudyStagesBuilder:
         mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
         elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
         mechanical_dt = legacy_run_configuration.pop("mechanical_dt", None)
+        kinematics = legacy_run_configuration.pop("kinematics", None)
+        newton_max_iterations = legacy_run_configuration.pop("newton_max_iterations", None)
+        newton_rtol = legacy_run_configuration.pop("newton_rtol", None)
+        newton_atol = legacy_run_configuration.pop("newton_atol", None)
+        load_steps = legacy_run_configuration.pop("load_steps", None)
         stage_spec = run_stage(
             until,
             mechanics=mechanics,  # type: ignore[arg-type]
@@ -5572,6 +5801,11 @@ class StudyStagesBuilder:
             mechanical_solver=mechanical_solver,  # type: ignore[arg-type]
             elastic_rtol=elastic_rtol,  # type: ignore[arg-type]
             mechanical_dt=mechanical_dt,  # type: ignore[arg-type]
+            kinematics=kinematics,  # type: ignore[arg-type]
+            newton_max_iterations=newton_max_iterations,  # type: ignore[arg-type]
+            newton_rtol=newton_rtol,  # type: ignore[arg-type]
+            newton_atol=newton_atol,  # type: ignore[arg-type]
+            load_steps=load_steps,  # type: ignore[arg-type]
         )
         resolved_id = self._allocate_stage_id("run", stage_id)
         merged_constraints = self._merge_constraints(constraints, resolved_id)
@@ -7622,6 +7856,7 @@ class StudyBuilder:
         self.stages = StudyStagesBuilder()
         self.field_drives = StudyFieldDriveRegistry()
         self.acoustic_drives = StudyAcousticDriveRegistry()
+        self.mechanical_interfaces = StudyMechanicalInterfaceRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
         self.monitors = StudyMonitorRegistry(_state._planar_monitors)
@@ -7671,10 +7906,12 @@ class StudyBuilder:
                 raise ValueError(f"duplicate magnetization constraint id {component.id!r}")
             _state._magnetization_constraints.append(component)
             return component
+        if isinstance(component, SchoenbergInterface):
+            return self.mechanical_interfaces.add(component)
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
             "TunnelBarrierInterface, ExternalCircuit, InterlayerExchangeCoupling, "
-            f"or FrozenSpins, got {type(component).__name__}"
+            f"FrozenSpins, or SchoenbergInterface, got {type(component).__name__}"
         )
 
     def new_vector_mask(
@@ -8374,6 +8611,10 @@ class StudyBuilder:
             raise TypeError("bc must be a MechanicalBoundaryCondition instance")
         _state._mechanical_bcs.append(bc)
         return bc
+
+    def add_mechanical_interface(self, interface: SchoenbergInterface) -> SchoenbergInterface:
+        """Append a compliant SchoenbergInterface between two elastic bodies."""
+        return self.mechanical_interfaces.add(interface)
 
     def add_electric_bc(self, bc: ElectricBoundary) -> ElectricBoundary:
         """Append a pre-built ElectricBoundary (e.g., electrode, grounded, open_circuit, IDT voltage)."""
@@ -11767,6 +12008,11 @@ def _build_problem(
     relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    relax_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    relax_newton_max_iterations: int | None = None,
+    relax_newton_rtol: float | None = None,
+    relax_newton_atol: float | None = None,
+    relax_load_steps: int | None = None,
     run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
     run_mechanical_scheme: Literal[
         "auto",
@@ -11779,6 +12025,11 @@ def _build_problem(
     run_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     run_elastic_rtol: float = 1e-10,
     run_mechanical_dt: float | None = None,
+    run_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    run_newton_max_iterations: int | None = None,
+    run_newton_rtol: float | None = None,
+    run_newton_atol: float | None = None,
+    run_load_steps: int | None = None,
     eigen_count: int = 10,
     eigen_target: str = "lowest",
     eigen_target_frequency: float | None = None,
@@ -12078,6 +12329,11 @@ def _build_problem(
             mechanics=relax_mechanics,
             elastic_rtol=relax_elastic_rtol,
             mechanical_solver=relax_mechanical_solver,
+            kinematics=relax_kinematics,
+            newton_max_iterations=relax_newton_max_iterations,
+            newton_rtol=relax_newton_rtol,
+            newton_atol=relax_newton_atol,
+            load_steps=relax_load_steps,
             **relax_kwargs,
         )
     elif study_kind == "eigenmodes":
@@ -12183,6 +12439,11 @@ def _build_problem(
             mechanical_solver=run_mechanical_solver,
             elastic_rtol=run_elastic_rtol,
             mechanical_dt=run_mechanical_dt,
+            kinematics=run_kinematics,
+            newton_max_iterations=run_newton_max_iterations,
+            newton_rtol=run_newton_rtol,
+            newton_atol=run_newton_atol,
+            load_steps=run_load_steps,
         )
 
     elasticity_modules: list[ObjectElasticityModule] = []
@@ -12282,6 +12543,7 @@ def _build_problem(
         excitation_analysis=s._excitation_analysis,
         geometry_asset_cache=s._geometry_asset_cache,
         mechanical_bcs=tuple(s._mechanical_bcs),
+        mechanical_interfaces=tuple(s._mechanical_interfaces),
         elasticity_modules=tuple(elasticity_modules),
         magnetoelastic_modules=tuple(magnetoelastic_modules),
         piezoelectric_modules=tuple(piezoelectric_modules),

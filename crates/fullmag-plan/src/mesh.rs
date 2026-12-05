@@ -2221,6 +2221,7 @@ fn mixed_p1_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2400,6 +2401,7 @@ fn pure_prism_p2_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {
@@ -2659,6 +2661,7 @@ fn mixed_p1_v2_scope_failed_predicates(
         || !problem.elastic_bodies.is_empty()
         || !problem.magnetostriction_laws.is_empty()
         || !problem.mechanical_bcs.is_empty()
+        || !problem.mechanical_interfaces.is_empty()
         || !problem.mechanical_loads.is_empty()
         || problem.pbc.is_some()
     {

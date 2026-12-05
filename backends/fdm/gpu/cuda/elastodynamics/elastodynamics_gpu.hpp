@@ -130,6 +130,9 @@ enum MechFieldSnapshotId : uint32_t {
     kMechFieldOmegaLatDot = FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, /* 11: cell-avg 0.5*curl(v) [rad/s], 3/cell */
     kMechFieldSigmaEdh = FULLMAG_FDM_MECH_FIELD_SIGMA_EDH,        /* 12: cell-avg sigma_EdH [yz,xz,xy] [Pa], 3/cell */
     kMechFieldPressure = FULLMAG_FDM_MECH_FIELD_PRESSURE,         /* 13: mixed u-p cell pressure p_c [Pa], 1/cell */
+    kMechFieldGlStrain = FULLMAG_FDM_MECH_FIELD_GL_STRAIN,        /* 14: GL engineering Voigt [E11,E22,E33,2E23,2E13,2E12], 6/cell */
+    kMechFieldPk2Stress = FULLMAG_FDM_MECH_FIELD_PK2_STRESS,      /* 15: PK2 Voigt [S11,S22,S33,S23,S13,S12], 6/cell */
+    kMechFieldPk1Stress = FULLMAG_FDM_MECH_FIELD_PK1_STRESS,      /* 16: PK1 3x3 row-major, 9/cell */
     kMechFieldPhiE = FULLMAG_FDM_MECH_FIELD_PHI_E,                /* 17: cell-center electric potential phi_e [V], 1/cell */
     kMechFieldEField = FULLMAG_FDM_MECH_FIELD_E_FIELD,            /* 18: cell-center E = -grad(phi_e) [V/m], 3/cell */
     kMechFieldDField = FULLMAG_FDM_MECH_FIELD_D_FIELD,            /* 19: cell-center D = e:eps + eps^S E [C/m^2], 3/cell */
@@ -588,6 +591,181 @@ struct FdmImplicitHhtWorkspace {
     double *d_f0_x = nullptr, *d_f0_y = nullptr, *d_f0_z = nullptr;
 };
 
+/* ── Track B2 (v2.2) Schoenberg Linear-Slip Interfaces & Green-Lagrange Finite-Strain GPU State ── */
+struct DeviceSchoenbergInterface {
+    uint32_t material_id_a;
+    uint32_t material_id_b;
+    uint32_t axis;
+    uint8_t has_offdiag_k;
+    uint8_t has_offdiag_d;
+    uint16_t pad0;
+    double k_lab[3][3];
+    double d_lab[3][3];
+};
+
+struct DeviceSchoenbergFaceSplit {
+    uint32_t face_idx;
+    uint32_t iface_idx;
+    int32_t c_minus;
+    int32_t c_plus;
+    uint8_t axis;
+    uint8_t tan_axes[2];
+    uint8_t pad0;
+    uint8_t tan_slip_counts[2];
+    uint16_t pad1;
+    uint32_t tan_slip_edges[2][4];
+    double area;
+    double k_nn;
+    double d_nn;
+    double mass_minus;
+    double mass_plus;
+    double rayleigh_minus;
+    double rayleigh_plus;
+    double abl_minus;
+    double abl_plus;
+};
+
+struct DeviceSchoenbergEdgeSlip {
+    uint32_t edge_idx;
+    uint32_t iface_idx;
+    uint8_t family;
+    uint8_t normal_is_q;
+    uint8_t slip_comp;
+    uint8_t pad0;
+    double area_e;
+    double h_axis;
+    double k_slip;
+    double d_slip;
+};
+
+struct DeviceV22State {
+    bool has_v22 = false;
+    bool has_schoenberg = false;
+    bool has_green_lagrange = false;
+    bool has_offdiag_interface = false;
+    bool has_viscous_interface = false;
+    uint32_t kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
+    uint32_t newton_max_iterations = 25u;
+    uint32_t load_steps = 1u;
+    double newton_rtol = 1.0e-10;
+    double newton_atol = 1.0e-12;
+    double dt_mech_v22_s = 0.0;
+
+    /* Packed vector offsets for unified GPU Newton-PCG / HHT / Verlet operators */
+    uint32_t n_interfaces = 0u;
+    uint32_t n_split = 0u;
+    uint32_t n_slip = 0u;
+    uint64_t off_ux = 0u;
+    uint64_t off_uy = 0u;
+    uint64_t off_uz = 0u;
+    uint64_t off_usp = 0u;
+    uint64_t off_g = 0u;
+    uint64_t off_w = 0u;
+    uint64_t n_pack = 0u;
+
+    /* Host topology copies */
+    std::vector<uint32_t> h_mat_kinematics;
+    std::vector<uint32_t> h_mat_constitutive;
+    std::vector<DeviceSchoenbergInterface> h_interfaces;
+    std::vector<DeviceSchoenbergFaceSplit> h_split_faces;
+    std::vector<DeviceSchoenbergEdgeSlip> h_slip_edges;
+
+    /* Device topology & material v2.2 metadata (setup-allocated via ws_alloc) */
+    uint32_t *d_mat_kinematics = nullptr;
+    uint32_t *d_mat_constitutive = nullptr;
+    DeviceSchoenbergInterface *d_interfaces = nullptr;
+    DeviceSchoenbergFaceSplit *d_split_faces = nullptr;
+    DeviceSchoenbergEdgeSlip *d_slip_edges = nullptr;
+    uint32_t *d_face_to_split[3]{};
+    uint32_t *d_edge_to_slip[3]{};
+    uint8_t *d_face_free_mask = nullptr; /* n_fx + n_fy + n_fz: 1 if active && !is_dirichlet */
+
+    /* Primary & rollback/predictor v2.2 state arrays (setup-allocated) */
+    double *d_u_split_plus = nullptr;
+    double *d_v_split_plus = nullptr;
+    double *d_a_split_plus = nullptr;
+    double *d_u_split_plus_pre = nullptr;
+    double *d_v_split_plus_pre = nullptr;
+    double *d_a_split_plus_pre = nullptr;
+    double *d_u_split_plus_pred = nullptr;
+    double *d_v_split_plus_pred = nullptr;
+    double *d_a_split_plus_pred = nullptr;
+
+    double *d_edge_slip_w = nullptr;
+    double *d_edge_slip_w_dot = nullptr;
+    double *d_edge_slip_w_pre = nullptr;
+    double *d_edge_slip_w_dot_pre = nullptr;
+    double *d_edge_slip_w_pred = nullptr;
+    double *d_edge_slip_w_dot_pred = nullptr;
+
+    double *d_gl_ghost_g = nullptr;
+    double *d_gl_ghost_g_dot = nullptr;
+    double *d_gl_ghost_g_pre = nullptr;
+    double *d_gl_ghost_g_dot_pre = nullptr;
+    double *d_gl_ghost_g_pred = nullptr;
+    double *d_gl_ghost_g_dot_pred = nullptr;
+    bool ghost_seeded = false;
+    bool ghost_seeded_pre = false;
+    bool ghost_seeded_pred = false;
+    bool hht_initialized = false;
+    bool hht_initialized_pre = false;
+    bool hht_initialized_pred = false;
+
+    /* Per-cell nonlinear kinematics & tangent cache (setup-allocated) */
+    double *d_cell_f_mat = nullptr;      /* 9 * n_cells */
+    double *d_cell_s_tot_mat = nullptr;  /* 9 * n_cells */
+    double *d_cell_d_mat = nullptr;      /* 36 * n_cells */
+    double *d_cell_h_mat = nullptr;      /* 9 * n_cells */
+    double *d_cell_pk1_mat = nullptr;    /* 9 * n_cells */
+    double *d_cell_e_voigt = nullptr;    /* 6 * n_cells (engineering Voigt) */
+    double *d_cell_s_el_voigt = nullptr; /* 6 * n_cells (elastic PK2 Voigt) */
+    double *d_cell_psi = nullptr;        /* n_cells */
+    double *d_cell_rot_stress = nullptr; /* 3 * n_cells */
+    double *d_cell_omega_v22 = nullptr;  /* 3 * n_cells */
+
+    /* Per-edge gradient & force scratch (setup-allocated) */
+    double *d_edge_g1[3]{};
+    double *d_edge_g2[3]{};
+    double *d_edge_g1_dot[3]{};
+    double *d_edge_g2_dot[3]{};
+    double *d_edge_g1_force[3]{};
+    double *d_edge_g2_force[3]{};
+
+    /* Packed solver scratch vectors (length n_pack, ALL setup-allocated -> 0 step allocs!) */
+    double *d_pack_u = nullptr;
+    double *d_pack_v = nullptr;
+    double *d_pack_u_trial = nullptr;
+    double *d_pack_v_trial = nullptr;
+    double *d_pack_res = nullptr;
+    double *d_pack_rhs = nullptr;
+    double *d_pack_du = nullptr;
+    double *d_pack_r = nullptr;
+    double *d_pack_z = nullptr;
+    double *d_pack_p = nullptr;
+    double *d_pack_ap = nullptr;
+    double *d_pack_diag_inv = nullptr;
+    double *d_pack_u_n = nullptr;
+    double *d_pack_v_n = nullptr;
+    double *d_pack_a_n = nullptr;
+    double *d_pack_f0 = nullptr;
+    double *d_pack_a_curr = nullptr;
+    double *d_pack_a_pre = nullptr;
+    double *d_pack_a_pred = nullptr;
+    double *d_pack_tmp_dof = nullptr; /* n_dof for RBM projection */
+
+    /* Reduction scalars & fail-closed flags (setup-allocated) */
+    double *d_scalars = nullptr; /* 16 doubles */
+    int *d_inversion_flag = nullptr;
+
+    /* Host-cached v2.2 telemetry */
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    double last_newton_rel_residual = 0.0;
+    double last_interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
+};
+
 /* ── Track B1: Device Coupled Piezoelectricity & IDT Electrodes Workspace (`piezo_gpu.cu`) ── */
 struct DevicePiezoMaterial {
     uint32_t active;
@@ -913,6 +1091,7 @@ struct ElastodynamicsDeviceWorkspace {
     FdmSpectralZThomasPcgSolver spectral_pcg{};
     FdmImexZWorkspace imex_z{};
     FdmImplicitHhtWorkspace hht{};
+    DeviceV22State v22{};
     DevicePiezoWorkspace piezo{};
 
     /* Reduction scratch & latest scalar observables (host-cached) */
@@ -1061,6 +1240,51 @@ bool elasto_bind_workspace(
 bool elasto_set_v21_physics_c(
     Context &ctx,
     const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc);
+bool elasto_set_v22_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 &desc);
+bool elasto_get_v22_telemetry_c(
+    const Context &ctx,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 &out_telemetry);
+void elasto_v22_free(Context &ctx);
+bool elasto_v22_solve_quasistatic_gpu(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    cudaStream_t stream);
+bool elasto_v22_verlet_substep_gpu(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+bool elasto_v22_hht_substep_gpu(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+bool elasto_v22_eval_h_mel_and_energies_gpu(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream);
+bool elasto_v22_reconstruct_and_copy_field_f64(
+    Context &ctx,
+    uint32_t field_id,
+    double *host_out,
+    uint64_t host_len,
+    cudaStream_t stream);
+bool elasto_v22_snapshot_copy_async(
+    Context &ctx,
+    int dir, /* 0=primary->pre, 1=pre->primary, 2=primary->pred, 3=pred->primary */
+    cudaStream_t stream);
+bool elasto_v22_run_gpu_probe(
+    const char *case_name,
+    std::string &out_json,
+    std::string &err_out);
 void elasto_free_workspace(Context &ctx);
 bool elasto_push_magnetization_to_mech(
     Context &ctx,

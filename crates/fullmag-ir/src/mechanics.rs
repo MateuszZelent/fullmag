@@ -269,6 +269,136 @@ pub fn parse_canonical_fdm_periodic_axis(pair_id: &str) -> Result<usize, String>
     }
 }
 
+/// Continuum strain kinematics formulation for elasticity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ElasticKinematicsIR {
+    #[default]
+    SmallStrain,
+    GreenLagrange,
+}
+
+impl ElasticKinematicsIR {
+    pub fn is_small_strain(&self) -> bool {
+        matches!(self, Self::SmallStrain)
+    }
+}
+
+/// Finite-strain hyperelastic constitutive model (active when `kinematics == GreenLagrange`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FiniteStrainConstitutiveModelIR {
+    /// Saint Venant-Kirchhoff: `S = C : E`, `P = F S`, `Psi = 1/2 E : C : E` (full 21-constant C).
+    #[default]
+    SaintVenantKirchhoff,
+    /// Compressible Neo-Hookean (isotropic only):
+    /// `Psi = (mu/2)(tr(C) - 3) - mu ln(J) + (lambda/2)(ln J)^2`.
+    NeoHookean,
+}
+
+impl FiniteStrainConstitutiveModelIR {
+    pub fn is_default_svk(&self) -> bool {
+        matches!(self, Self::SaintVenantKirchhoff)
+    }
+}
+
+fn default_newton_max_iterations() -> u32 {
+    25
+}
+
+fn default_newton_rtol() -> f64 {
+    1.0e-10
+}
+
+fn default_newton_atol() -> f64 {
+    1.0e-12
+}
+
+fn default_load_steps() -> u32 {
+    1
+}
+
+/// Nonlinear Newton-Raphson solver parameters for finite-strain Total-Lagrangian elasticity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct NonlinearMechanicsSolverConfigIR {
+    #[serde(default = "default_newton_max_iterations")]
+    pub newton_max_iterations: u32,
+    #[serde(default = "default_newton_rtol")]
+    pub newton_rtol: f64,
+    #[serde(default = "default_newton_atol")]
+    pub newton_atol: f64,
+    #[serde(default = "default_load_steps")]
+    pub load_steps: u32,
+}
+
+impl Default for NonlinearMechanicsSolverConfigIR {
+    fn default() -> Self {
+        Self {
+            newton_max_iterations: default_newton_max_iterations(),
+            newton_rtol: default_newton_rtol(),
+            newton_atol: default_newton_atol(),
+            load_steps: default_load_steps(),
+        }
+    }
+}
+
+/// Compliant internal mechanical interface between two elastic domains (`object_a`, `object_b`).
+///
+/// Schoenberg linear-slip law on internal interface `Gamma_if` with unit normal `n` (`a -> b`):
+///   `[[sigma . n]] = 0`, `t = K_if [[u]] + D_if [[u_dot]]`,
+///   `K_if = K_n (n x n) + K_t1 (t1 x t1) + K_t2 (t2 x t2)` (SPD, `[N/m^3 = Pa/m]`),
+///   `D_if = D_n (n x n) + D_t1 (t1 x t1) + D_t2 (t2 x t2)` (PSD, `[Pa*s/m]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MechanicalInterfaceIR {
+    SchoenbergLinearSlip {
+        id: String,
+        object_a: String,
+        object_b: String,
+        /// Normal interface stiffness `K_n > 0` [N/m^3 = Pa/m].
+        k_n_pa_per_m: f64,
+        /// First tangential interface stiffness `K_t1 > 0` [N/m^3 = Pa/m].
+        k_t1_pa_per_m: f64,
+        /// Second tangential interface stiffness `K_t2 > 0` [N/m^3 = Pa/m].
+        k_t2_pa_per_m: f64,
+        /// Passive normal viscous interface damping `D_n >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_n_pa_s_per_m: f64,
+        /// Passive first tangential viscous interface damping `D_t1 >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_t1_pa_s_per_m: f64,
+        /// Passive second tangential viscous interface damping `D_t2 >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_t2_pa_s_per_m: f64,
+        /// Optional explicit unit normal vector pointing from `object_a` to `object_b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f64; 3]>,
+        /// Optional reference vector defining local tangent axis `t1` (projected orthogonal to `n`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tangent_axis: Option<[f64; 3]>,
+    },
+}
+
+impl MechanicalInterfaceIR {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { id, .. } => id,
+        }
+    }
+
+    pub fn object_a(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { object_a, .. } => object_a,
+        }
+    }
+
+    pub fn object_b(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { object_b, .. } => object_b,
+        }
+    }
+}
+
 /// Multi-domain elasticity module attached to an FM (`Ω_FM`) or NM (`Ω_NM`) object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObjectElasticityModuleIR {
@@ -284,6 +414,15 @@ pub struct ObjectElasticityModuleIR {
     pub absorbing_boundary: Option<crate::SpatialAbsorbingLayerIR>,
     #[serde(default)]
     pub thermal_bath_enabled: bool,
+    /// Strain kinematics (`small_strain` default, or finite-strain `green_lagrange`).
+    #[serde(default, skip_serializing_if = "ElasticKinematicsIR::is_small_strain")]
+    pub kinematics: ElasticKinematicsIR,
+    /// Hyperelastic constitutive law when `kinematics == GreenLagrange` (default SVK).
+    #[serde(
+        default,
+        skip_serializing_if = "FiniteStrainConstitutiveModelIR::is_default_svk"
+    )]
+    pub constitutive_model: FiniteStrainConstitutiveModelIR,
 }
 
 fn default_include_lattice_rotation() -> bool {

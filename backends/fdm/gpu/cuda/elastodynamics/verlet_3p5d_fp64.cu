@@ -2802,6 +2802,9 @@ bool elasto_verlet_substep_fp64(
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return true;
+    if (ws->v22.has_v22) {
+        return elasto_v22_verlet_substep_gpu(ctx, d_m_start, d_m_end, t_start, dt_sub, stream);
+    }
 
     const uint32_t step_id = ws->subcycle_step_id++;
     const double *dm_start = (ws->has_any_barnett && ws->has_dm_dt) ? ws->d_cell_dm_dt : nullptr;

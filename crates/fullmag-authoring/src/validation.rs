@@ -554,6 +554,12 @@ fn validate_scene_mechanics(
         &object_region_ids,
         &mut errors,
     );
+    fullmag_ir::validate_v22_mechanics_extensions(
+        &scene.elasticity_modules,
+        &scene.mechanical_interfaces,
+        &known_object_ids,
+        &mut errors,
+    );
     fullmag_ir::validate_v2_piezoelectric_components(
         &scene.elasticity_modules,
         &scene.piezoelectric_modules,

@@ -43533,6 +43533,16 @@
             },
             "type": "array"
           },
+          "mechanical_interfaces": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
           "monitors": {
             "additionalProperties": true,
             "type": [

@@ -87,6 +87,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         electric_bcs: builder.electric_bcs.clone(),
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
+        mechanical_interfaces: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
@@ -1107,6 +1108,9 @@ pub fn scene_document_to_script_builder_overrides(
             .collect::<Vec<_>>(),
         "mechanical_bcs": scene.mechanical_bcs.iter()
             .map(|bc| serde_json::to_value(bc).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "mechanical_interfaces": scene.mechanical_interfaces.iter()
+            .map(|iface| serde_json::to_value(iface).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
         "excitation_analysis": builder.excitation_analysis.as_ref().map(|analysis| serde_json::json!({
             "source": analysis.source,
@@ -6294,6 +6298,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
         exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
             id: "yig_film_mel".into(),
@@ -6358,6 +6364,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
         exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
             id: "unassigned_yig_mel".into(),
@@ -6393,6 +6401,8 @@ mod tests {
             damping: fullmag_ir::MechanicalDampingIR::None,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         });
 
         let restored = scene_document_from_script_builder(&exported);

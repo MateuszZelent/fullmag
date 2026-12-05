@@ -1244,6 +1244,7 @@ pub(crate) fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
         && scene.electric_bcs.is_empty()
         && scene.acoustic_drives.is_empty()
         && scene.mechanical_bcs.is_empty()
+        && scene.mechanical_interfaces.is_empty()
         && scene.field_drives.drives.is_empty()
         && scene.field_drives.mask_drives.is_empty()
         && scene.monitors.planar.is_empty()

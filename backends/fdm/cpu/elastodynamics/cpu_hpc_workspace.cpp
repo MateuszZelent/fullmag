@@ -4441,6 +4441,9 @@ bool cpu_hpc_verlet_substep(
     const double *dm_dt_end)
 {
     if (dt_sub <= 0.0) return true;
+    if (ws.v22.has_v22) {
+        return cpu_hpc_v22_verlet_substep(ws, m_start, m_end, t_start, dt_sub);
+    }
 
     /* True distributed OpenMPI 2D column-halo execution when world_size > 1 */
     if (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1) {
@@ -4722,6 +4725,9 @@ bool cpu_hpc_imex_z_substep(
     const double *dm_dt_end)
 {
     if (dt_sub <= 0.0) return true;
+    if (ws.v22.has_v22) {
+        return cpu_hpc_v22_implicit_hht_substep(ws, m_start, m_end, t_start, dt_sub, -0.05);
+    }
     if (!ws.imex_z.initialized) cpu_hpc_imex_z_init(ws);
     auto &im = ws.imex_z;
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
@@ -5340,6 +5346,10 @@ bool cpu_hpc_eval_h_mel_and_energies(
     double *out_h_mel_soa,
     bool solve_ghost_if_needed)
 {
+    if (ws.v22.has_v22) {
+        (void)solve_ghost_if_needed;
+        return cpu_hpc_v22_eval_h_mel_and_energies(ws, m_mech, time_s, out_h_mel_soa);
+    }
     const bool mpi_active = (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1);
     if (ws.drives.has_any) eval_drives_at_time_cpu(ws, time_s);
     const double *cell_drv_ptr = ws.drives.cell_entries.empty() ? nullptr : ws.cell_drive_stress.data();
@@ -5799,6 +5809,14 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
     uint64_t out_len)
 {
     if (out_host == nullptr) return false;
+    if (field_id == FULLMAG_FDM_MECH_FIELD_GL_STRAIN ||
+        field_id == FULLMAG_FDM_MECH_FIELD_PK2_STRESS ||
+        field_id == FULLMAG_FDM_MECH_FIELD_PK1_STRESS ||
+        (ws.v22.has_v22 && (field_id == FULLMAG_FDM_MECH_FIELD_U ||
+                            field_id == FULLMAG_FDM_MECH_FIELD_U_DOT ||
+                            field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT))) {
+        return cpu_hpc_v22_reconstruct_and_copy_field_f64(ws, field_id, out_host, out_len);
+    }
     if (!ws.magnetic_offsets.empty() && field_id == FULLMAG_FDM_MECH_FIELD_H_MEL) {
         if (out_len != 3u * ws.magnetic_sample_count) return false;
         std::copy(ws.cell_h_mel_mech.begin(), ws.cell_h_mel_mech.end(), out_host);
@@ -5988,6 +6006,20 @@ void cpu_hpc_snapshot_save(const CpuHpcWorkspace &ws, CpuMechanicalSnapshot &sna
     snap.cell_sigma_edh = ws.cell_sigma_edh;
     snap.cell_pressure = ws.cell_pressure;
     snap.cell_pressure_valid = ws.cell_pressure_valid;
+    if (ws.v22.has_v22) {
+        snap.v22_u_split_plus = ws.v22.u_split_plus;
+        snap.v22_v_split_plus = ws.v22.v_split_plus;
+        snap.v22_f_split_plus = ws.v22.f_split_plus;
+        snap.v22_hht_a_split_plus = ws.v22.hht_a_split_plus;
+        snap.v22_hht_ax = ws.v22.hht_ax;
+        snap.v22_hht_ay = ws.v22.hht_ay;
+        snap.v22_hht_az = ws.v22.hht_az;
+        snap.v22_hht_initialized = ws.v22.hht_initialized;
+        snap.v22_edge_slip_w = ws.v22.edge_slip_w;
+        snap.v22_edge_slip_w_dot = ws.v22.edge_slip_w_dot;
+        snap.v22_gl_ghost_g = ws.v22.gl_ghost_g;
+        snap.v22_gl_ghost_g_dot = ws.v22.gl_ghost_g_dot;
+    }
     if (ws.piezo.active) {
         snap.piezo_phi_dofs = ws.piezo.phi_dofs;
         snap.piezo_cell_phi_e = ws.piezo.cell_phi_e;
@@ -6024,6 +6056,20 @@ void cpu_hpc_snapshot_restore(CpuHpcWorkspace &ws, const CpuMechanicalSnapshot &
     ws.cell_sigma_edh = snap.cell_sigma_edh;
     ws.cell_pressure = snap.cell_pressure;
     ws.cell_pressure_valid = snap.cell_pressure_valid;
+    if (ws.v22.has_v22) {
+        ws.v22.u_split_plus = snap.v22_u_split_plus;
+        ws.v22.v_split_plus = snap.v22_v_split_plus;
+        ws.v22.f_split_plus = snap.v22_f_split_plus;
+        ws.v22.hht_a_split_plus = snap.v22_hht_a_split_plus;
+        ws.v22.hht_ax = snap.v22_hht_ax;
+        ws.v22.hht_ay = snap.v22_hht_ay;
+        ws.v22.hht_az = snap.v22_hht_az;
+        ws.v22.hht_initialized = snap.v22_hht_initialized;
+        ws.v22.edge_slip_w = snap.v22_edge_slip_w;
+        ws.v22.edge_slip_w_dot = snap.v22_edge_slip_w_dot;
+        ws.v22.gl_ghost_g = snap.v22_gl_ghost_g;
+        ws.v22.gl_ghost_g_dot = snap.v22_gl_ghost_g_dot;
+    }
     if (ws.piezo.active && !snap.piezo_phi_dofs.empty()) {
         ws.piezo.phi_dofs = snap.piezo_phi_dofs;
         ws.piezo.cell_phi_e = snap.piezo_cell_phi_e;
@@ -6093,6 +6139,9 @@ bool cpu_hpc_run_probe(
         return false;
     }
     const std::string cname(case_name);
+    if (cname == "v22_so3_rotation" || cname == "v22_uniaxial_telemetry") {
+        return cpu_hpc_v22_run_probe(case_name, out_json, err_out);
+    }
     std::ostringstream oss;
     oss << std::setprecision(16);
 

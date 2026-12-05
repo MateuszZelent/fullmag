@@ -90,6 +90,11 @@ struct DeviceMelMaterial {
     double shape_normal[3]{0.0, 0.0, 1.0};
     double lambda_split = 0.0;
     double C_red21[21]{}; // reduced lab stiffness C_red = C - lambda_split * m_tr m_tr^T for Taylor-Hood
+    // v2.2 finite-strain kinematics & constitutive model:
+    uint32_t kinematics = FULLMAG_FEM_KINEMATICS_SMALL_STRAIN;
+    uint32_t constitutive_model = FULLMAG_FEM_CONSTITUTIVE_SVK;
+    double lambda_eff = 0.0;
+    double mu_eff = 0.0;
 };
 
 /// Compact POD temporal waveform descriptor on GPU for pre-assembled spatial drive basis vectors.
@@ -249,6 +254,10 @@ struct MechanicalProjectionView {
     double *d_out_pressure = nullptr;
     double *d_out_omega_lat_dot3 = nullptr;
     double *d_out_sigma_edh3 = nullptr;
+    // v2.2 finite-strain snapshot fields (field_kind 12/13/14):
+    double *d_out_gl_strain6 = nullptr;
+    double *d_out_pk2_stress6 = nullptr;
+    double *d_out_pk1_stress9 = nullptr;
     // Track B1 piezoelectric snapshot fields (field_kind 15/16/17):
     double *d_out_phi_e = nullptr;
     double *d_out_e_field3 = nullptr;
@@ -425,6 +434,45 @@ struct DeviceKrotTable {
     DeviceKrotTable &operator=(const DeviceKrotTable &) = delete;
 };
 
+/// v2.2 Total-Lagrangian Green-Lagrange residual & consistent tangent GPU table + workspace.
+struct DeviceNonlinearTable {
+    bool enabled = false;
+    int n_elems = 0;
+    KrotScatterOffset *d_scatter_offsets = nullptr;
+    int *d_elem_lab_full_csr_idx = nullptr;
+    int *d_elem_solver_lower_csr_idx = nullptr;
+    int *d_distinct_solver_full_csr_idx = nullptr;
+    const int *solver_full_indices() const {
+        return d_distinct_solver_full_csr_idx ? d_distinct_solver_full_csr_idx : d_elem_lab_full_csr_idx;
+    }
+    int lab_full_nnz = 0;
+    int solver_lower_nnz = 0;
+    int solver_full_nnz = 0;
+
+    // Optional Schoenberg cohesive CSR values aligned to solver lower & full patterns
+    double *d_Kif_solver_lower_val = nullptr;
+    double *d_Kif_solver_full_val = nullptr;
+
+    // Pre-allocated Newton & dynamic nonlinear work buffers (length n_vdofs; ZERO hot-loop malloc!)
+    double *d_r_int = nullptr;
+    double *d_u_trial = nullptr;
+    double *d_du_lab = nullptr;
+    double *d_du_ess = nullptr;
+    double *d_f_step = nullptr;
+    double *d_u_alpha = nullptr;
+    double *d_v_alpha = nullptr;
+    double *d_a_alpha = nullptr;
+    double *d_a_next = nullptr;
+    double *d_diag = nullptr;      // [4]: [0]=strain_energy_j, [1]=min_J, [2]=max_abs_e, [3]=inverted_flag
+    double *d_diag_init = nullptr; // [4]: constant {0.0, 1e300, 0.0, 0.0} for zero-H2D D2D reset
+
+    void release() noexcept;
+    ~DeviceNonlinearTable() { release(); }
+    DeviceNonlinearTable() = default;
+    DeviceNonlinearTable(const DeviceNonlinearTable &) = delete;
+    DeviceNonlinearTable &operator=(const DeviceNonlinearTable &) = delete;
+};
+
 /// Full FEM GPU bidirectional mechanics runtime embedded via opaque pointer in Context.
 struct FemGpuMechanicsRuntime {
     bool active = false;
@@ -457,6 +505,21 @@ struct FemGpuMechanicsRuntime {
     double max_pressure_residual_rel = 0.0;
     bool barnett_t0_initialized = false;
     bool snap_barnett_t0_initialized = false;
+
+    // v2.2 finite-strain & Schoenberg linear-slip configuration and telemetry
+    bool green_lagrange_active = false;
+    uint32_t schoenberg_interface_count = 0u;
+    uint64_t split_interface_dof_count = 0ull;
+    uint32_t nl_max_iterations = 25u;
+    uint32_t nl_load_steps = 1u;
+    double nl_rtol = 1.0e-10;
+    double nl_atol = 1.0e-12;
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    double last_newton_rel_residual = 0.0;
+    double last_interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 
     // Host-side bijections & metadata (for airbox export & setup)
     std::vector<uint32_t> mech_vertex_to_parent;
@@ -582,6 +645,8 @@ struct FemGpuMechanicsRuntime {
     cusparseSpMatDescr_t spmv_K = nullptr;
     cusparseSpMatDescr_t spmv_Krot = nullptr;
     cusparseSpMatDescr_t spmv_Krot_trial = nullptr;
+    double *d_Kif_lab_val = nullptr;
+    cusparseSpMatDescr_t spmv_Kif = nullptr;
     cusparseDnVecDescr_t spmv_vec_x = nullptr;
     cusparseDnVecDescr_t spmv_vec_y = nullptr;
     void *d_spmv_buf = nullptr;
@@ -615,6 +680,7 @@ struct FemGpuMechanicsRuntime {
     DevicePhiloxFdtData fdt{};
     DeviceFieldReconData recon{};
     DeviceKrotTable krot_table{};
+    DeviceNonlinearTable nl_table{};
     DevicePiezoData piezo{};
 #if FULLMAG_HAS_CUDA_RUNTIME
     std::unique_ptr<GpuElasticCudssSolver> cudss_solver;
@@ -668,11 +734,17 @@ bool configure_gpu_mechanics_from_abi(
     const fullmag_fem_mechanics_ext_v1 *ext,
     std::string &error,
     const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr,
     const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr);
 
 bool query_gpu_mechanics_v21_telemetry(
     const Context &ctx,
     fullmag_fem_mechanics_v21_telemetry_v1 &out,
+    std::string &error);
+
+bool query_gpu_mechanics_v22_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_v22_telemetry_v1 &out,
     std::string &error);
 
 bool query_gpu_mechanics_piezo_telemetry(
@@ -809,6 +881,7 @@ inline void destroy_gpu_mechanics_runtime(Context &) noexcept {}
 inline bool configure_gpu_mechanics_from_abi(
     Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *,
     std::string &error, const fullmag_fem_mechanics_v21_ext_v1 * = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 * = nullptr,
     const fullmag_fem_mechanics_piezo_ext_v1 * = nullptr) {
     error = "FEM GPU mechanics requires CUDA runtime build";
     return false;
@@ -818,6 +891,14 @@ inline bool query_gpu_mechanics_v21_telemetry(
     out = {};
     out.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
     out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v21_telemetry_v1));
+    return true;
+}
+inline bool query_gpu_mechanics_v22_telemetry(
+    const Context &, fullmag_fem_mechanics_v22_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v22_telemetry_v1));
+    out.min_deformation_jacobian = 1.0;
     return true;
 }
 inline bool query_gpu_mechanics_piezo_telemetry(
@@ -1147,6 +1228,30 @@ void launch_reconstruct_mechanical_fields_kernel(
     const double *d_dm_dt_y_opt = nullptr,
     const double *d_dm_dt_z_opt = nullptr,
     bool allow_barnett_edh = false);
+
+void launch_eval_green_lagrange_residual_and_tangent_kernel(
+    const DeviceNonlinearTable &table,
+    const MelQuadratureView &quadrature,
+    const double *d_u,
+    const double *d_roller_Q9_opt,
+    bool assemble_tangent,
+    double *d_r_int_io,
+    double *d_diag_out4,
+    const int *d_elem_lower_idx,
+    double *d_lower_K_io,
+    const int *d_elem_full_idx,
+    double *d_full_K_io,
+    cudaStream_t stream);
+
+void launch_compute_dirichlet_increment_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_u_dir,
+    double alpha,
+    const double *d_u_curr,
+    double *d_du_ess_out,
+    double *d_bc_err_max_out,
+    cudaStream_t stream);
 
 void launch_evaluate_piezo_dirichlet_kernel(
     int n_phi_cond,

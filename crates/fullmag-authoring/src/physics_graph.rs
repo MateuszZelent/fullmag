@@ -634,6 +634,81 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
         )?;
     }
 
+    for (index, iface) in scene.mechanical_interfaces.iter().enumerate() {
+        let source_path = format!("/mechanical_interfaces/{index}");
+        let iface_id = iface.id().to_string();
+        let object_a = iface.object_a().to_string();
+        let object_b = iface.object_b().to_string();
+        let region_a = SceneRegionRef {
+            object_id: object_a.clone(),
+            region_id: None,
+        };
+        let region_b = SceneRegionRef {
+            object_id: object_b.clone(),
+            region_id: None,
+        };
+        validate_region(&region_a, &object_ids, scene, &source_path)?;
+        validate_region(&region_b, &object_ids, scene, &source_path)?;
+        let mut depends_on = Vec::new();
+        let mut activation = PhysicsActivation::Active;
+        for oid in [&object_a, &object_b] {
+            if let Some(el_id) = elasticity_by_object.get(oid) {
+                depends_on.push(el_id.clone());
+                let dep_act = dependency_activation(PhysicsActivation::Active, el_id, &statuses);
+                if dep_act != PhysicsActivation::Active {
+                    activation = dep_act;
+                }
+            } else {
+                activation = PhysicsActivation::Blocked;
+            }
+        }
+        push_module(
+            &mut modules,
+            PhysicsModuleIR {
+                id: iface_id.clone(),
+                kind: "mechanical_interface".to_string(),
+                applies_to: vec![
+                    PhysicsScopeRef::Object {
+                        object_id: object_a.clone(),
+                    },
+                    PhysicsScopeRef::Object {
+                        object_id: object_b.clone(),
+                    },
+                ],
+                solve_domain: vec![region_a, region_b],
+                depends_on,
+                activation,
+                authored_state: "authored".to_string(),
+                capability: "semantic_only".to_string(),
+                source_path,
+                presentation: presentation(
+                    "schoenberg_linear_slip",
+                    "Schoenberg linear-slip acoustic interface",
+                ),
+                family_payload: serde_json::to_value(iface).expect("mechanical interface payload"),
+            },
+        )?;
+        let el_a = elasticity_by_object.get(&object_a).cloned();
+        let el_b = elasticity_by_object.get(&object_b).cloned();
+        if let (Some(src_el), Some(dst_el)) = (el_a.clone(), el_b) {
+            edges.push(PhysicsEdgeIR {
+                kind: "mechanical_interface_coupling".to_string(),
+                source_id: src_el,
+                target_id: dst_el,
+                status: activation,
+                reason: None,
+            });
+        } else {
+            edges.push(PhysicsEdgeIR {
+                kind: "mechanical_interface_coupling".to_string(),
+                source_id: el_a.unwrap_or_else(|| format!("missing_elasticity:{object_a}")),
+                target_id: iface_id,
+                status: PhysicsActivation::Blocked,
+                reason: None,
+            });
+        }
+    }
+
     modules.sort_by(|left, right| module_sort_key(left).cmp(&module_sort_key(right)));
     edges.sort_by(|left, right| {
         (&left.kind, &left.source_id, &left.target_id).cmp(&(

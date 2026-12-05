@@ -1089,6 +1089,9 @@ bool MklPardisoElasticSolver::solve_elastic(
     std::string &err_out)
 {
     out_rel_residual = 0.0;
+    if (ws.v22.has_v22) {
+        return cpu_hpc_v22_solve_quasistatic(ws, m_mech, time_s, out_rel_residual, err_out);
+    }
     const bool want_mixed_up = ws.use_mixed_up_incompressible && !ws.plane_stress_2d;
     const bool want_piezo = ws.piezo.active && !ws.plane_stress_2d && !want_mixed_up;
 

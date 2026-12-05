@@ -120,6 +120,7 @@ constraint = FrozenSpins(
 | `Problem.elastic_bodies` | sequence | `()` | mixed | elastic body assignments | `elastic_bodies` |
 | `Problem.magnetostriction_laws` | sequence | `()` | mixed | magnetostriction laws | `magnetostriction_laws` |
 | `Problem.mechanical_bcs` | sequence | `()` | mixed | mechanical boundary conditions | `mechanical_bcs` |
+| `Problem.mechanical_interfaces` | `Sequence[SchoenbergInterface]` | `()` | mixed | compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs) | `mechanical_interfaces` |
 | `Problem.mechanical_loads` | sequence | `()` | mixed | mechanical loads | `mechanical_loads` |
 | `Problem.elasticity_modules` | `Sequence[ObjectElasticityModule]` | `()` | mixed | object-scoped multidomain linear elasticity modules (unique IDs and object bindings) | `elasticity_modules` |
 | `Problem.magnetoelastic_modules` | `Sequence[ObjectMagnetoelasticModule]` | `()` | mixed | object-scoped ferromagnet magnetoelastic coupling modules (FM objects only) | `magnetoelastic_modules` |

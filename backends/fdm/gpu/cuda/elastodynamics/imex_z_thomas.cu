@@ -715,7 +715,13 @@ bool elasto_imex_z_substep_fp64(
     cudaStream_t stream)
 {
     auto *ws = ctx.elasto_ws;
-    if (ws == nullptr || !ws->imex_z.initialized || dt_sub <= 0.0) return true;
+    if (ws == nullptr || dt_sub <= 0.0) return true;
+    if (ws->v22.has_v22) {
+        if (!elasto_v22_verlet_substep_gpu(ctx, d_m_start, d_m_end, t_start, dt_sub, stream)) return false;
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z);
+        return true;
+    }
+    if (!ws->imex_z.initialized) return true;
     auto &im = ws->imex_z;
     const PaddedGridDims dims = make_padded_dims(*ws);
     const uint32_t th = 256u;

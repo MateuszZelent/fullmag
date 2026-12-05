@@ -2421,6 +2421,7 @@ void elasto_free_workspace(Context &ctx) {
     elasto_hht_free(ctx);
     elasto_rbm_free(ctx);
     elasto_absorbers_drives_free(ctx);
+    elasto_v22_free(ctx);
 
     ws_free(ctx, ws->push_map.entries);
     ws_free(ctx, ws->d_magnetic_offsets);
@@ -2624,6 +2625,40 @@ bool elasto_compute_h_mel_and_energies(
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return true;
+    if (ws->v22.has_v22) {
+        if (!elasto_v22_eval_h_mel_and_energies_gpu(ctx, time_s, write_mag_h_mel, stream)) return false;
+        const uint32_t threads = 256u;
+        if (write_mag_h_mel && (ctx.has_multilayer_plan_v2 || (ctx.cell_count > 0u && ws->d_mag_h_mel_x != nullptr))) {
+            if (!ctx.has_multilayer_plan_v2) {
+                const uint32_t mblocks = static_cast<uint32_t>((ctx.cell_count + threads - 1u) / threads);
+                pull_single_grid_h_mel_kernel<double><<<mblocks, threads, 0, stream>>>(
+                    ws->d_cell_h_mel_mech, ctx.active_mask, ctx.has_active_mask ? 1 : 0,
+                    ctx.nx, ctx.ny, ctx.nz,
+                    ws->mag_subgrid_offset[0], ws->mag_subgrid_offset[1], ws->mag_subgrid_offset[2],
+                    ws->nx, ws->ny, ws->nz,
+                    static_cast<double *>(ws->d_mag_h_mel_x),
+                    static_cast<double *>(ws->d_mag_h_mel_y),
+                    static_cast<double *>(ws->d_mag_h_mel_z));
+            } else if (ws->pull_map.active) {
+                for (size_t l = 0; l < ws->pull_map.layer_offsets.size(); ++l) {
+                    const uint64_t lc = ws->pull_map.layer_cell_counts[l];
+                    const uint32_t lblocks = static_cast<uint32_t>((lc + threads - 1u) / threads);
+                    pull_multilayer_h_mel_kernel<double><<<lblocks, threads, 0, stream>>>(
+                        ws->d_cell_h_mel_mech,
+                        ws->pull_map.layer_offsets[l], ws->pull_map.layer_entries[l], lc,
+                        static_cast<double *>(ws->d_layer_h_mel_x[l]),
+                        static_cast<double *>(ws->d_layer_h_mel_y[l]),
+                        static_cast<double *>(ws->d_layer_h_mel_z[l]));
+                }
+            }
+        }
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            set_cuda_error(ctx, "elasto_compute_h_mel_and_energies.v22", err);
+            return false;
+        }
+        return true;
+    }
     if (ws->drives.has_cell_stresses &&
         (!elasto_eval_drives_at_time(ctx, time_s, stream) ||
          !elasto_apply_drive_cell_stresses_voigt(ctx, ws->d_cell_drive_stress, stream))) return false;
@@ -2966,10 +3001,16 @@ bool elasto_reconstruct_and_copy_field_f64(
         field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot ||
         field_id == kMechFieldOmegaLatDot || field_id == kMechFieldSigmaEdh ||
         field_id == kMechFieldEField || field_id == kMechFieldDField) comps = 3u;
-    else if (field_id == kMechFieldEps || field_id == kMechFieldSigma) comps = 6u;
+    else if (field_id == kMechFieldEps || field_id == kMechFieldSigma ||
+             field_id == kMechFieldGlStrain || field_id == kMechFieldPk2Stress) comps = 6u;
+    else if (field_id == kMechFieldPk1Stress) comps = 9u;
     if (host_len != static_cast<uint64_t>(comps) * ws->n_cells) {
         ctx.last_error = "mechanical snapshot output buffer size mismatch";
         return false;
+    }
+    if (field_id == kMechFieldGlStrain || field_id == kMechFieldPk2Stress || field_id == kMechFieldPk1Stress ||
+        (ws->v22.has_v22 && (field_id == kMechFieldU || field_id == kMechFieldUDot || field_id == kMechFieldOmegaRot))) {
+        return elasto_v22_reconstruct_and_copy_field_f64(ctx, field_id, host_out, host_len, stream);
     }
 
     if (field_id == kMechFieldPhiE) {
@@ -3145,6 +3186,9 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure_pre, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pre");
         ws->cell_pressure_valid_pre = ws->cell_pressure_valid;
     }
+    if (ok && ws->v22.has_v22) {
+        ok = elasto_v22_snapshot_copy_async(ctx, 0, stream);
+    }
     if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
         ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pre != nullptr) {
         ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs_pre, ws->piezo.d_phi_dofs, ws->piezo.n_dof, stream, "snap.phi_pre");
@@ -3194,6 +3238,9 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pre, ws->n_cells, stream, "rest.p_pre");
         ws->cell_pressure_valid = ws->cell_pressure_valid_pre;
     }
+    if (ok && ws->v22.has_v22) {
+        ok = elasto_v22_snapshot_copy_async(ctx, 1, stream);
+    }
     if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
         ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pre != nullptr) {
         ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs, ws->piezo.d_phi_dofs_pre, ws->piezo.n_dof, stream, "rest.phi_pre");
@@ -3237,6 +3284,9 @@ bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure_pred, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pred");
         ws->cell_pressure_valid_pred = ws->cell_pressure_valid;
     }
+    if (ok && ws->v22.has_v22) {
+        ok = elasto_v22_snapshot_copy_async(ctx, 2, stream);
+    }
     if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
         ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pred != nullptr) {
         ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs_pred, ws->piezo.d_phi_dofs, ws->piezo.n_dof, stream, "snap.phi_pred");
@@ -3279,6 +3329,9 @@ bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream) {
     if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pred != nullptr) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pred, ws->n_cells, stream, "rest.p_pred");
         ws->cell_pressure_valid = ws->cell_pressure_valid_pred;
+    }
+    if (ok && ws->v22.has_v22) {
+        ok = elasto_v22_snapshot_copy_async(ctx, 3, stream);
     }
     if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
         ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pred != nullptr) {
@@ -4499,6 +4552,9 @@ bool elasto_run_gpu_mechanics_probe(
     }
     if (c == "checkpoint_roundtrip") {
         return probe_checkpoint_roundtrip(out_json, err_out);
+    }
+    if (c == "v22_so3_rotation" || c == "v22_uniaxial_telemetry") {
+        return elasto_v22_run_gpu_probe(case_name, out_json, err_out);
     }
     err_out = "unknown GPU mechanics probe case: " + c;
     return false;

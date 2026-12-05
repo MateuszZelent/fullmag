@@ -191,6 +191,7 @@ bool execute_coupled_magnon_polaron_api(
     uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr,
     double *out_susceptibility = nullptr,
     const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr,
     const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr,
     double *out_phi_e_re_im = nullptr,
     uint64_t phi_e_capacity = 0u);

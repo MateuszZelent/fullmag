@@ -73,6 +73,10 @@ struct MechanicalFieldSnapshotBuffers {
     std::vector<double> pressure;        // n_mech_vertices [Pa] (field_kind 9)
     std::vector<double> omega_lat_dot_3; // 3 * n_mech_vertices [rad/s] (field_kind 10)
     std::vector<double> sigma_edh_3;     // 3 * n_mech_vertices [Pa] [yz, xz, xy] (field_kind 11)
+    // v2.2 finite-strain snapshot fields (append-only field_kind 12/13/14):
+    std::vector<double> gl_strain_6;     // 6 * n_mech_vertices [E_xx,E_yy,E_zz,E_yz,E_xz,E_xy] (field_kind 12)
+    std::vector<double> pk2_stress_6;    // 6 * n_mech_vertices [S_xx,S_yy,S_zz,S_yz,S_xz,S_xy] [Pa] (field_kind 13)
+    std::vector<double> pk1_stress_9;    // 9 * n_mech_vertices row-major P_{iJ} [Pa] (field_kind 14)
     // Track B1 piezoelectric snapshot fields (append-only field_kind 15/16/17):
     std::vector<double> phi_e;           // n_mech_vertices [V] (field_kind 15)
     std::vector<double> e_field_3;       // 3 * n_mech_vertices [V/m] (field_kind 16)
@@ -81,6 +85,9 @@ struct MechanicalFieldSnapshotBuffers {
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
     double e_mel_j = 0.0;
+    double interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
 };
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -223,12 +230,26 @@ public:
         bool full_drag_in_lhs_damping,
         std::string &error) const;
 
-    /// Compute elastic energy E_el = 0.5 * U^T K U (or 0.5 * U^T A_uu U + 0.5 * P^T C_pp P for Taylor-Hood)
+    /// Compute elastic energy E_el = 0.5 * U^T K U (or 0.5 * U^T A_uu U + 0.5 * P^T C_pp P for Taylor-Hood,
+    /// or exact Total-Lagrangian int Psi(E) dV0 + E_if when Green-Lagrange is active)
     /// and kinetic energy E_kin = 0.5 * V^T M V.
     double compute_elastic_energy(
         const mfem::Vector &u_mech,
         const mfem::Vector *p_mech = nullptr) const;
+    double compute_interface_energy(const mfem::Vector &u_mech) const;
     double compute_kinetic_energy(const mfem::Vector &v_mech, bool use_lumped_mass = false) const;
+
+    /// Total-Lagrangian Green-Lagrange internal force R_int(u) and optional exact symmetric
+    /// consistent tangent K_T(u) = K_M(u) + K_G(u) (+ K_if if Schoenberg interfaces are present).
+    /// Fails closed immediately if J = det(F) <= 0 at any quadrature point.
+    bool assemble_green_lagrange_internal_force_and_tangent(
+        const mfem::Vector &u_mech,
+        mfem::Vector &out_r_int,
+        std::unique_ptr<mfem::SparseMatrix> *out_k_tangent,
+        double &out_strain_energy_j,
+        double &out_min_jacobian,
+        double &out_max_gl_strain,
+        std::string &error) const;
 
     /// Reconstruct all nodal mechanical fields strictly in submesh vertex ordering
     /// (length = n_mech_vertices * comps, matching mech_vertex_to_parent for airbox export).
@@ -267,8 +288,14 @@ public:
     const mfem::Vector &lumped_mass() const { return lumped_mass_; }
     const mfem::Vector &lumped_damping() const { return lumped_damping_; }
     const mfem::SparseMatrix &stiffness_matrix() const { return *stiff_mat_; }
+    const mfem::SparseMatrix *k_if_matrix() const { return k_if_mat_.get(); }
     const mfem::SparseMatrix &damping_matrix() const { return *damp_mat_; }
     const mfem::SparseMatrix *k_rot_matrix() const { return has_any_rotation_ ? k_rot_mat_.get() : nullptr; }
+    bool has_schoenberg_interfaces() const noexcept {
+        return mesh_space_ != nullptr && !mesh_space_->schoenberg_split_facets.empty();
+    }
+    bool has_any_green_lagrange() const noexcept { return has_any_green_lagrange_; }
+    uint64_t split_interface_dof_count() const noexcept { return split_interface_dof_count_; }
     bool has_any_rotation() const noexcept { return has_any_rotation_; }
     bool has_any_melcher_rotation() const noexcept { return has_any_melcher_rotation_; }
     bool has_any_shape_rotation() const noexcept { return has_any_shape_rotation_; }
@@ -318,6 +345,7 @@ private:
     bool use_mitc6_ans_eas_ = false;
     bool use_b_bar_sri_ = false;
     bool use_taylor_hood_p2_p1_ = false;
+    bool has_any_green_lagrange_ = false;
     bool has_any_rotation_ = false;
     bool has_any_melcher_rotation_ = false;
     bool has_any_shape_rotation_ = false;
@@ -335,10 +363,12 @@ private:
 
     std::unique_ptr<mfem::SparseMatrix> mass_mat_;
     std::unique_ptr<mfem::SparseMatrix> stiff_mat_;
+    std::unique_ptr<mfem::SparseMatrix> k_if_mat_; // Schoenberg cohesive interface stiffness (also added to stiff_mat_)
     std::unique_ptr<mfem::SparseMatrix> damp_mat_;
     std::unique_ptr<mfem::SparseMatrix> k_rot_mat_;
     std::unique_ptr<mfem::SparseMatrix> b_pu_mat_; // N_p x N_u: B_{a,J} = -int q_a div(N_J) dV
     std::unique_ptr<mfem::SparseMatrix> c_pp_mat_; // N_p x N_p: C_pp_{ab} = int (1/lambda_split) q_a q_b dV
+    uint64_t split_interface_dof_count_ = 0ull;
     mfem::Vector lumped_mass_;
     mfem::Vector lumped_damping_;
 };
