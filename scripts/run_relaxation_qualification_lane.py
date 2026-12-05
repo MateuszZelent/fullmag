@@ -753,9 +753,12 @@ def run_one(
     }
     require(not timed_out, f"{algorithm}/{workload}/{mesh}/{repetition}: runtime timed out")
     require(completed is not None and completed.returncode == 0, f"{algorithm}/{workload}/{mesh}/{repetition}: runtime failed; see {log_path}")
-    metadata_path = run_dir / "artifacts" / "metadata.json"
+    artifact_dir = run_dir / "artifacts"
+    if not (artifact_dir / "metadata.json").is_file() and (artifact_dir / "artifacts" / "metadata.json").is_file():
+        artifact_dir = artifact_dir / "artifacts"
+    metadata_path = artifact_dir / "metadata.json"
     metadata = load_json(metadata_path, f"{algorithm}/{workload}/{mesh}/{repetition} metadata")
-    rows = scalar_rows(run_dir / "artifacts")
+    rows = scalar_rows(artifact_dir)
     result = completion_result(
         metadata,
         rows,
@@ -767,7 +770,7 @@ def run_one(
     )
     initial_energy = rows[0].get("E_total")
     require(finite(initial_energy), f"{workload}/{mesh}/{repetition}: initial energy is missing")
-    final_state_path = run_dir / "artifacts" / "m_final.json"
+    final_state_path = artifact_dir / "m_final.json"
     final_state_sha = sha256_state_artifact(final_state_path)
     run_record.update(
         {
@@ -776,8 +779,8 @@ def run_one(
             "metadata_path": relative(output_root, metadata_path),
             "metadata_sha256": sha256_file(metadata_path),
             "log_sha256": sha256_file(log_path),
-            "final_observables_path": relative(output_root, run_dir / "artifacts" / "scalars.csv"),
-            "final_observables_sha256": sha256_file(run_dir / "artifacts" / "scalars.csv"),
+            "final_observables_path": relative(output_root, artifact_dir / "scalars.csv"),
+            "final_observables_sha256": sha256_file(artifact_dir / "scalars.csv"),
             "final_state_path": relative(output_root, final_state_path),
             "final_state_sha256": final_state_sha,
         }
