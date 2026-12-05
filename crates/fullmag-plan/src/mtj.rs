@@ -77,11 +77,30 @@ pub fn has_mtj_m1_2_fdm_transport(problem: &ProblemIR) -> bool {
         || problem.external_circuits.iter().any(|circ| circ.enabled)
 }
 
+/// True when `formulation` is supported on FEM (Formulation 2A or 2B).
+pub(crate) fn is_fem_supported_barrier_formulation(
+    formulation: TunnelBarrierFormulationIR,
+) -> bool {
+    matches!(
+        formulation,
+        TunnelBarrierFormulationIR::BrokenH1Robin
+            | TunnelBarrierFormulationIR::VolumetricEffectiveSigma
+    )
+}
+
 /// True when the problem enables a FEM broken-$H^1$ Robin tunnel barrier.
 pub fn has_fem_mtj_broken_h1_transport(problem: &ProblemIR) -> bool {
     problem.tunnel_barriers.iter().any(|tb| {
         tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
     })
+}
+
+/// True when the problem enables a supported FEM tunnel barrier transport formulation (2A or 2B).
+pub fn has_fem_mtj_tunnel_transport(problem: &ProblemIR) -> bool {
+    problem
+        .tunnel_barriers
+        .iter()
+        .any(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
 }
 
 /// True when the problem declares any MTJ extension, tunnel barrier, circuit, or sweep.
@@ -167,11 +186,131 @@ fn prescribed_fem_vcma_voltage_v(problem: &ProblemIR, ipma_id: &str) -> Option<f
         .filter(|value| value.is_finite())
 }
 
+fn resolve_circuit_solved_antenna_drive<'a>(
+    problem: &'a ProblemIR,
+    circ: &fullmag_ir::ExternalCircuitIR,
+    parsed_fl: Option<&fullmag_ir::mtj::ParsedFieldLineDriveIR>,
+) -> Result<Option<&'a fullmag_ir::SolvedAntennaDriveIR>, String> {
+    if parsed_fl.is_some_and(|fl| fl.analytic_strip.is_some()) {
+        return Ok(None);
+    }
+    let drive = if let Some(drive_id) = parsed_fl.and_then(|fl| fl.drive_id.as_deref()) {
+        let Some(drive) = problem
+            .solved_antenna_drives
+            .iter()
+            .find(|d| d.id == drive_id)
+        else {
+            return Err(format!(
+                "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuit '{}' field_line_drive references missing solved_antenna_drive '{drive_id}'",
+                circ.id
+            ));
+        };
+        Some(drive)
+    } else if circ.topology == ExternalCircuitTopologyIR::SeriesRectenna {
+        let Some(drive) = problem.solved_antenna_drives.first() else {
+            return Err(format!(
+                "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuit '{}' series_rectenna requires a solved_antenna_drive or analytic_strip field_line_drive basis",
+                circ.id
+            ));
+        };
+        Some(drive)
+    } else {
+        None
+    };
+
+    if let Some(drive) = drive {
+        if !problem
+            .antenna_target_projections
+            .iter()
+            .any(|p| p.id == drive.projection_ref)
+        {
+            return Err(format!(
+                "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuit '{}' solved_antenna_drive '{}' references missing projection '{}'",
+                circ.id, drive.id, drive.projection_ref
+            ));
+        }
+    }
+    Ok(drive)
+}
+
+/// Returns `true` when `current_transport_name` is used solely by an antenna field-solve stage
+/// backing a `SolvedAntennaDrive` consumed by an enabled MTJ `ExternalCircuit`, and is not bound
+/// to standalone `OerstedField` or `SpinTorqueModule` physics on the active magnetic mesh.
+pub(crate) fn is_mtj_circuit_antenna_stage_current_transport(
+    problem: &ProblemIR,
+    current_transport_name: &str,
+) -> bool {
+    let used_standalone_oersted = problem.energy_terms.iter().any(|term| {
+        matches!(
+            term,
+            EnergyTermIR::OerstedField { source, .. } if source == current_transport_name
+        )
+    });
+    let used_standalone_stt = problem.spin_torque_modules.iter().any(|module| match module {
+        fullmag_ir::SpinTorqueModuleIR::Slonczewski { current_source, .. }
+        | fullmag_ir::SpinTorqueModuleIR::ZhangLi { current_source, .. }
+        | fullmag_ir::SpinTorqueModuleIR::InterfaceCpp { current_source, .. } => {
+            current_source.as_deref() == Some(current_transport_name)
+        }
+        _ => false,
+    });
+    if used_standalone_oersted || used_standalone_stt {
+        return false;
+    }
+
+    problem.external_circuits.iter().any(|circ| {
+        if !circ.enabled {
+            return false;
+        }
+        let Ok(parsed_fl) = circ.parse_field_line_drive() else {
+            return false;
+        };
+        let Ok(Some(drive)) =
+            resolve_circuit_solved_antenna_drive(problem, circ, parsed_fl.as_ref())
+        else {
+            return false;
+        };
+        problem
+            .antenna_target_projections
+            .iter()
+            .filter(|proj| proj.id == drive.projection_ref)
+            .any(|proj| {
+                problem.antenna_field_solve_stages.iter().any(|stage| {
+                    stage.id == proj.solution.stage_id()
+                        && stage.current_transport_id == current_transport_name
+                })
+            })
+    })
+}
+
+fn resolve_circuit_field_line_external_drive(
+    topology: ExternalCircuitTopologyIR,
+    parsed_fl: Option<&fullmag_ir::mtj::ParsedFieldLineDriveIR>,
+    solved_drive: Option<&fullmag_ir::SolvedAntennaDriveIR>,
+) -> (Option<f64>, Option<TimeEnvelopeIR>) {
+    if topology != ExternalCircuitTopologyIR::TwoTerminalWithFieldLine {
+        return (None, None);
+    }
+    let explicit_current = parsed_fl.and_then(|fl| fl.peak_current_a);
+    let explicit_env = parsed_fl.and_then(|fl| fl.envelope.clone());
+    if explicit_current.is_some() || explicit_env.is_some() {
+        return (explicit_current, explicit_env);
+    }
+    if let Some(drive) = solved_drive {
+        return (
+            Some(drive.peak_current_a),
+            Some(fullmag_ir::mtj::time_dependence_to_envelope(
+                drive.waveform.clone(),
+            )),
+        );
+    }
+    (None, None)
+}
+
 fn build_resolved_external_circuit_and_field_line(
     problem: &ProblemIR,
     circ: &fullmag_ir::ExternalCircuitIR,
     tunnel_barrier_index: u32,
-    reject_solved_antenna_drive: bool,
 ) -> Result<(fullmag_ir::mtj::ResolvedFdmExternalCircuitIR, Option<fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR>), String> {
     let dc_envelope = circ
         .dc_envelope
@@ -192,47 +331,19 @@ fn build_resolved_external_circuit_and_field_line(
         )
     })?;
 
-    let mut field_line_basis = None;
-    if let Some(ref fl) = parsed_fl {
-        if let Some(ref strip) = fl.analytic_strip {
-            field_line_basis = Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::AnalyticStrip(
-                strip.clone(),
-            ));
-        } else if let Some(ref drive_id) = fl.drive_id {
-            if reject_solved_antenna_drive {
-                return Err(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuit '{}' SolvedAntennaDrive '{drive_id}' is unsupported on FEM M2.2d-1 (use analytic_strip)",
-                    circ.id
-                ));
-            }
-            if let Some(drive) = problem
-                .solved_antenna_drives
-                .iter()
-                .find(|d| d.id == *drive_id)
-            {
-                field_line_basis =
-                    Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
-                        drive_id: drive.id.clone(),
-                        projection_ref: drive.projection_ref.clone(),
-                        port_mode_id: drive.port_mode_id.clone(),
-                    });
-            }
-        }
-    } else if circ.topology == ExternalCircuitTopologyIR::SeriesRectenna {
-        if let Some(drive) = problem.solved_antenna_drives.first() {
-            if reject_solved_antenna_drive {
-                return Err(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuit '{}' SeriesRectenna SolvedAntennaDrive '{}' is unsupported on FEM M2.2d-1 (use analytic_strip)",
-                    circ.id, drive.id
-                ));
-            }
-            field_line_basis = Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
-                drive_id: drive.id.clone(),
-                projection_ref: drive.projection_ref.clone(),
-                port_mode_id: drive.port_mode_id.clone(),
-            });
-        }
-    }
+    let solved_drive = resolve_circuit_solved_antenna_drive(problem, circ, parsed_fl.as_ref())?;
+    let field_line_basis = if let Some(strip) = parsed_fl.as_ref().and_then(|fl| fl.analytic_strip.as_ref()) {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::AnalyticStrip(
+            strip.clone(),
+        ))
+    } else {
+        solved_drive.map(|drive| fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id: drive.id.clone(),
+            projection_ref: drive.projection_ref.clone(),
+            port_mode_id: drive.port_mode_id.clone(),
+            projected_per_layer_m_inv: None,
+        })
+    };
 
     let (dc_source_kind, dc_bias_si) = if let Some(v) = circ.dc_bias_voltage {
         (fullmag_ir::mtj::MtjDcSourceKindIR::Voltage, v)
@@ -247,20 +358,12 @@ fn build_resolved_external_circuit_and_field_line(
         (8.0 * circ.z0 * p_inc).sqrt()
     });
     let ideal_bias_tee = circ.bias_tee_c.is_none() && circ.bias_tee_l.is_none();
-    let field_line_ext_current_a = if circ.topology
-        == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
-    {
-        parsed_fl.as_ref().and_then(|fl| fl.peak_current_a)
-    } else {
-        None
-    };
-    let field_line_ext_envelope = if circ.topology
-        == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
-    {
-        parsed_fl.and_then(|fl| fl.envelope)
-    } else {
-        None
-    };
+    let (field_line_ext_current_a, field_line_ext_envelope) =
+        resolve_circuit_field_line_external_drive(
+            circ.topology,
+            parsed_fl.as_ref(),
+            solved_drive,
+        );
 
     Ok((
         fullmag_ir::mtj::ResolvedFdmExternalCircuitIR {
@@ -404,7 +507,7 @@ fn implicit_hysteresis_4t_probe(
     }
 }
 
-fn resolve_v3_object_id<'a>(
+pub(crate) fn resolve_v3_object_id<'a>(
     problem: &ProblemIR,
     cert: &'a MixedLayerTopologyCertificateV3IR,
     target: &str,
@@ -448,12 +551,18 @@ fn is_explicit_interface_marker_selector(selector: &str) -> bool {
             | "right"
             | "front"
             | "back"
+            | "x+"
+            | "x-"
+            | "y+"
+            | "y-"
+            | "z+"
+            | "z-"
             | "axial_cap:top"
             | "axial_cap:bottom"
     )
 }
 
-fn resolve_v3_pair_interface<'a>(
+pub(crate) fn resolve_v3_pair_interface<'a>(
     cert: &'a MixedLayerTopologyCertificateV3IR,
     src_obj: &str,
     dst_obj: &str,
@@ -543,7 +652,7 @@ fn selector_target_object(selector: &SurfaceSelectorIR) -> Vec<&str> {
     }
 }
 
-fn normalize_tunnel_conductances(tb: &TunnelBarrierInterfaceIR) -> Option<(f64, f64)> {
+pub(crate) fn normalize_tunnel_conductances(tb: &TunnelBarrierInterfaceIR) -> Option<(f64, f64)> {
     if let (Some(ra_p), Some(tmr_0)) = (tb.ra_p, tb.tmr_0) {
         if ra_p.is_finite() && ra_p > 0.0 && tmr_0.is_finite() && tmr_0 >= 0.0 {
             let g_p = 1.0 / ra_p;
@@ -623,12 +732,10 @@ pub fn validate_mtj_problem_legality(
     let is_fem_m2_1_fp64 = resolved_backend == BackendTarget::Fem
         && problem.backend_policy.execution_precision == ExecutionPrecision::Double
         && cert_v3.is_some();
-    let enabled_fem_broken_h1_count = problem
+    let enabled_fem_tunnel_barrier_count = problem
         .tunnel_barriers
         .iter()
-        .filter(|tb| {
-            tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-        })
+        .filter(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
         .count();
 
     let enabled_barrier_ids: BTreeMap<&str, &TunnelBarrierInterfaceIR> = problem
@@ -677,28 +784,53 @@ pub fn validate_mtj_problem_legality(
         }
         if tb.enabled {
             if resolved_backend == BackendTarget::Fem
-                && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
+                && is_fem_supported_barrier_formulation(tb.barrier_formulation)
             {
-                let has_coupled_pair = cert_v3.is_some_and(|c| {
-                    c.interface_markers.iter().any(|m| {
-                        matches!(
-                            m.pairing_kind.as_str(),
-                            "split_coincident_pair" | "matched_facet_pair"
-                        )
-                    })
-                });
-                if enabled_fem_broken_h1_count > 1
+                let has_valid_pair = match tb.barrier_formulation {
+                    TunnelBarrierFormulationIR::BrokenH1Robin => cert_v3.is_some_and(|c| {
+                        c.interface_markers.iter().any(|m| {
+                            matches!(
+                                m.pairing_kind.as_str(),
+                                "split_coincident_pair" | "matched_facet_pair"
+                            )
+                        })
+                    }),
+                    TunnelBarrierFormulationIR::VolumetricEffectiveSigma => {
+                        cert_v3.is_some_and(|c| {
+                            c.interface_markers
+                                .iter()
+                                .any(|m| m.pairing_kind == "matched_facet_pair")
+                                && tb.barrier_thickness_m.is_some_and(|t_tb| {
+                                    t_tb.is_finite()
+                                        && t_tb > 0.0
+                                        && c.spacer_regions.iter().any(|sp| {
+                                            sp.spacer_kind == "tunnel_barrier"
+                                                && (sp.thickness_m - t_tb).abs()
+                                                    <= 1.0e-6 * t_tb.max(1.0e-12)
+                                        })
+                                })
+                        })
+                    }
+                };
+                if enabled_fem_tunnel_barrier_count > 1
                     || !is_fem_m2_1_fp64
                     || !is_fem_m22_coupled_study(&problem.study)
-                    || !has_coupled_pair
+                    || !has_valid_pair
                 {
-                    errors.push(format!(
-                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
-                        tb.id
-                    ));
+                    let msg = match tb.barrier_formulation {
+                        TunnelBarrierFormulationIR::BrokenH1Robin => format!(
+                            "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
+                            tb.id
+                        ),
+                        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: tunnel_barriers[{idx}] ('{}') volumetric_effective_sigma coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single matched_facet_pair tunnel_barrier spacer matching barrier_thickness_m in the v3 certificate",
+                            tb.id
+                        ),
+                    };
+                    errors.push(msg);
                     if forced_gpu {
                         errors.push(format!(
-                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM broken_h1_robin without an eligible FP64 coupled FEM plan",
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM tunnel barrier without an eligible FP64 coupled FEM plan",
                         ));
                     }
                 } else {
@@ -899,13 +1031,15 @@ pub fn validate_mtj_problem_legality(
         matches!(
             module,
             CurrentModuleIR::CurrentTransport {
+                name,
                 definition: Some(def),
                 ..
-            } if def.boundaries.iter().any(|boundary| matches!(
-                boundary,
-                ChargeBoundaryIR::VoltageElectrode { .. }
-                    | ChargeBoundaryIR::NormalCurrentElectrode { .. }
-            ))
+            } if !is_mtj_circuit_antenna_stage_current_transport(problem, name)
+                && def.boundaries.iter().any(|boundary| matches!(
+                    boundary,
+                    ChargeBoundaryIR::VoltageElectrode { .. }
+                        | ChargeBoundaryIR::NormalCurrentElectrode { .. }
+                ))
         )
     });
 
@@ -945,40 +1079,14 @@ pub fn validate_mtj_problem_legality(
         }
 
         if circ.topology == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine {
-            if let Some(ref fl) = parsed_fl {
-                if let Some(ref drive_id) = fl.drive_id {
-                    if !problem
-                        .solved_antenna_drives
-                        .iter()
-                        .any(|d| d.id == *drive_id)
-                    {
-                        errors.push(format!(
-                            "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuits[{idx}] ('{}') field_line_drive references missing solved_antenna_drive '{drive_id}'",
-                            circ.id
-                        ));
-                    }
-                }
+            if let Err(err) = resolve_circuit_solved_antenna_drive(problem, circ, parsed_fl.as_ref()) {
+                errors.push(err);
             }
         }
 
         if circ.topology == ExternalCircuitTopologyIR::SeriesRectenna {
-            let has_basis = match parsed_fl.as_ref() {
-                Some(fl) if fl.analytic_strip.is_some() => true,
-                Some(fl) if fl.drive_id.is_some() => {
-                    let target = fl.drive_id.as_deref().unwrap_or("");
-                    problem
-                        .solved_antenna_drives
-                        .iter()
-                        .any(|d| d.id == target)
-                }
-                None => !problem.solved_antenna_drives.is_empty(),
-                _ => false,
-            };
-            if !has_basis {
-                errors.push(format!(
-                    "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: external_circuits[{idx}] ('{}') series_rectenna requires a solved_antenna_drive or analytic_strip field_line_drive basis",
-                    circ.id
-                ));
+            if let Err(err) = resolve_circuit_solved_antenna_drive(problem, circ, parsed_fl.as_ref()) {
+                errors.push(err);
             }
             if parsed_fl
                 .as_ref()
@@ -1019,13 +1127,11 @@ pub fn validate_mtj_problem_legality(
             }
             if resolved_backend == BackendTarget::Fem {
                 let is_fem_fp64_coupled = is_fem_m2_1_fp64
-                    && enabled_fem_broken_h1_count == 1
+                    && enabled_fem_tunnel_barrier_count == 1
                     && is_fem_m22_coupled_study(&problem.study);
-                let has_broken_h1_target = enabled_barrier_ids
+                let has_supported_target = enabled_barrier_ids
                     .get(circ.tunnel_barrier_id.as_str())
-                    .is_some_and(|tb| {
-                        tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-                    });
+                    .is_some_and(|tb| is_fem_supported_barrier_formulation(tb.barrier_formulation));
                 if problem
                     .problem_meta
                     .runtime_metadata
@@ -1036,25 +1142,9 @@ pub fn validate_mtj_problem_legality(
                         circ.id
                     ));
                 }
-                let uses_solved_antenna = parsed_fl.as_ref().is_some_and(|fl| {
-                    fl.drive_id.is_some() && fl.analytic_strip.is_none()
-                }) || (circ.topology == ExternalCircuitTopologyIR::SeriesRectenna
-                    && parsed_fl.as_ref().is_none_or(|fl| fl.analytic_strip.is_none())
-                    && !problem.solved_antenna_drives.is_empty());
-                if uses_solved_antenna {
+                if !is_fem_fp64_coupled || !has_supported_target {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') SolvedAntennaDrive field_line_drive is unsupported on FEM (use analytic_strip)",
-                        circ.id
-                    ));
-                    if forced_gpu {
-                        errors.push(format!(
-                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM ExternalCircuit SolvedAntennaDrive without GPU lane support",
-                        ));
-                    }
-                }
-                if !is_fem_fp64_coupled || !has_broken_h1_target {
-                    errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin barrier",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin or volumetric_effective_sigma barrier",
                         circ.id
                     ));
                     if forced_gpu {
@@ -1438,13 +1528,12 @@ pub fn validate_mtj_problem_legality(
                     && is_fem_m22_coupled_study(&problem.study)
                     && !has_prescribed_voltage
                     && has_coupled_pair
-                    && bound_tb.is_some_and(|tb| {
-                        tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-                    })
+                    && bound_tb
+                        .is_some_and(|tb| is_fem_supported_barrier_formulation(tb.barrier_formulation))
                     && target_matches_barrier;
                 if !m21_static_vcma_ok && !m22c_dynamic_vcma_ok {
                     errors.push(format!(
-                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or FEM FP64 dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split/matched interface",
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or FEM FP64 dynamic VCMA bound to a broken_h1_robin or volumetric_effective_sigma tunnel_barrier_id on the split/matched interface",
                         ipma.id
                     ));
                 }
@@ -2014,7 +2103,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
         .filter(|tb| tb.enabled)
         .collect();
 
-    if !enabled_barriers.is_empty() {
+    if !enabled_barriers.is_empty() && !crate::spin_transport::is_fdm_multilayer_tier2_request(problem) {
         // Order conducting layers bottom-to-top in Z so adjacent layers in the
         // variable-dz FVM stack connect cleanly across metallic or tunnel faces.
         let mut sorted_mag_indices: Vec<usize> = (0..layers.len()).collect();
@@ -2285,33 +2374,25 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 None => None,
             };
             let parsed_fl = circ.parse_field_line_drive().ok().flatten();
-            if let Some(ref fl) = parsed_fl {
-                if let Some(ref strip) = fl.analytic_strip {
-                    field_line_basis = Some(ResolvedFdmMtjFieldLineBasisIR::AnalyticStrip(
-                        strip.clone(),
-                    ));
-                } else if let Some(ref drive_id) = fl.drive_id {
-                    if let Some(drive) = problem
-                        .solved_antenna_drives
-                        .iter()
-                        .find(|d| d.id == *drive_id)
-                    {
-                        field_line_basis =
-                            Some(ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
-                                drive_id: drive.id.clone(),
-                                projection_ref: drive.projection_ref.clone(),
-                                port_mode_id: drive.port_mode_id.clone(),
-                            });
+            let solved_drive =
+                match resolve_circuit_solved_antenna_drive(problem, circ, parsed_fl.as_ref()) {
+                    Ok(drive) => drive,
+                    Err(err) => {
+                        errors.push(err);
+                        None
                     }
-                }
-            } else if circ.topology == ExternalCircuitTopologyIR::SeriesRectenna {
-                if let Some(drive) = problem.solved_antenna_drives.first() {
-                    field_line_basis = Some(ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
-                        drive_id: drive.id.clone(),
-                        projection_ref: drive.projection_ref.clone(),
-                        port_mode_id: drive.port_mode_id.clone(),
-                    });
-                }
+                };
+            if let Some(strip) = parsed_fl.as_ref().and_then(|fl| fl.analytic_strip.as_ref()) {
+                field_line_basis = Some(ResolvedFdmMtjFieldLineBasisIR::AnalyticStrip(
+                    strip.clone(),
+                ));
+            } else if let Some(drive) = solved_drive {
+                field_line_basis = Some(ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+                    drive_id: drive.id.clone(),
+                    projection_ref: drive.projection_ref.clone(),
+                    port_mode_id: drive.port_mode_id.clone(),
+                    projected_per_layer_m_inv: None,
+                });
             }
 
             let (dc_source_kind, dc_bias_si) = if let Some(v) = circ.dc_bias_voltage {
@@ -2327,20 +2408,12 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 (8.0 * circ.z0 * p_inc).sqrt()
             });
             let ideal_bias_tee = circ.bias_tee_c.is_none() && circ.bias_tee_l.is_none();
-            let field_line_ext_current_a = if circ.topology
-                == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
-            {
-                parsed_fl.as_ref().and_then(|fl| fl.peak_current_a)
-            } else {
-                None
-            };
-            let field_line_ext_envelope = if circ.topology
-                == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine
-            {
-                parsed_fl.as_ref().and_then(|fl| fl.envelope.clone())
-            } else {
-                None
-            };
+            let (field_line_ext_current_a, field_line_ext_envelope) =
+                resolve_circuit_field_line_external_drive(
+                    circ.topology,
+                    parsed_fl.as_ref(),
+                    solved_drive,
+                );
 
             resolved_circuit = Some(ResolvedFdmExternalCircuitIR {
                 id: circ.id.clone(),
@@ -2516,6 +2589,7 @@ fn resolve_layer_conductivity_spm(problem: &ProblemIR, object_id: &str, magnet_n
     let mut fallback_scalar: Option<f64> = None;
     for module in &problem.current_modules {
         let CurrentModuleIR::CurrentTransport {
+            name,
             conductivity_s_per_m,
             definition,
             ..
@@ -2523,6 +2597,9 @@ fn resolve_layer_conductivity_spm(problem: &ProblemIR, object_id: &str, magnet_n
         else {
             continue;
         };
+        if is_mtj_circuit_antenna_stage_current_transport(problem, name) {
+            continue;
+        }
         if let Some(def) = definition.as_ref() {
             for assignment in &def.materials {
                 if (assignment.region.object_id == object_id
@@ -3011,15 +3088,30 @@ fn build_fem_mtj_dg0_material_fields(
     let mut ms_field = vec![0.0_f64; element_count];
     let mut a_field = vec![0.0_f64; element_count];
     if let Some(c) = cert {
+        let has_tier2_spin_transport = problem.spin_transport_modules.iter().any(|module| {
+            module.solver.operator_version
+                == crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+        });
         let mut mat_by_marker = BTreeMap::<u32, &MaterialIR>::new();
         for region in &c.magnetic_regions {
-            let mat = lookup_material(&region.object_id).ok_or_else(|| {
-                format!(
-                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: cannot resolve material for v3 region '{}'",
-                    region.object_id
-                )
-            })?;
-            mat_by_marker.insert(region.body_marker, mat);
+            if let Some(mat) = lookup_material(&region.object_id) {
+                mat_by_marker.insert(region.body_marker, mat);
+                continue;
+            }
+            let is_tier2_nm = has_tier2_spin_transport
+                && c.body_material_fields
+                    .iter()
+                    .find(|field| field.object_id == region.object_id)
+                    .and_then(|field| field.values.get("Ms"))
+                    .and_then(|value| value.as_f64())
+                    == Some(0.0);
+            if is_tier2_nm {
+                continue;
+            }
+            return Err(format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: cannot resolve material for v3 region '{}'",
+                region.object_id
+            ));
         }
         for (ordinal, &marker) in mesh.element_markers.iter().enumerate() {
             if let Some(mat) = mat_by_marker.get(&marker) {
@@ -3315,7 +3407,7 @@ pub fn resolve_fem_mtj_tunnel_transport(
     let active: Vec<&TunnelBarrierInterfaceIR> = problem
         .tunnel_barriers
         .iter()
-        .filter(|tb| tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin)
+        .filter(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
         .collect();
     if active.is_empty() {
         return Ok(None);
@@ -3323,7 +3415,7 @@ pub fn resolve_fem_mtj_tunnel_transport(
     if active.len() > 1 {
         return Err(PlanError {
             reasons: vec![format!(
-                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: Milestone 2.2a FEM broken_h1_robin oracle supports a single active tunnel barrier, found {}",
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: FEM tunnel transport supports a single active tunnel barrier, found {}",
                 active.len()
             )],
         });
@@ -3378,14 +3470,28 @@ pub fn resolve_fem_mtj_tunnel_transport(
         resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
             .map_err(|err| PlanError { reasons: vec![err] })?;
 
-    if !matches!(
-        marker.pairing_kind.as_str(),
-        "split_coincident_pair" | "matched_facet_pair"
-    ) {
+    let valid_pairing_kind = match tb.barrier_formulation {
+        TunnelBarrierFormulationIR::BrokenH1Robin => matches!(
+            marker.pairing_kind.as_str(),
+            "split_coincident_pair" | "matched_facet_pair"
+        ),
+        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => {
+            marker.pairing_kind == "matched_facet_pair"
+        }
+    };
+    if !valid_pairing_kind {
         return Err(PlanError {
             reasons: vec![format!(
-                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' (requires split_coincident_pair or matched_facet_pair for broken-H1 Robin FEM)",
-                tb.id, marker.marker_name, marker.pairing_kind
+                "{}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' which is invalid for {:?}",
+                if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+                    ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED
+                } else {
+                    ERR_MTJ_BROKEN_H1_UNIMPLEMENTED
+                },
+                tb.id,
+                marker.marker_name,
+                marker.pairing_kind,
+                tb.barrier_formulation
             )],
         });
     }
@@ -3575,6 +3681,184 @@ pub fn resolve_fem_mtj_tunnel_transport(
         }
     }
 
+    let (
+        barrier_spacer_id,
+        barrier_thickness_m,
+        barrier_element_indices,
+        barrier_element_facet_indices,
+    ) = if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+        let Some(tb_thickness) = tb.barrier_thickness_m.filter(|t| t.is_finite() && *t > 0.0) else {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_VOLUMETRIC_SIGMA_MISSING_THICKNESS}: tunnel barrier '{}' requires positive finite barrier_thickness_m for volumetric_effective_sigma",
+                    tb.id
+                )],
+            });
+        };
+        let matching_spacers: Vec<&fullmag_ir::SpacerRegionV3IR> = cert
+            .spacer_regions
+            .iter()
+            .filter(|sp| {
+                sp.spacer_kind == "tunnel_barrier"
+                    && sp.interface_marker_name == marker.marker_name
+                    && ((sp.lower_object_id == minus_obj && sp.upper_object_id == plus_obj)
+                        || (sp.lower_object_id == plus_obj && sp.upper_object_id == minus_obj))
+            })
+            .collect();
+        if matching_spacers.len() != 1 {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' requires exactly one tunnel_barrier SpacerRegionV3IR on '{}' (found {})",
+                    tb.id,
+                    marker.marker_name,
+                    matching_spacers.len()
+                )],
+            });
+        }
+        let spacer = matching_spacers[0];
+        if (spacer.thickness_m - tb_thickness).abs() > 1.0e-6 * tb_thickness.max(1.0e-12) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' barrier_thickness_m={tb_thickness:.6e} disagrees with spacer '{}' thickness_m={:.6e}",
+                    tb.id, spacer.spacer_id, spacer.thickness_m
+                )],
+            });
+        }
+
+        let mut facet_by_tri: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+        let mut facet_centroids_xy: Vec<([f64; 2], f64)> = Vec::with_capacity(minus_facet_nodes.len());
+        for (f_idx, (&tri_m, &tri_p)) in minus_facet_nodes
+            .iter()
+            .zip(plus_facet_nodes.iter())
+            .enumerate()
+        {
+            let f_u32 = f_idx as u32;
+            let mut sm = tri_m;
+            sm.sort_unstable();
+            facet_by_tri.insert(sm, f_u32);
+            let mut sp = tri_p;
+            sp.sort_unstable();
+            facet_by_tri.insert(sp, f_u32);
+
+            let mut cx = 0.0_f64;
+            let mut cy = 0.0_f64;
+            for &nid in &tri_m {
+                let pt = mesh.nodes[nid as usize];
+                cx += pt[0];
+                cy += pt[1];
+            }
+            let scale = facet_areas_m2[f_idx].max(1.0e-30).sqrt();
+            facet_centroids_xy.push(([cx / 3.0, cy / 3.0], scale));
+        }
+
+        let z_tol = 1.0e-6 * tb_thickness.max(1.0e-12);
+        let z_lo = spacer.z_bounds_m[0].min(spacer.z_bounds_m[1]) - z_tol;
+        let z_hi = spacer.z_bounds_m[0].max(spacer.z_bounds_m[1]) + z_tol;
+        let mut elem_indices = Vec::new();
+        let mut elem_facets = Vec::new();
+        let mut covered_facets = BTreeSet::new();
+
+        for (ord, &marker_val) in mesh.element_markers.iter().enumerate() {
+            if marker_val != 0 {
+                continue;
+            }
+            if mesh.cells.types.get(ord).copied() != Some(fullmag_ir::FemCellTypeIR::Prism6) {
+                continue;
+            }
+            let Some(cell_nodes) = mesh.cells.item_nodes(ord) else {
+                continue;
+            };
+            if cell_nodes.len() != 6 {
+                continue;
+            }
+            let in_z_band = cell_nodes.iter().all(|&nid| {
+                let z = mesh.nodes[nid as usize][2];
+                z >= z_lo && z <= z_hi
+            });
+            if !in_z_band {
+                continue;
+            }
+            if element_conductivity_spm[ord] != 0.0 {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: barrier prism element {ord} unexpectedly carries nonzero bulk electrode conductivity"
+                    )],
+                });
+            }
+
+            let mut sorted_by_z: Vec<(f64, u32)> = cell_nodes
+                .iter()
+                .map(|&nid| (mesh.nodes[nid as usize][2], nid))
+                .collect();
+            sorted_by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut bot_tri = [sorted_by_z[0].1, sorted_by_z[1].1, sorted_by_z[2].1];
+            let mut top_tri = [sorted_by_z[3].1, sorted_by_z[4].1, sorted_by_z[5].1];
+            bot_tri.sort_unstable();
+            top_tri.sort_unstable();
+
+            let matched_facet = facet_by_tri
+                .get(&bot_tri)
+                .copied()
+                .or_else(|| facet_by_tri.get(&top_tri).copied())
+                .or_else(|| {
+                    let mut cx = 0.0_f64;
+                    let mut cy = 0.0_f64;
+                    for &nid in cell_nodes {
+                        let pt = mesh.nodes[nid as usize];
+                        cx += pt[0];
+                        cy += pt[1];
+                    }
+                    let cxy = [cx / 6.0, cy / 6.0];
+                    facet_centroids_xy
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(f_idx, &(f_xy, scale))| {
+                            let dx = cxy[0] - f_xy[0];
+                            let dy = cxy[1] - f_xy[1];
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            (dist <= 1.0e-5 * scale).then_some((f_idx as u32, dist))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(f_u32, _)| f_u32)
+                });
+            let Some(facet_idx) = matched_facet else {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: barrier prism element {ord} in spacer '{}' could not be mapped to a matched facet pair",
+                        spacer.spacer_id
+                    )],
+                });
+            };
+            covered_facets.insert(facet_idx);
+            elem_indices.push(ord as u32);
+            elem_facets.push(facet_idx);
+        }
+
+        if elem_indices.is_empty()
+            || elem_indices.len() != spacer.prism_element_count as usize
+            || covered_facets.len() != minus_facet_nodes.len()
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' mapped {} Prism6 elements across {}/{} facets (spacer expects {})",
+                    tb.id,
+                    elem_indices.len(),
+                    covered_facets.len(),
+                    minus_facet_nodes.len(),
+                    spacer.prism_element_count
+                )],
+            });
+        }
+        (
+            Some(spacer.spacer_id.clone()),
+            Some(tb_thickness),
+            elem_indices,
+            elem_facets,
+        )
+    } else {
+        (None, None, Vec::new(), Vec::new())
+    };
+
     let resolved_barrier = ResolvedFemTunnelBarrierIR {
         id: tb.id.clone(),
         marker_name: marker.marker_name.clone(),
@@ -3603,6 +3887,10 @@ pub fn resolve_fem_mtj_tunnel_transport(
         refresh_mode: tb.refresh_mode,
         refresh_epsilon_m: tb.refresh_epsilon_m,
         barrier_formulation: tb.barrier_formulation,
+        barrier_spacer_id,
+        barrier_thickness_m,
+        barrier_element_indices,
+        barrier_element_facet_indices,
         reaction_on_reference: tb.reaction_on_reference,
         interface_topology_digest: marker.interface_topology_digest.clone(),
     };
@@ -3629,7 +3917,7 @@ pub fn resolve_fem_mtj_tunnel_transport(
         _ => None,
     };
     let (external_circuit, field_line_basis) = if let Some(circ) = active_circuits.first() {
-        let (rc, fl) = build_resolved_external_circuit_and_field_line(problem, circ, 0, true)
+        let (rc, fl) = build_resolved_external_circuit_and_field_line(problem, circ, 0)
             .map_err(|reason| PlanError {
                 reasons: vec![reason],
             })?;
@@ -3692,17 +3980,32 @@ pub fn resolve_fem_mtj_tunnel_transport(
     };
 
     let requests_gpu = util::runtime_requests_cuda(problem);
-    let operator_version = "fem_charge_tunnel_broken_h1_robin.v1".to_string();
-    let engine = if requests_gpu {
-        "fem_charge_tunnel_robin_cudss_cuda_v1".to_string()
-    } else {
-        "fem_charge_tunnel_robin_hypre_cpu_v1".to_string()
+    let (operator_version, engine) = match tb.barrier_formulation {
+        TunnelBarrierFormulationIR::BrokenH1Robin => (
+            "fem_charge_tunnel_broken_h1_robin.v1".to_string(),
+            if requests_gpu {
+                "fem_charge_tunnel_robin_cudss_cuda_v1".to_string()
+            } else {
+                "fem_charge_tunnel_robin_hypre_cpu_v1".to_string()
+            },
+        ),
+        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => (
+            "fem_charge_tunnel_volumetric_sigma.v1".to_string(),
+            if requests_gpu {
+                "fem_charge_tunnel_volumetric_cudss_cuda_v1".to_string()
+            } else {
+                "fem_charge_tunnel_volumetric_cpu_v1".to_string()
+            },
+        ),
     };
     let mut provenance_identifiers = vec![
         format!("operator:{operator_version}"),
         format!("engine:{engine}"),
         "formula:tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
     ];
+    if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+        provenance_identifiers.push("formula:mtj_tier2_fiorentini_volumetric_sigma.v1".to_string());
+    }
     if enable_interface_stt {
         provenance_identifiers.push("realization:slonczewski_interface_flux.v1".to_string());
     }
@@ -6148,22 +6451,234 @@ mod tests {
             err_gpu_fp32.reasons
         );
 
-        // 5. Rejects SolvedAntennaDrive field_line_drive on FEM (CPU and GPU).
-        let mut ant = circuit_base_problem();
-        let mut c_ant = base_circuit(ExternalCircuitTopologyIR::TwoTerminalWithFieldLine);
-        c_ant.r_series = 5.0;
-        c_ant.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
-        ant.external_circuits.push(c_ant);
-        let err_ant = plan(&ant).expect_err("SolvedAntennaDrive on FEM must fail closed");
+        // 5. Admits SolvedAntennaDrive field_line_drive on FEM (CPU & GPU) and fails closed on missing drive or projection.
+        let mut ant_missing = circuit_base_problem();
+        let mut c_ant_missing = base_circuit(ExternalCircuitTopologyIR::TwoTerminalWithFieldLine);
+        c_ant_missing.r_series = 5.0;
+        c_ant_missing.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
+        ant_missing.external_circuits.push(c_ant_missing);
+        let err_ant_missing = plan(&ant_missing)
+            .expect_err("SolvedAntennaDrive referencing missing drive_id on FEM must fail closed");
         assert!(
-            err_ant
+            err_ant_missing
                 .reasons
                 .iter()
-                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)
-                    && r.contains("SolvedAntennaDrive")),
-            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE} SolvedAntennaDrive, got {:?}",
-            err_ant.reasons
+                .any(|r| r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)
+                    && r.contains("missing solved_antenna_drive 'ant1'")),
+            "expected {ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH} missing drive, got {:?}",
+            err_ant_missing.reasons
         );
+
+        let solved_drive_fixture = fullmag_ir::SolvedAntennaDriveIR {
+            id: "ant1".to_string(),
+            name: "Field line antenna".to_string(),
+            projection_ref: "proj_fl".to_string(),
+            port_mode_id: "port_1".to_string(),
+            peak_current_a: 2.0e-3,
+            waveform: fullmag_ir::TimeDependenceIR::Constant,
+            bandwidth_declaration: None,
+            time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+            activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+        };
+        let proj_fixture = fullmag_ir::AntennaTargetProjectionRefIR {
+            id: "proj_fl".to_string(),
+            solution: fullmag_ir::AntennaSolutionRefIR::StageOutput(
+                fullmag_ir::AntennaStageOutputRefIR::StageOutput {
+                    stage_id: "stage_fl".to_string(),
+                    output_id: "H_ant_basis".to_string(),
+                },
+            ),
+            target: fullmag_ir::FieldTargetIR::Global {},
+            output_id: "h_fl".to_string(),
+        };
+
+        let attach_antenna_stage_context = |ir: &mut ProblemIR| {
+            for (name, z) in [("fl_strip", 210.0e-9), ("fl_ret", 240.0e-9)] {
+                ir.geometry.entries.push(GeometryEntryIR::Translate {
+                    name: name.to_string(),
+                    base: Box::new(GeometryEntryIR::Box {
+                        name: format!("{name}_box"),
+                        size: [200.0e-9, 200.0e-9, 20.0e-9],
+                    }),
+                    by: [0.0, 0.0, z],
+                });
+            }
+            let mut strip_def: fullmag_ir::ChargeTransportDefinitionIR = serde_json::from_value(
+                serde_json::json!({
+                    "domain": [{"object_id": "fl_strip"}, {"object_id": "fl_ret"}],
+                    "materials": [],
+                    "boundaries": [
+                        {
+                            "id": "fl_in",
+                            "kind": "voltage_electrode",
+                            "potential_V": 1.0,
+                            "surfaces": [{"object_id": "fl_strip", "surface_id": "x_min", "orientation": [-1.0, 0.0, 0.0]}]
+                        },
+                        {
+                            "id": "fl_out",
+                            "kind": "voltage_electrode",
+                            "potential_V": 0.0,
+                            "surfaces": [{"object_id": "fl_strip", "surface_id": "x_max", "orientation": [1.0, 0.0, 0.0]}]
+                        },
+                        {
+                            "id": "ret_in",
+                            "kind": "voltage_electrode",
+                            "potential_V": 0.0,
+                            "surfaces": [{"object_id": "fl_ret", "surface_id": "x_min", "orientation": [-1.0, 0.0, 0.0]}]
+                        },
+                        {
+                            "id": "ret_out",
+                            "kind": "voltage_electrode",
+                            "potential_V": 1.0,
+                            "surfaces": [{"object_id": "fl_ret", "surface_id": "x_max", "orientation": [1.0, 0.0, 0.0]}]
+                        }
+                    ],
+                    "gauge": "dirichlet_reference",
+                    "solver": {
+                        "engine": "cg",
+                        "linear": {
+                            "relative_tolerance": 1.0e-10,
+                            "absolute_tolerance": 0.0,
+                            "max_iterations": 100
+                        },
+                        "operator_version": "fem_charge_conforming_h1_p1.transparent.v1",
+                        "physical_residual_version": "charge_balance_integrated_l2.v1"
+                    }
+                }),
+            )
+            .expect("valid strip ChargeTransportDefinitionIR");
+            strip_def.materials = strip_def
+                .domain
+                .iter()
+                .map(|r| fullmag_ir::ChargeTransportMaterialAssignmentIR {
+                    region: r.clone(),
+                    material: fullmag_ir::ChargeTransportMaterialIR {
+                        sigma_spm: 1.0e7,
+                        sigma_parallel_spm: None,
+                        sigma_perpendicular_spm: None,
+                        sigma_ahe_spm: None,
+                    },
+                })
+                .collect();
+            ir.current_modules.push(CurrentModuleIR::CurrentTransport {
+                name: "fl_strip_charge".to_string(),
+                model: CurrentTransportModelIR::OhmicPoisson,
+                current_density: None,
+                solve_region: None,
+                conductivity_s_per_m: None,
+                coupling: TransportCouplingIR::OneWay,
+                time_envelope: None,
+                definition: Some(strip_def),
+            });
+            ir.antenna_port_modes.push(fullmag_ir::AntennaPortModeIR {
+                schema_version: fullmag_ir::ANTENNA_PORT_MODE_SCHEMA_VERSION_V2.to_string(),
+                id: "port_1".to_string(),
+                source_object_id: "fl_strip".to_string(),
+                current_transport_id: "fl_strip_charge".to_string(),
+                branches: vec![
+                    fullmag_ir::AntennaPortBranchV2IR {
+                        id: "main".to_string(),
+                        inlet_terminal_ref: "fl_in".to_string(),
+                        outlet_terminal_ref: "fl_out".to_string(),
+                        signed_weight: 1.0,
+                    },
+                    fullmag_ir::AntennaPortBranchV2IR {
+                        id: "ret".to_string(),
+                        inlet_terminal_ref: "ret_in".to_string(),
+                        outlet_terminal_ref: "ret_out".to_string(),
+                        signed_weight: -1.0,
+                    },
+                ],
+                normalization: None,
+                normalization_current_a: fullmag_ir::ANTENNA_NORMALIZATION_CURRENT_A,
+            });
+            ir.antenna_field_solve_stages
+                .push(fullmag_ir::AntennaFieldSolveStageIR {
+                    id: "stage_fl".to_string(),
+                    source_object_id: "fl_strip".to_string(),
+                    current_transport_id: "fl_strip_charge".to_string(),
+                    port_mode_ids: vec!["port_1".to_string()],
+                    conservative_current_view_ref: Some("fl_strip_charge:rt0".to_string()),
+                    retained_current_source: None,
+                    retained_source_preparation: None,
+                    model: fullmag_ir::AntennaFieldModelIR::QuasistaticConductionBiotSavart3d,
+                    oersted_realization:
+                        fullmag_ir::AntennaOerstedRealizationIR::DirectTetraQuadrature,
+                    surface_field_policy: None,
+                    conductor_mesh_policy: "full_3d".to_string(),
+                    field_sampling_domain: fullmag_ir::FieldTargetIR::Global {},
+                    target_refs: vec![fullmag_ir::FieldTargetIR::Global {}],
+                    solver_policy: "direct".to_string(),
+                    outputs: vec![fullmag_ir::AntennaNamedOutputIR {
+                        id: "H_ant_basis".to_string(),
+                        quantity: "H_ant_basis".to_string(),
+                    }],
+                });
+        };
+
+        let mut ant_no_proj = circuit_base_problem();
+        attach_antenna_stage_context(&mut ant_no_proj);
+        ant_no_proj.solved_antenna_drives.push(solved_drive_fixture.clone());
+        let mut c_no_proj = base_circuit(ExternalCircuitTopologyIR::SeriesRectenna);
+        c_no_proj.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
+        ant_no_proj.external_circuits.push(c_no_proj);
+        let err_no_proj = plan(&ant_no_proj)
+            .expect_err("SolvedAntennaDrive missing projection_ref must fail closed");
+        assert!(
+            err_no_proj.reasons.iter().any(|r| {
+                r.contains("invalid projection")
+                    || (r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)
+                        && r.contains("missing projection 'proj_fl'"))
+            }),
+            "expected invalid/missing projection rejection, got {:?}",
+            err_no_proj.reasons
+        );
+
+        for use_gpu in [false, true] {
+            for topo in [
+                ExternalCircuitTopologyIR::TwoTerminalWithFieldLine,
+                ExternalCircuitTopologyIR::SeriesRectenna,
+            ] {
+                let mut ant_ok = circuit_base_problem();
+                attach_antenna_stage_context(&mut ant_ok);
+                ant_ok.solved_antenna_drives.push(solved_drive_fixture.clone());
+                ant_ok.antenna_target_projections.push(proj_fixture.clone());
+                let mut c_ok = base_circuit(topo);
+                c_ok.field_line_drive = Some(serde_json::json!({ "drive_id": "ant1" }));
+                ant_ok.external_circuits.push(c_ok);
+                if use_gpu {
+                    ant_ok.validation_profile.execution_mode = ExecutionMode::Strict;
+                    ant_ok.problem_meta.runtime_metadata.insert(
+                        "runtime_selection".to_string(),
+                        serde_json::json!({"device": "cuda"}),
+                    );
+                }
+                let planned_ok = plan(&ant_ok)
+                    .expect("FEM SolvedAntennaDrive ExternalCircuit must plan on CPU & GPU");
+                let fullmag_ir::BackendPlanIR::Fem(fem_ok) = planned_ok.backend_plan else {
+                    panic!("expected FEM plan");
+                };
+                let tr_ok = fem_ok.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+                assert!(tr_ok.oersted.enabled);
+                assert!(matches!(
+                    tr_ok.oersted.field_line_basis,
+                    Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+                        ref drive_id,
+                        ref projection_ref,
+                        ref port_mode_id,
+                        ..
+                    }) if drive_id == "ant1" && projection_ref == "proj_fl" && port_mode_id == "port_1"
+                ));
+                let circ_ok = tr_ok.external_circuit.unwrap();
+                if topo == ExternalCircuitTopologyIR::TwoTerminalWithFieldLine {
+                    assert_eq!(circ_ok.field_line_ext_current_a, Some(2.0e-3));
+                    assert!(circ_ok.field_line_ext_envelope.is_some());
+                } else {
+                    assert_eq!(circ_ok.field_line_ext_current_a, None);
+                    assert_eq!(circ_ok.field_line_ext_envelope, None);
+                }
+            }
+        }
 
         // 6. Admits FEM CPU & GPU FP64 IvSweep, BiasCurrentSweep, RfFrequencySweep, electrical Hysteresis,
         // and rejects FEM GPU FP32 without silent CPU fallback.
@@ -6311,6 +6826,161 @@ mod tests {
         assert_eq!(
             tr_hyst_gpu.external_circuit.as_ref().map(|c| c.id.as_str()),
             Some("__implicit_4t_probe__")
+        );
+    }
+
+    #[test]
+    fn fem_m3_1b_volumetric_effective_sigma_plans_on_matched_spacer_and_rejects_invalid() {
+        let t_b = 1.0e-9;
+        let mut base = fem_m21_v3_spacer_problem();
+        base.problem_meta
+            .runtime_metadata
+            .remove("mtj_prescribed_barrier_voltage_v");
+        base.interfacial_anisotropies.clear();
+        base.couplings.clear();
+        base.exchange_bias_interfaces.clear();
+        if let Some(ref mut assets) = base.geometry_assets {
+            if let Some(ref mut dom) = assets.fem_domain_mesh_asset {
+                if let Some(ref mut report) = dom.build_report {
+                    if let Some(ref mut cert) = report.mixed_layer_topology_certificate_v3 {
+                        cert.spacer_regions[0].spacer_kind = "tunnel_barrier".to_string();
+                        cert.certificate_digest =
+                            fullmag_ir::mixed_v3_certificate_digest(cert).unwrap();
+                    }
+                }
+            }
+        }
+        base.study = StudyIR::TimeEvolution {
+            dynamics: DynamicsIR::Llg {
+                gyromagnetic_ratio: 2.211e5,
+                integrator: "rk4".to_string(),
+                fixed_timestep: Some(5.0e-15),
+                adaptive_timestep: None,
+                field_refresh: None,
+                mechanics: None,
+            },
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: vec![OutputIR::Scalar {
+                    name: "E_total".to_string(),
+                    every_seconds: 5.0e-15,
+                }],
+            },
+            mechanics: None,
+        };
+        base.current_modules = vec![CurrentModuleIR::CurrentTransport {
+            name: "mtj_charge".to_string(),
+            model: CurrentTransportModelIR::PrescribedDensity,
+            current_density: Some([0.0, 0.0, 0.0]),
+            solve_region: None,
+            conductivity_s_per_m: Some(1.0e7),
+            coupling: TransportCouplingIR::default(),
+            time_envelope: None,
+            definition: None,
+        }];
+        base.tunnel_barriers = vec![TunnelBarrierInterfaceIR {
+            id: "mgo".to_string(),
+            schema_version: "mtj_tunnel_barrier.v1".to_string(),
+            formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
+            surface_selector: SurfaceSelectorIR::InterfaceMarker {
+                marker_name: "Gamma_Ru".to_string(),
+                minus_object_id: "pl".to_string(),
+                plus_object_id: "rl".to_string(),
+                normal: [0.0, 0.0, 1.0],
+            },
+            ra_p: Some(8.0e-12),
+            tmr_0: Some(1.5),
+            g_p: None,
+            g_ap: None,
+            v_half: Some(0.55),
+            bdr_c1_p: 0.0,
+            bdr_c2_p: 0.0,
+            bdr_c1_ap: 0.0,
+            bdr_c2_ap: 0.0,
+            torkance_dl_a1: 1.2e-4,
+            torkance_dl_a2: 0.0,
+            torkance_fl_b0: 0.0,
+            torkance_fl_b1: 2.5e-5,
+            torkance_fl_b2: 0.0,
+            v_breakdown: 1.2,
+            breakdown_policy: TunnelBreakdownPolicyIR::AbortStage,
+            refresh_mode: TunnelRefreshModeIR::PerRkStage,
+            refresh_epsilon_m: None,
+            barrier_formulation: TunnelBarrierFormulationIR::VolumetricEffectiveSigma,
+            barrier_thickness_m: Some(t_b),
+            reaction_on_reference: true,
+            enabled: true,
+        }];
+        base.problem_meta.runtime_metadata.insert(
+            "mtj_terminal_potentials_v".to_string(),
+            serde_json::json!({"minus_v": 0.0, "plus_v": 0.25}),
+        );
+
+        let planned_cpu = plan(&base).expect("FEM CPU VolumetricEffectiveSigma 2B should plan");
+        assert!(planned_cpu
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:operator:fem_charge_tunnel_volumetric_sigma.v1"));
+        assert!(planned_cpu
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:formula:mtj_tier2_fiorentini_volumetric_sigma.v1"));
+        let fullmag_ir::BackendPlanIR::Fem(fem_cpu) = planned_cpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_cpu = fem_cpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(tr_cpu.operator_version, "fem_charge_tunnel_volumetric_sigma.v1");
+        assert_eq!(tr_cpu.engine, "fem_charge_tunnel_volumetric_cpu_v1");
+        let b_cpu = &tr_cpu.tunnel_barriers[0];
+        assert_eq!(b_cpu.barrier_spacer_id.as_deref(), Some("ru_spacer"));
+        assert_eq!(b_cpu.barrier_thickness_m, Some(t_b));
+        assert_eq!(b_cpu.barrier_element_indices, vec![2]);
+        assert_eq!(b_cpu.barrier_element_facet_indices, vec![0]);
+        assert_eq!(tr_cpu.element_conductivity_spm[2], 0.0);
+        assert_eq!(fem_cpu.mesh.element_markers[2], 0);
+
+        let mut gpu = base.clone();
+        gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let planned_gpu = plan(&gpu).expect("FEM GPU VolumetricEffectiveSigma 2B should plan");
+        let fullmag_ir::BackendPlanIR::Fem(fem_gpu) = planned_gpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_gpu = fem_gpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(tr_gpu.engine, "fem_charge_tunnel_volumetric_cudss_cuda_v1");
+
+        // Multilayer FDM must still reject VolumetricEffectiveSigma.
+        let mut fdm = mtj_m12_three_layer_problem();
+        fdm.tunnel_barriers[0].barrier_formulation =
+            TunnelBarrierFormulationIR::VolumetricEffectiveSigma;
+        fdm.tunnel_barriers[0].barrier_thickness_m = Some(t_b);
+        let err_fdm = plan(&fdm).expect_err("FDM must still reject VolumetricEffectiveSigma");
+        assert!(
+            err_fdm
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
+            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
+            err_fdm.reasons
+        );
+
+        // Wrong spacer thickness or missing matched spacer must fail closed on FEM 2B.
+        let mut bad_thickness = base.clone();
+        bad_thickness.tunnel_barriers[0].barrier_thickness_m = Some(2.0 * t_b);
+        let err_thick = plan(&bad_thickness)
+            .expect_err("FEM VolumetricEffectiveSigma must reject spacer thickness mismatch");
+        assert!(
+            err_thick
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED)),
+            "expected {ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}, got {:?}",
+            err_thick.reasons
         );
     }
 }

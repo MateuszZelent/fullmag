@@ -528,6 +528,266 @@ __global__ void residual_and_rhs_gather_kernel(
     }
 }
 
+__global__ void volumetric_2b_facet_eval_kernel(
+    int n_facets,
+    const uint32_t *__restrict__ m0,
+    const uint32_t *__restrict__ m1,
+    const uint32_t *__restrict__ m2,
+    const uint32_t *__restrict__ p0,
+    const uint32_t *__restrict__ p1,
+    const uint32_t *__restrict__ p2,
+    const double *__restrict__ area_arr,
+    const double *__restrict__ umx,
+    const double *__restrict__ umy,
+    const double *__restrict__ umz,
+    const double *__restrict__ phi_eval,
+    fullmag_mtj_tunnel_barrier_desc_v1 barrier,
+    double barrier_thickness_m,
+    bool write_jac,
+    double *__restrict__ out_facet_sigma_eff,
+    double *__restrict__ out_facet_sigma_jac,
+    double *__restrict__ out_facet_weighted_dphi,
+    double *__restrict__ out_facet_max_abs_dphi,
+    double *__restrict__ out_facet_mean_dphi)
+{
+    const int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= n_facets) {
+        return;
+    }
+    const uint32_t ma[3] = {m0[f], m1[f], m2[f]};
+    const uint32_t pa[3] = {p0[f], p1[f], p2[f]};
+
+    const double mmx = umx[ma[0]] + umx[ma[1]] + umx[ma[2]];
+    const double mmy = umy[ma[0]] + umy[ma[1]] + umy[ma[2]];
+    const double mmz = umz[ma[0]] + umz[ma[1]] + umz[ma[2]];
+    const double mpx = umx[pa[0]] + umx[pa[1]] + umx[pa[2]];
+    const double mpy = umy[pa[0]] + umy[pa[1]] + umy[pa[2]];
+    const double mpz = umz[pa[0]] + umz[pa[1]] + umz[pa[2]];
+
+    const double norm_m = sqrt(mmx * mmx + mmy * mmy + mmz * mmz);
+    const double norm_p = sqrt(mpx * mpx + mpy * mpy + mpz * mpz);
+    double cos_theta = 1.0;
+    if (norm_m > 1.0e-15 && norm_p > 1.0e-15) {
+        cos_theta = (mmx * mpx + mmy * mpy + mmz * mpz) / (norm_m * norm_p);
+        cos_theta = fmin(1.0, fmax(-1.0, cos_theta));
+    }
+
+    double delta_phi = 0.0;
+    if (phi_eval != nullptr) {
+        delta_phi =
+            ((phi_eval[ma[0]] + phi_eval[ma[1]] + phi_eval[ma[2]]) -
+             (phi_eval[pa[0]] + phi_eval[pa[1]] + phi_eval[pa[2]])) / 3.0;
+    }
+
+    const BdrConductanceEval bdr = eval_bdr_conductance(
+        barrier.g_p_s_per_m2,
+        barrier.g_ap_s_per_m2,
+        barrier.v_half_v,
+        barrier.bdr_c1_p_per_v,
+        barrier.bdr_c2_p_per_v2,
+        barrier.bdr_c1_ap_per_v,
+        barrier.bdr_c2_ap_per_v2,
+        cos_theta,
+        delta_phi);
+
+    if (out_facet_sigma_eff != nullptr) {
+        out_facet_sigma_eff[f] = barrier_thickness_m * bdr.g_chord;
+    }
+    if (write_jac && out_facet_sigma_jac != nullptr) {
+        const double g_jac =
+            (isfinite(bdr.g_diff) && bdr.g_diff > 0.0) ? bdr.g_diff : bdr.g_chord;
+        out_facet_sigma_jac[f] = barrier_thickness_m * g_jac;
+    }
+    if (phi_eval != nullptr) {
+        if (out_facet_weighted_dphi != nullptr) {
+            out_facet_weighted_dphi[f] = area_arr[f] * delta_phi;
+        }
+        if (out_facet_max_abs_dphi != nullptr) {
+            out_facet_max_abs_dphi[f] = fabs(delta_phi);
+        }
+        if (out_facet_mean_dphi != nullptr) {
+            out_facet_mean_dphi[f] = delta_phi;
+        }
+    }
+}
+
+__global__ void volumetric_2b_elem_res_kernel(
+    int n_bar_elems,
+    const uint32_t *__restrict__ bar_elem_dofs,
+    const uint32_t *__restrict__ bar_elem_facet_idx,
+    const double *__restrict__ bar_elem_k_unit,
+    const double *__restrict__ bar_elem_flux_vec,
+    const double *__restrict__ facet_sigma_eff,
+    const double *__restrict__ facet_sigma_jac,
+    const double *__restrict__ phi_eval,
+    const double *__restrict__ phi_dir_rhs,
+    bool assemble_res,
+    bool assemble_dir_rhs,
+    double *__restrict__ out_bar_elem_r6,
+    double *__restrict__ out_bar_elem_cur)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_bar_elems) {
+        return;
+    }
+    const int base_d = e * 6;
+    const int base_k = e * 36;
+    uint32_t d[6];
+    for (int a = 0; a < 6; ++a) {
+        d[a] = bar_elem_dofs[base_d + a];
+    }
+    const uint32_t f = bar_elem_facet_idx[e];
+    const double sigma_eff = facet_sigma_eff[f];
+    const double sigma_jac = facet_sigma_jac[f];
+
+    double r[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (assemble_res && phi_eval != nullptr) {
+        double pe[6];
+        double i_e = 0.0;
+        for (int a = 0; a < 6; ++a) {
+            pe[a] = phi_eval[d[a]];
+            i_e += bar_elem_flux_vec[base_d + a] * pe[a];
+        }
+        if (out_bar_elem_cur != nullptr) {
+            out_bar_elem_cur[e] = sigma_eff * i_e;
+        }
+        for (int a = 0; a < 6; ++a) {
+            double kphi = 0.0;
+            const int row = base_k + a * 6;
+            for (int b = 0; b < 6; ++b) {
+                kphi += bar_elem_k_unit[row + b] * pe[b];
+            }
+            r[a] += sigma_eff * kphi;
+        }
+    }
+    if (assemble_dir_rhs && phi_dir_rhs != nullptr) {
+        double pd[6];
+        for (int a = 0; a < 6; ++a) {
+            pd[a] = phi_dir_rhs[d[a]];
+        }
+        for (int a = 0; a < 6; ++a) {
+            double kphi = 0.0;
+            const int row = base_k + a * 6;
+            for (int b = 0; b < 6; ++b) {
+                kphi += bar_elem_k_unit[row + b] * pd[b];
+            }
+            r[a] += sigma_jac * kphi;
+        }
+    }
+    if (out_bar_elem_r6 != nullptr) {
+        for (int a = 0; a < 6; ++a) {
+            out_bar_elem_r6[base_d + a] = r[a];
+        }
+    }
+}
+
+__global__ void volumetric_2b_elem_gtan_kernel(
+    int n_bar_elems,
+    const uint32_t *__restrict__ bar_elem_dofs,
+    const uint32_t *__restrict__ bar_elem_facet_idx,
+    const double *__restrict__ bar_elem_flux_vec,
+    const double *__restrict__ facet_sigma_jac,
+    const double *__restrict__ psi,
+    double *__restrict__ out_bar_elem_gtan)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_bar_elems) {
+        return;
+    }
+    const int base_d = e * 6;
+    const double sigma_jac = facet_sigma_jac[bar_elem_facet_idx[e]];
+    double dot = 0.0;
+    for (int a = 0; a < 6; ++a) {
+        dot += bar_elem_flux_vec[base_d + a] * psi[bar_elem_dofs[base_d + a]];
+    }
+    out_bar_elem_gtan[e] = sigma_jac * dot;
+}
+
+__global__ void volumetric_2b_facet_sum_kernel(
+    int n_facets,
+    const uint32_t *__restrict__ facet_2b_offsets,
+    const uint32_t *__restrict__ facet_2b_elems,
+    const double *__restrict__ elem_scalars,
+    double *__restrict__ out_facet_scalars)
+{
+    const int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= n_facets) {
+        return;
+    }
+    double sum = 0.0;
+    const uint32_t begin = facet_2b_offsets[f];
+    const uint32_t end = facet_2b_offsets[f + 1];
+    for (uint32_t k = begin; k < end; ++k) {
+        sum += elem_scalars[facet_2b_elems[k]];
+    }
+    out_facet_scalars[f] = sum;
+}
+
+__global__ void csr_gather_lower_vals_2b_kernel(
+    int lower_nnz,
+    const double *__restrict__ base_vals,
+    const uint32_t *__restrict__ csr_2b_offsets,
+    const uint32_t *__restrict__ csr_2b_facet,
+    const double *__restrict__ csr_2b_kunit,
+    const double *__restrict__ facet_sigma_jac,
+    double *__restrict__ out_lower_vals)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= lower_nnz) {
+        return;
+    }
+    double val = base_vals[idx];
+    const uint32_t begin = csr_2b_offsets[idx];
+    const uint32_t end = csr_2b_offsets[idx + 1];
+    for (uint32_t k = begin; k < end; ++k) {
+        val += csr_2b_kunit[k] * facet_sigma_jac[csr_2b_facet[k]];
+    }
+    out_lower_vals[idx] = val;
+}
+
+__global__ void residual_and_rhs_gather_2b_kernel(
+    int n_nodes,
+    const int32_t *__restrict__ k_row_ptr,
+    const int32_t *__restrict__ k_col_idx,
+    const double *__restrict__ k_vals,
+    const uint32_t *__restrict__ node_2b_offsets,
+    const uint32_t *__restrict__ node_2b_elem_slot,
+    const double *__restrict__ bar_elem_r6,
+    const uint8_t *__restrict__ is_essential,
+    const double *__restrict__ phi_in,
+    double *__restrict__ out_res_total,
+    double *__restrict__ out_sys_rhs,
+    double *__restrict__ out_free_res_sq)
+{
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_nodes) {
+        return;
+    }
+    double k_phi = 0.0;
+    const int32_t k_begin = k_row_ptr[d];
+    const int32_t k_end = k_row_ptr[d + 1];
+    for (int32_t j = k_begin; j < k_end; ++j) {
+        k_phi += k_vals[j] * phi_in[k_col_idx[j]];
+    }
+    double r_val = 0.0;
+    const uint32_t b_begin = node_2b_offsets[d];
+    const uint32_t b_end = node_2b_offsets[d + 1];
+    for (uint32_t k = b_begin; k < b_end; ++k) {
+        r_val += bar_elem_r6[node_2b_elem_slot[k]];
+    }
+    const double total = k_phi + r_val;
+    if (out_res_total != nullptr) {
+        out_res_total[d] = total;
+    }
+    const bool ess = (is_essential[d] != 0u);
+    if (out_sys_rhs != nullptr) {
+        out_sys_rhs[d] = ess ? 0.0 : -total;
+    }
+    if (out_free_res_sq != nullptr) {
+        out_free_res_sq[d] = ess ? 0.0 : (total * total);
+    }
+}
+
 __global__ void gather_terminal_current_terms_kernel(
     int m_count,
     const uint32_t *__restrict__ minus_term_nodes,
@@ -1212,11 +1472,32 @@ struct GpuTunnelTransportState {
     double *d_area = nullptr;
 
     uint8_t *d_active_dof = nullptr;
+    uint8_t *d_m_validation_dof = nullptr;
     uint8_t *d_is_essential = nullptr;
     uint8_t *d_node_role = nullptr; // 0=free,1=minus,2=plus,3=inactive
     uint32_t *d_minus_term_nodes = nullptr;
     uint32_t *d_barrier_nodes = nullptr;
     uint32_t *d_vcma_map = nullptr;
+
+    // Physical-spacer 2B volumetric barrier topology + gather tables (zeroed/null in 2A)
+    bool is_volumetric_2b = false;
+    uint32_t n_bar_elems = 0u;
+    double barrier_thickness_m = 0.0;
+    uint32_t *d_bar_elem_dofs = nullptr;
+    uint32_t *d_bar_elem_facet_idx = nullptr;
+    double *d_bar_elem_k_unit = nullptr;
+    double *d_bar_elem_flux_vec = nullptr;
+    double *d_bar_elem_r6 = nullptr;
+    double *d_bar_elem_scalar = nullptr;
+    double *d_facet_sigma_eff = nullptr;
+    double *d_facet_sigma_jac = nullptr;
+    uint32_t *d_csr_2b_offsets = nullptr;
+    uint32_t *d_csr_2b_facet = nullptr;
+    double *d_csr_2b_kunit = nullptr;
+    uint32_t *d_node_2b_offsets = nullptr;
+    uint32_t *d_node_2b_elem_slot = nullptr;
+    uint32_t *d_facet_2b_offsets = nullptr;
+    uint32_t *d_facet_2b_elems = nullptr;
 
     // Device vectors for solve & state
     double *d_unit_mx = nullptr;
@@ -1358,8 +1639,15 @@ struct GpuTunnelTransportState {
         free_dev(d_node_bar_offsets); free_dev(d_node_bar_facet); free_dev(d_node_bar_side_corner);
         free_dev(d_m0); free_dev(d_m1); free_dev(d_m2);
         free_dev(d_p0); free_dev(d_p1); free_dev(d_p2); free_dev(d_area);
-        free_dev(d_active_dof); free_dev(d_is_essential); free_dev(d_node_role);
+        free_dev(d_active_dof); free_dev(d_m_validation_dof); free_dev(d_is_essential); free_dev(d_node_role);
         free_dev(d_minus_term_nodes); free_dev(d_barrier_nodes); free_dev(d_vcma_map);
+        free_dev(d_bar_elem_dofs); free_dev(d_bar_elem_facet_idx);
+        free_dev(d_bar_elem_k_unit); free_dev(d_bar_elem_flux_vec);
+        free_dev(d_bar_elem_r6); free_dev(d_bar_elem_scalar);
+        free_dev(d_facet_sigma_eff); free_dev(d_facet_sigma_jac);
+        free_dev(d_csr_2b_offsets); free_dev(d_csr_2b_facet); free_dev(d_csr_2b_kunit);
+        free_dev(d_node_2b_offsets); free_dev(d_node_2b_elem_slot);
+        free_dev(d_facet_2b_offsets); free_dev(d_facet_2b_elems);
         free_dev(d_unit_mx); free_dev(d_unit_my); free_dev(d_unit_mz);
         free_dev(d_phi); free_dev(d_phi_backup);
         free_dev(d_unit_phi); free_dev(d_unit_phi_backup);
@@ -1467,6 +1755,217 @@ bool read_control_doubles(
     return true;
 }
 
+bool launch_assemble_barrier_gpu(
+    GpuTunnelTransportState &gpu_tt,
+    const double *phi_eval,
+    const double *phi_dir_rhs,
+    const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+    bool assemble_jac,
+    bool assemble_res,
+    bool assemble_dir_rhs,
+    double *out_facet_current,
+    double *out_facet_weighted_dphi,
+    double *out_facet_max_abs_dphi,
+    double *out_facet_mean_dphi,
+    const char *label,
+    cudaStream_t stream,
+    std::string &error)
+{
+    const int n_facets = static_cast<int>(gpu_tt.n_facets);
+    const int blocks_facets = std::max(1, (n_facets + kBlockSize - 1) / kBlockSize);
+    if (!gpu_tt.is_volumetric_2b) {
+        facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
+            n_facets,
+            gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
+            gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
+            gpu_tt.d_area,
+            gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
+            phi_eval,
+            phi_dir_rhs,
+            barrier,
+            assemble_jac,
+            assemble_res,
+            assemble_dir_rhs,
+            assemble_jac ? gpu_tt.d_facet_m6 : nullptr,
+            (assemble_res || assemble_dir_rhs) ? gpu_tt.d_facet_r3 : nullptr,
+            out_facet_current,
+            out_facet_weighted_dphi,
+            out_facet_max_abs_dphi,
+            out_facet_mean_dphi);
+        return cuda_ok(cudaPeekAtLastError(), label, error);
+    }
+
+    if (assemble_jac || assemble_res || out_facet_weighted_dphi != nullptr ||
+        out_facet_max_abs_dphi != nullptr || out_facet_mean_dphi != nullptr) {
+        volumetric_2b_facet_eval_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
+            n_facets,
+            gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
+            gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
+            gpu_tt.d_area,
+            gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
+            phi_eval,
+            barrier,
+            gpu_tt.barrier_thickness_m,
+            assemble_jac,
+            gpu_tt.d_facet_sigma_eff,
+            gpu_tt.d_facet_sigma_jac,
+            out_facet_weighted_dphi,
+            out_facet_max_abs_dphi,
+            out_facet_mean_dphi);
+        if (!cuda_ok(cudaPeekAtLastError(), label, error)) {
+            return false;
+        }
+    }
+
+    if (assemble_res || assemble_dir_rhs) {
+        const int n_bar = static_cast<int>(gpu_tt.n_bar_elems);
+        const int blocks_bar = std::max(1, (n_bar + kBlockSize - 1) / kBlockSize);
+        const bool need_cur = (phi_eval != nullptr && out_facet_current != nullptr && assemble_res);
+        volumetric_2b_elem_res_kernel<<<blocks_bar, kBlockSize, 0, stream>>>(
+            n_bar,
+            gpu_tt.d_bar_elem_dofs,
+            gpu_tt.d_bar_elem_facet_idx,
+            gpu_tt.d_bar_elem_k_unit,
+            gpu_tt.d_bar_elem_flux_vec,
+            gpu_tt.d_facet_sigma_eff,
+            gpu_tt.d_facet_sigma_jac,
+            phi_eval,
+            phi_dir_rhs,
+            assemble_res,
+            assemble_dir_rhs,
+            gpu_tt.d_bar_elem_r6,
+            need_cur ? gpu_tt.d_bar_elem_scalar : nullptr);
+        if (!cuda_ok(cudaPeekAtLastError(), label, error)) {
+            return false;
+        }
+        if (need_cur) {
+            volumetric_2b_facet_sum_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
+                n_facets,
+                gpu_tt.d_facet_2b_offsets,
+                gpu_tt.d_facet_2b_elems,
+                gpu_tt.d_bar_elem_scalar,
+                out_facet_current);
+            if (!cuda_ok(cudaPeekAtLastError(), label, error)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool launch_gather_csr_vals_gpu(
+    GpuTunnelTransportState &gpu_tt,
+    cudaStream_t stream,
+    std::string &error)
+{
+    const int nnz = static_cast<int>(gpu_tt.lower_nnz);
+    const int blocks_nnz = std::max(1, (nnz + kBlockSize - 1) / kBlockSize);
+    if (!gpu_tt.is_volumetric_2b) {
+        csr_gather_lower_vals_kernel<<<blocks_nnz, kBlockSize, 0, stream>>>(
+            nnz,
+            gpu_tt.d_lower_base_vals,
+            gpu_tt.d_csr_bar_offsets,
+            gpu_tt.d_csr_bar_facet,
+            gpu_tt.d_csr_bar_pair_sign,
+            gpu_tt.d_facet_m6,
+            gpu_tt.d_lower_vals);
+        return cuda_ok(cudaPeekAtLastError(), "csr_gather_lower_vals_kernel", error);
+    }
+    csr_gather_lower_vals_2b_kernel<<<blocks_nnz, kBlockSize, 0, stream>>>(
+        nnz,
+        gpu_tt.d_lower_base_vals,
+        gpu_tt.d_csr_2b_offsets,
+        gpu_tt.d_csr_2b_facet,
+        gpu_tt.d_csr_2b_kunit,
+        gpu_tt.d_facet_sigma_jac,
+        gpu_tt.d_lower_vals);
+    return cuda_ok(cudaPeekAtLastError(), "csr_gather_lower_vals_2b_kernel", error);
+}
+
+bool launch_gather_residual_rhs_gpu(
+    GpuTunnelTransportState &gpu_tt,
+    const double *phi_in,
+    double *out_res_total,
+    double *out_sys_rhs,
+    double *out_free_res_sq,
+    const char *label,
+    cudaStream_t stream,
+    std::string &error)
+{
+    const int n_nodes = static_cast<int>(gpu_tt.n_nodes);
+    const int blocks_nodes = std::max(1, (n_nodes + kBlockSize - 1) / kBlockSize);
+    if (!gpu_tt.is_volumetric_2b) {
+        residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
+            n_nodes,
+            gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
+            gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
+            gpu_tt.d_facet_r3,
+            gpu_tt.d_is_essential,
+            phi_in,
+            out_res_total,
+            out_sys_rhs,
+            out_free_res_sq);
+        return cuda_ok(cudaPeekAtLastError(), label, error);
+    }
+    residual_and_rhs_gather_2b_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
+        n_nodes,
+        gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
+        gpu_tt.d_node_2b_offsets, gpu_tt.d_node_2b_elem_slot,
+        gpu_tt.d_bar_elem_r6,
+        gpu_tt.d_is_essential,
+        phi_in,
+        out_res_total,
+        out_sys_rhs,
+        out_free_res_sq);
+    return cuda_ok(cudaPeekAtLastError(), label, error);
+}
+
+bool launch_facet_gtan_gpu(
+    GpuTunnelTransportState &gpu_tt,
+    const double *phi_eval,
+    const double *psi,
+    const fullmag_mtj_tunnel_barrier_desc_v1 &barrier,
+    const char *label,
+    cudaStream_t stream,
+    std::string &error)
+{
+    const int n_facets = static_cast<int>(gpu_tt.n_facets);
+    const int blocks_facets = std::max(1, (n_facets + kBlockSize - 1) / kBlockSize);
+    if (!gpu_tt.is_volumetric_2b) {
+        facet_gtan_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
+            n_facets,
+            gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
+            gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
+            gpu_tt.d_area,
+            gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
+            phi_eval,
+            psi,
+            barrier,
+            gpu_tt.d_facet_gtan);
+        return cuda_ok(cudaPeekAtLastError(), label, error);
+    }
+    const int n_bar = static_cast<int>(gpu_tt.n_bar_elems);
+    const int blocks_bar = std::max(1, (n_bar + kBlockSize - 1) / kBlockSize);
+    volumetric_2b_elem_gtan_kernel<<<blocks_bar, kBlockSize, 0, stream>>>(
+        n_bar,
+        gpu_tt.d_bar_elem_dofs,
+        gpu_tt.d_bar_elem_facet_idx,
+        gpu_tt.d_bar_elem_flux_vec,
+        gpu_tt.d_facet_sigma_jac,
+        psi,
+        gpu_tt.d_bar_elem_scalar);
+    if (!cuda_ok(cudaPeekAtLastError(), label, error)) {
+        return false;
+    }
+    volumetric_2b_facet_sum_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
+        n_facets,
+        gpu_tt.d_facet_2b_offsets,
+        gpu_tt.d_facet_2b_elems,
+        gpu_tt.d_bar_elem_scalar,
+        gpu_tt.d_facet_gtan);
+    return cuda_ok(cudaPeekAtLastError(), label, error);
+}
+
 bool cudss_refactor_and_solve(
     GpuTunnelTransportState &gpu_tt,
     const double *d_rhs,
@@ -1475,17 +1974,7 @@ bool cudss_refactor_and_solve(
     std::string &error)
 {
     const int n_nodes = static_cast<int>(gpu_tt.n_nodes);
-    const int nnz = static_cast<int>(gpu_tt.lower_nnz);
-    const int blocks_nnz = std::max(1, (nnz + kBlockSize - 1) / kBlockSize);
-    csr_gather_lower_vals_kernel<<<blocks_nnz, kBlockSize, 0, stream>>>(
-        nnz,
-        gpu_tt.d_lower_base_vals,
-        gpu_tt.d_csr_bar_offsets,
-        gpu_tt.d_csr_bar_facet,
-        gpu_tt.d_csr_bar_pair_sign,
-        gpu_tt.d_facet_m6,
-        gpu_tt.d_lower_vals);
-    if (!cuda_ok(cudaPeekAtLastError(), "csr_gather_lower_vals_kernel", error)) {
+    if (!launch_gather_csr_vals_gpu(gpu_tt, stream, error)) {
         return false;
     }
 
@@ -1515,38 +2004,15 @@ bool solve_unit_linear_gpu(
     const int n_nodes = static_cast<int>(gpu_tt.n_nodes);
     const int n_facets = static_cast<int>(gpu_tt.n_facets);
     const int blocks_nodes = std::max(1, (n_nodes + kBlockSize - 1) / kBlockSize);
-    const int blocks_facets = std::max(1, (n_facets + kBlockSize - 1) / kBlockSize);
 
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-        gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-        gpu_tt.d_area,
-        gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-        nullptr,
-        gpu_tt.d_phi_dir_unit,
-        barrier,
-        true,
-        false,
-        true,
-        gpu_tt.d_facet_m6,
-        gpu_tt.d_facet_r3,
-        nullptr, nullptr, nullptr, nullptr);
-    if (!cuda_ok(cudaPeekAtLastError(), "facet_robin_assemble_kernel(unit_linear)", error)) {
-        return false;
-    }
-
-    residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        n_nodes,
-        gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-        gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_is_essential,
-        gpu_tt.d_phi_dir_unit,
-        nullptr,
-        gpu_tt.d_sys_rhs,
-        nullptr);
-    if (!cuda_ok(cudaPeekAtLastError(), "residual_and_rhs_gather_kernel(unit_linear)", error)) {
+    if (!launch_assemble_barrier_gpu(
+            gpu_tt, nullptr, gpu_tt.d_phi_dir_unit, barrier,
+            true, false, true,
+            nullptr, nullptr, nullptr, nullptr,
+            "assemble(unit_linear)", stream, error) ||
+        !launch_gather_residual_rhs_gpu(
+            gpu_tt, gpu_tt.d_phi_dir_unit, nullptr, gpu_tt.d_sys_rhs, nullptr,
+            "residual_rhs(unit_linear)", stream, error)) {
         return false;
     }
 
@@ -1562,39 +2028,17 @@ bool solve_unit_linear_gpu(
         return false;
     }
 
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-        gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-        gpu_tt.d_area,
-        gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-        gpu_tt.d_unit_phi,
-        nullptr,
-        barrier,
-        false,
-        true,
-        false,
-        nullptr,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_unit_facet_current,
-        gpu_tt.d_facet_weighted_dphi,
-        gpu_tt.d_facet_max_abs_dphi,
-        gpu_tt.d_unit_facet_dphi);
-    if (!cuda_ok(cudaPeekAtLastError(), "facet_robin_assemble_kernel(unit_post)", error)) {
-        return false;
-    }
-
-    residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        n_nodes,
-        gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-        gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_is_essential,
-        gpu_tt.d_unit_phi,
-        gpu_tt.d_res_total,
-        nullptr,
-        nullptr);
-    if (!cuda_ok(cudaPeekAtLastError(), "residual_and_rhs_gather_kernel(unit_post)", error)) {
+    if (!launch_assemble_barrier_gpu(
+            gpu_tt, gpu_tt.d_unit_phi, nullptr, barrier,
+            false, true, false,
+            gpu_tt.d_unit_facet_current,
+            gpu_tt.d_facet_weighted_dphi,
+            gpu_tt.d_facet_max_abs_dphi,
+            gpu_tt.d_unit_facet_dphi,
+            "assemble(unit_post)", stream, error) ||
+        !launch_gather_residual_rhs_gpu(
+            gpu_tt, gpu_tt.d_unit_phi, gpu_tt.d_res_total, nullptr, nullptr,
+            "residual_rhs(unit_post)", stream, error)) {
         return false;
     }
 
@@ -1663,44 +2107,21 @@ bool run_newton_loop_gpu(
     const int n_nodes = static_cast<int>(gpu_tt.n_nodes);
     const int n_facets = static_cast<int>(gpu_tt.n_facets);
     const int blocks_nodes = std::max(1, (n_nodes + kBlockSize - 1) / kBlockSize);
-    const int blocks_facets = std::max(1, (n_facets + kBlockSize - 1) / kBlockSize);
 
     converged_out = false;
     newton_iters_out = 0u;
 
     for (uint32_t it = 0u; it <= newton_max_iters; ++it) {
         const bool need_jac = (it < newton_max_iters);
-        facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-            n_facets,
-            gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-            gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-            gpu_tt.d_area,
-            gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-            gpu_tt.d_phi,
-            nullptr,
-            barrier,
-            need_jac,
-            true,
-            false,
-            need_jac ? gpu_tt.d_facet_m6 : nullptr,
-            gpu_tt.d_facet_r3,
-            gpu_tt.d_facet_current,
-            nullptr, nullptr, nullptr);
-        if (!cuda_ok(cudaPeekAtLastError(), "facet_robin_assemble_kernel(newton)", error)) {
-            return false;
-        }
-
-        residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-            n_nodes,
-            gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-            gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-            gpu_tt.d_facet_r3,
-            gpu_tt.d_is_essential,
-            gpu_tt.d_phi,
-            gpu_tt.d_res_total,
-            gpu_tt.d_sys_rhs,
-            gpu_tt.d_free_res_sq);
-        if (!cuda_ok(cudaPeekAtLastError(), "residual_and_rhs_gather_kernel(newton)", error)) {
+        if (!launch_assemble_barrier_gpu(
+                gpu_tt, gpu_tt.d_phi, nullptr, barrier,
+                need_jac, true, false,
+                gpu_tt.d_facet_current, nullptr, nullptr, nullptr,
+                "assemble(newton)", stream, error) ||
+            !launch_gather_residual_rhs_gpu(
+                gpu_tt, gpu_tt.d_phi,
+                gpu_tt.d_res_total, gpu_tt.d_sys_rhs, gpu_tt.d_free_res_sq,
+                "residual_rhs(newton)", stream, error)) {
             return false;
         }
 
@@ -1765,32 +2186,16 @@ bool run_newton_loop_gpu(
                 n_nodes, gpu_tt.d_node_role,
                 gpu_tt.d_phi, alpha, gpu_tt.d_delta_phi,
                 v_minus, v_plus, gpu_tt.d_phi_cand);
-            facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                gpu_tt.d_phi_cand,
-                nullptr,
-                barrier,
-                false,
-                true,
-                false,
-                nullptr,
-                gpu_tt.d_facet_r3,
-                nullptr, nullptr, nullptr, nullptr);
-            residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-                n_nodes,
-                gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-                gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-                gpu_tt.d_facet_r3,
-                gpu_tt.d_is_essential,
-                gpu_tt.d_phi_cand,
-                nullptr,
-                nullptr,
-                gpu_tt.d_free_res_sq);
-            if (!cuda_ok(cudaPeekAtLastError(), "newton line search kernels", error) ||
+            if (!cuda_ok(cudaPeekAtLastError(), "add_and_clamp_solution_kernel(line_search)", error) ||
+                !launch_assemble_barrier_gpu(
+                    gpu_tt, gpu_tt.d_phi_cand, nullptr, barrier,
+                    false, true, false,
+                    nullptr, nullptr, nullptr, nullptr,
+                    "assemble(newton line search)", stream, error) ||
+                !launch_gather_residual_rhs_gpu(
+                    gpu_tt, gpu_tt.d_phi_cand,
+                    nullptr, nullptr, gpu_tt.d_free_res_sq,
+                    "residual_rhs(newton line search)", stream, error) ||
                 !launch_reduce_scalar(gpu_tt.d_free_res_sq, n_nodes, false,
                                       gpu_tt.d_reduce_partials, gpu_tt.reduce_capacity,
                                       gpu_tt.d_scalar_tmp, stream, error)) {
@@ -1850,7 +2255,6 @@ bool solve_nonlinear_robin_gpu(
     const int n_nodes = static_cast<int>(gpu_tt.n_nodes);
     const int n_facets = static_cast<int>(gpu_tt.n_facets);
     const int blocks_nodes = std::max(1, (n_nodes + kBlockSize - 1) / kBlockSize);
-    const int blocks_facets = std::max(1, (n_facets + kBlockSize - 1) / kBlockSize);
     const double applied_dv = v_minus - v_plus;
 
     if (std::abs(applied_dv) <= 1.0e-30) {
@@ -1876,32 +2280,15 @@ bool solve_nonlinear_robin_gpu(
             return false;
         }
         if (compute_g_tan) {
-            facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                nullptr,
-                gpu_tt.d_phi_dir_unit,
-                barrier,
-                true,
-                false,
-                true,
-                gpu_tt.d_facet_m6,
-                gpu_tt.d_facet_r3,
-                nullptr, nullptr, nullptr, nullptr);
-            residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-                n_nodes,
-                gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-                gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-                gpu_tt.d_facet_r3,
-                gpu_tt.d_is_essential,
-                gpu_tt.d_phi_dir_unit,
-                nullptr,
-                gpu_tt.d_sys_rhs,
-                nullptr);
-            if (!cuda_ok(cudaPeekAtLastError(), "zero bias tangent rhs", error) ||
+            if (!launch_assemble_barrier_gpu(
+                    gpu_tt, nullptr, gpu_tt.d_phi_dir_unit, barrier,
+                    true, false, true,
+                    nullptr, nullptr, nullptr, nullptr,
+                    "assemble(zero_bias gtan)", stream, error) ||
+                !launch_gather_residual_rhs_gpu(
+                    gpu_tt, gpu_tt.d_phi_dir_unit,
+                    nullptr, gpu_tt.d_sys_rhs, nullptr,
+                    "residual_rhs(zero_bias gtan)", stream, error) ||
                 !cudss_refactor_and_solve(gpu_tt, gpu_tt.d_sys_rhs, gpu_tt.d_delta_phi, stream, error)) {
                 return false;
             }
@@ -1910,17 +2297,10 @@ bool solve_nonlinear_robin_gpu(
                 n_nodes, gpu_tt.d_node_role,
                 gpu_tt.d_phi_dir_unit, 1.0, gpu_tt.d_delta_phi,
                 1.0, 0.0, gpu_tt.d_phi_cand);
-            facet_gtan_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                nullptr,
-                gpu_tt.d_phi_cand,
-                barrier,
-                gpu_tt.d_facet_gtan);
-            if (!cuda_ok(cudaPeekAtLastError(), "zero bias gtan kernel", error) ||
+            if (!cuda_ok(cudaPeekAtLastError(), "add_and_clamp(zero_bias gtan)", error) ||
+                !launch_facet_gtan_gpu(
+                    gpu_tt, nullptr, gpu_tt.d_phi_cand, barrier,
+                    "zero bias gtan kernel", stream, error) ||
                 !launch_reduce_scalar(gpu_tt.d_facet_gtan, n_facets, false,
                                       gpu_tt.d_reduce_partials, gpu_tt.reduce_capacity,
                                       gpu_tt.d_gtan_scalar, stream, error) ||
@@ -1936,32 +2316,16 @@ bool solve_nonlinear_robin_gpu(
 
     init_phi_dirichlet_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
         n_nodes, gpu_tt.d_node_role, v_minus, v_plus, gpu_tt.d_phi_dir);
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-        gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-        gpu_tt.d_area,
-        gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-        nullptr,
-        gpu_tt.d_phi_dir,
-        barrier,
-        true,
-        false,
-        true,
-        gpu_tt.d_facet_m6,
-        gpu_tt.d_facet_r3,
-        nullptr, nullptr, nullptr, nullptr);
-    residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        n_nodes,
-        gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-        gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_is_essential,
-        gpu_tt.d_phi_dir,
-        nullptr,
-        gpu_tt.d_sys_rhs,
-        gpu_tt.d_free_res_sq);
-    if (!cuda_ok(cudaPeekAtLastError(), "picard initial residual kernels", error) ||
+    if (!cuda_ok(cudaPeekAtLastError(), "init_phi_dirichlet_kernel", error) ||
+        !launch_assemble_barrier_gpu(
+            gpu_tt, nullptr, gpu_tt.d_phi_dir, barrier,
+            true, false, true,
+            nullptr, nullptr, nullptr, nullptr,
+            "assemble(picard init)", stream, error) ||
+        !launch_gather_residual_rhs_gpu(
+            gpu_tt, gpu_tt.d_phi_dir,
+            nullptr, gpu_tt.d_sys_rhs, gpu_tt.d_free_res_sq,
+            "residual_rhs(picard init)", stream, error) ||
         !launch_reduce_scalar(gpu_tt.d_free_res_sq, n_nodes, false,
                               gpu_tt.d_reduce_partials, gpu_tt.reduce_capacity,
                               gpu_tt.d_scalar_tmp, stream, error)) {
@@ -1992,31 +2356,17 @@ bool solve_nonlinear_robin_gpu(
     if (!newton_converged) {
         // Re-assemble Picard RHS/matrix cleanly if warm-start modified d_facet_m6 / d_sys_rhs
         if (try_warm_start && !force_linear_picard_only) {
-            facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                nullptr,
-                gpu_tt.d_phi_dir,
-                barrier,
-                true,
-                false,
-                true,
-                gpu_tt.d_facet_m6,
-                gpu_tt.d_facet_r3,
-                nullptr, nullptr, nullptr, nullptr);
-            residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-                n_nodes,
-                gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-                gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-                gpu_tt.d_facet_r3,
-                gpu_tt.d_is_essential,
-                gpu_tt.d_phi_dir,
-                nullptr,
-                gpu_tt.d_sys_rhs,
-                nullptr);
+            if (!launch_assemble_barrier_gpu(
+                    gpu_tt, nullptr, gpu_tt.d_phi_dir, barrier,
+                    true, false, true,
+                    nullptr, nullptr, nullptr, nullptr,
+                    "assemble(picard fallback)", stream, error) ||
+                !launch_gather_residual_rhs_gpu(
+                    gpu_tt, gpu_tt.d_phi_dir,
+                    nullptr, gpu_tt.d_sys_rhs, nullptr,
+                    "residual_rhs(picard fallback)", stream, error)) {
+                return false;
+            }
         }
         if (!cudss_refactor_and_solve(gpu_tt, gpu_tt.d_sys_rhs, gpu_tt.d_delta_phi, stream, error)) {
             return false;
@@ -2043,34 +2393,20 @@ bool solve_nonlinear_robin_gpu(
     }
 
     // Final post-solve evaluation at converged d_phi
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-        gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-        gpu_tt.d_area,
-        gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-        gpu_tt.d_phi,
-        nullptr,
-        barrier,
-        compute_g_tan,
-        true,
-        false,
-        compute_g_tan ? gpu_tt.d_facet_m6 : nullptr,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_facet_current,
-        gpu_tt.d_facet_weighted_dphi,
-        gpu_tt.d_facet_max_abs_dphi,
-        gpu_tt.d_facet_dphi);
-    residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        n_nodes,
-        gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-        gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-        gpu_tt.d_facet_r3,
-        gpu_tt.d_is_essential,
-        gpu_tt.d_phi,
-        gpu_tt.d_res_total,
-        nullptr,
-        gpu_tt.d_free_res_sq);
+    if (!launch_assemble_barrier_gpu(
+            gpu_tt, gpu_tt.d_phi, nullptr, barrier,
+            compute_g_tan, true, false,
+            gpu_tt.d_facet_current,
+            gpu_tt.d_facet_weighted_dphi,
+            gpu_tt.d_facet_max_abs_dphi,
+            gpu_tt.d_facet_dphi,
+            "assemble(nonlinear post)", stream, error) ||
+        !launch_gather_residual_rhs_gpu(
+            gpu_tt, gpu_tt.d_phi,
+            gpu_tt.d_res_total, nullptr, gpu_tt.d_free_res_sq,
+            "residual_rhs(nonlinear post)", stream, error)) {
+        return false;
+    }
     const int m_count = static_cast<int>(gpu_tt.minus_term_count);
     const int blocks_m = std::max(1, (m_count + kBlockSize - 1) / kBlockSize);
     gather_terminal_current_terms_kernel<<<blocks_m, kBlockSize, 0, stream>>>(
@@ -2123,33 +2459,16 @@ bool solve_nonlinear_robin_gpu(
                 return false;
             }
         } else {
-            // d_facet_m6 is already populated with R_jac at d_phi!
-            facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                gpu_tt.d_phi,
-                gpu_tt.d_phi_dir_unit,
-                barrier,
-                false,
-                false,
-                true,
-                nullptr,
-                gpu_tt.d_facet_r3,
-                nullptr, nullptr, nullptr, nullptr);
-            residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-                n_nodes,
-                gpu_tt.d_kbulk_row_ptr, gpu_tt.d_kbulk_col_idx, gpu_tt.d_kbulk_vals,
-                gpu_tt.d_node_bar_offsets, gpu_tt.d_node_bar_facet, gpu_tt.d_node_bar_side_corner,
-                gpu_tt.d_facet_r3,
-                gpu_tt.d_is_essential,
-                gpu_tt.d_phi_dir_unit,
-                nullptr,
-                gpu_tt.d_sys_rhs,
-                nullptr);
-            if (!cuda_ok(cudaPeekAtLastError(), "tangent rhs kernels", error) ||
+            // Jacobian matrix terms (d_facet_m6 in 2A / d_facet_sigma_jac in 2B) are already populated at d_phi!
+            if (!launch_assemble_barrier_gpu(
+                    gpu_tt, gpu_tt.d_phi, gpu_tt.d_phi_dir_unit, barrier,
+                    false, false, true,
+                    nullptr, nullptr, nullptr, nullptr,
+                    "assemble(tangent rhs)", stream, error) ||
+                !launch_gather_residual_rhs_gpu(
+                    gpu_tt, gpu_tt.d_phi_dir_unit,
+                    nullptr, gpu_tt.d_sys_rhs, nullptr,
+                    "residual_rhs(tangent rhs)", stream, error) ||
                 !cudss_refactor_and_solve(gpu_tt, gpu_tt.d_sys_rhs, gpu_tt.d_delta_phi, stream, error)) {
                 return false;
             }
@@ -2158,17 +2477,10 @@ bool solve_nonlinear_robin_gpu(
                 n_nodes, gpu_tt.d_node_role,
                 gpu_tt.d_phi_dir_unit, 1.0, gpu_tt.d_delta_phi,
                 1.0, 0.0, gpu_tt.d_phi_cand);
-            facet_gtan_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-                n_facets,
-                gpu_tt.d_m0, gpu_tt.d_m1, gpu_tt.d_m2,
-                gpu_tt.d_p0, gpu_tt.d_p1, gpu_tt.d_p2,
-                gpu_tt.d_area,
-                gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
-                gpu_tt.d_phi,
-                gpu_tt.d_phi_cand,
-                barrier,
-                gpu_tt.d_facet_gtan);
-            if (!cuda_ok(cudaPeekAtLastError(), "tangent gtan kernel", error) ||
+            if (!cuda_ok(cudaPeekAtLastError(), "add_and_clamp(nonlinear gtan)", error) ||
+                !launch_facet_gtan_gpu(
+                    gpu_tt, gpu_tt.d_phi, gpu_tt.d_phi_cand, barrier,
+                    "tangent gtan kernel", stream, error) ||
                 !launch_reduce_scalar(gpu_tt.d_facet_gtan, n_facets, false,
                                       gpu_tt.d_reduce_partials, gpu_tt.reduce_capacity,
                                       gpu_tt.d_gtan_scalar, stream, error) ||
@@ -2346,6 +2658,209 @@ bool build_lower_csr_and_gather_tables(
     return true;
 }
 
+bool build_lower_csr_and_gather_tables_2b(
+    const TunnelBarrierGpuBuildInput &in,
+    std::vector<int32_t> &out_row_ptr,
+    std::vector<int32_t> &out_col_idx,
+    std::vector<double> &out_base_vals,
+    std::vector<uint32_t> &out_csr_2b_offsets,
+    std::vector<uint32_t> &out_csr_2b_facet,
+    std::vector<double> &out_csr_2b_kunit,
+    std::vector<uint32_t> &out_node_2b_offsets,
+    std::vector<uint32_t> &out_node_2b_elem_slot,
+    std::vector<uint32_t> &out_facet_2b_offsets,
+    std::vector<uint32_t> &out_facet_2b_elems,
+    std::string &error)
+{
+    const uint32_t n = in.n_nodes;
+    const size_t n_facets = in.minus_facets->size();
+    const size_t n_bar = in.bar_elem_facet_idx.size();
+    if (n_bar == 0u || !(in.barrier_thickness_m > 0.0) ||
+        in.bar_elem_dofs.size() != n_bar * 6u ||
+        in.bar_elem_k_unit.size() != n_bar * 36u ||
+        in.bar_elem_flux_vec.size() != n_bar * 6u) {
+        error = "GPU 2B tunnel transport build input has invalid barrier element tables";
+        return false;
+    }
+
+    std::vector<std::vector<int32_t>> row_cols(n);
+    for (uint32_t r = 0u; r < n; ++r) {
+        if (in.is_essential[r] != 0u) {
+            row_cols[r].push_back(static_cast<int32_t>(r));
+            continue;
+        }
+        const int32_t k_begin = in.k_bulk_row_ptr[r];
+        const int32_t k_end = in.k_bulk_row_ptr[r + 1u];
+        for (int32_t idx = k_begin; idx < k_end; ++idx) {
+            const int32_t c = in.k_bulk_col_idx[idx];
+            if (c >= 0 && c <= static_cast<int32_t>(r) && in.is_essential[static_cast<size_t>(c)] == 0u) {
+                row_cols[r].push_back(c);
+            }
+        }
+        row_cols[r].push_back(static_cast<int32_t>(r));
+    }
+
+    for (size_t e = 0u; e < n_bar; ++e) {
+        const size_t base = e * 6u;
+        for (int a = 0; a < 6; ++a) {
+            const uint32_t ra = in.bar_elem_dofs[base + a];
+            if (ra >= n || in.is_essential[ra] != 0u) {
+                continue;
+            }
+            for (int b = 0; b < 6; ++b) {
+                const uint32_t cb = in.bar_elem_dofs[base + b];
+                if (cb >= n || in.is_essential[cb] != 0u || cb > ra) {
+                    continue;
+                }
+                row_cols[ra].push_back(static_cast<int32_t>(cb));
+            }
+        }
+    }
+
+    out_row_ptr.assign(static_cast<size_t>(n) + 1u, 0);
+    for (uint32_t r = 0u; r < n; ++r) {
+        auto &cols = row_cols[r];
+        std::sort(cols.begin(), cols.end());
+        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+        if (cols.empty() || cols.back() != static_cast<int32_t>(r)) {
+            error = "2B lower CSR construction missing diagonal on row " + std::to_string(r);
+            return false;
+        }
+        const size_t next_sz = static_cast<size_t>(out_row_ptr[r]) + cols.size();
+        if (next_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            error = "tunnel 2B lower CSR exceeds int32 nnz";
+            return false;
+        }
+        out_row_ptr[r + 1u] = static_cast<int32_t>(next_sz);
+    }
+
+    const size_t nnz = static_cast<size_t>(out_row_ptr[n]);
+    out_col_idx.resize(nnz);
+    out_base_vals.assign(nnz, 0.0);
+    for (uint32_t r = 0u; r < n; ++r) {
+        const auto &cols = row_cols[r];
+        const int32_t base_idx = out_row_ptr[r];
+        for (size_t k = 0u; k < cols.size(); ++k) {
+            out_col_idx[static_cast<size_t>(base_idx) + k] = cols[k];
+        }
+        if (in.is_essential[r] != 0u) {
+            out_base_vals[static_cast<size_t>(base_idx)] = 1.0;
+        } else {
+            const int32_t k_begin = in.k_bulk_row_ptr[r];
+            const int32_t k_end = in.k_bulk_row_ptr[r + 1u];
+            for (int32_t j = k_begin; j < k_end; ++j) {
+                const int32_t c = in.k_bulk_col_idx[j];
+                if (c < 0 || c > static_cast<int32_t>(r) || in.is_essential[static_cast<size_t>(c)] != 0u) {
+                    continue;
+                }
+                const auto it = std::lower_bound(cols.begin(), cols.end(), c);
+                if (it != cols.end() && *it == c) {
+                    const size_t pos = static_cast<size_t>(base_idx) +
+                                       static_cast<size_t>(it - cols.begin());
+                    out_base_vals[pos] += in.k_bulk_vals[j];
+                }
+            }
+        }
+    }
+
+    auto find_entry = [&](uint32_t r, int32_t c) -> size_t {
+        const auto &cols = row_cols[r];
+        const auto it = std::lower_bound(cols.begin(), cols.end(), c);
+        return static_cast<size_t>(out_row_ptr[r]) + static_cast<size_t>(it - cols.begin());
+    };
+
+    std::vector<std::vector<std::pair<uint32_t, double>>> slot_terms(nnz);
+    for (size_t e = 0u; e < n_bar; ++e) {
+        const uint32_t f = in.bar_elem_facet_idx[e];
+        if (f >= n_facets) {
+            error = "2B barrier element facet index out of range";
+            return false;
+        }
+        const size_t base_d = e * 6u;
+        const size_t base_k = e * 36u;
+        for (int a = 0; a < 6; ++a) {
+            const uint32_t ra = in.bar_elem_dofs[base_d + a];
+            if (in.is_essential[ra] != 0u) {
+                continue;
+            }
+            for (int b = 0; b < 6; ++b) {
+                const uint32_t cb = in.bar_elem_dofs[base_d + b];
+                if (in.is_essential[cb] != 0u || cb > ra) {
+                    continue;
+                }
+                const double k_ab = in.bar_elem_k_unit[base_k + static_cast<size_t>(a * 6 + b)];
+                const size_t slot = find_entry(ra, static_cast<int32_t>(cb));
+                auto &vec = slot_terms[slot];
+                bool merged = false;
+                for (auto &kv : vec) {
+                    if (kv.first == f) {
+                        kv.second += k_ab;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    vec.emplace_back(f, k_ab);
+                }
+            }
+        }
+    }
+
+    out_csr_2b_offsets.assign(nnz + 1u, 0u);
+    size_t total_csr_terms = 0u;
+    for (size_t s = 0u; s < nnz; ++s) {
+        total_csr_terms += slot_terms[s].size();
+        out_csr_2b_offsets[s + 1u] = static_cast<uint32_t>(total_csr_terms);
+    }
+    out_csr_2b_facet.reserve(total_csr_terms);
+    out_csr_2b_kunit.reserve(total_csr_terms);
+    for (size_t s = 0u; s < nnz; ++s) {
+        for (const auto &kv : slot_terms[s]) {
+            out_csr_2b_facet.push_back(kv.first);
+            out_csr_2b_kunit.push_back(kv.second);
+        }
+    }
+
+    out_node_2b_offsets.assign(static_cast<size_t>(n) + 1u, 0u);
+    for (size_t e = 0u; e < n_bar; ++e) {
+        const size_t base_d = e * 6u;
+        for (int a = 0; a < 6; ++a) {
+            out_node_2b_offsets[in.bar_elem_dofs[base_d + a] + 1u] += 1u;
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        out_node_2b_offsets[i + 1u] += out_node_2b_offsets[i];
+    }
+    out_node_2b_elem_slot.assign(out_node_2b_offsets.back(), 0u);
+    {
+        std::vector<uint32_t> cur = out_node_2b_offsets;
+        for (size_t e = 0u; e < n_bar; ++e) {
+            const size_t base_d = e * 6u;
+            for (int a = 0; a < 6; ++a) {
+                const uint32_t dof = in.bar_elem_dofs[base_d + a];
+                out_node_2b_elem_slot[cur[dof]++] = static_cast<uint32_t>(base_d + a);
+            }
+        }
+    }
+
+    out_facet_2b_offsets.assign(n_facets + 1u, 0u);
+    for (size_t e = 0u; e < n_bar; ++e) {
+        out_facet_2b_offsets[in.bar_elem_facet_idx[e] + 1u] += 1u;
+    }
+    for (size_t f = 0u; f < n_facets; ++f) {
+        out_facet_2b_offsets[f + 1u] += out_facet_2b_offsets[f];
+    }
+    out_facet_2b_elems.assign(out_facet_2b_offsets.back(), 0u);
+    {
+        std::vector<uint32_t> cur = out_facet_2b_offsets;
+        for (size_t e = 0u; e < n_bar; ++e) {
+            const uint32_t f = in.bar_elem_facet_idx[e];
+            out_facet_2b_elems[cur[f]++] = static_cast<uint32_t>(e);
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool gpu_tunnel_transport_available() noexcept
@@ -2402,6 +2917,9 @@ bool gpu_tunnel_transport_initialize(
         ? static_cast<uint32_t>(in.vcma_facet_to_barrier_facet->size())
         : 0u;
     state->total_area = in.total_area;
+    state->is_volumetric_2b = in.is_volumetric_2b;
+    state->barrier_thickness_m = in.barrier_thickness_m;
+    state->n_bar_elems = static_cast<uint32_t>(in.bar_elem_facet_idx.size());
 
     std::vector<int32_t> lower_row_ptr;
     std::vector<int32_t> lower_col_idx;
@@ -2409,7 +2927,23 @@ bool gpu_tunnel_transport_initialize(
     std::vector<uint32_t> csr_bar_offsets;
     std::vector<uint32_t> csr_bar_facet;
     std::vector<uint8_t> csr_bar_pair_sign;
-    if (!build_lower_csr_and_gather_tables(
+    std::vector<uint32_t> csr_2b_offsets;
+    std::vector<uint32_t> csr_2b_facet;
+    std::vector<double> csr_2b_kunit;
+    std::vector<uint32_t> node_2b_offsets;
+    std::vector<uint32_t> node_2b_elem_slot;
+    std::vector<uint32_t> facet_2b_offsets;
+    std::vector<uint32_t> facet_2b_elems;
+    if (in.is_volumetric_2b) {
+        if (!build_lower_csr_and_gather_tables_2b(
+                in, lower_row_ptr, lower_col_idx, lower_base_vals,
+                csr_2b_offsets, csr_2b_facet, csr_2b_kunit,
+                node_2b_offsets, node_2b_elem_slot,
+                facet_2b_offsets, facet_2b_elems, error)) {
+            if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INVALID; }
+            return false;
+        }
+    } else if (!build_lower_csr_and_gather_tables(
             in, lower_row_ptr, lower_col_idx, lower_base_vals,
             csr_bar_offsets, csr_bar_facet, csr_bar_pair_sign, error)) {
         if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INTERNAL; }
@@ -2423,8 +2957,10 @@ bool gpu_tunnel_transport_initialize(
     std::vector<int32_t> k_col_idx(in.k_bulk_col_idx, in.k_bulk_col_idx + k_nnz);
     std::vector<double> k_vals(in.k_bulk_vals, in.k_bulk_vals + k_nnz);
 
-    // Node-to-barrier-facet gather CSR
-    std::vector<uint32_t> node_bar_offsets(static_cast<size_t>(in.n_nodes) + 1u, 0u);
+    // Node-to-barrier-facet gather CSR (used for 2A; empty offsets in 2B)
+    std::vector<uint32_t> node_bar_offsets;
+    std::vector<uint32_t> node_bar_facet;
+    std::vector<uint8_t> node_bar_sc;
     std::vector<uint32_t> m0(state->n_facets), m1(state->n_facets), m2(state->n_facets);
     std::vector<uint32_t> p0(state->n_facets), p1(state->n_facets), p2(state->n_facets);
     for (size_t f = 0u; f < state->n_facets; ++f) {
@@ -2432,17 +2968,22 @@ bool gpu_tunnel_transport_initialize(
         const auto &pt = (*in.plus_facets)[f];
         m0[f] = mt[0]; m1[f] = mt[1]; m2[f] = mt[2];
         p0[f] = pt[0]; p1[f] = pt[1]; p2[f] = pt[2];
-        for (size_t c = 0u; c < 3u; ++c) {
-            node_bar_offsets[mt[c] + 1u] += 1u;
-            node_bar_offsets[pt[c] + 1u] += 1u;
+    }
+    if (!in.is_volumetric_2b) {
+        node_bar_offsets.assign(static_cast<size_t>(in.n_nodes) + 1u, 0u);
+        for (size_t f = 0u; f < state->n_facets; ++f) {
+            const auto &mt = (*in.minus_facets)[f];
+            const auto &pt = (*in.plus_facets)[f];
+            for (size_t c = 0u; c < 3u; ++c) {
+                node_bar_offsets[mt[c] + 1u] += 1u;
+                node_bar_offsets[pt[c] + 1u] += 1u;
+            }
         }
-    }
-    for (uint32_t i = 0u; i < in.n_nodes; ++i) {
-        node_bar_offsets[i + 1u] += node_bar_offsets[i];
-    }
-    std::vector<uint32_t> node_bar_facet(node_bar_offsets.back(), 0u);
-    std::vector<uint8_t> node_bar_sc(node_bar_offsets.back(), 0u);
-    {
+        for (uint32_t i = 0u; i < in.n_nodes; ++i) {
+            node_bar_offsets[i + 1u] += node_bar_offsets[i];
+        }
+        node_bar_facet.assign(node_bar_offsets.back(), 0u);
+        node_bar_sc.assign(node_bar_offsets.back(), 0u);
         std::vector<uint32_t> cur = node_bar_offsets;
         for (size_t f = 0u; f < state->n_facets; ++f) {
             for (size_t c = 0u; c < 3u; ++c) {
@@ -2485,6 +3026,9 @@ bool gpu_tunnel_transport_initialize(
     });
     state->reduce_capacity = std::max(1, (max_reduce_elems + kBlockSize - 1) / kBlockSize);
 
+    const std::vector<uint8_t> &m_validation_vec =
+        in.m_validation_dof.empty() ? in.active_dof : in.m_validation_dof;
+
     // Upload matrix/topology/workspace arrays
     if (!alloc_upload(lower_row_ptr, state->d_lower_row_ptr, state->total_device_bytes, "lower_row_ptr", error) ||
         !alloc_upload(lower_col_idx, state->d_lower_col_idx, state->total_device_bytes, "lower_col_idx", error) ||
@@ -2507,10 +3051,27 @@ bool gpu_tunnel_transport_initialize(
         !alloc_upload(p2, state->d_p2, state->total_device_bytes, "p2", error) ||
         !alloc_upload(*in.facet_areas, state->d_area, state->total_device_bytes, "facet_areas", error) ||
         !alloc_upload(in.active_dof, state->d_active_dof, state->total_device_bytes, "active_dof", error) ||
+        !alloc_upload(m_validation_vec, state->d_m_validation_dof, state->total_device_bytes, "m_validation_dof", error) ||
         !alloc_upload(in.is_essential, state->d_is_essential, state->total_device_bytes, "is_essential", error) ||
         !alloc_upload(node_role, state->d_node_role, state->total_device_bytes, "node_role", error) ||
         !alloc_upload(minus_terms, state->d_minus_term_nodes, state->total_device_bytes, "minus_term_nodes", error) ||
         !alloc_upload(barrier_nodes, state->d_barrier_nodes, state->total_device_bytes, "barrier_nodes", error) ||
+        (in.is_volumetric_2b &&
+         (!alloc_upload(in.bar_elem_dofs, state->d_bar_elem_dofs, state->total_device_bytes, "bar_elem_dofs", error) ||
+          !alloc_upload(in.bar_elem_facet_idx, state->d_bar_elem_facet_idx, state->total_device_bytes, "bar_elem_facet_idx", error) ||
+          !alloc_upload(in.bar_elem_k_unit, state->d_bar_elem_k_unit, state->total_device_bytes, "bar_elem_k_unit", error) ||
+          !alloc_upload(in.bar_elem_flux_vec, state->d_bar_elem_flux_vec, state->total_device_bytes, "bar_elem_flux_vec", error) ||
+          !alloc_zero<double>(static_cast<size_t>(state->n_bar_elems) * 6u, state->d_bar_elem_r6, state->total_device_bytes, "bar_elem_r6", error) ||
+          !alloc_zero<double>(state->n_bar_elems, state->d_bar_elem_scalar, state->total_device_bytes, "bar_elem_scalar", error) ||
+          !alloc_zero<double>(state->n_facets, state->d_facet_sigma_eff, state->total_device_bytes, "facet_sigma_eff", error) ||
+          !alloc_zero<double>(state->n_facets, state->d_facet_sigma_jac, state->total_device_bytes, "facet_sigma_jac", error) ||
+          !alloc_upload(csr_2b_offsets, state->d_csr_2b_offsets, state->total_device_bytes, "csr_2b_offsets", error) ||
+          !alloc_upload(csr_2b_facet, state->d_csr_2b_facet, state->total_device_bytes, "csr_2b_facet", error) ||
+          !alloc_upload(csr_2b_kunit, state->d_csr_2b_kunit, state->total_device_bytes, "csr_2b_kunit", error) ||
+          !alloc_upload(node_2b_offsets, state->d_node_2b_offsets, state->total_device_bytes, "node_2b_offsets", error) ||
+          !alloc_upload(node_2b_elem_slot, state->d_node_2b_elem_slot, state->total_device_bytes, "node_2b_elem_slot", error) ||
+          !alloc_upload(facet_2b_offsets, state->d_facet_2b_offsets, state->total_device_bytes, "facet_2b_offsets", error) ||
+          !alloc_upload(facet_2b_elems, state->d_facet_2b_elems, state->total_device_bytes, "facet_2b_elems", error))) ||
         (in.vcma_facet_to_barrier_facet != nullptr &&
          !alloc_upload(*in.vcma_facet_to_barrier_facet, state->d_vcma_map, state->total_device_bytes, "vcma_map", error)) ||
         !alloc_zero<double>(in.n_nodes, state->d_unit_mx, state->total_device_bytes, "unit_mx", error) ||
@@ -2669,38 +3230,16 @@ bool gpu_tunnel_transport_initialize(
         if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INTERNAL; }
         return false;
     }
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        state->d_m0, state->d_m1, state->d_m2,
-        state->d_p0, state->d_p1, state->d_p2,
-        state->d_area,
-        state->d_unit_mx, state->d_unit_my, state->d_unit_mz,
-        nullptr,
-        state->d_phi_dir_unit,
-        barrier_p0,
-        true, false, true,
-        state->d_facet_m6, state->d_facet_r3,
-        nullptr, nullptr, nullptr, nullptr);
-    const int blocks_nnz = std::max(1, (static_cast<int>(state->lower_nnz) + kBlockSize - 1) / kBlockSize);
-    csr_gather_lower_vals_kernel<<<blocks_nnz, kBlockSize, 0, stream>>>(
-        static_cast<int>(state->lower_nnz),
-        state->d_lower_base_vals,
-        state->d_csr_bar_offsets,
-        state->d_csr_bar_facet,
-        state->d_csr_bar_pair_sign,
-        state->d_facet_m6,
-        state->d_lower_vals);
-    residual_and_rhs_gather_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        n_nodes,
-        state->d_kbulk_row_ptr, state->d_kbulk_col_idx, state->d_kbulk_vals,
-        state->d_node_bar_offsets, state->d_node_bar_facet, state->d_node_bar_side_corner,
-        state->d_facet_r3,
-        state->d_is_essential,
-        state->d_phi_dir_unit,
-        nullptr,
-        state->d_sys_rhs,
-        nullptr);
-    if (!cuda_ok(cudaPeekAtLastError(), "initial parallel matrix assembly", error) ||
+    if (!launch_assemble_barrier_gpu(
+            *state, nullptr, state->d_phi_dir_unit, barrier_p0,
+            true, false, true,
+            nullptr, nullptr, nullptr, nullptr,
+            "initial parallel barrier assembly", stream, error) ||
+        !launch_gather_csr_vals_gpu(*state, stream, error) ||
+        !launch_gather_residual_rhs_gpu(
+            *state, state->d_phi_dir_unit,
+            nullptr, state->d_sys_rhs, nullptr,
+            "initial parallel matrix assembly", stream, error) ||
         !cuda_ok(cudaStreamSynchronize(stream), "sync initial parallel assembly", error)) {
         if (error_code_out != nullptr) { *error_code_out = FULLMAG_FEM_ERR_INTERNAL; }
         return false;
@@ -2780,19 +3319,12 @@ bool gpu_tunnel_transport_initialize(
         n_nodes, state->d_node_role,
         state->d_phi_dir_unit, 1.0, state->d_delta_phi,
         1.0, 0.0, state->d_unit_phi);
-    facet_robin_assemble_kernel<<<blocks_facets, kBlockSize, 0, stream>>>(
-        n_facets,
-        state->d_m0, state->d_m1, state->d_m2,
-        state->d_p0, state->d_p1, state->d_p2,
-        state->d_area,
-        state->d_unit_mx, state->d_unit_my, state->d_unit_mz,
-        state->d_unit_phi,
-        nullptr,
-        barrier_p0,
-        false, true, false,
-        nullptr, state->d_facet_r3, state->d_unit_facet_current,
-        nullptr, nullptr, nullptr);
-    if (!cuda_ok(cudaPeekAtLastError(), "parallel reference post kernels", error) ||
+    if (!cuda_ok(cudaPeekAtLastError(), "add_and_clamp_solution(parallel ref)", error) ||
+        !launch_assemble_barrier_gpu(
+            *state, state->d_unit_phi, nullptr, barrier_p0,
+            false, true, false,
+            state->d_unit_facet_current, nullptr, nullptr, nullptr,
+            "parallel reference post kernels", stream, error) ||
         !launch_reduce_scalar(state->d_unit_facet_current, n_facets, false,
                               state->d_reduce_partials, state->reduce_capacity,
                               state->d_scalar_tmp, stream, error) ||
@@ -2808,7 +3340,9 @@ bool gpu_tunnel_transport_initialize(
     }
 
     tt.r_p_ref_4t_ohm = (i_p_ref > 0.0) ? (1.0 / i_p_ref) : 0.0;
-    tt.resolved_solver = "fem_charge_tunnel_robin_cudss_cuda_v1";
+    tt.resolved_solver = in.is_volumetric_2b
+        ? "fem_charge_tunnel_volumetric_cudss_cuda_v1"
+        : "fem_charge_tunnel_robin_cudss_cuda_v1";
     tt.gpu = std::move(state);
     record_host_to_device(ctx.transfer_audit.audit, tt.gpu->total_device_bytes);
     return true;
@@ -2991,7 +3525,8 @@ bool gpu_tunnel_transport_evaluate_stage(
         return false;
     }
     validate_and_extract_unit_m_kernel<<<blocks_nodes, kBlockSize, 0, stream>>>(
-        m.x, m.y, m.z, gpu_tt.d_active_dof,
+        m.x, m.y, m.z,
+        (gpu_tt.d_m_validation_dof != nullptr) ? gpu_tt.d_m_validation_dof : gpu_tt.d_active_dof,
         gpu_tt.d_unit_mx, gpu_tt.d_unit_my, gpu_tt.d_unit_mz,
         gpu_tt.d_bad_mag_flag, n_nodes);
     if (!cuda_ok(cudaPeekAtLastError(), "validate_and_extract_unit_m_kernel", reason)) {

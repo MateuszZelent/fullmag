@@ -18,6 +18,7 @@ pub mod multilayer;
 pub mod multilayer_mtj;
 pub mod multilayer_mtj_oersted;
 pub mod multilayer_mtj_transport;
+pub mod multilayer_tier2_spin_transport;
 pub mod mtj_observables;
 pub mod newell;
 pub mod periodic;

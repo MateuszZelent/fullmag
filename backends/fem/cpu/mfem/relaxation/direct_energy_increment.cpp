@@ -41,6 +41,14 @@ relaxation::EnergyDifference direct_energy_difference(
             invalid.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
         return invalid;
     }
+    if (ctx.tier2_spin_transport.enabled && ctx.tier2_spin_transport.apply_torque_in_rk) {
+        error = std::string(algorithm_name) +
+            " rejects non-conservative Tier-2 Valet-Fert spin torque in conservative minimization";
+        relaxation::EnergyDifference invalid{};
+        invalid.delta_joules = invalid.absolute_term_sum_joules =
+            invalid.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+        return invalid;
+    }
     if (ctx.interfacial_anisotropy.enabled &&
         ctx.interfacial_anisotropy.m_dependent_nonvariational) {
         error = std::string(algorithm_name) +

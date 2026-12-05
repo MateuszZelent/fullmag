@@ -821,7 +821,12 @@ bool refresh_mtj_transport_and_fields(
                 return false;
             }
         }
-    } else if (ctx.mtj_transport != nullptr) {
+        if (ctx.tier2_transport != nullptr) {
+            if (!launch_multilayer_tier2_stage_eval_fp64(ctx, t_stage, dt_stage, stage_idx)) {
+                return false;
+            }
+        }
+    } else if (ctx.mtj_transport != nullptr || ctx.tier2_transport != nullptr) {
         ctx.last_error = "multilayer MTJ transport/circuit requires FP64 precision";
         return false;
     }

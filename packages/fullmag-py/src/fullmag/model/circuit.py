@@ -34,7 +34,7 @@ def _normalize_optional_mapping_or_ir(value: object, name: str) -> dict[str, obj
         return {str(k): v for k, v in value.items()}
     if isinstance(value, str):
         return {"drive_id": require_non_empty(value, name)}
-    raise TypeError(f"{name} must be an authoring object with to_ir(), a mapping, or None")
+    raise TypeError(f"{name} must be an authoring object with to_ir(), a mapping, a drive_id str, or None")
 
 
 @dataclass(frozen=True, slots=True)

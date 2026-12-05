@@ -75,6 +75,11 @@ pub(crate) struct StageM2CoupledProvider {
 
 impl StageM2CoupledProvider {
     pub(crate) fn from_plan(plan: &FemPlanIR) -> Result<Option<Self>, RunError> {
+        if !super::stage_transport::plan_requests_stage_transport_callback(plan)
+            && !super::stage_oersted::plan_requests_stage_oersted_callback(plan)
+        {
+            return Ok(None);
+        }
         let Some(prepared) = preflight_transport_plans(plan)?.into_iter().next() else {
             return Ok(None);
         };

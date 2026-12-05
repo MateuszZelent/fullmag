@@ -40,7 +40,31 @@ mod stage_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod steady_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod tier2_spin_transport;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use mtj_transport::{solve_fem_mtj_tunnel_transport_cpu, FemTunnelOracleResult};
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub use tier2_spin_transport::{
+    attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,
+    FemTier2FieldsSnapshot, FemTier2InterfaceObsSummary, FemTier2SessionResult,
+    FemTier2SpinStateSummary,
+};
+
+/// Returns the `SolvedAntennaDrive` ID consumed by an MTJ circuit field line, if any.
+pub(crate) fn mtj_circuit_consumed_antenna_drive_id(plan: &fullmag_ir::FemPlanIR) -> Option<&str> {
+    match plan
+        .mtj_interfaces
+        .as_ref()
+        .and_then(|mtj| mtj.tunnel_transport.as_ref())
+        .and_then(|tr| tr.oersted.field_line_basis.as_ref())
+    {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            ..
+        }) => Some(drive_id.as_str()),
+        _ => None,
+    }
+}
 #[allow(unused_imports)]
 pub(crate) use availability::{
     is_cpu_available, is_gpu_available, native_availability, native_frequency_domain_availability,
@@ -112,6 +136,8 @@ pub(crate) use stage_coupled::StageM2CoupledProvider;
 pub(crate) use stage_oersted::{plan_requests_stage_oersted_callback, StageOerstedProvider};
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) use stage_transport::{plan_requests_stage_transport_callback, StageTransportProvider};
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) use tier2_spin_transport::plan_has_tier2_spin_transport;
 #[cfg(all(test, any(feature = "fem-gpu", feature = "fem-native")))]
 pub(crate) use steady_transport::test_resolved_plan as test_resolved_steady_transport_plan;
 #[allow(unused_imports)]
@@ -815,6 +841,28 @@ fn pack_native_mixed_body_certificate(
                     .collect(),
             )
         } else if let Some(v3) = report.mixed_layer_topology_certificate_v3.as_ref() {
+            let (nm_solid_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+            let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
+            let mag_regions: Vec<(&str, u32)> = v3
+                .magnetic_regions
+                .iter()
+                .filter(|r| !nm_solid_markers.contains(&r.body_marker))
+                .map(|r| (r.object_id.as_str(), r.body_marker))
+                .collect();
+            if mag_regions.is_empty() {
+                return Ok(None);
+            }
+            let mag_object_ids: BTreeSet<&str> =
+                mag_regions.iter().map(|&(oid, _)| oid).collect();
+            let mag_pairs: Vec<_> = v3
+                .body_separation_pairs
+                .iter()
+                .filter(|p| {
+                    mag_object_ids.contains(p.body_a.as_str())
+                        && mag_object_ids.contains(p.body_b.as_str())
+                })
+                .collect();
+
             let split_demag_admitted = !plan.enable_demag
                 || (!v3.scalar_potential_tie_pairs.is_empty()
                     && matches!(
@@ -824,7 +872,7 @@ fn pack_native_mixed_body_certificate(
                                 | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
                         )
                     ));
-            if !v3.body_separation_pairs.iter().all(|pair| {
+            if !mag_pairs.iter().all(|pair| {
                 (matches!(
                     pair.contact_state.as_str(),
                     "separated" | "spacer_coupled"
@@ -838,12 +886,9 @@ fn pack_native_mixed_body_certificate(
                 return Ok(None);
             }
             (
-                v3.magnetic_regions
-                    .iter()
-                    .map(|r| (r.object_id.as_str(), r.body_marker))
-                    .collect(),
-                v3.body_separation_pairs
-                    .iter()
+                mag_regions,
+                mag_pairs
+                    .into_iter()
                     .map(|p| {
                         let mapped_state = if p.contact_state == "touching_split_interface" {
                             "touching_split_interface"
@@ -1329,28 +1374,56 @@ fn resolve_fem_object_element_marker(
 pub(super) fn non_magnetic_solid_markers_and_objects(
     plan: &fullmag_ir::FemPlanIR,
 ) -> (Vec<u32>, BTreeSet<String>) {
-    let Some(mech) = plan.mechanics.as_ref() else {
-        return (Vec::new(), BTreeSet::new());
-    };
-    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
-        return (Vec::new(), BTreeSet::new());
-    }
     let mut fm_markers = BTreeSet::new();
     let mut nm_markers = BTreeSet::new();
     let mut nm_objects = BTreeSet::new();
-    for mat in &mech.materials_voigt_lab {
-        let marker = resolve_fem_object_element_marker(
-            plan,
-            &mat.object_id,
-            &mat.geometry_name,
-            u32::from(mat.material_id),
-        );
-        if mat.is_ferromagnet {
-            fm_markers.insert(marker);
-        } else {
-            nm_markers.insert(marker);
-            nm_objects.insert(mat.object_id.clone());
-            nm_objects.insert(mat.geometry_name.clone());
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if !plan.is_elastic_only() && !mech.materials_voigt_lab.is_empty() {
+            for mat in &mech.materials_voigt_lab {
+                let marker = resolve_fem_object_element_marker(
+                    plan,
+                    &mat.object_id,
+                    &mat.geometry_name,
+                    u32::from(mat.material_id),
+                );
+                if mat.is_ferromagnet {
+                    fm_markers.insert(marker);
+                } else {
+                    nm_markers.insert(marker);
+                    nm_objects.insert(mat.object_id.clone());
+                    nm_objects.insert(mat.geometry_name.clone());
+                }
+            }
+        }
+    }
+    if let Ok(Some((_, tier2))) = tier2_spin_transport::tier2_plan_entry(plan) {
+        if tier2.element_materials.len() == plan.mesh.element_markers.len() {
+            for (elem_idx, mat) in tier2.element_materials.iter().enumerate() {
+                let marker = plan.mesh.element_markers[elem_idx];
+                if marker == 0 {
+                    continue;
+                }
+                if mat.is_magnetic {
+                    fm_markers.insert(marker);
+                } else {
+                    nm_markers.insert(marker);
+                }
+            }
+            for seg in &plan.object_segments {
+                let start = seg.element_start as usize;
+                let end = start.saturating_add(seg.element_count as usize);
+                if start < end
+                    && end <= tier2.element_materials.len()
+                    && tier2.element_materials[start..end]
+                        .iter()
+                        .all(|mat| !mat.is_magnetic)
+                {
+                    nm_objects.insert(seg.object_id.clone());
+                    if let Some(gid) = seg.geometry_id.as_ref() {
+                        nm_objects.insert(gid.clone());
+                    }
+                }
+            }
         }
     }
     let pure_nm_markers: Vec<u32> = nm_markers
@@ -1372,6 +1445,7 @@ fn normalized_native_runtime_element_markers(
     let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
 
     let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
+        || tier2_spin_transport::plan_has_tier2_spin_transport(plan)
         || plan.mechanics.as_ref().is_some_and(|m| {
             m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
                 && m.materials_voigt_lab.len() > 1
@@ -2352,11 +2426,13 @@ fn pack_native_regional_field_drives(
     let mut marker_storage = Vec::with_capacity(plan.field_drives.len());
     let mut point_storage = Vec::with_capacity(plan.field_drives.len());
     let mut geometry_node_storage = Vec::with_capacity(plan.field_drives.len());
+    let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(plan);
     if let Some(inactive) = plan.solved_antenna_drive_bases.iter().find(|basis| {
-        !basis.drive.activation.is_active_for(
-            plan.time_stage.study_kind,
-            plan.time_stage.active_stage_id.as_deref(),
-        )
+        Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+            && !basis.drive.activation.is_active_for(
+                plan.time_stage.study_kind,
+                plan.time_stage.active_stage_id.as_deref(),
+            )
     }) {
         return Err(RunError {
             message: format!(
@@ -2365,7 +2441,11 @@ fn pack_native_regional_field_drives(
             ),
         });
     }
-    let resolved_solved_bases = &plan.solved_antenna_drive_bases;
+    let resolved_solved_bases: Vec<&fullmag_ir::ResolvedSolvedAntennaDriveBasisIR> = plan
+        .solved_antenna_drive_bases
+        .iter()
+        .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+        .collect();
     let mut basis_storage = resolved_solved_bases
         .iter()
         .map(|basis| {
@@ -2633,7 +2713,7 @@ fn pack_native_regional_field_drives(
             },
         });
     }
-    for (index, (basis, values)) in resolved_solved_bases.iter().zip(&basis_storage).enumerate() {
+    for (index, (basis, values)) in resolved_solved_bases.iter().copied().zip(&basis_storage).enumerate() {
         if basis.field_xyz_apm_per_a.len() != plan.mesh.nodes.len() {
             return Err(RunError {
                 message: format!(
@@ -5323,7 +5403,26 @@ impl NativeFemBackend {
             local_node_map_identity: std::sync::Mutex::new(None),
         };
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
-        backend.mtj_transport_info = mtj_transport::configure_from_plan(backend.handle, plan)?;
+        if tier2_spin_transport::plan_has_tier2_spin_transport(plan) {
+            if let Some(tunnel) = plan
+                .mtj_interfaces
+                .as_ref()
+                .and_then(|mtj| mtj.tunnel_transport.as_ref())
+            {
+                if tunnel.external_circuit.is_some()
+                    || tunnel.oersted.enabled
+                    || tunnel.bind_vcma_voltage_view
+                {
+                    return Err(RunError {
+                        message: "FEM Tier-2 spin transport does not yet support simultaneous Tier-1 MTJ external_circuit, solved oersted, or VCMA coupling".to_string(),
+                    });
+                }
+            }
+            backend.mtj_transport_info = None;
+        } else {
+            backend.mtj_transport_info = mtj_transport::configure_from_plan(backend.handle, plan)?;
+        }
+        tier2_spin_transport::configure_from_plan(backend.handle, plan, backend.is_gpu_device)?;
         if configure_time_domain_mechanics {
             backend.configure_cpu_mechanics_if_needed(plan)?;
         }
@@ -10546,10 +10645,15 @@ fn validate_persistent_fem_initial_magnetization(
             ),
         });
     }
+    let (nm_solid_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+    let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
     let mut active_nodes = vec![plan.mesh.element_markers.is_empty(); node_count];
     for cell in plan.mesh.cells.iter() {
-        if !plan.mesh.element_markers.is_empty() && plan.mesh.element_markers[cell.ordinal] == 0 {
-            continue;
+        if !plan.mesh.element_markers.is_empty() {
+            let marker = plan.mesh.element_markers[cell.ordinal];
+            if marker == 0 || nm_solid_markers.contains(&marker) {
+                continue;
+            }
         }
         for node in cell.nodes {
             let node = *node as usize;
@@ -10728,9 +10832,16 @@ impl PersistentNativeFemSession {
         let fem_mesh_generation_id = stage_context.generation_id();
         let native_relaxation_step =
             crate::fem::relax::algorithm::native_step_control(runtime_plan.relaxation.as_ref());
+        let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(&runtime_plan);
+        let standalone_solved_bases: Vec<_> = runtime_plan
+            .solved_antenna_drive_bases
+            .iter()
+            .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+            .cloned()
+            .collect();
         let time_events = crate::time_events::build_native_fem_stage_event_schedule(
             &runtime_plan.field_drives,
-            &runtime_plan.solved_antenna_drive_bases,
+            &standalone_solved_bases,
             &runtime_plan.time_stage,
             until_seconds,
             &[],

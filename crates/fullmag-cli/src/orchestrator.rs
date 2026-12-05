@@ -4169,6 +4169,30 @@ fn current_antenna_solution_expectation(
         ))
 }
 
+fn mtj_circuit_consumed_antenna_drive_id_from_backend(
+    backend_plan: &BackendPlanIR,
+) -> Option<&str> {
+    let basis = match backend_plan {
+        BackendPlanIR::Fem(plan) => plan
+            .mtj_interfaces
+            .as_ref()
+            .and_then(|mtj| mtj.tunnel_transport.as_ref())
+            .and_then(|tr| tr.oersted.field_line_basis.as_ref()),
+        BackendPlanIR::FdmMultilayer(plan) => plan
+            .mtj_transport
+            .as_ref()
+            .and_then(|tr| tr.oersted.field_line_basis.as_ref()),
+        _ => None,
+    };
+    match basis {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            ..
+        }) => Some(drive_id.as_str()),
+        _ => None,
+    }
+}
+
 /// Validate activation before resolving any asset storage. Clear obsolete
 /// bases when this exact problem has no active antenna consumer.
 pub(super) fn prepare_solved_antenna_drive_activation(
@@ -4180,6 +4204,9 @@ pub(super) fn prepare_solved_antenna_drive_activation(
         .runtime_metadata
         .get("active_stage_id")
         .and_then(serde_json::Value::as_str);
+    let mtj_consumed_drive_id =
+        mtj_circuit_consumed_antenna_drive_id_from_backend(&execution_plan.backend_plan)
+            .map(str::to_owned);
     if !problem.solved_antenna_drives.is_empty() {
         let time_stage = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(&plan.time_stage),
@@ -4193,11 +4220,13 @@ pub(super) fn prepare_solved_antenna_drive_activation(
             bail!("solved antenna drive activation context differs between ProblemIR and execution plan");
         }
     }
-    if !problem.solved_antenna_drives.iter().any(|drive| {
-        drive
-            .activation
-            .is_active_for(problem.study.kind(), active_stage_id)
-    }) {
+    let has_active_drive = problem.solved_antenna_drives.iter().any(|drive| {
+        Some(drive.id.as_str()) == mtj_consumed_drive_id.as_deref()
+            || drive
+                .activation
+                .is_active_for(problem.study.kind(), active_stage_id)
+    });
+    if !has_active_drive {
         match &mut execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => plan.solved_antenna_drive_bases.clear(),
             BackendPlanIR::Fdm(plan) => plan.solved_antenna_drive_bases.clear(),
@@ -4208,7 +4237,15 @@ pub(super) fn prepare_solved_antenna_drive_activation(
     match &execution_plan.backend_plan {
         BackendPlanIR::Fem(_) | BackendPlanIR::Fdm(_) => {}
         BackendPlanIR::FdmMultilayer(_) => {
-            bail!("solved antenna drives are not supported by the FDM multilayer lane")
+            let has_non_mtj_active = problem.solved_antenna_drives.iter().any(|drive| {
+                Some(drive.id.as_str()) != mtj_consumed_drive_id.as_deref()
+                    && drive
+                        .activation
+                        .is_active_for(problem.study.kind(), active_stage_id)
+            });
+            if mtj_consumed_drive_id.is_none() || has_non_mtj_active {
+                bail!("solved antenna drives are not supported by the FDM multilayer lane");
+            }
         }
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
             bail!("retained-current H-only inspection is not a qualified solved LLG drive basis")
@@ -4241,19 +4278,26 @@ pub(super) fn attach_solved_antenna_drive_bases(
         return Ok(());
     }
 
-    let time_stage = match &execution_plan.backend_plan {
-        BackendPlanIR::Fem(plan) => &plan.time_stage,
-        BackendPlanIR::Fdm(plan) => &plan.time_stage,
+    let mtj_consumed_drive_id =
+        mtj_circuit_consumed_antenna_drive_id_from_backend(&execution_plan.backend_plan)
+            .map(str::to_owned);
+    let active_stage_id = problem
+        .problem_meta
+        .runtime_metadata
+        .get("active_stage_id")
+        .and_then(serde_json::Value::as_str);
+    let (study_kind, time_stage_id) = match &execution_plan.backend_plan {
+        BackendPlanIR::Fem(plan) => (plan.time_stage.study_kind, plan.time_stage.active_stage_id.as_deref()),
+        BackendPlanIR::Fdm(plan) => (plan.time_stage.study_kind, plan.time_stage.active_stage_id.as_deref()),
+        BackendPlanIR::FdmMultilayer(_) => (problem.study.kind(), active_stage_id),
         _ => unreachable!("backend lane was validated before antenna activation"),
     };
     let active_drives = problem
         .solved_antenna_drives
         .iter()
         .filter(|drive| {
-            drive.activation.is_active_for(
-                time_stage.study_kind,
-                time_stage.active_stage_id.as_deref(),
-            )
+            Some(drive.id.as_str()) == mtj_consumed_drive_id.as_deref()
+                || drive.activation.is_active_for(study_kind, time_stage_id)
         })
         .collect::<Vec<_>>();
 
@@ -4321,10 +4365,20 @@ pub(super) fn attach_solved_antenna_drive_bases(
             fullmag_runner::materialize_fdm_solved_antenna_drives_v03(problem, plan, &assets)
                 .map_err(|error| anyhow!("materialize solved antenna drives: {}", error.message))
         }
+        BackendPlanIR::FdmMultilayer(plan) => {
+            fullmag_runner::materialize_fdm_multilayer_solved_antenna_drives_v03(
+                problem, plan, &assets,
+            )
+            .map_err(|error| {
+                anyhow!(
+                    "materialize multilayer MTJ solved antenna drives: {}",
+                    error.message
+                )
+            })
+        }
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
         | BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)

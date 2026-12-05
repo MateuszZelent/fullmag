@@ -1143,6 +1143,74 @@
       "validation_state": "unvalidated",
       "validated_workloads": [],
       "notes": "Milestone 2.2d-2/2.2e FEM CPU and CUDA RTX 3080 PersistentFemMtjSession sweep, hysteresis, breakdown abort, and lock-in parity tests pass against FDM M1.2 CPU and FEM CPU in development builds. No source-bound managed release qualification receipt exists yet, so fem_cpu_public and fem_gpu_public remain implemented with validation_state=unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.tier2_valet_fert_transport.m3_1.v1",
+      "capability_id": "mtj.tier2_valet_fert_transport.m3_1",
+      "formula_version": "transport_constitutive.reciprocal.fullmag.v1",
+      "operator_versions": [
+        "fdm_charge_spin_multilayer_fv.v1",
+        "fem_charge_spin_broken_h1_mortar.v1"
+      ],
+      "label": "Tier-2 3D coupled charge-spin Valet-Fert transport with Onsager MixingConductance, SML reservoir, and BrokenH1Robin MgO barrier",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "3D coupled (Phi, mu_s) Valet-Fert drift-diffusion with reciprocal SHE/ISHE and AMR/AHE, Onsager-symmetric MixingConductance seams, SpinMemoryLossReservoir, optional MgO TunnelBarrier (BrokenH1Robin, linear/BDR, p-MTJ TMR), and self-consistent Gilbert torque T_G on variable-dz multilayer FDM (CPU reference & device-resident CUDA cuDSS with zero warm-step H2D/D2H) and swept-prism FEM (CPU & CUDA cuDSS); Relaxation with STT, FP32, legacy M1 single-grid operators on multilayer FDM, and forced GPU without GPU fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.1c (swept-prism FEM CPU/CUDA) and 3.1d (variable-dz multilayer FDM CPU/CUDA cuDSS) contract suites pass with CPU-GPU parity <= 1e-10, zero warm-step H2D/D2H transfers, and FDM-FEM cross-backend parity within 1% in development builds, keeping requested intent separate from resolved execution and zero silent CPU fallback. No source-bound managed release qualification receipt exists yet, so production/public lanes remain implemented with validation_state=unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1",
+      "capability_id": "mtj.tunnel_barrier.volumetric_ref.fem_m3_1",
+      "formula_version": "tunnel_barrier_volumetric_sigma_eff.fullmag.v1",
+      "operator_versions": [
+        "fem_charge_tunnel_volumetric_sigma_eff.v1"
+      ],
+      "label": "FEM explicit meshed MgO slab volumetric tunnel-barrier reference (Formulation 2B)",
+      "lanes": {
+        "fdm_cpu_reference": "unsupported",
+        "fdm_gpu_production": "unsupported",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Swept-prism FEM FP64 Formulation 2B explicit meshed MgO spacer volumetric reference sigma_eff(m_-, m_+, V) verifying convergence against Formulation 2A (BrokenH1Robin) on CPU and CUDA GPU; FDM backends, FP32, and Relaxation with active barrier fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.1b/3.1c FEM CPU and CUDA cuDSS Formulation 2A vs 2B convergence and TMR contract suites pass in development builds with zero silent GPU-to-CPU fallback. No source-bound managed release qualification receipt exists yet, so fem_cpu_public and fem_gpu_public remain implemented with validation_state=unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.external_circuit.solved_antenna_drive.m3_1.v1",
+      "capability_id": "mtj.external_circuit.solved_antenna_drive.m3_1",
+      "formula_version": "mtj_solved_antenna_drive_0950.fullmag.v1",
+      "operator_versions": [
+        "mtj_circuit_trapezoidal_dae_v1",
+        "mtj_solved_antenna_drive_0950.v1"
+      ],
+      "label": "Solved-antenna drive (0950) coupling into FEM MTJ ExternalCircuit DAE",
+      "lanes": {
+        "fdm_cpu_reference": "unsupported",
+        "fdm_gpu_production": "unsupported",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Coupling of solved 0950 antenna port-mode voltage/field drives into swept-prism FEM FP64 MTJ ExternalCircuit DAE (series_rectenna and two_terminal_with_field_line) on FEM CPU and GPU; FDM backends, FP32, and missing or unresolved antenna solve stages fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 3.1 solved-antenna FEM ExternalCircuit DAE coupling contracts pass in development builds with explicit antenna-stage provenance. No source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
     }
   ]
 }

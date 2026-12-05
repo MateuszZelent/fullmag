@@ -3949,6 +3949,11 @@ mod native_impl {
                 message: "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_field_refresh_unsupported\"): multilayer field_refresh policy is not supported on fdm_cpu_native_hpc".to_string(),
             });
         }
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "UnsupportedCapability(\"fdm_cpu_native_hpc_tier2_spin_transport_unsupported\"): multilayer Tier-2 spin transport is not supported on fdm_cpu_native_hpc; use fdm_cpu_reference or cuda_fdm".to_string(),
+            });
+        }
         if let Some(layer) = plan
             .layers
             .iter()

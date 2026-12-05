@@ -51,6 +51,7 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.oersted.has_stage_callback
         || ctx.stage_transport.has_stage_callback
         || ctx.tunnel_transport.enabled
+        || ctx.tier2_spin_transport.enabled
         || ctx.magnetoelastic.enabled
         || ctx.interlayer_exchange.enabled
         || ctx.exchange_bias.enabled

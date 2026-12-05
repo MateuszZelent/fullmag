@@ -24,6 +24,7 @@
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
+#include "gpu/cuda/transport/tier2_spin_transport_gpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -155,6 +156,13 @@ bool gpu_rk_finalize_accepted_step(
     if (ctx.tunnel_transport.enabled) {
         if (!gpu_tunnel_transport_check_step_abort(ctx, stream, reason) ||
             !gpu_tunnel_transport_commit_accepted_step(
+                ctx, ctx.state.current_time, active_dt, stream, reason)) {
+            gpu.rk.fsal_valid = false;
+            return false;
+        }
+    }
+    if (ctx.tier2_spin_transport.enabled) {
+        if (!gpu_tier2_spin_transport_commit_accepted_step(
                 ctx, ctx.state.current_time, active_dt, stream, reason)) {
             gpu.rk.fsal_valid = false;
             return false;
