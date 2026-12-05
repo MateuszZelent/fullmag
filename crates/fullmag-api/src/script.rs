@@ -741,13 +741,15 @@ fn verify_non_overridden_scene_fields_preserved(
         ));
     }
 
-    if !overrides_has_key(explicit_overrides, "thermal_noise")
-        && existing.study.thermal_noise != lowered.study.thermal_noise
-    {
-        return Err(ApiError::conflict_with_code(
-            "sync_override_reverted_scene_field",
-            "partial script sync reverted committed study.thermal_noise",
-        ));
+    if !overrides_has_key(explicit_overrides, "thermal_noise") {
+        let existing_thermal = existing.study.thermal_noise.as_ref().and_then(|v| v.as_ref());
+        let lowered_thermal = lowered.study.thermal_noise.as_ref().and_then(|v| v.as_ref());
+        if existing_thermal != lowered_thermal {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.thermal_noise",
+            ));
+        }
     }
 
     if !overrides_has_key(explicit_overrides, "geometries")
