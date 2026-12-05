@@ -214,10 +214,23 @@ Open exchange boundaries and the magnetostatic field of the finite sample are re
 A wavevector labels the spatial Fourier projection of the fluctuations in the finite
 sample. The actual normal modes can contain several spatial Fourier components.
 
-The observable is the reduced magnetization component averaged across each magnetic
-cross-section, $s_c(x,t)=\int_{A_x} M_s m_c\,dA/\int_{A_x}M_s\,dA$.
-Here $A_x$ is a cross-section at coordinate $x$ in metres, $dA$ is its area measure
-in square metres, $M_s$ is in amperes per metre, and $s_c$ and $m_c$ are dimensionless.
+The observable is the reduced magnetization component averaged over each magnetic cross-section.
+
+```{math}
+:label: eq-thermal-cross-section
+s_c(x,t) = \frac{\int_{A_x} M_s m_c\,\mathrm{d}A}{\int_{A_x} M_s\,\mathrm{d}A}.
+```
+
+| Symbol | Definition | SI unit |
+|---|---|---|
+| $s_c$ | cross-section average of reduced magnetization | $1$ |
+| $m_c$ | local reduced magnetization component | $1$ |
+| $M_s$ | local saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $A_x$ | magnetic cross-section at coordinate $x$ | $\mathrm{m^2}$ |
+| $\mathrm{d}A$ | cross-section area measure | $\mathrm{m^2}$ |
+| $x$ | coordinate along the sample | $\mathrm{m}$ |
+| $t$ | physical time | $\mathrm{s}$ |
+| $c$ | selected Cartesian component index | $1$ |
 The mean over the sampled time trace is removed at each probe. The temporal and
 spatial Hann windows and one-sided power normalization follow the finite-k dynamic
 structure factor contract. The use of a transverse average sets the detection
@@ -232,6 +245,11 @@ under the same names. The stage must be a FEM CPU time-evolution stage with a
 positive Brown temperature, positive Gilbert damping, open boundaries, and a
 P1 tetrahedral mesh. The thermal spectrum path rejects a driven configuration.
 Only the selected component needs to be projected and no field autosave is required.
+
+| Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `FiniteKResponseAnalysis.thermal_sample_period_s` | `float \| None` | `None` | $\mathrm{s}$ | finite and positive when set | physical sampling period for thermal power | FEM CPU double | `problem_meta.runtime_metadata.spin_wave_response.thermal_sample_period_s` |
+| `FiniteKResponseAnalysis.thermal_warmup_s` | `float` | `0.0` | $\mathrm{s}$ | finite and nonnegative; requires thermal sampling when nonzero | physical warmup before the first sample | FEM CPU double | `problem_meta.runtime_metadata.spin_wave_response.thermal_warmup_s` |
 
 The computation reuses the P1 cross-section operator and signed finite-k FFT in
 `crates/fullmag-runner/src/spin_wave_sampling.rs`. Acceptance requires the
