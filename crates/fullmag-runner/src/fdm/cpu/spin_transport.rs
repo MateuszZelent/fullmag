@@ -3820,6 +3820,7 @@ mod tests {
                 fdm_cpu_double_transient: None,
                 fem_cpu_double: None,
                 fem_tier2_broken_h1: None,
+                fdm_multilayer_tier2: None,
             }],
             ..FdmPlanIR::default()
         }

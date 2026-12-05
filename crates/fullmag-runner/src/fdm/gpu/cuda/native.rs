@@ -1924,6 +1924,14 @@ impl NativeFdmBackend {
                 return Err(error);
             }
         }
+        if plan.tier2_spin_transport.is_some() {
+            if let Err(error) =
+                super::tier2_spin_transport::attach_multilayer_tier2_spin_transport(handle, plan)
+            {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(error);
+            }
+        }
 
         let first_material = plan.layers.first().map(|layer| &layer.material);
         let cell_count = plan

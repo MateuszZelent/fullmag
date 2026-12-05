@@ -2103,7 +2103,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
         .filter(|tb| tb.enabled)
         .collect();
 
-    if !enabled_barriers.is_empty() {
+    if !enabled_barriers.is_empty() && !crate::spin_transport::is_fdm_multilayer_tier2_request(problem) {
         // Order conducting layers bottom-to-top in Z so adjacent layers in the
         // variable-dz FVM stack connect cleanly across metallic or tunnel faces.
         let mut sorted_mag_indices: Vec<usize> = (0..layers.len()).collect();

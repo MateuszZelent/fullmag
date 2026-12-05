@@ -441,6 +441,7 @@ fn plan_has_mtj_interfaces(plan: &FdmMultilayerPlanIR) -> bool {
         || !plan.interfacial_anisotropies.is_empty()
         || plan.mtj_transport.is_some()
         || plan.mtj_circuit.is_some()
+        || plan.tier2_spin_transport.is_some()
 }
 
 fn cuda_multilayer_kernel_admission_model(
@@ -673,7 +674,9 @@ fn validate_device_resident_cuda_multilayer_lane(
         return Ok(());
     }
     if plan_has_mtj_interfaces(plan) {
-        if (plan.mtj_transport.is_some() || plan.mtj_circuit.is_some())
+        if (plan.mtj_transport.is_some()
+            || plan.mtj_circuit.is_some()
+            || plan.tier2_spin_transport.is_some())
             && plan.precision != ExecutionPrecision::Double
         {
             return Err(RunError {
@@ -2301,6 +2304,18 @@ fn execute_native_device_resident_cuda_multilayer(
         })?;
         auxiliary_artifacts.push(AuxiliaryArtifact {
             relative_path: MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH.to_string(),
+            bytes: payload,
+        });
+    }
+    if let Some(tier2_artifact) =
+        backend.build_cuda_tier2_final_artifact(plan, final_stats.time)?
+    {
+        let payload = serde_json::to_vec_pretty(&tier2_artifact).map_err(|error| RunError {
+            message: format!("serialize CUDA Tier-2 final artifact failed: {error}"),
+        })?;
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path:
+                crate::fdm::cpu::multilayer_tier2_driver::MTJ_TIER2_FINAL_ARTIFACT_PATH.to_string(),
             bytes: payload,
         });
     }
@@ -7443,6 +7458,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -8120,6 +8136,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

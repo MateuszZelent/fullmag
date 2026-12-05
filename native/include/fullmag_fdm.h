@@ -31,6 +31,7 @@
 #include "fullmag_cuda_wait_mode.h"
 #include "fullmag/fdm/transport/gpu_abi_v1.h"
 #include "mtj_abi_v1.h"
+#include "mtj_tier2_abi_v1.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +66,8 @@ extern "C" {
 /* Append-only elastodynamics / coupled magnetoelastic ABI v1. */
 #define FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 3)
+/* Variable-dz multilayer Tier-2 3D coupled (Phi, mu_s) Valet-Fert + cuDSS v1. */
+#define FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1 (UINT64_C(1) << 4)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -1614,6 +1617,43 @@ int fullmag_fdm_backend_snapshot_mtj_observables_v1(
     fullmag_fdm_backend *handle,
     fullmag_mtj_electrical_observables_v1 *out_electrical,
     fullmag_vortex_core_state_v1 *out_vortex);
+
+/**
+ * Configure variable-dz multilayer Tier-2 3D coupled (Phi, mu_s) Valet-Fert
+ * + MixingConductance + SML + Broken-H1 Robin tunnel barrier spin transport
+ * (cuDSS direct LU) on a staged FP64 v2 multilayer handle before step 0.
+ */
+int fullmag_fdm_backend_set_multilayer_tier2_transport_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_tier2_transport_desc_v1 *desc);
+
+/**
+ * Solve or evaluate the attached multilayer Tier-2 transport problem at
+ * `evaluation_time_s` using the current device magnetization fields and
+ * copy observation-cadence potentials/torques/observables/telemetry to host.
+ */
+int fullmag_fdm_backend_evaluate_multilayer_tier2_transport_v1(
+    fullmag_fdm_backend *handle,
+    double evaluation_time_s,
+    double *out_potential_v,
+    uint64_t potential_len,
+    double *out_mu_s_xyz,
+    uint64_t mu_s_len,
+    double *out_torque_g_xyz,
+    uint64_t torque_len,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry);
+
+/**
+ * Compute and copy multilayer Tier-2 diagnostics and execution telemetry
+ * from the latest stage solve without triggering warm-step transfers.
+ */
+int fullmag_fdm_backend_get_multilayer_tier2_telemetry_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_tier2_interface_obs_v1 *out_iface_obs,
+    uint64_t iface_obs_len,
+    fullmag_fdm_tier2_telemetry_v1 *out_telemetry);
 
 int fullmag_fdm_backend_set_stats_policy_v1(
     fullmag_fdm_backend *handle,

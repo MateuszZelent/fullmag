@@ -3089,15 +3089,24 @@ fn validate_charge_transport_definition(
                 "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
                     | "fem_charge_spin_broken_h1_mortar.v1"
             ),
+            crate::BackendTarget::Fdm => matches!(
+                solver.operator_version.as_str(),
+                "fdm_coupled_charge_spin_fv_block_gmres.v1"
+                    | "fdm_charge_spin_multilayer_fv.v1"
+            ),
             crate::BackendTarget::Auto => matches!(
                 solver.operator_version.as_str(),
                 "fdm_coupled_charge_spin_fv_block_gmres.v1"
+                    | "fdm_charge_spin_multilayer_fv.v1"
                     | "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
                     | "fem_charge_spin_broken_h1_mortar.v1"
             ),
             _ => solver.operator_version == "fdm_coupled_charge_spin_fv_block_gmres.v1",
         };
-        let supported_engine = if solver.operator_version == "fem_charge_spin_broken_h1_mortar.v1" {
+        let supported_engine = if matches!(
+            solver.operator_version.as_str(),
+            "fem_charge_spin_broken_h1_mortar.v1" | "fdm_charge_spin_multilayer_fv.v1"
+        ) {
             matches!(
                 solver.engine.as_str(),
                 "auto" | "sparse" | "cudss" | "block_gmres"
@@ -4151,9 +4160,15 @@ pub(crate) fn validate_spin_transport_modules(problem: &ProblemIR, errors: &mut 
                     "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
                         | "fem_charge_spin_broken_h1_mortar.v1"
                 ),
+                crate::BackendTarget::Fdm => matches!(
+                    module.solver.operator_version.as_str(),
+                    "fdm_coupled_charge_spin_fv_block_gmres.v1"
+                        | "fdm_charge_spin_multilayer_fv.v1"
+                ),
                 crate::BackendTarget::Auto => matches!(
                     module.solver.operator_version.as_str(),
                     "fdm_coupled_charge_spin_fv_block_gmres.v1"
+                        | "fdm_charge_spin_multilayer_fv.v1"
                         | "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
                         | "fem_charge_spin_broken_h1_mortar.v1"
                 ),
@@ -4201,8 +4216,14 @@ pub(crate) fn validate_spin_transport_modules(problem: &ProblemIR, errors: &mut 
                 module.requested_execution.discretization,
                 crate::BackendTarget::Fem | crate::BackendTarget::Auto
             );
+            let bounded_fdm_multilayer_tier2 =
+                module.solver.operator_version == "fdm_charge_spin_multilayer_fv.v1"
+                    && matches!(
+                        module.requested_execution.discretization,
+                        crate::BackendTarget::Fdm | crate::BackendTarget::Auto
+                    );
             match &module.solver.reciprocal_nonlinear {
-                None if bounded_fem_m2 => {}
+                None if bounded_fem_m2 || bounded_fdm_multilayer_tier2 => {}
                 Some(policy)
                     if policy.gmres_restart > 0
                         && policy.max_picard_iterations > 0

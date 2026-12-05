@@ -1238,6 +1238,152 @@ pub struct ResolvedSpinTransportPlanIR {
     pub fem_cpu_double: Option<ResolvedFemSpinTransportIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_tier2_broken_h1: Option<ResolvedFemTier2SpinTransportIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdm_multilayer_tier2: Option<ResolvedFdmMultilayerTier2SpinTransportIR>,
+}
+
+/// Cellwise constitutive and reaction coefficients on one layer of a
+/// variable-`dz` multilayer FDM Tier-2 coupled charge/spin transport stack.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2CellMaterialIR {
+    #[serde(rename = "sigma_Spm")]
+    pub sigma_spm: f64,
+    #[serde(rename = "sigma_parallel_Spm")]
+    pub sigma_parallel_spm: f64,
+    #[serde(rename = "sigma_perpendicular_Spm")]
+    pub sigma_perpendicular_spm: f64,
+    #[serde(rename = "sigma_AHE_Spm")]
+    pub sigma_ahe_spm: f64,
+    #[serde(rename = "sigma_s_Spm")]
+    pub sigma_s_spm: f64,
+    pub polarization_p: f64,
+    pub theta_sh: f64,
+    pub inv_2_lambda_sf_sq: f64,
+    pub inv_2_lambda_j_sq: f64,
+    pub inv_2_lambda_phi_sq: f64,
+    pub ms_apm: f64,
+    pub is_magnetic: bool,
+    pub is_torque_target: bool,
+}
+
+/// One resolved layer (magnetic or nonmagnetic metallic spacer/heavy metal)
+/// in a multilayer FDM Tier-2 Valet-Fert transport domain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2LayerIR {
+    pub object_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_layer_index: Option<u32>,
+    pub grid_cells: [usize; 3],
+    pub origin_m: [f64; 3],
+    pub cell_size_m: [f64; 3],
+    pub active_mask: Vec<bool>,
+    pub cell_materials: Vec<ResolvedFdmMultilayerTier2CellMaterialIR>,
+}
+
+/// Resolved MixingConductance (+ optional SML reservoir) interface across two
+/// z-adjacent multilayer FDM layers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2MixingInterfaceIR {
+    pub id: String,
+    pub normal_layer_index: u32,
+    pub ferromagnet_layer_index: u32,
+    pub normal_cell_ids: Vec<u32>,
+    pub ferromagnet_cell_ids: Vec<u32>,
+    pub face_areas_m2: Vec<f64>,
+    pub normal_n_to_f: [f64; 3],
+    #[serde(rename = "g_up_Spm2")]
+    pub g_up_spm2: f64,
+    #[serde(rename = "g_down_Spm2")]
+    pub g_down_spm2: f64,
+    #[serde(rename = "g_r_Spm2")]
+    pub g_r_spm2: f64,
+    #[serde(rename = "g_i_Spm2")]
+    pub g_i_spm2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_memory_loss: Option<SpinMemoryLossReservoirIR>,
+    pub is_torque_target_f: bool,
+}
+
+/// Resolved continuous (harmonic) interface across two touching conductive
+/// multilayer FDM layers with potentially unequal `dz`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2TransparentInterfaceIR {
+    pub id: String,
+    pub minus_layer_index: u32,
+    pub plus_layer_index: u32,
+    pub minus_cell_ids: Vec<u32>,
+    pub plus_cell_ids: Vec<u32>,
+    pub face_areas_m2: Vec<f64>,
+    pub axis: u8,
+}
+
+/// Resolved Broken-H1 Robin tunnel barrier interface coupled into the 3D
+/// Valet-Fert multilayer FDM system.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2TunnelInterfaceIR {
+    pub id: String,
+    pub minus_layer_index: u32,
+    pub plus_layer_index: u32,
+    pub minus_cell_ids: Vec<u32>,
+    pub plus_cell_ids: Vec<u32>,
+    pub face_areas_m2: Vec<f64>,
+    pub stack_normal_unit: [f64; 3],
+    #[serde(rename = "g_p_Spm2")]
+    pub g_p_spm2: f64,
+    #[serde(rename = "g_ap_Spm2")]
+    pub g_ap_spm2: f64,
+    pub spin_coupling_mode: ResolvedFemTier2TunnelSpinCouplingIR,
+    pub polarization_t: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2ChargeDirichletFaceIR {
+    pub layer_index: u32,
+    pub cell_id: u32,
+    pub axis: u8,
+    pub positive_face: bool,
+    pub face_area_m2: f64,
+    pub half_thickness_m: f64,
+    #[serde(rename = "potential_V")]
+    pub potential_v: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2SpinDirichletFaceIR {
+    pub layer_index: u32,
+    pub cell_id: u32,
+    pub axis: u8,
+    pub positive_face: bool,
+    pub face_area_m2: f64,
+    pub half_thickness_m: f64,
+    #[serde(rename = "spin_potential_V")]
+    pub spin_potential_v: [f64; 3],
+}
+
+/// Complete multilayer FDM Tier-2 Valet-Fert descriptor (CPU & CUDA cuDSS).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMultilayerTier2SpinTransportIR {
+    pub descriptor_schema: String,
+    pub charge_definition: ChargeTransportDefinitionIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_envelope: Option<crate::TimeEnvelopeIR>,
+    pub layers: Vec<ResolvedFdmMultilayerTier2LayerIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixing_interfaces: Vec<ResolvedFdmMultilayerTier2MixingInterfaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transparent_interfaces: Vec<ResolvedFdmMultilayerTier2TransparentInterfaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_interfaces: Vec<ResolvedFdmMultilayerTier2TunnelInterfaceIR>,
+    pub charge_dirichlet_faces: Vec<ResolvedFdmMultilayerTier2ChargeDirichletFaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spin_dirichlet_faces: Vec<ResolvedFdmMultilayerTier2SpinDirichletFaceIR>,
+    pub gamma_e_rad_per_s_t: f64,
+    pub linear_rel_tol: f64,
+    pub linear_max_iters: u32,
+    pub apply_torque_in_rk: bool,
+    pub resolved_solver: String,
+    pub stage_coupling: String,
 }
 
 /// Resolved standalone charge solve.  This remains separate from
