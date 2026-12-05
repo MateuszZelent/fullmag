@@ -15,6 +15,7 @@ import { DEFAULT_PERMALLOY_PARAMS } from "@/shared/domain/analysis/magnonicsPhys
 import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics";
 import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
 import {
+  buildModeVectorCacheKey,
   createBoundedModeLruLoader,
   estimateModeVectorBytes,
   type BulkModeLoadProgress,
@@ -35,7 +36,10 @@ import {
   sortEigenModes,
   type EigenModeEntry,
 } from "./eigensolveModel";
-import { createEigensolveModuleStore } from "./eigensolveStore";
+import {
+  createEigensolveModuleStore,
+  eigensolveModuleStore,
+} from "./eigensolveStore";
 
 function makeCircularVector(nPts: number, phaseOffset = 0, spatialFreq = 1): ComplexModeVector {
   const reX = new Float64Array(nPts);
@@ -823,5 +827,262 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     });
     expect(scopeSess2.sessionId).toBe("sess-2");
     expect(scopeSess2.sessionId).not.toBe(scopeSess1.sessionId);
+  });
+
+  it("isolates LRU mode vectors across same-ID session reopen (A@1 -> A@2) and current alias scope changes", async () => {
+    const scopeA1 = "session=A&epoch=ep-1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=A&epoch=ep-2&request_scope_epoch=inst-1%3A2";
+
+    const sharedApi = new ControlRoomApi({
+      baseUrl: "https://backend-reopen.example/api",
+      sessionId: "A",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    sharedApi.setSessionScopeKey(scopeA1);
+
+    const identicalSource = {
+      kind: "saved-run" as const,
+      id: "saved-run:run-same",
+      runId: "run-same",
+      folderPath: "/runs/same",
+      projectId: "proj-same",
+      label: "Same Run",
+      discretization: "fem" as const,
+    };
+    const identicalMode: EigenModeEntry = {
+      id: "sample-0000/mode-0000",
+      modeIndex: 0,
+      label: "Mode 0",
+      frequencyGHz: 6.5,
+      dampingAlphaEff: 0.01,
+      etaNu: 0.5,
+      veffRatio: 0.4,
+      ellipticity: 0.2,
+      runId: "run-same",
+      folderPath: "/runs/same",
+      stageId: "stage-0",
+      quantityId: "m",
+      snapshotId: "snap-0",
+      hasSpatialVector: true,
+    };
+
+    const makeVector = (firstValue: number): ComplexModeVector => {
+      const reX = new Float64Array(8).fill(firstValue);
+      const zeros = new Float64Array(8);
+      return { reX, imX: zeros, reY: zeros, imY: zeros, reZ: zeros, imZ: zeros };
+    };
+
+    let fetchCount = 0;
+    let activeGenerationValue = 1;
+    const loader = createBoundedModeLruLoader({
+      maxModes: 16,
+      maxBytes: 10 * 1024 * 1024,
+      fetcher: async () => {
+        fetchCount += 1;
+        return makeVector(activeGenerationValue);
+      },
+    });
+    const emptyRegistry = createDerivedDatasetRegistry();
+
+    // 1. Load under A@1 -> returns vector [1, ...]
+    const preA1 = resolveEigensolveBundle({
+      activeSource: identicalSource,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: identicalMode.id,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [identicalMode],
+      api: sharedApi,
+    });
+    const reqsA1 = buildBulkLoadRequestsFromModes(preA1.sortedModes, preA1.cacheScope);
+    const loadA1 = await loader.loadModes(reqsA1, {
+      clientOptions: { api: sharedApi, sessionScopeKey: scopeA1, sessionless: true },
+      cacheScope: preA1.cacheScope,
+    });
+    expect(loadA1.vectors.get(identicalMode.id)?.reX[0]).toBe(1);
+    expect(fetchCount).toBe(1);
+
+    // 2. Reopen SAME session ID A at generation A@2 (same source, run, folder, project, stage, quantity, snapshot, modeId).
+    activeGenerationValue = 2;
+    sharedApi.setSessionScopeKey(scopeA2);
+
+    const preA2 = resolveEigensolveBundle({
+      activeSource: identicalSource,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: identicalMode.id,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [identicalMode],
+      api: sharedApi,
+    });
+    expect(preA2.loadedVectorCount).toBe(0);
+
+    // Even passing the previous reqsA1 or newly built reqsA2 with clientOptions.sessionScopeKey=scopeA2 MUST NOT hit A@1!
+    const reqsA2 = buildBulkLoadRequestsFromModes(preA2.sortedModes, preA2.cacheScope);
+    const loadA2 = await loader.loadModes(reqsA2, {
+      clientOptions: { api: sharedApi, sessionScopeKey: scopeA2, sessionless: true },
+      cacheScope: preA2.cacheScope,
+    });
+    expect(loadA2.vectors.get(identicalMode.id)?.reX[0]).toBe(2);
+    expect(fetchCount).toBe(2);
+
+    // Also verify direct loadModes with only clientOptions.sessionScopeKey on `current` alias separates generations.
+    const currentAliasApi = new ControlRoomApi({
+      baseUrl: "https://backend-reopen.example/api",
+      sessionId: null,
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    activeGenerationValue = 3;
+    const scopeB1 = "session=B&epoch=ep-b1&request_scope_epoch=inst-1%3A3";
+    currentAliasApi.setSessionScopeKey(scopeB1);
+    const loadCurrentB1 = await loader.loadModes(
+      [{ modeId: identicalMode.id, runId: "run-same" }],
+      { clientOptions: { api: currentAliasApi, sessionScopeKey: scopeB1 } },
+    );
+    expect(loadCurrentB1.vectors.get(identicalMode.id)?.reX[0]).toBe(3);
+
+    activeGenerationValue = 4;
+    const scopeB2 = "session=B&epoch=ep-b2&request_scope_epoch=inst-1%3A4";
+    currentAliasApi.setSessionScopeKey(scopeB2);
+    const loadCurrentB2 = await loader.loadModes(
+      [{ modeId: identicalMode.id, runId: "run-same" }],
+      { clientOptions: { api: currentAliasApi, sessionScopeKey: scopeB2 } },
+    );
+    expect(loadCurrentB2.vectors.get(identicalMode.id)?.reX[0]).toBe(4);
+    expect(fetchCount).toBe(4);
+  });
+
+  it("ignores stale comparePairIds/selectedModeId on initial mount of a new workspace and drops in-flight vectors after clear()", async () => {
+    // Part A: Evict Cached Mode Vectors (`loader.clear()`) invalidates any in-flight vector fetch via evictionGeneration.
+    let releaseFetch!: () => void;
+    let markFetchStarted!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
+    const lru = createBoundedModeLruLoader({
+      maxModes: 8,
+      maxBytes: 1024 * 1024,
+      fetcher: async () => {
+        markFetchStarted();
+        await fetchGate;
+        return makeCircularVector(16);
+      },
+    });
+    const loadPromise = lru.loadModes([{ modeId: "mode-inflight", runId: "run-1" }]);
+    await fetchStarted;
+    lru.clear();
+    releaseFetch();
+    const loadResult = await loadPromise;
+    expect(loadResult.cancelled).toBe(true);
+    expect(lru.stats().entryCount).toBe(0);
+    expect(lru.getVector("mode-inflight")).toBeUndefined();
+
+    // Part B: OverlapCompareToolPanel mounted under Workspace B MUST NOT show Workspace A's comparePairIds on initial render.
+    const dom = installSimulationPreparationTestDom();
+    eigensolveModuleStore.reset();
+    const apiA = new ControlRoomApi({
+      baseUrl: "https://workspace-a.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const apiB = new ControlRoomApi({
+      baseUrl: "https://workspace-b.example/api",
+      sessionId: "sess-b",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const contextA = createAnalysisContextStore();
+    const contextB = createAnalysisContextStore();
+    const sourceA = {
+      kind: "active-study" as const,
+      id: "active-study:A",
+      sessionId: "sess-a",
+      runId: "run-1",
+      status: "completed" as const,
+      label: "Study A",
+    };
+    const sourceB = {
+      kind: "active-study" as const,
+      id: "active-study:B",
+      sessionId: "sess-b",
+      runId: "run-1",
+      status: "completed" as const,
+      label: "Study B",
+    };
+    contextA.setActiveSource(sourceA);
+    contextB.setActiveSource(sourceB);
+
+    const OverlapPanel = eigensolveAnalysisPlugin.RightToolPanels.find(
+      (p) => p.id === "overlap-ab",
+    )!.Component;
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      // Simulate Workspace A selecting compare pair ["mode-a0", "mode-a1"].
+      const kernelA = {
+        api: apiA,
+        analysisContext: contextA,
+        derivedDatasets: createDerivedDatasetRegistry(),
+      } as unknown as KernelApi;
+      const ownerAKey = buildModeVectorCacheKey(sourceA.id, {
+        apiBaseUrl: apiA.getBaseUrl(),
+        sessionId: apiA.getActiveSessionId(),
+        sessionScopeKey: apiA.getSessionScopeKey(),
+      });
+      eigensolveModuleStore.setComparePairForOwner(ownerAKey, ["mode-a0", "mode-a1"]);
+
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernelA}>
+            <OverlapPanel moduleId="analysis.eigensolve" />
+          </KernelContext.Provider>,
+        );
+      });
+      expect(container.textContent).toContain("mode-a0");
+      expect(container.textContent).toContain("mode-a1");
+
+      // Unmount Workspace A and mount OverlapPanel fresh under Workspace B.
+      await act(async () => root.unmount());
+      const containerB = dom.document.createElement("div");
+      const rootB = createRoot(containerB as unknown as Element);
+      const kernelB = {
+        api: apiB,
+        analysisContext: contextB,
+        derivedDatasets: createDerivedDatasetRegistry(),
+      } as unknown as KernelApi;
+      try {
+        await act(async () => {
+          rootB.render(
+            <KernelContext.Provider value={kernelB}>
+              <OverlapPanel moduleId="analysis.eigensolve" />
+            </KernelContext.Provider>,
+          );
+        });
+        expect(containerB.textContent).not.toContain("mode-a0");
+        expect(containerB.textContent).not.toContain("mode-a1");
+      } finally {
+        await act(async () => rootB.unmount());
+      }
+    } finally {
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
   });
 });

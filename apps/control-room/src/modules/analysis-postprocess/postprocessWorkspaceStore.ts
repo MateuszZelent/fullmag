@@ -416,6 +416,7 @@ export class PostprocessWorkspaceController {
   private readonly deps: PostprocessWorkspaceDeps;
   private runtimeApi: ControlRoomApiTargetLike | null = null;
   private runtimeApiSessionUnsubscribe: (() => void) | null = null;
+  private runtimeApiSessionScopeUnsubscribe: (() => void) | null = null;
   private runtimeAnalysisContext: AnalysisContextStore | null = null;
   private runtimeDerivedRegistry: DerivedDatasetRegistry | null = null;
   private lastBoundOwnerKey = "default";
@@ -471,19 +472,29 @@ export class PostprocessWorkspaceController {
     api: ControlRoomApiTargetLike | null,
     contextStore: AnalysisContextStore,
   ): string {
-    const rawBaseUrl = api?.getBaseUrl?.() ?? this.deps.clientOptions?.baseUrl ?? null;
+    const effectiveApi = api ?? this.deps.clientOptions?.api ?? null;
+    const rawBaseUrl = effectiveApi?.getBaseUrl?.() ?? this.deps.clientOptions?.baseUrl ?? null;
     const normalizedBase = rawBaseUrl
       ? (normalizeControlRoomApiBase(rawBaseUrl) ?? rawBaseUrl.trim())
       : null;
-    const apiId = getObjectIdentityId(api);
+    const apiId = getObjectIdentityId(effectiveApi);
     const rawSessionId =
-      this.deps.clientOptions?.sessionId ?? api?.getActiveSessionId?.() ?? null;
+      this.deps.clientOptions?.sessionId ?? effectiveApi?.getActiveSessionId?.() ?? null;
     const normalizedSession = rawSessionId?.trim() || null;
+    const rawSessionScopeKey =
+      this.deps.clientOptions?.sessionScopeKey ?? effectiveApi?.getSessionScopeKey?.() ?? null;
+    const normalizedScope = rawSessionScopeKey?.trim() || null;
     const ctxId = contextStore === analysisContextStore ? 0 : getObjectIdentityId(contextStore);
-    if (api === null && !normalizedBase && !normalizedSession && ctxId === 0) {
+    if (
+      effectiveApi === null &&
+      !normalizedBase &&
+      !normalizedSession &&
+      !normalizedScope &&
+      ctxId === 0
+    ) {
       return "default";
     }
-    return `ws:api=${apiId}:base=${encodeURIComponent(normalizedBase ?? "local")}:session=${encodeURIComponent(normalizedSession ?? "none")}:ctx=${ctxId}`;
+    return `ws:api=${apiId}:base=${encodeURIComponent(normalizedBase ?? "local")}:session=${encodeURIComponent(normalizedSession ?? "none")}:scope=${encodeURIComponent(normalizedScope ?? "none")}:ctx=${ctxId}`;
   }
 
   private captureOwnerToken(): PostprocessWorkspaceOwnerToken {
@@ -548,20 +559,32 @@ export class PostprocessWorkspaceController {
   private detachRuntimeApiSessionSubscription(): void {
     this.runtimeApiSessionUnsubscribe?.();
     this.runtimeApiSessionUnsubscribe = null;
+    this.runtimeApiSessionScopeUnsubscribe?.();
+    this.runtimeApiSessionScopeUnsubscribe = null;
   }
 
   private attachRuntimeApiSessionSubscription(api: ControlRoomApiTargetLike | null): void {
     this.detachRuntimeApiSessionSubscription();
-    if (!api?.subscribeActiveSessionId) return;
-    this.runtimeApiSessionUnsubscribe = api.subscribeActiveSessionId(() => {
+    if (!api) return;
+    const handleOwnerScopeTransition = (reason: string) => {
       if (this.runtimeApi !== api) return;
       const nextOwnerKey = this.computeWorkspaceOwnerKey(api, this.getContextStore());
       if (nextOwnerKey === this.lastBoundOwnerKey) return;
       this.lastBoundOwnerKey = nextOwnerKey;
-      this.abortAllInFlightOperations("Postprocess active session switched");
+      this.abortAllInFlightOperations(reason);
       this.resetWorkspaceOwnedState();
       this.syncFromAnalysisContext();
-    });
+    };
+    if (api.subscribeActiveSessionId) {
+      this.runtimeApiSessionUnsubscribe = api.subscribeActiveSessionId(() => {
+        handleOwnerScopeTransition("Postprocess active session switched");
+      });
+    }
+    if (api.subscribeSessionScope) {
+      this.runtimeApiSessionScopeUnsubscribe = api.subscribeSessionScope(() => {
+        handleOwnerScopeTransition("Postprocess session scope changed");
+      });
+    }
   }
 
   reset(): void {
@@ -572,7 +595,11 @@ export class PostprocessWorkspaceController {
   setRuntimeApi(api: ControlRoomApiTargetLike | null): void {
     const nextOwnerKey = this.computeWorkspaceOwnerKey(api, this.getContextStore());
     if (this.runtimeApi === api && this.lastBoundOwnerKey === nextOwnerKey) {
-      if (api !== null && this.runtimeApiSessionUnsubscribe === null) {
+      if (
+        api !== null &&
+        this.runtimeApiSessionUnsubscribe === null &&
+        this.runtimeApiSessionScopeUnsubscribe === null
+      ) {
         this.attachRuntimeApiSessionSubscription(api);
       }
       return;
@@ -581,7 +608,11 @@ export class PostprocessWorkspaceController {
     const apiChanged = this.runtimeApi !== api;
     this.runtimeApi = api;
     this.lastBoundOwnerKey = nextOwnerKey;
-    if (apiChanged || this.runtimeApiSessionUnsubscribe === null) {
+    if (
+      apiChanged ||
+      (this.runtimeApiSessionUnsubscribe === null &&
+        this.runtimeApiSessionScopeUnsubscribe === null)
+    ) {
       this.attachRuntimeApiSessionSubscription(api);
     }
     if (ownerChanged) {
@@ -647,9 +678,14 @@ export class PostprocessWorkspaceController {
       activeSource.sessionId.trim() !== "current"
         ? activeSource.sessionId.trim()
         : undefined;
+    const sessionScopeKey =
+      this.deps.clientOptions?.sessionScopeKey?.trim() ||
+      this.runtimeApi?.getSessionScopeKey?.()?.trim() ||
+      null;
     return createTrajectoryPostprocessingClient({
       ...(this.runtimeApi ? { api: this.runtimeApi } : {}),
       ...(activeStudySessionId ? { sessionId: activeStudySessionId } : {}),
+      ...(sessionScopeKey ? { sessionScopeKey } : {}),
       sessionless: !this.isLiveSession(),
       fallbackToLocal: false,
       ...this.deps.clientOptions,

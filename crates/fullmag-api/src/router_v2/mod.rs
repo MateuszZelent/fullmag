@@ -1716,7 +1716,7 @@ pub fn build_v2_app(state: Arc<AppState>) -> Router {
     middleware::session_target::wrap_with_session_target(build_v2_router(), state)
 }
 
-fn session_scope_for_live_snapshot(
+pub(crate) fn session_scope_for_live_snapshot(
     request_scope_instance_id: &str,
     epoch: u64,
     snapshot: &crate::types::SessionStateResponse,

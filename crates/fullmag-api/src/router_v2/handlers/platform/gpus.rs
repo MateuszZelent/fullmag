@@ -193,6 +193,7 @@ pub async fn post_recommend_gpu(
         expected_prior_reservation,
         transferable_owner_id: None,
         transferable_owner_generation: None,
+        transferable_owner_target: None,
         require_process_cuda_visibility: true,
     };
 

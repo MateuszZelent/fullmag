@@ -1148,4 +1148,214 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     expect(controller.get().selectedTrajectoryPath).toBeNull();
     expect(controller.get().spec.path).toBe("");
   });
+
+  it("rejects late list, pipeline, and recipe saves across same-ID reopen (A@1 -> A@2) and current alias scope changes", async () => {
+    const scopeA1 = "session=A&epoch=ep-1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=A&epoch=ep-2&request_scope_epoch=inst-1%3A2";
+
+    let listA1Aborted = false;
+    let pipelineA1Aborted = false;
+    let releaseListA1!: () => void;
+    let releasePipelineA1!: () => void;
+    let markListA1Entered!: () => void;
+    let markPipelineA1Entered!: () => void;
+    const listA1Gate = new Promise<void>((r) => {
+      releaseListA1 = r;
+    });
+    const pipelineA1Gate = new Promise<void>((r) => {
+      releasePipelineA1 = r;
+    });
+    const listA1Entered = new Promise<void>((r) => {
+      markListA1Entered = r;
+    });
+    const pipelineA1Entered = new Promise<void>((r) => {
+      markPipelineA1Entered = r;
+    });
+    const recipeSaveScopes: Array<string | null> = [];
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://reopen-postprocess.example",
+      expectedApiInstance: null,
+      sessionId: "A",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        const scope = headers.get("x-fullmag-session-scope");
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+
+        if (url.includes("/trajectories/list")) {
+          if (scope === scopeA1) {
+            signal?.addEventListener("abort", () => {
+              listA1Aborted = true;
+            });
+            markListA1Entered();
+            await listA1Gate;
+            return new Response(
+              JSON.stringify({
+                trajectories: [
+                  {
+                    path: "/runs/a1/old-A.zarr",
+                    name: "old-A.zarr",
+                    format: "zarr_v3",
+                    size_bytes: 512,
+                    source: "session",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/a2/new-A.zarr",
+                  name: "new-A.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 1024,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/trajectories/run")) {
+          signal?.addEventListener("abort", () => {
+            pipelineA1Aborted = true;
+          });
+          markPipelineA1Entered();
+          await pipelineA1Gate;
+          return new Response(
+            JSON.stringify({
+              operation: "spectrum_fft",
+              path: "/runs/a1/old-A.zarr",
+              quantity: "m",
+              selected_array: "m",
+              summary: { peak_frequency_hz: 4.2e9 },
+              series: [],
+              synthetic_fallback: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (url.includes("/analysis/persistence/sidecar") && (method === "PUT" || method === "POST")) {
+          recipeSaveScopes.push(scope);
+          return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+
+        return new Response(JSON.stringify({ schema_version: "1.0", records: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const context = createAnalysisContextStore();
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      hasLiveSession: () => true,
+    });
+    controller.setRuntimeApi(api);
+
+    // 1. Start list + pipeline (with persist_to_results) under A@1.
+    const lateListPromise = controller.refreshTrajectoryList();
+    const latePipelinePromise = controller.runSinglePipeline({
+      specOverride: { path: "/runs/a1/old-A.zarr", persist_to_results: true },
+    });
+    await Promise.all([listA1Entered, pipelineA1Entered]);
+
+    // 2. Reopen SAME session ID "A" with new epoch A@2 (activeSessionId stays "A").
+    api.setSessionScopeKey(scopeA2);
+    expect(listA1Aborted).toBe(true);
+    expect(pipelineA1Aborted).toBe(true);
+
+    // Refresh under A@2 loads new-A.zarr.
+    const listA2 = await controller.refreshTrajectoryList();
+    expect(listA2.map((t) => t.path)).toEqual(["/runs/a2/new-A.zarr"]);
+    expect(controller.get().selectedTrajectoryPath).toBe("/runs/a2/new-A.zarr");
+
+    // 3. Release late A@1 list and pipeline -> MUST be rejected with ZERO derived dataset or recipe saves!
+    releaseListA1();
+    releasePipelineA1();
+    expect(await lateListPromise).toEqual([]);
+    expect(await latePipelinePromise).toBeNull();
+    expect(controller.get().availableTrajectories.map((t) => t.path)).toEqual([
+      "/runs/a2/new-A.zarr",
+    ]);
+    expect(controller.get().lastSingleResult).toBeNull();
+    expect(registry.listAll()).toHaveLength(0);
+    expect(recipeSaveScopes).toEqual([]);
+
+    // 4. Local `current` alias (activeSessionId === null) changing underlying scope via getDiagnosticSessionScope
+    //    WITHOUT even changing activeSessionId ALSO rejects late old-A.zarr responses!
+    let dynamicScope = scopeA1;
+    let releaseCurrentList!: () => void;
+    let markCurrentListEntered!: () => void;
+    const currentListGate = new Promise<void>((r) => {
+      releaseCurrentList = r;
+    });
+    const currentListEntered = new Promise<void>((r) => {
+      markCurrentListEntered = r;
+    });
+    const currentApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: null,
+      getDiagnosticSessionScope: () => dynamicScope,
+      fetchImpl: async () => {
+        markCurrentListEntered();
+        await currentListGate;
+        return new Response(
+          JSON.stringify({
+            trajectories: [
+              {
+                path: "/runs/current/old-A.zarr",
+                name: "old-A.zarr",
+                format: "zarr_v3",
+                size_bytes: 256,
+                source: "session",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const currentController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore(),
+      derivedRegistry: createDerivedDatasetRegistry(),
+      hasLiveSession: () => true,
+    });
+    currentController.setRuntimeApi(currentApi);
+
+    const lateCurrentPromise = currentController.refreshTrajectoryList();
+    await currentListEntered;
+    dynamicScope = "session=B&epoch=ep-b1&request_scope_epoch=inst-1%3A9";
+    releaseCurrentList();
+    expect(await lateCurrentPromise).toEqual([]);
+    expect(currentController.get().availableTrajectories).toEqual([]);
+  });
 });

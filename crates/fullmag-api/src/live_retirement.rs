@@ -1212,7 +1212,6 @@ fn validate_proof_for_current(
     if proof.operation_id != request.operation_id
         || proof.session_id != request.session_id
         || proof.run_id != request.run_id
-        || proof.session_epoch != request_scope_epoch_number(current_scope)?
         || proof.scene_revision != current.scene_document.as_ref().map(|scene| scene.revision).unwrap_or(0)
         || proof.state_version != current.state_version
         || proof.artifact_catalog_sha256 != artifact_catalog_sha256(current)
@@ -1228,10 +1227,16 @@ fn validate_proof_for_current(
         bail!("retirement archive does not match the current owner");
     }
     if proof.request_scope_epoch == current_scope {
+        if proof.session_epoch != request_scope_epoch_number(current_scope)? {
+            bail!("retirement archive session epoch does not match the current owner");
+        }
         if request.predecessor.is_some() {
             bail!("same-incarnation retirement replay must not carry a predecessor");
         }
     } else {
+        if proof.session_epoch != request_scope_epoch_number(&proof.request_scope_epoch)? {
+            bail!("retirement archive session epoch does not match its predecessor request scope");
+        }
         let predecessor = request
             .predecessor
             .as_ref()
@@ -1420,6 +1425,108 @@ fn pending_gpu_release_file_name(operation_id: &str) -> String {
     format!(".{operation_id}.pending-gpu-release.v1.json")
 }
 
+const PENDING_GPU_RELEASE_SUFFIX: &str = ".pending-gpu-release.v1.json";
+
+/// Scan the configured retirement store on API startup (BEFORE workspace
+/// restore and HTTP listener bind) for any durable `retirement_committed: true`
+/// sidecar left behind by a crash or failed GPU release, and immediately arm
+/// `development_admission` for that exact `operation_id`.
+///
+/// Fails closed (returning `Err`) if the retirement directory or any sidecar is
+/// corrupt/unreadable/symlinked or if multiple conflicting committed sidecars
+/// exist simultaneously.
+pub(crate) fn restore_pending_retirement_fence_on_startup(
+    state: &AppState,
+) -> Result<Option<String>> {
+    let Some(archive_root) = state.submit_store_root.as_deref() else {
+        return Ok(None);
+    };
+    let archive_dir = fullmag_session::repository_path::checked_path(archive_root, ARCHIVE_ROOT)?;
+    match fs::symlink_metadata(&archive_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            bail!(
+                "retirement archive directory '{}' is not a regular directory",
+                archive_dir.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspect retirement archive directory '{}'",
+                    archive_dir.display()
+                )
+            });
+        }
+    }
+    let mut sidecar_names = Vec::new();
+    for entry in fs::read_dir(&archive_dir).with_context(|| {
+        format!(
+            "read retirement archive directory '{}'",
+            archive_dir.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
+            format!(
+                "iterate retirement archive directory '{}'",
+                archive_dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') && name_str.ends_with(PENDING_GPU_RELEASE_SUFFIX) {
+            sidecar_names.push(name_str.to_string());
+        }
+    }
+    sidecar_names.sort();
+
+    let mut committed_ops = Vec::new();
+    for name in sidecar_names {
+        let Some(operation_id) = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(PENDING_GPU_RELEASE_SUFFIX))
+            .filter(|id| !id.is_empty())
+        else {
+            bail!("malformed pending retirement sidecar filename '{name}'");
+        };
+        fullmag_session::repository_path::validate_store_id(operation_id).with_context(|| {
+            format!("invalid pending retirement sidecar operation id in '{name}'")
+        })?;
+        let Some(record) = read_pending_gpu_release(archive_root, operation_id)? else {
+            continue;
+        };
+        if record.retirement_committed {
+            committed_ops.push(record);
+        }
+    }
+    if committed_ops.is_empty() {
+        return Ok(None);
+    }
+    if committed_ops.len() > 1 {
+        let ids: Vec<&str> = committed_ops
+            .iter()
+            .map(|r| r.operation_id.as_str())
+            .collect();
+        bail!(
+            "multiple committed pending live retirements exist simultaneously: {}",
+            ids.join(", ")
+        );
+    }
+    let record = &committed_ops[0];
+    state
+        .development_admission
+        .arm_pending_retirement_on_startup(&record.operation_id);
+    tracing::warn!(
+        operation_id = %record.operation_id,
+        session_id = %record.session_id,
+        "restored durable pending retirement fence on API startup"
+    );
+    Ok(Some(record.operation_id.clone()))
+}
+
 fn pending_gpu_release_path(archive_root: &Path, operation_id: &str) -> Result<PathBuf> {
     ensure_archive_root(archive_root)?;
     let archive_dir = fullmag_session::repository_path::checked_path(archive_root, ARCHIVE_ROOT)?;
@@ -1516,32 +1623,41 @@ async fn commit_retirement_decision_with_gpu_targets(
     retired_request_scope_epoch: &str,
     existing_sidecar: Option<&PendingRetirementGpuRelease>,
 ) -> Result<(), ApiError> {
+    let adopted_target = state.active_gpu_reservation_target.read().await.clone();
     let (targets, targets_captured) = match existing_sidecar {
         Some(prev) if prev.targets_captured => (prev.targets.clone(), true),
         _ => {
             let registry = state.gpu_reservations.clone();
             let owner_id = retired_session_id.to_string();
             let scope_epoch = retired_request_scope_epoch.to_string();
+            let adopted_for_scan = adopted_target.clone();
             match tokio::task::spawn_blocking(move || {
                 let scope =
                     fullmag_runner::gpu_reservations::OwnerReleaseScope::from_scope_epoch(
                         &scope_epoch,
                     );
-                registry.list_active_for_owner_in_scope(
+                let all = registry.list_active_for_owner(
                     fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
                     &owner_id,
-                    scope,
-                )
+                )?;
+                let mut matched: Vec<fullmag_runner::gpu_reservations::PendingReservationTarget> =
+                    all.iter()
+                        .filter(|r| {
+                            fullmag_runner::gpu_reservations::record_matches_owner_scope(r, scope)
+                                || adopted_for_scan
+                                    .as_ref()
+                                    .is_some_and(|target| target.matches_record(r))
+                        })
+                        .map(
+                            fullmag_runner::gpu_reservations::PendingReservationTarget::from_record,
+                        )
+                        .collect();
+                matched.dedup();
+                Ok::<_, fullmag_runner::gpu_reservations::GpuReservationError>(matched)
             })
             .await
             {
-                Ok(Ok(records)) => (
-                    records
-                        .iter()
-                        .map(fullmag_runner::gpu_reservations::PendingReservationTarget::from_record)
-                        .collect(),
-                    true,
-                ),
+                Ok(Ok(matched)) => (matched, true),
                 Ok(Err(_)) | Err(_) => (Vec::new(), false),
             }
         }
@@ -1580,6 +1696,7 @@ async fn ensure_retirement_gpu_released(
             ))
         })?;
 
+    let adopted_target = state.active_gpu_reservation_target.read().await.clone();
     let outcome = match &existing_sidecar {
         Some(sidecar) if sidecar.targets_captured => {
             crate::release_or_persist_session_gpu_targets(
@@ -1594,18 +1711,20 @@ async fn ensure_retirement_gpu_released(
                 .request_scope_epoch
                 .as_deref()
                 .unwrap_or(retired_request_scope_epoch);
-            crate::release_or_persist_session_gpu_reservations_scoped(
+            crate::release_or_persist_session_gpu_reservations_scoped_with_adopted(
                 state,
                 &sidecar.session_id,
                 Some(scope),
+                adopted_target.as_ref(),
             )
             .await
         }
         None => {
-            crate::release_or_persist_session_gpu_reservations_scoped(
+            crate::release_or_persist_session_gpu_reservations_scoped_with_adopted(
                 state,
                 retired_session_id,
                 Some(retired_request_scope_epoch),
+                adopted_target.as_ref(),
             )
             .await
         }
@@ -2169,5 +2288,27 @@ mod tests {
         assert!(collect_released_host_reservations(&[foreign], "store-a", "run")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn startup_retirement_fence_restore_fails_closed_without_panicking_on_malformed_sidecar_name() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let store_root = tempdir.path().join("store");
+        let retirements_dir = store_root.join(ARCHIVE_ROOT);
+        fs::create_dir_all(&retirements_dir).unwrap();
+        // Literally `.pending-gpu-release.v1.json` (empty operation_id) must fail closed via Err, not panic!
+        fs::write(retirements_dir.join(PENDING_GPU_RELEASE_SUFFIX), b"{}").unwrap();
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state)
+            .expect("unique test state")
+            .submit_store_root = Some(store_root);
+
+        let err = restore_pending_retirement_fence_on_startup(&state)
+            .expect_err("malformed sidecar name must fail closed");
+        assert!(
+            err.to_string().contains("malformed pending retirement sidecar filename"),
+            "unexpected error: {err:#}"
+        );
     }
 }

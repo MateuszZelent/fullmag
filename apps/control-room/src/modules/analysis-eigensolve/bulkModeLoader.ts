@@ -26,6 +26,7 @@ export const DEFAULT_BULK_MODE_MAX_BYTES = 256 * 1024 * 1024; // 256 MB
 export interface ModeVectorCacheScope {
   readonly apiBaseUrl?: string | null;
   readonly sessionId?: string | null;
+  readonly sessionScopeKey?: string | null;
   readonly sourceId?: string | null;
   readonly runId?: string | null;
   readonly folderPath?: string | null;
@@ -40,6 +41,7 @@ export interface BulkModeLoadRequest {
   readonly cacheKey?: string;
   readonly apiBaseUrl?: string;
   readonly sessionId?: string;
+  readonly sessionScopeKey?: string;
   readonly sourceId?: string;
   readonly label?: string;
   readonly runId?: string;
@@ -124,9 +126,13 @@ export function extractModeVectorCacheScopeFromClientOptions(
     clientOptions.sessionId ??
     (clientOptions.sessionless ? null : (clientOptions.api?.getActiveSessionId?.() ?? null));
   const sessionId = normalizeCacheScopeSegment(rawSessionId);
+  const rawSessionScopeKey =
+    clientOptions.sessionScopeKey ?? clientOptions.api?.getSessionScopeKey?.() ?? null;
+  const sessionScopeKey = normalizeCacheScopeSegment(rawSessionScopeKey);
   return {
     ...(apiBaseUrl ? { apiBaseUrl } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(sessionScopeKey ? { sessionScopeKey } : {}),
   };
 }
 
@@ -148,6 +154,7 @@ export function buildModeVectorCacheKey(
   const parts: readonly (readonly [string, string | null])[] = [
     ["api", normalizedApiBase],
     ["session", normalizeCacheScopeSegment(scope.sessionId)],
+    ["scope", normalizeCacheScopeSegment(scope.sessionScopeKey)],
     ["source", normalizeCacheScopeSegment(scope.sourceId)],
     ["run", normalizeCacheScopeSegment(scope.runId)],
     ["folder", normalizeCacheScopeSegment(scope.folderPath)],
@@ -228,6 +235,7 @@ export class BoundedModeLruLoader {
   private maxModes: number;
   private maxBytes: number;
   private usedBytes = 0;
+  private evictionGeneration = 0;
   private readonly entries = new Map<string, LruEntry>();
   private readonly customFetcher: ModeVectorFetcher | null;
   private readonly defaultClientOptions: TrajectoryPostprocessingClientOptions | undefined;
@@ -312,6 +320,7 @@ export class BoundedModeLruLoader {
   }
 
   clear(): void {
+    this.evictionGeneration += 1;
     this.entries.clear();
     this.usedBytes = 0;
     this.notify();
@@ -370,11 +379,16 @@ export class BoundedModeLruLoader {
       }
 
       const req = withinModeCap[i]!;
+      const effectiveSessionScopeKey =
+        normalizeCacheScopeSegment(req.sessionScopeKey) ??
+        normalizeCacheScopeSegment(options.cacheScope?.sessionScopeKey) ??
+        normalizeCacheScopeSegment(clientScope.sessionScopeKey);
       const reqScope: ModeVectorCacheScope = {
         ...clientScope,
         ...options.cacheScope,
         ...(req.apiBaseUrl !== undefined ? { apiBaseUrl: req.apiBaseUrl } : {}),
         ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+        ...(effectiveSessionScopeKey ? { sessionScopeKey: effectiveSessionScopeKey } : {}),
         ...(req.sourceId !== undefined ? { sourceId: req.sourceId } : {}),
         ...(req.runId !== undefined ? { runId: req.runId } : {}),
         ...(req.folderPath !== undefined ? { folderPath: req.folderPath } : {}),
@@ -383,7 +397,12 @@ export class BoundedModeLruLoader {
         ...(req.quantityId !== undefined ? { quantityId: req.quantityId } : {}),
         ...(req.snapshotId !== undefined ? { snapshotId: req.snapshotId } : {}),
       };
-      const cacheKey = req.cacheKey ?? buildModeVectorCacheKey(req.modeId, reqScope);
+      const cacheKey =
+        req.cacheKey &&
+        (!effectiveSessionScopeKey ||
+          req.cacheKey.includes(`scope=${encodeURIComponent(effectiveSessionScopeKey)}`))
+          ? req.cacheKey
+          : buildModeVectorCacheKey(req.modeId, reqScope);
       emitProgress(req.modeId, true);
 
       const cached = this.getVector(cacheKey);
@@ -402,6 +421,7 @@ export class BoundedModeLruLoader {
         continue;
       }
 
+      const fetchGeneration = this.evictionGeneration;
       try {
         const fetched = this.customFetcher
           ? await this.customFetcher(req, options.signal)
@@ -410,7 +430,7 @@ export class BoundedModeLruLoader {
               options.signal,
               effectiveClientOptions,
             );
-        if (options.signal?.aborted) {
+        if (options.signal?.aborted || this.evictionGeneration !== fetchGeneration) {
           cancelled = true;
           break;
         }

@@ -50,6 +50,11 @@ pub struct GpuSelectionRequest {
     /// as transferable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transferable_owner_generation: Option<String>,
+    /// Optional exact adopted legacy lease held by `transferable_owner_id` so
+    /// targeted replacement can also hand off an adopted legacy reservation on
+    /// the same GPU without widening scope to other generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferable_owner_target: Option<PendingReservationTarget>,
     #[serde(default = "default_true")]
     pub require_process_cuda_visibility: bool,
 }
@@ -72,6 +77,7 @@ impl Default for GpuSelectionRequest {
             expected_prior_reservation: None,
             transferable_owner_id: None,
             transferable_owner_generation: None,
+            transferable_owner_target: None,
             require_process_cuda_visibility: true,
         }
     }
@@ -440,7 +446,12 @@ fn evaluate_single_device(
                 .transferable_owner_id
                 .as_deref()
                 .is_some_and(|owner| {
-                    owner == res.owner_id && record_matches_owner_scope(res, transferable_scope)
+                    owner == res.owner_id
+                        && (record_matches_owner_scope(res, transferable_scope)
+                            || request
+                                .transferable_owner_target
+                                .as_ref()
+                                .is_some_and(|target| target.matches_record(res)))
                 });
         if owned_by_caller {
             eligibility = GpuEligibilityStatus::ReservedByCurrentOwner;

@@ -12345,9 +12345,25 @@ export interface components {
              *     Defaults to the current session when omitted.
              */
             replace_session_id?: string | null;
+            /**
+             * @description Optional full predecessor session scope guard for targeted replacement.
+             *     Accepts either the canonical Control Room scope string
+             *     (`session=<enc>&epoch=<enc>&request_scope_epoch=<enc>` or
+             *     `session=<enc>&request_scope_epoch=<enc>`) or a direct
+             *     `<api_instance_id>:<session_epoch>` token. Returns `409 request_context_stale`
+             *     if the target session's ID or current `<api_instance_id>:<session_epoch>`
+             *     does not match (including across an API restart where numeric session
+             *     epochs restart at 1).
+             */
+            replace_session_scope?: string | null;
         };
         CreateSessionResponse: {
             gpu_reservation?: null | components["schemas"]["GpuReservationResource"];
+            /**
+             * @description Canonical session scope of the replaced live session when
+             *     `replace_current` replaced an existing live session.
+             */
+            replaced_session_scope?: string | null;
             revisions: components["schemas"]["ScratchSessionRevisionsResource"];
             scene_document: components["schemas"]["ScratchSceneDocumentResource"];
             session_id: string;

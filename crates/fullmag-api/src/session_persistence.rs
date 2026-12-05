@@ -4280,10 +4280,17 @@ pub(crate) async fn import_session_commit_with_context(
             .current_live_session_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         let prev_scope_epoch = format!("{}:{prev_epoch}", state.request_scope_instance_id);
-        match crate::release_or_persist_session_gpu_reservations_scoped(
+        let prev_adopted_target = state
+            .bound_session
+            .active_gpu_reservation_target
+            .read()
+            .await
+            .clone();
+        match crate::release_or_persist_session_gpu_reservations_scoped_with_adopted(
             &state,
             prev_id,
             Some(&prev_scope_epoch),
+            prev_adopted_target.as_ref(),
         )
         .await
         {
@@ -4325,10 +4332,12 @@ pub(crate) async fn import_session_commit_with_context(
                 .current_live_session_epoch
                 .load(std::sync::atomic::Ordering::Acquire);
             let prev_scope_epoch = format!("{}:{prev_epoch}", state.request_scope_instance_id);
-            match crate::release_or_persist_session_gpu_reservations_scoped(
+            let prev_adopted_target = state.active_gpu_reservation_target.read().await.clone();
+            match crate::release_or_persist_session_gpu_reservations_scoped_with_adopted(
                 &state,
                 prev_id,
                 Some(&prev_scope_epoch),
+                prev_adopted_target.as_ref(),
             )
             .await
             {

@@ -38,6 +38,7 @@ fn build_validated_selection_request(
     current_owner_generation: Option<&str>,
     expected_prior_reservation: Option<PendingReservationTarget>,
     replacing_owner: Option<(&str, &str)>,
+    replacing_adopted_target: Option<PendingReservationTarget>,
 ) -> Result<(GpuSelectorIR, GpuSelectionRequest, String), ApiError> {
     if req.min_vram_bytes == Some(0) {
         return Err(ApiError::bad_request(
@@ -86,6 +87,7 @@ fn build_validated_selection_request(
         expected_prior_reservation,
         transferable_owner_id: replacing_owner.map(|(id, _)| id.to_string()),
         transferable_owner_generation: replacing_owner.map(|(_, scope)| scope.to_string()),
+        transferable_owner_target: replacing_adopted_target,
         require_process_cuda_visibility: true,
     };
 
@@ -338,6 +340,7 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
     session_name: &str,
     req: &SessionGpuReservationRequest,
     replacing_owner: Option<(&str, &str)>,
+    replacing_adopted_target: Option<PendingReservationTarget>,
     owner_generation: Option<String>,
 ) -> Result<(GpuReservationHandoffOutcome, String), ApiError> {
     let (selector, selection_request, owner_label) = build_validated_selection_request(
@@ -347,6 +350,7 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
         owner_generation.as_deref(),
         None,
         replacing_owner,
+        replacing_adopted_target.clone(),
     )?;
 
     for attempt in 0..3 {
@@ -368,6 +372,7 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
         let registry = state.gpu_reservations.clone();
         let replaced_owner_owned =
             replacing_owner.map(|(old_id, old_scope)| (old_id.to_string(), old_scope.to_string()));
+        let replaced_adopted_owned = replacing_adopted_target.clone();
         let acquired = tokio::task::spawn_blocking(move || {
             let scoped_replaced = replaced_owner_owned.as_ref().map(|(old_id, old_scope)| {
                 (
@@ -376,7 +381,12 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
                     OwnerReleaseScope::from_scope_epoch(old_scope),
                 )
             });
-            registry.reserve_with_scoped_owner_handoff_detailed(acquire_req, scoped_replaced, None)
+            registry.reserve_with_scoped_owner_handoff_detailed_with_extra(
+                acquire_req,
+                scoped_replaced,
+                replaced_adopted_owned.as_ref(),
+                None,
+            )
         })
         .await
         .map_err(|err| ApiError::internal(format!("GPU reservation task failed: {err}")))?;
@@ -451,33 +461,15 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
                 } => {
                     let extra_target = release_target
                         .filter(|t| t.reservation_id != keep_reservation_id);
-                    if let Err(mut attempt_err) = registry.release_by_owner_capturing_targets(
+                    let extra_targets: Vec<PendingReservationTarget> =
+                        extra_target.iter().cloned().collect();
+                    registry.release_by_owner_capturing_targets_with_extra(
                         GpuReservationOwnerKind::Session,
                         &owner_id,
                         Some(&keep_reservation_id),
                         own_scope,
-                    ) {
-                        if let Some(target) = extra_target {
-                            if !attempt_err.captured_targets.contains(&target) {
-                                attempt_err.captured_targets.push(target);
-                            }
-                            attempt_err.targets_captured = true;
-                        }
-                        return Err(attempt_err);
-                    }
-                    if let Some(ref target) = extra_target {
-                        if let Err(error) = registry.release_targets(
-                            GpuReservationOwnerKind::Session,
-                            &owner_id,
-                            std::slice::from_ref(target),
-                        ) {
-                            return Err(ReleaseByOwnerAttemptError {
-                                error,
-                                captured_targets: vec![target.clone()],
-                                targets_captured: true,
-                            });
-                        }
-                    }
+                        &extra_targets,
+                    )?;
                     let all_for_owner = registry
                         .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
                         .map_err(|error| ReleaseByOwnerAttemptError {
@@ -522,33 +514,15 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
                     Ok(verified)
                 }
                 PendingGpuReservationReconcile::ReleaseAllForSession { adopted_target } => {
-                    if let Err(mut attempt_err) = registry.release_by_owner_capturing_targets(
+                    let extra_targets: Vec<PendingReservationTarget> =
+                        adopted_target.iter().cloned().collect();
+                    registry.release_by_owner_capturing_targets_with_extra(
                         GpuReservationOwnerKind::Session,
                         &owner_id,
                         None,
                         own_scope,
-                    ) {
-                        if let Some(target) = adopted_target {
-                            if !attempt_err.captured_targets.contains(&target) {
-                                attempt_err.captured_targets.push(target);
-                            }
-                            attempt_err.targets_captured = true;
-                        }
-                        return Err(attempt_err);
-                    }
-                    if let Some(ref target) = adopted_target {
-                        if let Err(error) = registry.release_targets(
-                            GpuReservationOwnerKind::Session,
-                            &owner_id,
-                            std::slice::from_ref(target),
-                        ) {
-                            return Err(ReleaseByOwnerAttemptError {
-                                error,
-                                captured_targets: vec![target.clone()],
-                                targets_captured: true,
-                            });
-                        }
-                    }
+                        &extra_targets,
+                    )?;
                     let all_for_owner = registry
                         .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
                         .map_err(|error| ReleaseByOwnerAttemptError {
@@ -913,6 +887,7 @@ pub async fn put_session_gpu_reservation(
         &req,
         Some(&own_scope_epoch),
         expected_prior_reservation.clone(),
+        None,
         None,
     )?;
 

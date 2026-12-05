@@ -1284,6 +1284,23 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       expect(captured.a!.analysisContext!.get().activeSource).toBeNull();
       expect(renderedSourceIds.b).toBe(sourceBId);
       expect(captured.b!.analysisContext!.get().activeSource?.id).toBe(sourceBId);
+
+      // Reopening the SAME session ID on workspace B (sess-b@1 -> sess-b@2) via sessionScopeKey
+      // MUST also reset workspace B's analysisContext!
+      await act(async () => {
+        captured.b!.api.setSessionScopeKey(
+          "session=sess-b&epoch=ep-1&request_scope_epoch=inst-b%3A1",
+        );
+      });
+      expect(captured.b!.analysisContext!.get().activeSource?.id).toBe(sourceBId);
+
+      await act(async () => {
+        captured.b!.api.setSessionScopeKey(
+          "session=sess-b&epoch=ep-2&request_scope_epoch=inst-b%3A2",
+        );
+      });
+      expect(renderedSourceIds.b).toBeNull();
+      expect(captured.b!.analysisContext!.get().activeSource).toBeNull();
     } finally {
       await act(async () => root.unmount());
       dom.restore();

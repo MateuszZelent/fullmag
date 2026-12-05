@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CANCELLABLE_IO_SLICE: Duration = Duration::from_millis(250);
+const CANCELLABLE_IO_SLICE: Duration = Duration::from_millis(100);
 
 pub const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
 pub const DEFAULT_MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -597,6 +597,22 @@ pub fn read_http_response_from_reader<R: BufRead>(
 }
 
 pub fn connect_loopback_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    connect_loopback_tcp_cancellable(host, port, Instant::now() + timeout, None)
+}
+
+fn connect_loopback_tcp_cancellable(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<TcpStream> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(std::io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "loopback API connection cancelled during shutdown",
+        )
+        .into());
+    }
     let normalized = normalize_api_auth_host(host);
     if normalized.is_empty() || !is_loopback_host(&normalized) {
         bail!("refusing loopback TCP connect to non-loopback host '{host}'");
@@ -604,39 +620,59 @@ pub fn connect_loopback_tcp(host: &str, port: u16, timeout: Duration) -> Result<
     if port == 0 {
         bail!("loopback TCP port must be nonzero");
     }
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = normalized.parse::<IpAddr>() {
         if !ip.is_loopback() {
             bail!("refusing loopback TCP connect to non-loopback IP '{ip}'");
         }
-        return TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
-            .with_context(|| format!("failed to connect to loopback API {ip}:{port}"));
-    }
-    let mut addrs: Vec<SocketAddr> = (normalized.as_str(), port)
-        .to_socket_addrs()
-        .with_context(|| format!("failed to resolve loopback host '{normalized}'"))?
-        .filter(|addr| addr.ip().is_loopback())
-        .collect();
-    if normalized == "localhost" {
-        for fallback in [
+        vec![SocketAddr::new(ip, port)]
+    } else if normalized == "localhost" {
+        vec![
             SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
             SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
-        ] {
-            if !addrs.contains(&fallback) {
-                addrs.push(fallback);
-            }
-        }
-    }
-    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
-    addrs.dedup();
+        ]
+    } else {
+        let mut resolved: Vec<SocketAddr> = (normalized.as_str(), port)
+            .to_socket_addrs()
+            .with_context(|| format!("failed to resolve loopback host '{normalized}'"))?
+            .filter(|addr| addr.ip().is_loopback())
+            .collect();
+        resolved.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
+        resolved.dedup();
+        resolved
+    };
+
     let mut last_error: Option<anyhow::Error> = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "loopback API connection cancelled during shutdown",
+            )
+            .into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to loopback API {addr}"),
+            )
+            .into());
+        }
+        let attempt = if let Some(stop_flag) = stop {
+            crate::window_bridge::connect_tcp_addr_cancellable(addr, deadline, stop_flag)
+        } else {
+            TcpStream::connect_timeout(&addr, remaining)
+        };
+        match attempt {
             Ok(stream) => return Ok(stream),
             Err(error) => {
-                last_error = Some(
-                    anyhow::Error::new(error)
-                        .context(format!("failed to connect to loopback API {addr}")),
-                );
+                let kind = error.kind();
+                let wrapped = anyhow::Error::new(error)
+                    .context(format!("failed to connect to loopback API {addr}"));
+                if matches!(kind, ErrorKind::ConnectionAborted | ErrorKind::TimedOut) {
+                    return Err(wrapped);
+                }
+                last_error = Some(wrapped);
             }
         }
     }
@@ -693,14 +729,89 @@ pub fn probe_loopback_health_matches_instance(
     canonical_non_nil_uuid(observed) && observed == expected
 }
 
+#[derive(Clone, Copy)]
+enum LoopbackTimeoutMode {
+    FixedDeadline(Instant),
+    RenewableIdle {
+        idle_timeout: Duration,
+        last_progress: Instant,
+    },
+}
+
+impl LoopbackTimeoutMode {
+    fn remaining(&self) -> Option<Duration> {
+        let remaining = match *self {
+            Self::FixedDeadline(deadline) => deadline.saturating_duration_since(Instant::now()),
+            Self::RenewableIdle {
+                idle_timeout,
+                last_progress,
+            } => idle_timeout.saturating_sub(last_progress.elapsed()),
+        };
+        if remaining.is_zero() {
+            None
+        } else {
+            Some(remaining)
+        }
+    }
+
+    fn note_progress(&mut self) {
+        if let Self::RenewableIdle { last_progress, .. } = self {
+            *last_progress = Instant::now();
+        }
+    }
+}
+
+fn write_all_loopback_cancellable(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    mut mode: LoopbackTimeoutMode,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "loopback bridge request cancelled during shutdown",
+            ));
+        }
+        let Some(remaining) = mode.remaining() else {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "loopback API request write timed out",
+            ));
+        };
+        let slice = remaining
+            .min(CANCELLABLE_IO_SLICE)
+            .max(Duration::from_millis(10));
+        let _ = stream.set_write_timeout(Some(slice));
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole buffer to loopback API",
+                ));
+            }
+            Ok(n) => {
+                mode.note_progress();
+                bytes = &bytes[n..];
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    stream.flush()
+}
+
 /// Wrapper around `&mut BufReader<TcpStream>` that reads in short slices so a
 /// stalled loopback response can be cancelled promptly when `stop` becomes true
-/// while enforcing a renewable per-chunk idle timeout.
+/// under either a fixed total deadline or a renewable per-chunk idle timeout.
 struct CancellableLoopbackReader<'a> {
     reader: &'a mut BufReader<TcpStream>,
     stop: &'a AtomicBool,
-    idle_timeout: Duration,
-    last_progress: Instant,
+    mode: LoopbackTimeoutMode,
 }
 
 impl<'a> CancellableLoopbackReader<'a> {
@@ -712,8 +823,22 @@ impl<'a> CancellableLoopbackReader<'a> {
         Self {
             reader,
             stop,
-            idle_timeout,
-            last_progress: Instant::now(),
+            mode: LoopbackTimeoutMode::RenewableIdle {
+                idle_timeout,
+                last_progress: Instant::now(),
+            },
+        }
+    }
+
+    fn new_fixed_deadline(
+        reader: &'a mut BufReader<TcpStream>,
+        stop: &'a AtomicBool,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            reader,
+            stop,
+            mode: LoopbackTimeoutMode::FixedDeadline(deadline),
         }
     }
 }
@@ -730,18 +855,16 @@ impl Read for CancellableLoopbackReader<'_> {
             if !self.reader.buffer().is_empty() {
                 let n = self.reader.read(buf)?;
                 if n > 0 {
-                    self.last_progress = Instant::now();
+                    self.mode.note_progress();
                 }
                 return Ok(n);
             }
-            let elapsed = self.last_progress.elapsed();
-            if elapsed >= self.idle_timeout {
+            let Some(remaining) = self.mode.remaining() else {
                 return Err(std::io::Error::new(
                     ErrorKind::TimedOut,
                     "loopback API response timed out",
                 ));
-            }
-            let remaining = self.idle_timeout.saturating_sub(elapsed);
+            };
             let slice = remaining
                 .min(CANCELLABLE_IO_SLICE)
                 .max(Duration::from_millis(10));
@@ -749,7 +872,7 @@ impl Read for CancellableLoopbackReader<'_> {
             match self.reader.read(buf) {
                 Ok(n) => {
                     if n > 0 {
-                        self.last_progress = Instant::now();
+                        self.mode.note_progress();
                     }
                     return Ok(n);
                 }
@@ -775,14 +898,12 @@ impl BufRead for CancellableLoopbackReader<'_> {
             if !self.reader.buffer().is_empty() {
                 return self.reader.fill_buf();
             }
-            let elapsed = self.last_progress.elapsed();
-            if elapsed >= self.idle_timeout {
+            let Some(remaining) = self.mode.remaining() else {
                 return Err(std::io::Error::new(
                     ErrorKind::TimedOut,
                     "loopback API response timed out",
                 ));
-            }
-            let remaining = self.idle_timeout.saturating_sub(elapsed);
+            };
             let slice = remaining
                 .min(CANCELLABLE_IO_SLICE)
                 .max(Duration::from_millis(10));
@@ -790,7 +911,7 @@ impl BufRead for CancellableLoopbackReader<'_> {
             match self.reader.fill_buf() {
                 Ok(bytes) => {
                     if !bytes.is_empty() {
-                        self.last_progress = Instant::now();
+                        self.mode.note_progress();
                     }
                     // Safety: reborrow via early return once buffer is populated (or EOF).
                     return self.reader.fill_buf();
@@ -820,29 +941,111 @@ pub fn connect_and_verify_loopback_socket(
     expected_instance_id: &str,
     timeout: Duration,
 ) -> Result<BufReader<TcpStream>> {
+    connect_and_verify_loopback_socket_cancellable(host, port, expected_instance_id, timeout, None)
+}
+
+/// Like [`connect_and_verify_loopback_socket`], but checks `stop` in short I/O
+/// slices across TCP connect, `/healthz` write, and `/healthz` read under a
+/// single shared verification deadline so bridge shutdown never blocks waiting
+/// on a stalled loopback upstream.
+pub fn connect_and_verify_loopback_socket_cancellable(
+    host: &str,
+    port: u16,
+    expected_instance_id: &str,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<BufReader<TcpStream>> {
+    connect_and_verify_loopback_socket_with_hook(
+        host,
+        port,
+        expected_instance_id,
+        timeout,
+        stop,
+        None,
+    )
+}
+
+pub(crate) fn connect_and_verify_loopback_socket_with_hook<'hook>(
+    host: &str,
+    port: u16,
+    expected_instance_id: &str,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+    on_connected: Option<&mut (dyn FnMut(&TcpStream) -> bool + 'hook)>,
+) -> Result<BufReader<TcpStream>> {
     let expected = expected_instance_id.trim();
     if expected.is_empty() || expected.contains(['\r', '\n']) {
         bail!("expected API instance ID is empty or invalid");
     }
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(std::io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "loopback /healthz verification cancelled during shutdown",
+        )
+        .into());
+    }
     let probe_timeout = timeout.min(Duration::from_secs(5));
-    let stream = connect_loopback_tcp(host, port, probe_timeout)?;
-    let _ = stream.set_read_timeout(Some(probe_timeout));
-    let _ = stream.set_write_timeout(Some(probe_timeout));
+    let deadline = Instant::now() + probe_timeout;
+    let stream = connect_loopback_tcp_cancellable(host, port, deadline, stop)?;
     let _ = stream.set_nodelay(true);
+    if let Some(hook) = on_connected {
+        if !hook(&stream) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "loopback /healthz verification cancelled during shutdown",
+            )
+            .into());
+        }
+    }
 
     let mut reader = BufReader::new(stream);
     let host_header = format_http_host_header(host, port);
     let health_req = format!(
         "GET /healthz HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n"
     );
-    reader
-        .get_mut()
-        .write_all(health_req.as_bytes())
+    if let Some(stop_flag) = stop {
+        write_all_loopback_cancellable(
+            reader.get_mut(),
+            health_req.as_bytes(),
+            LoopbackTimeoutMode::FixedDeadline(deadline),
+            stop_flag,
+        )
         .context("failed to write unauthenticated loopback /healthz probe")?;
-    reader.get_mut().flush()?;
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out before writing unauthenticated loopback /healthz probe",
+            )
+            .into());
+        }
+        let _ = reader.get_mut().set_write_timeout(Some(remaining));
+        reader
+            .get_mut()
+            .write_all(health_req.as_bytes())
+            .context("failed to write unauthenticated loopback /healthz probe")?;
+        reader.get_mut().flush()?;
+    }
 
-    let health_resp = read_http_response_from_reader(&mut reader, "GET", MAX_HEALTH_BODY_BYTES)
-        .context("failed to read loopback /healthz identity response")?;
+    let health_resp = if let Some(stop_flag) = stop {
+        let mut cancellable =
+            CancellableLoopbackReader::new_fixed_deadline(&mut reader, stop_flag, deadline);
+        read_http_response_from_reader(&mut cancellable, "GET", MAX_HEALTH_BODY_BYTES)
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for loopback /healthz identity response",
+            )
+            .into());
+        }
+        let _ = reader.get_mut().set_read_timeout(Some(remaining));
+        read_http_response_from_reader(&mut reader, "GET", MAX_HEALTH_BODY_BYTES)
+    }
+    .context("failed to read loopback /healthz identity response")?;
+
     if (300..400).contains(&health_resp.status_code) {
         bail!(
             "loopback /healthz redirect (HTTP {}) is not allowed",
@@ -1249,6 +1452,39 @@ impl VerifiedLoopbackHttpClient {
     where
         F: FnOnce(u16, &[(String, String)], Option<u64>, &mut dyn Read) -> Result<()>,
     {
+        self.send_streaming_with_redirect_policy_cancellable_with_hook(
+            method,
+            url,
+            extra_headers,
+            body,
+            bearer_token,
+            expected_instance_id,
+            timeout,
+            allow_safe_relative_redirects,
+            stop,
+            None,
+            on_response,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_streaming_with_redirect_policy_cancellable_with_hook<'hook, F>(
+        &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        bearer_token: &str,
+        expected_instance_id: &str,
+        timeout: Duration,
+        allow_safe_relative_redirects: bool,
+        stop: Option<&AtomicBool>,
+        mut on_socket: Option<&mut (dyn FnMut(&TcpStream) -> bool + 'hook)>,
+        on_response: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(u16, &[(String, String)], Option<u64>, &mut dyn Read) -> Result<()>,
+    {
         let prepared = prepare_loopback_request(
             method,
             url,
@@ -1267,13 +1503,20 @@ impl VerifiedLoopbackHttpClient {
                 if let Some(idle) =
                     self.checkout_idle(&prepared.host, prepared.port, &prepared.expected_instance)
                 {
+                    if let Some(hook) = on_socket.as_deref_mut() {
+                        if !hook(idle.reader.get_ref()) {
+                            bail!("loopback API request cancelled during shutdown");
+                        }
+                    }
                     (idle, true)
                 } else {
-                    let reader = connect_and_verify_loopback_socket(
+                    let reader = connect_and_verify_loopback_socket_with_hook(
                         &prepared.host,
                         prepared.port,
                         &prepared.expected_instance,
                         timeout,
+                        stop,
+                        on_socket.as_deref_mut(),
                     )?;
                     (
                         VerifiedLoopbackConn {
@@ -1286,11 +1529,13 @@ impl VerifiedLoopbackHttpClient {
                     )
                 }
             } else {
-                let reader = connect_and_verify_loopback_socket(
+                let reader = connect_and_verify_loopback_socket_with_hook(
                     &prepared.host,
                     prepared.port,
                     &prepared.expected_instance,
                     timeout,
+                    stop,
+                    on_socket.as_deref_mut(),
                 )?;
                 (
                     VerifiedLoopbackConn {
@@ -1303,16 +1548,30 @@ impl VerifiedLoopbackHttpClient {
                 )
             };
 
-            let _ = conn.reader.get_mut().set_read_timeout(Some(timeout));
-            let _ = conn.reader.get_mut().set_write_timeout(Some(timeout));
-
-            let write_res = conn
-                .reader
-                .get_mut()
-                .write_all(&prepared.req_bytes)
-                .and_then(|()| conn.reader.get_mut().flush());
+            let write_res = if let Some(stop_flag) = stop {
+                write_all_loopback_cancellable(
+                    conn.reader.get_mut(),
+                    &prepared.req_bytes,
+                    LoopbackTimeoutMode::RenewableIdle {
+                        idle_timeout: timeout,
+                        last_progress: Instant::now(),
+                    },
+                    stop_flag,
+                )
+            } else {
+                let _ = conn.reader.get_mut().set_read_timeout(Some(timeout));
+                let _ = conn.reader.get_mut().set_write_timeout(Some(timeout));
+                conn.reader
+                    .get_mut()
+                    .write_all(&prepared.req_bytes)
+                    .and_then(|()| conn.reader.get_mut().flush())
+            };
             if let Err(err) = write_res {
-                if was_reused && safe_retry && is_connection_closed_io_kind(err.kind()) {
+                if was_reused
+                    && safe_retry
+                    && is_connection_closed_io_kind(err.kind())
+                    && !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
                     continue;
                 }
                 return Err(err).context("failed to write authenticated loopback API request");
@@ -1336,6 +1595,7 @@ impl VerifiedLoopbackHttpClient {
                     if was_reused
                         && safe_retry
                         && err.downcast_ref::<PreHeaderConnectionClosed>().is_some()
+                        && !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
                     {
                         continue;
                     }
@@ -1419,7 +1679,10 @@ impl VerifiedLoopbackHttpClient {
                 }
             };
 
-            if keep_alive_clean && conn.reader.buffer().is_empty() {
+            if keep_alive_clean
+                && conn.reader.buffer().is_empty()
+                && !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
                 self.checkin_idle(conn);
             }
             return Ok(());
@@ -1432,4 +1695,86 @@ impl VerifiedLoopbackHttpClient {
 pub fn shared_verified_loopback_http_client() -> &'static VerifiedLoopbackHttpClient {
     static CLIENT: OnceLock<VerifiedLoopbackHttpClient> = OnceLock::new();
     CLIENT.get_or_init(VerifiedLoopbackHttpClient::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn connect_and_verify_loopback_socket_cancellable_aborts_on_stop_without_waiting_for_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stalled /healthz");
+        let port = listener.local_addr().unwrap().port();
+        let healthz_seen = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::new(AtomicBool::new(false));
+
+        let healthz_seen_srv = Arc::clone(&healthz_seen);
+        let srv_stop_thread = Arc::clone(&srv_stop);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept /healthz client");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /healthz HTTP/1.1"),
+                "expected unauthenticated /healthz probe, got: {req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("authorization:"),
+                "must never transmit Authorization during /healthz probe"
+            );
+            healthz_seen_srv.store(true, Ordering::Release);
+            let hold_until = Instant::now() + Duration::from_secs(10);
+            while !srv_stop_thread.load(Ordering::Acquire) && Instant::now() < hold_until {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+        let healthz_seen_wait = Arc::clone(&healthz_seen);
+        let trigger = thread::spawn(move || {
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            while !healthz_seen_wait.load(Ordering::Acquire) && Instant::now() < wait_until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                healthz_seen_wait.load(Ordering::Acquire),
+                "server should have received /healthz probe before stop"
+            );
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let err = connect_and_verify_loopback_socket_cancellable(
+            "127.0.0.1",
+            port,
+            "11111111-1111-4111-8111-111111111111",
+            Duration::from_secs(5),
+            Some(&stop),
+        )
+        .expect_err("stalled /healthz probe must cancel when stop flag fires");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cancellable /healthz probe took too long to abort on stop: {elapsed:?} (err={err:#})"
+        );
+        assert!(
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_err| io_err.kind() == ErrorKind::ConnectionAborted)
+            }),
+            "expected ConnectionAborted cancellation error, got: {err:#}"
+        );
+
+        trigger.join().unwrap();
+        srv_stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
 }

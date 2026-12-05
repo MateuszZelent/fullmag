@@ -869,6 +869,7 @@ pub(crate) fn resolve_and_bind_problem_gpu(
         expected_prior_reservation: None,
         transferable_owner_id: None,
         transferable_owner_generation: None,
+        transferable_owner_target: None,
         require_process_cuda_visibility: true,
     };
 

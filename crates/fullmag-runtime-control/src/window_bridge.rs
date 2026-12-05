@@ -51,7 +51,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::verified_loopback_http::{
-    connect_and_verify_loopback_socket, format_http_host_header, is_loopback_host,
+    connect_and_verify_loopback_socket_with_hook, format_http_host_header, is_loopback_host,
     normalize_api_auth_host, optional_single_header, parse_header_lines,
     read_http_response_head_from_reader, validate_non_followed_redirect_status, ApiEndpoint,
     ChunkedBodyReader, HttpBodyFraming, VerifiedLoopbackHttpClient,
@@ -270,7 +270,43 @@ impl Drop for ActiveRelaySocketGuard<'_> {
     }
 }
 
+impl ActiveRelaySocketGuard<'_> {
+    fn register(&mut self, stream: &TcpStream, stop: &AtomicBool) -> bool {
+        let mut map = self
+            .registry
+            .sockets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if stop.load(Ordering::Acquire) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return false;
+        }
+        if let Ok(clone) = stream.try_clone() {
+            let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
+            map.insert(id, clone);
+            self.ids.push(id);
+        }
+        true
+    }
+}
+
 impl ActiveRelaySocketRegistry {
+    fn register_single<'a>(
+        &'a self,
+        stream: &TcpStream,
+        stop: &AtomicBool,
+    ) -> Option<ActiveRelaySocketGuard<'a>> {
+        let mut guard = ActiveRelaySocketGuard {
+            registry: self,
+            ids: Vec::with_capacity(2),
+        };
+        if guard.register(stream, stop) {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+
     fn register_pair<'a>(
         &'a self,
         client: &TcpStream,
@@ -1623,9 +1659,15 @@ fn handle_http_forward(
     let body_slice = (!request_body.is_empty()).then_some(request_body);
     let mut response_started = false;
     let forward_res = if state.upstream.scheme == "http" {
+        let Some(mut socket_guard) = state
+            .active_relay_sockets
+            .register_single(client_stream, &state.stop)
+        else {
+            return;
+        };
         state
             .loopback_client
-            .send_streaming_with_redirect_policy_cancellable(
+            .send_streaming_with_redirect_policy_cancellable_with_hook(
                 &request.method,
                 &upstream_url,
                 &forward_headers,
@@ -1635,6 +1677,7 @@ fn handle_http_forward(
                 BRIDGE_UPSTREAM_TIMEOUT,
                 true,
                 Some(&state.stop),
+                Some(&mut |upstream: &TcpStream| socket_guard.register(upstream, &state.stop)),
                 |status, headers, known_len, body_reader| {
                     response_started = true;
                     write_streamed_bridge_response(
@@ -2128,24 +2171,37 @@ fn handle_loopback_http_websocket_upgrade(
     request: &ParsedClientRequestHead,
     state: &WindowBridgeState,
 ) {
+    let Some(mut socket_guard) = state
+        .active_relay_sockets
+        .register_single(&client_stream, &state.stop)
+    else {
+        return;
+    };
+
     // 1. Confirm unauthenticated GET /healthz matches expected_instance_id on
-    //    the EXACT TCP socket before sending the Bearer-authenticated WS upgrade!
-    let mut upstream_reader = match connect_and_verify_loopback_socket(
+    //    the EXACT TCP socket before sending the Bearer-authenticated WS upgrade,
+    //    while honoring `state.stop` and registering the opened upstream socket so
+    //    `LocalAuthorizedWindowBridge::Drop` aborts stalled probes immediately!
+    let mut upstream_reader = match connect_and_verify_loopback_socket_with_hook(
         &state.upstream.host,
         state.upstream.port,
         &state.expected_instance_id,
         Duration::from_secs(5),
+        Some(&state.stop),
+        Some(&mut |upstream: &TcpStream| socket_guard.register(upstream, &state.stop)),
     ) {
         Ok(reader) => reader,
         Err(error) => {
-            write_simple_json_response(
-                &mut client_stream,
-                "502 Bad Gateway",
-                "window_bridge_ws_identity_failed",
-                &format!(
-                    "Pinned Fullmag API /healthz verification failed before WebSocket upgrade: {error}"
-                ),
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    "window_bridge_ws_identity_failed",
+                    &format!(
+                        "Pinned Fullmag API /healthz verification failed before WebSocket upgrade: {error}"
+                    ),
+                );
+            }
             return;
         }
     };
@@ -2185,30 +2241,36 @@ fn handle_loopback_http_websocket_upgrade(
         Ok(buf) => buf,
         Err(WsUpgradeHeaderReadError::Stopped) => return,
         Err(WsUpgradeHeaderReadError::TimedOut) => {
-            write_simple_json_response(
-                &mut client_stream,
-                "504 Gateway Timeout",
-                "window_bridge_ws_upgrade_timeout",
-                "Upstream timed out during WebSocket upgrade",
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "504 Gateway Timeout",
+                    "window_bridge_ws_upgrade_timeout",
+                    "Upstream timed out during WebSocket upgrade",
+                );
+            }
             return;
         }
         Err(WsUpgradeHeaderReadError::HeadersTooLarge) => {
-            write_simple_json_response(
-                &mut client_stream,
-                "502 Bad Gateway",
-                "window_bridge_ws_upgrade_headers_too_large",
-                "Upstream WebSocket upgrade headers exceeded limit",
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    "window_bridge_ws_upgrade_headers_too_large",
+                    "Upstream WebSocket upgrade headers exceeded limit",
+                );
+            }
             return;
         }
         Err(WsUpgradeHeaderReadError::ClosedOrFailed) => {
-            write_simple_json_response(
-                &mut client_stream,
-                "502 Bad Gateway",
-                "window_bridge_ws_upgrade_read_failed",
-                "Upstream closed connection during WebSocket upgrade",
-            );
+            if !state.stop.load(Ordering::Acquire) {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "502 Bad Gateway",
+                    "window_bridge_ws_upgrade_read_failed",
+                    "Upstream closed connection during WebSocket upgrade",
+                );
+            }
             return;
         }
     };
@@ -2217,12 +2279,14 @@ fn handle_loopback_http_websocket_upgrade(
         match validate_ws_upgrade_response_headers(&resp_header_buf, &state.expected_instance_id) {
             Ok(code) => code,
             Err(error) => {
-                write_simple_json_response(
-                    &mut client_stream,
-                    "502 Bad Gateway",
-                    "window_bridge_ws_invalid_response",
-                    &format!("{error:#}"),
-                );
+                if !state.stop.load(Ordering::Acquire) {
+                    write_simple_json_response(
+                        &mut client_stream,
+                        "502 Bad Gateway",
+                        "window_bridge_ws_invalid_response",
+                        &format!("{error:#}"),
+                    );
+                }
                 return;
             }
         };
@@ -2245,8 +2309,9 @@ fn handle_loopback_http_websocket_upgrade(
         return;
     }
 
-    // 3. Flush any already-buffered post-upgrade bytes in both directions, then
-    //    register active relay sockets so `Drop` interrupts stalled writes promptly.
+    // 3. Flush any already-buffered post-upgrade bytes in both directions; both
+    //    `client_stream` and `upstream_stream` are already registered in
+    //    `socket_guard` so `Drop` interrupts stalled writes promptly.
     if !upstream_leftover.is_empty()
         && write_all_cancellable(
             &mut client_stream,
@@ -2270,13 +2335,9 @@ fn handle_loopback_http_websocket_upgrade(
         return;
     }
 
-    let Some(_relay_guard) = state.active_relay_sockets.register_pair(
-        &client_stream,
-        &upstream_stream,
-        &state.stop,
-    ) else {
+    if state.stop.load(Ordering::Acquire) {
         return;
-    };
+    }
 
     let (Ok(c_read), Ok(u_write)) = (client_stream.try_clone(), upstream_stream.try_clone()) else {
         return;
@@ -2502,7 +2563,7 @@ impl Drop for OwnedFdGuard {
 }
 
 #[cfg(unix)]
-fn connect_tcp_addr_cancellable(
+pub(crate) fn connect_tcp_addr_cancellable(
     addr: SocketAddr,
     deadline: Instant,
     stop: &AtomicBool,
@@ -2681,7 +2742,7 @@ fn connect_tcp_addr_cancellable(
 }
 
 #[cfg(not(unix))]
-fn connect_tcp_addr_cancellable(
+pub(crate) fn connect_tcp_addr_cancellable(
     addr: SocketAddr,
     deadline: Instant,
     stop: &AtomicBool,
@@ -5822,7 +5883,7 @@ mod tests {
                                             paced_since_sleep += n;
                                             if paced_since_sleep >= 64 * 1024 {
                                                 paced_since_sleep = 0;
-                                                thread::sleep(Duration::from_millis(12));
+                                                thread::sleep(Duration::from_millis(15));
                                             }
                                         }
                                     }
@@ -5877,8 +5938,8 @@ mod tests {
             secret.to_string(),
             WindowBridgeTimeouts {
                 https_connect: Duration::from_secs(2),
-                https_header: Duration::from_millis(250),
-                https_idle: Duration::from_millis(800),
+                https_header: Duration::from_millis(450),
+                https_idle: Duration::from_millis(1500),
             },
         )
         .expect("start steady upload bridge");
@@ -5891,7 +5952,7 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Steady 4 MiB upload whose write phase exceeds `https_header` (250ms) MUST succeed!
+        // 1. Steady 4 MiB upload whose write phase exceeds `https_header` (450ms) MUST succeed!
         let payload_len = 4 * 1024 * 1024;
         let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 31) & 0xff) as u8).collect();
         let expected_sha: String = Sha256::digest(&payload)
@@ -5912,8 +5973,8 @@ mod tests {
         assert_eq!(doc["sha256"].as_str(), Some(expected_sha.as_str()));
         let actual_upload_ms = measured_upload_ms.load(Ordering::Acquire);
         assert!(
-            actual_upload_ms > 300,
-            "expected steady upload write phase to exceed 250ms https_header timeout (got {actual_upload_ms}ms)"
+            actual_upload_ms > 500,
+            "expected steady upload write phase to exceed 450ms https_header timeout (got {actual_upload_ms}ms)"
         );
 
         // 2. Post-upload stall before response headers MUST still trigger Phase 3 `504 Gateway Timeout`!
@@ -6379,5 +6440,192 @@ mod tests {
             0,
             "all DNS resolver permits must be returned once helper threads exit"
         );
+    }
+
+    #[test]
+    fn bridge_drop_aborts_stalled_loopback_healthz_verification_promptly() {
+        let uuid = "12121212-3434-4567-89ab-1234567890ef";
+        let secret = "loopback-healthz-drop-secret-123456";
+
+        // Subcase 1: Loopback HTTP proxy stalled waiting for upstream /healthz response.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled http /healthz");
+            let upstream_port = listener.local_addr().unwrap().port();
+            let healthz_entered = Arc::new(AtomicBool::new(false));
+            let leaked_bearer = Arc::new(AtomicBool::new(false));
+            let srv_stop = Arc::new(AtomicBool::new(false));
+
+            let healthz_entered_srv = Arc::clone(&healthz_entered);
+            let leaked_bearer_srv = Arc::clone(&leaked_bearer);
+            let srv_stop_thread = Arc::clone(&srv_stop);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept loopback http probe");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with("GET /healthz HTTP/1.1"),
+                    "expected /healthz probe before HTTP proxy request, got: {req}"
+                );
+                if req.to_ascii_lowercase().contains("authorization:")
+                    || req.contains(secret)
+                {
+                    leaked_bearer_srv.store(true, Ordering::Release);
+                }
+                healthz_entered_srv.store(true, Ordering::Release);
+                // Hold the TCP connection silently without answering /healthz for 10s.
+                let hold_until = Instant::now() + Duration::from_secs(10);
+                while !srv_stop_thread.load(Ordering::Acquire) && Instant::now() < hold_until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+
+            let bridge = LocalAuthorizedWindowBridge::start(
+                ApiEndpoint {
+                    scheme: "http".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: upstream_port,
+                },
+                uuid.to_string(),
+                secret.to_string(),
+            )
+            .expect("start loopback HTTP bridge");
+            let bridge_url = format!("{}/v2/sessions", bridge.base_url());
+            let api_bearer = bridge.session_bootstrap().to_bearer_header_value();
+
+            let client_handle = thread::spawn(move || {
+                let http = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .unwrap();
+                let _ = http
+                    .get(bridge_url)
+                    .header(reqwest::header::AUTHORIZATION, api_bearer)
+                    .send();
+            });
+
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            while !healthz_entered.load(Ordering::Acquire) && Instant::now() < wait_until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                healthz_entered.load(Ordering::Acquire),
+                "loopback HTTP bridge worker should be blocked inside /healthz verification"
+            );
+            assert!(
+                !leaked_bearer.load(Ordering::Acquire),
+                "must never transmit Bearer before /healthz succeeds"
+            );
+
+            let drop_start = Instant::now();
+            drop(bridge);
+            let drop_elapsed = drop_start.elapsed();
+            assert!(
+                drop_elapsed < Duration::from_secs(1),
+                "bridge Drop blocked on stalled loopback HTTP /healthz verification: {drop_elapsed:?}"
+            );
+
+            let _ = client_handle.join();
+            srv_stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
+
+        // Subcase 2: Loopback WebSocket upgrade stalled waiting for upstream /healthz response.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled ws /healthz");
+            let upstream_port = listener.local_addr().unwrap().port();
+            let healthz_entered = Arc::new(AtomicBool::new(false));
+            let leaked_secret = Arc::new(AtomicBool::new(false));
+            let srv_stop = Arc::new(AtomicBool::new(false));
+
+            let healthz_entered_srv = Arc::clone(&healthz_entered);
+            let leaked_secret_srv = Arc::clone(&leaked_secret);
+            let srv_stop_thread = Arc::clone(&srv_stop);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept loopback ws probe");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with("GET /healthz HTTP/1.1"),
+                    "expected /healthz probe before WS upgrade, got: {req}"
+                );
+                if req.to_ascii_lowercase().contains("authorization:")
+                    || req.to_ascii_lowercase().contains("upgrade: websocket")
+                    || req.contains(secret)
+                {
+                    leaked_secret_srv.store(true, Ordering::Release);
+                }
+                healthz_entered_srv.store(true, Ordering::Release);
+                // Hold the TCP connection silently without answering /healthz for 10s.
+                let hold_until = Instant::now() + Duration::from_secs(10);
+                while !srv_stop_thread.load(Ordering::Acquire) && Instant::now() < hold_until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+
+            let bridge = LocalAuthorizedWindowBridge::start(
+                ApiEndpoint {
+                    scheme: "http".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: upstream_port,
+                },
+                uuid.to_string(),
+                secret.to_string(),
+            )
+            .expect("start loopback WS bridge");
+            let bridge_port = bridge.port();
+            let ws_subprotocol = bridge.session_bootstrap().to_ws_auth_subprotocol();
+
+            let client_handle = thread::spawn(move || {
+                let Ok(mut client) = TcpStream::connect(("127.0.0.1", bridge_port)) else {
+                    return;
+                };
+                let _ = client.set_read_timeout(Some(Duration::from_secs(6)));
+                let upgrade = format!(
+                    "GET /v2/sessions/live/events HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{bridge_port}\r\n\
+                     Origin: http://127.0.0.1:{bridge_port}\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Protocol: {ws_subprotocol}\r\n\r\n"
+                );
+                let _ = client.write_all(upgrade.as_bytes());
+                let _ = client.flush();
+                let mut resp = [0u8; 256];
+                let _ = client.read(&mut resp);
+            });
+
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            while !healthz_entered.load(Ordering::Acquire) && Instant::now() < wait_until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                healthz_entered.load(Ordering::Acquire),
+                "loopback WS bridge worker should be blocked inside /healthz verification"
+            );
+            assert!(
+                !leaked_secret.load(Ordering::Acquire),
+                "must never transmit Bearer or WS upgrade before /healthz succeeds"
+            );
+
+            let drop_start = Instant::now();
+            drop(bridge);
+            let drop_elapsed = drop_start.elapsed();
+            assert!(
+                drop_elapsed < Duration::from_secs(1),
+                "bridge Drop blocked on stalled loopback WS /healthz verification: {drop_elapsed:?}"
+            );
+
+            let _ = client_handle.join();
+            srv_stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
     }
 }

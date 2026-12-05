@@ -438,6 +438,8 @@ export interface ControlRoomApiTargetLike {
   getExpectedApiInstance(): string | null;
   getActiveSessionId?(): string | null;
   subscribeActiveSessionId?(listener: (sessionId: string | null) => void): () => void;
+  getSessionScopeKey?(): string | null;
+  subscribeSessionScope?(listener: (scopeKey: string | null) => void): () => void;
   getAuthToken?(): string | null;
   getCredentialsMode?(): RequestCredentials | undefined;
   getFetchImpl?(): ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined;
@@ -655,9 +657,9 @@ function createOpenApiTrajectoryTransport(
     (hasExplicitRemoteOverride ? "omit" : options.api?.getCredentialsMode?.());
   const explicitApiAuthToken =
     !hasExplicitRemoteOverride ? (options.api?.getAuthToken?.() ?? null) : null;
-  const defaultSessionScopeKey = hasExplicitRemoteOverride
-    ? null
-    : (options.sessionScopeKey?.trim() || null);
+  const resolveDefaultSessionScopeKey = (): string | null =>
+    options.sessionScopeKey?.trim() ||
+    (!hasExplicitRemoteOverride ? (options.api?.getSessionScopeKey?.()?.trim() || null) : null);
 
   const resolveRequestPath = (path: string): string => {
     return rewriteSessionScopedApiPath(path, resolveExplicitSessionTarget(options));
@@ -723,7 +725,7 @@ function createOpenApiTrajectoryTransport(
     ): Promise<TResponse> {
       const resolvedPath = resolveRequestPath(path);
       const query = cleanQuery(reqOptions.query);
-      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || defaultSessionScopeKey;
+      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || resolveDefaultSessionScopeKey();
       const requestHeaders = sessionScopeKey
         ? { [SESSION_SCOPE_HEADER]: sessionScopeKey }
         : undefined;
@@ -775,7 +777,7 @@ function createOpenApiTrajectoryTransport(
     ): Promise<{ buffer: ArrayBuffer; headers: Record<string, string> }> {
       const resolvedPath = resolveRequestPath(path);
       const query = cleanQuery(reqOptions.query);
-      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || defaultSessionScopeKey;
+      const sessionScopeKey = reqOptions.sessionScopeKey?.trim() || resolveDefaultSessionScopeKey();
       const requestHeaders = sessionScopeKey
         ? { [SESSION_SCOPE_HEADER]: sessionScopeKey }
         : undefined;
@@ -876,13 +878,20 @@ export function createTrajectoryPostprocessingClient(
     if (preferSessionless) {
       return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
     }
-    const pinnedExplicitSession = resolveExplicitSessionTarget(options) !== null;
+    const effectiveSessionScopeKey =
+      reqOptions.sessionScopeKey?.trim() ||
+      options.sessionScopeKey?.trim() ||
+      (!hasExplicitRemoteBaseOverride(options)
+        ? (options.api?.getSessionScopeKey?.()?.trim() || null)
+        : null);
+    const pinnedExplicitSession =
+      resolveExplicitSessionTarget(options) !== null || effectiveSessionScopeKey !== null;
     try {
       return await transport.requestJson<TResponse, TBody>(sessionPath, reqOptions);
     } catch (error) {
-      // Never silently redirect an explicit session's 404/409/412 (e.g. a closed
-      // or stale session A) onto the sessionless endpoint, which can surface a
-      // different session's outputs. Keep fallback strictly for unpinned clients.
+      // Never silently redirect a pinned session (explicit session ID OR confirmed
+      // sessionScopeKey, even under the `current` alias) onto the sessionless
+      // endpoint, which can surface a different session's outputs.
       if (!pinnedExplicitSession && isSessionlessRetryEligibleError(error)) {
         return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
       }

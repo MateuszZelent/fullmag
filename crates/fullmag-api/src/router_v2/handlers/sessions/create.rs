@@ -6,7 +6,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::{
     clear_current_live_session_non_gpu_resources, current_live_realtime_state_from_snapshot,
     default_current_live_state, publish_current_live_realtime_batch_changed,
-    release_or_persist_session_gpu_reservations_scoped, SessionGpuReleaseOutcome,
+    release_or_persist_session_gpu_reservations_scoped_with_adopted, SessionGpuReleaseOutcome,
     schemas::{
         authoring::SceneResource,
         sessions::{
@@ -66,6 +66,7 @@ pub async fn create(
 
     let make_current: bool;
     let replaced_old_id: Option<String>;
+    let replaced_old_scope: Option<String>;
     let acquired_handoff: Option<fullmag_runner::gpu_reservations::GpuReservationHandoffOutcome>;
     let new_epoch: u64;
     let scene_resource: SceneResource;
@@ -79,6 +80,7 @@ pub async fn create(
             name,
             validated_gpu_ir.as_ref(),
             &mut scene_document,
+            None,
             None,
             Some(new_owner_generation),
         )
@@ -101,6 +103,7 @@ pub async fn create(
         };
         make_current = state.current_session_id().is_none();
         replaced_old_id = None;
+        replaced_old_scope = None;
     } else if request.replace_current {
         let explicit_target_id = request
             .replace_session_id
@@ -154,13 +157,59 @@ pub async fn create(
                 }
             }
             let old_scope_epoch = format!("{}:{old_epoch}", state.request_scope_instance_id);
+            if let Some(raw_scope) = request.replace_session_scope.as_deref() {
+                let (expected_session_id, expected_scope_epoch) =
+                    parse_replace_session_scope(raw_scope).map_err(|reason| {
+                        ApiError::conflict_with_code(
+                            "request_context_stale",
+                            format!("replace_session_scope is invalid or stale: {reason}"),
+                        )
+                    })?;
+                if let Some(expected_id) = expected_session_id.as_deref() {
+                    if expected_id != old_id {
+                        return Err(ApiError::conflict_with_code(
+                            "request_context_stale",
+                            format!(
+                                "replace_session_scope session '{expected_id}' does not match target session '{old_id}'"
+                            ),
+                        ));
+                    }
+                }
+                if expected_scope_epoch != old_scope_epoch {
+                    return Err(ApiError::conflict_with_code(
+                        "request_context_stale",
+                        format!(
+                            "replace_session_scope '{expected_scope_epoch}' does not match target session '{old_id}' scope '{old_scope_epoch}'"
+                        ),
+                    ));
+                }
+            }
+            let old_snapshot_scope = {
+                let guard = old_ctx.current_live_state.read().await;
+                match guard.as_ref() {
+                    Some(snap) => crate::router_v2::session_scope_for_live_snapshot(
+                        &state.request_scope_instance_id,
+                        old_epoch,
+                        snap,
+                    ),
+                    None => format!(
+                        "session={}&request_scope_epoch={}",
+                        crate::router_v2::middleware::session_scope::encode_uri_component(&old_id),
+                        crate::router_v2::middleware::session_scope::encode_uri_component(
+                            &old_scope_epoch
+                        ),
+                    ),
+                }
+            };
+            let old_adopted_target = old_ctx.active_gpu_reservation_target.read().await.clone();
             // Allocate both epochs BEFORE performing the atomic GPU reservation
             // handoff so no fallible step remains between handoff and commit.
             let retired_epoch = state.allocate_live_session_epoch()?;
             new_epoch = state.allocate_live_session_epoch()?;
             let new_owner_generation = format!("{}:{new_epoch}", state.request_scope_instance_id);
             // Atomically hand off any prior GPU reservation held by `old_id`
-            // matching ONLY `old_scope_epoch` if the replacement reservation
+            // matching ONLY `old_scope_epoch` (plus any exact adopted legacy lease
+            // recorded in `old_adopted_target`) if the replacement reservation
             // succeeds; on failure, `old_id`'s exact GPU reservation record and
             // session state remain untouched, and a newer generation of `old_id`
             // on a shared ledger is NEVER touched.
@@ -171,6 +220,7 @@ pub async fn create(
                 validated_gpu_ir.as_ref(),
                 &mut scene_document,
                 Some((&old_id, &old_scope_epoch)),
+                old_adopted_target.clone(),
                 Some(new_owner_generation),
             )
             .await?;
@@ -218,10 +268,11 @@ pub async fn create(
             // Only release `old_id`'s leases here when replacing with a CPU/OnCompute
             // session (`acquired_handoff.is_none()`), strictly scoped to `old_scope_epoch`.
             if acquired_handoff.is_none() {
-                match release_or_persist_session_gpu_reservations_scoped(
+                match release_or_persist_session_gpu_reservations_scoped_with_adopted(
                     &old_state,
                     &old_id,
                     Some(&old_scope_epoch),
+                    old_adopted_target.as_ref(),
                 )
                 .await
                 {
@@ -247,9 +298,10 @@ pub async fn create(
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
             replaced_old_id = Some(old_id);
+            replaced_old_scope = Some(old_snapshot_scope);
             make_current = was_current;
         } else if let Some(ref missing_id) = explicit_target_id {
-            if request.replace_session_epoch.is_some() {
+            if request.replace_session_epoch.is_some() || request.replace_session_scope.is_some() {
                 return Err(ApiError::conflict_with_code(
                     "request_context_stale",
                     format!("target session '{missing_id}' is no longer active"),
@@ -260,10 +312,10 @@ pub async fn create(
                 format!("live session '{missing_id}' was not found"),
             ));
         } else {
-            if request.replace_session_epoch.is_some() {
+            if request.replace_session_epoch.is_some() || request.replace_session_scope.is_some() {
                 return Err(ApiError::conflict_with_code(
                     "request_context_stale",
-                    "no active target session matches replace_session_epoch",
+                    "no active target session matches replace_session_epoch/replace_session_scope",
                 ));
             }
             new_epoch = state.allocate_live_session_epoch()?;
@@ -274,6 +326,7 @@ pub async fn create(
                 name,
                 validated_gpu_ir.as_ref(),
                 &mut scene_document,
+                None,
                 None,
                 Some(new_owner_generation),
             )
@@ -295,6 +348,7 @@ pub async fn create(
                 }
             };
             replaced_old_id = None;
+            replaced_old_scope = None;
             make_current = state.current_session_id().is_none();
         }
     } else {
@@ -322,6 +376,7 @@ pub async fn create(
             validated_gpu_ir.as_ref(),
             &mut scene_document,
             None,
+            None,
             Some(new_owner_generation),
         )
         .await?;
@@ -342,6 +397,7 @@ pub async fn create(
             }
         };
         replaced_old_id = None;
+        replaced_old_scope = None;
         make_current = true;
     }
 
@@ -411,6 +467,7 @@ pub async fn create(
             gpu_reservation: acquired_reservation
                 .as_ref()
                 .map(crate::schemas::gpu::GpuReservationResource::from),
+            replaced_session_scope: replaced_old_scope,
         }),
     ))
 }
@@ -491,13 +548,16 @@ pub async fn delete_session(
     };
 
     let target_state = state.with_live_session(ctx.clone());
+    let adopted_target = ctx.active_gpu_reservation_target.read().await.clone();
     // Require either successful release (or 0 leases) OR durable persistence of
-    // exact target leases matching ONLY `request_scope_epoch` BEFORE removing the
-    // session from `live_sessions` or clearing `current_live_state`.
-    let gpu_outcome = release_or_persist_session_gpu_reservations_scoped(
+    // exact target leases matching ONLY `request_scope_epoch` (plus any exact
+    // adopted legacy lease recorded on `ctx`) BEFORE removing the session from
+    // `live_sessions` or clearing `current_live_state`.
+    let gpu_outcome = release_or_persist_session_gpu_reservations_scoped_with_adopted(
         &target_state,
         &session_id,
         Some(&request_scope_epoch),
+        adopted_target.as_ref(),
     )
     .await;
     if let SessionGpuReleaseOutcome::FailedNotDurable { error, .. } = gpu_outcome {
@@ -517,6 +577,74 @@ pub async fn delete_session(
         return Err(error);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn validated_request_scope_epoch_token(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("malformed request_scope_epoch");
+    }
+    let Some((instance, epoch_str)) = raw.rsplit_once(':') else {
+        return Err("request_scope_epoch must contain '<api_instance_id>:<session_epoch>'");
+    };
+    if instance.is_empty() {
+        return Err("request_scope_epoch is missing api_instance_id");
+    }
+    match epoch_str.parse::<u64>() {
+        Ok(epoch) if epoch > 0 => Ok(raw.to_string()),
+        _ => Err("request_scope_epoch must end with a positive numeric epoch"),
+    }
+}
+
+/// Parse `CreateSessionRequest.replace_session_scope`, accepting:
+/// 1. Full canonical Control Room scope (`session=<enc>&epoch=<enc>&request_scope_epoch=<enc>`)
+/// 2. Two-component query scope (`session=<enc>&request_scope_epoch=<enc>`)
+/// 3. Direct `<api_instance_id>:<session_epoch>` token
+fn parse_replace_session_scope(raw: &str) -> Result<(Option<String>, String), &'static str> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("empty or malformed scope");
+    }
+    if raw.contains('=') || raw.contains('&') {
+        if let Ok(full) =
+            crate::router_v2::middleware::session_scope::parse_expected_session_scope(raw)
+        {
+            let scope_epoch = validated_request_scope_epoch_token(&full.request_scope_epoch)?;
+            return Ok((Some(full.session_id), scope_epoch));
+        }
+        let mut parts = raw.split('&');
+        let session_part = parts.next().ok_or("missing session component")?;
+        let scope_epoch_part = parts
+            .next()
+            .ok_or("missing request_scope_epoch component")?;
+        if parts.next().is_some() {
+            return Err("unexpected session scope component");
+        }
+        let session_enc = session_part
+            .strip_prefix("session=")
+            .ok_or("session component must start with session=")?;
+        let scope_epoch_enc = scope_epoch_part
+            .strip_prefix("request_scope_epoch=")
+            .ok_or("second component must start with request_scope_epoch=")?;
+        let session_id =
+            crate::router_v2::middleware::session_scope::decode_canonical_component(session_enc)
+                .ok_or("invalid session component")?;
+        let scope_epoch_raw =
+            crate::router_v2::middleware::session_scope::decode_canonical_component(scope_epoch_enc)
+                .ok_or("invalid request_scope_epoch component")?;
+        let scope_epoch = validated_request_scope_epoch_token(&scope_epoch_raw)?;
+        return Ok((Some(session_id), scope_epoch));
+    }
+    let scope_epoch = validated_request_scope_epoch_token(raw)?;
+    Ok((None, scope_epoch))
 }
 
 fn validated_execution(
@@ -689,6 +817,7 @@ async fn acquire_session_reservation_for_create(
     validated_gpu_ir: Option<&fullmag_ir::GpuResourcesIR>,
     scene_document: &mut SceneDocument,
     replacing_owner: Option<(&str, &str)>,
+    replacing_adopted_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
     owner_generation: Option<String>,
 ) -> Result<Option<fullmag_runner::gpu_reservations::GpuReservationHandoffOutcome>, ApiError> {
     let Some(gpu_ir) = validated_gpu_ir.filter(|gpu| {
@@ -712,6 +841,7 @@ async fn acquire_session_reservation_for_create(
             name,
             &reserve_req,
             replacing_owner,
+            replacing_adopted_target,
             owner_generation,
         )
         .await?;
@@ -892,6 +1022,7 @@ mod tests {
             replace_current: false,
             replace_session_id: None,
             replace_session_epoch: None,
+            replace_session_scope: None,
             create_new_slot: false,
             output_storage: None,
             gpu_selection: None,
@@ -917,6 +1048,7 @@ mod tests {
             replace_current: false,
             replace_session_id: None,
             replace_session_epoch: None,
+            replace_session_scope: None,
             create_new_slot: false,
             output_storage: None,
             gpu_selection: None,
@@ -948,6 +1080,7 @@ mod tests {
             replace_current: false,
             replace_session_id: None,
             replace_session_epoch: None,
+            replace_session_scope: None,
             create_new_slot: false,
             output_storage: None,
             gpu_selection: None,

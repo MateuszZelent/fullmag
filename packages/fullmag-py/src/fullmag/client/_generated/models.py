@@ -830,6 +830,7 @@ CreateSessionRequest = TypedDict(
         'replace_current': 'bool',
         'replace_session_epoch': 'Optional[int]',
         'replace_session_id': 'Optional[str]',
+        'replace_session_scope': 'Optional[str]',
     },
     total=False,
 )
@@ -838,6 +839,7 @@ CreateSessionResponse = TypedDict(
     'CreateSessionResponse',
     {
         'gpu_reservation': 'Optional[GpuReservationResource]',
+        'replaced_session_scope': 'Optional[str]',
         'revisions': 'ScratchSessionRevisionsResource',
         'scene_document': 'ScratchSceneDocumentResource',
         'session_id': 'str',

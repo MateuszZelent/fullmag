@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
+import { useContext, useEffect, useState, type JSX } from "react";
 import { Atom, Download, GitCompare, Layers } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
@@ -26,7 +26,12 @@ import {
   resolveEigensolveBundle,
   type StiffnessDisplayUnit,
 } from "../eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import {
+  eigensolveModuleStore,
+  resolveEigensolveSelectionForOwner,
+  useEigensolveApiScope,
+  useEigensolveSelector,
+} from "../eigensolveStore";
 
 function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const stiffnessUnit = useEigensolveSelector((s) => s.stiffnessUnit);
@@ -113,9 +118,30 @@ function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
+      })
+    : null;
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
-  const comparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const { comparePairIds } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const [, setStatsRev] = useState(0);
   useEffect(() => eigensolveBulkModeLoader.subscribe(() => setStatsRev((n) => n + 1)), []);
   const stats = eigensolveBulkModeLoader.stats();
@@ -272,19 +298,11 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
-  const activeSessionId = useSyncExternalStore(
-    useCallback(
-      (cb) =>
-        kernelApi?.subscribeActiveSessionId
-          ? kernelApi.subscribeActiveSessionId(() => cb())
-          : () => {},
-      [kernelApi],
-    ),
-    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
-    useCallback(() => null, []),
-  );
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const sortBy = useEigensolveSelector((s) => s.sortBy);
-  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
@@ -296,8 +314,17 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
     ? buildModeVectorCacheKey(activeSource.id, {
         apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
         sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
       })
     : null;
+  const { selectedModeId } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const scopedNativeModes =
     scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
 
@@ -311,6 +338,7 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
     allowClientStiffnessEstimate,
     material,
     api: kernelApi,
+    ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
     ...(scopedNativeModes && scopedNativeModes.length > 0
       ? { explicitModes: scopedNativeModes }
       : {}),

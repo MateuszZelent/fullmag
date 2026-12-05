@@ -4320,6 +4320,146 @@ describe("ControlRoomApi", () => {
     });
   });
 
+  it("retires only server-confirmed or per-POST response scope even when a concurrent GET from another API instance interleaves during POST body reading", async () => {
+    const inst1 = "11111111-1111-4111-8111-111111111111";
+    const inst2 = "22222222-2222-4222-8222-222222222222";
+    const scopeAInst1 = `session=session-a&epoch=ep-1&request_scope_epoch=${encodeURIComponent(`${inst1}:1`)}`;
+    const scopeAInst2 = `session=session-a&epoch=ep-2&request_scope_epoch=${encodeURIComponent(`${inst2}:1`)}`;
+
+    // Scenario 1: Server omits replaced_session_scope and request omits replace_session_scope,
+    // exercising per-response x-fullmag-api-instance header under interleaved GET from inst2.
+    {
+      let releasePostBody!: () => void;
+      let markPostBodyStarted!: () => void;
+      const postBodyGate = new Promise<void>((resolve) => {
+        releasePostBody = resolve;
+      });
+      const postBodyStarted = new Promise<void>((resolve) => {
+        markPostBodyStarted = resolve;
+      });
+      const observedPostBodies: unknown[] = [];
+      const observedStatusScopes: Array<string | null> = [];
+
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "https://remote.example/api",
+        expectedApiInstance: null,
+        sessionId: "session-a",
+        fetchImpl: async (url, init) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH) && init?.method === "POST") {
+            if (typeof init.body === "string") {
+              observedPostBodies.push(JSON.parse(init.body));
+            }
+            const bodyStream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                markPostBodyStarted();
+                await postBodyGate;
+                controller.enqueue(
+                  new TextEncoder().encode(JSON.stringify({ session_id: "session-b" })),
+                );
+                controller.close();
+              },
+            });
+            return new Response(bodyStream, {
+              status: 201,
+              headers: {
+                ...contractHeaders,
+                "content-type": "application/json",
+                "x-fullmag-api-instance": inst1,
+              },
+            });
+          }
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH)) {
+            return jsonResponse(
+              { sessions: [] },
+              { headers: { "x-fullmag-api-instance": inst2 } },
+            );
+          }
+          observedStatusScopes.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+          return jsonResponse({}, { headers: { "x-fullmag-api-instance": inst2 } });
+        },
+      });
+
+      const createPromise = api.sessions.create({
+        backend: "fdm",
+        device: "cpu",
+        name: "replace-race",
+        precision: "double",
+        replace_current: true,
+        replace_session_id: "session-a",
+        replace_session_epoch: 1,
+      } as never);
+
+      // Pause while POST from inst1 is streaming its body, and complete a concurrent GET from inst2!
+      await postBodyStarted;
+      await api.sessions.list();
+
+      // Finish POST body from inst1.
+      releasePostBody();
+      await createPromise;
+
+      // A@inst2:1 MUST SUCCEED (zero local AbortError!), while stale A@inst1:1 IS locally aborted!
+      await api.sessions.current.status({ sessionScopeKey: scopeAInst2 });
+      expect(observedStatusScopes).toEqual([scopeAInst2]);
+      await expect(
+        api.sessions.current.status({ sessionScopeKey: scopeAInst1 }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(observedStatusScopes).toEqual([scopeAInst2]);
+    }
+
+    // Scenario 2: Request carries full replace_session_scope and server returns replaced_session_scope.
+    {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const observedScopes: Array<string | null> = [];
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "https://remote.example/api",
+        expectedApiInstance: null,
+        sessionId: "session-a",
+        fetchImpl: async (url, init) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.pathname.endsWith(SESSIONS_PATH) && init?.method === "POST") {
+            sentBodies.push(
+              (await new Response(init.body ?? null).json()) as Record<string, unknown>,
+            );
+            return jsonResponse(
+              {
+                session_id: "session-b",
+                replaced_session_scope: scopeAInst1,
+              },
+              { status: 201, headers: { "x-fullmag-api-instance": inst1 } },
+            );
+          }
+          observedScopes.push(new Headers(init?.headers).get("x-fullmag-session-scope"));
+          return jsonResponse({}, { headers: { "x-fullmag-api-instance": inst2 } });
+        },
+      });
+
+      await api.sessions.create({
+        backend: "fdm",
+        device: "cpu",
+        name: "replace-with-scope",
+        precision: "double",
+        replace_current: true,
+        replace_session_id: "session-a",
+        replace_session_epoch: 1,
+        replace_session_scope: scopeAInst1,
+      } as never);
+
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]?.replace_session_scope).toBe(scopeAInst1);
+
+      await api.sessions.current.status({ sessionScopeKey: scopeAInst2 });
+      expect(observedScopes).toEqual([scopeAInst2]);
+      await expect(
+        api.sessions.current.status({ sessionScopeKey: scopeAInst1 }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+    }
+  });
+
   it("keeps the active scope available during ordinary same-session status refresh", async () => {
     const scope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
     const requests: Array<string | null> = [];

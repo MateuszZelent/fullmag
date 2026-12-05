@@ -180,6 +180,8 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
         ? { expectedApiInstance: connection.expectedApiInstance }
         : {}),
     getDiagnosticSessionScope: () => commands.getSessionScopeKey() ?? null,
+    subscribeSessionScope: (listener) =>
+      commands.subscribeSessionScope(() => listener(commands.getSessionScopeKey() ?? null)),
     sessionId: connection?.sessionId ?? null,
   });
   const savedResultsPlayback = new SavedResultsPlaybackController();
@@ -1354,18 +1356,37 @@ export function KernelProvider({
 
   useEffect(() => {
     let previousSessionId: string | null = kernel.api.getActiveSessionId();
-    return kernel.api.subscribeActiveSessionId((nextSessionId) => {
+    let lastConfirmedScopeKey: string | null = kernel.api.getSessionScopeKey();
+    const unsubSessionId = kernel.api.subscribeActiveSessionId((nextSessionId) => {
       const activeSource = kernel.analysisContext?.get().activeSource ?? null;
       const shouldReset =
         (previousSessionId !== null && previousSessionId !== nextSessionId) ||
         (nextSessionId !== null &&
           activeSource?.kind === "active-study" &&
           activeSource.sessionId !== nextSessionId);
+      if (previousSessionId !== nextSessionId) {
+        lastConfirmedScopeKey = kernel.api.getSessionScopeKey();
+      }
       previousSessionId = nextSessionId;
       if (shouldReset) {
         kernel.analysisContext?.reset();
       }
     });
+    const unsubSessionScope = kernel.api.subscribeSessionScope((nextScopeKey) => {
+      if (nextScopeKey === null) {
+        return;
+      }
+      const scopeChanged =
+        lastConfirmedScopeKey !== null && lastConfirmedScopeKey !== nextScopeKey;
+      lastConfirmedScopeKey = nextScopeKey;
+      if (scopeChanged) {
+        kernel.analysisContext?.reset();
+      }
+    });
+    return () => {
+      unsubSessionId();
+      unsubSessionScope();
+    };
   }, [kernel]);
 
   useEffect(() => {

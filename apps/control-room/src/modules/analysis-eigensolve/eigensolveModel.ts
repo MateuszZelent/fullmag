@@ -799,6 +799,10 @@ export function buildEigenModeVectorCacheScope(input: {
     explicitApiSessionId ??
     rawSourceSessionId ??
     null;
+  const sessionScopeKey =
+    input.cacheScope?.sessionScopeKey?.trim() ||
+    input.api?.getSessionScopeKey?.()?.trim() ||
+    null;
   const sourceId = input.cacheScope?.sourceId ?? input.activeSource?.id ?? null;
   const sourceRunId =
     input.activeSource?.kind === "saved-run" || input.activeSource?.kind === "active-study"
@@ -819,6 +823,7 @@ export function buildEigenModeVectorCacheScope(input: {
   return {
     ...(apiBaseUrl ? { apiBaseUrl } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(sessionScopeKey ? { sessionScopeKey } : {}),
     ...(sourceId ? { sourceId } : {}),
     ...(runId ? { runId } : {}),
     ...(folderPath ? { folderPath } : {}),
@@ -1006,6 +1011,7 @@ export function buildBulkLoadRequestsFromModes(
         cacheKey: buildModeVectorCacheKey(m.id, modeScope),
         ...(modeScope.apiBaseUrl ? { apiBaseUrl: modeScope.apiBaseUrl } : {}),
         ...(modeScope.sessionId ? { sessionId: modeScope.sessionId } : {}),
+        ...(modeScope.sessionScopeKey ? { sessionScopeKey: modeScope.sessionScopeKey } : {}),
         ...(modeScope.sourceId ? { sourceId: modeScope.sourceId } : {}),
         label: m.label,
         ...(modeScope.runId ? { runId: modeScope.runId } : {}),

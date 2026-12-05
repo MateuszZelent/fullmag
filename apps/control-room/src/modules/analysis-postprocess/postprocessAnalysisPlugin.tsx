@@ -54,6 +54,17 @@ export function PostprocessCenterWorkspace({
     useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
     useCallback(() => null, []),
   );
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
 
   useEffect(() => {
     controller.setRuntimeApi(kernelApi);
@@ -66,7 +77,7 @@ export function PostprocessCenterWorkspace({
 
   useEffect(() => {
     controller.syncFromAnalysisContext();
-  }, [activeSource, activeSessionId, controller, focusRoiBox]);
+  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, focusRoiBox]);
 
   useEffect(() => {
     controller.setRuntimeApi(kernelApi);
@@ -97,7 +108,7 @@ export function PostprocessCenterWorkspace({
     return () => {
       abortController.abort();
     };
-  }, [activeSource, activeSessionId, controller, kernelApi]);
+  }, [activeSource, activeSessionId, activeSessionScopeKey, controller, kernelApi]);
 
   const isFolderBatch = activeSource?.kind === "folder-batch";
 

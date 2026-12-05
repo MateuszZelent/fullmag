@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
+import { useContext, useEffect, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -19,7 +19,12 @@ import {
   selectEigenModeIntoContext,
   type EigenModeSortKey,
 } from "../eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import {
+  eigensolveModuleStore,
+  resolveEigensolveSelectionForOwner,
+  useEigensolveApiScope,
+  useEigensolveSelector,
+} from "../eigensolveStore";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
@@ -35,17 +40,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
-  const activeSessionId = useSyncExternalStore(
-    useCallback(
-      (cb) =>
-        kernelApi?.subscribeActiveSessionId
-          ? kernelApi.subscribeActiveSessionId(() => cb())
-          : () => {},
-      [kernelApi],
-    ),
-    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
-    useCallback(() => null, []),
-  );
+  const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [, setRev] = useState(0);
 
   useEffect(() => {
@@ -58,7 +53,9 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   }, [derivedRegistry]);
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
-  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
+  const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
@@ -67,8 +64,17 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     ? buildModeVectorCacheKey(activeSource.id, {
         apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
         sessionId: activeSessionId,
+        sessionScopeKey: activeSessionScopeKey,
       })
     : null;
+  const { selectedModeId } = resolveEigensolveSelectionForOwner(
+    {
+      selectionOwnerKey,
+      selectedModeId: rawSelectedModeId,
+      comparePairIds: rawComparePairIds,
+    },
+    scopedSourceKey,
+  );
   const scopedNativeModes =
     scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
   const nativeStatus =
@@ -86,6 +92,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     allowClientStiffnessEstimate,
     material,
     api: kernelApi,
+    ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
     ...(scopedNativeModes && scopedNativeModes.length > 0
       ? { explicitModes: scopedNativeModes }
       : {}),
@@ -140,7 +147,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 variant={active ? "primary" : "ghost"}
                 aria-pressed={active}
                 onClick={() => {
-                  eigensolveModuleStore.patchState({ selectedModeId: mode.id });
+                  eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
                 style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)" }}

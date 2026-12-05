@@ -19,6 +19,7 @@ import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore
 export interface ModeThumbnailStripProps {
   readonly modes: readonly EigenModeEntry[];
   readonly selectedModeId: string | null;
+  readonly ownerScopeKey?: string | null;
 }
 
 const SORT_OPTIONS: readonly { label: string; value: EigenModeSortKey }[] = [
@@ -91,6 +92,7 @@ function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Elemen
 export function ModeThumbnailStrip({
   modes,
   selectedModeId,
+  ownerScopeKey = null,
 }: ModeThumbnailStripProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const analysisContext = kernel?.analysisContext ?? analysisContextStore;
@@ -148,7 +150,7 @@ export function ModeThumbnailStrip({
                 role="option"
                 aria-selected={isSelected}
                 onClick={() => {
-                  eigensolveModuleStore.patchState({ selectedModeId: mode.id });
+                  eigensolveModuleStore.setSelectedModeForOwner(ownerScopeKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
                 style={{

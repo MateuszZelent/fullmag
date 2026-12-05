@@ -38,6 +38,7 @@ import { remoteBackends } from "../remote/remoteBackends";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
 import { markPendingTabSessionReplacement } from "./tabRoutes";
+import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import {
   SESSION_STATUS_RESOURCE_KEY,
   useSessionResourceIdentity,
@@ -428,6 +429,9 @@ export function NewProblemDialog({
     setError(null);
     try {
       const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
+      const targetSessionScope = activeSessionIdentity
+        ? sessionRequestScopeKey(activeSessionIdentity)
+        : (kernel.commands?.getSessionScopeKey?.() ?? null);
       const scopeEpochTail =
         rawScopeEpoch && rawScopeEpoch.includes(":")
           ? rawScopeEpoch.slice(rawScopeEpoch.lastIndexOf(":") + 1)
@@ -460,6 +464,7 @@ export function NewProblemDialog({
             ? {
                 ...(targetSessionId ? { replace_session_id: targetSessionId } : {}),
                 ...(targetSessionEpoch !== null ? { replace_session_epoch: targetSessionEpoch } : {}),
+                ...(targetSessionScope ? { replace_session_scope: targetSessionScope } : {}),
               }
             : {}),
           ...(gpuWire

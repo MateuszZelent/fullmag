@@ -6,6 +6,7 @@ import {
   DEFAULT_PERMALLOY_PARAMS,
   type MagnonicsMaterialParams,
 } from "@/shared/domain/analysis/magnonicsPhysics";
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   DEFAULT_BULK_MODE_MAX_BYTES,
   DEFAULT_BULK_MODE_MAX_MODES,
@@ -33,6 +34,7 @@ export const INITIAL_NATIVE_EIGEN_MODES_STATE: NativeEigenModesLoadState = Objec
 
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
+  readonly selectionOwnerKey: string | null;
   readonly selectedModeId: string | null;
   readonly comparePairIds: readonly [string, string] | null;
   readonly stiffnessUnit: StiffnessDisplayUnit;
@@ -47,6 +49,7 @@ export interface EigensolveModuleState {
 
 export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
   sortBy: "frequency",
+  selectionOwnerKey: null,
   selectedModeId: null,
   comparePairIds: null,
   stiffnessUnit: "GHz",
@@ -99,6 +102,41 @@ export class EigensolveModuleStore {
     this.commit({ ...this.state, ...patch });
   }
 
+  bindSelectionOwner(ownerKey: string | null): void {
+    if (this.state.selectionOwnerKey === ownerKey) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      selectionOwnerKey: ownerKey,
+      selectedModeId: null,
+      comparePairIds: null,
+    });
+  }
+
+  setSelectedModeForOwner(ownerKey: string | null, selectedModeId: string | null): void {
+    const ownerChanged = this.state.selectionOwnerKey !== ownerKey;
+    this.commit({
+      ...this.state,
+      selectionOwnerKey: ownerKey,
+      selectedModeId,
+      ...(ownerChanged ? { comparePairIds: null } : {}),
+    });
+  }
+
+  setComparePairForOwner(
+    ownerKey: string | null,
+    comparePairIds: readonly [string, string] | null,
+  ): void {
+    const ownerChanged = this.state.selectionOwnerKey !== ownerKey;
+    this.commit({
+      ...this.state,
+      selectionOwnerKey: ownerKey,
+      comparePairIds,
+      ...(ownerChanged ? { selectedModeId: null } : {}),
+    });
+  }
+
   patchMaterial(patch: Partial<MagnonicsMaterialParams>): void {
     this.commit({
       ...this.state,
@@ -141,4 +179,49 @@ export function useEigensolveSelector<T>(
   }, [selector, store]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function resolveEigensolveSelectionForOwner(
+  state: Pick<EigensolveModuleState, "selectionOwnerKey" | "selectedModeId" | "comparePairIds">,
+  ownerKey: string | null,
+): {
+  readonly selectedModeId: string | null;
+  readonly comparePairIds: readonly [string, string] | null;
+} {
+  if (state.selectionOwnerKey !== ownerKey) {
+    return { selectedModeId: null, comparePairIds: null };
+  }
+  return {
+    selectedModeId: state.selectedModeId,
+    comparePairIds: state.comparePairIds,
+  };
+}
+
+export function useEigensolveApiScope(api?: ControlRoomApiTargetLike | null): {
+  readonly activeSessionId: string | null;
+  readonly activeSessionScopeKey: string | null;
+} {
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        api?.subscribeActiveSessionId
+          ? api.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [api],
+    ),
+    useCallback(() => api?.getActiveSessionId?.() ?? null, [api]),
+    useCallback(() => null, []),
+  );
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        api?.subscribeSessionScope
+          ? api.subscribeSessionScope(() => cb())
+          : () => {},
+      [api],
+    ),
+    useCallback(() => api?.getSessionScopeKey?.() ?? null, [api]),
+    useCallback(() => null, []),
+  );
+  return { activeSessionId, activeSessionScopeKey };
 }

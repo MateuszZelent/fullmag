@@ -309,6 +309,24 @@ impl DevelopmentAdmission {
         Ok(freeze)
     }
 
+    /// Restore a durably committed pending-retirement fence during API startup
+    /// (BEFORE workspace restore or HTTP listener bind). Normal HTTP mutations
+    /// and retirement calls with any other `operation_id` remain rejected with
+    /// `409 development_restart_in_progress` until a retry carrying the exact
+    /// committed `operation_id` completes GPU release + workspace clear.
+    pub(crate) fn arm_pending_retirement_on_startup(&self, operation_id: &str) {
+        let mut guard = self
+            .0
+            .pending_retirement_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(PendingRetirementFence {
+            operation_id: operation_id.to_string(),
+            in_flight: false,
+        });
+        self.0.closed.store(true, Ordering::Release);
+    }
+
     /// Close admission for a managed live retirement `operation_id`, or resume
     /// exclusivity when admission is already fenced specifically for a committed
     /// but not-yet-finished retirement carrying the EXACT same `operation_id`.

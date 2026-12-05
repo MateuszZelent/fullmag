@@ -1209,4 +1209,92 @@ with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
       "https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/list",
     ]);
   });
+
+  it("suppresses sessionless fallback on 409 when using current alias with a confirmed sessionScopeKey (client option, per-call option, or api scope)", async () => {
+    const scopeKey = "session=A&epoch=ep-1&request_scope_epoch=inst-1%3A1";
+
+    const makeStaleFetch = (urls: string[], scopes: Array<string | null>): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        urls.push(url);
+        scopes.push(headers.get("x-fullmag-session-scope"));
+        return new Response(
+          JSON.stringify({ code: "request_context_stale", message: "Stale session scope" }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+    // 1. Client-level sessionScopeKey with `current` alias (no explicit sessionId).
+    const clientOptUrls: string[] = [];
+    const clientOptScopes: Array<string | null> = [];
+    const clientWithScope = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team/backend",
+      sessionScopeKey: scopeKey,
+      fetchImpl: makeStaleFetch(clientOptUrls, clientOptScopes),
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(clientWithScope.listTrajectories()).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(clientOptUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(clientOptScopes).toEqual([scopeKey]);
+
+    // 2. Per-call sessionScopeKey with `current` alias (no client-level sessionScopeKey or sessionId).
+    const perCallUrls: string[] = [];
+    const perCallScopes: Array<string | null> = [];
+    const clientWithoutScope = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team/backend",
+      fetchImpl: makeStaleFetch(perCallUrls, perCallScopes),
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(
+      clientWithoutScope.listTrajectories({ sessionScopeKey: scopeKey }),
+    ).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(perCallUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(perCallScopes).toEqual([scopeKey]);
+
+    // 3. Inherited from ControlRoomApi.getSessionScopeKey() under `current` alias (sessionId: null).
+    const apiUrls: string[] = [];
+    const apiScopes: Array<string | null> = [];
+    const currentAliasApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      sessionId: null,
+      fetchImpl: makeStaleFetch(apiUrls, apiScopes),
+    });
+    currentAliasApi.setSessionScopeKey(scopeKey);
+    const apiClient = createTrajectoryPostprocessingClient({
+      api: currentAliasApi,
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    await expect(apiClient.listTrajectories()).rejects.toMatchObject({
+      name: "ControlRoomApiError",
+      status: 409,
+    });
+    expect(apiUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(apiScopes).toEqual([scopeKey]);
+  });
 });

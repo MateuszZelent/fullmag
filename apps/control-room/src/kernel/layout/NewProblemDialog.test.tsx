@@ -909,6 +909,8 @@ describe("NewProblemDialog", () => {
           replace_current: true,
           replace_session_id: "session-active-b",
           replace_session_epoch: 7,
+          replace_session_scope:
+            "session=session-active-b&epoch=epoch-active-7&request_scope_epoch=api-1%3A7",
           gpu_selection: {
             selector: "required",
             device_uuids: [gpu0Uuid],
@@ -924,6 +926,85 @@ describe("NewProblemDialog", () => {
         PLATFORM_GPUS_PATH,
         "session:session-replaced-gpu",
       );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("sends full replace_session_scope over a remote ControlRoomApi (expectedApiInstance: null) during targeted replace", async () => {
+    const instUuid = "11111111-1111-4111-8111-111111111111";
+    testMockState.identity = {
+      requestScopeEpoch: `${instUuid}:1`,
+      sessionEpoch: "epoch-remote-1",
+      sessionId: "session-remote-a",
+    };
+
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { ControlRoomApi } = await import("../api/ControlRoomApi");
+    const remoteApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://remote-hpc.example/backend",
+      expectedApiInstance: null,
+      sessionId: "session-remote-a",
+      fetchImpl: async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname.endsWith("/v2/sessions") && init?.method === "POST") {
+          postedBodies.push(
+            (await new Response(init.body ?? null).json()) as Record<string, unknown>,
+          );
+          return new Response(
+            JSON.stringify({
+              ...createResponse(2, "session-remote-new"),
+              replaced_session_scope: `session=session-remote-a&epoch=epoch-remote-1&request_scope_epoch=${encodeURIComponent(`${instUuid}:1`)}`,
+            }),
+            {
+              status: 201,
+              headers: {
+                "content-type": "application/json",
+                "x-api-contract-version": "1.0.0",
+                "x-fullmag-api-instance": instUuid,
+              },
+            },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-api-contract-version": "1.0.0",
+            "x-fullmag-api-instance": instUuid,
+          },
+        });
+      },
+    });
+
+    const { body, dispose } = await mountDialog({
+      create: (input) => remoteApi.sessions.create(input as never) as Promise<CreateResponse>,
+      hasActiveSession: true,
+    });
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+      const replaceCheckbox = findElement(
+        body,
+        (element) => element.getAttribute("id") === "fm-new-problem-replace",
+        "replacement confirmation checkbox",
+      );
+      Object.assign(replaceCheckbox, { checked: true });
+      await act(async () => {
+        replaceCheckbox.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(postedBodies).toHaveLength(1);
+      expect(postedBodies[0]).toMatchObject({
+        replace_current: true,
+        replace_session_id: "session-remote-a",
+        replace_session_epoch: 1,
+        replace_session_scope: `session=session-remote-a&epoch=epoch-remote-1&request_scope_epoch=${encodeURIComponent(`${instUuid}:1`)}`,
+      });
     } finally {
       await dispose();
     }

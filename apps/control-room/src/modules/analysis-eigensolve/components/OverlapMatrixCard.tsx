@@ -22,6 +22,7 @@ import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore
 export interface OverlapMatrixCardProps {
   readonly bundle: ResolvedEigensolveBundle;
   readonly loader?: BoundedModeLruLoader;
+  readonly ownerScopeKey?: string | null;
 }
 
 /**
@@ -34,6 +35,7 @@ export interface OverlapMatrixCardProps {
 export function OverlapMatrixCard({
   bundle,
   loader = eigensolveBulkModeLoader,
+  ownerScopeKey = null,
 }: OverlapMatrixCardProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
@@ -57,7 +59,17 @@ export function OverlapMatrixCard({
 
     const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes, bundle.cacheScope);
     void loader.loadModes(requests, {
-      ...(kernelApi ? { clientOptions: { api: kernelApi, sessionless: true } } : {}),
+      ...(kernelApi
+        ? {
+            clientOptions: {
+              api: kernelApi,
+              ...(bundle.cacheScope.sessionScopeKey
+                ? { sessionScopeKey: bundle.cacheScope.sessionScopeKey }
+                : {}),
+              sessionless: true,
+            },
+          }
+        : {}),
       cacheScope: bundle.cacheScope,
       signal: controller.signal,
       onProgress: (p) => {
@@ -270,7 +282,10 @@ export function OverlapMatrixCard({
                         }
                         onClick={() => {
                           if (!isFiniteVal || !modeA || !modeB) return;
-                          eigensolveModuleStore.patchState({ comparePairIds: [modeA.id, modeB.id] });
+                          eigensolveModuleStore.setComparePairForOwner(ownerScopeKey, [
+                            modeA.id,
+                            modeB.id,
+                          ]);
                           openOverlapComparisonPair(modeA, modeB, analysisContext);
                         }}
                         style={{

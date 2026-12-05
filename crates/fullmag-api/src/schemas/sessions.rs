@@ -55,6 +55,16 @@ pub struct CreateSessionRequest {
     /// Returns `409 request_context_stale` if the target session's epoch no longer matches.
     #[serde(default)]
     pub replace_session_epoch: Option<u64>,
+    /// Optional full predecessor session scope guard for targeted replacement.
+    /// Accepts either the canonical Control Room scope string
+    /// (`session=<enc>&epoch=<enc>&request_scope_epoch=<enc>` or
+    /// `session=<enc>&request_scope_epoch=<enc>`) or a direct
+    /// `<api_instance_id>:<session_epoch>` token. Returns `409 request_context_stale`
+    /// if the target session's ID or current `<api_instance_id>:<session_epoch>`
+    /// does not match (including across an API restart where numeric session
+    /// epochs restart at 1).
+    #[serde(default)]
+    pub replace_session_scope: Option<String>,
     /// When true, allocate a new concurrent live session slot without evicting
     /// existing live sessions (ADR 0069 Variant 2).
     #[serde(default)]
@@ -125,4 +135,8 @@ pub struct CreateSessionResponse {
     pub revisions: ScratchSessionRevisionsResource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_reservation: Option<GpuReservationResource>,
+    /// Canonical session scope of the replaced live session when
+    /// `replace_current` replaced an existing live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_session_scope: Option<String>,
 }
