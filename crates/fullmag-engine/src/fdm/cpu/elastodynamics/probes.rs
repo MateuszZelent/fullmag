@@ -113,6 +113,7 @@ fn make_material_plan(
         include_barnett_gyromagnetic: false,
         kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
         constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+        piezoelectric: None,
     }
 }
 
@@ -160,6 +161,10 @@ fn make_base_plan(
         mechanical_interfaces: Vec::new(),
         kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
         nonlinear_solver: None,
+        has_piezoelectricity: false,
+        electric_bcs: Vec::new(),
+        floating_electrode_count: 0,
+        unpinned_piezo_component_count: 0,
     }
 }
 

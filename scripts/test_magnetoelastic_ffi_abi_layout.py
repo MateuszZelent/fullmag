@@ -87,27 +87,28 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             r"static_assert\(\s*sizeof\(fullmag_fem_gpu_execution_receipt_v1\)\s*==\s*136",
         )
 
-    def test_fdm_operator_mask_is_synchronized_to_23_bits(self) -> None:
+    def test_fdm_operator_mask_is_synchronized_to_24_bits(self) -> None:
         values_def = _read("native/include/fullmag_fdm_execution_receipt_v1_values.def")
         entries = re.findall(
             r"FULLMAG_FDM_OPERATOR_MASK_VALUE\(\s*([A-Z0-9_]+)\s*,\s*1ull\s*<<\s*(\d+)\s*\)",
             values_def,
         )
-        self.assertEqual(len(entries), 23, "FDM operator mask def must contain exactly 23 entries")
+        self.assertEqual(len(entries), 24, "FDM operator mask def must contain exactly 24 entries")
         shifts = [int(bit) for _, bit in entries]
-        self.assertEqual(shifts, list(range(23)), "FDM operator mask bits must be contiguous 0..22")
+        self.assertEqual(shifts, list(range(24)), "FDM operator mask bits must be contiguous 0..23")
 
         expected_tail = [
             ("FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET", "19"),
             ("FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z", "20"),
             ("FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE", "21"),
             ("FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE", "22"),
+            ("FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE", "23"),
         ]
         self.assertEqual(entries[19:], expected_tail)
 
         fdm_build = _read("crates/fullmag-fdm-sys/build.rs")
         self.assertIn(
-            'assert_eq!(operator_mask_count, 23, "operator mask value count drift");',
+            'assert_eq!(operator_mask_count, 24, "operator mask value count drift");',
             fdm_build,
         )
 
@@ -121,9 +122,9 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
 
         context_hpp = _read("backends/fdm/include/context.hpp")
         self.assertIn(
-            "bit <= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;",
+            "bit <= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE;",
             context_hpp,
-            "backends/fdm/include/context.hpp operator loop must reach bit 22",
+            "backends/fdm/include/context.hpp operator loop must reach bit 23",
         )
         self.assertNotIn(
             "bit <= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;",
@@ -133,10 +134,10 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
 
         residency_rs = _read("crates/fullmag-runner/src/fdm/gpu/cuda/native/residency.rs")
         self.assertIn(
-            "const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 23) - 1;",
+            "const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 24) - 1;",
             residency_rs,
         )
-        # Verify all 23 operator bits are mapped inside query_execution_receipt's operator_residency assembly.
+        # Verify all 24 operator bits are mapped inside query_execution_receipt's operator_residency assembly.
         residency_block = residency_rs[
             residency_rs.index("let mut operator_residency = Vec::new();") : residency_rs.index(
                 'operator: "control".to_string(),'
@@ -145,31 +146,31 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         mapped_bits = re.findall(r"ffi::(FULLMAG_FDM_OPERATOR_[A-Z0-9_]+)", residency_block)
         self.assertEqual(
             len(mapped_bits),
-            23,
-            f"residency.rs must map all 23 FDM operator bits, found {len(mapped_bits)}",
+            24,
+            f"residency.rs must map all 24 FDM operator bits, found {len(mapped_bits)}",
         )
         self.assertEqual(
             set(mapped_bits),
             {name for name, _ in entries},
-            "residency.rs mapped operator names must match all 23 FDM operator bits",
+            "residency.rs mapped operator names must match all 24 FDM operator bits",
         )
 
         evidence_py = _read("scripts/fdm_gpu_strict_residency_evidence.py")
         self.assertIn(
-            "KNOWN_OPERATOR_MASK = (1 << 23) - 1",
+            "KNOWN_OPERATOR_MASK = (1 << 24) - 1",
             evidence_py,
-            "scripts/fdm_gpu_strict_residency_evidence.py must be synchronized to 23 FDM bits",
+            "scripts/fdm_gpu_strict_residency_evidence.py must be synchronized to 24 FDM bits",
         )
 
-    def test_fem_operator_mask_is_synchronized_to_17_bits_and_excludes_both_direct_solves(
+    def test_fem_operator_mask_is_synchronized_to_18_bits_and_excludes_both_direct_solves(
         self,
     ) -> None:
         fem_header = _read("native/include/fullmag_fem.h")
         # runtime_info.rs counts literal `#define FULLMAG_FEM_GPU_OPERATOR_` occurrences!
         self.assertEqual(
             fem_header.count("#define FULLMAG_FEM_GPU_OPERATOR_"),
-            17,
-            "native/include/fullmag_fem.h must define exactly 17 FULLMAG_FEM_GPU_OPERATOR_* macros",
+            18,
+            "native/include/fullmag_fem.h must define exactly 18 FULLMAG_FEM_GPU_OPERATOR_* macros",
         )
         expected_fem_ops = [
             ("FULLMAG_FEM_GPU_OPERATOR_EXCHANGE", 0),
@@ -189,6 +190,7 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             ("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE", 14),
             ("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG", 15),
             ("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG", 16),
+            ("FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE", 17),
         ]
         for name, bit in expected_fem_ops:
             # Exact single-space format required by runtime_info.rs unit test
@@ -210,6 +212,7 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         self.assertIn("FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE", consistency_fn)
         self.assertIn("FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG", consistency_fn)
         self.assertIn("FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION", consistency_fn)
+        self.assertIn("FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE", consistency_fn)
 
         fem_sys = _read("crates/fullmag-fem-sys/src/lib.rs")
         for name, bit in expected_fem_ops:
@@ -224,12 +227,13 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         self.assertIn("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE", rust_consistency)
         self.assertIn("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG", rust_consistency)
         self.assertIn("FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION", rust_consistency)
+        self.assertIn("FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE", rust_consistency)
 
         krylov_mask_block = runtime_info.split("const KRYLOV_RECEIPT_MASK: u64 =")[1].split(";")[0]
         self.assertIn("ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE", krylov_mask_block)
         self.assertIn("ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE", krylov_mask_block)
 
-        mirrored_block = runtime_info.split("let mirrored: [(&str, u64); 17] = [")[1].split("];")[0]
+        mirrored_block = runtime_info.split("let mirrored: [(&str, u64); 18] = [")[1].split("];")[0]
         for name, _ in expected_fem_ops:
             self.assertIn(f'"{name}"', mirrored_block)
 
@@ -241,6 +245,7 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE",
             "FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG",
             "FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG",
+            "FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE",
         ):
             self.assertIn(bit_name, cpp_contract)
 
@@ -254,10 +259,14 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         self.assertIn("#define FULLMAG_FDM_ERR_UNSUPPORTED -9", fdm_header)
         self.assertIn("#define FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 UINT32_C(1)", fdm_header)
         self.assertIn("#define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 3)", fdm_header)
+        self.assertIn("#define FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 UINT32_C(1)", fdm_header)
+        self.assertIn("#define FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 (UINT64_C(1) << 4)", fdm_header)
 
         self.assertIn("pub const FULLMAG_FDM_ERR_UNSUPPORTED: i32 = -9;", fdm_sys)
         self.assertIn("pub const FULLMAG_FDM_ELASTODYNAMICS_ABI_V1: u32 = 1;", fdm_sys)
         self.assertIn("pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;", fdm_sys)
+        self.assertIn("pub const FULLMAG_FDM_PIEZOELECTRIC_ABI_V1: u32 = 1;", fdm_sys)
+        self.assertIn("pub const FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1: u64 = 1_u64 << 4;", fdm_sys)
 
         expected_enums = [
             "fullmag_fdm_mech_mode",
@@ -373,6 +382,94 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
                     "out_eigenvectors_re_im",
                 ],
             ),
+            "fullmag_fdm_piezo_material_v1": (
+                208,
+                [
+                    "piezo_active",
+                    "reserved0",
+                    "e_voigt_lab_c_m2",
+                    "epsilon_s_lab_upper",
+                    "free_charge_density_c_m3",
+                ],
+            ),
+            "fullmag_fdm_electric_bc_desc_v1": (
+                192,
+                [
+                    "kind",
+                    "face_mask",
+                    "material_id",
+                    "electrode_index",
+                    "finger_pairs",
+                    "bipolar",
+                    "env_kind",
+                    "env_table_offset",
+                    "env_table_count",
+                    "env_interp_extrap",
+                    "voltage_v",
+                    "voltage_phasor_re_im",
+                    "total_charge_c",
+                    "center_m",
+                    "direction_unit",
+                    "pitch_m",
+                    "metallization_ratio",
+                    "aperture_m",
+                    "frequency_hz",
+                    "phase_rad",
+                    "env_params",
+                ],
+            ),
+            "fullmag_fdm_piezo_desc_v1": (
+                80,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "material_count",
+                    "electric_bc_count",
+                    "floating_electrode_count",
+                    "gauss_solver_policy",
+                    "gauss_rel_tol",
+                    "gauss_abs_tol",
+                    "materials",
+                    "electric_bcs",
+                    "env_times_s",
+                    "env_values",
+                    "env_table_len",
+                ],
+            ),
+            "fullmag_fdm_piezo_scalars_v1": (
+                48,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "piezo_active",
+                    "reserved0",
+                    "e_elec_j",
+                    "h_piezo_j",
+                    "gauss_residual_norm",
+                    "max_abs_phi_e_v",
+                ],
+            ),
+            "fullmag_fdm_floquet_1d_piezo_layer_v1": (
+                200,
+                [
+                    "piezo_active",
+                    "reserved0",
+                    "e_voigt_lab_c_m2",
+                    "epsilon_s_lab_upper",
+                ],
+            ),
+            "fullmag_fdm_floquet_1d_piezo_desc_v1": (
+                32,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "layer_count",
+                    "electric_bc_z_minus",
+                    "electric_bc_z_plus",
+                    "reserved0",
+                    "layers",
+                ],
+            ),
         }
 
         for struct_name, (expected_size, expected_fields) in expected_structs.items():
@@ -407,6 +504,12 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2",
             "fullmag_fdm_cpu_hpc_step_elastodynamics_v1",
             "fullmag_fdm_cpu_hpc_backend_destroy_v1",
+            "fullmag_fdm_context_set_piezo_v1",
+            "fullmag_fdm_cpu_hpc_set_piezo_v1",
+            "fullmag_fdm_backend_get_piezo_scalars_v1",
+            "fullmag_fdm_cpu_hpc_get_piezo_scalars_v1",
+            "fullmag_fdm_solve_floquet_1d_piezo_v1",
+            "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1",
         ]
         for fn_name in expected_fdm_fns:
             self.assertIn(f"{fn_name}(", fdm_header)
@@ -512,6 +615,79 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
                     "out_modes_q_u_re_im",
                 ],
             ),
+            "fullmag_fem_region_piezo_v1": (
+                208,
+                [
+                    "cell_marker",
+                    "piezo_active",
+                    "e_voigt_lab_c_m2",
+                    "epsilon_s_lab_upper",
+                    "free_charge_density_c_m3",
+                ],
+            ),
+            "fullmag_fem_electric_bc_desc_v1": (
+                200,
+                [
+                    "facet_marker",
+                    "kind",
+                    "face_mask",
+                    "region_marker",
+                    "electrode_index",
+                    "finger_pairs",
+                    "bipolar",
+                    "env_kind",
+                    "env_table_offset",
+                    "env_table_count",
+                    "env_interp_extrap",
+                    "reserved0",
+                    "voltage_v",
+                    "voltage_phasor_re_im",
+                    "total_charge_c",
+                    "center_m",
+                    "direction_unit",
+                    "pitch_m",
+                    "metallization_ratio",
+                    "aperture_m",
+                    "frequency_hz",
+                    "phase_rad",
+                    "env_params",
+                ],
+            ),
+            "fullmag_fem_mechanics_piezo_ext_v1": (
+                96,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "potential_order",
+                    "floating_electrode_count",
+                    "gauss_solver_policy",
+                    "reserved0",
+                    "gauss_rel_tol",
+                    "gauss_abs_tol",
+                    "region_piezo",
+                    "region_piezo_count",
+                    "electric_bcs",
+                    "electric_bc_count",
+                    "env_times_s",
+                    "env_values",
+                    "env_table_len",
+                ],
+            ),
+            "fullmag_fem_mechanics_piezo_telemetry_v1": (
+                64,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "piezo_active",
+                    "potential_order",
+                    "potential_dofs",
+                    "floating_electrode_dofs",
+                    "e_elec_j",
+                    "h_piezo_j",
+                    "gauss_residual_norm",
+                    "max_abs_phi_e_v",
+                ],
+            ),
         }
 
         for struct_name, (expected_size, expected_fields) in expected_structs.items():
@@ -538,6 +714,9 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1",
             "fullmag_fem_backend_get_mechanics_solver_stats_v1",
             "fullmag_fem_solve_coupled_magnon_polaron_v1",
+            "fullmag_fem_backend_configure_mechanics_piezo_v1",
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1",
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1",
         ]
         for fn_name in expected_fem_fns:
             self.assertIn(f"FULLMAG_FEM_API int {fn_name}(", fem_header)
@@ -556,6 +735,12 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2",
             "fullmag_fdm_cpu_hpc_step_elastodynamics_v1",
             "fullmag_fdm_cpu_hpc_backend_destroy_v1",
+            "fullmag_fdm_context_set_piezo_v1",
+            "fullmag_fdm_cpu_hpc_set_piezo_v1",
+            "fullmag_fdm_backend_get_piezo_scalars_v1",
+            "fullmag_fdm_cpu_hpc_get_piezo_scalars_v1",
+            "fullmag_fdm_solve_floquet_1d_piezo_v1",
+            "fullmag_fdm_solve_harmonic_balance_3d_piezo_v1",
         ):
             self.assertIn(f"{fn_name}(", fdm_api)
         self.assertIn("FULLMAG_FDM_ELASTODYNAMICS_ABI_V1", fdm_api)
@@ -577,6 +762,9 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1",
             "fullmag_fem_backend_get_mechanics_solver_stats_v1",
             "fullmag_fem_solve_coupled_magnon_polaron_v1",
+            "fullmag_fem_backend_configure_mechanics_piezo_v1",
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1",
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1",
         ):
             self.assertIn(f"int {fn_name}(", fem_api)
         self.assertIn("FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION", fem_api)

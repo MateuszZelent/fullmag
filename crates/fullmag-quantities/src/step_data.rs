@@ -287,8 +287,14 @@ pub struct GlobalQuantityRow {
     pub e_mel: f64,
     pub e_el: f64,
     pub e_kin_el: f64,
+    #[serde(default, alias = "E_elec")]
+    pub e_elec: f64,
+    #[serde(default, alias = "H_piezo")]
+    pub h_piezo: f64,
     pub e_total: f64,
     pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub gauss_residual_norm: f64,
     pub max_dm_dt: f64,
     pub max_h_eff: f64,
     pub max_h_demag: f64,
@@ -321,8 +327,11 @@ impl GlobalQuantityRow {
             "e_mel" | "E_mel" => Some(self.e_mel),
             "e_el" | "E_el" => Some(self.e_el),
             "e_kin_el" | "E_kin_el" => Some(self.e_kin_el),
+            "e_elec" | "E_elec" => Some(self.e_elec),
+            "h_piezo" | "H_piezo" => Some(self.h_piezo),
             "e_total" => Some(self.e_total),
             "elastic_residual_norm" => Some(self.elastic_residual_norm),
+            "gauss_residual_norm" => Some(self.gauss_residual_norm),
             "mx" => Some(self.mx),
             "my" => Some(self.my),
             "mz" => Some(self.mz),

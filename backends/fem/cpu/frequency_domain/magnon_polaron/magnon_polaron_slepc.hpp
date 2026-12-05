@@ -157,7 +157,8 @@ bool solve_magnon_polaron_driven_cpu(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error, double *out_susceptibility = nullptr);
+    std::string &error, double *out_susceptibility = nullptr,
+    const std::vector<Complex> *f_phi_drive_opt = nullptr);
 
 /// Small-model dense LAPACK reference eigensolver (for certifying HBAR Sylvester inertia
 /// counts and frequencies on small verification models with zero duplicates / zero omissions).
@@ -190,7 +191,10 @@ bool execute_coupled_magnon_polaron_api(
     uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr,
     double *out_susceptibility = nullptr,
     const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
-    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr);
+    const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr,
+    double *out_phi_e_re_im = nullptr,
+    uint64_t phi_e_capacity = 0u);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

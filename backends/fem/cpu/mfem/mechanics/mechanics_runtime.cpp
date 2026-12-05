@@ -2638,7 +2638,8 @@ bool configure_cpu_mechanics_from_abi(
     const fullmag_fem_mechanics_ext_v1 *ext_opt,
     std::string &error,
     const fullmag_fem_mechanics_v21_ext_v1 *v21_opt,
-    const fullmag_fem_mechanics_v22_ext_v1 *v22_opt)
+    const fullmag_fem_mechanics_v22_ext_v1 *v22_opt,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo_opt)
 {
     error.clear();
 #if !FULLMAG_HAS_MFEM_STACK
@@ -2647,6 +2648,7 @@ bool configure_cpu_mechanics_from_abi(
     (void)ext_opt;
     (void)v21_opt;
     (void)v22_opt;
+    (void)piezo_opt;
     error = "FEM CPU bidirectional mechanics requires MFEM stack";
     return false;
 #else
@@ -2738,6 +2740,29 @@ bool configure_cpu_mechanics_from_abi(
         }
     }
 
+    bool has_piezo_requested = false;
+    if (piezo_opt != nullptr) {
+        if (piezo_opt->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+            piezo_opt->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+            error = "FEM mechanics piezo extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (piezo_opt->region_piezo_count > 0u && piezo_opt->region_piezo == nullptr) {
+            error = "FEM mechanics piezo extension has non-zero region_piezo_count with null pointer";
+            return false;
+        }
+        for (uint64_t i = 0; i < piezo_opt->region_piezo_count; ++i) {
+            if (piezo_opt->region_piezo[i].piezo_active != 0u) {
+                has_piezo_requested = true;
+                break;
+            }
+        }
+        if (has_piezo_requested && use_taylor_hood) {
+            error = "FEM mechanics does not support simultaneous Taylor-Hood u-p and piezoelectricity";
+            return false;
+        }
+    }
+
     const bool gpu_requested = mfem_device_requests_gpu(ctx);
     FemMechanicalSolverPolicy policy{};
     if (!resolve_fem_mechanical_cpu_solver_policy(
@@ -2748,7 +2773,8 @@ bool configure_cpu_mechanics_from_abi(
             static_cast<uint64_t>(ctx.mesh.n_nodes) * 3u,
             policy,
             error,
-            use_taylor_hood)) {
+            use_taylor_hood,
+            has_piezo_requested)) {
         return false;
     }
 
@@ -2894,7 +2920,8 @@ bool configure_cpu_mechanics_from_abi(
                 total_mech_dofs,
                 rt->solver_policy,
                 error,
-                use_taylor_hood)) {
+                use_taylor_hood,
+                has_piezo_requested)) {
             return false;
         }
         if (std::isfinite(desc.mech_rel_tol) && desc.mech_rel_tol > 0.0) {
@@ -3027,6 +3054,23 @@ bool configure_cpu_mechanics_from_abi(
     rt->min_deformation_jacobian = 1.0;
     rt->max_green_lagrange_strain = 0.0;
 
+    if (piezo_opt != nullptr && has_piezo_requested) {
+        if (!rt->piezo_ops.initialize(rt->mesh_space, rt->operators, *piezo_opt, error)) {
+            return false;
+        }
+        rt->piezo_active = rt->piezo_ops.active();
+        if (rt->piezo_active) {
+            rt->piezo_potential_order = rt->piezo_ops.potential_order();
+            rt->piezo_potential_dofs = static_cast<uint64_t>(std::max(0, rt->piezo_ops.num_condensed_dofs()));
+            rt->piezo_floating_dofs = static_cast<uint64_t>(std::max(0, rt->piezo_ops.num_floating_dofs()));
+            const uint64_t exact_coupled_dofs =
+                exact_mech_dofs + rt->piezo_potential_dofs;
+            if (!resolve_and_apply_solver_policy(exact_coupled_dofs)) {
+                return false;
+            }
+        }
+    }
+
     // Configure acoustic drives (IDT, Harmonic traction, Thomsen laser), drive envelopes,
     // static mechanical loads (BodyForce, PrescribedStress), and any bc_kind==3 traction BCs.
     std::vector<AcousticDriveRuntimeSpec> drive_specs;
@@ -3110,10 +3154,12 @@ bool configure_cpu_mechanics_from_abi(
     rt->u_curr.SetSize(n_vdofs);
     rt->v_curr.SetSize(n_vdofs);
     rt->p_curr.SetSize(rt->taylor_hood_active ? rt->operators.n_p_dofs() : 0);
+    rt->phi_curr.SetSize(rt->piezo_active ? rt->piezo_ops.num_condensed_dofs() : 0);
     rt->f_curr.SetSize(n_vdofs);
     rt->u_curr = 0.0;
     rt->v_curr = 0.0;
     rt->p_curr = 0.0;
+    rt->phi_curr = 0.0;
     rt->f_curr = 0.0;
 
     std::vector<double> m_soa;
@@ -3121,7 +3167,8 @@ bool configure_cpu_mechanics_from_abi(
 
     if (rt->mode == kFemMechModeQuasistatic) {
         if (!rt->quasistatic_solver.initialize(
-                rt->mesh_space, rt->operators, rt->constraints, rt->solver_policy, error)) {
+                rt->mesh_space, rt->operators, rt->constraints, rt->solver_policy, error,
+                rt->piezo_active ? &rt->piezo_ops : nullptr)) {
             return false;
         }
         rt->quasistatic_solver.set_nonlinear_config(nonlinear_cfg);
@@ -3137,7 +3184,9 @@ bool configure_cpu_mechanics_from_abi(
                 m_soa.data(), ctx.mesh.n_nodes,
                 rt->drives.has_drives() ? &f_ext : nullptr,
                 rt->u_curr, rt->f_curr, diag, error,
-                rt->taylor_hood_active ? &rt->p_curr : nullptr)) {
+                rt->taylor_hood_active ? &rt->p_curr : nullptr,
+                ctx.state.current_time,
+                rt->piezo_active ? &rt->phi_curr : nullptr)) {
             return false;
         }
         rt->e_el_j = diag.e_el_j;
@@ -3151,6 +3200,12 @@ bool configure_cpu_mechanics_from_abi(
             rt->last_newton_rel_residual = diag.newton_rel_residual;
             rt->min_deformation_jacobian = diag.min_deformation_jacobian;
             rt->max_green_lagrange_strain = diag.max_green_lagrange_strain;
+        }
+        if (rt->piezo_active) {
+            rt->e_elec_j = diag.e_elec_j;
+            rt->h_piezo_j = diag.h_piezo_j;
+            rt->gauss_residual_norm = diag.gauss_residual_norm;
+            rt->max_abs_phi_e_v = diag.max_abs_phi_e_v;
         }
         rt->max_pcg_iters = std::max(
             rt->max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
@@ -3183,7 +3238,8 @@ bool configure_cpu_mechanics_from_abi(
                 &rt->drives,
                 &rt->pml_state,
                 &rt->fdt_noise,
-                error)) {
+                error,
+                rt->piezo_active ? &rt->piezo_ops : nullptr)) {
             return false;
         }
         rt->dynamic_stepper.set_nonlinear_config(nonlinear_cfg);
@@ -3196,10 +3252,21 @@ bool configure_cpu_mechanics_from_abi(
         if (rt->taylor_hood_active) {
             rt->p_curr = rt->dynamic_stepper.p();
         }
+        if (rt->piezo_active) {
+            rt->phi_curr = rt->dynamic_stepper.phi();
+        }
         rt->e_el_j = rt->operators.compute_elastic_energy(
             rt->u_curr, rt->taylor_hood_active ? &rt->p_curr : nullptr);
         rt->e_kin_el_j = rt->operators.compute_kinetic_energy(rt->v_curr, rt->dynamic_stepper.is_explicit());
         rt->interface_energy_j = rt->operators.compute_interface_energy(rt->u_curr);
+        if (rt->piezo_active) {
+            const PiezoTelemetrySnapshot pt = rt->piezo_ops.evaluate_telemetry(
+                rt->u_curr, rt->phi_curr, rt->e_el_j);
+            rt->e_elec_j = pt.e_elec_j;
+            rt->h_piezo_j = pt.h_piezo_j;
+            rt->gauss_residual_norm = pt.gauss_residual_norm;
+            rt->max_abs_phi_e_v = pt.max_abs_phi_e_v;
+        }
         rt->dt_refactor_count = rt->dynamic_stepper.dt_refactor_count();
         if (!rt->dynamic_stepper.resolved_linear_solver().empty()) {
             rt->resolved_linear_solver = rt->dynamic_stepper.resolved_linear_solver();
@@ -3268,7 +3335,9 @@ bool evaluate_cpu_mechanics_h_mel(
                 m_soa.data(), n_nodes,
                 rt.drives.has_drives() ? &f_ext : nullptr,
                 rt.u_curr, rt.f_curr, diag, error,
-                rt.taylor_hood_active ? &rt.p_curr : nullptr)) {
+                rt.taylor_hood_active ? &rt.p_curr : nullptr,
+                evaluation_time_s,
+                rt.piezo_active ? &rt.phi_curr : nullptr)) {
             return false;
         }
         rt.e_el_j = diag.e_el_j;
@@ -3282,6 +3351,12 @@ bool evaluate_cpu_mechanics_h_mel(
             rt.last_newton_rel_residual = diag.newton_rel_residual;
             rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, diag.min_deformation_jacobian);
             rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, diag.max_green_lagrange_strain);
+        }
+        if (rt.piezo_active) {
+            rt.e_elec_j = diag.e_elec_j;
+            rt.h_piezo_j = diag.h_piezo_j;
+            rt.gauss_residual_norm = diag.gauss_residual_norm;
+            rt.max_abs_phi_e_v = diag.max_abs_phi_e_v;
         }
         rt.max_pcg_iters = std::max(
             rt.max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
@@ -3298,12 +3373,23 @@ bool evaluate_cpu_mechanics_h_mel(
             if (rt.taylor_hood_active) {
                 rt.p_curr = rt.dynamic_stepper.p();
             }
+            if (rt.piezo_active) {
+                rt.phi_curr = rt.dynamic_stepper.phi();
+            }
             u_eval = &rt.u_curr;
         }
         const mfem::Vector *p_eval = rt.taylor_hood_active ? &rt.dynamic_stepper.p() : nullptr;
         rt.e_el_j = rt.operators.compute_elastic_energy(*u_eval, p_eval);
         rt.e_kin_el_j = rt.operators.compute_kinetic_energy(
             rt.dynamic_stepper.v(), rt.dynamic_stepper.is_explicit());
+        if (rt.piezo_active && !rt.has_stage_u_override) {
+            const PiezoTelemetrySnapshot pt = rt.piezo_ops.evaluate_telemetry(
+                *u_eval, rt.phi_curr, rt.e_el_j);
+            rt.e_elec_j = pt.e_elec_j;
+            rt.h_piezo_j = pt.h_piezo_j;
+            rt.gauss_residual_norm = pt.gauss_residual_norm;
+            rt.max_abs_phi_e_v = pt.max_abs_phi_e_v;
+        }
     }
 
     std::vector<double> h_mel_soa(3u * static_cast<size_t>(n_nodes), 0.0);
@@ -3376,6 +3462,9 @@ bool step_cpu_mechanics_elastodynamics_only(
     if (rt.taylor_hood_active) {
         rt.p_curr = rt.dynamic_stepper.p();
     }
+    if (rt.piezo_active) {
+        rt.phi_curr = rt.dynamic_stepper.phi();
+    }
     rt.e_el_j = rt.operators.compute_elastic_energy(
         rt.u_curr, rt.taylor_hood_active ? &rt.p_curr : nullptr);
     rt.e_kin_el_j = rt.operators.compute_kinetic_energy(rt.v_curr, rt.dynamic_stepper.is_explicit());
@@ -3388,10 +3477,19 @@ bool step_cpu_mechanics_elastodynamics_only(
         rt.min_deformation_jacobian = std::min(rt.min_deformation_jacobian, mech_diag.min_deformation_jacobian);
         rt.max_green_lagrange_strain = std::max(rt.max_green_lagrange_strain, mech_diag.max_green_lagrange_strain);
     }
+    if (rt.piezo_active) {
+        rt.e_elec_j = mech_diag.e_elec_j;
+        rt.h_piezo_j = mech_diag.h_piezo_j;
+        rt.gauss_residual_norm = mech_diag.gauss_residual_norm;
+        rt.max_abs_phi_e_v = mech_diag.max_abs_phi_e_v;
+    }
     rt.max_pcg_iters = std::max(rt.max_pcg_iters, rt.dynamic_stepper.max_pcg_iters());
     rt.dt_refactor_count = rt.dynamic_stepper.dt_refactor_count();
     rt.elastic_residual_norm = mech_diag.linear_rel_residual;
     rt.max_pressure_residual_rel = std::max(rt.max_pressure_residual_rel, mech_diag.pressure_residual_rel);
+    if (!mech_diag.resolved_linear_solver.empty()) {
+        rt.resolved_linear_solver = mech_diag.resolved_linear_solver;
+    }
     ctx.state.current_time = start_time_s + dt_s;
     return true;
 #endif
@@ -3436,11 +3534,13 @@ bool compute_cpu_mechanics_primal_dual_increment(
     // Solve at previous_m and trial_m WITHOUT mutating accepted rt.u_curr / rt.f_curr / rt.e_el_j!
     // Capture K_rot(m0)*u0 before solving at m1 so varying K_rot(m0) != K_rot(m1) is exact,
     // and restore K_rot(accepted_m) before returning so rejected trials have zero side effects.
-    mfem::Vector u0, f0, u1, f1, p0, p1;
+    mfem::Vector u0, f0, u1, f1, p0, p1, phi0, phi1;
     QuasistaticSolveDiagnostics d0{}, d1{};
     if (!rt.quasistatic_solver.solve_equilibrium(
             m0_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u0, f0, d0, error,
-            rt.taylor_hood_active ? &p0 : nullptr)) {
+            rt.taylor_hood_active ? &p0 : nullptr,
+            ctx.state.current_time,
+            rt.piezo_active ? &phi0 : nullptr)) {
         return false;
     }
     const bool has_krot = (rt.operators.k_rot_matrix() != nullptr);
@@ -3452,7 +3552,9 @@ bool compute_cpu_mechanics_primal_dual_increment(
 
     if (!rt.quasistatic_solver.solve_equilibrium(
             m1_soa.data(), n_nodes, rt.drives.has_drives() ? &f_ext : nullptr, u1, f1, d1, error,
-            rt.taylor_hood_active ? &p1 : nullptr)) {
+            rt.taylor_hood_active ? &p1 : nullptr,
+            ctx.state.current_time,
+            rt.piezo_active ? &phi1 : nullptr)) {
         if (has_krot) {
             std::vector<double> m_acc_soa;
             aos_to_soa(ctx.state.m_xyz, m_acc_soa);
@@ -3471,8 +3573,11 @@ bool compute_cpu_mechanics_primal_dual_increment(
         has_krot ? &kr0_u0 : nullptr,
         has_krot ? &kr1_u1 : nullptr,
         rt.taylor_hood_active ? &p0 : nullptr,
-        rt.taylor_hood_active ? &p1 : nullptr);
-    out_operand_abs_j = std::abs(d0.e_el_j) + std::abs(d1.e_el_j);
+        rt.taylor_hood_active ? &p1 : nullptr,
+        rt.piezo_active ? &phi0 : nullptr,
+        rt.piezo_active ? &phi1 : nullptr);
+    out_operand_abs_j = std::abs(d0.e_el_j) + std::abs(d1.e_el_j) +
+                        std::abs(d0.e_elec_j) + std::abs(d1.e_elec_j);
 
     // Restore K_rot to the currently accepted magnetization so trial evaluations never pollute accepted state!
     if (has_krot) {
@@ -3522,6 +3627,9 @@ bool copy_cpu_mechanics_field_f64(
     const mfem::Vector *p_cur_ptr = rt.taylor_hood_active
         ? ((rt.mode == kFemMechModeElastodynamic) ? &rt.dynamic_stepper.p() : &rt.p_curr)
         : nullptr;
+    const mfem::Vector *phi_cur_ptr = rt.piezo_active
+        ? ((rt.mode == kFemMechModeElastodynamic) ? &rt.dynamic_stepper.phi() : &rt.phi_curr)
+        : nullptr;
     const double *dm_dt_ptr =
         (rt.dm_dt_curr_soa.size() == 3u * static_cast<size_t>(ctx.mesh.n_nodes))
             ? rt.dm_dt_curr_soa.data()
@@ -3537,7 +3645,9 @@ bool copy_cpu_mechanics_field_f64(
             fields,
             error,
             p_cur_ptr,
-            dm_dt_ptr)) {
+            dm_dt_ptr,
+            rt.piezo_active ? &rt.piezo_ops : nullptr,
+            phi_cur_ptr)) {
         return false;
     }
 
@@ -3558,6 +3668,9 @@ bool copy_cpu_mechanics_field_f64(
         case FULLMAG_FEM_MECH_FIELD_GL_STRAIN: src = &fields.gl_strain_6; break;
         case FULLMAG_FEM_MECH_FIELD_PK2_STRESS: src = &fields.pk2_stress_6; break;
         case FULLMAG_FEM_MECH_FIELD_PK1_STRESS: src = &fields.pk1_stress_9; break;
+        case FULLMAG_FEM_MECH_FIELD_PHI_E: src = &fields.phi_e; break;
+        case FULLMAG_FEM_MECH_FIELD_E_FIELD: src = &fields.e_field_3; break;
+        case FULLMAG_FEM_MECH_FIELD_D_FIELD: src = &fields.d_field_3; break;
         default:
             error = "unknown FEM CPU mechanics field_kind";
             return false;
@@ -3677,6 +3790,31 @@ bool query_cpu_mechanics_v22_telemetry(
     out_telemetry.interface_energy_j = rt.interface_energy_j;
     out_telemetry.min_deformation_jacobian = rt.min_deformation_jacobian;
     out_telemetry.max_green_lagrange_strain = rt.max_green_lagrange_strain;
+    return true;
+}
+
+bool query_cpu_mechanics_piezo_telemetry(
+    const Context &ctx,
+    fullmag_fem_mechanics_piezo_telemetry_v1 &out_telemetry,
+    std::string &error)
+{
+    error.clear();
+    out_telemetry = {};
+    out_telemetry.abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out_telemetry.struct_size = sizeof(fullmag_fem_mechanics_piezo_telemetry_v1);
+    if (ctx.cpu_mechanics == nullptr || !ctx.cpu_mechanics->active ||
+        !ctx.cpu_mechanics->piezo_active) {
+        return true;
+    }
+    const auto &rt = *ctx.cpu_mechanics;
+    out_telemetry.piezo_active = 1u;
+    out_telemetry.potential_order = rt.piezo_potential_order;
+    out_telemetry.potential_dofs = rt.piezo_potential_dofs;
+    out_telemetry.floating_electrode_dofs = rt.piezo_floating_dofs;
+    out_telemetry.e_elec_j = rt.e_elec_j;
+    out_telemetry.h_piezo_j = rt.h_piezo_j;
+    out_telemetry.gauss_residual_norm = rt.gauss_residual_norm;
+    out_telemetry.max_abs_phi_e_v = rt.max_abs_phi_e_v;
     return true;
 }
 

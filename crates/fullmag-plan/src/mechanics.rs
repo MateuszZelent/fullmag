@@ -15,16 +15,18 @@
 use fullmag_ir::{
     parse_canonical_fdm_periodic_axis, parse_mechanical_surface_spec, AbsorbingBoundaryProfileIR,
     AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR, ElasticKinematicsIR, ElasticMaterialIR,
-    EnergyTermIR, EquilibriumMechanicalStateIR, ExecutionPrecision, FdmElastodynamicsPlanIR,
-    FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR,
-    FemMagnetoelasticPlanIR, FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR,
-    FemMechanicalTimeSchemeIR, FemMeshPartIR, FemObjectSegmentIR, FiniteStrainConstitutiveModelIR,
-    GeometryEntryIR, GridDimensions, InitialMagnetizationIR, InterfaceCellThetaPlanIR, MagnetIR,
-    MagnetostrictionLawIR, MaterialIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
-    MechanicalInterfaceIR, MechanicalLoadIR, MechanicsIR, MeshIR, NonlinearMechanicsSolverConfigIR,
-    ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAbsorbingLayerPlanIR,
-    ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR, ResolvedFdmMechanicalBcPlanIR,
-    ResolvedMechanicalInterfacePlanIR, StiffnessTensorIR, StudyIR,
+    ElectricBoundaryConditionIR, EnergyTermIR, EquilibriumMechanicalStateIR, ExecutionPrecision,
+    FdmElastodynamicsPlanIR, FdmMechanicalLayoutIR, FdmMechanicalModeIR,
+    FdmMechanicalSolverKindIR, FemCellTypeIR, FemMagnetoelasticPlanIR, FemMechanicalModeIR,
+    FemMechanicalPlanIR, FemMechanicalSolverKindIR, FemMechanicalTimeSchemeIR, FemMeshPartIR,
+    FemObjectSegmentIR, FiniteStrainConstitutiveModelIR, GeometryEntryIR, GridDimensions,
+    InitialMagnetizationIR, InterfaceCellThetaPlanIR, MagnetIR, MagnetostrictionLawIR, MaterialIR,
+    MechanicalBoundaryConditionIR, MechanicalDampingIR, MechanicalInterfaceIR, MechanicalLoadIR,
+    MechanicsIR, MeshIR, NonlinearMechanicsSolverConfigIR, ObjectMagnetoelasticModuleIR,
+    ObjectPiezoelectricModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAbsorbingLayerPlanIR,
+    ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR, ResolvedElectricBoundaryPlanIR,
+    ResolvedFdmMechanicalBcPlanIR, ResolvedMechanicalInterfacePlanIR,
+    ResolvedPiezoelectricMaterialPlanIR, StiffnessTensorIR, StudyIR,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -44,7 +46,9 @@ const DEFAULT_GAMMA0_M_A_S: f64 = 2.2127615e5;
 // ---------------------------------------------------------------------------
 
 pub(crate) fn problem_has_v2_mechanics(problem: &ProblemIR) -> bool {
-    !problem.elasticity_modules.is_empty() || !problem.magnetoelastic_modules.is_empty()
+    !problem.elasticity_modules.is_empty()
+        || !problem.magnetoelastic_modules.is_empty()
+        || !problem.piezoelectric_modules.is_empty()
 }
 
 pub(crate) fn problem_has_any_mechanics(problem: &ProblemIR) -> bool {
@@ -202,6 +206,20 @@ pub(crate) fn validate_deferred_v2_1_flags_and_gpu(problem: &ProblemIR) -> Resul
     {
         errors.push(
             "v22_mechanics_requires_fp64: Track B2 v2.2 mechanics features (Schoenberg interfaces, finite-strain Green-Lagrange kinematics, and Taylor-Hood spectral) require FP64 (execution_precision='double') across all 4 lanes"
+                .to_string(),
+        );
+    }
+    if !problem.piezoelectric_modules.is_empty()
+        && problem.backend_policy.execution_precision != ExecutionPrecision::Double
+    {
+        errors.push(
+            "piezoelectric_requires_fp64_double: coupled piezoelectricity requires execution_precision='double' (FP64) across all FDM/FEM CPU/GPU lanes; single-precision (FP32) is rejected fail-closed"
+                .to_string(),
+        );
+    }
+    if !problem.electric_bcs.is_empty() && problem.piezoelectric_modules.is_empty() {
+        errors.push(
+            "electric_bc_requires_piezoelectric_module: electric_bcs require at least one ObjectPiezoelectricModuleIR"
                 .to_string(),
         );
     }
@@ -391,6 +409,167 @@ pub(crate) fn mat6_to_upper21(m: &Mat6) -> [f64; 21] {
         }
     }
     u
+}
+
+pub(crate) fn upper6_to_mat3(u: &[f64; 6]) -> Mat3 {
+    [
+        [u[0], u[1], u[2]],
+        [u[1], u[3], u[4]],
+        [u[2], u[4], u[5]],
+    ]
+}
+
+pub(crate) fn mat3_to_upper6(m: &Mat3) -> [f64; 6] {
+    [
+        m[0][0],
+        0.5 * (m[0][1] + m[1][0]),
+        0.5 * (m[0][2] + m[2][0]),
+        m[1][1],
+        0.5 * (m[1][2] + m[2][1]),
+        m[2][2],
+    ]
+}
+
+/// Exact SO(3) rotation of clamped permittivity: `eps^{S,lab} = R * eps^{S,cryst} * R^T`.
+pub(crate) fn rotate_permittivity_3x3(eps_cryst: &Mat3, r: &Mat3) -> Mat3 {
+    let mut tmp = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut sum = 0.0;
+            for k in 0..3 {
+                sum += r[i][k] * eps_cryst[k][j];
+            }
+            tmp[i][j] = sum;
+        }
+    }
+    let mut out = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in i..3 {
+            let mut sum = 0.0;
+            for k in 0..3 {
+                sum += tmp[i][k] * r[j][k];
+            }
+            out[i][j] = sum;
+            out[j][i] = sum;
+        }
+    }
+    out
+}
+
+/// Exact SO(3) rotation of 3x6 piezoelectric stress tensor (Voigt `[11,22,33,23,13,12]`):
+/// `e_V^lab = R * e_V^cryst * M_sigma(R)^T`, algebraically identical to
+/// `e^lab_{kij} = R_{kr} R_{ip} R_{jq} e^cryst_{rpq}`.
+pub(crate) fn rotate_piezo_e_3x6(e_cryst: &[[f64; 6]; 3], r: &Mat3) -> [[f64; 6]; 3] {
+    let m = bond_matrix_sigma(r);
+    let mut tmp = [[0.0_f64; 6]; 3];
+    for k in 0..3 {
+        for j in 0..6 {
+            let mut sum = 0.0;
+            for p in 0..3 {
+                sum += r[k][p] * e_cryst[p][j];
+            }
+            tmp[k][j] = sum;
+        }
+    }
+    let mut out = [[0.0_f64; 6]; 3];
+    for k in 0..3 {
+        for i in 0..6 {
+            let mut sum = 0.0;
+            for j in 0..6 {
+                sum += tmp[k][j] * m[i][j];
+            }
+            out[k][i] = sum;
+        }
+    }
+    out
+}
+
+/// Piezoelectrically stiffened Christoffel matrix (Kyame / Auld):
+/// `Gamma^piezo_{ik}(n) = Gamma^E_{ik}(n) + gamma_i(n) * gamma_k(n) / (n^T eps^S n)`,
+/// where `gamma_i(n) = e_{pij} n_p n_j = (L(n)^T e^T n)_i`.
+pub(crate) fn stiffened_christoffel_matrix(
+    c: &Mat6,
+    piezo: Option<&([[f64; 6]; 3], Mat3)>,
+    n: [f64; 3],
+) -> Mat3 {
+    let mut g = christoffel_matrix(c, n);
+    let Some((e, eps)) = piezo else {
+        return g;
+    };
+    let [nx, ny, nz] = n;
+    let eps_nn = nx * (eps[0][0] * nx + eps[0][1] * ny + eps[0][2] * nz)
+        + ny * (eps[1][0] * nx + eps[1][1] * ny + eps[1][2] * nz)
+        + nz * (eps[2][0] * nx + eps[2][1] * ny + eps[2][2] * nz);
+    if !eps_nn.is_finite() || eps_nn <= 0.0 {
+        return g;
+    }
+    let mut v = [0.0_f64; 6];
+    for col in 0..6 {
+        v[col] = nx * e[0][col] + ny * e[1][col] + nz * e[2][col];
+    }
+    let gamma = [
+        nx * v[0] + nz * v[4] + ny * v[5],
+        ny * v[1] + nz * v[3] + nx * v[5],
+        nz * v[2] + ny * v[3] + nx * v[4],
+    ];
+    let inv_eps_nn = 1.0 / eps_nn;
+    for i in 0..3 {
+        for j in 0..3 {
+            g[i][j] += gamma[i] * gamma[j] * inv_eps_nn;
+        }
+    }
+    g
+}
+
+pub(crate) fn spherical_max_stiffened_christoffel(
+    c: &Mat6,
+    piezo: Option<&([[f64; 6]; 3], Mat3)>,
+) -> f64 {
+    let Some(_) = piezo else {
+        return spherical_max_christoffel(c);
+    };
+    let mut best_val = 0.0_f64;
+    let mut eval_dir = |dir: [f64; 3]| {
+        let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if norm <= 0.0 {
+            return;
+        }
+        let n = [dir[0] / norm, dir[1] / norm, dir[2] / norm];
+        let val = sym_eigenvalues_3x3(&stiffened_christoffel_matrix(c, piezo, n))[2];
+        if val > best_val {
+            best_val = val;
+        }
+    };
+    let high_sym: [[f64; 3]; 13] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 0.0, -1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, 1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, -1.0],
+    ];
+    for dir in high_sym {
+        eval_dir(dir);
+    }
+    let n_theta = 48usize;
+    let n_phi = 96usize;
+    for it in 1..=n_theta {
+        let theta = (it as f64 / n_theta as f64) * std::f64::consts::FRAC_PI_2;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        for ip in 0..n_phi {
+            let phi = (ip as f64 / n_phi as f64) * std::f64::consts::TAU;
+            eval_dir([sin_t * phi.cos(), sin_t * phi.sin(), cos_t]);
+        }
+    }
+    best_val.max(0.0)
 }
 
 pub(crate) fn stiffness_tensor_to_voigt_cryst(stiffness: &StiffnessTensorIR) -> Mat6 {
@@ -1517,6 +1696,7 @@ struct MaterialBuildRow {
     resolved: ResolvedElasticMaterialPlanIR,
     c_lab: Mat6,
     c_cryst: Mat6,
+    piezo_lab: Option<([[f64; 6]; 3], Mat3)>,
     nu_max_xy_m2_s: f64,
     /// Propagated crystal cubic axes `[c1, c2]` when `StressFree` requires crystal-frame `Delta K_{c1}^{ms}`.
     propagated_cubic_axes: Option<[[f64; 3]; 2]>,
@@ -1529,6 +1709,11 @@ fn build_resolved_materials(
     let mut rows = Vec::with_capacity(problem.elasticity_modules.len());
     let mel_by_object: BTreeMap<&str, &ObjectMagnetoelasticModuleIR> = problem
         .magnetoelastic_modules
+        .iter()
+        .map(|m| (m.object_id.as_str(), m))
+        .collect();
+    let piezo_by_object: BTreeMap<&str, &ObjectPiezoelectricModuleIR> = problem
+        .piezoelectric_modules
         .iter()
         .map(|m| (m.object_id.as_str(), m))
         .collect();
@@ -1569,16 +1754,63 @@ fn build_resolved_materials(
         }
 
         let rho = module.density_kg_m3;
+        let piezo_mod = piezo_by_object
+            .get(module.object_id.as_str())
+            .copied()
+            .or_else(|| piezo_by_object.get(geometry_name.as_str()).copied());
+        let (resolved_piezo, piezo_lab) = if let Some(pz) = piezo_mod {
+            let r_pz = match (module.crystal_rotation_so3, pz.crystal_rotation_so3) {
+                (Some(re), Some(rp)) => {
+                    let max_diff = (0..3)
+                        .flat_map(|i| (0..3).map(move |j| (re[i][j] - rp[i][j]).abs()))
+                        .fold(0.0_f64, f64::max);
+                    if max_diff > 1e-9 {
+                        errors.push(format!(
+                            "conflicting_piezoelectric_crystal_rotation: object '{}' piezoelectric crystal_rotation_so3 disagrees with elasticity rotation (max diff {max_diff:.3e})",
+                            module.object_id
+                        ));
+                    }
+                    re
+                }
+                (Some(re), None) => re,
+                (None, Some(rp)) => rp,
+                (None, None) => IDENTITY_3X3,
+            };
+            let eps_cryst = upper6_to_mat3(&pz.epsilon_s_upper_f_per_m);
+            let eps_lab = rotate_permittivity_3x3(&eps_cryst, &r_pz);
+            let eps_min = sym_eigenvalues_3x3(&eps_lab)[0];
+            if !eps_min.is_finite() || eps_min <= 0.0 {
+                errors.push(format!(
+                    "invalid_piezoelectric_permittivity_not_spd: object '{}' rotated lab-frame clamped permittivity epsilon^S is not strictly SPD (lambda_min={eps_min:e} F/m)",
+                    module.object_id
+                ));
+                (None, None)
+            } else {
+                let e_lab = rotate_piezo_e_3x6(&pz.e_voigt_c_per_m2, &r_pz);
+                (
+                    Some(ResolvedPiezoelectricMaterialPlanIR {
+                        e_voigt_lab_c_per_m2: e_lab,
+                        epsilon_s_lab_upper_f_per_m: mat3_to_upper6(&eps_lab),
+                        epsilon_s_min_eigenvalue_f_per_m: eps_min,
+                        free_charge_density_c_per_m3: pz.free_charge_density_c_per_m3,
+                    }),
+                    Some((e_lab, eps_lab)),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
         let km_norm = kelvin_mandel_norm(&c_lab);
-        let max_gamma = spherical_max_christoffel(&c_lab);
+        let max_gamma = spherical_max_stiffened_christoffel(&c_lab, piezo_lab.as_ref());
         let v_max = (max_gamma / rho).max(0.0).sqrt();
-        let v_max_km_upper = (km_norm / rho).max(0.0).sqrt();
+        let v_max_km_upper = (km_norm / rho).max(0.0).sqrt().max(v_max);
 
         let (damping_lab, eta_lab) = rotate_damping_to_lab(&module.damping, &r, &c_lab);
         let mut nu_max = spherical_max_christoffel(&eta_lab) / rho;
         let mut nu_max_xy = horizontal_max_christoffel(&eta_lab) / rho;
 
-        let c_z = christoffel_matrix(&c_lab, [0.0, 0.0, 1.0]);
+        let c_z = stiffened_christoffel_matrix(&c_lab, piezo_lab.as_ref(), [0.0, 0.0, 1.0]);
         let alpha_z = (generalized_max_eig_3x3_diag(&c_z) / 1.80).max(1.0);
 
         let mut eta_z = christoffel_matrix(&eta_lab, [0.0, 0.0, 1.0]);
@@ -1760,9 +1992,11 @@ fn build_resolved_materials(
                 include_barnett_gyromagnetic,
                 kinematics: module.kinematics,
                 constitutive_model: module.constitutive_model,
+                piezoelectric: resolved_piezo,
             },
             c_lab,
             c_cryst,
+            piezo_lab,
             nu_max_xy_m2_s: nu_max_xy,
             propagated_cubic_axes,
         });
@@ -1800,6 +2034,193 @@ fn resolve_acoustic_drives(
         return Err(PlanError { reasons: errors });
     }
     Ok(out)
+}
+
+fn resolve_electric_bcs_and_gauge(
+    problem: &ProblemIR,
+    materials: &[ResolvedElasticMaterialPlanIR],
+    mat_aliases: &[BTreeSet<String>],
+    components: &[MechanicalComponentInfo],
+) -> Result<(Vec<ResolvedElectricBoundaryPlanIR>, u32, u32), PlanError> {
+    let has_piezo = materials.iter().any(|m| m.piezoelectric.is_some());
+    if !has_piezo {
+        if !problem.electric_bcs.is_empty() {
+            return Err(PlanError {
+                reasons: vec![
+                    "electric_bc_requires_piezoelectric_module: electric_bcs require at least one ObjectPiezoelectricModuleIR"
+                        .to_string(),
+                ],
+            });
+        }
+        return Ok((Vec::new(), 0, 0));
+    }
+
+    let mut errors = Vec::new();
+    let mut resolved = Vec::with_capacity(problem.electric_bcs.len());
+    let mut floating_electrode_count = 0u32;
+    let mut pinned_components: BTreeSet<usize> = BTreeSet::new();
+    let mut floating_charge_by_comp: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+
+    let mat_to_comps = |m_idx: usize| -> Vec<usize> {
+        components
+            .iter()
+            .enumerate()
+            .filter_map(|(c_idx, comp)| comp.member_indices.contains(&m_idx).then_some(c_idx))
+            .collect()
+    };
+    let all_piezo_comps: Vec<usize> = components
+        .iter()
+        .enumerate()
+        .filter_map(|(c_idx, comp)| {
+            comp.member_indices
+                .iter()
+                .any(|&m_idx| materials[m_idx].piezoelectric.is_some())
+                .then_some(c_idx)
+        })
+        .collect();
+
+    for (idx, bc) in problem.electric_bcs.iter().enumerate() {
+        let label = format!("electric_bcs[{idx}]");
+        let (raw_surface, explicit_owner, is_dirichlet_pin, is_floating, floating_q) = match bc {
+            ElectricBoundaryConditionIR::DirichletPotential { surface, .. } => {
+                (surface.as_str(), None, true, false, 0.0)
+            }
+            ElectricBoundaryConditionIR::Grounded { surface } => {
+                (surface.as_str(), None, true, false, 0.0)
+            }
+            ElectricBoundaryConditionIR::OpenCircuit { surface } => {
+                (surface.as_str(), None, false, false, 0.0)
+            }
+            ElectricBoundaryConditionIR::FloatingElectrode {
+                surface,
+                total_charge_c,
+                ..
+            } => (surface.as_str(), None, false, true, *total_charge_c),
+            ElectricBoundaryConditionIR::IdtVoltageDrive {
+                object_id, surface, ..
+            } => (surface.as_str(), Some(object_id.as_str()), true, false, 0.0),
+        };
+
+        let (surface_owner, _) = match parse_mechanical_surface_spec(raw_surface) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                errors.push(format!("{label}.surface: {err}"));
+                continue;
+            }
+        };
+
+        let owner_token = surface_owner.or(explicit_owner);
+        let (canonical_oid, mat_id_opt, target_comps) = if let Some(owner_tok) = owner_token {
+            match mat_aliases
+                .iter()
+                .position(|aliases| aliases.contains(owner_tok))
+            {
+                Some(m_idx) => {
+                    if materials[m_idx].piezoelectric.is_none() {
+                        errors.push(format!(
+                            "unassigned_electric_bc_owner: {label} targets object '{}' which has no piezoelectric module",
+                            materials[m_idx].object_id
+                        ));
+                        continue;
+                    }
+                    let oid = materials[m_idx].object_id.clone();
+                    let mid = materials[m_idx].material_id;
+                    (Some(oid), Some(mid), mat_to_comps(m_idx))
+                }
+                None => {
+                    errors.push(format!(
+                        "unassigned_electric_bc_owner: {label} references unknown object '{owner_tok}'"
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            (None, None, all_piezo_comps.clone())
+        };
+
+        let clean_surface = if let Some((_, face_part)) = raw_surface.split_once(':') {
+            face_part.trim().to_string()
+        } else {
+            raw_surface.trim().to_string()
+        };
+
+        if is_dirichlet_pin {
+            for &c_idx in &target_comps {
+                pinned_components.insert(c_idx);
+            }
+        }
+        let electrode_index = if is_floating {
+            let e_idx = floating_electrode_count;
+            floating_electrode_count += 1;
+            if target_comps.len() == 1 {
+                let entry = floating_charge_by_comp
+                    .entry(target_comps[0])
+                    .or_insert((0.0, 0.0));
+                entry.0 += floating_q;
+                entry.1 += floating_q.abs();
+            }
+            Some(e_idx)
+        } else {
+            None
+        };
+
+        let mut normalized_bc = bc.clone();
+        if let ElectricBoundaryConditionIR::IdtVoltageDrive {
+            object_id,
+            direction,
+            ..
+        } = &mut normalized_bc
+        {
+            if let Some(ref oid) = canonical_oid {
+                *object_id = oid.clone();
+            }
+            let norm = norm3(*direction);
+            if norm > 0.0 {
+                *direction = [direction[0] / norm, direction[1] / norm, direction[2] / norm];
+            }
+        }
+
+        resolved.push(ResolvedElectricBoundaryPlanIR {
+            object_id: canonical_oid,
+            material_id: mat_id_opt,
+            surface: clean_surface,
+            electrode_index,
+            bc: normalized_bc,
+        });
+    }
+
+    let mut unpinned_piezo_component_count = 0u32;
+    for &c_idx in &all_piezo_comps {
+        if pinned_components.contains(&c_idx) {
+            continue;
+        }
+        unpinned_piezo_component_count += 1;
+        let comp = &components[c_idx];
+        let mut net_charge = 0.0_f64;
+        let mut abs_scale = 0.0_f64;
+        for (&m_idx, &vol) in &comp.material_volumes {
+            if let Some(ref pz) = materials[m_idx].piezoelectric {
+                let q_vol = pz.free_charge_density_c_per_m3 * vol;
+                net_charge += q_vol;
+                abs_scale += q_vol.abs();
+            }
+        }
+        if let Some(&(q_float, q_float_abs)) = floating_charge_by_comp.get(&c_idx) {
+            net_charge += q_float;
+            abs_scale += q_float_abs;
+        }
+        let tol = 1e-12 * abs_scale + 1e-24;
+        if net_charge.abs() > tol {
+            errors.push(format!(
+                "piezo_unpinned_component_charge_neutrality_violated: connected piezoelectric component {c_idx} has no Dirichlet/Grounded/IDT potential pin and non-zero net free charge {net_charge:.3e} C; add a grounded/Dirichlet electrode or restore charge neutrality"
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    Ok((resolved, floating_electrode_count, unpinned_piezo_component_count))
 }
 
 fn resolve_thermal_bath(problem: &ProblemIR) -> (Option<f64>, Option<u64>) {
@@ -5316,7 +5737,14 @@ pub(crate) fn lower_fdm_mechanics(
         .max(1e-30);
     let v_imex_global = rows
         .iter()
-        .map(|r| compute_material_v_imex(&r.c_lab, r.resolved.density_kg_m3, r.resolved.alpha_z))
+        .map(|r| {
+            let base = compute_material_v_imex(&r.c_lab, r.resolved.density_kg_m3, r.resolved.alpha_z);
+            if r.piezo_lab.is_some() {
+                base.max(r.resolved.v_max_m_s)
+            } else {
+                base
+            }
+        })
         .fold(0.0_f64, f64::max)
         .max(1e-30);
     let nu_max_global = rows
@@ -5470,9 +5898,13 @@ pub(crate) fn lower_fdm_mechanics(
     let has_lateral_schoenberg = mechanical_interfaces
         .iter()
         .any(|iface| matches!(iface.fdm_axis, Some(0 | 1)));
+    let has_piezoelectricity = materials_resolved.iter().any(|m| m.piezoelectric.is_some());
+    let (electric_bcs, floating_electrode_count, unpinned_piezo_component_count) =
+        resolve_electric_bcs_and_gauge(problem, &materials_resolved, &mat_aliases, &components)?;
     let lateral_periodic = mech_periodic[0] && mech_periodic[1];
     let spectral_eligible = lateral_periodic
         && !has_air_voids
+        && !has_piezoelectricity
         && mech_cells[2] > 1
         && kinematics != ElasticKinematicsIR::GreenLagrange
         && !has_lateral_schoenberg;
@@ -5500,6 +5932,14 @@ pub(crate) fn lower_fdm_mechanics(
                     reasons: vec![format!(
                         "fdm_spectral_pcg_unsupported_for_incompressible_nu_ge_0_499: mechanical_solver='spectral_z_thomas_pcg' is unsupported for near-incompressible FDM elasticity (max nu_eff={max_nu_eff:.5} >= 0.499); use 'auto' or 'direct_cudss_mkl' for staggered mixed u-p saddle-point solve"
                     )],
+                });
+            }
+            if has_piezoelectricity {
+                return Err(PlanError {
+                    reasons: vec![
+                        "fdm_spectral_pcg_unsupported_for_piezoelectric: mechanical_solver='spectral_z_thomas_pcg' is unsupported for coupled piezoelectric FDM mechanics; use 'auto' or 'direct_cudss_mkl'"
+                            .to_string(),
+                    ],
                 });
             }
             if !spectral_eligible {
@@ -5544,7 +5984,7 @@ pub(crate) fn lower_fdm_mechanics(
                 FdmMechanicalModeIR::ImexZHevi
                 | FdmMechanicalModeIR::Quasistatic
                 | FdmMechanicalModeIR::ImplicitHht => {
-                    if use_mixed_up_incompressible {
+                    if use_mixed_up_incompressible || has_piezoelectricity {
                         FdmMechanicalSolverKindIR::DirectCudssMkl
                     } else if spectral_eligible {
                         FdmMechanicalSolverKindIR::SpectralZThomasPcg
@@ -5724,6 +6164,10 @@ pub(crate) fn lower_fdm_mechanics(
             mechanical_interfaces,
             kinematics,
             nonlinear_solver,
+            has_piezoelectricity,
+            electric_bcs,
+            floating_electrode_count,
+            unpinned_piezo_component_count,
         }),
         legacy_mel_b1: None,
         legacy_mel_b2: None,
@@ -6618,7 +7062,10 @@ pub(crate) fn lower_fem_v2_mechanics(
                 }
                 FemMechanicalTimeSchemeIR::Quasistatic
                 | FemMechanicalTimeSchemeIR::GeneralizedAlpha => {
-                    if use_taylor_hood_p2_p1 || total_dofs <= 150_000 {
+                    if use_taylor_hood_p2_p1
+                        || materials.iter().any(|m| m.piezoelectric.is_some())
+                        || total_dofs <= 150_000
+                    {
                         FemMechanicalSolverKindIR::DirectCudssMkl
                     } else {
                         FemMechanicalSolverKindIR::PcgBoomeramgRbm
@@ -6733,6 +7180,15 @@ pub(crate) fn lower_fem_v2_mechanics(
         }
     }
 
+    let has_piezoelectricity = materials.iter().any(|m| m.piezoelectric.is_some());
+    let (electric_bcs, floating_electrode_count, unpinned_piezo_component_count) =
+        resolve_electric_bcs_and_gauge(problem, &materials, &mat_aliases, &components)?;
+    let potential_order = if has_piezoelectricity {
+        displacement_order
+    } else {
+        1
+    };
+
     Ok(FemMechanicsLoweringOutput {
         magnetoelastic: fem_mel_compat,
         mechanics: Some(FemMechanicalPlanIR {
@@ -6766,6 +7222,11 @@ pub(crate) fn lower_fem_v2_mechanics(
             mechanical_interfaces,
             kinematics,
             nonlinear_solver,
+            has_piezoelectricity,
+            electric_bcs,
+            floating_electrode_count,
+            unpinned_piezo_component_count,
+            potential_order,
         }),
         delta_kc1_by_object,
         cubic_axes_by_object,

@@ -48,8 +48,50 @@ pub(crate) fn is_mechanical_field_name(name: &str) -> bool {
             | "gl_strain"
             | "pk2_stress"
             | "pk1_stress"
+            | "phi_e"
+            | "e_field"
+            | "d_field"
             | "H_mel"
     )
+}
+
+/// Build `PiezoelectricExecutionTelemetry` for FDM runs when piezoelectricity is active.
+pub(crate) fn build_fdm_piezo_telemetry(
+    elasto_plan: &FdmElastodynamicsPlanIR,
+    e_elec_j: f64,
+    h_piezo_j: f64,
+    gauss_residual_norm: f64,
+    max_abs_phi_e_v: f64,
+) -> Option<crate::types::PiezoelectricExecutionTelemetry> {
+    if !elasto_plan.has_piezoelectricity {
+        return None;
+    }
+    let piezo_mats: Vec<bool> = elasto_plan
+        .materials_voigt_lab
+        .iter()
+        .map(|m| m.piezoelectric.is_some())
+        .collect();
+    let potential_dofs = elasto_plan
+        .material_id_mask
+        .iter()
+        .filter(|&&mid| {
+            mid > 0
+                && piezo_mats
+                    .get((mid - 1) as usize)
+                    .copied()
+                    .unwrap_or(false)
+        })
+        .count() as u64;
+    Some(crate::types::PiezoelectricExecutionTelemetry {
+        piezo_active: true,
+        potential_order: 1,
+        potential_dofs,
+        floating_electrode_dofs: elasto_plan.floating_electrode_count as u64,
+        e_elec_j,
+        h_piezo_j,
+        gauss_residual_norm,
+        max_abs_phi_e_v,
+    })
 }
 
 /// Build a canonical `FieldSnapshot` for a mechanical observable (on `mech_grid`)
@@ -243,6 +285,42 @@ pub(crate) fn build_mechanical_field_snapshot(
             scope: "mech_grid".to_string(),
             revision: rev,
             values: rec.pk1_stress_9.iter().flat_map(|v| v.iter().copied()).collect(),
+        },
+        "phi_e" => FieldSnapshot {
+            name: "phi_e".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: rec.phi_e.clone(),
+        },
+        "e_field" => FieldSnapshot {
+            name: "e_field".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.e_field.clone()),
+        },
+        "d_field" => FieldSnapshot {
+            name: "d_field".to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "cell".to_string(),
+            scope: "mech_grid".to_string(),
+            revision: rev,
+            values: FieldSnapshot::flatten_vec3(rec.d_field.clone()),
         },
         "H_mel" => {
             let values = h_mel_mag.ok_or_else(|| RunError {
@@ -588,10 +666,12 @@ fn build_coupled_step_stats(
     m: &[Vector3],
     obs: &fullmag_engine::EffectiveFieldObservables,
     mech: MechanicalEnergySummary,
+    has_piezo: bool,
     max_dm_dt: f64,
 ) -> StepStats {
     let mean_m = mean_magnetization(problem, m);
-    let e_total = obs.total_energy_joules + mech.e_el + mech.e_mel + mech.e_kin_el;
+    let e_mech_pot = if has_piezo { mech.h_piezo } else { mech.e_el };
+    let e_total = obs.total_energy_joules + e_mech_pot + mech.e_mel + mech.e_kin_el;
     let (e_dmi, e_rotated_dmi) =
         crate::types::split_rotated_only_dmi_energy(has_rotated_only_dmi(problem), obs.dmi_energy_joules);
     StepStats {
@@ -610,8 +690,11 @@ fn build_coupled_step_stats(
         e_mel: mech.e_mel,
         e_el: mech.e_el,
         e_kin_el: mech.e_kin_el,
+        e_elec: mech.e_elec,
+        h_piezo: mech.h_piezo,
         e_total,
         elastic_residual_norm: mech.elastic_residual_norm,
+        gauss_residual_norm: mech.gauss_residual_norm,
         max_dm_dt,
         max_rhs_norm_per_s: max_dm_dt,
         max_rhs_all_norm_per_s: max_dm_dt,
@@ -755,7 +838,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     until_seconds: f64,
     outputs: &[OutputIR],
     mut artifacts: ArtifactRecorder,
-    provenance: ExecutionProvenance,
+    mut provenance: ExecutionProvenance,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(RunError {
@@ -793,6 +876,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
     let mut last_dt = 0.0_f64;
+    let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
 
     // Mandatory initial quasistatic equilibrium solve at t = start_time when mode == Quasistatic!
     if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
@@ -828,7 +912,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 })?;
             let (obs, _, mech_e) =
                 eval_coupled_fields_and_energies(&problem, ws_in, eng, mst, &mapping, m_eval, start_time)?;
-            let e_red = obs.total_energy_joules + mech_e.e_el + mech_e.e_mel;
+            let e_red = obs.total_energy_joules
+                + if elasto_plan.has_piezoelectricity {
+                    mech_e.h_piezo
+                } else {
+                    mech_e.e_el
+                }
+                + mech_e.e_mel;
             let h_eff = obs.effective_field.clone();
             Ok((e_red, h_eff, obs, mech_e))
         };
@@ -994,6 +1084,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             message: format!("updating relaxed magnetization: {e}"),
         })?;
         let wall_ns = wall_start.elapsed().as_nanos() as u64;
+        last_piezo_scalars = (
+            mech_cur.e_elec,
+            mech_cur.h_piezo,
+            mech_cur.gauss_residual_norm,
+            mech_cur.max_abs_phi_e_v,
+        );
         let final_stats = build_coupled_step_stats(
             step_count,
             state.time_seconds,
@@ -1003,6 +1099,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &obs_cur,
             mech_cur,
+            elasto_plan.has_piezoelectricity,
             0.0,
         );
         artifacts.record_scalar(&final_stats)?;
@@ -1073,6 +1170,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &init_obs.effective_field,
             pure_damping_relax,
         );
+        last_piezo_scalars = (
+            init_mech.e_elec,
+            init_mech.h_piezo,
+            init_mech.gauss_residual_norm,
+            init_mech.max_abs_phi_e_v,
+        );
         let init_stats = build_coupled_step_stats(
             0,
             state.time_seconds,
@@ -1082,6 +1185,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &init_obs,
             init_mech,
+            elasto_plan.has_piezoelectricity,
             init_dm_dt,
         );
         artifacts.record_scalar(&init_stats)?;
@@ -1657,6 +1761,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &obs.effective_field,
                 pure_damping_relax,
             );
+            last_piezo_scalars = (
+                mech_e.e_elec,
+                mech_e.h_piezo,
+                mech_e.gauss_residual_norm,
+                mech_e.max_abs_phi_e_v,
+            );
             let mut latest_stats = build_coupled_step_stats(
                 step_count,
                 state.time_seconds,
@@ -1666,6 +1776,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &m,
                 &obs,
                 mech_e,
+                elasto_plan.has_piezoelectricity,
                 max_dm_dt,
             );
             latest_stats.rejected_attempts = step_rejected_attempts;
@@ -1759,6 +1870,19 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         );
     }
 
+    if let Some(piezo_tel) = build_fdm_piezo_telemetry(
+        elasto_plan,
+        last_piezo_scalars.0,
+        last_piezo_scalars.1,
+        last_piezo_scalars.2,
+        last_piezo_scalars.3,
+    ) {
+        provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+        let mut rec_prov = artifacts.provenance_snapshot();
+        rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+        artifacts.replace_provenance_synchronously(rec_prov)?;
+    }
+
     let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
@@ -1837,12 +1961,14 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         Ok(())
     };
 
+    let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
     let build_elastic_stats = |step: u64,
                                time: f64,
                                dt: f64,
                                wall_ns: u64,
                                mech_engine: &mut FdmCpuElastodynamicsEngine,
-                               mech_state: &StaggeredMechanicalState|
+                               mech_state: &StaggeredMechanicalState,
+                               last_piezo: &mut (f64, f64, f64, f64)|
      -> Result<StepStats, RunError> {
         let mut clone_state = mech_state.clone();
         let rec = mech_engine
@@ -1852,15 +1978,32 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             })?;
         let e_el = rec.energies.e_el;
         let e_kin_el = rec.energies.e_kin_el;
+        let e_elec = rec.energies.e_elec;
+        let h_piezo = rec.energies.h_piezo;
+        let gauss_residual_norm = rec.energies.gauss_residual_norm;
+        *last_piezo = (
+            e_elec,
+            h_piezo,
+            gauss_residual_norm,
+            rec.energies.max_abs_phi_e_v,
+        );
         let res_norm = mech_state.last_elastic_residual_norm;
+        let e_total = if elasto_plan.has_piezoelectricity {
+            h_piezo + e_kin_el
+        } else {
+            e_el + e_kin_el
+        };
         Ok(StepStats {
             step,
             time,
             dt,
             e_el,
             e_kin_el,
-            e_total: e_el + e_kin_el,
+            e_elec,
+            h_piezo,
+            e_total,
             elastic_residual_norm: res_norm,
+            gauss_residual_norm,
             wall_time_ns: wall_ns,
             ..StepStats::default()
         })
@@ -1880,6 +2023,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             wall_start.elapsed().as_nanos() as u64,
             &mut mech_engine,
             &mech_state,
+            &mut last_piezo_scalars,
         )?;
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
@@ -1912,6 +2056,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             wall_start.elapsed().as_nanos() as u64,
             &mut mech_engine,
             &mech_state,
+            &mut last_piezo_scalars,
         )?;
         artifacts.record_scalar(&stats0)?;
         steps.push(stats0);
@@ -1963,6 +2108,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
                 wall_start.elapsed().as_nanos() as u64,
                 &mut mech_engine,
                 &mech_state,
+                &mut last_piezo_scalars,
             )?;
             artifacts.record_scalar(&stats)?;
             steps.push(stats);
@@ -2008,6 +2154,18 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             last_dt,
             &mut artifacts,
         )?;
+    }
+
+    if let Some(piezo_tel) = build_fdm_piezo_telemetry(
+        elasto_plan,
+        last_piezo_scalars.0,
+        last_piezo_scalars.1,
+        last_piezo_scalars.2,
+        last_piezo_scalars.3,
+    ) {
+        let mut rec_prov = artifacts.provenance_snapshot();
+        rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+        artifacts.replace_provenance_synchronously(rec_prov)?;
     }
 
     let completion = resolve_stage_completion(

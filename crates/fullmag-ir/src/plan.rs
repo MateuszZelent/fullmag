@@ -1177,6 +1177,34 @@ pub enum FdmMechanicalSolverKindIR {
     ExplicitOnly,
 }
 
+/// Lab-frame resolved piezoelectric constitutive tensors lowered by `fullmag-plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedPiezoelectricMaterialPlanIR {
+    /// Lab-frame 3x6 piezoelectric stress tensor `e^lab = R * e^cryst * M_sigma(R)^T` [C/m^2].
+    pub e_voigt_lab_c_per_m2: [[f64; 6]; 3],
+    /// Lab-frame symmetric SPD clamped permittivity `eps^{S,lab} = R * eps^{S,cryst} * R^T` [F/m],
+    /// row-major upper triangle `[eps_11, eps_12, eps_13, eps_22, eps_23, eps_33]`.
+    pub epsilon_s_lab_upper_f_per_m: [f64; 6],
+    /// Minimum eigenvalue of `eps^{S,lab}` [F/m] (certified strictly `> 0`).
+    pub epsilon_s_min_eigenvalue_f_per_m: f64,
+    /// Prescribed free volume charge density `rho_free` [C/m^3].
+    #[serde(default)]
+    pub free_charge_density_c_per_m3: f64,
+}
+
+/// Resolved electrostatic / piezoelectric boundary condition bound to object/material identity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedElectricBoundaryPlanIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<u16>,
+    pub surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrode_index: Option<u32>,
+    pub bc: crate::ElectricBoundaryConditionIR,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedElasticMaterialPlanIR {
     pub material_id: u16,
@@ -1244,6 +1272,9 @@ pub struct ResolvedElasticMaterialPlanIR {
         skip_serializing_if = "crate::FiniteStrainConstitutiveModelIR::is_default_svk"
     )]
     pub constitutive_model: crate::FiniteStrainConstitutiveModelIR,
+    /// Resolved lab-frame piezoelectric constitutive tensors (when piezoelectricity is attached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piezoelectric: Option<ResolvedPiezoelectricMaterialPlanIR>,
 }
 
 /// Planner-resolved compliant Schoenberg linear-slip mechanical interface between two elastic bodies.
@@ -1376,6 +1407,19 @@ pub struct FdmElastodynamicsPlanIR {
     /// Resolved Newton-Raphson solver configuration when `kinematics == GreenLagrange`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear_solver: Option<crate::NonlinearMechanicsSolverConfigIR>,
+    /// Whether coupled piezoelectricity (quasi-electrostatic Gauss law) is active on `Omega_piezo`.
+    #[serde(default)]
+    pub has_piezoelectricity: bool,
+    /// Resolved electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ResolvedElectricBoundaryPlanIR>,
+    /// Number of distinct floating equipotential electrode groups.
+    #[serde(default)]
+    pub floating_electrode_count: u32,
+    /// Number of connected piezoelectric components lacking any Dirichlet voltage pin
+    /// (requiring 1 reference-node / zero-mean potential gauge per component at `k = 0`).
+    #[serde(default)]
+    pub unpinned_piezo_component_count: u32,
 }
 
 /// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
@@ -2218,6 +2262,21 @@ pub struct FemMechanicalPlanIR {
     /// Resolved Newton-Raphson solver configuration when `kinematics == GreenLagrange`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear_solver: Option<crate::NonlinearMechanicsSolverConfigIR>,
+    /// Whether coupled piezoelectricity (quasi-electrostatic Gauss law) is active on `Omega_piezo`.
+    #[serde(default)]
+    pub has_piezoelectricity: bool,
+    /// Resolved electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ResolvedElectricBoundaryPlanIR>,
+    /// Number of distinct floating equipotential electrode groups.
+    #[serde(default)]
+    pub floating_electrode_count: u32,
+    /// Number of connected piezoelectric components lacking any Dirichlet voltage pin.
+    #[serde(default)]
+    pub unpinned_piezo_component_count: u32,
+    /// H1 finite-element polynomial order for electric scalar potential `phi_e` (`1` or `2`).
+    #[serde(default = "default_displacement_order")]
+    pub potential_order: u32,
 }
 
 fn default_displacement_order() -> u32 {

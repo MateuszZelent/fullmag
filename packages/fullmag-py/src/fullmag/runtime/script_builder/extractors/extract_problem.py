@@ -285,6 +285,14 @@ def export_builder_draft(
             module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
             for module in base_problem.magnetoelastic_modules
         ]
+    if base_problem.piezoelectric_modules:
+        draft["piezoelectric_modules"] = [
+            module.to_ir() for module in base_problem.piezoelectric_modules
+        ]
+    if base_problem.electric_bcs:
+        draft["electric_bcs"] = [
+            bc.to_ir() for bc in base_problem.electric_bcs
+        ]
     if base_problem.acoustic_drives:
         draft["acoustic_drives"] = [
             drive.to_ir() for drive in base_problem.acoustic_drives

@@ -155,6 +155,8 @@ def _script_api_surface(
     has_mechanics_dsl = (
         bool(problem.elasticity_modules)
         or bool(problem.magnetoelastic_modules)
+        or bool(problem.piezoelectric_modules)
+        or bool(problem.electric_bcs)
         or bool(problem.acoustic_drives)
         or bool(problem.mechanical_bcs)
         or bool(problem.mechanical_interfaces)
@@ -164,6 +166,8 @@ def _script_api_surface(
             for key in (
                 "elasticity_modules",
                 "magnetoelastic_modules",
+                "piezoelectric_modules",
+                "electric_bcs",
                 "acoustic_drives",
                 "mechanical_bcs",
                 "mechanical_interfaces",

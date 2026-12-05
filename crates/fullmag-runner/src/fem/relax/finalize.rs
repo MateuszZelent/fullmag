@@ -1031,6 +1031,11 @@ pub(crate) fn finalize_native_fem_relaxation(
     } else {
         None
     };
+    let final_piezo_telemetry = if backend.has_cpu_mechanics() {
+        backend.mechanics_piezo_telemetry_provenance()?
+    } else {
+        None
+    };
     let mut replace_provenance = false;
     if final_cpu_fixed_coupling.is_some() {
         final_stats.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
@@ -1051,6 +1056,12 @@ pub(crate) fn finalize_native_fem_relaxation(
         && final_provenance.fem_mechanics_v21_telemetry != final_mech_v21_telemetry
     {
         final_provenance.fem_mechanics_v21_telemetry = final_mech_v21_telemetry;
+        replace_provenance = true;
+    }
+    if final_piezo_telemetry.is_some()
+        && final_provenance.piezoelectric_telemetry != final_piezo_telemetry
+    {
+        final_provenance.piezoelectric_telemetry = final_piezo_telemetry;
         replace_provenance = true;
     }
     if replace_provenance {

@@ -33,6 +33,7 @@ conditions, and numerical solvers, see
 - **Barnett gyromagnetic effect, Einstein–de Haas conservation & $(k,\omega)$ cross-susceptibility (`G9`):** `examples/validation/magnetoelastic_g9_barnett_edh.py`
 - **Nanson surface-tilt shape-anisotropy rotation, Goldstone mode & chiral SAW rectification (`G10`):** `examples/validation/magnetoelastic_g10_shape_rotation.py`
 - **Near-incompressible FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$ elasticity ($\nu \in [0.499, 0.49999]$, `G11`):** `examples/validation/magnetoelastic_g11_taylor_hood.py`
+- **Coupled 2D/3D piezoelectricity, 5-preset 8×8 Stroh SAW dispersion ($K^2$), IDT excitation, TX↔RX reciprocity & `Ni / YZ-LiNbO3` SAW-FMR (`G12`):** `examples/validation/magnetoelastic_g12_piezo_saw.py`
 
 ```{toctree}
 :maxdepth: 1

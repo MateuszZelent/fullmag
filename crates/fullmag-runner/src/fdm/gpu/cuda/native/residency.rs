@@ -48,7 +48,7 @@ fn finalize_receipt_result<T>(
     }
 }
 
-const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 23) - 1;
+const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 24) - 1;
 
 #[cfg(test)]
 pub(super) fn known_operator_mask() -> u64 {
@@ -1373,6 +1373,11 @@ pub(super) fn query_execution_receipt(
             ffi::FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE,
             "mech_iterative_solve",
             "cuda_mech_iterative_solve",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE,
+            "piezo_gauss_solve",
+            "cuda_piezo_gauss_solve",
         ),
     ] {
         push_operator(

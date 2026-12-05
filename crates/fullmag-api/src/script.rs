@@ -1240,6 +1240,8 @@ pub(crate) fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
         && scene.antenna_spectrum_requests.is_empty()
         && scene.elasticity_modules.is_empty()
         && scene.magnetoelastic_modules.is_empty()
+        && scene.piezoelectric_modules.is_empty()
+        && scene.electric_bcs.is_empty()
         && scene.acoustic_drives.is_empty()
         && scene.mechanical_bcs.is_empty()
         && scene.mechanical_interfaces.is_empty()

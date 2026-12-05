@@ -7,6 +7,7 @@
 
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
 #include "core/fem_finite_strain.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2685,7 +2686,9 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     MechanicalFieldSnapshotBuffers &out_fields,
     std::string &error,
     const mfem::Vector *p_mech,
-    const double *dm_dt_parent_soa) const
+    const double *dm_dt_parent_soa,
+    const FemPiezoOperators *piezo_ops,
+    const mfem::Vector *phi_cond) const
 {
     error.clear();
     if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
@@ -2721,6 +2724,18 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     out_fields.max_green_lagrange_strain = 0.0;
     double min_j_accum = std::numeric_limits<double>::infinity();
     double max_gl_e_accum = 0.0;
+
+    out_fields.phi_e.assign(static_cast<size_t>(n_mech), 0.0);
+    out_fields.e_field_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+    out_fields.d_field_3.assign(3u * static_cast<size_t>(n_mech), 0.0);
+
+    const bool have_piezo =
+        (piezo_ops != nullptr && piezo_ops->active() &&
+         phi_cond != nullptr && phi_cond->Size() == piezo_ops->num_condensed_dofs());
+    std::vector<double> phi_raw_piezo;
+    if (have_piezo) {
+        piezo_ops->expand_condensed_to_raw(*phi_cond, phi_raw_piezo);
+    }
 
     const bool have_th_pressure =
         use_taylor_hood_p2_p1_ && p_fespace_ && p_mech != nullptr &&
@@ -2999,8 +3014,12 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 eps_v[0], eps_v[1], eps_v[2],
                 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5],
             };
+            Vec6 sig_piezo{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            if (have_piezo) {
+                piezo_ops->evaluate_element_piezo_stress_at_ip(e, ip, tr, phi_raw_piezo, sig_piezo);
+            }
             for (int r = 0; r < 6; ++r) {
-                sig_tot[r] += sig_mel[r] + shp.sigma_shape_sym_voigt[static_cast<size_t>(r)];
+                sig_tot[r] += sig_mel[r] + shp.sigma_shape_sym_voigt[static_cast<size_t>(r)] + sig_piezo[r];
             }
             const Mat3 omega = axial_theta_to_omega_tensor(theta_q);
             const Vec3 omega_3{omega[1][2], omega[0][2], omega[0][1]};
@@ -3066,6 +3085,12 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     out_fields.interface_energy_j = compute_interface_energy(u_mech);
     out_fields.min_deformation_jacobian = std::isfinite(min_j_accum) ? min_j_accum : 1.0;
     out_fields.max_green_lagrange_strain = max_gl_e_accum;
+    if (have_piezo) {
+        if (!piezo_ops->reconstruct_piezo_fields(
+                u_mech, *phi_cond, out_fields.phi_e, out_fields.e_field_3, out_fields.d_field_3, error)) {
+            return false;
+        }
+    }
     return true;
 }
 

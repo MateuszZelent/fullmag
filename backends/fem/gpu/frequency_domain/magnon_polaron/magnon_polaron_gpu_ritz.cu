@@ -268,6 +268,7 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
         pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() +
         pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
         pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
+        pencil.A_uphi_s.nnz() + pencil.A_phiu_s.nnz() +
         pencil.C_pp_s.nnz() + pencil.B_pu_s.nnz() + pencil.B_up_s.nnz() +
         pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
         pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
@@ -300,9 +301,10 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
     push_mat(pencil.A_qu_s, 0, off_u, 0, +1.0);
     push_mat(pencil.D_qu_barnett_s, 0, off_u, 1, +1.0);
 
-    // Row 2: A_phiq_s, P_phi_s
+    // Row 2: A_phiq_s, P_phi_s, A_phiu_s
     push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
+    push_mat(pencil.A_phiu_s, off_phi, off_u, 0, +1.0);
 
     // Row 2b (Taylor-Hood pressure constraint): C_pp_s (< 0), B_pu_s
     if (pencil.n_p > 0) {
@@ -310,9 +312,10 @@ UnionImpedanceCsr build_union_impedance_csr(const CoupledMagnonPolaronPencil &pe
         push_mat(pencil.B_pu_s, off_p, off_u, 0, +1.0);
     }
 
-    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, B_up_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s
+    // Row 3: A_uq_s + i*w_s*D_uq_barnett_s, A_uphi_s, B_up_s, K_uu_s + i*w_s*D_uu_s - w_s^2*M_uu_s
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
     push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
+    push_mat(pencil.A_uphi_s, off_u, off_phi, 0, +1.0);
     if (pencil.n_p > 0) {
         push_mat(pencil.B_up_s, off_u, off_p, 0, +1.0);
     }
@@ -723,7 +726,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error, double *out_susceptibility)
+    std::string &error, double *out_susceptibility,
+    const std::vector<Complex> *f_phi_drive_opt)
 {
     error.clear();
     out_result = MagnonPolaronDrivenResult{};
@@ -740,7 +744,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const int nnz = static_cast<int>(ucsr.col_indices.size());
 
     const int columns = out_susceptibility ? 4 : 1;
-    auto h_rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
+    auto h_rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr, f_phi_drive_opt);
 
     cudaStream_t stream = nullptr;
     cudssHandle_t handle = nullptr;
@@ -898,7 +902,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         for (int column = 0; column < columns; ++column) {
             if (!certify_driven_column(pencil, omega, h_sol.data() + size_t(column) * n, column,
                                        f_q_drive, f_u_drive, residual_tol,
-                                       out_susceptibility ? out_susceptibility + 22 * fi : nullptr, pt, error)) {
+                                       out_susceptibility ? out_susceptibility + 22 * fi : nullptr, pt, error,
+                                       f_phi_drive_opt)) {
                 cleanup();
                 return false;
             }

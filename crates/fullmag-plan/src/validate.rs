@@ -713,12 +713,17 @@ pub(crate) enum MechanicalOutputMode {
     None,
     PrescribedFdm,
     Bidirectional,
+    BidirectionalPiezoelectric,
 }
 
 impl MechanicalOutputMode {
     pub(crate) fn for_problem(problem: &ProblemIR, backend: BackendTarget) -> Self {
         if crate::mechanics::problem_has_bidirectional_mechanics(problem) {
-            Self::Bidirectional
+            if !problem.piezoelectric_modules.is_empty() {
+                Self::BidirectionalPiezoelectric
+            } else {
+                Self::Bidirectional
+            }
         } else if backend == BackendTarget::Fdm
             && !problem.magnetoelastic_modules.is_empty()
             && matches!(problem.study.mechanics(), Some(fullmag_ir::MechanicsIR::PrescribedStrain))
@@ -729,8 +734,15 @@ impl MechanicalOutputMode {
         }
     }
 
+    pub(crate) fn is_bidirectional(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::BidirectionalPiezoelectric)
+    }
+
     fn accepts_field(self, name: &str) -> bool {
-        self == Self::Bidirectional || (self == Self::PrescribedFdm && name == "eden_mel")
+        if matches!(name, "phi_e" | "e_field" | "d_field") {
+            return self == Self::BidirectionalPiezoelectric;
+        }
+        self.is_bidirectional() || (self == Self::PrescribedFdm && name == "eden_mel")
     }
 }
 
@@ -852,6 +864,9 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "pressure",
         "omega_lat_dot",
         "sigma_edh",
+        "phi_e",
+        "e_field",
+        "d_field",
         "eden_el",
         "eden_mel",
         "eden_kin_el",
@@ -869,6 +884,13 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "max_u",
         "max_sigma_vm",
         "elastic_residual_norm",
+    ];
+    let piezoelectric_scalars = [
+        "E_elec",
+        "H_piezo",
+        "e_elec",
+        "h_piezo",
+        "gauss_residual_norm",
     ];
     let mtj_electrical_scalars = [
         "mtj_resistance",
@@ -972,6 +994,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             | OutputIR::ScalarResolvedAuto { name, .. } => {
                 if !allowed_scalars.contains(&name.as_str())
                     && !mechanical_scalars.contains(&name.as_str())
+                    && !piezoelectric_scalars.contains(&name.as_str())
                     && !mtj_electrical_scalars.contains(&name.as_str())
                     && !spin_diode_scalars.contains(&name.as_str())
                     && !vortex_scalars.contains(&name.as_str())
@@ -1014,10 +1037,16 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 } else if name == "E_mel" && !enable_magnetoelastic {
                     errors.push("scalar output 'E_mel' requires Magnetoelastic(...)".to_string());
                 } else if mechanical_scalars.contains(&name.as_str())
-                    && mechanical_outputs != MechanicalOutputMode::Bidirectional
+                    && !mechanical_outputs.is_bidirectional()
                 {
                     errors.push(format!(
                         "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
+                    ));
+                } else if piezoelectric_scalars.contains(&name.as_str())
+                    && mechanical_outputs != MechanicalOutputMode::BidirectionalPiezoelectric
+                {
+                    errors.push(format!(
+                        "scalar output '{name}' requires active piezoelectricity (ObjectPiezoelectricModuleIR) in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("scalar:{name}")) {

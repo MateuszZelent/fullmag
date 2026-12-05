@@ -486,13 +486,33 @@
         "problem_ir": "magnetoelastic_modules"
       },
       {
+        "python": "Problem.piezoelectric_modules",
+        "type": "Sequence[ObjectPiezoelectricModule]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)",
+        "meaning": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)",
+        "backend_support": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)",
+        "problem_ir": "piezoelectric_modules"
+      },
+      {
+        "python": "Problem.electric_bcs",
+        "type": "Sequence[ElectricBoundary]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives",
+        "meaning": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives",
+        "backend_support": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives",
+        "problem_ir": "electric_bcs"
+      },
+      {
         "python": "Problem.solids",
         "type": "Sequence[NonMagneticSolid]",
         "default": "()",
         "si_unit": "mixed",
-        "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
-        "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
-        "backend_support": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "validation": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule",
+        "meaning": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule",
+        "backend_support": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule",
         "problem_ir": "physics_objects"
       },
       {

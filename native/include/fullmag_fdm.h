@@ -65,6 +65,9 @@ extern "C" {
 /* Append-only elastodynamics / coupled magnetoelastic ABI v1. */
 #define FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 3)
+/* Append-only coupled 2D/3D piezoelectricity & IDT electrodes ABI v1. */
+#define FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 (UINT64_C(1) << 4)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -2902,6 +2905,8 @@ static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE) == (
               "FDM mechanics direct solve operator bit mismatch");
 static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE) == (UINT64_C(1) << 22),
               "FDM mechanics iterative solve operator bit mismatch");
+static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE) == (UINT64_C(1) << 23),
+              "FDM piezoelectric Gauss solve operator bit mismatch");
 
 static_assert(sizeof(fullmag_fdm_mech_mode) == 4, "fullmag_fdm_mech_mode size mismatch");
 static_assert(sizeof(fullmag_fdm_mech_layout) == 4, "fullmag_fdm_mech_layout size mismatch");
@@ -3757,6 +3762,204 @@ static_assert(offsetof(fullmag_fdm_spectral_v22_interfaces_desc_v1, interfaces) 
               "fullmag_fdm_spectral_v22_interfaces_desc_v1.interfaces offset mismatch");
 static_assert(offsetof(fullmag_fdm_spectral_v22_interfaces_desc_v1, floquet_layer_z_index) == 24,
               "fullmag_fdm_spectral_v22_interfaces_desc_v1.floquet_layer_z_index offset mismatch");
+#endif
+
+/* ============================================================================
+ * Append-only Track B1 Coupled 2D/3D Piezoelectricity & IDT Electrodes ABI (v1)
+ *   Constitutive (exact SI):
+ *     T_ij = C^E_{ijkl} eps_{kl} - e_{kij} E_k
+ *     D_i  = e_{ikl} eps_{kl} + eps^S_{ik} E_k,   E = -grad(phi_e)
+ *     div(D) = rho_free
+ * ============================================================================ */
+
+/* Reserve 14..16 for Track B2 v2.2 finite-strain tensors so Track B1/B2 field IDs are disjoint. */
+#define FULLMAG_FDM_MECH_FIELD_PHI_E   17u /* cell-center electric potential phi_e [V], 1 double/cell */
+#define FULLMAG_FDM_MECH_FIELD_E_FIELD 18u /* cell-center electric field E = -grad(phi_e) [V/m], 3 doubles/cell */
+#define FULLMAG_FDM_MECH_FIELD_D_FIELD 19u /* cell-center electric displacement D [C/m^2], 3 doubles/cell */
+
+#define FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT        0u /* D_n = 0 */
+#define FULLMAG_FDM_ELECTRIC_BC_GROUNDED            1u /* phi_e = 0 (short-circuit) */
+#define FULLMAG_FDM_ELECTRIC_BC_DIRICHLET_POTENTIAL 2u /* phi_e = V(t) or V_phasor */
+#define FULLMAG_FDM_ELECTRIC_BC_FLOATING_ELECTRODE  3u /* equipotential phi_e = V_elec, -int D.n_out dS = Q_0 */
+#define FULLMAG_FDM_ELECTRIC_BC_IDT_VOLTAGE         4u /* alternating-finger IDT voltage drive */
+#define FULLMAG_FDM_ELECTRIC_BC_VACUUM_HALFSPACE    5u /* 1D Floquet vacuum half-space D_n = eps_0 |k| phi_e */
+
+#define FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO   0u
+#define FULLMAG_FDM_PIEZO_GAUSS_SOLVER_DIRECT 1u /* MKL PARDISO / cuDSS */
+#define FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG    2u /* PCG / AMG iterative */
+
+typedef struct fullmag_fdm_piezo_material_v1 {
+    uint32_t piezo_active;             /* 0 = non-piezoelectric, 1 = active piezoelectric */
+    uint32_t reserved0;
+    double   e_voigt_lab_c_m2[18];     /* row-major 3x6 lab-frame e_{kI} [C/m^2], Voigt [11,22,33,23,13,12] */
+    double   epsilon_s_lab_upper[6];   /* lab-frame SPD clamped permittivity row-major upper triangle [xx,xy,xz,yy,yz,zz] [F/m] */
+    double   free_charge_density_c_m3; /* prescribed rho_free [C/m^3] */
+} fullmag_fdm_piezo_material_v1;
+
+typedef struct fullmag_fdm_electric_bc_desc_v1 {
+    uint32_t kind;                     /* FULLMAG_FDM_ELECTRIC_BC_* */
+    uint32_t face_mask;                /* low 6 bits: x-,x+,y-,y+,z-,z+ */
+    uint32_t material_id;              /* UINT32_MAX = all piezo regions, else 0-based material slot */
+    uint32_t electrode_index;          /* 0-based floating electrode index, or UINT32_MAX */
+    uint32_t finger_pairs;             /* for IDT_VOLTAGE */
+    uint32_t bipolar;                  /* 1 = alternating +/-V/2, 0 = unipolar 0/+V */
+    uint32_t env_kind;                 /* 0=None, 1=Constant, 2=Sinusoidal, 3=Pulse, 4=PiecewiseLinear, 5=Sinc, 6=Tabulated */
+    uint32_t env_table_offset;
+    uint32_t env_table_count;
+    uint32_t env_interp_extrap;        /* low 16 bits = interp_mode, high 16 bits = extrap_mode */
+    double   voltage_v;                /* DC / real amplitude [V] */
+    double   voltage_phasor_re_im[2];  /* harmonic complex phasor [Re(V), Im(V)] [V] */
+    double   total_charge_c;           /* prescribed Q_0 = -int D.n_out dS [C] */
+    double   center_m[3];              /* IDT center [x, y, z] [m] */
+    double   direction_unit[3];        /* IDT wavevector unit direction [dx, dy, dz] */
+    double   pitch_m;                  /* IDT spatial period Lambda [m] */
+    double   metallization_ratio;      /* finger width / half-pitch ratio a/p in (0, 1) */
+    double   aperture_m;               /* IDT transverse aperture W [m] (<= 0 => full width) */
+    double   frequency_hz;             /* carrier frequency f_0 [Hz] */
+    double   phase_rad;                /* carrier phase [rad] */
+    double   env_params[4];            /* envelope parameters [p0, p1, p2, p3] */
+} fullmag_fdm_electric_bc_desc_v1;
+
+typedef struct fullmag_fdm_piezo_desc_v1 {
+    uint32_t abi_version;              /* FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 */
+    uint32_t struct_size;              /* sizeof(fullmag_fdm_piezo_desc_v1) */
+    uint32_t material_count;
+    uint32_t electric_bc_count;
+    uint32_t floating_electrode_count;
+    uint32_t gauss_solver_policy;      /* FULLMAG_FDM_PIEZO_GAUSS_SOLVER_* */
+    double   gauss_rel_tol;
+    double   gauss_abs_tol;
+    const fullmag_fdm_piezo_material_v1 *materials;       /* [material_count] */
+    const fullmag_fdm_electric_bc_desc_v1 *electric_bcs;  /* [electric_bc_count] */
+    const double *env_times_s;         /* [env_table_len] */
+    const double *env_values;          /* [env_table_len] */
+    uint64_t env_table_len;
+} fullmag_fdm_piezo_desc_v1;
+
+typedef struct fullmag_fdm_piezo_scalars_v1 {
+    uint32_t abi_version;              /* FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 */
+    uint32_t struct_size;              /* sizeof(fullmag_fdm_piezo_scalars_v1) */
+    uint32_t piezo_active;
+    uint32_t reserved0;
+    double   e_elec_j;                 /* 0.5 * int E . eps^S . E dV [J] */
+    double   h_piezo_j;                /* int (0.5*eps:C^E:eps - E.e:eps - 0.5*E.eps^S.E) dV [J] */
+    double   gauss_residual_norm;      /* relative residual of div(D) - rho_free */
+    double   max_abs_phi_e_v;          /* max |phi_e| [V] */
+} fullmag_fdm_piezo_scalars_v1;
+
+typedef struct fullmag_fdm_floquet_1d_piezo_layer_v1 {
+    uint32_t piezo_active;
+    uint32_t reserved0;
+    double   e_voigt_lab_c_m2[18];     /* row-major 3x6 lab-frame e_{kI} [C/m^2] */
+    double   epsilon_s_lab_upper[6];   /* lab-frame SPD permittivity row-major upper triangle [xx,xy,xz,yy,yz,zz] [F/m] */
+} fullmag_fdm_floquet_1d_piezo_layer_v1;
+
+typedef struct fullmag_fdm_floquet_1d_piezo_desc_v1 {
+    uint32_t abi_version;              /* FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 */
+    uint32_t struct_size;              /* sizeof(fullmag_fdm_floquet_1d_piezo_desc_v1) */
+    uint32_t layer_count;              /* must match desc->nz */
+    uint32_t electric_bc_z_minus;      /* FULLMAG_FDM_ELECTRIC_BC_* */
+    uint32_t electric_bc_z_plus;       /* FULLMAG_FDM_ELECTRIC_BC_* */
+    uint32_t reserved0;
+    const fullmag_fdm_floquet_1d_piezo_layer_v1 *layers; /* [layer_count] */
+} fullmag_fdm_floquet_1d_piezo_desc_v1;
+
+/* Called after bind_elastodynamics_ext_v1 / cpu_hpc_backend_create_ext_v1, before first step/solve. */
+int fullmag_fdm_context_set_piezo_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_piezo_desc_v1 *desc);
+
+int fullmag_fdm_cpu_hpc_set_piezo_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const fullmag_fdm_piezo_desc_v1 *desc);
+
+int fullmag_fdm_backend_get_piezo_scalars_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_piezo_scalars_v1 *out_scalars);
+
+int fullmag_fdm_cpu_hpc_get_piezo_scalars_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    fullmag_fdm_piezo_scalars_v1 *out_scalars);
+
+int fullmag_fdm_solve_floquet_1d_piezo_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    const fullmag_fdm_floquet_1d_piezo_desc_v1 *piezo,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+int fullmag_fdm_solve_harmonic_balance_3d_piezo_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    const fullmag_fdm_piezo_desc_v1 *piezo,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_double_count,
+    double *out_strain,
+    double *out_stress,
+    uint64_t tensor_double_count,
+    char *err_buf,
+    uint64_t err_cap);
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fdm_piezo_material_v1) == 208,
+              "fullmag_fdm_piezo_material_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_piezo_material_v1) == 8,
+              "fullmag_fdm_piezo_material_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_material_v1, e_voigt_lab_c_m2) == 8,
+              "e_voigt_lab_c_m2 offset mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_material_v1, epsilon_s_lab_upper) == 152,
+              "epsilon_s_lab_upper offset mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_material_v1, free_charge_density_c_m3) == 200,
+              "free_charge_density_c_m3 offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_electric_bc_desc_v1) == 192,
+              "fullmag_fdm_electric_bc_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_electric_bc_desc_v1) == 8,
+              "fullmag_fdm_electric_bc_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_electric_bc_desc_v1, voltage_v) == 40,
+              "voltage_v offset mismatch");
+static_assert(offsetof(fullmag_fdm_electric_bc_desc_v1, total_charge_c) == 64,
+              "total_charge_c offset mismatch");
+static_assert(offsetof(fullmag_fdm_electric_bc_desc_v1, pitch_m) == 120,
+              "pitch_m offset mismatch");
+static_assert(offsetof(fullmag_fdm_electric_bc_desc_v1, env_params) == 160,
+              "env_params offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_piezo_desc_v1) == 80,
+              "fullmag_fdm_piezo_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_piezo_desc_v1) == 8,
+              "fullmag_fdm_piezo_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_desc_v1, gauss_rel_tol) == 24,
+              "gauss_rel_tol offset mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_desc_v1, materials) == 40,
+              "materials offset mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_desc_v1, env_table_len) == 72,
+              "env_table_len offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_piezo_scalars_v1) == 48,
+              "fullmag_fdm_piezo_scalars_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_piezo_scalars_v1) == 8,
+              "fullmag_fdm_piezo_scalars_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_scalars_v1, e_elec_j) == 16,
+              "e_elec_j offset mismatch");
+static_assert(offsetof(fullmag_fdm_piezo_scalars_v1, max_abs_phi_e_v) == 40,
+              "max_abs_phi_e_v offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_floquet_1d_piezo_layer_v1) == 200,
+              "fullmag_fdm_floquet_1d_piezo_layer_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_floquet_1d_piezo_layer_v1) == 8,
+              "fullmag_fdm_floquet_1d_piezo_layer_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_floquet_1d_piezo_layer_v1, epsilon_s_lab_upper) == 152,
+              "floquet epsilon_s_lab_upper offset mismatch");
+
+static_assert(sizeof(fullmag_fdm_floquet_1d_piezo_desc_v1) == 32,
+              "fullmag_fdm_floquet_1d_piezo_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_floquet_1d_piezo_desc_v1) == 8,
+              "fullmag_fdm_floquet_1d_piezo_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_floquet_1d_piezo_desc_v1, layers) == 24,
+              "floquet layers offset mismatch");
 #endif
 
 #ifdef __cplusplus

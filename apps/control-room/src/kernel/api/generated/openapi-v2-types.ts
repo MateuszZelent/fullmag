@@ -12020,7 +12020,7 @@ export interface components {
         /** @enum {string} */
         MaterializedDatasetProjectionMethodResource: "nearest" | "linear" | "conservative" | "l2";
         /** @enum {string} */
-        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "u_dot" | "E_mel" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot" | "pressure" | "omega_lat_dot" | "sigma_edh" | "mode_hybridization_index" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
+        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "u_dot" | "E_mel" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot" | "pressure" | "omega_lat_dot" | "sigma_edh" | "phi_e" | "e_field" | "d_field" | "mode_hybridization_index" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
         /** @enum {string} */
         MaterializedDatasetResolutionResource: "quantitative" | "preview_only";
         MaterializedDatasetResource: {
@@ -16650,6 +16650,9 @@ export interface components {
             elasticity_modules?: {
                 [key: string]: unknown;
             }[];
+            electric_bcs?: {
+                [key: string]: unknown;
+            }[];
             field_drives?: components["schemas"]["FieldDriveListStateResource"];
             magnetization_assets?: {
                 [key: string]: unknown;
@@ -16670,6 +16673,9 @@ export interface components {
             outputs?: {
                 [key: string]: unknown;
             } | null;
+            piezoelectric_modules?: {
+                [key: string]: unknown;
+            }[];
             /** Format: int64 */
             revision?: number | null;
             scene?: null | components["schemas"]["SceneMetadataResource"];

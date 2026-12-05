@@ -1145,6 +1145,7 @@ struct Context {
     // Native CUDA elastodynamics workspace (Task 8: fdm_gpu_cuda).
     elastodynamics::ElastodynamicsDeviceWorkspace *elasto_ws = nullptr;
     bool has_elastodynamics_v1 = false;
+    bool has_piezoelectricity_v1 = false;
     uint32_t elasto_mode = 0;
     uint32_t elasto_scheme = 0;
     uint32_t elasto_solver_resolved = 0;
@@ -2638,6 +2639,9 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
                 required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
             }
         }
+        if (ctx.has_piezoelectricity_v1) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE;
+        }
     }
     return required_operator_mask;
 }
@@ -2986,7 +2990,7 @@ inline void fullmag_fdm_commit_operator_residency(Context &ctx) {
     std::lock_guard<std::mutex> lock(state.accounting_mutex);
     const uint64_t required = fullmag_fdm_required_operator_mask(ctx);
     state.required_operator_mask |= required;
-    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE; bit <<= 1) {
+    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE; bit <<= 1) {
         if ((required & bit) != 0) {
             state.device_operator_mask |= bit;
             state.host_operator_mask &= ~bit;

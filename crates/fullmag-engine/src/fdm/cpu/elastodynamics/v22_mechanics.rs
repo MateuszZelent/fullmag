@@ -4321,6 +4321,10 @@ pub fn eval_v22_h_mel_and_energies(
         e_mel,
         e_kin_el,
         elastic_residual_norm: state.last_elastic_residual_norm,
+        e_elec: 0.0,
+        h_piezo: 0.0,
+        gauss_residual_norm: 0.0,
+        max_abs_phi_e_v: 0.0,
     })
 }
 
@@ -4509,11 +4513,18 @@ pub fn reconstruct_v22_cell_observables(
         gl_strain_voigt: gl_strain_voigt.clone(),
         pk2_stress_voigt: pk2_stress_voigt.clone(),
         pk1_stress_9: pk1_stress_9.clone(),
+        phi_e: vec![0.0; nc],
+        e_field: vec![[0.0; 3]; nc],
+        d_field: vec![[0.0; 3]; nc],
         energies: MechanicalEnergySummary {
             e_el: ev.e_el_bulk + ev.e_if,
             e_mel: e_mel_total,
             e_kin_el,
             elastic_residual_norm: state.last_elastic_residual_norm,
+            e_elec: 0.0,
+            h_piezo: 0.0,
+            gauss_residual_norm: 0.0,
+            max_abs_phi_e_v: 0.0,
         },
     };
     Ok((rec, gl_strain_voigt, pk2_stress_voigt, pk1_stress_9))

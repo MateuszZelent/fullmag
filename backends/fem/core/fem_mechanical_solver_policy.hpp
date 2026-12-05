@@ -89,6 +89,7 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     uint64_t mechanical_dof_count,
     FemMechanicalSolverPolicy &out_policy,
     std::string &error,
-    bool use_taylor_hood_p2_p1 = false);
+    bool use_taylor_hood_p2_p1 = false,
+    bool has_piezoelectricity = false);
 
 } // namespace fullmag::fem

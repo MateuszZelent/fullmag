@@ -3141,6 +3141,245 @@ __global__ void compute_dirichlet_increment_kernel(
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Track B1 Piezoelectric GPU Kernels (Dirichlet V(t), Combine, Field Recon)
+// ─────────────────────────────────────────────────────────────────────────────
+
+__device__ __forceinline__ double dev_eval_piezo_envelope(
+    const DevicePiezoElectricBcSpec &spec,
+    const double *tab_times,
+    const double *tab_values,
+    double t_s)
+{
+    switch (spec.env_kind) {
+        case 0u: return 1.0;
+        case 1u: return spec.env_params[0];
+        case 2u:
+            return spec.env_params[0] * sin(2.0 * kPi * spec.env_params[1] * t_s + spec.env_params[2]) +
+                   spec.env_params[3];
+        case 3u:
+            return (t_s >= spec.env_params[1] && t_s <= spec.env_params[2]) ? spec.env_params[0] : 0.0;
+        case 5u: {
+            const double x = 2.0 * spec.env_params[2] * (t_s - spec.env_params[1]);
+            const double s = (fabs(x) < 1.0e-12) ? 1.0 : (sin(kPi * x) / (kPi * x));
+            return spec.env_params[0] * s + spec.env_params[3];
+        }
+        case 4u:
+        case 6u: {
+            if (spec.tab_count <= 0 || tab_times == nullptr || tab_values == nullptr) return 0.0;
+            const double *ts = tab_times + spec.tab_offset;
+            const double *vs = tab_values + spec.tab_offset;
+            const int n = spec.tab_count;
+            if (t_s < ts[0]) return (spec.extrap_mode == 1u) ? vs[0] : 0.0;
+            if (t_s > ts[n - 1]) return (spec.extrap_mode == 1u) ? vs[n - 1] : 0.0;
+            if (t_s == ts[n - 1]) return vs[n - 1];
+            int lo = 0, hi = n - 1;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (ts[mid] <= t_s) lo = mid; else hi = mid;
+            }
+            if (spec.interp_mode == 1u) return vs[lo];
+            const double dt = ts[hi] - ts[lo];
+            const double a = (dt > 0.0) ? ((t_s - ts[lo]) / dt) : 0.0;
+            return (1.0 - a) * vs[lo] + a * vs[hi];
+        }
+        default:
+            return 1.0;
+    }
+}
+
+__global__ void evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *__restrict__ phi_ess_mask,
+    const int *__restrict__ phi_ess_bc_owner,
+    const double *__restrict__ phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *__restrict__ specs,
+    const double *__restrict__ tab_times,
+    const double *__restrict__ tab_values,
+    double t_s,
+    double *__restrict__ phi_dir_out)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_phi_cond) return;
+    if (phi_ess_mask[a] == 0u) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const int owner = phi_ess_bc_owner[a];
+    if (owner < 0 || owner >= n_elec_bcs || specs == nullptr) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const DevicePiezoElectricBcSpec &spec = specs[owner];
+    if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_GROUNDED ||
+        spec.kind == FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT ||
+        spec.kind == FULLMAG_FEM_ELECTRIC_BC_FLOATING_ELECTRODE) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const double env = dev_eval_piezo_envelope(spec, tab_times, tab_values, t_s);
+    double v = 0.0;
+    if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_DIRICHLET_POTENTIAL) {
+        if (spec.freq_hz != 0.0 || spec.phase_rad != 0.0) {
+            v = spec.voltage_v * env * cos(2.0 * kPi * spec.freq_hz * t_s + spec.phase_rad);
+        } else {
+            v = spec.voltage_v * env;
+        }
+    } else if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_IDT_VOLTAGE) {
+        v = spec.voltage_v * env * cos(2.0 * kPi * spec.freq_hz * t_s + spec.phase_rad);
+    }
+    phi_dir_out[a] = v * phi_ess_weight[a];
+}
+
+__global__ void combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *__restrict__ phi_ess_mask,
+    double s_phi_scale,
+    const double *__restrict__ phi_tilde_free,
+    const double *__restrict__ phi_dir,
+    double *__restrict__ phi_out)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_phi_cond) return;
+    phi_out[a] = (phi_ess_mask[a] != 0u)
+        ? ((phi_dir != nullptr) ? phi_dir[a] : 0.0)
+        : (s_phi_scale * phi_tilde_free[a]);
+}
+
+__global__ void reconstruct_piezo_vertex_phi_kernel(
+    int n_mech_vertices,
+    const int *__restrict__ vertex_to_cond,
+    const double *__restrict__ phi_cond,
+    double *__restrict__ out_phi_e)
+{
+    const int mv = blockIdx.x * blockDim.x + threadIdx.x;
+    if (mv >= n_mech_vertices) return;
+    const int c = vertex_to_cond[mv];
+    out_phi_e[mv] = (c >= 0 && phi_cond != nullptr) ? phi_cond[c] : 0.0;
+}
+
+__global__ void reconstruct_piezo_quadrature_kernel(
+    int n_piezo_rows,
+    const DevicePiezoMaterial *__restrict__ materials,
+    const int *__restrict__ q_elem,
+    const int *__restrict__ elem_mat,
+    const int *__restrict__ elem_vert_offsets,
+    const int *__restrict__ elem_verts,
+    const int *__restrict__ elem_u_dof_offsets,
+    const int *__restrict__ elem_u_sdofs,
+    const int *__restrict__ elem_phi_dof_offsets,
+    const int *__restrict__ elem_phi_cond_dofs,
+    const int *__restrict__ q_shape_offsets,
+    const int *__restrict__ q_u_grad_offsets,
+    const int *__restrict__ q_phi_grad_offsets,
+    const double *__restrict__ q_vert_shape,
+    const double *__restrict__ q_u_grad,
+    const double *__restrict__ q_phi_grad,
+    const double *__restrict__ q_weight,
+    const double *__restrict__ vertex_inv_piezo_vol,
+    const double *__restrict__ vertex_inv_mech_vol,
+    const double *__restrict__ d_u,
+    const double *__restrict__ d_phi_cond,
+    double *__restrict__ out_e_field3,
+    double *__restrict__ out_d_field3,
+    double *__restrict__ out_sigma6_accum)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= n_piezo_rows) return;
+    const int pe = q_elem[q];
+    const DevicePiezoMaterial &pm = materials[elem_mat[pe]];
+    const double w = q_weight[q];
+
+    // 1. Evaluate grad(phi_e) and E = -grad(phi_e)
+    const int p0 = elem_phi_dof_offsets[pe];
+    const int p1 = elem_phi_dof_offsets[pe + 1];
+    const double *pgrad = q_phi_grad + static_cast<size_t>(3) * q_phi_grad_offsets[q];
+    double gphi[3] = {0.0, 0.0, 0.0};
+    for (int j = p0; j < p1; ++j) {
+        const int cd = elem_phi_cond_dofs[j];
+        if (cd < 0) continue;
+        const double pv = d_phi_cond[cd];
+        const double *g = pgrad + 3 * (j - p0);
+        gphi[0] += pv * g[0];
+        gphi[1] += pv * g[1];
+        gphi[2] += pv * g[2];
+    }
+    const double E_vec[3] = {-gphi[0], -gphi[1], -gphi[2]};
+
+    // 2. Evaluate engineering strain eps_voigt = [e11, e22, e33, 2*e23, 2*e13, 2*e12]
+    const int u0 = elem_u_dof_offsets[pe];
+    const int u1 = elem_u_dof_offsets[pe + 1];
+    const double *ugrad = q_u_grad + static_cast<size_t>(3) * q_u_grad_offsets[q];
+    double gu[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    for (int j = u0; j < u1; ++j) {
+        const int dof = 3 * elem_u_sdofs[j];
+        const double *g = ugrad + 3 * (j - u0);
+        for (int c = 0; c < 3; ++c) {
+            const double uc = d_u[dof + c];
+            gu[c][0] += uc * g[0];
+            gu[c][1] += uc * g[1];
+            gu[c][2] += uc * g[2];
+        }
+    }
+    const double eps_voigt[6] = {
+        gu[0][0], gu[1][1], gu[2][2],
+        gu[1][2] + gu[2][1],
+        gu[0][2] + gu[2][0],
+        gu[0][1] + gu[1][0],
+    };
+
+    // 3. Electric displacement D_i = e_{iM} eps_M + eps^S_{ij} E_j
+    double D_vec[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; ++i) {
+        double s = 0.0;
+        for (int m = 0; m < 6; ++m) s += pm.e_voigt[i * 6 + m] * eps_voigt[m];
+        for (int j = 0; j < 3; ++j) s += pm.eps_s[i * 3 + j] * E_vec[j];
+        D_vec[i] = s;
+    }
+
+    // 4. Piezoelectric stress contribution sigma_piezo_M = +e_{kM} grad_k(phi_e) = -e_{kM} E_k
+    double sig_piezo[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for (int m = 0; m < 6; ++m) {
+        sig_piezo[m] =
+            pm.e_voigt[0 * 6 + m] * gphi[0] +
+            pm.e_voigt[1 * 6 + m] * gphi[1] +
+            pm.e_voigt[2 * 6 + m] * gphi[2];
+    }
+
+    // 5. Volume-weighted nodal projection onto mechanical vertices
+    const int v0 = elem_vert_offsets[pe];
+    const int v1 = elem_vert_offsets[pe + 1];
+    const double *psi = q_vert_shape + q_shape_offsets[q];
+    for (int a = v0; a < v1; ++a) {
+        const double wa = w * psi[a - v0];
+        const size_t mv = static_cast<size_t>(elem_verts[a]);
+        const double inv_pv = vertex_inv_piezo_vol[mv];
+        if (inv_pv > 0.0) {
+            const double sp = wa * inv_pv;
+            if (out_e_field3 != nullptr) {
+                atomicAdd(out_e_field3 + 3 * mv + 0, sp * E_vec[0]);
+                atomicAdd(out_e_field3 + 3 * mv + 1, sp * E_vec[1]);
+                atomicAdd(out_e_field3 + 3 * mv + 2, sp * E_vec[2]);
+            }
+            if (out_d_field3 != nullptr) {
+                atomicAdd(out_d_field3 + 3 * mv + 0, sp * D_vec[0]);
+                atomicAdd(out_d_field3 + 3 * mv + 1, sp * D_vec[1]);
+                atomicAdd(out_d_field3 + 3 * mv + 2, sp * D_vec[2]);
+            }
+        }
+        if (out_sigma6_accum != nullptr) {
+            const double inv_mv = vertex_inv_mech_vol[mv];
+            if (inv_mv > 0.0) {
+                const double sm = wa * inv_mv;
+                for (int m = 0; m < 6; ++m) {
+                    atomicAdd(out_sigma6_accum + 6 * mv + m, sm * sig_piezo[m]);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void launch_eval_green_lagrange_residual_and_tangent_kernel(
@@ -3179,6 +3418,90 @@ void launch_compute_dirichlet_increment_kernel(
     const int blocks = (n_vdofs + kBlockSize - 1) / kBlockSize;
     compute_dirichlet_increment_kernel<<<blocks, kBlockSize, 0, stream>>>(
         n_vdofs, d_dir_mask, d_u_dir, alpha, d_u_curr, d_du_ess_out, d_bc_err_max_out);
+}
+
+void launch_evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    const int *d_phi_ess_bc_owner,
+    const double *d_phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *d_specs,
+    const double *d_tab_times,
+    const double *d_tab_values,
+    double t_s,
+    double *d_phi_dir_out,
+    cudaStream_t stream)
+{
+    if (n_phi_cond <= 0 || d_phi_dir_out == nullptr) return;
+    evaluate_piezo_dirichlet_kernel<<<(n_phi_cond + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_phi_cond, d_phi_ess_mask, d_phi_ess_bc_owner, d_phi_ess_weight,
+        n_elec_bcs, d_specs, d_tab_times, d_tab_values, t_s, d_phi_dir_out);
+}
+
+void launch_combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    double s_phi_scale,
+    const double *d_phi_tilde_free,
+    const double *d_phi_dir,
+    double *d_phi_out,
+    cudaStream_t stream)
+{
+    if (n_phi_cond <= 0 || d_phi_out == nullptr) return;
+    combine_piezo_potential_kernel<<<(n_phi_cond + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_phi_cond, d_phi_ess_mask, s_phi_scale, d_phi_tilde_free, d_phi_dir, d_phi_out);
+}
+
+void launch_reconstruct_piezo_fields_kernel(
+    const DevicePiezoReconTable &table,
+    const double *d_u,
+    const double *d_phi_cond,
+    double *d_out_phi_e,
+    double *d_out_e_field3,
+    double *d_out_d_field3,
+    double *d_out_sigma6_accum,
+    cudaStream_t stream)
+{
+    const int nv = table.n_mech_vertices;
+    if (nv <= 0) return;
+    if (d_out_phi_e != nullptr) {
+        reconstruct_piezo_vertex_phi_kernel<<<(nv + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+            nv, table.d_vertex_to_cond, d_phi_cond, d_out_phi_e);
+    }
+    if (d_out_e_field3 != nullptr) {
+        cudaMemsetAsync(d_out_e_field3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
+    if (d_out_d_field3 != nullptr) {
+        cudaMemsetAsync(d_out_d_field3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
+    if (table.n_piezo_rows <= 0 || d_u == nullptr || d_phi_cond == nullptr) return;
+    const int blocks = (table.n_piezo_rows + kBlockSize - 1) / kBlockSize;
+    reconstruct_piezo_quadrature_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        table.n_piezo_rows,
+        table.d_materials,
+        table.d_q_elem,
+        table.d_elem_mat,
+        table.d_elem_vert_offsets,
+        table.d_elem_verts,
+        table.d_elem_u_dof_offsets,
+        table.d_elem_u_sdofs,
+        table.d_elem_phi_dof_offsets,
+        table.d_elem_phi_cond_dofs,
+        table.d_q_shape_offsets,
+        table.d_q_u_grad_offsets,
+        table.d_q_phi_grad_offsets,
+        table.d_q_vert_shape,
+        table.d_q_u_grad,
+        table.d_q_phi_grad,
+        table.d_q_weight,
+        table.d_vertex_inv_piezo_vol,
+        table.d_vertex_inv_mech_vol,
+        d_u,
+        d_phi_cond,
+        d_out_e_field3,
+        d_out_d_field3,
+        d_out_sigma6_accum);
 }
 
 } // namespace fullmag::fem

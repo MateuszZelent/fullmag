@@ -512,6 +512,17 @@ struct CpuMechanicalSnapshot {
     std::vector<double> v22_edge_slip_w_dot;
     std::vector<double> v22_gl_ghost_g;
     std::vector<double> v22_gl_ghost_g_dot;
+    /* Track B1: Coupled Piezoelectricity snapshot state */
+    std::vector<double> piezo_phi_dofs;
+    std::vector<double> piezo_cell_phi_e;
+    std::vector<double> piezo_cell_e_field;
+    std::vector<double> piezo_cell_d_field;
+    std::vector<double> piezo_cell_sigma;
+    double piezo_last_e_elec_j = 0.0;
+    double piezo_last_e_coup_j = 0.0;
+    double piezo_last_h_piezo_j = 0.0;
+    double piezo_last_gauss_res = 0.0;
+    double piezo_last_max_abs_phi_e_v = 0.0;
 };
 
 /* ── Track B2 (v2.2) Schoenberg Interfaces & Green-Lagrange Finite Strain ── */
@@ -618,6 +629,88 @@ struct CpuV22State {
     double last_interface_energy_j = 0.0;
     double min_deformation_jacobian = 1.0;
     double max_green_lagrange_strain = 0.0;
+};
+
+/* ── Track B1: Coupled 2D/3D Piezoelectricity & IDT Electrodes Workspace ── */
+struct CpuPiezoMaterial {
+    uint8_t active = 0;
+    double e_voigt[18]{};
+    double eps_s[3][3]{};
+    double free_charge_density = 0.0;
+};
+
+struct CpuPiezoCellData {
+    uint64_t cell_idx = 0;
+    uint32_t phi_dof = 0;
+    uint16_t mat_id = 0;
+    uint8_t slot_kind[6]{};
+    int32_t slot_bc_idx[6]{-1, -1, -1, -1, -1, -1};
+    double slot_bc_weight[6]{};
+    int32_t slot_d0[6]{-1, -1, -1, -1, -1, -1};
+    double slot_w0[6]{};
+    int32_t slot_d1[6]{-1, -1, -1, -1, -1, -1};
+    double slot_w1[6]{};
+    double slot_dir_scale[6]{};
+    uint8_t k_count = 0;
+    uint8_t k_slots[6]{};
+    uint8_t oc_count = 0;
+    uint8_t oc_slots[6]{};
+    double e6[6][6]{};
+    double e_tilde[6][6]{};
+    double p_tilde[6][6]{};
+    double c_oc[6][6]{};
+    double oc_from_k[6][6]{};
+    double oc_from_eps[6][6]{};
+};
+
+struct CpuPiezoWorkspace {
+    bool active = false;
+    uint32_t n_pcell = 0;
+    uint32_t n_float = 0;
+    uint32_t n_dof = 0;
+    uint32_t gauss_solver_policy = FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO;
+    double gauss_rel_tol = 1.0e-12;
+    double gauss_abs_tol = 1.0e-15;
+
+    std::vector<CpuPiezoMaterial> materials; /* 1-based matching ws.materials */
+    std::vector<fullmag_fdm_electric_bc_desc_v1> bcs;
+    std::vector<double> env_times;
+    std::vector<double> env_values;
+    std::vector<double> floating_charges;
+    std::vector<int32_t> cell_to_phi_dof; /* n_cells, -1 if non-piezo */
+    std::vector<CpuPiezoCellData> cells;  /* n_pcell */
+    std::vector<uint8_t> is_gauge_pinned; /* n_dof */
+
+    /* Symmetric CSR of gauge-pinned K_{phi,phi} (full CSR for SpMV/residual & PCG fallback) */
+    std::vector<int64_t> full_ia;
+    std::vector<int64_t> full_ja;
+    std::vector<double> full_vals;
+    std::vector<double> diag_inv;
+    std::unique_ptr<MklPardisoElasticSolver> gauss_pardiso;
+    bool use_pardiso = false;
+
+    /* Pre-allocated zero-alloc solve & field buffers */
+    std::vector<double> bc_voltages;
+    std::vector<double> rhs_phi;
+    std::vector<double> phi_dofs;
+    std::vector<double> pcg_r;
+    std::vector<double> pcg_z;
+    std::vector<double> pcg_p;
+    std::vector<double> pcg_ap;
+    std::vector<double> cell_phi_e;       /* n_cells */
+    std::vector<double> cell_e_field;     /* 3 * n_cells */
+    std::vector<double> cell_d_field;     /* 3 * n_cells */
+    std::vector<double> cell_sigma_piezo; /* 6 * n_cells */
+    std::vector<double> cell_drv_piezo;   /* 6 * n_cells: drive + sigma_piezo */
+    std::vector<double> scratch_e_elec;   /* n_pcell */
+    std::vector<double> scratch_e_coup;   /* n_pcell */
+
+    /* Cached scalar observables */
+    double last_e_elec_j = 0.0;
+    double last_e_coup_j = 0.0;
+    double last_h_piezo_j = 0.0;
+    double last_gauss_residual_norm = 0.0;
+    double last_max_abs_phi_e_v = 0.0;
 };
 
 /* ── Intel oneMKL PARDISO Elastic & General Sparse Direct Solver ── */
@@ -742,6 +835,11 @@ private:
     double alpha_p_ = 1.0;
     std::vector<int32_t> cell_to_p_idx_;
     std::vector<int32_t> p_idx_to_cell_;
+
+    /* Track B1: Coupled piezoelectric symmetric indefinite saddle-point state */
+    bool piezo_coupled_ = false;
+    int64_t n_phi_ = 0;
+    double alpha_phi_ = 1.0;
 
     std::string ooc_temp_dir_;
     std::string ooc_cfg_path_;
@@ -1103,6 +1201,7 @@ struct CpuHpcWorkspace {
     CpuAcousticDrives drives;
     CpuRbmNullspace rbm;
     CpuImexZData imex_z;
+    CpuPiezoWorkspace piezo;
     std::unique_ptr<MklPardisoElasticSolver> mkl_solver;
     std::unique_ptr<MpiCartesianColumnHalo> mpi_halo;
     CpuMechanicalSnapshot snapshot_slot;
@@ -1248,6 +1347,53 @@ bool cpu_hpc_set_dm_dt(
     const double *dm_dt_mech_aos,
     uint64_t len,
     std::string &err_out);
+
+/* Track B1: Coupled Piezoelectricity & IDT Electrodes (piezo_cpu.cpp) */
+bool cpu_hpc_set_piezo(
+    CpuHpcWorkspace &ws,
+    const fullmag_fdm_piezo_desc_v1 &desc,
+    std::string &err_out);
+
+bool cpu_hpc_get_piezo_scalars(
+    const CpuHpcWorkspace &ws,
+    fullmag_fdm_piezo_scalars_v1 &out_scalars);
+
+bool cpu_hpc_piezo_solve_for_strain(
+    CpuHpcWorkspace &ws,
+    const double *cell_eps_voigt,
+    double time_s,
+    bool homogeneous,
+    std::string &err_out);
+
+void cpu_hpc_piezo_eval_given_phi(
+    CpuHpcWorkspace &ws,
+    const double *cell_eps_voigt,
+    const double *phi_dofs_in,
+    double time_s,
+    bool homogeneous,
+    double *out_sigma_piezo,
+    double *out_gauss_residual_vec);
+
+bool cpu_hpc_piezo_has_nonzero_shear(const CpuHpcWorkspace &ws);
+void cpu_hpc_piezo_merge_drive_stress(CpuHpcWorkspace &ws);
+
+bool cpu_hpc_apply_stiffness_matvec_with_extra_stress(
+    CpuHpcWorkspace &ws,
+    const std::vector<double> &x_dof,
+    const double *extra_cell_stress_6,
+    std::vector<double> &y_dof,
+    const double *m_mech = nullptr,
+    double linear_viscous_ratio = 0.0,
+    bool use_c_red = false,
+    bool skip_internal_piezo = false);
+
+bool cpu_hpc_assemble_quasistatic_rhs_with_piezo_mode(
+    CpuHpcWorkspace &ws,
+    const double *m_mech,
+    double time_s,
+    std::vector<double> &rhs_dof,
+    bool use_c_red,
+    bool freeze_zero_phi);
 
 void cpu_hpc_build_rbm_nullspace(CpuHpcWorkspace &ws);
 void cpu_hpc_rbm_project(const CpuHpcWorkspace &ws, std::vector<double> &vec);

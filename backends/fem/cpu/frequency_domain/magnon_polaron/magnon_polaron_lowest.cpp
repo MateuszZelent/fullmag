@@ -43,7 +43,7 @@ RigidDisplacements lowest_rigid_displacements(const CoupledMagnonPolaronPencil &
     std::vector<std::vector<double>> echelon;
     auto add = [&](std::vector<double> x) {
         if (x.empty() || !in_kernel(p.K_uu_s, x) || !in_kernel(p.A_qu_s, x) ||
-            (p.n_p > 0 && !in_kernel(p.B_pu_s, x))) return;
+            !in_kernel(p.A_phiu_s, x) || (p.n_p > 0 && !in_kernel(p.B_pu_s, x))) return;
         auto y = x;
         for (size_t j = 0; j < echelon.size(); ++j) {
             const double scale = y[basis.pins[j]];
@@ -79,7 +79,7 @@ RigidDisplacements lowest_rigid_displacements(const CoupledMagnonPolaronPencil &
     // small reference pencils. Never construct a dense null basis on a large mesh.
     if (p.n_u <= 768) {
         std::vector<bool> nonzero(p.n_u);
-        for (const auto *a : {&p.K_uu_s, &p.A_qu_s, &p.B_pu_s}) {
+        for (const auto *a : {&p.K_uu_s, &p.A_qu_s, &p.A_phiu_s, &p.B_pu_s}) {
             if (a->empty()) continue;
             for (size_t j = 0; j < a->values.size(); ++j)
                 if (a->values[j] != Complex{}) nonzero[a->col_indices[j]] = true;

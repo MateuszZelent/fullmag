@@ -32,6 +32,8 @@
 
 namespace fullmag::fem {
 
+class FemPiezoOperators;
+
 struct SpatialMagneticFieldViews {
     double uniform_parent_ms = 0.0;
     const double *ms_node = nullptr;
@@ -75,6 +77,10 @@ struct MechanicalFieldSnapshotBuffers {
     std::vector<double> gl_strain_6;     // 6 * n_mech_vertices [E_xx,E_yy,E_zz,E_yz,E_xz,E_xy] (field_kind 12)
     std::vector<double> pk2_stress_6;    // 6 * n_mech_vertices [S_xx,S_yy,S_zz,S_yz,S_xz,S_xy] [Pa] (field_kind 13)
     std::vector<double> pk1_stress_9;    // 9 * n_mech_vertices row-major P_{iJ} [Pa] (field_kind 14)
+    // Track B1 piezoelectric snapshot fields (append-only field_kind 15/16/17):
+    std::vector<double> phi_e;           // n_mech_vertices [V] (field_kind 15)
+    std::vector<double> e_field_3;       // 3 * n_mech_vertices [V/m] (field_kind 16)
+    std::vector<double> d_field_3;       // 3 * n_mech_vertices [C/m^2] (field_kind 17)
 
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
@@ -256,7 +262,9 @@ public:
         MechanicalFieldSnapshotBuffers &out_fields,
         std::string &error,
         const mfem::Vector *p_mech = nullptr,
-        const double *dm_dt_parent_soa = nullptr) const;
+        const double *dm_dt_parent_soa = nullptr,
+        const FemPiezoOperators *piezo_ops = nullptr,
+        const mfem::Vector *phi_cond = nullptr) const;
 
     /// Production MITC6/ANS + EAS-1 element stiffness computation for a single Prism6 element
     /// (also directly callable by verification probes for exact rank=12 and torsion=1/36 checks).

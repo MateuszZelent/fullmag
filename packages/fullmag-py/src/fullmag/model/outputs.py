@@ -15,6 +15,7 @@ from fullmag._validation import (
 _SUPPORTED_RESPONSE_OBSERVABLES = {
     "m_complex",
     "u_complex",
+    "phi_e_complex",
     "strain_complex",
     "stress_complex",
     "susceptibility_tensor",
@@ -50,13 +51,18 @@ _KNOWN_SCALARS = {
     "e_dmi",
     "e_rotated_dmi",
     "e_total",
-    # Magnetoelastic / mechanical scalars
+    # Magnetoelastic / mechanical / piezoelectric scalars
     "E_el",
     "E_mel",
     "E_kin_el",
+    "E_elec",
+    "H_piezo",
     "e_el",
     "e_mel",
     "e_kin_el",
+    "e_elec",
+    "h_piezo",
+    "gauss_residual_norm",
     # MTJ / spin-diode / vortex canonical observables (docs/physics/1040)
     "mtj_resistance",
     "mtj_conductance",
@@ -155,9 +161,10 @@ _KNOWN_FIELDS = {
     # Second wave (QB-17)
     "dm_dt", "torque_stt", "torque_sot",
     "eden_ex", "eden_demag", "eden_ext", "eden_drive", "eden_ani", "eden_dmi", "eden_total",
-    # Magnetoelastic / phonon fields
+    # Magnetoelastic / phonon / piezoelectric fields
     "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el",
     "omega_rot", "sigma_rot", "pressure", "omega_lat_dot", "sigma_edh",
+    "phi_e", "e_field", "d_field",
 }
 _COMPONENTS = {"x", "y", "z"}
 
@@ -402,6 +409,8 @@ _KNOWN_QUANTITY_IDS = {
     # Second wave (QB-17)
     "eden_ex", "eden_demag", "eden_ext", "eden_ani", "eden_dmi", "eden_total",
     "dm_dt", "torque_stt", "torque_sot",
+    # Piezoelectric fields
+    "phi_e", "e_field", "d_field",
 }
 
 

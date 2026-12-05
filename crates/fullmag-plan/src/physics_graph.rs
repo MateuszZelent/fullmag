@@ -75,6 +75,7 @@ fn known_physics_graph_module_kind(kind: &str) -> bool {
             | "regional_field_drive"
             | "external_field"
             | "elasticity"
+            | "piezoelectric"
             | "magnetoelastic"
             | "acoustic_drive"
             | "mechanical_interface"

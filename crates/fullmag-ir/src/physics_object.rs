@@ -4,9 +4,10 @@ use crate::{
     CouplingIR, CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
     EquilibriumMechanicalStateIR, ExcitationAnalysisIR, FdmPeriodicityIR, GeometryAssetsIR,
     GeometryIR, InitialMagnetizationIR, MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
-    MaterialIR, MaterialParameterAssignmentIR, MechanicalBoundaryConditionIR,
-    MechanicalInterfaceIR, MechanicalLoadIR,
-    MeshSemanticsIR, ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, ObjectRegionIR,
+    ElectricBoundaryConditionIR, MaterialIR, MaterialParameterAssignmentIR,
+    MechanicalBoundaryConditionIR, MechanicalInterfaceIR, MechanicalLoadIR, MeshSemanticsIR,
+    ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, ObjectPiezoelectricModuleIR,
+    ObjectRegionIR,
     PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR, RegionRefIR, RegionalFieldDriveIR,
     SolvedAntennaDriveIR, SpinTorqueModuleIR, SpinTransportModuleIR, StudyIRV04, SurfaceRefIR,
     ValidationProfileIR,
@@ -289,6 +290,10 @@ pub struct ProblemIRV04 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acoustic_drives: Vec<AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
@@ -392,6 +397,10 @@ struct ProblemIRV04Wire {
     #[serde(default)]
     magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
     #[serde(default)]
+    piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+    #[serde(default)]
+    electric_bcs: Vec<ElectricBoundaryConditionIR>,
+    #[serde(default)]
     acoustic_drives: Vec<AcousticDriveIR>,
     #[serde(default)]
     equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
@@ -457,6 +466,8 @@ impl From<ProblemIRV04Wire> for ProblemIRV04 {
             mechanical_loads: wire.mechanical_loads,
             elasticity_modules: wire.elasticity_modules,
             magnetoelastic_modules: wire.magnetoelastic_modules,
+            piezoelectric_modules: wire.piezoelectric_modules,
+            electric_bcs: wire.electric_bcs,
             acoustic_drives: wire.acoustic_drives,
             equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
@@ -1394,6 +1405,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
     for key in [
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
         "acoustic_drives",
     ] {
         if let Some(entries_value) = root.get_mut(key) {
@@ -1460,6 +1472,39 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                                 *face_val = Value::String(format!("{canonical}:{face_suffix}"));
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ebcs_value) = root.get_mut("electric_bcs") {
+        let ebcs = ebcs_value
+            .as_array_mut()
+            .ok_or_else(|| "/electric_bcs: expected an array".to_string())?;
+        for (index, bc_value) in ebcs.iter_mut().enumerate() {
+            let bc = bc_value
+                .as_object_mut()
+                .ok_or_else(|| format!("/electric_bcs/{index}: expected an object"))?;
+            if let Some(owner) = bc
+                .get("object_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                let canonical = alias_table
+                    .resolve(&owner, &format!("/electric_bcs/{index}/object_id"))?;
+                bc.insert("object_id".to_string(), Value::String(canonical.to_string()));
+            }
+            if let Some(surface) = bc.get("surface").and_then(Value::as_str).map(str::to_string) {
+                if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                    if !owner_prefix.trim().is_empty() && !face_suffix.trim().is_empty() {
+                        let canonical = alias_table.resolve(
+                            owner_prefix,
+                            &format!("/electric_bcs/{index}/surface"),
+                        )?;
+                        bc.insert(
+                            "surface".to_string(),
+                            Value::String(format!("{canonical}:{face_suffix}")),
+                        );
                     }
                 }
             }

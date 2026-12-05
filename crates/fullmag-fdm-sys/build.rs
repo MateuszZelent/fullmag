@@ -263,7 +263,7 @@ fn generate_execution_receipt_value_assertions() {
         operator_location_count, 5,
         "operator location value count drift"
     );
-    assert_eq!(operator_mask_count, 23, "operator mask value count drift");
+    assert_eq!(operator_mask_count, 24, "operator mask value count drift");
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(
         out_dir.join("execution_receipt_v1_value_assertions.rs"),
@@ -572,6 +572,106 @@ fn generate_elastodynamics_abi_v1_assertions() {
                 ("out_eigenvectors_re_im", 24),
             ],
         ),
+        (
+            "fullmag_fdm_piezo_material_v1",
+            208,
+            8,
+            &[
+                ("piezo_active", 0),
+                ("reserved0", 4),
+                ("e_voigt_lab_c_m2", 8),
+                ("epsilon_s_lab_upper", 152),
+                ("free_charge_density_c_m3", 200),
+            ],
+        ),
+        (
+            "fullmag_fdm_electric_bc_desc_v1",
+            192,
+            8,
+            &[
+                ("kind", 0),
+                ("face_mask", 4),
+                ("material_id", 8),
+                ("electrode_index", 12),
+                ("finger_pairs", 16),
+                ("bipolar", 20),
+                ("env_kind", 24),
+                ("env_table_offset", 28),
+                ("env_table_count", 32),
+                ("env_interp_extrap", 36),
+                ("voltage_v", 40),
+                ("voltage_phasor_re_im", 48),
+                ("total_charge_c", 64),
+                ("center_m", 72),
+                ("direction_unit", 96),
+                ("pitch_m", 120),
+                ("metallization_ratio", 128),
+                ("aperture_m", 136),
+                ("frequency_hz", 144),
+                ("phase_rad", 152),
+                ("env_params", 160),
+            ],
+        ),
+        (
+            "fullmag_fdm_piezo_desc_v1",
+            80,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("material_count", 8),
+                ("electric_bc_count", 12),
+                ("floating_electrode_count", 16),
+                ("gauss_solver_policy", 20),
+                ("gauss_rel_tol", 24),
+                ("gauss_abs_tol", 32),
+                ("materials", 40),
+                ("electric_bcs", 48),
+                ("env_times_s", 56),
+                ("env_values", 64),
+                ("env_table_len", 72),
+            ],
+        ),
+        (
+            "fullmag_fdm_piezo_scalars_v1",
+            48,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("piezo_active", 8),
+                ("reserved0", 12),
+                ("e_elec_j", 16),
+                ("h_piezo_j", 24),
+                ("gauss_residual_norm", 32),
+                ("max_abs_phi_e_v", 40),
+            ],
+        ),
+        (
+            "fullmag_fdm_floquet_1d_piezo_layer_v1",
+            200,
+            8,
+            &[
+                ("piezo_active", 0),
+                ("reserved0", 4),
+                ("e_voigt_lab_c_m2", 8),
+                ("epsilon_s_lab_upper", 152),
+            ],
+        ),
+        (
+            "fullmag_fdm_floquet_1d_piezo_desc_v1",
+            32,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("layer_count", 8),
+                ("electric_bc_z_minus", 12),
+                ("electric_bc_z_plus", 16),
+                ("reserved0", 20),
+                ("layers", 24),
+            ],
+        ),
     ];
 
     let mut generated = String::from(
@@ -579,10 +679,13 @@ fn generate_elastodynamics_abi_v1_assertions() {
          \x20   assert!(FULLMAG_FDM_ERR_UNSUPPORTED == -9);\n\
          \x20   assert!(FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 == 1);\n\
          \x20   assert!(FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 == (1_u64 << 3));\n\
+         \x20   assert!(FULLMAG_FDM_PIEZOELECTRIC_ABI_V1 == 1);\n\
+         \x20   assert!(FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 == (1_u64 << 4));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET == (1_u64 << 19));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z == (1_u64 << 20));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE == (1_u64 << 21));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE == (1_u64 << 22));\n\
+         \x20   assert!(FULLMAG_FDM_OPERATOR_PIEZO_GAUSS_SOLVE == (1_u64 << 23));\n\
          \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_mode>() == 4);\n\
          \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_layout>() == 4);\n\
          \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_linear_solver>() == 4);\n\

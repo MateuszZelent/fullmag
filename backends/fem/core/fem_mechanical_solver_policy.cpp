@@ -50,7 +50,8 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     uint64_t mechanical_dof_count,
     FemMechanicalSolverPolicy &out_policy,
     std::string &error,
-    bool use_taylor_hood_p2_p1)
+    bool use_taylor_hood_p2_p1,
+    bool has_piezoelectricity)
 {
     error.clear();
     out_policy = {};
@@ -156,10 +157,12 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     if (requested_linear_solver == kFemMechSolverHypreBoomerAmg) {
-        if (use_taylor_hood_p2_p1) {
-            error =
-                "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
-                "SPD-only and cannot solve mixed Taylor-Hood saddle-point systems";
+        if (use_taylor_hood_p2_p1 || has_piezoelectricity) {
+            error = use_taylor_hood_p2_p1
+                ? "taylor_hood_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                  "SPD-only and cannot solve mixed Taylor-Hood saddle-point systems"
+                : "piezo_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                  "SPD-only and cannot solve coupled piezoelectric saddle-point systems";
             return false;
         }
         if (mpi_world_size > 1) {
@@ -205,14 +208,14 @@ bool resolve_fem_mechanical_cpu_solver_policy(
 #endif
         }
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
-        if (use_taylor_hood_p2_p1 || mechanical_dof_count <= 150000u || explicit_ooc_env) {
+        if (use_taylor_hood_p2_p1 || has_piezoelectricity || mechanical_dof_count <= 150000u || explicit_ooc_env) {
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
             out_policy.use_amg_elasticity_options = false;
             out_policy.label = mkl_label();
             return true;
         }
 #endif
-        if (use_taylor_hood_p2_p1) {
+        if (use_taylor_hood_p2_p1 || has_piezoelectricity) {
 #if defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::MpiMumpsDirect;
             out_policy.use_amg_elasticity_options = false;
@@ -226,9 +229,11 @@ bool resolve_fem_mechanical_cpu_solver_policy(
                 out_policy.label = "cpu_sparse_direct_ldlt_baseline";
                 return true;
             }
-            error =
-                "taylor_hood_requires_symmetric_indefinite_direct_solver: neither MKL PARDISO "
-                "nor MUMPS is available for large Taylor-Hood mixed solve";
+            error = use_taylor_hood_p2_p1
+                ? "taylor_hood_requires_symmetric_indefinite_direct_solver: neither MKL PARDISO "
+                  "nor MUMPS is available for large Taylor-Hood mixed solve"
+                : "piezo_requires_symmetric_indefinite_direct_solver: neither MKL PARDISO "
+                  "nor MUMPS is available for large coupled piezoelectric saddle-point solve";
             return false;
 #endif
         }

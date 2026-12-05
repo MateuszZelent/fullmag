@@ -19,6 +19,7 @@
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
 #include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
 #include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 
 #include <memory>
 #include <string>
@@ -93,12 +94,16 @@ struct NonlinearMechanicsConfig {
 struct QuasistaticSolveDiagnostics {
     double relative_residual = 0.0;
     double pressure_residual_rel = 0.0;
+    double gauss_residual_norm = 0.0;
     double max_fredholm_defect = 0.0;
     double max_rbm_orthogonality = 0.0;
     int linear_iterations = 0;
     int total_rbm_nullspace_dim = 0;
     double e_el_j = 0.0;
     double e_mel_j = 0.0;
+    double e_elec_j = 0.0;
+    double h_piezo_j = 0.0;
+    double max_abs_phi_e_v = 0.0;
     bool converged = false;
     std::string resolved_linear_solver;
     // v2.2 finite-strain & Schoenberg telemetry:
@@ -156,7 +161,8 @@ public:
         FemElasticOperators &ops,
         const MechanicalConstraintSet &constraints,
         const FemMechanicalSolverPolicy &policy,
-        std::string &error);
+        std::string &error,
+        const FemPiezoOperators *piezo_ops = nullptr);
 
     /// Solve static equilibrium (K + K_rot(m)) U = f_mel(m) + f_ext
     /// with strict per-component Fredholm check, 3-2-1 Q_s pin (d=6) / exact M-orthogonal
@@ -169,7 +175,9 @@ public:
         mfem::Vector &out_f_total,
         QuasistaticSolveDiagnostics &out_diag,
         std::string &error,
-        mfem::Vector *out_p_mech = nullptr);
+        mfem::Vector *out_p_mech = nullptr,
+        double eval_time_s = 0.0,
+        mfem::Vector *out_phi_cond = nullptr);
 
     /// Solve static equilibrium for a given total nodal load vector f_total (without reassembling f_mel).
     bool solve_for_load(
@@ -178,7 +186,9 @@ public:
         mfem::Vector &out_u_mech,
         QuasistaticSolveDiagnostics &out_diag,
         std::string &error,
-        mfem::Vector *out_p_mech = nullptr);
+        mfem::Vector *out_p_mech = nullptr,
+        double eval_time_s = 0.0,
+        mfem::Vector *out_phi_cond = nullptr);
 
     /// Exact cancellation-free primal-dual energy increment Delta E_mech*(m1, m0) for PGBB / NCG
     /// (04-implementacja-numeryczna-fem-cudss-mkl-mpi.md §1.5):
@@ -198,7 +208,9 @@ public:
         const mfem::Vector *k_rot0_u0_opt = nullptr,
         const mfem::Vector *k_rot1_u1_opt = nullptr,
         const mfem::Vector *p0_opt = nullptr,
-        const mfem::Vector *p1_opt = nullptr) const;
+        const mfem::Vector *p1_opt = nullptr,
+        const mfem::Vector *phi0_opt = nullptr,
+        const mfem::Vector *phi1_opt = nullptr) const;
 
     /// Project U_mech orthogonal to every component's M_s-orthonormal RBM basis (2-pass MGS)
     /// and return max_s ||R_{M,s}^T M_s U_s||_2 / (||U_s||_{M_s} + eps_min).
@@ -209,6 +221,7 @@ public:
     const mfem::Vector &last_pressure() const noexcept { return last_p_mech_; }
     void set_nonlinear_config(const NonlinearMechanicsConfig &cfg) noexcept { nonlinear_cfg_ = cfg; }
     const NonlinearMechanicsConfig &nonlinear_config() const noexcept { return nonlinear_cfg_; }
+    const mfem::Vector &last_phi() const noexcept { return last_phi_cond_; }
 
 private:
     bool solve_for_load_green_lagrange(
@@ -231,8 +244,21 @@ private:
         QuasistaticSolveDiagnostics &out_diag,
         std::string &error);
 
+    bool solve_for_load_piezo(
+        const mfem::Vector &f_total,
+        const mfem::SparseMatrix *k_rot_opt,
+        const mfem::SparseMatrix *k_stat,
+        const NodalRotationConstraintPlan &roller_plan,
+        const std::vector<uint8_t> &ess_mask,
+        double eval_time_s,
+        mfem::Vector &out_u_mech,
+        mfem::Vector &out_phi_cond,
+        QuasistaticSolveDiagnostics &out_diag,
+        std::string &error);
+
     MechanicalSubMeshSpace *mesh_space_ = nullptr;
     FemElasticOperators *ops_ = nullptr;
+    const FemPiezoOperators *piezo_ops_ = nullptr;
     MechanicalConstraintSet constraints_{};
     FemMechanicalSolverPolicy policy_{};
     bool rbms_initialized_ = false;
@@ -243,12 +269,15 @@ private:
     std::unique_ptr<MpiMumpsElasticSolver> mumps_solver_;
     bool mumps_factor_valid_ = false;
     std::unique_ptr<mfem::SparseMatrix> cached_a_elim_;
+    std::unique_ptr<mfem::SparseMatrix> cached_k_phi_u_rot_;
     NodalRotationConstraintPlan cached_solve_plan_{};
     mfem::Vector cached_au_ess_;
     mfem::Vector cached_bu_ess_;
     double cached_diag_scale_ = 1.0;
     double cached_alpha_p_ = 1.0;
+    double cached_s_phi_ = 1.0;
     mfem::Vector last_p_mech_;
+    mfem::Vector last_phi_cond_;
     std::string resolved_solver_label_;
     NonlinearMechanicsConfig nonlinear_cfg_{};
 };

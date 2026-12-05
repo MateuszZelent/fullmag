@@ -1606,6 +1606,8 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     for collection in (
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
@@ -2192,6 +2194,8 @@ def build_builder_from_scene_document(
         "antenna_spectrum_requests",
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
@@ -2631,6 +2635,8 @@ def builder_overrides_from_scene_document(
     _copy_present_collection(builder, overrides, "antenna_spectrum_requests")
     _copy_present_collection(builder, overrides, "elasticity_modules")
     _copy_present_collection(builder, overrides, "magnetoelastic_modules")
+    _copy_present_collection(builder, overrides, "piezoelectric_modules")
+    _copy_present_collection(builder, overrides, "electric_bcs")
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
     _copy_present_collection(builder, overrides, "mechanical_interfaces")

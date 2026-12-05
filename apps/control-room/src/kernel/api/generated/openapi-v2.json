@@ -25845,6 +25845,9 @@
           "pressure",
           "omega_lat_dot",
           "sigma_edh",
+          "phi_e",
+          "e_field",
+          "d_field",
           "mode_hybridization_index",
           "mtj_resistance",
           "mtj_conductance",
@@ -43475,6 +43478,16 @@
             },
             "type": "array"
           },
+          "electric_bcs": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
           "field_drives": {
             "$ref": "#/components/schemas/FieldDriveListStateResource"
           },
@@ -43545,6 +43558,16 @@
               "object",
               "null"
             ]
+          },
+          "piezoelectric_modules": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
           },
           "revision": {
             "format": "int64",

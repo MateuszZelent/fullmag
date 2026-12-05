@@ -83,6 +83,8 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         antenna_spectrum_requests: builder.antenna_spectrum_requests.clone(),
         elasticity_modules: builder.elasticity_modules.clone(),
         magnetoelastic_modules: builder.magnetoelastic_modules.clone(),
+        piezoelectric_modules: builder.piezoelectric_modules.clone(),
+        electric_bcs: builder.electric_bcs.clone(),
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
         mechanical_interfaces: Vec::new(),
@@ -321,6 +323,8 @@ pub fn scene_document_to_script_builder(
         antenna_spectrum_requests: normalized_scene.antenna_spectrum_requests.clone(),
         elasticity_modules: normalized_scene.elasticity_modules.clone(),
         magnetoelastic_modules: normalized_scene.magnetoelastic_modules.clone(),
+        piezoelectric_modules: normalized_scene.piezoelectric_modules.clone(),
+        electric_bcs: normalized_scene.electric_bcs.clone(),
         excitation_analysis: normalized_scene.current_modules.excitation_analysis.clone(),
     })
 }
@@ -3778,6 +3782,8 @@ mod tests {
             antenna_spectrum_requests: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             excitation_analysis: Some(crate::ScriptBuilderExcitationAnalysisState {
                 source: "cpw_1".to_string(),
                 method: "dispersion".to_string(),

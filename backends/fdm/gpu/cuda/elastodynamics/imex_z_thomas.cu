@@ -599,7 +599,15 @@ bool elasto_imex_z_init(Context &ctx) {
                     const uint16_t mid = ws->h_material_id_mask[c];
                     if (mid == 0u) continue;
                     const auto &m = ws->h_materials[mid];
-                    const double wk = ws->vc * inv_dz2 * m.alpha_z * m.c_voigt[2][2];
+                    double c33_eff = m.c_voigt[2][2];
+                    if (ws->piezo.active && mid < ws->piezo.h_materials.size() &&
+                        ws->piezo.h_materials[mid].active != 0u) {
+                        const auto &pm = ws->piezo.h_materials[mid];
+                        const double e33 = pm.e_voigt[2 * 6 + 2];
+                        const double eps33 = pm.eps_s[2][2];
+                        if (eps33 > 1.0e-30) c33_eff += (e33 * e33) / eps33;
+                    }
+                    const double wk = ws->vc * inv_dz2 * m.alpha_z * c33_eff;
                     const double wc = ws->vc * inv_dz2 * m.alpha_kv_z * m.eta_voigt[2][2];
                     const uint32_t z0 = iz;
                     const uint32_t z1 = per_z ? ((iz + 1u) % nz) : (iz + 1u);

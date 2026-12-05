@@ -1460,6 +1460,13 @@ pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<
         &object_ids,
         &mut errors,
     );
+    validate_v2_piezoelectric_components(
+        &problem.elasticity_modules,
+        &problem.piezoelectric_modules,
+        &problem.electric_bcs,
+        &object_ids,
+        &mut errors,
+    );
     let has_v04_mechanics_model = problem
         .energy_terms
         .iter()
@@ -4611,6 +4618,93 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                 .to_string(),
         );
     }
+    let canonical_piezo: Vec<crate::ObjectPiezoelectricModuleIR> = problem
+        .piezoelectric_modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut cloned = module.clone();
+            match alias_table.resolve(
+                &module.object_id,
+                &format!("piezoelectric_modules[{index}].object_id"),
+            ) {
+                Ok(canonical) => cloned.object_id = canonical.to_string(),
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    cloned.object_id = String::new();
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_electric_bcs: Vec<crate::ElectricBoundaryConditionIR> = problem
+        .electric_bcs
+        .iter()
+        .enumerate()
+        .map(|(index, bc)| {
+            let mut cloned = bc.clone();
+            let resolve_surface = |surface: &mut String, pointer: String, errors: &mut Vec<String>| {
+                if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                    let owner_t = owner_prefix.trim();
+                    let face_t = face_suffix.trim();
+                    if !owner_t.is_empty() && !face_t.is_empty() {
+                        match alias_table.resolve(owner_t, &pointer) {
+                            Ok(canonical) => {
+                                *surface = format!("{canonical}:{face_t}");
+                            }
+                            Err(err) if err.contains("ambiguous legacy object alias") => {
+                                errors.push(err);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            };
+            match &mut cloned {
+                crate::ElectricBoundaryConditionIR::DirichletPotential { surface, .. }
+                | crate::ElectricBoundaryConditionIR::Grounded { surface }
+                | crate::ElectricBoundaryConditionIR::OpenCircuit { surface }
+                | crate::ElectricBoundaryConditionIR::FloatingElectrode { surface, .. } => {
+                    resolve_surface(surface, format!("electric_bcs[{index}].surface"), errors);
+                }
+                crate::ElectricBoundaryConditionIR::IdtVoltageDrive {
+                    object_id,
+                    surface,
+                    ..
+                } => {
+                    match alias_table.resolve(
+                        object_id,
+                        &format!("electric_bcs[{index}].object_id"),
+                    ) {
+                        Ok(canonical) => *object_id = canonical.to_string(),
+                        Err(err) if err.contains("ambiguous legacy object alias") => {
+                            errors.push(err);
+                            object_id.clear();
+                        }
+                        Err(_) => {}
+                    }
+                    resolve_surface(surface, format!("electric_bcs[{index}].surface"), errors);
+                }
+            }
+            cloned
+        })
+        .collect();
+    validate_v2_piezoelectric_components(
+        &canonical_elasticity,
+        &canonical_piezo,
+        &canonical_electric_bcs,
+        &known_v03_owners,
+        errors,
+    );
+    if !canonical_piezo.is_empty()
+        && problem.backend_policy.execution_precision != crate::ExecutionPrecision::Double
+    {
+        errors.push(
+            "piezoelectric_requires_fp64_double: coupled piezoelectricity requires execution_precision='double' (FP64) across all FDM/FEM CPU/GPU lanes; single-precision (FP32) is rejected fail-closed"
+                .to_string(),
+        );
+    }
 
     let has_mechanics_model = has_magnetoelastic
         || !problem.elasticity_modules.is_empty()
@@ -5681,6 +5775,329 @@ pub fn validate_v22_mechanics_extensions<'a>(
                             ));
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn validate_permittivity_3x3_spd(label: &str, eps_upper: &[f64; 6], errors: &mut Vec<String>) {
+    if !eps_upper.iter().all(|v| v.is_finite()) {
+        errors.push(format!("{label} must contain 6 finite permittivity entries"));
+        return;
+    }
+    let e11 = eps_upper[0];
+    let e12 = eps_upper[1];
+    let e13 = eps_upper[2];
+    let e22 = eps_upper[3];
+    let e23 = eps_upper[4];
+    let e33 = eps_upper[5];
+    let m1 = e11;
+    let m2 = e11 * e22 - e12 * e12;
+    let m3 = e11 * (e22 * e33 - e23 * e23) - e12 * (e12 * e33 - e23 * e13)
+        + e13 * (e12 * e23 - e22 * e13);
+    if !(m1 > 0.0 && m2 > 0.0 && m3 > 0.0) {
+        errors.push(format!(
+            "invalid_piezoelectric_permittivity_not_spd: {label} clamped permittivity tensor epsilon^S must be symmetric strictly positive definite (Sylvester minors m1={m1:.3e}, m2={m2:.3e}, m3={m3:.3e})"
+        ));
+    }
+}
+
+pub fn validate_v2_piezoelectric_components<'a>(
+    elasticity_modules: &[crate::ObjectElasticityModuleIR],
+    piezoelectric_modules: &[crate::ObjectPiezoelectricModuleIR],
+    electric_bcs: &[crate::ElectricBoundaryConditionIR],
+    known_object_ids: &BTreeSet<&'a str>,
+    errors: &mut Vec<String>,
+) {
+    let elasticity_by_object: BTreeMap<&str, &crate::ObjectElasticityModuleIR> = elasticity_modules
+        .iter()
+        .map(|m| (m.object_id.as_str(), m))
+        .collect();
+
+    let mut piezo_ids = BTreeSet::new();
+    let mut piezo_objects = BTreeSet::new();
+    for (index, module) in piezoelectric_modules.iter().enumerate() {
+        let label = format!("piezoelectric_modules[{index}]");
+        if module.id.trim().is_empty() || !piezo_ids.insert(module.id.as_str()) {
+            errors.push(format!("{label}.id must be non-empty and unique"));
+        }
+        if module.object_id.trim().is_empty()
+            || !known_object_ids.contains(module.object_id.as_str())
+        {
+            errors.push(format!(
+                "{label} references missing object '{}'",
+                module.object_id
+            ));
+        } else {
+            if !elasticity_by_object.contains_key(module.object_id.as_str()) {
+                errors.push(format!(
+                    "piezoelectric_requires_object_elasticity: {label} targets object '{}' which has no elasticity module",
+                    module.object_id
+                ));
+            }
+            if !piezo_objects.insert(module.object_id.as_str()) {
+                errors.push(format!(
+                    "{label} duplicate piezoelectric module for object '{}'",
+                    module.object_id
+                ));
+            }
+        }
+        if !module
+            .e_voigt_c_per_m2
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+        {
+            errors.push(format!(
+                "{label}.e_voigt_c_per_m2 must contain 3x6 finite values [C/m^2]"
+            ));
+        }
+        validate_permittivity_3x3_spd(
+            &format!("{label}.epsilon_s_upper_f_per_m"),
+            &module.epsilon_s_upper_f_per_m,
+            errors,
+        );
+        if !module.free_charge_density_c_per_m3.is_finite() {
+            errors.push(format!(
+                "{label}.free_charge_density_c_per_m3 must be finite"
+            ));
+        }
+        if let Some(rot) = module.crystal_rotation_so3 {
+            validate_crystal_rotation_so3(
+                &format!("{label}.crystal_rotation_so3"),
+                rot,
+                errors,
+            );
+            if let Some(el_rot) = elasticity_by_object
+                .get(module.object_id.as_str())
+                .and_then(|el| el.crystal_rotation_so3)
+            {
+                let max_diff = (0..3)
+                    .flat_map(|r| (0..3).map(move |c| (rot[r][c] - el_rot[r][c]).abs()))
+                    .fold(0.0_f64, f64::max);
+                if max_diff > SO3_TOLERANCE {
+                    errors.push(format!(
+                        "conflicting_piezoelectric_crystal_rotation: {label}.crystal_rotation_so3 differs from object '{}' elasticity crystal_rotation_so3 (max diff {max_diff:.3e})",
+                        module.object_id
+                    ));
+                }
+            }
+        }
+    }
+
+    if !electric_bcs.is_empty() && piezoelectric_modules.is_empty() {
+        errors.push(
+            "electric_bc_requires_piezoelectric_module: electric_bcs require at least one ObjectPiezoelectricModuleIR"
+                .to_string(),
+        );
+        return;
+    }
+
+    const FACE_NAMES: [&str; 6] = ["x-", "x+", "y-", "y+", "z-", "z+"];
+    let mut electrode_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut idt_drive_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut scoped_dirichlet: BTreeMap<(Option<String>, usize), (f64, usize)> = BTreeMap::new();
+
+    let validate_elec_surface = |pointer: &str,
+                                 raw_surface: &str,
+                                 errors: &mut Vec<String>|
+     -> Option<(Option<String>, crate::MechanicalFaceSelector)> {
+        if raw_surface.trim().is_empty() {
+            errors.push(format!("{pointer} must not be empty"));
+            return None;
+        }
+        match crate::parse_mechanical_surface_spec(raw_surface) {
+            Err(err) => {
+                errors.push(format!("{pointer}: {err}"));
+                None
+            }
+            Ok((owner_opt, selector)) => {
+                if let Some(owner) = owner_opt {
+                    if !known_object_ids.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_electric_bc_owner: {pointer} references unknown object '{owner}'"
+                        ));
+                        return None;
+                    }
+                    if !piezo_objects.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_electric_bc_owner: {pointer} references object '{owner}' which has no piezoelectric module"
+                        ));
+                        return None;
+                    }
+                }
+                Some((owner_opt.map(str::to_string), selector))
+            }
+        }
+    };
+
+    for (index, bc) in electric_bcs.iter().enumerate() {
+        let label = format!("electric_bcs[{index}]");
+        match bc {
+            crate::ElectricBoundaryConditionIR::DirichletPotential {
+                surface,
+                voltage_v,
+                voltage_phasor_v,
+                envelope,
+            } => {
+                if !voltage_v.is_finite() {
+                    errors.push(format!("{label}.voltage_v must be finite"));
+                }
+                if let Some(phasor) = voltage_phasor_v {
+                    if !phasor[0].is_finite() || !phasor[1].is_finite() {
+                        errors.push(format!(
+                            "{label}.voltage_phasor_v must contain finite [re, im]"
+                        ));
+                    }
+                }
+                if let Some(env) = envelope {
+                    validate_time_envelope(&format!("{label}.envelope"), env, errors);
+                }
+                if let Some((owner_opt, selector)) =
+                    validate_elec_surface(&format!("{label}.surface"), surface, errors)
+                {
+                    if voltage_v.is_finite() && envelope.is_none() && voltage_phasor_v.is_none() {
+                        for f in 0..6 {
+                            if !selector.faces[f] {
+                                continue;
+                            }
+                            if let Some(&(prev_v, prev_idx)) =
+                                scoped_dirichlet.get(&(owner_opt.clone(), f))
+                            {
+                                let tol = 1e-12 * voltage_v.abs().max(prev_v.abs()) + 1e-24;
+                                if (voltage_v - prev_v).abs() > tol {
+                                    let scope = owner_opt.as_deref().map_or_else(
+                                        || FACE_NAMES[f].to_string(),
+                                        |o| format!("{o}:{}", FACE_NAMES[f]),
+                                    );
+                                    errors.push(format!(
+                                        "conflicting_electric_dirichlet_bc: electric_bcs[{prev_idx}] and electric_bcs[{index}] assign conflicting potentials ({prev_v:.6e} V vs {voltage_v:.6e} V) on surface '{scope}'"
+                                    ));
+                                }
+                            } else {
+                                scoped_dirichlet.insert((owner_opt.clone(), f), (*voltage_v, index));
+                            }
+                        }
+                    }
+                }
+            }
+            crate::ElectricBoundaryConditionIR::Grounded { surface } => {
+                if let Some((owner_opt, selector)) =
+                    validate_elec_surface(&format!("{label}.surface"), surface, errors)
+                {
+                    for f in 0..6 {
+                        if !selector.faces[f] {
+                            continue;
+                        }
+                        if let Some(&(prev_v, prev_idx)) =
+                            scoped_dirichlet.get(&(owner_opt.clone(), f))
+                        {
+                            let tol = 1e-12 * prev_v.abs() + 1e-24;
+                            if prev_v.abs() > tol {
+                                let scope = owner_opt.as_deref().map_or_else(
+                                    || FACE_NAMES[f].to_string(),
+                                    |o| format!("{o}:{}", FACE_NAMES[f]),
+                                );
+                                errors.push(format!(
+                                    "conflicting_electric_dirichlet_bc: electric_bcs[{prev_idx}] and electric_bcs[{index}] assign conflicting potentials ({prev_v:.6e} V vs 0.000000e0 V) on surface '{scope}'"
+                                ));
+                            }
+                        } else {
+                            scoped_dirichlet.insert((owner_opt.clone(), f), (0.0, index));
+                        }
+                    }
+                }
+            }
+            crate::ElectricBoundaryConditionIR::OpenCircuit { surface } => {
+                let _ = validate_elec_surface(&format!("{label}.surface"), surface, errors);
+            }
+            crate::ElectricBoundaryConditionIR::FloatingElectrode {
+                electrode_id,
+                surface,
+                total_charge_c,
+            } => {
+                if electrode_id.trim().is_empty() || !electrode_ids.insert(electrode_id.as_str()) {
+                    errors.push(format!(
+                        "{label}.electrode_id must be non-empty and unique"
+                    ));
+                }
+                if !total_charge_c.is_finite() {
+                    errors.push(format!("{label}.total_charge_c must be finite"));
+                }
+                let _ = validate_elec_surface(&format!("{label}.surface"), surface, errors);
+            }
+            crate::ElectricBoundaryConditionIR::IdtVoltageDrive {
+                drive_id,
+                object_id,
+                surface,
+                center_m,
+                direction,
+                pitch_m,
+                finger_pairs,
+                metallization_ratio,
+                aperture_m,
+                voltage_amplitude_v,
+                voltage_phasor_v,
+                frequency_hz,
+                phase_rad,
+                envelope,
+                ..
+            } => {
+                if drive_id.trim().is_empty() || !idt_drive_ids.insert(drive_id.as_str()) {
+                    errors.push(format!("{label}.drive_id must be non-empty and unique"));
+                }
+                if object_id.trim().is_empty() || !known_object_ids.contains(object_id.as_str()) {
+                    errors.push(format!(
+                        "{label} references missing object '{object_id}'"
+                    ));
+                } else if !piezo_objects.contains(object_id.as_str()) {
+                    errors.push(format!(
+                        "idt_voltage_drive_requires_piezoelectric_object: {label} targets object '{object_id}' which has no piezoelectric module"
+                    ));
+                }
+                let _ = validate_elec_surface(&format!("{label}.surface"), surface, errors);
+                if !vector3_is_finite(center_m) {
+                    errors.push(format!("{label}.center_m must contain finite values"));
+                }
+                if !vector3_is_finite(direction) || vector3_norm_sq(direction) <= 0.0 {
+                    errors.push(format!("{label}.direction must be finite and non-zero"));
+                }
+                if !pitch_m.is_finite() || *pitch_m <= 0.0 {
+                    errors.push(format!("{label}.pitch_m must be finite and > 0"));
+                }
+                if *finger_pairs < 1 {
+                    errors.push(format!("{label}.finger_pairs must be >= 1"));
+                }
+                if !metallization_ratio.is_finite()
+                    || *metallization_ratio <= 0.0
+                    || *metallization_ratio >= 1.0
+                {
+                    errors.push(format!(
+                        "{label}.metallization_ratio must be finite and in (0, 1)"
+                    ));
+                }
+                if !aperture_m.is_finite() || *aperture_m <= 0.0 {
+                    errors.push(format!("{label}.aperture_m must be finite and > 0"));
+                }
+                if !voltage_amplitude_v.is_finite() {
+                    errors.push(format!("{label}.voltage_amplitude_v must be finite"));
+                }
+                if let Some(phasor) = voltage_phasor_v {
+                    if !phasor[0].is_finite() || !phasor[1].is_finite() {
+                        errors.push(format!(
+                            "{label}.voltage_phasor_v must contain finite [re, im]"
+                        ));
+                    }
+                }
+                if !frequency_hz.is_finite() || *frequency_hz < 0.0 {
+                    errors.push(format!("{label}.frequency_hz must be finite and >= 0"));
+                }
+                if !phase_rad.is_finite() {
+                    errors.push(format!("{label}.phase_rad must be finite"));
+                }
+                if let Some(env) = envelope {
+                    validate_time_envelope(&format!("{label}.envelope"), env, errors);
                 }
             }
         }

@@ -1381,15 +1381,32 @@ fn solve_quasistatic_equilibrium_primal_src(
     if !rhs_norm.is_finite() {
         return Err(EngineError::new("non-finite quasistatic equilibrium load"));
     }
-    if rhs_norm == 0.0 {
+    let stress_force_scale = {
+        let ax = grid.cell_m[1] * grid.cell_m[2];
+        let ay = grid.cell_m[0] * grid.cell_m[2];
+        let az = grid.cell_m[0] * grid.cell_m[1];
+        let mut sum_sq = 0.0_f64;
+        for (c, &mid) in grid.material_id_mask.iter().enumerate() {
+            if mid != 0 {
+                let s = scratch.cell_sigma_norm[c];
+                sum_sq += (s[0] * ax).powi(2) + (s[1] * ay).powi(2) + (s[2] * az).powi(2);
+            }
+        }
+        sum_sq.sqrt()
+    };
+    if rhs_norm == 0.0 || (stress_force_scale > 0.0 && rhs_norm <= 1.0e-13 * stress_force_scale) {
         ux.copy_from_slice(&u_lift_x);
         uy.copy_from_slice(&u_lift_y);
         uz.copy_from_slice(&u_lift_z);
         return Ok(QuasistaticSolveReport {
             iterations: 0,
-            rel_residual: 0.0,
-            abs_residual: 0.0,
-            rhs_norm: 0.0,
+            rel_residual: if stress_force_scale > 0.0 {
+                rhs_norm / stress_force_scale
+            } else {
+                0.0
+            },
+            abs_residual: rhs_norm,
+            rhs_norm,
             rbm_nullspace_dim: rbm_modes.len(),
             pin_dofs,
         });
@@ -1540,7 +1557,8 @@ fn solve_quasistatic_equilibrium_primal_src(
     };
 
     let target_rtol = rtol.clamp(1.0e-15, 1.0e-3);
-    let max_pcg_iters = max_iters.max(grid.total_face_dofs() * 2).max(200);
+    let dof_mult = if grid.piezo.is_some() { 8 } else { 2 };
+    let max_pcg_iters = max_iters.max(grid.total_face_dofs() * dof_mult).max(200);
     let init_rel_res = norm3(&rx, &ry, &rz) / rhs_norm;
     let mut iters = 0usize;
 
@@ -1694,7 +1712,7 @@ fn solve_quasistatic_equilibrium_primal_src(
     }
 
     // 7. Reconstruct full displacement `u = u_lift + w` (projected onto ker(K)^perp) and verify TRUE residual!
-    let (true_abs, true_rel) = if let Some(verified) = verified_true {
+    let (mut true_abs, mut true_rel) = if let Some(verified) = verified_true {
         verified
     } else {
         project_out_rbm(&rbm_modes, &mut wx, &mut wy, &mut wz);
@@ -1741,6 +1759,193 @@ fn solve_quasistatic_equilibrium_primal_src(
         let true_rel = true_abs / rhs_norm;
         (true_abs, true_rel)
     };
+
+    // 7b. Right-preconditioned restarted GMRES(60) polish when PCG stalls on weakly
+    // non-symmetric boundary-ghost coupled operators (e.g., anisotropic trigonal piezoelectric
+    // traction-free faces with floating electrodes). Preserves exact target_rtol without relaxation.
+    if (!true_rel.is_finite() || true_rel > target_rtol) && true_abs.is_finite() {
+        const GMRES_M: usize = 60;
+        const GMRES_RESTARTS: usize = 6;
+        let nd_z = if is_ps2d { 0 } else { nfz };
+        let nd = nfx + nfy + nd_z;
+        let pack = |ax: &[f64], ay: &[f64], az: &[f64]| -> Vec<f64> {
+            let mut v = Vec::with_capacity(nd);
+            v.extend_from_slice(ax);
+            v.extend_from_slice(ay);
+            if !is_ps2d {
+                v.extend_from_slice(az);
+            }
+            v
+        };
+        let mut vx_tmp = vec![0.0_f64; nfx];
+        let mut vy_tmp = vec![0.0_f64; nfy];
+        let mut vz_tmp = vec![0.0_f64; nfz];
+
+        for _restart in 0..GMRES_RESTARTS {
+            project_out_rbm(&rbm_modes, &mut true_rx, &mut true_ry, &mut true_rz);
+            let beta0 = norm3(&true_rx, &true_ry, &true_rz);
+            if !beta0.is_finite() || beta0 == 0.0 || beta0 / rhs_norm <= target_rtol {
+                break;
+            }
+            let mut basis_v: Vec<Vec<f64>> = Vec::with_capacity(GMRES_M + 1);
+            let mut basis_z: Vec<Vec<f64>> = Vec::with_capacity(GMRES_M);
+            let mut v0 = pack(&true_rx, &true_ry, &true_rz);
+            let inv_b0 = 1.0 / beta0;
+            for x in &mut v0 {
+                *x *= inv_b0;
+            }
+            basis_v.push(v0);
+
+            let mut h = vec![vec![0.0_f64; GMRES_M]; GMRES_M + 1];
+            let mut cs = vec![0.0_f64; GMRES_M];
+            let mut sn = vec![0.0_f64; GMRES_M];
+            let mut g = vec![0.0_f64; GMRES_M + 1];
+            g[0] = beta0;
+
+            let mut k_used = 0usize;
+            for j in 0..GMRES_M {
+                iters += 1;
+                let vj = &basis_v[j];
+                vx_tmp.copy_from_slice(&vj[0..nfx]);
+                vy_tmp.copy_from_slice(&vj[nfx..nfx + nfy]);
+                if !is_ps2d {
+                    vz_tmp.copy_from_slice(&vj[nfx + nfy..nd]);
+                } else {
+                    vz_tmp.fill(0.0);
+                }
+                apply_precond(&vx_tmp, &vy_tmp, &vz_tmp, &mut zx, &mut zy, &mut zz);
+                basis_z.push(pack(&zx, &zy, &zz));
+
+                apply_linear_stiffness_viscous_action_src(
+                    grid,
+                    &zx,
+                    &zy,
+                    &zz,
+                    1.0,
+                    0.0,
+                    mag_src,
+                    scratch,
+                    &mut ghost_tmp,
+                    &mut kwx,
+                    &mut kwy,
+                    &mut kwz,
+                )?;
+                project_out_rbm(&rbm_modes, &mut kwx, &mut kwy, &mut kwz);
+                let mut w_vec = pack(&kwx, &kwy, &kwz);
+
+                // Two-pass Modified Gram-Schmidt for machine-precision Krylov orthogonality.
+                for _pass in 0..2 {
+                    for i in 0..=j {
+                        let vi = &basis_v[i];
+                        let mut dot = 0.0_f64;
+                        for t in 0..nd {
+                            dot += vi[t] * w_vec[t];
+                        }
+                        h[i][j] += dot;
+                        for t in 0..nd {
+                            w_vec[t] -= dot * vi[t];
+                        }
+                    }
+                }
+                let h_next = w_vec.iter().fold(0.0_f64, |acc, &val| acc.hypot(val));
+                h[j + 1][j] = h_next;
+
+                for i in 0..j {
+                    let temp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
+                    h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
+                    h[i][j] = temp;
+                }
+                let r_giv = h[j][j].hypot(h[j + 1][j]);
+                if r_giv > 0.0 {
+                    cs[j] = h[j][j] / r_giv;
+                    sn[j] = h[j + 1][j] / r_giv;
+                    h[j][j] = r_giv;
+                    h[j + 1][j] = 0.0;
+                    let g_next = -sn[j] * g[j];
+                    g[j] = cs[j] * g[j];
+                    g[j + 1] = g_next;
+                }
+                k_used = j + 1;
+                if g[j + 1].abs() / rhs_norm <= target_rtol * 0.25 || h_next <= 1.0e-30 * beta0 {
+                    break;
+                }
+                let inv_h = 1.0 / h_next;
+                for x in &mut w_vec {
+                    *x *= inv_h;
+                }
+                basis_v.push(w_vec);
+            }
+
+            // Upper-triangular back-substitution H[0..k_used, 0..k_used] * y = g[0..k_used].
+            let mut y = vec![0.0_f64; k_used];
+            for i in (0..k_used).rev() {
+                let mut sum = g[i];
+                for j in (i + 1)..k_used {
+                    sum -= h[i][j] * y[j];
+                }
+                y[i] = if h[i][i].abs() > 1.0e-300 { sum / h[i][i] } else { 0.0 };
+            }
+            for j in 0..k_used {
+                let yj = y[j];
+                let zj = &basis_z[j];
+                for i in 0..nfx {
+                    wx[i] += yj * zj[i];
+                }
+                for i in 0..nfy {
+                    wy[i] += yj * zj[nfx + i];
+                }
+                if !is_ps2d {
+                    for i in 0..nfz {
+                        wz[i] += yj * zj[nfx + nfy + i];
+                    }
+                }
+            }
+            project_out_rbm(&rbm_modes, &mut wx, &mut wy, &mut wz);
+            for i in 0..nfx {
+                ux[i] = u_lift_x[i] + wx[i];
+            }
+            for i in 0..nfy {
+                uy[i] = u_lift_y[i] + wy[i];
+            }
+            if !is_ps2d {
+                for i in 0..nfz {
+                    uz[i] = u_lift_z[i] + wz[i];
+                }
+            } else {
+                uz.fill(0.0);
+            }
+            evaluate_total_forces_ex(
+                grid,
+                ux,
+                uy,
+                uz,
+                &zero_vx,
+                &zero_vy,
+                &zero_vz,
+                mag_src,
+                drives,
+                &no_pml,
+                &no_thermal,
+                t_s,
+                0.0,
+                0,
+                false,
+                false,
+                ghost_eps,
+                bdf2_hist,
+                pml_state,
+                scratch,
+                &mut true_rx,
+                &mut true_ry,
+                &mut true_rz,
+            )?;
+            true_abs = norm3(&true_rx, &true_ry, &true_rz);
+            true_rel = true_abs / rhs_norm;
+            if true_rel.is_finite() && true_rel <= target_rtol {
+                break;
+            }
+        }
+    }
 
     if !true_rel.is_finite() || true_rel > target_rtol {
         return Err(EngineError::new(format!(
@@ -1840,6 +2045,7 @@ mod tests {
             include_barnett_gyromagnetic: false,
             kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
             constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+            piezoelectric: None,
         }
     }
 
@@ -1920,6 +2126,10 @@ mod tests {
             mechanical_interfaces: Vec::new(),
             kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
             nonlinear_solver: None,
+            has_piezoelectricity: false,
+            electric_bcs: Vec::new(),
+            floating_electrode_count: 0,
+            unpinned_piezo_component_count: 0,
         };
         let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true, true, false])
             .expect("bilayer engine should construct");

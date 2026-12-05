@@ -16,6 +16,8 @@ use fullmag_ir::{
 
 use crate::{EngineError, MU0};
 
+use super::piezo::{PiezoMaterialData, PiezoSystem};
+
 /// Voigt upper-triangle (21 entries) to full symmetric 6x6 matrix.
 /// Order: `[11, 22, 33, 23, 13, 12]` (0-based `[0..6]`).
 #[inline]
@@ -549,6 +551,7 @@ pub struct ElasticMaterialData {
     pub c_al_lab: [[f64; 6]; 6],
     pub thermal_bath_enabled: bool,
     pub plane_stress: Option<PlaneStressCondensation>,
+    pub piezoelectric: Option<PiezoMaterialData>,
 }
 
 impl ElasticMaterialData {
@@ -639,6 +642,11 @@ impl ElasticMaterialData {
             [0.0, 0.0, 1.0]
         };
 
+        let piezoelectric = match &row.piezoelectric {
+            Some(pz) => Some(PiezoMaterialData::from_plan(pz)?),
+            None => None,
+        };
+
         Ok(Self {
             material_id: row.material_id,
             object_id: row.object_id.clone(),
@@ -675,6 +683,7 @@ impl ElasticMaterialData {
             c_al_lab,
             thermal_bath_enabled: row.thermal_bath_enabled,
             plane_stress,
+            piezoelectric,
         })
     }
 
@@ -1775,6 +1784,8 @@ pub struct StaggeredVirieuxGrid {
     pub prescribed_stress_load: [f64; 6],
     /// Track B2 (v2.2) Schoenberg linear-slip interface & Green-Lagrange kinematics metadata.
     pub v22: super::v22_mechanics::V22GridExtension,
+    /// Optional coupled quasi-electrostatic piezoelectric system (Track B1 / Gate G12).
+    pub piezo: Option<PiezoSystem>,
 }
 
 impl StaggeredVirieuxGrid {
@@ -2684,8 +2695,10 @@ impl StaggeredVirieuxGrid {
             n_components,
             prescribed_stress_load,
             v22: super::v22_mechanics::V22GridExtension::default(),
+            piezo: None,
         };
         super::v22_mechanics::build_v22_extension(plan, &mut grid)?;
+        grid.piezo = PiezoSystem::build(plan, &grid)?;
         Ok(grid)
     }
 
@@ -3795,12 +3808,23 @@ impl StaggeredVirieuxGrid {
                     let Some(mat) = self.cell_material(c) else {
                         continue;
                     };
-                    let (c11, c22, c33) = if let Some(ps) = &mat.plane_stress {
+                    let (mut c11, mut c22, mut c33) = if let Some(ps) = &mat.plane_stress {
                         (ps.c_tilde_aa[0][0], ps.c_tilde_aa[1][1], 0.0)
                     } else {
                         let cm = mat.normal_stiffness_matrix(mode);
                         (cm[0][0], cm[1][1], cm[2][2])
                     };
+                    if let Some(pz) = &mat.piezoelectric {
+                        if pz.eps_s[0][0] > 0.0 {
+                            c11 += (pz.e_voigt[0][0] * pz.e_voigt[0][0]) / pz.eps_s[0][0];
+                        }
+                        if pz.eps_s[1][1] > 0.0 {
+                            c22 += (pz.e_voigt[1][1] * pz.e_voigt[1][1]) / pz.eps_s[1][1];
+                        }
+                        if !is_ps2d && pz.eps_s[2][2] > 0.0 {
+                            c33 += (pz.e_voigt[2][2] * pz.e_voigt[2][2]) / pz.eps_s[2][2];
+                        }
+                    }
                     let (fx0, fx1) = self.cell_normal_faces(0, ix, iy, iz);
                     dx[fx0] += self.vc * c11 * inv_dx2;
                     dx[fx1] += self.vc * c11 * inv_dx2;

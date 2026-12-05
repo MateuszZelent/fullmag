@@ -18,6 +18,7 @@
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
 #include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
 #include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 #include "cpu/mfem/mechanics/quasistatic_mechanics.hpp"
 #include "fullmag_fem.h"
 
@@ -39,9 +40,13 @@ struct ElastodynamicsStepDiagnostics {
     double dt_cfl_s = 0.0;
     double linear_rel_residual = 0.0;
     double pressure_residual_rel = 0.0;
+    double gauss_residual_norm = 0.0;
     int linear_iterations = 0;
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
+    double e_elec_j = 0.0;
+    double h_piezo_j = 0.0;
+    double max_abs_phi_e_v = 0.0;
     std::string resolved_linear_solver;
     // v2.2 finite-strain & Schoenberg telemetry:
     uint32_t newton_iterations = 0u;
@@ -56,6 +61,7 @@ struct ElastodynamicsStateBackup {
     mfem::Vector v;
     mfem::Vector a;
     mfem::Vector p;
+    mfem::Vector phi;
     mfem::Vector f_prev;
     bool initialized_accel = false;
     double current_time_s = 0.0;
@@ -75,7 +81,8 @@ public:
         const AcousticDriveAssembler *drives,
         AdeCfsPmlState *pml_state,
         QuadratureFdtLangevin *fdt_noise,
-        std::string &error);
+        std::string &error,
+        const FemPiezoOperators *piezo_ops = nullptr);
 
     /// Compute exact initial acceleration A^0 from M A^0 = f^0 - K U^0 - D V^0 (and C_pp P^0 = B U^0 for Taylor-Hood).
     bool initialize_acceleration(
@@ -148,10 +155,12 @@ public:
     const mfem::Vector &v() const { return v_; }
     const mfem::Vector &a() const { return a_; }
     const mfem::Vector &p() const { return p_; }
+    const mfem::Vector &phi() const { return phi_; }
     const mfem::Vector &f_prev() const { return f_prev_; }
     mfem::Vector &u_mut() { return u_; }
     mfem::Vector &v_mut() { return v_; }
     double max_pressure_residual_rel() const noexcept { return max_pressure_residual_rel_; }
+    double last_gauss_residual_norm() const noexcept { return last_gauss_residual_norm_; }
     uint32_t time_scheme() const noexcept { return time_scheme_; }
     double dt_cfl_s() const noexcept { return dt_cfl_s_; }
     double rho_inf() const noexcept { return rho_inf_; }
@@ -188,6 +197,7 @@ private:
 
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     FemElasticOperators *ops_ = nullptr;
+    const FemPiezoOperators *piezo_ops_ = nullptr;
     MechanicalConstraintSet constraints_{};
     NodalRotationConstraintPlan roller_plan_{};
     FemMechanicalSolverPolicy policy_{};
@@ -224,31 +234,50 @@ private:
         ElastodynamicsStepDiagnostics &out_diag,
         std::string &error);
 
+    bool advance_step_piezo(
+        double t_next_s,
+        double dt_s,
+        const double *m_next_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_next_opt,
+        const double *dm_dt_next_soa,
+        ElastodynamicsStepDiagnostics &out_diag,
+        std::string &error);
+
     mfem::Vector u_;
     mfem::Vector v_;
     mfem::Vector a_;
     mfem::Vector p_; // Taylor-Hood continuous P1 pressure DOFs (empty when !use_taylor_hood)
+    mfem::Vector phi_; // Condensed piezoelectric electric potential DOFs (empty when !piezo_ops_)
     mfem::Vector f_prev_;
     bool initialized_accel_ = false;
     double current_time_s_ = 0.0;
     double max_pressure_residual_rel_ = 0.0;
+    double last_gauss_residual_norm_ = 0.0;
     double rho_ref_kg_m3_ = 0.0;
 
     // Cached K_eff (already rotated into roller_plan_ frame when oblique rollers exist).
     double cached_keff_dt_ = -1.0;
     double cached_th_dt_ = -1.0;
     double cached_th_alpha_p_ = 1.0;
+    double cached_piezo_dt_ = -1.0;
+    double cached_piezo_s_phi_ = 1.0;
+    double cached_piezo_diag_scale_ = 1.0;
     uint32_t dt_refactor_count_ = 0u;
     uint32_t max_pcg_iters_ = 0u;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_elim_;
     std::unique_ptr<mfem::SparseMatrix> cached_th_saddle_;
+    std::unique_ptr<mfem::SparseMatrix> cached_piezo_saddle_;
+    std::unique_ptr<mfem::SparseMatrix> cached_piezo_kpu_rot_;
 
     // Persistent HPC direct/Frozen-Factor PCG solvers for Generalized-alpha.
     std::unique_ptr<CpuMklPardisoSolver> mkl_dyn_solver_;
     bool mkl_dyn_initialized_ = false;
     std::unique_ptr<CpuMklPardisoSolver> mkl_th_solver_;
     bool mkl_th_valid_ = false;
+    std::unique_ptr<CpuMklPardisoSolver> mkl_piezo_solver_;
+    bool mkl_piezo_valid_ = false;
     std::vector<uint8_t> mkl_ess_mask_;
     std::vector<int64_t> mkl_union_ia_;
     std::vector<int64_t> mkl_union_ja_;
@@ -256,6 +285,8 @@ private:
     bool mumps_dyn_valid_ = false;
     std::unique_ptr<MpiMumpsElasticSolver> mumps_th_solver_;
     bool mumps_th_valid_ = false;
+    std::unique_ptr<MpiMumpsElasticSolver> mumps_piezo_solver_;
+    bool mumps_piezo_valid_ = false;
     std::string resolved_solver_label_;
     NonlinearMechanicsConfig nonlinear_cfg_{};
 };

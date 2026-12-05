@@ -136,7 +136,10 @@ pub use waveguide_frame::{
     WAVEGUIDE_GEOMETRY_TOLERANCE,
 };
 use validation::*;
-pub use validation::{validate_v22_mechanics_extensions, validate_v2_mechanics_components};
+pub use validation::{
+    validate_v22_mechanics_extensions, validate_v2_mechanics_components,
+    validate_v2_piezoelectric_components,
+};
 
 pub const IR_VERSION: &str = "0.3.0";
 pub const CURRENT_IR_VERSION: &str = IR_VERSION;
@@ -562,6 +565,12 @@ pub struct ProblemIR {
     /// Ferromagnet magnetoelastic coupling modules (Ω_FM).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    /// Coupled piezoelectric modules (Ω_NM substrates or Ω_FM heterostructures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+    /// Electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ElectricBoundaryConditionIR>,
     /// Acoustic / optoacoustic surface and harmonic drives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acoustic_drives: Vec<AcousticDriveIR>,
@@ -703,6 +712,10 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
             #[serde(default)]
+            piezoelectric_modules: Vec<ObjectPiezoelectricModuleIR>,
+            #[serde(default)]
+            electric_bcs: Vec<ElectricBoundaryConditionIR>,
+            #[serde(default)]
             acoustic_drives: Vec<AcousticDriveIR>,
             #[serde(default)]
             equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
@@ -775,6 +788,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             mechanical_loads: wire.mechanical_loads,
             elasticity_modules: wire.elasticity_modules,
             magnetoelastic_modules: wire.magnetoelastic_modules,
+            piezoelectric_modules: wire.piezoelectric_modules,
+            electric_bcs: wire.electric_bcs,
             acoustic_drives: wire.acoustic_drives,
             equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
@@ -946,6 +961,8 @@ impl ProblemIR {
             mechanical_loads: vec![],
             elasticity_modules: vec![],
             magnetoelastic_modules: vec![],
+            piezoelectric_modules: vec![],
+            electric_bcs: vec![],
             acoustic_drives: vec![],
             equilibrium_mechanical_state: None,
             air_box_policy: None,
@@ -1126,6 +1143,8 @@ impl ProblemIR {
                 || !self.interfacial_anisotropies.is_empty()
                 || !self.tunnel_barriers.is_empty()
                 || !self.external_circuits.is_empty()
+                || !self.piezoelectric_modules.is_empty()
+                || !self.electric_bcs.is_empty()
             {
                 errors.push("field_only cannot contain magnetic state, interactions, dynamics or torque".into());
             }
@@ -1142,6 +1161,9 @@ impl ProblemIR {
                         | "omega_rot"
                         | "pressure"
                         | "omega_lat_dot"
+                        | "phi_e"
+                        | "e_field"
+                        | "d_field"
                 )
             }
             fn is_elastic_only_scalar_name(name: &str) -> bool {
@@ -1149,11 +1171,16 @@ impl ProblemIR {
                     name,
                     "E_el"
                         | "E_kin_el"
+                        | "E_elec"
+                        | "H_piezo"
                         | "E_total"
                         | "e_el"
                         | "e_kin_el"
+                        | "e_elec"
+                        | "h_piezo"
                         | "e_total"
                         | "elastic_residual_norm"
+                        | "gauss_residual_norm"
                         | "time"
                         | "t"
                         | "step"

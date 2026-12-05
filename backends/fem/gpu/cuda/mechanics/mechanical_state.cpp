@@ -486,6 +486,290 @@ void build_mixed_saddle_union_csr_from_mfem(
     }
 }
 
+/// Build lower & full coupled symmetric indefinite piezoelectric saddle-point union CSR
+/// of size (N_u + N_phi) with congruent scaling s_phi:
+///   [ cM*M + cD*D + cK*(K + Krot)      +cK * s_phi * K_u_phi_rot ]
+///   [ +cK * s_phi * K_phi_u_rot        -cK * s_phi^2 * K_phi_phi ]
+/// Stored in M_val, D_val, K_val, Krot_val so GpuElasticCudssSolver handles arbitrary
+/// (cM, cD, cK) dynamically with zero host reassembly!
+void build_piezo_saddle_union_csr_from_mfem(
+    const mfem::SparseMatrix &M,
+    const mfem::SparseMatrix &D,
+    const mfem::SparseMatrix &K,
+    const mfem::SparseMatrix *Krot,
+    const mfem::SparseMatrix &K_phi_u,
+    const mfem::SparseMatrix &K_phi_phi,
+    double s_phi,
+    const std::vector<double> *roller_Q9,
+    HostUnionCsrData &out_lower,
+    HostUnionCsrData &out_full,
+    const mfem::FiniteElementSpace *krot_pattern_fes = nullptr)
+{
+    build_mixed_saddle_union_csr_from_mfem(
+        M, D, K, Krot, K_phi_u, K_phi_phi, s_phi, roller_Q9,
+        out_lower, out_full, krot_pattern_fes);
+}
+
+/// Build lower & full SPD union CSR of size N_phi from K_phi_phi (M=0, D=0, K=K_phi_phi)
+/// for dedicated pre-factored GPU cuDSS Gauss solver (CUDSS_MTYPE_SPD).
+void build_piezo_gauss_spd_union_csr_from_mfem(
+    const mfem::SparseMatrix &K_phi_phi,
+    HostUnionCsrData &out_lower,
+    HostUnionCsrData &out_full)
+{
+    const int n = K_phi_phi.Height();
+    std::vector<std::map<int, double>> rows(static_cast<size_t>(n));
+    const int *I = K_phi_phi.HostReadI();
+    const int *J = K_phi_phi.HostReadJ();
+    const double *V = K_phi_phi.HostReadData();
+    for (int r = 0; r < n; ++r) {
+        (void)rows[static_cast<size_t>(r)][r];
+        for (int p = I[r]; p < I[r + 1]; ++p) {
+            const int c = J[p];
+            if (c < 0 || c >= n) continue;
+            rows[static_cast<size_t>(r)][c] += V[p];
+            (void)rows[static_cast<size_t>(c)][r];
+        }
+    }
+    for (int r = 0; r < n; ++r) {
+        for (auto &[c, v] : rows[static_cast<size_t>(r)]) {
+            if (c > r) {
+                auto &sym = rows[static_cast<size_t>(c)][r];
+                v = sym = 0.5 * (v + sym);
+            }
+        }
+    }
+    out_lower = HostUnionCsrData{};
+    out_full = HostUnionCsrData{};
+    out_lower.n_dofs = n;
+    out_full.n_dofs = n;
+    out_lower.offsets.assign(static_cast<size_t>(n) + 1u, 0);
+    out_full.offsets.assign(static_cast<size_t>(n) + 1u, 0);
+    for (int r = 0; r < n; ++r) {
+        for (const auto &[c, v] : rows[static_cast<size_t>(r)]) {
+            out_full.columns.push_back(c);
+            out_full.M_val.push_back(0.0);
+            out_full.D_val.push_back(0.0);
+            out_full.K_val.push_back(v);
+            if (c <= r) {
+                out_lower.columns.push_back(c);
+                out_lower.M_val.push_back(0.0);
+                out_lower.D_val.push_back(0.0);
+                out_lower.K_val.push_back(v);
+            }
+        }
+        out_full.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_full.columns.size());
+        out_lower.offsets[static_cast<size_t>(r + 1)] = static_cast<int>(out_lower.columns.size());
+    }
+}
+
+/// Build GPU-resident piezoelectric quadrature reconstruction tables matching CPU
+/// FemPiezoOperators::reconstruct_piezo_fields and evaluate_element_piezo_stress_at_ip.
+bool build_device_piezo_recon_table(
+    const MechanicalSubMeshSpace &mesh_space,
+    const FemElasticOperators &elastic_ops,
+    const FemPiezoOperators &piezo_ops,
+    DevicePiezoReconTable &out,
+    std::string &error)
+{
+    out.release();
+    if (!piezo_ops.active() || piezo_ops.phi_fespace() == nullptr || !mesh_space.submesh) {
+        return true;
+    }
+    mfem::Mesh &mesh = *mesh_space.submesh;
+    const mfem::FiniteElementSpace &u_fes = elastic_ops.u_fespace();
+    const mfem::FiniteElementSpace &phi_fes = *piezo_ops.phi_fespace();
+    const int n_verts = mesh.GetNV();
+    const int n_elems = mesh.GetNE();
+    const auto &raw_to_cond = piezo_ops.raw_to_cond();
+
+    std::vector<int> vertex_to_cond(static_cast<size_t>(n_verts), -1);
+    std::vector<double> vertex_mech_vol(static_cast<size_t>(n_verts), 0.0);
+    std::vector<double> vertex_piezo_vol(static_cast<size_t>(n_verts), 0.0);
+
+    std::vector<DevicePiezoMaterial> mats;
+    std::unordered_map<const PiezoRegionMaterial *, int> mat_to_idx;
+    std::vector<int> elem_mat;
+    std::vector<int> elem_vert_offsets(1, 0);
+    std::vector<int> elem_verts;
+    std::vector<int> elem_u_dof_offsets(1, 0);
+    std::vector<int> elem_u_sdofs;
+    std::vector<int> elem_phi_dof_offsets(1, 0);
+    std::vector<int> elem_phi_cond_dofs;
+    std::vector<int> q_elem;
+    std::vector<int> q_shape_offsets;
+    std::vector<int> q_u_grad_offsets;
+    std::vector<int> q_phi_grad_offsets;
+    std::vector<double> q_vert_shape;
+    std::vector<double> q_u_grad;
+    std::vector<double> q_phi_grad;
+    std::vector<double> q_weight;
+
+    mfem::Array<int> verts, u_sdofs, phi_raw_dofs;
+    mfem::Vector vshape;
+    mfem::DenseMatrix u_dshape_ref, u_dshape_phys, phi_dshape_ref, phi_dshape_phys;
+
+    for (int e = 0; e < n_elems; ++e) {
+        const mfem::FiniteElement *u_fe = u_fes.GetFE(e);
+        mfem::ElementTransformation *tr = mesh.GetElementTransformation(e);
+        mesh.GetElementVertices(e, verts);
+        const int nv_e = verts.Size();
+        const int order = std::max(2 * u_fe->GetOrder(), 2);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(u_fe->GetGeomType(), order);
+        const mfem::FiniteElement *geom_fe = mesh.GetNodalFESpace()
+            ? mesh.GetNodalFESpace()->GetFE(e)
+            : nullptr;
+
+        auto eval_vert_weights = [&](const mfem::IntegrationPoint &ip, mfem::Vector &w_out) {
+            if (geom_fe != nullptr && geom_fe->GetDof() == nv_e) {
+                w_out.SetSize(nv_e);
+                geom_fe->CalcShape(ip, w_out);
+            } else {
+                w_out.SetSize(nv_e);
+                w_out = 1.0 / static_cast<double>(std::max(1, nv_e));
+            }
+        };
+
+        const PiezoRegionMaterial *pm = piezo_ops.material_for_element(e);
+        int pe_idx = -1;
+        if (pm != nullptr && pm->piezo_active) {
+            auto it = mat_to_idx.find(pm);
+            int midx = 0;
+            if (it == mat_to_idx.end()) {
+                midx = static_cast<int>(mats.size());
+                DevicePiezoMaterial dpm{};
+                for (int k = 0; k < 3; ++k) {
+                    for (int m = 0; m < 6; ++m) {
+                        dpm.e_voigt[k * 6 + m] = pm->e_voigt_lab[k][m];
+                    }
+                    for (int j = 0; j < 3; ++j) {
+                        dpm.eps_s[k * 3 + j] = pm->eps_s_lab[k][j];
+                    }
+                }
+                mats.push_back(dpm);
+                mat_to_idx.emplace(pm, midx);
+            } else {
+                midx = it->second;
+            }
+            pe_idx = static_cast<int>(elem_mat.size());
+            elem_mat.push_back(midx);
+
+            for (int a = 0; a < nv_e; ++a) {
+                const int mv = verts[a];
+                elem_verts.push_back(mv);
+                if (mv >= 0 && mv < static_cast<int>(raw_to_cond.size()) &&
+                    raw_to_cond[static_cast<size_t>(mv)] >= 0) {
+                    vertex_to_cond[static_cast<size_t>(mv)] = raw_to_cond[static_cast<size_t>(mv)];
+                }
+            }
+            elem_vert_offsets.push_back(static_cast<int>(elem_verts.size()));
+
+            u_fes.GetElementDofs(e, u_sdofs);
+            for (int a = 0; a < u_sdofs.Size(); ++a) {
+                const int sd = (u_sdofs[a] >= 0) ? u_sdofs[a] : (-1 - u_sdofs[a]);
+                elem_u_sdofs.push_back(sd);
+            }
+            elem_u_dof_offsets.push_back(static_cast<int>(elem_u_sdofs.size()));
+
+            phi_fes.GetElementDofs(e, phi_raw_dofs);
+            for (int a = 0; a < phi_raw_dofs.Size(); ++a) {
+                const int rd = (phi_raw_dofs[a] >= 0) ? phi_raw_dofs[a] : (-1 - phi_raw_dofs[a]);
+                const int cd = (rd >= 0 && rd < static_cast<int>(raw_to_cond.size()))
+                    ? raw_to_cond[static_cast<size_t>(rd)] : -1;
+                elem_phi_cond_dofs.push_back(cd);
+            }
+            elem_phi_dof_offsets.push_back(static_cast<int>(elem_phi_cond_dofs.size()));
+        }
+
+        const mfem::FiniteElement *phi_fe = (pe_idx >= 0) ? phi_fes.GetFE(e) : nullptr;
+        const int n_u_e = u_fe->GetDof();
+        const int n_p_e = (phi_fe != nullptr) ? phi_fe->GetDof() : 0;
+        if (pe_idx >= 0) {
+            u_dshape_ref.SetSize(n_u_e, 3);
+            u_dshape_phys.SetSize(n_u_e, 3);
+            phi_dshape_ref.SetSize(n_p_e, 3);
+            phi_dshape_phys.SetSize(n_p_e, 3);
+        }
+
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr->SetIntPoint(&ip);
+            const double w = ip.weight * tr->Weight();
+            eval_vert_weights(ip, vshape);
+            for (int a = 0; a < nv_e; ++a) {
+                const int mv = verts[a];
+                const double wa = w * vshape(a);
+                vertex_mech_vol[static_cast<size_t>(mv)] += wa;
+                if (pe_idx >= 0) {
+                    vertex_piezo_vol[static_cast<size_t>(mv)] += wa;
+                }
+            }
+            if (pe_idx < 0) continue;
+
+            u_fe->CalcDShape(ip, u_dshape_ref);
+            mfem::Mult(u_dshape_ref, tr->InverseJacobian(), u_dshape_phys);
+            phi_fe->CalcDShape(ip, phi_dshape_ref);
+            mfem::Mult(phi_dshape_ref, tr->InverseJacobian(), phi_dshape_phys);
+
+            q_elem.push_back(pe_idx);
+            q_shape_offsets.push_back(static_cast<int>(q_vert_shape.size()));
+            for (int a = 0; a < nv_e; ++a) {
+                q_vert_shape.push_back(vshape(a));
+            }
+            q_u_grad_offsets.push_back(static_cast<int>(q_u_grad.size() / 3u));
+            for (int a = 0; a < n_u_e; ++a) {
+                q_u_grad.push_back(u_dshape_phys(a, 0));
+                q_u_grad.push_back(u_dshape_phys(a, 1));
+                q_u_grad.push_back(u_dshape_phys(a, 2));
+            }
+            q_phi_grad_offsets.push_back(static_cast<int>(q_phi_grad.size() / 3u));
+            for (int a = 0; a < n_p_e; ++a) {
+                q_phi_grad.push_back(phi_dshape_phys(a, 0));
+                q_phi_grad.push_back(phi_dshape_phys(a, 1));
+                q_phi_grad.push_back(phi_dshape_phys(a, 2));
+            }
+            q_weight.push_back(w);
+        }
+    }
+
+    std::vector<double> inv_mech_vol(static_cast<size_t>(n_verts), 0.0);
+    std::vector<double> inv_piezo_vol(static_cast<size_t>(n_verts), 0.0);
+    for (int v = 0; v < n_verts; ++v) {
+        if (vertex_mech_vol[static_cast<size_t>(v)] > 0.0) {
+            inv_mech_vol[static_cast<size_t>(v)] = 1.0 / vertex_mech_vol[static_cast<size_t>(v)];
+        }
+        if (vertex_piezo_vol[static_cast<size_t>(v)] > 0.0) {
+            inv_piezo_vol[static_cast<size_t>(v)] = 1.0 / vertex_piezo_vol[static_cast<size_t>(v)];
+        }
+    }
+
+    out.n_mech_vertices = n_verts;
+    out.n_piezo_rows = static_cast<int>(q_elem.size());
+    if (!gpu_upload_vector(vertex_to_cond, &out.d_vertex_to_cond, "piezo recon v2c", error) ||
+        !gpu_upload_vector(inv_piezo_vol, &out.d_vertex_inv_piezo_vol, "piezo recon inv_pv", error) ||
+        !gpu_upload_vector(inv_mech_vol, &out.d_vertex_inv_mech_vol, "piezo recon inv_mv", error) ||
+        !gpu_upload_vector(mats, &out.d_materials, "piezo recon mats", error) ||
+        !gpu_upload_vector(q_elem, &out.d_q_elem, "piezo recon q_elem", error) ||
+        !gpu_upload_vector(elem_mat, &out.d_elem_mat, "piezo recon elem_mat", error) ||
+        !gpu_upload_vector(elem_vert_offsets, &out.d_elem_vert_offsets, "piezo recon ev_off", error) ||
+        !gpu_upload_vector(elem_verts, &out.d_elem_verts, "piezo recon ev", error) ||
+        !gpu_upload_vector(elem_u_dof_offsets, &out.d_elem_u_dof_offsets, "piezo recon eu_off", error) ||
+        !gpu_upload_vector(elem_u_sdofs, &out.d_elem_u_sdofs, "piezo recon eu", error) ||
+        !gpu_upload_vector(elem_phi_dof_offsets, &out.d_elem_phi_dof_offsets, "piezo recon ep_off", error) ||
+        !gpu_upload_vector(elem_phi_cond_dofs, &out.d_elem_phi_cond_dofs, "piezo recon ep", error) ||
+        !gpu_upload_vector(q_shape_offsets, &out.d_q_shape_offsets, "piezo recon qs_off", error) ||
+        !gpu_upload_vector(q_u_grad_offsets, &out.d_q_u_grad_offsets, "piezo recon qu_off", error) ||
+        !gpu_upload_vector(q_phi_grad_offsets, &out.d_q_phi_grad_offsets, "piezo recon qp_off", error) ||
+        !gpu_upload_vector(q_vert_shape, &out.d_q_vert_shape, "piezo recon qvs", error) ||
+        !gpu_upload_vector(q_u_grad, &out.d_q_u_grad, "piezo recon qug", error) ||
+        !gpu_upload_vector(q_phi_grad, &out.d_q_phi_grad, "piezo recon qpg", error) ||
+        !gpu_upload_vector(q_weight, &out.d_q_weight, "piezo recon qw", error)) {
+        out.release();
+        return false;
+    }
+    return true;
+}
+
 /// Build per-node orthogonal roller transforms Q_node (3x3) and essential DOF mask from MechanicalConstraintSet.
 void build_roller_transforms_and_essential_mask(
     const MechanicalSubMeshSpace &mesh_space,
@@ -1044,7 +1328,10 @@ bool build_device_field_recon_data(int nv, DeviceFieldReconData &out, std::strin
         !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_sigma_edh3, "recon sigma_edh", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_gl_strain6, "recon gl_strain", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_pk2_stress6, "recon pk2_stress", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(nv) * 9u, &out.d_out_pk1_stress9, "recon pk1_stress", error)) {
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 9u, &out.d_out_pk1_stress9, "recon pk1_stress", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_phi_e, "recon phi_e", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_e_field3, "recon e_field", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(nv) * 3u, &out.d_out_d_field3, "recon d_field", error)) {
         out.release();
         return false;
     }
@@ -1848,6 +2135,156 @@ bool runtime_record_pressure_residual_gpu(
     return check_cuda(cudaPeekAtLastError(), "runtime_record_pressure_residual_gpu", error);
 }
 
+bool runtime_spmv_Kpu(
+    FemGpuMechanicsRuntime &rt,
+    bool transpose,
+    const double *d_x,
+    double *d_y,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) {
+        error = "runtime_spmv_Kpu called without initialized piezoelectric operators";
+        return false;
+    }
+    if (rt.piezo.kpu_nnz == 0 || rt.piezo.spmv_Kpu == nullptr) {
+        const size_t out_n = transpose ? static_cast<size_t>(rt.n_vdofs)
+                                       : static_cast<size_t>(rt.piezo.n_phi_cond);
+        return check_cuda(cudaMemsetAsync(d_y, 0, out_n * sizeof(double), stream),
+                          "zero spmv_Kpu output", error);
+    }
+    cusparseDnVecDescr_t vx = transpose ? rt.piezo.spmv_vec_phi_in : rt.spmv_vec_x;
+    cusparseDnVecDescr_t vy = transpose ? rt.spmv_vec_y : rt.piezo.spmv_vec_phi_out;
+    const cusparseOperation_t op =
+        transpose ? CUSPARSE_OPERATION_TRANSPOSE : CUSPARSE_OPERATION_NON_TRANSPOSE;
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_Kpu stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(vx, const_cast<double *>(d_x)), "spmv_Kpu x", error) &&
+           check_cusparse(cusparseDnVecSetValues(vy, d_y), "spmv_Kpu y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, op, rt.d_one, rt.piezo.spmv_Kpu, vx, rt.d_zero, vy,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.piezo.d_piezo_spmv_buf), "spmv_Kpu", error);
+}
+
+bool runtime_spmv_Kpp(
+    FemGpuMechanicsRuntime &rt,
+    const double *d_phi_in,
+    double *d_phi_out,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) {
+        error = "runtime_spmv_Kpp called without initialized piezoelectric operators";
+        return false;
+    }
+    if (rt.piezo.kpp_nnz == 0 || rt.piezo.spmv_Kpp == nullptr) {
+        return check_cuda(cudaMemsetAsync(d_phi_out, 0,
+                                          static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double), stream),
+                          "zero spmv_Kpp output", error);
+    }
+    return check_cusparse(cusparseSetStream(rt.spmv_handle, stream), "spmv_Kpp stream", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.piezo.spmv_vec_phi_in, const_cast<double *>(d_phi_in)), "spmv_Kpp x", error) &&
+           check_cusparse(cusparseDnVecSetValues(rt.piezo.spmv_vec_phi_out, d_phi_out), "spmv_Kpp y", error) &&
+           check_cusparse(cusparseSpMV(
+               rt.spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+               rt.d_one, rt.piezo.spmv_Kpp, rt.piezo.spmv_vec_phi_in, rt.d_zero, rt.piezo.spmv_vec_phi_out,
+               CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.piezo.d_piezo_spmv_buf), "spmv_Kpp", error);
+}
+
+void pack_tabulated_piezo_bc(
+    DevicePiezoData &piezo,
+    const TabulatedTimeEnvelope &table,
+    DevicePiezoElectricBcSpec &spec,
+    std::vector<double> &times,
+    std::vector<double> &values)
+{
+    spec.interp_mode = static_cast<uint32_t>(table.interpolation);
+    spec.extrap_mode = static_cast<uint32_t>(table.extrapolation);
+    spec.tab_offset = static_cast<int>(times.size());
+    spec.tab_count = static_cast<int>(table.times_s.size());
+    times.insert(times.end(), table.times_s.begin(), table.times_s.end());
+    values.insert(values.end(), table.values.begin(), table.values.end());
+    if (table.extrapolation == EnvelopeExtrapolationPolicy::Error) {
+        piezo.elec_time_min = std::max(piezo.elec_time_min, table.times_s.front());
+        piezo.elec_time_max = std::min(piezo.elec_time_max, table.times_s.back());
+    }
+}
+
+bool runtime_evaluate_piezo_dirichlet_gpu(
+    FemGpuMechanicsRuntime &rt,
+    double t_s,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || rt.piezo.n_phi_cond <= 0) return true;
+    if (!std::isfinite(t_s)) {
+        error = "piezo electric BC evaluation received non-finite time";
+        return false;
+    }
+    if (t_s < rt.piezo.elec_time_min || t_s > rt.piezo.elec_time_max) {
+        error = "tabulated_envelope_extrapolation_error: electric BC evaluation time lies outside declared table";
+        return false;
+    }
+    launch_evaluate_piezo_dirichlet_kernel(
+        rt.piezo.n_phi_cond,
+        rt.piezo.d_phi_ess_mask,
+        rt.piezo.d_phi_ess_bc_owner,
+        rt.piezo.d_phi_ess_weight,
+        rt.piezo.n_elec_bcs,
+        rt.piezo.d_elec_bc_specs,
+        rt.piezo.d_elec_tab_times,
+        rt.piezo.d_elec_tab_values,
+        t_s,
+        rt.piezo.d_phi_dir,
+        stream);
+    return check_cuda(cudaPeekAtLastError(), "runtime_evaluate_piezo_dirichlet_gpu", error);
+}
+
+/// Solve pre-factored SPD Gauss system K_phi_phi * phi = K_phi_u * u + q_gauss_rhs
+/// subject to phi|_D = phi_D(t_s) on GPU via dedicated SPD cuDSS solver (zero refactorization!).
+bool runtime_solve_piezo_gauss_gpu(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_u_in,
+    double t_s,
+    double *d_phi_out,
+    cudaStream_t stream,
+    std::string &error)
+{
+    if (!rt.piezo.active || !rt.piezo.gauss_solver || !rt.piezo.gauss_solver->is_initialized()) {
+        error = "runtime_solve_piezo_gauss_gpu called without initialized GPU SPD piezo Gauss solver";
+        return false;
+    }
+    const int nphi = rt.piezo.n_phi_cond;
+    if (!runtime_evaluate_piezo_dirichlet_gpu(rt, t_s, stream, error) ||
+        !runtime_spmv_Kpu(rt, false, d_u_in, rt.piezo.d_phi_tmp1, stream, error) ||
+        !runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp2, stream, error)) {
+        return false;
+    }
+    // rhs_gauss = K_phi_u * u + q_gauss_rhs - K_phi_phi * phi_dir
+    launch_axpy_combine3_kernel(
+        nphi, 1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_q_gauss_rhs, -1.0, rt.piezo.d_phi_tmp2,
+        rt.piezo.d_phi_tmp1, stream);
+    launch_mask_pinned_rhs_kernel(
+        nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+
+    auto *audit = &ctx.transfer_audit.audit;
+    GpuElasticCudssSolveResult gres{};
+    if (!rt.piezo.gauss_solver->solve(
+            rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp2, false, 0.0,
+            0.0, 0.0, 1.0, false, false, false, stream, audit, gres, error)) {
+        return false;
+    }
+    launch_combine_piezo_potential_kernel(
+        nphi, rt.piezo.d_phi_ess_mask, 1.0, rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir,
+        d_phi_out, stream);
+    if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        gpu_execution_receipt_note_device(
+            ctx.gpu_state.execution_receipt,
+            FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION | FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE);
+    }
+    return check_cuda(cudaPeekAtLastError(), "runtime_solve_piezo_gauss_gpu", error);
+}
+
 // Tables are validated on input. Their intersection is the admissible time range
 // for explicit Error policies and is checked without a device transfer.
 void pack_tabulated_drive(FemGpuMechanicsRuntime &rt, const TabulatedTimeEnvelope &table,
@@ -2112,7 +2549,7 @@ bool runtime_linear_solve(
             return false;
         }
         const bool adaptive_frozen =
-            !rt.use_taylor_hood && !rt.green_lagrange_active &&
+            !rt.use_taylor_hood && !rt.piezo.active && !rt.green_lagrange_active &&
             ((rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) || rt.krot_table.enabled);
         GpuElasticCudssSolveResult cres{};
         if (!rt.cudss_solver->solve(
@@ -2611,6 +3048,80 @@ bool runtime_quasistatic_solve_green_lagrange_gpu(
     return check_cuda(cudaPeekAtLastError(), "runtime_quasistatic_solve_green_lagrange_gpu", error);
 }
 
+/// Helper: solve coupled symmetric indefinite piezoelectric saddle-point system (N_u + N_phi) on GPU
+/// via CUDSS_MTYPE_SYMMETRIC. Records BOTH MECHANICS_DIRECT_SOLVE and PIEZO_GAUSS_SOLVE receipt bits!
+bool runtime_linear_solve_piezo(
+    Context &ctx,
+    FemGpuMechanicsRuntime &rt,
+    const double *d_rhs_u_lab,
+    const double *d_rhs_phi,
+    double *d_sol_u_lab,
+    double *d_sol_phi_scaled,
+    double dt_s,
+    double cM,
+    double cD,
+    double cK,
+    bool use_krot,
+    cudaStream_t stream,
+    double &out_rel_res,
+    std::string &error)
+{
+    out_rel_res = 0.0;
+    if (!rt.piezo.active || !rt.cudss_solver || !rt.cudss_solver->is_initialized()) {
+        error = "FemGpuMechanicsRuntime piezo cuDSS saddle-point solver not initialized";
+        return false;
+    }
+    const size_t u_bytes = static_cast<size_t>(rt.n_vdofs) * sizeof(double);
+    const size_t phi_bytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, false, d_rhs_u_lab, rt.d_mixed_rhs, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs, d_rhs_u_lab, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "pack piezo rhs_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(rt.d_mixed_rhs + rt.n_vdofs, d_rhs_phi, phi_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "pack piezo rhs_phi", error)) {
+        return false;
+    }
+
+    auto *audit = &ctx.transfer_audit.audit;
+    GpuElasticCudssSolveResult cres{};
+    if (!rt.cudss_solver->solve(
+            rt.d_mixed_rhs, rt.d_mixed_sol, false, dt_s, cM, cD, cK, use_krot,
+            false, false, stream, audit, cres, error)) {
+        return false;
+    }
+    rt.last_step_used_frozen_pcg = false;
+    rt.dt_refactor_count = rt.cudss_solver->dt_refactor_count();
+    out_rel_res = cres.true_rel_residual;
+    rt.last_elastic_residual_norm = cres.true_rel_residual;
+    if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        gpu_execution_receipt_note_device(
+            ctx.gpu_state.execution_receipt,
+            FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+            FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+            FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE);
+    }
+
+    if (rt.has_oblique_roller) {
+        launch_apply_roller_transform_kernel(
+            rt.n_mech_scalar_dofs, rt.d_roller_Q9, true, rt.d_mixed_sol, d_sol_u_lab, stream);
+    } else {
+        if (!check_cuda(cudaMemcpyAsync(d_sol_u_lab, rt.d_mixed_sol, u_bytes,
+                                        cudaMemcpyDeviceToDevice, stream), "unpack piezo sol_u", error)) {
+            return false;
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_sol_phi_scaled, rt.d_mixed_sol + rt.n_vdofs, phi_bytes,
+                                    cudaMemcpyDeviceToDevice, stream), "unpack piezo sol_phi", error)) {
+        return false;
+    }
+    return check_cuda(cudaPeekAtLastError(), "runtime_linear_solve_piezo", error);
+}
+
 /// Helper: quasistatic GPU solve with exact non-zero Dirichlet BC lifting
 ///   rhs_lifted = f_lab - (K + K_rot) * u_dir  ->  solve free DOFs  ->  write u_dir onto essential DOFs!
 /// Preserves exact reaction residuals r = (K + K_rot)*u - f on Dirichlet DOFs for primal-dual Delta E_mech*!
@@ -2624,7 +3135,9 @@ bool runtime_quasistatic_solve_with_dirichlet(
     bool &out_used_frozen_pcg,
     double &out_rel_res,
     std::string &error,
-    double *d_p_out = nullptr)
+    double *d_p_out = nullptr,
+    double eval_time_s = 0.0,
+    double *d_phi_out = nullptr)
 {
     if (rt.green_lagrange_active) {
         return runtime_quasistatic_solve_green_lagrange_gpu(
@@ -2646,6 +3159,59 @@ bool runtime_quasistatic_solve_with_dirichlet(
                 rt.n_vdofs, 1.0, d_f_lab, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_rhs, stream);
         }
         rhs_for_solve = rt.d_rhs;
+    }
+
+    if (rt.piezo.active) {
+        out_used_frozen_pcg = false;
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_evaluate_piezo_dirichlet_gpu(rt, eval_time_s, stream, error) ||
+            !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_dir, rt.d_tmp1, stream, error)) {
+            return false;
+        }
+        // Momentum RHS lift: rhs_u = rhs_for_solve - K_u_phi * phi_dir
+        launch_axpy_combine3_kernel(
+            rt.n_vdofs, 1.0, rhs_for_solve, -1.0, rt.d_tmp1, 0.0, nullptr, rt.d_rhs, stream);
+
+        // Gauss RHS lift: rhs_phi = s_phi * (q_phi_static - K_phi_u * u_dir + K_phi_phi * phi_dir)
+        if (!runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        if (rt.has_nonzero_dirichlet) {
+            if (!runtime_spmv_Kpu(rt, false, rt.d_u_dirichlet, rt.piezo.d_phi_tmp3, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, 1.0, rt.piezo.d_phi_tmp2, -1.0, rt.piezo.d_phi_tmp3,
+                rt.piezo.d_phi_tmp1, stream);
+        } else {
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, 1.0, rt.piezo.d_phi_tmp2, 0.0, nullptr,
+                rt.piezo.d_phi_tmp1, stream);
+        }
+        launch_axpy_combine3_kernel(
+            nphi, rt.piezo.s_phi_scale, rt.piezo.d_phi_tmp1, 0.0, nullptr, 0.0, nullptr,
+            rt.piezo.d_phi_tmp1, stream);
+        launch_mask_pinned_rhs_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+
+        if (!runtime_linear_solve_piezo(
+                ctx, rt, rt.d_rhs, rt.piezo.d_phi_tmp1, d_u_out, rt.piezo.d_phi_tmp2,
+                0.0, 0.0, 0.0, 1.0, rt.krot_table.enabled, stream, out_rel_res, error)) {
+            return false;
+        }
+        if (rt.has_nonzero_dirichlet) {
+            launch_apply_dirichlet_values_kernel(
+                rt.n_vdofs, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, d_u_out, stream);
+        }
+        if (rt.has_oblique_roller) {
+            launch_project_oblique_roller_vector_kernel(
+                rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, d_u_out, stream);
+        }
+        double *phi_target = (d_phi_out != nullptr) ? d_phi_out : rt.piezo.d_phi;
+        launch_combine_piezo_potential_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.s_phi_scale,
+            rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir, phi_target, stream);
+        return check_cuda(cudaPeekAtLastError(), "runtime_quasistatic_solve_with_dirichlet (piezo)", error);
     }
 
     if (rt.use_taylor_hood) {
@@ -2759,6 +3325,7 @@ void DeviceFieldReconData::release() noexcept
     f(d_out_eden_kin); f(d_out_omega3); f(d_out_sigma_rot3);
     f(d_out_pressure); f(d_out_omega_lat_dot3); f(d_out_sigma_edh3);
     f(d_out_gl_strain6); f(d_out_pk2_stress6); f(d_out_pk1_stress9);
+    f(d_out_phi_e); f(d_out_e_field3); f(d_out_d_field3);
 #endif
     n_mech_vertices = 0;
 }
@@ -2776,6 +3343,59 @@ void DeviceNonlinearTable::release() noexcept
 #endif
     enabled = false; n_elems = 0;
     lab_full_nnz = 0; solver_lower_nnz = 0; solver_full_nnz = 0;
+}
+
+void DevicePiezoReconTable::release() noexcept
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(d_vertex_to_cond); f(d_vertex_inv_piezo_vol); f(d_vertex_inv_mech_vol);
+    f(d_materials); f(d_q_elem); f(d_elem_mat);
+    f(d_elem_vert_offsets); f(d_elem_verts);
+    f(d_elem_u_dof_offsets); f(d_elem_u_sdofs);
+    f(d_elem_phi_dof_offsets); f(d_elem_phi_cond_dofs);
+    f(d_q_shape_offsets); f(d_q_u_grad_offsets); f(d_q_phi_grad_offsets);
+    f(d_q_vert_shape); f(d_q_u_grad); f(d_q_phi_grad); f(d_q_weight);
+#endif
+    n_mech_vertices = 0;
+    n_piezo_rows = 0;
+}
+
+void DevicePiezoData::release() noexcept
+{
+#if FULLMAG_HAS_CUDA_RUNTIME
+    gauss_solver.reset();
+    if (spmv_vec_phi_in != nullptr) { cusparseDestroyDnVec(spmv_vec_phi_in); spmv_vec_phi_in = nullptr; }
+    if (spmv_vec_phi_out != nullptr) { cusparseDestroyDnVec(spmv_vec_phi_out); spmv_vec_phi_out = nullptr; }
+    if (spmv_Kpu != nullptr) { cusparseDestroySpMat(spmv_Kpu); spmv_Kpu = nullptr; }
+    if (spmv_Kpp != nullptr) { cusparseDestroySpMat(spmv_Kpp); spmv_Kpp = nullptr; }
+    if (d_piezo_spmv_buf != nullptr) { cudaFree(d_piezo_spmv_buf); d_piezo_spmv_buf = nullptr; }
+    piezo_spmv_buf_bytes = 0;
+    auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(d_phi); f(d_phi_prev); f(d_phi_snap); f(d_phi_prev_snap); f(d_phi_trial);
+    f(d_phi_dir); f(d_q_phi_static); f(d_q_gauss_rhs);
+    f(d_phi_tmp1); f(d_phi_tmp2); f(d_phi_tmp3);
+    f(d_pd_phi0); f(d_pd_phi_trial); f(d_pd_rphi0);
+    f(d_phi_ess_mask); f(d_phi_ess_bc_owner); f(d_phi_ess_weight);
+    f(d_elec_bc_specs); f(d_elec_tab_times); f(d_elec_tab_values);
+    f(d_Kpu_offsets); f(d_Kpu_columns); f(d_Kpu_val);
+    f(d_Kpp_offsets); f(d_Kpp_columns); f(d_Kpp_val);
+    kpu_nnz = 0; kpp_nnz = 0;
+#endif
+    recon_table.release();
+#if FULLMAG_HAS_MFEM_STACK
+    cpu_piezo_ops.reset();
+#endif
+    active = false;
+    potential_order = 1u;
+    n_phi_raw = 0;
+    n_phi_cond = 0;
+    n_floating_dofs = 0;
+    s_phi_scale = 1.0;
+    has_time_varying_dirichlet = false;
+    n_elec_bcs = 0;
+    elec_time_min = -std::numeric_limits<double>::infinity();
+    elec_time_max = std::numeric_limits<double>::infinity();
 }
 
 void DeviceKrotTable::release() noexcept
@@ -2851,6 +3471,7 @@ void FemGpuMechanicsRuntime::release() noexcept
     recon.release();
     krot_table.release();
     nl_table.release();
+    piezo.release();
 #endif
     cpu_ops.reset();
     mesh_space.reset();
@@ -2872,6 +3493,10 @@ void FemGpuMechanicsRuntime::release() noexcept
     max_pressure_residual_rel = 0.0;
     barnett_t0_initialized = false;
     snap_barnett_t0_initialized = false;
+    last_e_elec_j = 0.0;
+    last_h_piezo_j = 0.0;
+    last_gauss_residual_norm = 0.0;
+    last_max_abs_phi_e_v = 0.0;
     active = false;
 }
 
@@ -2899,12 +3524,15 @@ uint64_t gpu_mechanics_required_operator_mask(const Context &ctx) noexcept
     if (gpu_mechanics_has_barnett_direct_torque(ctx)) {
         mask |= FEM_GPU_OPERATOR_DIRECT_TORQUES;
     }
+    if (rt.piezo.active) {
+        mask |= FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE;
+    }
     if (rt.mode == kFemMechModeElastodynamics && rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
-        return mask; // Explicit central difference has no linear solve!
+        return mask; // Explicit central difference has no elastic linear solve (piezo Gauss bit already set if active)
     }
     if (rt.using_hypre_krylov_amg) {
         mask |= FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG;
-    } else if (!rt.use_taylor_hood && !rt.green_lagrange_active &&
+    } else if (!rt.use_taylor_hood && !rt.piezo.active && !rt.green_lagrange_active &&
                ((rt.mode == kFemMechModeElastodynamics && ctx.adaptive_dt.enabled) ||
                 rt.krot_table.enabled)) {
         mask |= FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG;
@@ -2938,7 +3566,8 @@ bool configure_gpu_mechanics_from_abi(
     const fullmag_fem_mechanics_ext_v1 *ext,
     std::string &error,
     const fullmag_fem_mechanics_v21_ext_v1 *v21,
-    const fullmag_fem_mechanics_v22_ext_v1 *v22)
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo)
 {
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
     error.clear();
@@ -3103,6 +3732,39 @@ bool configure_gpu_mechanics_from_abi(
             error =
                 "taylor_hood_requires_quadratic_displacement_order_2: Taylor-Hood "
                 "[H1(P2)]^3 x H1(P1^cont) requires displacement_order == 2";
+            return false;
+        }
+    }
+
+    // Parse optional append-only Track B1 piezoelectricity extension
+    bool has_piezo_requested = false;
+    if (piezo != nullptr) {
+        if (piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+            piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+            error = "FEM GPU mechanics piezo extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if (piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) {
+            error = "FEM GPU mechanics piezo extension has non-zero region_piezo_count with null pointer";
+            return false;
+        }
+        for (uint64_t i = 0; i < piezo->region_piezo_count; ++i) {
+            if (piezo->region_piezo[i].piezo_active != 0u) {
+                has_piezo_requested = true;
+                break;
+            }
+        }
+        if (has_piezo_requested && use_taylor_hood) {
+            error = "FEM GPU mechanics does not support simultaneous Taylor-Hood u-p and piezoelectricity";
+            return false;
+        }
+        if (has_piezo_requested &&
+            desc.linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg &&
+            !(desc.mode == kFemMechModeElastodynamics &&
+              desc.time_scheme == kFemMechTimeSchemeCentralDifference)) {
+            error =
+                "piezo_requires_symmetric_indefinite_direct_solver: HypreBoomerAMG is "
+                "SPD-only and cannot solve coupled piezoelectric saddle-point systems";
             return false;
         }
     }
@@ -3327,6 +3989,25 @@ bool configure_gpu_mechanics_from_abi(
         return false;
     }
 
+    if (piezo != nullptr && has_piezo_requested) {
+        rt->piezo.cpu_piezo_ops = std::make_unique<FemPiezoOperators>();
+        if (!rt->piezo.cpu_piezo_ops->initialize(*rt->mesh_space, *rt->cpu_ops, *piezo, error)) {
+            return false;
+        }
+        rt->piezo.active = rt->piezo.cpu_piezo_ops->active();
+        if (rt->piezo.active) {
+            rt->piezo.potential_order = rt->piezo.cpu_piezo_ops->potential_order();
+            rt->piezo.n_phi_raw = rt->piezo.cpu_piezo_ops->num_raw_dofs();
+            rt->piezo.n_phi_cond = rt->piezo.cpu_piezo_ops->num_condensed_dofs();
+            rt->piezo.n_floating_dofs = rt->piezo.cpu_piezo_ops->num_floating_dofs();
+            rt->piezo.has_time_varying_dirichlet = rt->piezo.cpu_piezo_ops->has_time_varying_dirichlet();
+            if (rt->piezo.n_phi_cond <= 0) {
+                error = "FEM GPU piezoelectricity initialization produced zero condensed potential DOFs";
+                return false;
+            }
+        }
+    }
+
     // Apply ADE-CFS-PML mass & damping matrix corrections before building GPU CSR!
     AdeCfsPmlState cpu_pml;
     if (!resolve_ade_cfs_pml(*rt->mesh_space, materials, bc_vec, pml_cfg, error)) return false;
@@ -3390,6 +4071,53 @@ bool configure_gpu_mechanics_from_abi(
     // Bound the actual explicit operator. The implicit predictor retains its geometric time scale.
     if (rt->time_scheme == kFemMechTimeSchemeCentralDifference) {
         if (!rt->cpu_ops->central_difference_limit(rt->cfl_max_dt_s, rt->cd_has_damping_remainder, error)) return false;
+        if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+            // Tighten explicit CFL bound using piezo-stiffened Schur operator K_uu + K_u_phi K_phi_phi^{-1} K_u_phi^T!
+            const int n_u = rt->n_vdofs;
+            const auto &ml = rt->cpu_ops->lumped_mass();
+            mfem::Vector q(n_u), w(n_u), y(n_u);
+            double norm2 = 0.0;
+            for (int i = 0; i < n_u; ++i) {
+                if (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] != 0u || !(ml(i) > 0.0)) {
+                    q(i) = 0.0;
+                } else {
+                    const double v = std::sin(static_cast<double>(i + 1) * 1.61803398875);
+                    q(i) = v;
+                    norm2 += v * v;
+                }
+            }
+            if (norm2 > 0.0) {
+                q /= std::sqrt(norm2);
+                double lam_max = 0.0;
+                for (int it = 0; it < 28; ++it) {
+                    for (int i = 0; i < n_u; ++i) {
+                        w(i) = (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] == 0u && ml(i) > 0.0)
+                            ? (q(i) / std::sqrt(ml(i))) : 0.0;
+                    }
+                    rt->cpu_ops->stiffness_matrix().Mult(w, y);
+                    if (!rt->piezo.cpu_piezo_ops->apply_schur_stiffness(w, y, error)) {
+                        return false;
+                    }
+                    double nrm = 0.0;
+                    for (int i = 0; i < n_u; ++i) {
+                        if (rt->dirichlet_lab_mask_host[static_cast<size_t>(i)] == 0u && ml(i) > 0.0) {
+                            y(i) /= std::sqrt(ml(i));
+                            nrm += y(i) * y(i);
+                        } else {
+                            y(i) = 0.0;
+                        }
+                    }
+                    if (!(nrm > 0.0)) break;
+                    lam_max = std::sqrt(nrm);
+                    q = y;
+                    q /= lam_max;
+                }
+                if (lam_max > 0.0) {
+                    const double dt_stiff = 0.90 * (2.0 / std::sqrt(lam_max));
+                    rt->cfl_max_dt_s = std::min(rt->cfl_max_dt_s, dt_stiff);
+                }
+            }
+        }
     } else {
         double dt_cfl = std::numeric_limits<double>::infinity();
         const mfem::Mesh &sm = *rt->mesh_space->submesh;
@@ -3431,8 +4159,36 @@ bool configure_gpu_mechanics_from_abi(
             rt->alpha_p_scale = ap_stat;
         }
     }
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const double s_stat = rt->piezo.cpu_piezo_ops->compute_congruent_phi_scale(
+            rt->cpu_ops->stiffness_matrix());
+        if (rt->mode == kFemMechModeElastodynamics &&
+            rt->time_scheme == kFemMechTimeSchemeGeneralizedAlpha &&
+            cM_ref > 0.0 && cK_ref > 0.0) {
+            double max_keff = 0.0;
+            const auto &M_mat = rt->cpu_ops->mass_matrix();
+            const auto &D_mat = rt->cpu_ops->damping_matrix();
+            const auto &K_mat = rt->cpu_ops->stiffness_matrix();
+            for (int i = 0; i < rt->n_vdofs; ++i) {
+                const double dv = std::abs(cM_ref * M_mat(i, i) + cD_ref * D_mat(i, i) + cK_ref * K_mat(i, i));
+                max_keff = std::max(max_keff, dv);
+            }
+            double max_kpp = 0.0;
+            const auto &Kpp = rt->piezo.cpu_piezo_ops->k_phi_phi();
+            for (int a = 0; a < rt->piezo.n_phi_cond; ++a) {
+                max_kpp = std::max(max_kpp, std::abs(Kpp(a, a)));
+            }
+            const double s_dyn = (max_keff > 0.0 && max_kpp > 0.0)
+                ? std::sqrt(max_keff / (cK_ref * max_kpp))
+                : s_stat;
+            rt->piezo.s_phi_scale = (std::isfinite(s_dyn) && s_dyn > 0.0) ? s_dyn : s_stat;
+        } else {
+            rt->piezo.s_phi_scale = (std::isfinite(s_stat) && s_stat > 0.0) ? s_stat : 1.0;
+        }
+    }
 
-    // 7. Build lower & full union CSR (in roller frame if oblique roller active, mixed N_u + N_p if Taylor-Hood!)
+    // 7. Build lower & full union CSR (in roller frame if oblique roller active,
+    //    mixed N_u + N_p if Taylor-Hood, or N_u + N_phi if Piezoelectric!)
     const mfem::FiniteElementSpace *krot_fes =
         (rt->cpu_ops->has_any_rotation() || rt->green_lagrange_active)
             ? &rt->cpu_ops->u_fespace()
@@ -3446,6 +4202,24 @@ bool configure_gpu_mechanics_from_abi(
             rt->cpu_ops->k_rot_matrix(),
             *rt->cpu_ops->b_pu_matrix(), *rt->cpu_ops->c_pp_matrix(),
             rt->alpha_p_scale,
+            rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+            lower_csr, full_csr, krot_fes);
+        build_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(), nullptr, lab_lower_dummy, lab_full_csr, krot_fes);
+        if (rt->has_oblique_roller) {
+            build_union_csr_from_mfem(
+                rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+                rt->cpu_ops->k_rot_matrix(), &roller_Q9_host, disp_rot_lower_dummy, disp_rot_full_csr, krot_fes);
+        } else {
+            disp_rot_full_csr = lab_full_csr;
+        }
+    } else if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        build_piezo_saddle_union_csr_from_mfem(
+            rt->cpu_ops->mass_matrix(), rt->cpu_ops->damping_matrix(), rt->cpu_ops->stiffness_matrix(),
+            rt->cpu_ops->k_rot_matrix(),
+            rt->piezo.cpu_piezo_ops->k_phi_u(), rt->piezo.cpu_piezo_ops->k_phi_phi(),
+            rt->piezo.s_phi_scale,
             rt->has_oblique_roller ? &roller_Q9_host : nullptr,
             lower_csr, full_csr, krot_fes);
         build_union_csr_from_mfem(
@@ -3509,8 +4283,8 @@ bool configure_gpu_mechanics_from_abi(
         !gpu_upload_vector(roller_Q9_host, &rt->d_roller_Q9, "d_roller_Q9", error) ||
         !gpu_upload_vector(rt->mech_vertex_to_parent, &rt->d_mech_vertex_to_parent, "d_v2p", error) ||
         !gpu_upload_vector(rt->fm_vertex_to_mech, &rt->d_fm_vertex_to_mech, "d_fm2m", error) ||
-        !gpu_alloc_zero(8, &rt->d_scalar_tmp, "d_scalar_tmp", error) ||
-        !check_cuda(cudaMallocHost(reinterpret_cast<void **>(&rt->h_scalar_pinned), 8u * sizeof(double)),
+        !gpu_alloc_zero(12, &rt->d_scalar_tmp, "d_scalar_tmp", error) ||
+        !check_cuda(cudaMallocHost(reinterpret_cast<void **>(&rt->h_scalar_pinned), 12u * sizeof(double)),
                     "h_scalar_pinned", error)) {
         return false;
     }
@@ -3543,6 +4317,61 @@ bool configure_gpu_mechanics_from_abi(
             !gpu_alloc_zero(ntot, &rt->d_mixed_rhs, "d_mixed_rhs", error) ||
             !gpu_alloc_zero(ntot, &rt->d_mixed_sol, "d_mixed_sol", error) ||
             !gpu_alloc_zero(1u, &rt->d_max_pressure_res_rel, "d_max_pressure_res_rel", error)) {
+            return false;
+        }
+    }
+
+    // Pre-allocate Track B1 piezoelectric state, work, BC & saddle-point buffers (ZERO hot-loop malloc!)
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const auto &pops = *rt->piezo.cpu_piezo_ops;
+        const size_t nphi = static_cast<size_t>(rt->piezo.n_phi_cond);
+        const size_t ntot = static_cast<size_t>(nv) + nphi;
+        std::vector<double> q_static_h(nphi), q_gauss_h(nphi);
+        std::memcpy(q_static_h.data(), pops.q_phi_static().HostRead(), nphi * sizeof(double));
+        std::memcpy(q_gauss_h.data(), pops.q_gauss_rhs().HostRead(), nphi * sizeof(double));
+
+        std::vector<DevicePiezoElectricBcSpec> gpu_elec_specs;
+        std::vector<double> elec_tab_times, elec_tab_vals;
+        gpu_elec_specs.reserve(pops.electric_bcs().size());
+        for (const auto &bc : pops.electric_bcs()) {
+            DevicePiezoElectricBcSpec gs{};
+            gs.kind = bc.kind;
+            gs.voltage_v = bc.voltage_v;
+            gs.freq_hz = bc.frequency_hz;
+            gs.phase_rad = bc.phase_rad;
+            if (bc.envelope.is_active()) {
+                gs.env_kind = bc.envelope.kind;
+                for (int k = 0; k < 4; ++k) gs.env_params[k] = bc.envelope.params[k];
+                if (bc.envelope.kind == 4u || bc.envelope.kind == 6u) {
+                    pack_tabulated_piezo_bc(rt->piezo, bc.envelope.tabulated, gs, elec_tab_times, elec_tab_vals);
+                }
+            }
+            gpu_elec_specs.push_back(gs);
+        }
+        rt->piezo.n_elec_bcs = static_cast<int>(gpu_elec_specs.size());
+
+        if (!gpu_alloc_zero(nphi, &rt->piezo.d_phi, "piezo d_phi", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_prev, "piezo d_phi_prev", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_snap, "piezo d_phi_snap", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_prev_snap, "piezo d_phi_prev_snap", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_trial, "piezo d_phi_trial", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_dir, "piezo d_phi_dir", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp1, "piezo d_phi_tmp1", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp2, "piezo d_phi_tmp2", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_phi_tmp3, "piezo d_phi_tmp3", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_phi0, "piezo d_pd_phi0", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_phi_trial, "piezo d_pd_phi_trial", error) ||
+            !gpu_alloc_zero(nphi, &rt->piezo.d_pd_rphi0, "piezo d_pd_rphi0", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_rhs, "piezo d_mixed_rhs", error) ||
+            !gpu_alloc_zero(ntot, &rt->d_mixed_sol, "piezo d_mixed_sol", error) ||
+            !gpu_upload_vector(q_static_h, &rt->piezo.d_q_phi_static, "piezo q_static", error) ||
+            !gpu_upload_vector(q_gauss_h, &rt->piezo.d_q_gauss_rhs, "piezo q_gauss", error) ||
+            !gpu_upload_vector(pops.ess_mask(), &rt->piezo.d_phi_ess_mask, "piezo ess_mask", error) ||
+            !gpu_upload_vector(pops.ess_bc_owner(), &rt->piezo.d_phi_ess_bc_owner, "piezo ess_owner", error) ||
+            !gpu_upload_vector(pops.ess_spatial_weight(), &rt->piezo.d_phi_ess_weight, "piezo ess_wt", error) ||
+            !gpu_upload_vector(gpu_elec_specs, &rt->piezo.d_elec_bc_specs, "piezo bc specs", error) ||
+            !gpu_upload_vector(elec_tab_times, &rt->piezo.d_elec_tab_times, "piezo tab times", error) ||
+            !gpu_upload_vector(elec_tab_vals, &rt->piezo.d_elec_tab_values, "piezo tab vals", error)) {
             return false;
         }
     }
@@ -3669,6 +4498,89 @@ bool configure_gpu_mechanics_from_abi(
         rt->th_spmv_buf_bytes = std::max({buf_b, buf_bt, buf_cpp});
         if (rt->th_spmv_buf_bytes > 0 &&
             !check_cuda(cudaMalloc(&rt->d_th_spmv_buf, rt->th_spmv_buf_bytes), "alloc TH spmv buf", error)) {
+            return false;
+        }
+    }
+
+    // Upload Track B1 piezoelectric K_phi_u (N_phi x N_u) and K_phi_phi (N_phi x N_phi) CSR matrices,
+    // cuSPARSE descriptors, GPU piezo reconstruction table, and pre-factored SPD cuDSS Gauss solver!
+    if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+        const auto &pops = *rt->piezo.cpu_piezo_ops;
+        const auto &kpu_mat = pops.k_phi_u();
+        const auto &kpp_mat = pops.k_phi_phi();
+        const int nphi = rt->piezo.n_phi_cond;
+        const int kpu_nnz = kpu_mat.HostReadI()[nphi];
+        const int kpp_nnz = kpp_mat.HostReadI()[nphi];
+        rt->piezo.kpu_nnz = kpu_nnz;
+        rt->piezo.kpp_nnz = kpp_nnz;
+        std::vector<int> kpu_I(kpu_mat.HostReadI(), kpu_mat.HostReadI() + nphi + 1);
+        std::vector<int> kpu_J(kpu_mat.HostReadJ(), kpu_mat.HostReadJ() + kpu_nnz);
+        std::vector<double> kpu_V(kpu_mat.HostReadData(), kpu_mat.HostReadData() + kpu_nnz);
+        std::vector<int> kpp_I(kpp_mat.HostReadI(), kpp_mat.HostReadI() + nphi + 1);
+        std::vector<int> kpp_J(kpp_mat.HostReadJ(), kpp_mat.HostReadJ() + kpp_nnz);
+        std::vector<double> kpp_V(kpp_mat.HostReadData(), kpp_mat.HostReadData() + kpp_nnz);
+        size_t buf_kpu = 0, buf_kup = 0, buf_kpp = 0;
+        if (!gpu_upload_vector(kpu_I, &rt->piezo.d_Kpu_offsets, "piezo Kpu I", error) ||
+            !gpu_upload_vector(kpu_J, &rt->piezo.d_Kpu_columns, "piezo Kpu J", error) ||
+            !gpu_upload_vector(kpu_V, &rt->piezo.d_Kpu_val, "piezo Kpu V", error) ||
+            !gpu_upload_vector(kpp_I, &rt->piezo.d_Kpp_offsets, "piezo Kpp I", error) ||
+            !gpu_upload_vector(kpp_J, &rt->piezo.d_Kpp_columns, "piezo Kpp J", error) ||
+            !gpu_upload_vector(kpp_V, &rt->piezo.d_Kpp_val, "piezo Kpp V", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->piezo.spmv_vec_phi_in, nphi, rt->piezo.d_phi, CUDA_R_64F), "spmv phi_in", error) ||
+            !check_cusparse(cusparseCreateDnVec(&rt->piezo.spmv_vec_phi_out, nphi, rt->piezo.d_phi_tmp1, CUDA_R_64F), "spmv phi_out", error)) {
+            return false;
+        }
+        if (kpu_nnz > 0) {
+            if (!check_cusparse(cusparseCreateCsr(&rt->piezo.spmv_Kpu, nphi, nv, kpu_nnz,
+                    rt->piezo.d_Kpu_offsets, rt->piezo.d_Kpu_columns, rt->piezo.d_Kpu_val,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Kpu", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpu, rt->spmv_vec_x, rt->d_zero, rt->piezo.spmv_vec_phi_out,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kpu), "spmv_Kpu buf", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpu, rt->piezo.spmv_vec_phi_in, rt->d_zero, rt->spmv_vec_y,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kup), "spmv_Kup buf", error)) {
+                return false;
+            }
+        }
+        if (kpp_nnz > 0) {
+            if (!check_cusparse(cusparseCreateCsr(&rt->piezo.spmv_Kpp, nphi, nphi, kpp_nnz,
+                    rt->piezo.d_Kpp_offsets, rt->piezo.d_Kpp_columns, rt->piezo.d_Kpp_val,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F), "spmv_Kpp", error) ||
+                !check_cusparse(cusparseSpMV_bufferSize(
+                    rt->spmv_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    rt->d_one, rt->piezo.spmv_Kpp, rt->piezo.spmv_vec_phi_in, rt->d_zero, rt->piezo.spmv_vec_phi_out,
+                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, &buf_kpp), "spmv_Kpp buf", error)) {
+                return false;
+            }
+        }
+        rt->piezo.piezo_spmv_buf_bytes = std::max({buf_kpu, buf_kup, buf_kpp});
+        if (rt->piezo.piezo_spmv_buf_bytes > 0 &&
+            !check_cuda(cudaMalloc(&rt->piezo.d_piezo_spmv_buf, rt->piezo.piezo_spmv_buf_bytes),
+                        "alloc piezo spmv buf", error)) {
+            return false;
+        }
+        if (!build_device_piezo_recon_table(*rt->mesh_space, *rt->cpu_ops, pops, rt->piezo.recon_table, error)) {
+            return false;
+        }
+        // Pre-factor SPD K_phi_phi_elim ONCE on GPU via cuDSS (CUDSS_MTYPE_SPD) for Central Difference & t=0 init!
+        HostUnionCsrData kpp_lower, kpp_full;
+        build_piezo_gauss_spd_union_csr_from_mfem(kpp_mat, kpp_lower, kpp_full);
+        GpuElasticCudssConfig gcfg{};
+        gcfg.rel_tol = std::min(rt->mech_rel_tol, pops.gauss_rel_tol());
+        gcfg.abs_tol = std::min(rt->mech_abs_tol, pops.gauss_abs_tol());
+        gcfg.force_direct_policy = true;
+        gcfg.symmetric_indefinite = false;
+        HostRigidBodyBasis empty_rbm{};
+        std::vector<int> empty_pins;
+        bool gauss_vram_fb = false;
+        rt->piezo.gauss_solver = std::make_unique<GpuElasticCudssSolver>();
+        if (!rt->piezo.gauss_solver->initialize(
+                kpp_lower, kpp_full, pops.ess_mask(), empty_pins, empty_rbm,
+                gcfg, 0.0, 0.0, 1.0, 0.0, stream, gauss_vram_fb, error)) {
+            error = "FEM GPU piezo SPD Gauss cuDSS initialization failed: " + error;
             return false;
         }
     }
@@ -3811,7 +4723,8 @@ bool configure_gpu_mechanics_from_abi(
         !(rt->mode == kFemMechModeElastodynamics && rt->time_scheme == kFemMechTimeSchemeCentralDifference);
 
     if (needs_linear_solver) {
-        bool want_hypre = !rt->use_taylor_hood &&
+        const bool is_saddle = rt->use_taylor_hood || rt->piezo.active;
+        bool want_hypre = !is_saddle &&
                           ((rt->linear_solver_policy == kFemMechLinearSolverCeedHyprePcgAmg) ||
                            (rt->linear_solver_policy == kFemMechLinearSolverAuto && nv > 150000));
         if (!want_hypre) {
@@ -3822,13 +4735,16 @@ bool configure_gpu_mechanics_from_abi(
             ccfg.dt_refactor_max_ratio = rt->dt_refactor_max_ratio;
             ccfg.max_frozen_pcg_iters = rt->max_frozen_pcg_iters;
             ccfg.force_direct_policy =
-                (rt->linear_solver_policy == kFemMechLinearSolverCudssDirect) || rt->use_taylor_hood;
-            ccfg.symmetric_indefinite = rt->use_taylor_hood || rt->green_lagrange_active;
+                (rt->linear_solver_policy == kFemMechLinearSolverCudssDirect) || is_saddle;
+            ccfg.symmetric_indefinite = is_saddle || rt->green_lagrange_active;
 
             std::vector<uint8_t> solver_ess_mask = rt->essential_mask_host;
-            if (rt->use_taylor_hood || rt->green_lagrange_active) {
+            if (is_saddle || rt->green_lagrange_active) {
                 if (rt->use_taylor_hood) {
                     solver_ess_mask.resize(static_cast<size_t>(nv) + static_cast<size_t>(rt->n_p_dofs), 0u);
+                } else if (rt->piezo.active && rt->piezo.cpu_piezo_ops) {
+                    const auto &p_ess = rt->piezo.cpu_piezo_ops->ess_mask();
+                    solver_ess_mask.insert(solver_ess_mask.end(), p_ess.begin(), p_ess.end());
                 }
                 double max_diag = 1.0;
                 for (int r = 0; r < nv; ++r) {
@@ -3854,7 +4770,7 @@ bool configure_gpu_mechanics_from_abi(
                     lower_csr, full_csr, solver_ess_mask, rt->pin_dofs_host,
                     rigid_basis,
                     ccfg, cM_ref, cD_ref, cK_ref, dt_ref, stream, vram_fallback, cudss_err)) {
-                if (vram_fallback && !rt->use_taylor_hood &&
+                if (vram_fallback && !is_saddle &&
                     rt->linear_solver_policy == kFemMechLinearSolverAuto) {
                     rt->cudss_solver.reset();
                     want_hypre = true;
@@ -3955,6 +4871,8 @@ bool configure_gpu_mechanics_from_abi(
     sig = mix64(sig, static_cast<uint64_t>(rt->n_p_dofs));
     sig = mix64(sig, rt->green_lagrange_active ? 1ull : 0ull);
     sig = mix64(sig, static_cast<uint64_t>(rt->schoenberg_interface_count));
+    sig = mix64(sig, rt->piezo.active ? 1ull : 0ull);
+    sig = mix64(sig, static_cast<uint64_t>(rt->piezo.n_phi_cond));
     rt->config_signature = sig;
 
     rt->active = true;
@@ -3987,7 +4905,10 @@ bool configure_gpu_mechanics_from_abi(
             double rel_r = 0.0;
             if (!runtime_quasistatic_solve_with_dirichlet(
                     ctx, active_rt, active_rt.d_f_prev, active_rt.d_u, active_rt.spmv_Krot,
-                    stream, used_fpcg, rel_r, error)) {
+                    stream, used_fpcg, rel_r, error,
+                    active_rt.use_taylor_hood ? active_rt.d_p : nullptr,
+                    ctx.state.current_time,
+                    active_rt.piezo.active ? active_rt.piezo.d_phi : nullptr)) {
                 destroy_gpu_mechanics_runtime(ctx);
                 return false;
             }
@@ -4072,6 +4993,22 @@ bool configure_gpu_mechanics_from_abi(
                     active_rt.n_vdofs, 1.0, active_rt.d_rhs, -1.0, active_rt.d_tmp1, 0.0, nullptr,
                     active_rt.d_rhs, stream);
             }
+            if (active_rt.piezo.active) {
+                const size_t phibytes = static_cast<size_t>(active_rt.piezo.n_phi_cond) * sizeof(double);
+                if (!runtime_solve_piezo_gauss_gpu(
+                        ctx, active_rt, active_rt.d_u, ctx.state.current_time,
+                        active_rt.piezo.d_phi, stream, error) ||
+                    !check_cuda(cudaMemcpyAsync(active_rt.piezo.d_phi_prev, active_rt.piezo.d_phi,
+                                                phibytes, cudaMemcpyDeviceToDevice, stream),
+                                "copy piezo phi0->prev", error) ||
+                    !runtime_spmv_Kpu(active_rt, true, active_rt.piezo.d_phi, active_rt.d_tmp1, stream, error)) {
+                    destroy_gpu_mechanics_runtime(ctx);
+                    return false;
+                }
+                launch_axpy_combine3_kernel(
+                    active_rt.n_vdofs, 1.0, active_rt.d_rhs, -1.0, active_rt.d_tmp1, 0.0, nullptr,
+                    active_rt.d_rhs, stream);
+            }
             if (active_rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
                 launch_lumped_mass_accel_kernel(
                     active_rt.n_vdofs, active_rt.d_dirichlet_lab_mask, active_rt.d_lumped_mass,
@@ -4100,7 +5037,7 @@ bool configure_gpu_mechanics_from_abi(
     }
     return true;
 #else
-    (void)ctx; (void)desc; (void)ext; (void)v21; (void)v22;
+    (void)ctx; (void)desc; (void)ext; (void)v21; (void)v22; (void)piezo;
     error = "FEM GPU mechanics requires MFEM + CUDA build";
     return false;
 #endif
@@ -4227,8 +5164,10 @@ bool evaluate_gpu_mechanics_h_mel(
         double rel_r = 0.0;
         cusparseSpMatDescr_t krot_spmv = trial_mode ? rt.spmv_Krot_trial : rt.spmv_Krot;
         double *p_buf = rt.use_taylor_hood ? (trial_mode ? rt.d_pd_p_trial : rt.d_p) : nullptr;
+        double *phi_buf = rt.piezo.active ? (trial_mode ? rt.piezo.d_pd_phi_trial : rt.piezo.d_phi) : nullptr;
         const bool solve_ok = runtime_quasistatic_solve_with_dirichlet(
-            ctx, rt, rt.d_tmp3, u_buf, krot_spmv, stream, used_fpcg, rel_r, error, p_buf);
+            ctx, rt, rt.d_tmp3, u_buf, krot_spmv, stream, used_fpcg, rel_r, error,
+            p_buf, evaluation_time_s, phi_buf);
         if (trial_mode && rt.krot_table.enabled && rt.pd_ref_valid) {
             std::string restore_err;
             restore_gpu_solver_krot_from_ref(rt, stream, restore_err);
@@ -4450,6 +5389,13 @@ bool advance_gpu_mechanics_elastodynamics(
             return false;
         }
     }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev, rt.piezo.d_phi,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "save phi_prev", error)) {
+            return false;
+        }
+    }
 
     // Reassemble K_rot(m_next) into lab base_csr AND active solver CSR BEFORE advancing!
     if (rt.krot_table.enabled) {
@@ -4498,6 +5444,17 @@ bool advance_gpu_mechanics_elastodynamics(
         if (rt.krot_table.enabled && rt.spmv_Krot != nullptr) {
             if (!runtime_spmv(rt, rt.spmv_Krot, rt.d_u, rt.d_tmp2, stream, error)) return false;
             launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_tmp1, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_tmp1, stream);
+        }
+        if (rt.piezo.active) {
+            // Solve pre-factored SPD K_phi_phi phi^{n+1} = K_phi_u u^{n+1} + q_gauss (with V(t^{n+1}) lift)
+            // and add piezoelectric internal force +K_u_phi phi^{n+1} into Ku_next (d_tmp1)!
+            if (!runtime_solve_piezo_gauss_gpu(
+                    ctx, rt, rt.d_u, t_n_s + dt_s, rt.piezo.d_phi, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi, rt.d_tmp2, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_tmp1, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_tmp1, stream);
         }
         if (rt.pml.enabled) {
             // Advance PML memory synchronously to t^{n+1} BEFORE RHS correction (zero 1-step splitting lag!)
@@ -4825,6 +5782,29 @@ bool advance_gpu_mechanics_elastodynamics(
             launch_axpy_combine3_kernel(
                 rt.n_p_dofs, -cK * rt.alpha_p_scale, rt.d_p_tmp1, 0.0, nullptr, 0.0, nullptr, rt.d_p_tmp1, stream);
         }
+        if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+            // Evaluate V_D(t^{n+1}), lift -af*K_u_phi*Phi^n - one_m_af*K_u_phi*Phi_D^{n+1} into r_static,
+            // and form Gauss RHS r_phi = cK * s_phi * (q_phi_static - K_phi_u * u_pred + K_phi_phi * phi_dir)!
+            const int nphi = rt.piezo.n_phi_cond;
+            if (!runtime_evaluate_piezo_dirichlet_gpu(rt, t_n_s + dt_s, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_prev, rt.d_u_interp, stream, error) ||
+                !runtime_spmv_Kpu(rt, true, rt.piezo.d_phi_dir, rt.d_du, stream, error) ||
+                !runtime_spmv_Kpu(rt, false, rt.d_u_pred, rt.piezo.d_phi_tmp2, stream, error) ||
+                !runtime_spmv_Kpp(rt, rt.piezo.d_phi_dir, rt.piezo.d_phi_tmp3, stream, error)) {
+                return false;
+            }
+            launch_axpy_combine3_kernel(
+                rt.n_vdofs, 1.0, rt.d_ga_r_static, -af, rt.d_u_interp, -one_m_af, rt.d_du,
+                rt.d_ga_r_static, stream);
+            launch_axpy_combine3_kernel(
+                nphi, 1.0, rt.piezo.d_q_phi_static, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_phi_tmp3,
+                rt.piezo.d_phi_tmp1, stream);
+            launch_axpy_combine3_kernel(
+                nphi, cK * rt.piezo.s_phi_scale, rt.piezo.d_phi_tmp1, 0.0, nullptr, 0.0, nullptr,
+                rt.piezo.d_phi_tmp1, stream);
+            launch_mask_pinned_rhs_kernel(
+                nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp1, rt.piezo.d_phi_tmp1, stream);
+        }
 
         // 3. Synchronized predictor-corrector passes: 3 for PML, 2 for Barnett EdH (reusing factorized solver!), 1 otherwise
         const size_t psi_bytes = rt.pml.enabled
@@ -4881,6 +5861,15 @@ bool advance_gpu_mechanics_elastodynamics(
                     launch_axpy_combine3_kernel(
                         rt.n_p_dofs, rt.alpha_p_scale, rt.d_p_tmp2, 0.0, nullptr, 0.0, nullptr, rt.d_p_trial, stream);
                 }
+            } else if (rt.piezo.active) {
+                solve_ok = runtime_linear_solve_piezo(
+                    ctx, rt, rt.d_rhs, rt.piezo.d_phi_tmp1, rt.d_du, rt.piezo.d_phi_tmp2,
+                    dt_s, cM, cD, cK, rt.krot_table.enabled, stream, rel_r, error);
+                if (solve_ok) {
+                    launch_combine_piezo_potential_kernel(
+                        rt.piezo.n_phi_cond, rt.piezo.d_phi_ess_mask, rt.piezo.s_phi_scale,
+                        rt.piezo.d_phi_tmp2, rt.piezo.d_phi_dir, rt.piezo.d_phi_trial, stream);
+                }
             } else {
                 solve_ok = runtime_linear_solve(
                     ctx, rt, rt.d_rhs, rt.d_du, false, dt_s, cM, cD, cK,
@@ -4923,6 +5912,13 @@ bool advance_gpu_mechanics_elastodynamics(
                                             static_cast<size_t>(rt.n_p_dofs) * sizeof(double),
                                             cudaMemcpyDeviceToDevice, stream), "commit ga p", error) ||
                 !runtime_record_pressure_residual_gpu(rt, rt.d_u, rt.d_p, stream, error)) {
+                return false;
+            }
+        }
+        if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+            if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_phi_trial,
+                                            static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                            cudaMemcpyDeviceToDevice, stream), "commit ga phi", error)) {
                 return false;
             }
         }
@@ -4981,6 +5977,13 @@ bool capture_gpu_mechanics_snapshot(Context &ctx, std::string &error)
             return false;
         }
     }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const size_t phibytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_snap, rt.piezo.d_phi, phibytes, cudaMemcpyDeviceToDevice, stream), "snap phi", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev_snap, rt.piezo.d_phi_prev, phibytes, cudaMemcpyDeviceToDevice, stream), "snap phi_prev", error)) {
+            return false;
+        }
+    }
     rt.snap_barnett_t0_initialized = rt.barnett_t0_initialized;
     rt.fdt.snap_step_counter = rt.fdt.step_counter;
     rt.snap_current_mech_time_s = rt.current_mech_time_s;
@@ -5024,6 +6027,13 @@ bool restore_gpu_mechanics_snapshot(Context &ctx, std::string &error)
         const size_t pbytes = static_cast<size_t>(rt.n_p_dofs) * sizeof(double);
         if (!check_cuda(cudaMemcpyAsync(rt.d_p, rt.d_p_snap, pbytes, cudaMemcpyDeviceToDevice, stream), "restore p", error) ||
             !check_cuda(cudaMemcpyAsync(rt.d_p_prev, rt.d_p_prev_snap, pbytes, cudaMemcpyDeviceToDevice, stream), "restore p_prev", error)) {
+            return false;
+        }
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const size_t phibytes = static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double);
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_phi_snap, phibytes, cudaMemcpyDeviceToDevice, stream), "restore phi", error) ||
+            !check_cuda(cudaMemcpyAsync(rt.piezo.d_phi_prev, rt.piezo.d_phi_prev_snap, phibytes, cudaMemcpyDeviceToDevice, stream), "restore phi_prev", error)) {
             return false;
         }
     }
@@ -5100,6 +6110,13 @@ bool restore_gpu_mechanics_primal_dual_reference(
             return false;
         }
     }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0 && rt.piezo.d_phi != nullptr && rt.piezo.d_pd_phi0 != nullptr) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_pd_phi0,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "restore PD phi0->d_phi", error)) {
+            return false;
+        }
+    }
     return restore_gpu_solver_krot_from_ref(rt, stream, error);
 #else
     (void)ctx; (void)error;
@@ -5137,12 +6154,14 @@ bool capture_gpu_mechanics_primal_dual_reference(
     if (!runtime_evaluate_acoustic_drives(rt, ctx.state.current_time, stream, error)) return false;
     launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_f_mel, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_pd_f0, stream);
 
-    // Solve u0 (and p0 if Taylor-Hood) for m0 (fresh equilibrium with exact non-zero Dirichlet lift & K_rot(m0)!)
+    // Solve u0 (and p0 if Taylor-Hood, or phi0 if Piezo) for m0 (fresh equilibrium with exact non-zero Dirichlet lift & K_rot(m0)!)
     bool used_fpcg = false;
     double rel_r = 0.0;
     if (!runtime_quasistatic_solve_with_dirichlet(
             ctx, rt, rt.d_pd_f0, rt.d_pd_u0, rt.spmv_Krot, stream, used_fpcg, rel_r, error,
-            rt.use_taylor_hood ? rt.d_pd_p0 : nullptr)) {
+            rt.use_taylor_hood ? rt.d_pd_p0 : nullptr,
+            ctx.state.current_time,
+            rt.piezo.active ? rt.piezo.d_pd_phi0 : nullptr)) {
         return false;
     }
     if (!check_cuda(cudaMemcpyAsync(rt.d_u, rt.d_pd_u0, bytes, cudaMemcpyDeviceToDevice, stream), "copy u0->d_u", error)) {
@@ -5155,7 +6174,14 @@ bool capture_gpu_mechanics_primal_dual_reference(
             return false;
         }
     }
-    // Compute residual r0 = (K + K_rot(m0)) * u0 [+ B^T * p0] - f0 (preserves exact non-zero Dirichlet reaction!)
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!check_cuda(cudaMemcpyAsync(rt.piezo.d_phi, rt.piezo.d_pd_phi0,
+                                        static_cast<size_t>(rt.piezo.n_phi_cond) * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, stream), "copy phi0->d_phi", error)) {
+            return false;
+        }
+    }
+    // Compute residual r0 = (K + K_rot(m0)) * u0 [+ B^T * p0 | + K_u_phi * phi0] - f0 (preserves exact non-zero Dirichlet reaction!)
     if (!runtime_spmv(rt, rt.spmv_K, rt.d_pd_u0, rt.d_tmp1, stream, error)) return false;
     if (rt.krot_table.enabled && rt.spmv_Krot != nullptr) {
         if (!runtime_spmv(rt, rt.spmv_Krot, rt.d_pd_u0, rt.d_pd_Krot0_u0, stream, error)) return false;
@@ -5174,6 +6200,18 @@ bool capture_gpu_mechanics_primal_dual_reference(
         }
         launch_axpy_combine3_kernel(
             rt.n_p_dofs, 1.0, rt.d_p_tmp1, -1.0, rt.d_p_tmp2, 0.0, nullptr, rt.d_pd_rp0, stream);
+    }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!runtime_spmv_Kpu(rt, true, rt.piezo.d_pd_phi0, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_pd_r0, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r0, stream);
+        // Reference Gauss residual r_phi0 = K_phi_u * u0 - K_phi_phi * phi0 + q_gauss_rhs
+        if (!runtime_spmv_Kpu(rt, false, rt.d_pd_u0, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpp(rt, rt.piezo.d_pd_phi0, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        launch_axpy_combine3_kernel(
+            rt.piezo.n_phi_cond, 1.0, rt.piezo.d_phi_tmp1, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_pd_rphi0, stream);
     }
     rt.pd_ref_valid = true;
     return true;
@@ -5222,7 +6260,9 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
     double rel_r = 0.0;
     const bool solve_ok = runtime_quasistatic_solve_with_dirichlet(
         ctx, rt, rt.d_pd_f_trial, rt.d_pd_u_trial, rt.spmv_Krot_trial, stream, used_fpcg, rel_r, error,
-        rt.use_taylor_hood ? rt.d_pd_p_trial : nullptr);
+        rt.use_taylor_hood ? rt.d_pd_p_trial : nullptr,
+        ctx.state.current_time,
+        rt.piezo.active ? rt.piezo.d_pd_phi_trial : nullptr);
     // Restore active solver K_rot(m0) immediately so even rejected trials leave ZERO side effects!
     if (rt.krot_table.enabled) {
         std::string restore_err;
@@ -5275,6 +6315,10 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
         if (!runtime_spmv_B(rt, true, rt.d_pd_p_trial, rt.d_tmp2, stream, error)) return false;
         launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_r_trial, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r_trial, stream);
     }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        if (!runtime_spmv_Kpu(rt, true, rt.piezo.d_pd_phi_trial, rt.d_tmp2, stream, error)) return false;
+        launch_axpy_combine3_kernel(n, 1.0, rt.d_pd_r_trial, 1.0, rt.d_tmp2, 0.0, nullptr, rt.d_pd_r_trial, stream);
+    }
 
     // 5. Exact primal-dual identity on GPU (04 §2.3 & v2.1 mixed Taylor-Hood):
     //      Delta E_mech* = -0.5 * (f1 - f0)^T (u1 + u0) + 0.5 * (r1 + r0)^T (u1 - u0)
@@ -5316,6 +6360,31 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
     } else {
         cudaMemsetAsync(rt.d_scalar_tmp + 4, 0, sizeof(double), stream);
     }
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_spmv_Kpu(rt, false, rt.d_pd_u_trial, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpp(rt, rt.piezo.d_pd_phi_trial, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        // r_phi1 = K_phi_u * u1 - K_phi_phi * phi1 + q_gauss_rhs
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp1, -1.0, rt.piezo.d_phi_tmp2, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_phi_tmp1, stream);
+        // d_phi_tmp1 = r_phi1 + r_phi0; d_phi_tmp2 = phi1 - phi0
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_pd_rphi0, 0.0, nullptr,
+            rt.piezo.d_phi_tmp1, stream);
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_pd_phi_trial, -1.0, rt.piezo.d_pd_phi0, 0.0, nullptr,
+            rt.piezo.d_phi_tmp2, stream);
+        if (!check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi_tmp1, 1,
+                                     rt.piezo.d_phi_tmp2, 1, rt.d_scalar_tmp + 5),
+                          "PD piezo residual term", error)) {
+            return false;
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 5, 0, sizeof(double), stream);
+    }
 
     // Also compute E_mel(m_trial, u_trial) into d_scalar_tmp[2] (exact quadrature for rotational part!)
     auto &h_mel = ctx.gpu_state.device.fields.h_mel;
@@ -5323,16 +6392,17 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
         rt, m_trial.x, m_trial.y, m_trial.z, rt.d_pd_u_trial,
         h_mel.x, h_mel.y, h_mel.z, rt.d_scalar_tmp + 2, stream);
 
-    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 5u * sizeof(double),
+    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 6u * sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read PD scalars", error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync PD scalars", error)) {
         return false;
     }
-    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 5u * sizeof(double));
+    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 6u * sizeof(double));
 
     out_delta_e_mech_star_j =
         -0.5 * rt.h_scalar_pinned[0] + 0.5 * rt.h_scalar_pinned[1] +
-        0.5 * rt.h_scalar_pinned[3] - 0.5 * rt.h_scalar_pinned[4];
+        0.5 * rt.h_scalar_pinned[3] - 0.5 * rt.h_scalar_pinned[4] +
+        0.5 * rt.h_scalar_pinned[5];
     out_e_mel_trial_j = rt.h_scalar_pinned[2];
     return true;
 #else
@@ -5423,26 +6493,87 @@ bool refresh_gpu_mechanics_energies(Context &ctx, std::string &error)
         cudaMemsetAsync(rt.d_scalar_tmp + 3, 0, sizeof(double), stream);
     }
 
+    int max_phi_idx_1based = 0;
+    if (rt.piezo.active && rt.piezo.n_phi_cond > 0) {
+        const int nphi = rt.piezo.n_phi_cond;
+        if (!runtime_spmv_Kpp(rt, rt.piezo.d_phi, rt.piezo.d_phi_tmp1, stream, error) ||
+            !runtime_spmv_Kpu(rt, false, rt.d_u, rt.piezo.d_phi_tmp2, stream, error)) {
+            return false;
+        }
+        // d_scalar_tmp[4] = phi^T K_phi_phi phi  (E_elec = 0.5 * this)
+        // d_scalar_tmp[5] = phi^T K_phi_u u      (u^T K_u_phi phi)
+        if (!check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi, 1,
+                                     rt.piezo.d_phi_tmp1, 1, rt.d_scalar_tmp + 4), "phiKppPhi", error) ||
+            !check_cublas(cublasDdot(rt.cublas_handle, nphi, rt.piezo.d_phi, 1,
+                                     rt.piezo.d_phi_tmp2, 1, rt.d_scalar_tmp + 5), "phiKpuU", error)) {
+            return false;
+        }
+        // Free+floating Gauss residual r_g = K_phi_u u - K_phi_phi phi + q_gauss_rhs
+        launch_axpy_combine3_kernel(
+            nphi, 1.0, rt.piezo.d_phi_tmp2, -1.0, rt.piezo.d_phi_tmp1, 1.0, rt.piezo.d_q_gauss_rhs,
+            rt.piezo.d_phi_tmp3, stream);
+        launch_mask_pinned_rhs_kernel(
+            nphi, rt.piezo.d_phi_ess_mask, rt.piezo.d_phi_tmp3, rt.piezo.d_phi_tmp3, stream);
+        if (!check_cublas(cublasDnrm2(rt.cublas_handle, nphi, rt.piezo.d_phi_tmp3, 1, rt.d_scalar_tmp + 6),
+                          "gauss_res_norm", error)) {
+            return false;
+        }
+        // Read max |phi| index via cuBLAS host-mode (outside hot loop), always restoring device pointer mode
+        const cublasStatus_t st_host = cublasSetPointerMode(rt.cublas_handle, CUBLAS_POINTER_MODE_HOST);
+        const cublasStatus_t st_amax = (st_host == CUBLAS_STATUS_SUCCESS)
+            ? cublasIdamax(rt.cublas_handle, nphi, rt.piezo.d_phi, 1, &max_phi_idx_1based)
+            : st_host;
+        const cublasStatus_t st_dev = cublasSetPointerMode(rt.cublas_handle, CUBLAS_POINTER_MODE_DEVICE);
+        if (!check_cublas(st_host, "idamax host mode", error) ||
+            !check_cublas(st_amax, "idamax phi", error) ||
+            !check_cublas(st_dev, "restore dev mode", error)) {
+            return false;
+        }
+        if (max_phi_idx_1based >= 1 && max_phi_idx_1based <= nphi) {
+            if (!check_cuda(cudaMemcpyAsync(rt.d_scalar_tmp + 7,
+                                            rt.piezo.d_phi + (max_phi_idx_1based - 1),
+                                            sizeof(double), cudaMemcpyDeviceToDevice, stream),
+                            "copy max_phi_val", error)) {
+                return false;
+            }
+        } else {
+            cudaMemsetAsync(rt.d_scalar_tmp + 7, 0, sizeof(double), stream);
+        }
+    } else {
+        cudaMemsetAsync(rt.d_scalar_tmp + 4, 0, 4u * sizeof(double), stream);
+    }
+
     if (rt.spmv_Kif != nullptr) {
         if (!runtime_spmv(rt, rt.spmv_Kif, rt.d_u, rt.d_tmp1, stream, error) ||
-            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_u, 1, rt.d_tmp1, 1, rt.d_scalar_tmp + 4),
+            !check_cublas(cublasDdot(rt.cublas_handle, n, rt.d_u, 1, rt.d_tmp1, 1, rt.d_scalar_tmp + 8),
                           "uKifu energy", error)) {
             return false;
         }
     } else {
-        cudaMemsetAsync(rt.d_scalar_tmp + 4, 0, sizeof(double), stream);
+        cudaMemsetAsync(rt.d_scalar_tmp + 8, 0, sizeof(double), stream);
     }
 
-    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 5u * sizeof(double),
+    if (!check_cuda(cudaMemcpyAsync(rt.h_scalar_pinned, rt.d_scalar_tmp, 9u * sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read energies", error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync energies", error)) {
         return false;
     }
-    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 5u * sizeof(double));
+    record_device_control_scalar_to_host(ctx.transfer_audit.audit, 9u * sizeof(double));
     rt.last_e_el_j = rt.green_lagrange_active ? gl_e_el : (0.5 * (rt.h_scalar_pinned[0] + rt.h_scalar_pinned[3]));
     rt.last_e_kin_el_j = (rt.mode == kFemMechModeQuasistatic) ? 0.0 : (0.5 * rt.h_scalar_pinned[1]);
     rt.last_e_mel_j = rt.h_scalar_pinned[2];
-    rt.last_interface_energy_j = 0.5 * rt.h_scalar_pinned[4];
+    rt.last_interface_energy_j = 0.5 * rt.h_scalar_pinned[8];
+    if (rt.piezo.active) {
+        rt.last_e_elec_j = 0.5 * rt.h_scalar_pinned[4];
+        rt.last_h_piezo_j = rt.last_e_el_j + rt.h_scalar_pinned[5] - rt.last_e_elec_j;
+        rt.last_gauss_residual_norm = rt.h_scalar_pinned[6];
+        rt.last_max_abs_phi_e_v = std::abs(rt.h_scalar_pinned[7]);
+    } else {
+        rt.last_e_elec_j = 0.0;
+        rt.last_h_piezo_j = 0.0;
+        rt.last_gauss_residual_norm = 0.0;
+        rt.last_max_abs_phi_e_v = 0.0;
+    }
     return true;
 #else
     (void)ctx; (void)error;
@@ -5510,6 +6641,33 @@ bool query_gpu_mechanics_v22_telemetry(
     out.interface_energy_j = rt.last_interface_energy_j;
     out.min_deformation_jacobian = rt.min_deformation_jacobian;
     out.max_green_lagrange_strain = rt.max_green_lagrange_strain;
+    return true;
+}
+
+bool query_gpu_mechanics_piezo_telemetry(
+    Context &ctx,
+    fullmag_fem_mechanics_piezo_telemetry_v1 &out,
+    std::string &error)
+{
+    error.clear();
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1));
+    if (!gpu_mechanics_is_active(ctx) || !ctx.gpu_mechanics->piezo.active) {
+        return true;
+    }
+    if (!refresh_gpu_mechanics_energies(ctx, error)) {
+        return false;
+    }
+    const auto &rt = *ctx.gpu_mechanics;
+    out.piezo_active = 1u;
+    out.potential_order = rt.piezo.potential_order;
+    out.potential_dofs = static_cast<uint64_t>(std::max(0, rt.piezo.n_phi_cond));
+    out.floating_electrode_dofs = static_cast<uint64_t>(std::max(0, rt.piezo.n_floating_dofs));
+    out.e_elec_j = rt.last_e_elec_j;
+    out.h_piezo_j = rt.last_h_piezo_j;
+    out.gauss_residual_norm = rt.last_gauss_residual_norm;
+    out.max_abs_phi_e_v = rt.last_max_abs_phi_e_v;
     return true;
 }
 
@@ -5672,6 +6830,12 @@ bool copy_gpu_mechanics_field_f64(
     launch_reconstruct_mechanical_fields_kernel(
         rt.recon, rt.csr_triple, m.x, m.y, m.z, rt.d_u, rt.d_v, stream,
         rt.use_taylor_hood ? rt.d_p : nullptr, dm_x, dm_y, dm_z, allow_barnett_edh);
+    if (rt.piezo.active) {
+        launch_reconstruct_piezo_fields_kernel(
+            rt.piezo.recon_table, rt.d_u, rt.piezo.d_phi,
+            rt.recon.d_out_phi_e, rt.recon.d_out_e_field3, rt.recon.d_out_d_field3,
+            rt.recon.d_out_sigma6, stream);
+    }
 
     const double *src = nullptr;
     uint64_t need = 0;
@@ -5689,6 +6853,9 @@ bool copy_gpu_mechanics_field_f64(
         case FULLMAG_FEM_MECH_FIELD_GL_STRAIN: src = rt.recon.d_out_gl_strain6; need = nv * 6u; break;
         case FULLMAG_FEM_MECH_FIELD_PK2_STRESS: src = rt.recon.d_out_pk2_stress6; need = nv * 6u; break;
         case FULLMAG_FEM_MECH_FIELD_PK1_STRESS: src = rt.recon.d_out_pk1_stress9; need = nv * 9u; break;
+        case FULLMAG_FEM_MECH_FIELD_PHI_E: src = rt.recon.d_out_phi_e; need = nv; break;
+        case FULLMAG_FEM_MECH_FIELD_E_FIELD: src = rt.recon.d_out_e_field3; need = nv * 3u; break;
+        case FULLMAG_FEM_MECH_FIELD_D_FIELD: src = rt.recon.d_out_d_field3; need = nv * 3u; break;
         default:
             error = "copy_gpu_mechanics_field_f64 unsupported field_kind=" + std::to_string(field_kind);
             return false;
