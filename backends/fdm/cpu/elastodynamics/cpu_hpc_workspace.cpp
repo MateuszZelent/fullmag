@@ -3789,7 +3789,7 @@ bool cpu_hpc_assemble_quasistatic_rhs_with_piezo_mode(
         }
         if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
             std::vector<double> prev_g(ws.n_ghost, 0.0);
-            for (int iter = 0; iter < 16; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 prev_g = ws.matvec_g_lin;
                 if (!solve_boundary_ghost_closure_cpu(
                         ws, ux0.data(), uy0.data(), uz0.data(),
@@ -3941,7 +3941,7 @@ bool cpu_hpc_apply_stiffness_matvec_with_extra_stress(
         }
         if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
             std::vector<double> prev_g(ws.n_ghost, 0.0);
-            for (int iter = 0; iter < 16; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 prev_g = ws.matvec_g_lin;
                 if (!solve_boundary_ghost_closure_cpu(
                         ws, ux.data(), uy.data(), uz.data(),
@@ -4200,7 +4200,7 @@ bool cpu_hpc_evaluate_forces(
         }
         if (ws.n_ghost > 0u && cpu_hpc_piezo_has_nonzero_shear(ws)) {
             std::vector<double> prev_g(ws.n_ghost, 0.0);
-            for (int iter = 0; iter < 16; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 prev_g = ws.ghost_eps;
                 if (!solve_boundary_ghost_closure_cpu(
                         ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
@@ -5393,7 +5393,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
         if (!mpi_active && solve_ghost_if_needed && ws.n_ghost > 0u &&
             (!ws.has_any_kv || ws.bdf2_valid_steps == 0u) && cpu_hpc_piezo_has_nonzero_shear(ws)) {
             std::vector<double> prev_g(ws.n_ghost, 0.0);
-            for (int iter = 0; iter < 16; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 prev_g = local_ghost;
                 if (!solve_boundary_ghost_closure_cpu(
                         ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),

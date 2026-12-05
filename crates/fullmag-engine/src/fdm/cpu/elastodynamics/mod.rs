@@ -2110,7 +2110,7 @@ impl FdmCpuElastodynamicsEngine {
                 .has_ghost_tractions
                 .then_some(&self.scratch.ghost_tractions);
             let mut prev_ghost = vec![0.0_f64; ng];
-            for _iter in 0..16 {
+            for _iter in 0..64 {
                 prev_ghost.copy_from_slice(&state.ghost_eps);
                 let _ = solve_boundary_ghost_closure_with_source(
                     &self.grid,

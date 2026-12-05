@@ -257,7 +257,7 @@ pub fn apply_linear_stiffness_viscous_action_mode(
             }
             if ng > 0 && has_piezo_shear {
                 let mut prev_ghost = vec![0.0_f64; ng];
-                for _iter in 0..16 {
+                for _iter in 0..64 {
                     prev_ghost.copy_from_slice(ghost_buf);
                     let _ = solve_boundary_ghost_closure_v21(
                         grid,
@@ -310,7 +310,7 @@ pub fn apply_linear_stiffness_viscous_action_mode(
                         true,
                         &mut scratch.piezo_state,
                     )?;
-                    if max_dg <= 1.0e-14 * (max_g + 1.0e-15) {
+                    if max_dg <= 1.0e-15 * (max_g + 1.0e-18) {
                         break;
                     }
                 }

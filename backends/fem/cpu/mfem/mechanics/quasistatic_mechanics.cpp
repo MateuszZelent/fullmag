@@ -3172,7 +3172,12 @@ bool QuasistaticMechanicsSolver::solve_for_load_piezo(
             ku_free_nrm2 += ku(i) * ku(i);
         }
     }
-    const double u_scale = std::max({std::sqrt(u_den2), std::sqrt(ku_free_nrm2), std::sqrt(kup_free_nrm2)});
+    const double u_scale = std::max({
+        std::sqrt(u_den2),
+        std::sqrt(ku_free_nrm2),
+        std::sqrt(kup_free_nrm2),
+        kup_phi.Norml2(),
+    });
     const double rel_res_u = std::sqrt(u_num2) / (u_scale + 1e-30);
 
     const double e_el = ops_->compute_elastic_energy(out_u_mech);

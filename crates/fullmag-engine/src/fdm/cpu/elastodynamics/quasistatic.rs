@@ -1381,15 +1381,32 @@ fn solve_quasistatic_equilibrium_primal_src(
     if !rhs_norm.is_finite() {
         return Err(EngineError::new("non-finite quasistatic equilibrium load"));
     }
-    if rhs_norm == 0.0 {
+    let stress_force_scale = {
+        let ax = grid.cell_m[1] * grid.cell_m[2];
+        let ay = grid.cell_m[0] * grid.cell_m[2];
+        let az = grid.cell_m[0] * grid.cell_m[1];
+        let mut sum_sq = 0.0_f64;
+        for (c, &mid) in grid.material_id_mask.iter().enumerate() {
+            if mid != 0 {
+                let s = scratch.cell_sigma_norm[c];
+                sum_sq += (s[0] * ax).powi(2) + (s[1] * ay).powi(2) + (s[2] * az).powi(2);
+            }
+        }
+        sum_sq.sqrt()
+    };
+    if rhs_norm == 0.0 || (stress_force_scale > 0.0 && rhs_norm <= 1.0e-13 * stress_force_scale) {
         ux.copy_from_slice(&u_lift_x);
         uy.copy_from_slice(&u_lift_y);
         uz.copy_from_slice(&u_lift_z);
         return Ok(QuasistaticSolveReport {
             iterations: 0,
-            rel_residual: 0.0,
-            abs_residual: 0.0,
-            rhs_norm: 0.0,
+            rel_residual: if stress_force_scale > 0.0 {
+                rhs_norm / stress_force_scale
+            } else {
+                0.0
+            },
+            abs_residual: rhs_norm,
+            rhs_norm,
             rbm_nullspace_dim: rbm_modes.len(),
             pin_dofs,
         });
@@ -1540,7 +1557,8 @@ fn solve_quasistatic_equilibrium_primal_src(
     };
 
     let target_rtol = rtol.clamp(1.0e-15, 1.0e-3);
-    let max_pcg_iters = max_iters.max(grid.total_face_dofs() * 2).max(200);
+    let dof_mult = if grid.piezo.is_some() { 8 } else { 2 };
+    let max_pcg_iters = max_iters.max(grid.total_face_dofs() * dof_mult).max(200);
     let init_rel_res = norm3(&rx, &ry, &rz) / rhs_norm;
     let mut iters = 0usize;
 

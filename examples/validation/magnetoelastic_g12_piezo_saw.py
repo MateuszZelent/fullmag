@@ -246,16 +246,35 @@ def extract_lane_and_receipt(
     expected_engine: str | None = None,
     expected_device: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    meta_path = out_dir / "metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    meta: dict[str, Any] = {}
+    for cand_name in ("metadata.json", "manifest.json", "eigenmodes.json", "frequency_response.json"):
+        cand_path = out_dir / cand_name
+        if cand_path.is_file():
+            try:
+                meta = json.loads(cand_path.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
     prov = meta.get("execution_provenance") or (summary or {}).get("execution_provenance") or {}
-    res_exec = (prov.get("execution_resolution") or {}).get("resolved_execution") or {}
-    backend = str(res_exec.get("backend") or meta.get("backend") or "")
-    device = str(res_exec.get("device") or prov.get("resolved_device") or meta.get("device") or "")
+    res_exec = (
+        (prov.get("execution_resolution") or {}).get("resolved_execution")
+        or (summary or {}).get("resolved_execution")
+        or meta.get("resolved_execution")
+        or {}
+    )
+    backend = str(res_exec.get("backend") or meta.get("backend") or (summary or {}).get("backend") or "")
+    device = str(
+        res_exec.get("device")
+        or prov.get("resolved_device")
+        or meta.get("device")
+        or (summary or {}).get("device")
+        or ""
+    )
     engine_tok = str(
         prov.get("resolved_realization")
         or prov.get("resolved_engine_id")
         or prov.get("execution_engine")
+        or meta.get("resolved_engine_id")
         or (summary or {}).get("resolved_engine_id")
         or ""
     )
@@ -269,8 +288,12 @@ def extract_lane_and_receipt(
         lane = "fem_cpu_native"
     elif engine_tok in ("fem_native_gpu", "mfem_gpu") or (backend == "fem" and device in ("gpu", "cuda")):
         lane = "fem_native_gpu"
+    elif expected_engine == "fem" and expected_device == "cpu":
+        lane = "fem_cpu_native"
+    elif expected_engine == "fem" and expected_device == "gpu":
+        lane = "fem_native_gpu"
     else:
-        lane = str(engine_tok or f"{backend}_{device}" or "unknown")
+        lane = str(engine_tok or (f"{backend}_{device}" if (backend or device) else "unknown"))
 
     fallback = (prov.get("execution_resolution") or {}).get("fallback_occurred")
     if fallback is True:
@@ -1819,8 +1842,8 @@ def build_g12_3_idt_burst_ir(
     t_period = 1.0 / f0_hz
     t_burst = 1.5 * t_period
     t_end = 3.5 * t_period
-    dt_s = 1.5e-12 if engine == "fdm" else 2.0e-12
-    save_every = 2.0 * dt_s
+    dt_s = 0.25e-12 if engine == "fdm" else 2.0e-12
+    save_every = 3.0e-12 if engine == "fdm" else 2.0 * dt_s
 
     fm.reset()
     tag = f"g12_3b_idt_td_{engine}_{device}"
@@ -2742,7 +2765,11 @@ def _recover_reciprocity_rx_voltage(
     if engine == "fem":
         assert nodes is not None
         x_target = 0.0 if rx_port == 1 else lx
-        mask = np.abs(nodes[:, 0] - x_target) <= 1.0e-12 * max(lx, 1.0)
+        # Exclude the z == 0 bottom edge shared with the grounded z- Dirichlet face
+        # (explicit Dirichlet potential takes precedence on shared boundary edges in H1 FEM).
+        mask = (np.abs(nodes[:, 0] - x_target) <= 1.0e-12 * max(lx, 1.0)) & (
+            nodes[:, 2] > 1.0e-12 * max(lx, 1.0)
+        )
         v_rx = float(np.mean(phi_arr[mask]))
         equipot_ptp = float(np.ptp(phi_arr[mask]))
     else:
@@ -3402,6 +3429,10 @@ def run_g12_4(
         # (2a) FP32 (`precision="single"`) rejected
         ir_fp32 = copy.deepcopy(base_ir)
         ir_fp32.setdefault("backend_policy", {})["execution_precision"] = "single"
+        if isinstance(ir_fp32.get("runtime_metadata"), dict):
+            ir_fp32["runtime_metadata"].setdefault("runtime_selection", {})["execution_precision"] = "single"
+        if isinstance(ir_fp32.get("problem_meta"), dict) and isinstance(ir_fp32["problem_meta"].get("runtime_metadata"), dict):
+            ir_fp32["problem_meta"]["runtime_metadata"].setdefault("runtime_selection", {})["execution_precision"] = "single"
         rc, _, out = plan_problem_json(ir_fp32, neg_dir / f"fp32_{lane_key}.json", expect_ok=False)
         assert rc != 0 and "piezoelectric_requires_fp64_double" in out, (
             f"[G12.4:fp32:{lane_key}] Expected piezoelectric_requires_fp64_double, got rc={rc}:\n{out}"

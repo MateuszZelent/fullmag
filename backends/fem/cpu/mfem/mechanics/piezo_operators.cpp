@@ -623,7 +623,7 @@ bool FemPiezoOperators::initialize(
     n_floating_dofs_ = 0;
     has_time_varying_dirichlet_ = false;
 
-    if (!mesh_space.submesh || !elastic_ops.u_fespace()) {
+    if (!mesh_space.submesh || elastic_ops.n_vdofs() <= 0) {
         error = "FemPiezoOperators::initialize requires initialized MechanicalSubMeshSpace and FemElasticOperators";
         return false;
     }
@@ -647,7 +647,7 @@ bool FemPiezoOperators::initialize(
     }
 
     mfem::Mesh &sub = *mesh_space.submesh;
-    const mfem::FiniteElementSpace &u_fespace = *elastic_ops.u_fespace();
+    const mfem::FiniteElementSpace &u_fespace = elastic_ops.u_fespace();
     const int n_u_dofs = u_fespace.GetVSize();
 
     phi_fec_ = std::make_unique<mfem::H1_FECollection>(static_cast<int>(potential_order_), 3);
@@ -1302,7 +1302,9 @@ bool FemPiezoOperators::initialize(
             ess_dofs_arr.Append(i);
         }
     }
-    k_phi_phi_elim_->EliminateRowsCols(ess_dofs_arr, mfem::Operator::DIAG_ONE);
+    for (int k = 0; k < ess_dofs_arr.Size(); ++k) {
+        k_phi_phi_elim_->EliminateRowCol(ess_dofs_arr[k], mfem::Operator::DIAG_ONE);
+    }
     // Scale essential diagonals to ess_diag for uniform conditioning.
     for (int k = 0; k < ess_dofs_arr.Size(); ++k) {
         const int d = ess_dofs_arr[k];
@@ -1337,7 +1339,7 @@ bool FemPiezoOperators::initialize(
         if (gauss_direct_kind_ == GaussDirectKind::None) {
             ensure_mpi_initialized();
             MumpsElasticConfig mcfg{};
-            mcfg.symmetry = MumpsSymmetryKind::SymmetricPositiveDefinite;
+            mcfg.symmetry = MumpsSymmetryKind::Spd;
             mcfg.use_blr = false;
             mcfg.rel_tol = gauss_rel_tol_;
             mumps_gauss_solver_ = std::make_unique<MpiMumpsElasticSolver>();
@@ -1680,7 +1682,7 @@ bool FemPiezoOperators::reconstruct_piezo_fields(
     std::string &error) const
 {
     error.clear();
-    if (!mesh_space_ || !mesh_space_->submesh || !elastic_ops_ || !elastic_ops_->u_fespace()) {
+    if (!mesh_space_ || !mesh_space_->submesh || !elastic_ops_ || elastic_ops_->n_vdofs() <= 0) {
         error = "FemPiezoOperators::reconstruct_piezo_fields called before initialize()";
         return false;
     }
@@ -1701,7 +1703,7 @@ bool FemPiezoOperators::reconstruct_piezo_fields(
     }
 
     mfem::Mesh &sub = *mesh_space_->submesh;
-    const mfem::FiniteElementSpace &u_fespace = *elastic_ops_->u_fespace();
+    const mfem::FiniteElementSpace &u_fespace = elastic_ops_->u_fespace();
     std::vector<double> piezo_weights(static_cast<size_t>(n_mech), 0.0);
 
     mfem::Array<int> u_vdofs;

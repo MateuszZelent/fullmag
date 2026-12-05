@@ -4644,6 +4644,14 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         &known_v03_owners,
         errors,
     );
+    if !canonical_piezo.is_empty()
+        && problem.backend_policy.execution_precision != crate::ExecutionPrecision::Double
+    {
+        errors.push(
+            "piezoelectric_requires_fp64_double: coupled piezoelectricity requires execution_precision='double' (FP64) across all FDM/FEM CPU/GPU lanes; single-precision (FP32) is rejected fail-closed"
+                .to_string(),
+        );
+    }
 
     let has_mechanics_model = has_magnetoelastic
         || !problem.elasticity_modules.is_empty()

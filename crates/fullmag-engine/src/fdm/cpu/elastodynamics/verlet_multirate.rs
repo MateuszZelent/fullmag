@@ -436,7 +436,7 @@ pub fn evaluate_total_forces_v21(
         }
         if ng > 0 && has_piezo_shear {
             let mut prev_ghost = vec![0.0_f64; ng];
-            for _iter in 0..16 {
+            for _iter in 0..64 {
                 prev_ghost.copy_from_slice(ghost_eps);
                 let _ = solve_boundary_ghost_closure_v21(
                     grid,
@@ -514,7 +514,7 @@ pub fn evaluate_total_forces_v21(
                     &scratch.piezo_state.sigma_piezo,
                     &mut scratch.cell_drv_piezo,
                 );
-                if max_dg <= 1.0e-14 * (max_g + 1.0e-15) {
+                if max_dg <= 1.0e-15 * (max_g + 1.0e-18) {
                     break;
                 }
             }

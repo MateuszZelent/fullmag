@@ -2688,7 +2688,7 @@ bool elasto_compute_h_mel_and_energies(
             return false;
         }
         if (solve_static_ghost && ws->piezo.has_any_shear_coupling) {
-            const int max_it = ctx.adaptive_graph_capture_active ? 10 : 16;
+            const int max_it = ctx.adaptive_graph_capture_active ? 10 : 64;
             for (int it = 0; it < max_it; ++it) {
                 cudaError_t ce = cudaMemcpyAsync(
                     ws->piezo.d_ghost_prev, ws->d_bdy_ghost_gamma_buf,
@@ -2718,7 +2718,7 @@ bool elasto_compute_h_mel_and_energies(
                     double max_diff = 0.0, max_g = 0.0;
                     if (!elasto_piezo_check_ghost_diff_fp64(
                             ctx, ws->d_bdy_ghost_gamma_buf, ws->piezo.d_ghost_prev,
-                            stream, max_diff, max_g)) {
+                            ws->n_ghost, max_diff, max_g, stream)) {
                         return false;
                     }
                     if (max_diff <= 1.0e-14 * (max_g + 1.0e-15)) break;

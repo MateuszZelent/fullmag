@@ -2093,8 +2093,9 @@ bool elasto_cudss_solve(
                 }
                 double max_ds = 0.0, max_s = 0.0;
                 if (!elasto_piezo_check_vec_diff_fp64(
-                        ctx, 6u * ws->n_cells, ws->piezo.d_cell_sigma_piezo, ws->piezo.d_cell_sigma_prev,
-                        stream, max_ds, max_s)) {
+                        ctx, ws->piezo.d_cell_sigma_piezo, ws->piezo.d_cell_sigma_prev,
+                        static_cast<uint64_t>(6u) * static_cast<uint64_t>(ws->n_cells),
+                        max_ds, max_s, stream)) {
                     return false;
                 }
                 if (max_ds <= 1.0e-14 * (max_s + 1.0e-15)) break;
