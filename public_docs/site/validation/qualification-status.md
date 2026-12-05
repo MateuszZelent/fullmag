@@ -83,10 +83,11 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 ### Magnetoelasticity and pure-phonon elastodynamics
 
 Re-qualified in **PR #631** (2026-12-03, `G1`–`G8`), **PR #652** (2026-12-04, `G6` coupled FEM
-HBAR `FrequencyResponse`), and **v2.1 PR 2** (2026-12-04, build
-`0.1.0-dev.20261204.gfc0e4e97cd4a.dirty.s3de96f6f97f5+9834`,
-`source_snapshot_sha256 = 3de96f6f97f58a21255fd4af277fc12efbc619cbe87ed45c07815d6290577cb6`) across
-**11/11 canonical qualification gates (`G1`–`G11`, 166/166 checks)**, 4-rank MPI `G8`
+HBAR `FrequencyResponse`), **v2.1 PR 2** (2026-12-04, `G9`–`G11`, build `s3de96f6f97f5`), and
+**v2.2 Track B1 PR #661** (2026-12-05, **clean-tree** build
+`0.1.0-dev.20261205.g62d79fda4f45+9835`,
+`source_snapshot_sha256 = 0fa4ee01e14c20dac8c7c8bb8c51b963f84b106b50a33c36731e8081f7fab3be`) across
+**12/12 canonical qualification gates (`G1`–`G12`, 253/253 checks)**, 4-rank MPI `G8`
 (`scripts/docker_dev_mpi.py --np 4`), and zero-magnet `elastic_only` (6/6 benchmark groups) in
 `FP64` on `NVIDIA GeForce RTX 4080 SUPER` (`sm_89`) with single-OpenMP `libgomp.so.1` linkage
 (3/3 binaries PASS, zero `libiomp5.so`, zero `not found`):
@@ -102,13 +103,14 @@ HBAR `FrequencyResponse`), and **v2.1 PR 2** (2026-12-04, build
 | Barnett gyromagnetic & Einstein–de Haas (`G9`, `include_barnett_gyromagnetic=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G9` (20/20 PASS, 22 Zarr archives):** $\alpha=0$ lab-frame invariance `0.0` across all 4 lanes; Barnett ODE (`4.06e-14` FDM CPU, `1.72e-14` FDM GPU, `7.29e-10` FEM CPU/GPU; parity `1.67e-15` FDM / `2.99e-12` FEM); Einstein–de Haas $\mathbf{L}_{\mathrm{lat}}+\mathbf{S}_{\mathrm{spin}}$ conservation (`1.42e-6`–`1.57e-6`), rotational Gilbert power balance (`5.67e-6`), quasistatic null ($\le 2.88\times 10^{-16}$), `omega_lat_dot` & `sigma_edh` export; $(k,\omega)$ cross-susceptibility `2.64e-9` (FDM) / `8.61e-16` (FEM CPU) / `6.60e-16` (FEM GPU) + 1D-$z$ Floquet chiral dichroism (`2.57e-8`) |
 | Nanson surface-tilt shape rotation & chiral SAW (`G10`, `include_shape_rotation=True`) | `validated` | `validated` | `validated` | `validated` | **v2.1 `G10` (24/24 PASS, 26 Zarr archives):** central-FD variational adjoint `< 5.57e-10` ($\partial E/\partial\mathbf{m}$) & `< 6.56e-13` ($\partial E/\partial\mathbf{u}$) on canonical $\hat{\mathbf{z}}$ and oblique $(1,2,3)/\sqrt{14}$ normals across all 4 lanes (parity `4.29e-15`–`5.94e-15` FDM, `2.80e-13`–`3.46e-13` FEM); HBAR null ($\le 1.72\times 10^{-14}$), pure tilt ($\le 2.90\times 10^{-12}$), Goldstone energy ($\le 4.60\times 10^{-8}$) & spectral cancellation (`3.01e-5`, `23,328×` suppression); Xu *et al.* chiral SAW nonreciprocity `31.99–32.02 dB` (`rel_err = 2.57e-5` FDM, `1.58e-3` FEM; parity `2.85e-10` FDM / `1.04e-10` FEM) |
 | Near-incompressible mixed $u$–$p$ & Taylor–Hood `P2/P1` (`G11`, $\nu_{\mathrm{eff}} \ge 0.499$) | `validated` (AL-Uzawa / `PARDISO mtype=-2`) | `validated` (`cuDSS` sym. indef.) | `validated` (`P2/P1` `PARDISO mtype=-2` / `MUMPS`) | `validated` (`P2/P1` `cuDSS` sym. indef.) | **v2.1 `G11` (30/30 PASS, 32 Zarr archives, $\nu \in \{0.499, 0.4999, 0.49999\}$):** FEM `Tet10/P1` quadratic patch `u` `1.79e-14`–`1.82e-12`, `p` `5.19e-16`–`2.68e-12`, residual $\le 5.78\times 10^{-16}$, CPU$\leftrightarrow$GPU $\le 3.93\times 10^{-13}$; FDM staggered $u$–$p$ exact $\mathcal{O}(h^2)$ (`2.002` across all $\nu$), `p` $\le 2.61\times 10^{-12}$; 3D cantilever locking drift `0.0665%` (FDM) / `0.1015%` (FEM); coupled free cube at $\nu=0.4999$ (`4`-lane parity `2.18e-14`, $\|p\|_\infty/\lvert B_{\mathrm{iso}}\rvert \le 6.39\times 10^{-15}$) and lossless dynamics (`8.78e-15` FEM CPU / `1.25e-15` FEM GPU / `3.73e-7` FDM) |
+| Coupled 2D/3D piezoelectricity & SAW-FMR (`G12`, `fm.Piezoelectricity` / `fm.PiezoelectricMaterial`) | `validated` (`PARDISO` + GMRES / `zgeev`) | `validated` (`cuDSS` / `cusolverDnXgeev`) | `validated` (`PARDISO` / `MUMPS` / `SLEPc`) | `validated` (`cuDSS` / Block-Ritz) | **v2.2 Track B1 `G12` clean-tree (`0fa4ee01e14c`, 87/87 PASS, 95 Zarr archives):** 1D `AlN`/`ZnO` actuator, open-circuit sensor & floating electrode (`4.44e-16`–`1.17e-14`, Gauss `6.92e-34`–`6.56e-15`); 8×8 Stroh SAW dispersion across all 5 SI presets (`0.093%`–`0.183%`, strict $K^2$ hierarchy, vacuum DtN `0.120%`, parity `8.21e-14` FDM / `5.99e-15` FEM); IDT FRF, lossless Hann-burst enthalpy (`1.63e-16`, FEM GPU drift `4.90e-16`), TX$\leftrightarrow$RX reciprocity (`0.00`–`1.17e-10`), `Ni/YZ-LiNbO3` SAW-FMR gap (`74.03`/`71.43 MHz` vs `70.81 MHz` oracle) & IDT-driven SAW-FMR (`3.3×` FDM / `16.0×` FEM, `B=0` $\le 4.17\times 10^{-21}$, parity `1.33e-10` FDM / `2.80e-13` FEM); 4×6 fail-closed negative gates + `G1` regression (28/28) |
 
-**Remaining fail-closed mechanics boundaries:** `Float32` coupled/spectral/FEM mechanics, `Hybrid`
-coupling, self-consistent piezoelectric Gauss-law PDE solves, compliant Schoenberg interfaces,
-finite-strain Green–Lagrange kinematics, `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$, `PlaneStress2D`
-monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal` (`|n0.z| > 1e-12`), FDM `GeometricMg`
-or `SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with
-explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain `Eigenmodes` /
+**Remaining fail-closed mechanics boundaries:** `Float32` coupled/spectral/FEM/piezoelectric
+mechanics, `Hybrid` coupling, compliant Schoenberg interfaces, finite-strain Green–Lagrange
+kinematics, `Tet4` at $\nu_{\mathrm{eff}} \ge 0.48$, `PlaneStress2D` monolayer FDM ($N_z = 1$)
+with non-in-plane `shape_normal` (`|n0.z| > 1e-12`), FDM `GeometricMg` or `SpectralZThomasPcg` at
+$\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with explicit
+`CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM frequency-domain `Eigenmodes` /
 `FrequencyResponse` fail closed at planning. See {doc}`../examples/magnetoelastic/index` for
 reproducible scripts.
 
