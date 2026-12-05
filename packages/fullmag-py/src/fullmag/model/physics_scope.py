@@ -261,6 +261,36 @@ def build_physics_graph(problem: Any) -> PhysicsGraph:
             edges.append(_edge("elasticity_to_magnetoelastic", missing_source, module_id, PhysicsActivation.BLOCKED))
 
     statuses = {module.id: module.activation for module in modules}
+    for index, source in enumerate(getattr(problem, "piezoelectric_modules", ())):
+        payload = _payload(source)
+        module_id = str(payload.get("id") or f"piezoelectric:{index}")
+        object_id = str(payload.get("object_id") or "")
+        domain = ({"object_id": object_id},) if object_id else ()
+        scope = PhysicsScope("object", object_id=object_id) if object_id else PhysicsScope("unresolved", reason="missing object_id")
+        elasticity_id = elasticity_by_object.get(object_id)
+        if elasticity_id is not None:
+            activation = _dependency_activation(PhysicsActivation.ACTIVE, elasticity_id, statuses)
+            add(_module(module_id, "piezoelectric", domain, (elasticity_id,), activation, f"/piezoelectric_modules/{index}", payload, scopes=(scope,)))
+            edges.append(_edge("elasticity_to_piezoelectric", elasticity_id, module_id, activation))
+        else:
+            missing_source = f"missing:elasticity:{object_id}"
+            add(
+                PhysicsModule(
+                    id=module_id,
+                    kind="piezoelectric",
+                    applies_to=(scope,),
+                    solve_domain=tuple(dict(region) for region in domain),
+                    depends_on=(missing_source,),
+                    activation=PhysicsActivation.BLOCKED,
+                    authored_state="authored",
+                    capability="piezoelectric_requires_object_elasticity",
+                    source_path=f"/piezoelectric_modules/{index}",
+                    family_payload=dict(payload),
+                )
+            )
+            edges.append(_edge("elasticity_to_piezoelectric", missing_source, module_id, PhysicsActivation.BLOCKED))
+
+    statuses = {module.id: module.activation for module in modules}
     for index, source in enumerate(getattr(problem, "acoustic_drives", ())):
         payload = _payload(source)
         drive_id = str(payload.get("drive_id") or f"acoustic_drive:{index}")
@@ -512,8 +542,9 @@ def _module_rank(kind: str) -> int:
         "regional_field_drive": 5,
         "elasticity": 6,
         "magnetoelastic": 7,
-        "acoustic_drive": 8,
-    }.get(kind, 9)
+        "piezoelectric": 8,
+        "acoustic_drive": 9,
+    }.get(kind, 10)
 
 
 def _edge(kind: str, source_id: str, target_id: str, status: PhysicsActivation) -> PhysicsEdge:

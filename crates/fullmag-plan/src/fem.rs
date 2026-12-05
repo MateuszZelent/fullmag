@@ -3028,6 +3028,11 @@ fn resolve_fem_magnetoelastic_plan(
             absorbing_boundaries: Vec::new(),
             displacement_order: 1,
             use_taylor_hood_p2_p1: false,
+            has_piezoelectricity: false,
+            electric_bcs: Vec::new(),
+            floating_electrode_count: 0,
+            unpinned_piezo_component_count: 0,
+            potential_order: 1,
         },
     )))
 }

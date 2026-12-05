@@ -19961,6 +19961,8 @@ mod tests {
             object_regions: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             acoustic_drives: Vec::new(),
             equilibrium_mechanical_state: None,
             physics_objects: Vec::new(),

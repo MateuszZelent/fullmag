@@ -527,6 +527,66 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
     }
 
     let statuses = module_statuses(&modules);
+    for (index, module) in scene.piezoelectric_modules.iter().enumerate() {
+        let source_path = format!("/piezoelectric_modules/{index}");
+        let region = SceneRegionRef {
+            object_id: module.object_id.clone(),
+            region_id: None,
+        };
+        validate_region(&region, &object_ids, scene, &source_path)?;
+        let (depends_on, activation, capability, edge) =
+            if let Some(elasticity_id) = elasticity_by_object.get(&module.object_id) {
+                let activation =
+                    dependency_activation(PhysicsActivation::Active, elasticity_id, &statuses);
+                (
+                    vec![elasticity_id.clone()],
+                    activation,
+                    "semantic_only".to_string(),
+                    PhysicsEdgeIR {
+                        kind: "elasticity_to_piezoelectric".to_string(),
+                        source_id: elasticity_id.clone(),
+                        target_id: module.id.clone(),
+                        status: activation,
+                        reason: None,
+                    },
+                )
+            } else {
+                let missing_source = format!("missing:elasticity:{}", module.object_id);
+                (
+                    vec![missing_source.clone()],
+                    PhysicsActivation::Blocked,
+                    "piezoelectric_requires_object_elasticity".to_string(),
+                    PhysicsEdgeIR {
+                        kind: "elasticity_to_piezoelectric".to_string(),
+                        source_id: missing_source,
+                        target_id: module.id.clone(),
+                        status: PhysicsActivation::Blocked,
+                        reason: Some("piezoelectric_requires_object_elasticity".to_string()),
+                    },
+                )
+            };
+        push_module(
+            &mut modules,
+            PhysicsModuleIR {
+                id: module.id.clone(),
+                kind: "piezoelectricity".to_string(),
+                applies_to: vec![PhysicsScopeRef::Object {
+                    object_id: module.object_id.clone(),
+                }],
+                solve_domain: vec![region],
+                depends_on,
+                activation,
+                authored_state: "authored".to_string(),
+                capability,
+                source_path,
+                presentation: presentation("piezoelectricity", "Piezoelectric coupling"),
+                family_payload: serde_json::to_value(module).expect("piezoelectric payload"),
+            },
+        )?;
+        edges.push(edge);
+    }
+
+    let statuses = module_statuses(&modules);
     for (index, drive) in scene.acoustic_drives.iter().enumerate() {
         let source_path = format!("/acoustic_drives/{index}");
         let drive_id = drive.drive_id().to_string();

@@ -123,7 +123,9 @@ constraint = FrozenSpins(
 | `Problem.mechanical_loads` | sequence | `()` | mixed | mechanical loads | `mechanical_loads` |
 | `Problem.elasticity_modules` | `Sequence[ObjectElasticityModule]` | `()` | mixed | object-scoped multidomain linear elasticity modules (unique IDs and object bindings) | `elasticity_modules` |
 | `Problem.magnetoelastic_modules` | `Sequence[ObjectMagnetoelasticModule]` | `()` | mixed | object-scoped ferromagnet magnetoelastic coupling modules (FM objects only) | `magnetoelastic_modules` |
-| `Problem.solids` | `Sequence[NonMagneticSolid]` | `()` | mixed | non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule | `physics_objects` |
+| `Problem.piezoelectric_modules` | `Sequence[ObjectPiezoelectricModule]` | `()` | mixed | object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity) | `piezoelectric_modules` |
+| `Problem.electric_bcs` | `Sequence[ElectricBoundary]` | `()` | mixed | quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives | `electric_bcs` |
+| `Problem.solids` | `Sequence[NonMagneticSolid]` | `()` | mixed | non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule | `physics_objects` |
 | `Problem.acoustic_drives` | `Sequence[AcousticDrive]` | `()` | mixed | IDT, picosecond laser, and harmonic surface acoustic drives | `acoustic_drives` |
 | `Problem.equilibrium_mechanical_state` | `EquilibriumMechanicalState \| None` | `None` | mixed | optional certified equilibrium mechanical state handoff from quasistatic relaxation | `equilibrium_mechanical_state` |
 | `Problem.selections` | `Sequence[SelectionDefinition]` | `()` | $1$ | unique definitions; reference existence, cycles, and complexity validated | canonical selection definitions |

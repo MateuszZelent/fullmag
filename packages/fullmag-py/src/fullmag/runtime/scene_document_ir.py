@@ -58,6 +58,8 @@ _SCENE_DOCUMENT_FIELDS = frozenset(
         "oersted_fields",
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
         # Read-only compatibility input accepted by the existing builder.

@@ -969,6 +969,68 @@ __global__ void push_single_grid_m_to_mech_kernel(
 
 
 
+/* Lightweight cell Voigt strain kernel used before piezo Gauss solve in observable pass */
+__global__ void compute_cell_eps_for_piezo_kernel(
+    const PaddedGridDims dims,
+    const uint16_t *__restrict__ mat_mask,
+    const double *__restrict__ ux,
+    const double *__restrict__ uy,
+    const double *__restrict__ uz,
+    const double *__restrict__ edge_eps_yz,
+    const double *__restrict__ edge_eps_xz,
+    const double *__restrict__ edge_eps_xy,
+    bool plane_stress_2d,
+    double *__restrict__ cell_eps_voigt)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t n_cells = static_cast<uint64_t>(dims.nx) * dims.ny * dims.nz;
+    if (c >= n_cells) return;
+    if (mat_mask[c] == 0u) {
+        for (int k = 0; k < 6; ++k) cell_eps_voigt[6u * c + k] = 0.0;
+        return;
+    }
+    const uint32_t ix = static_cast<uint32_t>(c % dims.nx);
+    const uint32_t iy = static_cast<uint32_t>((c / dims.nx) % dims.ny);
+    const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(dims.nx) * dims.ny));
+    const uint32_t ixp = dims.periodic[0] ? ((ix + 1u) % dims.nx) : (ix + 1u);
+    const uint32_t iyp = dims.periodic[1] ? ((iy + 1u) % dims.ny) : (iy + 1u);
+    const uint32_t izp = dims.periodic[2] ? ((iz + 1u) % dims.nz) : (iz + 1u);
+
+    const double exx = (ux[dims.idx_fx_xyz(ixp, iy, iz)] - ux[dims.idx_fx_xyz(ix, iy, iz)]) * dims.inv_dx;
+    const double eyy = (uy[dims.idx_fy_xyz(ix, iyp, iz)] - uy[dims.idx_fy_xyz(ix, iy, iz)]) * dims.inv_dy;
+    const double ezz = plane_stress_2d
+        ? 0.0
+        : ((uz[dims.idx_fz_xyz(ix, iy, izp)] - uz[dims.idx_fz_xyz(ix, iy, iz)]) * dims.inv_dz);
+
+    const uint32_t ey_yz = dims.fy_ny;
+    const uint32_t ex_xz = dims.fx_nx;
+    const uint32_t ex_xy = dims.fx_nx, ey_xy = dims.fy_ny;
+    auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t {
+        return (static_cast<uint64_t>(z_) * ey_yz + y_) * dims.nx + ix;
+    };
+    auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t {
+        return (static_cast<uint64_t>(z_) * dims.ny + iy) * ex_xz + x_;
+    };
+    auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t {
+        return (static_cast<uint64_t>(iz) * ey_xy + y_) * ex_xy + x_;
+    };
+    double eps_yz_avg = 0.0, eps_xz_avg = 0.0, eps_xy_avg = 0.0;
+    if (!plane_stress_2d) {
+        eps_yz_avg = 0.25 * (edge_eps_yz[e_yz(iy, iz)] + edge_eps_yz[e_yz(iyp, iz)] +
+                             edge_eps_yz[e_yz(iy, izp)] + edge_eps_yz[e_yz(iyp, izp)]);
+        eps_xz_avg = 0.25 * (edge_eps_xz[e_xz(ix, iz)] + edge_eps_xz[e_xz(ixp, iz)] +
+                             edge_eps_xz[e_xz(ix, izp)] + edge_eps_xz[e_xz(ixp, izp)]);
+    }
+    eps_xy_avg = 0.25 * (edge_eps_xy[e_xy(ix, iy)] + edge_eps_xy[e_xy(ixp, iy)] +
+                         edge_eps_xy[e_xy(ix, iyp)] + edge_eps_xy[e_xy(ixp, iyp)]);
+    cell_eps_voigt[6u * c + 0u] = exx;
+    cell_eps_voigt[6u * c + 1u] = eyy;
+    cell_eps_voigt[6u * c + 2u] = ezz;
+    cell_eps_voigt[6u * c + 3u] = 2.0 * eps_yz_avg;
+    cell_eps_voigt[6u * c + 4u] = 2.0 * eps_xz_avg;
+    cell_eps_voigt[6u * c + 5u] = 2.0 * eps_xy_avg;
+}
+
 /* Compute exact cell-centered strains, stresses, H_mel_mech, and energy densities */
 __global__ void compute_cell_h_mel_and_energies_kernel(
     const PaddedGridDims dims,
@@ -1006,7 +1068,8 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     double *__restrict__ cell_eden_el,
     double *__restrict__ cell_eden_mel,
     double *__restrict__ cell_eden_kin,
-    double *__restrict__ energy_reduce)
+    double *__restrict__ energy_reduce,
+    const double *__restrict__ cell_sigma_piezo = nullptr)
 {
     const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t n_cells = static_cast<uint64_t>(dims.nx) * dims.ny * dims.nz;
@@ -1108,6 +1171,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             double s = -sig_mel_tmp[oo_idx[i]];
             if (cell_drive_stress) s -= cell_drive_stress[6*c + oo_idx[i]];
             if (static_cell_stress) s -= static_cell_stress[6u * c + oo_idx[i]];
+            if (cell_sigma_piezo) s -= cell_sigma_piezo[6u * c + oo_idx[i]];
             for (int j = 0; j < 3; ++j) s -= mat.ps2d_c_io[j][i] * e_in[j];
             rhs[i] = s;
         }
@@ -1148,7 +1212,8 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     const double p_c = use_p ? cell_pressure[c] : 0.0;
     for (int i = 0; i < 6; ++i) {
         double s = sig_mel[i] + (static_cell_stress ? static_cell_stress[6u*c+i] : 0.0)
-                                  + (cell_drive_stress ? cell_drive_stress[6u*c+i] : 0.0);
+                                  + (cell_drive_stress ? cell_drive_stress[6u*c+i] : 0.0)
+                                  + (cell_sigma_piezo ? cell_sigma_piezo[6u*c+i] : 0.0);
         if (use_p && i < 3) s -= p_c;
         for (int j = 0; j < 6; ++j) {
             const bool is_ortho = (i < 3 && j < 3) || (i >= 3 && i == j);
@@ -1176,6 +1241,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             pb[j] = sig_mel[j+2];
             if (static_cell_stress) pb[j] += static_cell_stress[6*c+j+2];
             if (cell_drive_stress) pb[j] += cell_drive_stress[6*c+j+2];
+            if (cell_sigma_piezo) pb[j] += cell_sigma_piezo[6u*c+j+2];
         }
         double recovered = 0.0;
         for (int i = 0; i < 3; ++i)
@@ -2347,6 +2413,7 @@ void elasto_free_workspace(Context &ctx) {
         ws->coupled_verlet_step_graph = nullptr;
     }
 
+    elasto_free_piezo(ctx);
     elasto_cudss_free(ctx);
     elasto_gmg_free(ctx);
     elasto_spectral_pcg_free(ctx);
@@ -2572,8 +2639,9 @@ bool elasto_compute_h_mel_and_energies(
 
     /* Solve exact static boundary ghost shear closure matching Task 7 CPU mod.rs:1933
      * whenever non-viscous or at t=0 (bdf2_valid_steps == 0) so H_mel & E_el/E_mel are exact! */
-    if (ws->n_ghost > 0u && (!ws->has_any_kv || ws->bdf2_valid_steps == 0u)) {
-        const double *sigma_edh_ptr = nullptr;
+    const double *sigma_edh_ptr = nullptr;
+    const bool solve_static_ghost = ws->n_ghost > 0u && (!ws->has_any_kv || ws->bdf2_valid_steps == 0u);
+    if (solve_static_ghost) {
         if (ws->has_any_barnett &&
             ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
             ws->mode != FULLMAG_FDM_MECH_MODE_PRESCRIBED_STRAIN &&
@@ -2590,21 +2658,73 @@ bool elasto_compute_h_mel_and_energies(
         const bool saved_kv = ws->has_any_kv;
         ws->has_any_kv = false;
         const bool ok_ghost = elasto_solve_boundary_ghost_shear_fp64(
-            ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream, kStiffFull, sigma_edh_ptr, nullptr);
+            ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream, kStiffFull, sigma_edh_ptr, nullptr, nullptr);
         ws->has_any_kv = saved_kv;
         if (!ok_ghost) return false;
     }
 
-    /* Update edge kinematics from current (u, ghost_eps) without mutating primary state */
-    for (int fam = 0; fam < 3; ++fam) {
-        if (ws->n_edges[fam] == 0u) continue;
-        const uint32_t eblocks = static_cast<uint32_t>((ws->n_edges[fam] + threads - 1u) / threads);
-        compute_edge_kinematics_for_observables_kernel<<<eblocks, threads, 0, stream>>>(
-            dims, ws->d_edges[fam], ws->n_edges[fam],
-            ws->u.x, ws->u.y, ws->u.z, ws->d_bdy_ghost_gamma_buf,
-            ws->d_edge_eps[fam], ws->d_edge_omega[fam]);
-        copy_corner_rotations_kernel<<<eblocks, threads, 0, stream>>>(
-            ws->d_edges[fam], ws->n_edges[fam], ws->d_edge_omega[fam]);
+    auto refresh_edge_kin = [&]() {
+        for (int fam = 0; fam < 3; ++fam) {
+            if (ws->n_edges[fam] == 0u) continue;
+            const uint32_t eblocks = static_cast<uint32_t>((ws->n_edges[fam] + threads - 1u) / threads);
+            compute_edge_kinematics_for_observables_kernel<<<eblocks, threads, 0, stream>>>(
+                dims, ws->d_edges[fam], ws->n_edges[fam],
+                ws->u.x, ws->u.y, ws->u.z, ws->d_bdy_ghost_gamma_buf,
+                ws->d_edge_eps[fam], ws->d_edge_omega[fam]);
+            copy_corner_rotations_kernel<<<eblocks, threads, 0, stream>>>(
+                ws->d_edges[fam], ws->n_edges[fam], ws->d_edge_omega[fam]);
+        }
+    };
+    refresh_edge_kin();
+
+    const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    /* Coupled piezoelectric Gauss solve (and coupled ghost-piezo closure when shear e_ij != 0) */
+    if (ws->piezo.active) {
+        compute_cell_eps_for_piezo_kernel<<<cblocks, threads, 0, stream>>>(
+            dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
+            ws->d_edge_eps[0], ws->d_edge_eps[1], ws->d_edge_eps[2],
+            ws->plane_stress_2d, ws->d_cell_eps_voigt);
+        if (!elasto_piezo_solve_for_strain_fp64(ctx, ws->d_cell_eps_voigt, time_s, false, stream)) {
+            return false;
+        }
+        if (solve_static_ghost && ws->piezo.has_any_shear_coupling) {
+            const int max_it = ctx.adaptive_graph_capture_active ? 10 : 64;
+            for (int it = 0; it < max_it; ++it) {
+                cudaError_t ce = cudaMemcpyAsync(
+                    ws->piezo.d_ghost_prev, ws->d_bdy_ghost_gamma_buf,
+                    static_cast<size_t>(ws->n_ghost) * sizeof(double),
+                    cudaMemcpyDeviceToDevice, stream);
+                if (ce != cudaSuccess) {
+                    set_cuda_error(ctx, "obs.piezo_ghost_prev", ce);
+                    return false;
+                }
+                const bool saved_kv = ws->has_any_kv;
+                ws->has_any_kv = false;
+                const bool ok_g = elasto_solve_boundary_ghost_shear_fp64(
+                    ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream,
+                    kStiffFull, sigma_edh_ptr, nullptr, ws->piezo.d_cell_sigma_piezo);
+                ws->has_any_kv = saved_kv;
+                if (!ok_g) return false;
+
+                refresh_edge_kin();
+                compute_cell_eps_for_piezo_kernel<<<cblocks, threads, 0, stream>>>(
+                    dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
+                    ws->d_edge_eps[0], ws->d_edge_eps[1], ws->d_edge_eps[2],
+                    ws->plane_stress_2d, ws->d_cell_eps_voigt);
+                if (!elasto_piezo_solve_for_strain_fp64(ctx, ws->d_cell_eps_voigt, time_s, false, stream)) {
+                    return false;
+                }
+                if (!ctx.adaptive_graph_capture_active) {
+                    double max_diff = 0.0, max_g = 0.0;
+                    if (!elasto_piezo_check_ghost_diff_fp64(
+                            ctx, ws->d_bdy_ghost_gamma_buf, ws->piezo.d_ghost_prev,
+                            ws->n_ghost, max_diff, max_g, stream)) {
+                        return false;
+                    }
+                    if (max_diff <= 1.0e-14 * (max_g + 1.0e-15)) break;
+                }
+            }
+        }
     }
 
     if (!elasto_snapshot_strain_rates(ctx, stream)) return false;
@@ -2614,7 +2734,6 @@ bool elasto_compute_h_mel_and_energies(
          !ws->plane_stress_2d && ws->d_cell_pressure != nullptr)
             ? ws->d_cell_pressure
             : nullptr;
-    const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     compute_cell_h_mel_and_energies_kernel<<<cblocks, threads, 0, stream>>>(
         dims, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
         ws->u.x, ws->u.y, ws->u.z, ws->v.x, ws->v.y, ws->v.z,
@@ -2629,7 +2748,8 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_mel_rot,
         ws->d_cell_h_mel_mech,
         ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
-        ws->d_energy_reduce);
+        ws->d_energy_reduce,
+        ws->piezo.active ? ws->piezo.d_cell_sigma_piezo : nullptr);
     reduce_mech_energies_deterministic_kernel<<<1u, 256u, 0, stream>>>(
         dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
         ws->d_cell_eps_voigt, ws->plane_stress_2d,
@@ -2844,11 +2964,34 @@ bool elasto_reconstruct_and_copy_field_f64(
     uint32_t comps = 1u;
     if (field_id == kMechFieldU || field_id == kMechFieldUDot ||
         field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot ||
-        field_id == kMechFieldOmegaLatDot || field_id == kMechFieldSigmaEdh) comps = 3u;
+        field_id == kMechFieldOmegaLatDot || field_id == kMechFieldSigmaEdh ||
+        field_id == kMechFieldEField || field_id == kMechFieldDField) comps = 3u;
     else if (field_id == kMechFieldEps || field_id == kMechFieldSigma) comps = 6u;
     if (host_len != static_cast<uint64_t>(comps) * ws->n_cells) {
         ctx.last_error = "mechanical snapshot output buffer size mismatch";
         return false;
+    }
+
+    if (field_id == kMechFieldPhiE) {
+        if (!ws->piezo.active || ws->piezo.d_cell_phi_e == nullptr) {
+            std::fill(host_out, host_out + host_len, 0.0);
+            return true;
+        }
+        return ws_d2h(ctx, host_out, ws->piezo.d_cell_phi_e, host_len, "elasto.copy.phi_e");
+    }
+    if (field_id == kMechFieldEField) {
+        if (!ws->piezo.active || ws->piezo.d_cell_e_field == nullptr) {
+            std::fill(host_out, host_out + host_len, 0.0);
+            return true;
+        }
+        return ws_d2h(ctx, host_out, ws->piezo.d_cell_e_field, host_len, "elasto.copy.e_field");
+    }
+    if (field_id == kMechFieldDField) {
+        if (!ws->piezo.active || ws->piezo.d_cell_d_field == nullptr) {
+            std::fill(host_out, host_out + host_len, 0.0);
+            return true;
+        }
+        return ws_d2h(ctx, host_out, ws->piezo.d_cell_d_field, host_len, "elasto.copy.d_field");
     }
 
     if (field_id == kMechFieldOmegaLatDot) {
@@ -3002,6 +3145,10 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure_pre, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pre");
         ws->cell_pressure_valid_pre = ws->cell_pressure_valid;
     }
+    if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
+        ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pre != nullptr) {
+        ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs_pre, ws->piezo.d_phi_dofs, ws->piezo.n_dof, stream, "snap.phi_pre");
+    }
     ws->bdf2_valid_steps_pre = ws->bdf2_valid_steps;
     ws->bdf2_last_dt_pre = ws->bdf2_last_dt;
     ws->forces_valid_pre = ws->forces_valid;
@@ -3047,6 +3194,10 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pre, ws->n_cells, stream, "rest.p_pre");
         ws->cell_pressure_valid = ws->cell_pressure_valid_pre;
     }
+    if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
+        ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pre != nullptr) {
+        ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs, ws->piezo.d_phi_dofs_pre, ws->piezo.n_dof, stream, "rest.phi_pre");
+    }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pre;
     ws->bdf2_last_dt = ws->bdf2_last_dt_pre;
     ws->forces_valid = ws->forces_valid_pre;
@@ -3086,6 +3237,10 @@ bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure_pred, ws->d_cell_pressure, ws->n_cells, stream, "snap.p_pred");
         ws->cell_pressure_valid_pred = ws->cell_pressure_valid;
     }
+    if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
+        ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pred != nullptr) {
+        ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs_pred, ws->piezo.d_phi_dofs, ws->piezo.n_dof, stream, "snap.phi_pred");
+    }
     ws->bdf2_valid_steps_pred = ws->bdf2_valid_steps;
     ws->bdf2_last_dt_pred = ws->bdf2_last_dt;
     ws->forces_valid_pred = ws->forces_valid;
@@ -3124,6 +3279,10 @@ bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream) {
     if (ok && ws->d_cell_pressure != nullptr && ws->d_cell_pressure_pred != nullptr) {
         ok = ws_d2d_async(ctx, ws->d_cell_pressure, ws->d_cell_pressure_pred, ws->n_cells, stream, "rest.p_pred");
         ws->cell_pressure_valid = ws->cell_pressure_valid_pred;
+    }
+    if (ok && ws->piezo.active && ws->piezo.n_dof > 0u &&
+        ws->piezo.d_phi_dofs != nullptr && ws->piezo.d_phi_dofs_pred != nullptr) {
+        ok = ws_d2d_async(ctx, ws->piezo.d_phi_dofs, ws->piezo.d_phi_dofs_pred, ws->piezo.n_dof, stream, "rest.phi_pred");
     }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pred;
     ws->bdf2_last_dt = ws->bdf2_last_dt_pred;

@@ -49,6 +49,11 @@ pub(crate) fn ensure_cuda_elastodynamics_supported(
             message: "UnsupportedCapability(\"fdm_gpu_elastodynamics_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1".to_string(),
         });
     }
+    if plan.has_piezoelectricity && (caps & ffi::FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1) == 0 {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_gpu_piezoelectric_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1".to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -1116,6 +1121,29 @@ pub(crate) fn bind_elastodynamics_to_handle(
             return Err(RunError { message: msg });
         }
     }
+    if elasto.has_piezoelectricity {
+        if single_plan.is_some_and(|p| p.precision != fullmag_ir::ExecutionPrecision::Double)
+            || ml_plan.is_some_and(|p| p.precision != fullmag_ir::ExecutionPrecision::Double)
+        {
+            return Err(RunError {
+                message: "piezoelectric_requires_fp64_double: CUDA FDM piezoelectricity strictly requires double (FP64) precision".to_string(),
+            });
+        }
+        let packed = crate::fdm::cpu::native_hpc::pack_piezo_ffi_desc(elasto)?;
+        let piezo_desc = packed.as_ffi();
+        let rc_pz = unsafe { ffi::fullmag_fdm_context_set_piezo_v1(handle, &piezo_desc) };
+        if rc_pz != ffi::FULLMAG_FDM_OK {
+            let msg = unsafe {
+                let err = ffi::fullmag_fdm_backend_last_error(handle);
+                if err.is_null() {
+                    format!("fullmag_fdm_context_set_piezo_v1 failed (rc={rc_pz})")
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                }
+            };
+            return Err(RunError { message: msg });
+        }
+    }
     Ok(())
 }
 
@@ -1231,6 +1259,30 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             "cell",
             "mech_grid",
             mech_cells,
+        ),
+        "phi_e" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_PHI_E,
+            1usize,
+            "scalar",
+            "cell",
+            "mech_grid",
+            mech_cells,
+        ),
+        "e_field" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_E_FIELD,
+            3usize,
+            "xyz",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
+        ),
+        "d_field" => (
+            ffi::FULLMAG_FDM_MECH_FIELD_D_FIELD,
+            3usize,
+            "xyz",
+            "cell",
+            "mech_grid",
+            3 * mech_cells,
         ),
         "H_mel" => (
             ffi::FULLMAG_FDM_MECH_FIELD_H_MEL,

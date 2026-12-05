@@ -87,7 +87,8 @@ void publish_final_step_stats_impl(
         dmi_energy + bulk_dmi_energy + magnetoelastic_energy + mtj_energy;
     if (gpu_mechanics_is_active(ctx)) {
         stats.total_energy_joules +=
-            ctx.gpu_mechanics->last_e_el_j + ctx.gpu_mechanics->last_e_kin_el_j;
+            ctx.gpu_mechanics->last_e_el_j + ctx.gpu_mechanics->last_e_kin_el_j +
+            (ctx.gpu_mechanics->piezo.active ? ctx.gpu_mechanics->last_e_elec_j : 0.0);
     }
     stats.max_effective_field_amplitude = max_h_eff;
     stats.max_demag_field_amplitude = max_h_demag;

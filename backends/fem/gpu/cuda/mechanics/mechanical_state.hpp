@@ -22,6 +22,7 @@
 #include "core/fem_mechanical_solver_policy.hpp"
 #include "cpu/mfem/mechanics/absorbers_drives_fdt.hpp"
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/piezo_operators.hpp"
 #include "fullmag_fem.h"
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/mechanics/ceed_elastic_operator.hpp"
@@ -248,7 +249,133 @@ struct MechanicalProjectionView {
     double *d_out_pressure = nullptr;
     double *d_out_omega_lat_dot3 = nullptr;
     double *d_out_sigma_edh3 = nullptr;
+    // Track B1 piezoelectric snapshot fields (field_kind 15/16/17):
+    double *d_out_phi_e = nullptr;
+    double *d_out_e_field3 = nullptr;
+    double *d_out_d_field3 = nullptr;
 
+};
+
+/// Compact POD electric boundary condition temporal spec on GPU (zero H2D hot loop!).
+struct DevicePiezoElectricBcSpec {
+    uint32_t kind = 0u;
+    uint32_t env_kind = 0u;
+    uint32_t interp_mode = 0u;
+    uint32_t extrap_mode = 0u;
+    double voltage_v = 0.0;
+    double freq_hz = 0.0;
+    double phase_rad = 0.0;
+    double env_params[4]{0.0, 0.0, 0.0, 0.0};
+    int tab_offset = 0;
+    int tab_count = 0;
+};
+
+/// Compact POD lab-frame piezoelectric material constants for GPU field reconstruction.
+struct DevicePiezoMaterial {
+    double e_voigt[18]{};   // row-major 3x6 lab-frame e_{kM} [C/m^2]
+    double eps_s[9]{};      // row-major 3x3 lab-frame epsilon^S_{ij} [F/m]
+};
+
+/// GPU-resident piezoelectric quadrature reconstruction tables (for phi_e, E, D, and +e^T grad(phi_e) in sigma).
+struct DevicePiezoReconTable {
+    int n_mech_vertices = 0;
+    int n_piezo_rows = 0;
+    int *d_vertex_to_cond = nullptr;       // [n_mech_vertices], -1 if non-piezo
+    double *d_vertex_inv_piezo_vol = nullptr; // [n_mech_vertices]
+    double *d_vertex_inv_mech_vol = nullptr;  // [n_mech_vertices]
+    DevicePiezoMaterial *d_materials = nullptr;
+    int *d_q_elem = nullptr;
+    int *d_elem_mat = nullptr;
+    int *d_elem_vert_offsets = nullptr;
+    int *d_elem_verts = nullptr;
+    int *d_elem_u_dof_offsets = nullptr;
+    int *d_elem_u_sdofs = nullptr;
+    int *d_elem_phi_dof_offsets = nullptr;
+    int *d_elem_phi_cond_dofs = nullptr;
+    int *d_q_shape_offsets = nullptr;
+    int *d_q_u_grad_offsets = nullptr;
+    int *d_q_phi_grad_offsets = nullptr;
+    double *d_q_vert_shape = nullptr;
+    double *d_q_u_grad = nullptr;
+    double *d_q_phi_grad = nullptr;
+    double *d_q_weight = nullptr;
+
+    void release() noexcept;
+    ~DevicePiezoReconTable() { release(); }
+    DevicePiezoReconTable() = default;
+    DevicePiezoReconTable(const DevicePiezoReconTable &) = delete;
+    DevicePiezoReconTable &operator=(const DevicePiezoReconTable &) = delete;
+};
+
+/// GPU-resident Track B1 piezoelectric state, operators, and pre-factored SPD Gauss solver.
+struct DevicePiezoData {
+    bool active = false;
+    uint32_t potential_order = 1u;
+    int n_phi_raw = 0;
+    int n_phi_cond = 0;
+    int n_floating_dofs = 0;
+    double s_phi_scale = 1.0;
+    bool has_time_varying_dirichlet = false;
+    double elec_time_min = -std::numeric_limits<double>::infinity();
+    double elec_time_max = std::numeric_limits<double>::infinity();
+
+#if FULLMAG_HAS_MFEM_STACK
+    std::unique_ptr<FemPiezoOperators> cpu_piezo_ops;
+#endif
+
+    // Pre-allocated state, work, snapshot & primal-dual buffers on GPU (length n_phi_cond)
+    double *d_phi = nullptr;
+    double *d_phi_prev = nullptr;
+    double *d_phi_snap = nullptr;
+    double *d_phi_prev_snap = nullptr;
+    double *d_phi_trial = nullptr;
+    double *d_phi_dir = nullptr;
+    double *d_q_phi_static = nullptr;   // -(q_free + q_elec)
+    double *d_q_gauss_rhs = nullptr;    // +(q_free + q_elec)
+    double *d_phi_tmp1 = nullptr;
+    double *d_phi_tmp2 = nullptr;
+    double *d_phi_tmp3 = nullptr;
+    double *d_pd_phi0 = nullptr;
+    double *d_pd_phi_trial = nullptr;
+    double *d_pd_rphi0 = nullptr;
+
+    // Electric BC metadata on GPU (zero H2D during time-stepping!)
+    uint8_t *d_phi_ess_mask = nullptr;
+    int *d_phi_ess_bc_owner = nullptr;
+    double *d_phi_ess_weight = nullptr;
+    int n_elec_bcs = 0;
+    DevicePiezoElectricBcSpec *d_elec_bc_specs = nullptr;
+    double *d_elec_tab_times = nullptr;
+    double *d_elec_tab_values = nullptr;
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+    // GPU CSR & cuSPARSE operators for K_phi_u (N_phi x N_u) and K_phi_phi (N_phi x N_phi)
+    int kpu_nnz = 0;
+    int *d_Kpu_offsets = nullptr;
+    int *d_Kpu_columns = nullptr;
+    double *d_Kpu_val = nullptr;
+    int kpp_nnz = 0;
+    int *d_Kpp_offsets = nullptr;
+    int *d_Kpp_columns = nullptr;
+    double *d_Kpp_val = nullptr;
+    cusparseSpMatDescr_t spmv_Kpu = nullptr;
+    cusparseSpMatDescr_t spmv_Kpp = nullptr;
+    cusparseDnVecDescr_t spmv_vec_phi_in = nullptr;
+    cusparseDnVecDescr_t spmv_vec_phi_out = nullptr;
+    void *d_piezo_spmv_buf = nullptr;
+    size_t piezo_spmv_buf_bytes = 0;
+
+    // Dedicated pre-factored SPD cuDSS solver on K_phi_phi_elim (Central Difference / t=0 / Gauss solve)
+    std::unique_ptr<GpuElasticCudssSolver> gauss_solver;
+#endif
+
+    DevicePiezoReconTable recon_table{};
+
+    void release() noexcept;
+    ~DevicePiezoData() { release(); }
+    DevicePiezoData() = default;
+    DevicePiezoData(const DevicePiezoData &) = delete;
+    DevicePiezoData &operator=(const DevicePiezoData &) = delete;
 };
 
 struct DeviceFieldReconData : MechanicalProjectionView {
@@ -488,6 +615,7 @@ struct FemGpuMechanicsRuntime {
     DevicePhiloxFdtData fdt{};
     DeviceFieldReconData recon{};
     DeviceKrotTable krot_table{};
+    DevicePiezoData piezo{};
 #if FULLMAG_HAS_CUDA_RUNTIME
     std::unique_ptr<GpuElasticCudssSolver> cudss_solver;
     std::unique_ptr<CeedElasticOperator> ceed_operator;
@@ -508,6 +636,10 @@ struct FemGpuMechanicsRuntime {
     double last_e_kin_el_j = 0.0;
     double last_e_mel_j = 0.0;
     double last_elastic_residual_norm = 0.0;
+    double last_e_elec_j = 0.0;
+    double last_h_piezo_j = 0.0;
+    double last_gauss_residual_norm = 0.0;
+    double last_max_abs_phi_e_v = 0.0;
     uint32_t max_pcg_iters = 0u;
     uint32_t dt_refactor_count = 0u;
     int observed_amg_coarse_relax_type = 0;
@@ -535,11 +667,17 @@ bool configure_gpu_mechanics_from_abi(
     const fullmag_fem_mechanics_desc_v1 &desc,
     const fullmag_fem_mechanics_ext_v1 *ext,
     std::string &error,
-    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr);
+    const fullmag_fem_mechanics_v21_ext_v1 *v21 = nullptr,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr);
 
 bool query_gpu_mechanics_v21_telemetry(
     const Context &ctx,
     fullmag_fem_mechanics_v21_telemetry_v1 &out,
+    std::string &error);
+
+bool query_gpu_mechanics_piezo_telemetry(
+    Context &ctx,
+    fullmag_fem_mechanics_piezo_telemetry_v1 &out,
     std::string &error);
 
 /// Evaluate inertial lab-frame direct Barnett LLG torque (v2.1 Pillar 1) on GPU:
@@ -670,7 +808,8 @@ inline uint64_t gpu_mechanics_config_signature(const Context &) noexcept { retur
 inline void destroy_gpu_mechanics_runtime(Context &) noexcept {}
 inline bool configure_gpu_mechanics_from_abi(
     Context &, const fullmag_fem_mechanics_desc_v1 &, const fullmag_fem_mechanics_ext_v1 *,
-    std::string &error, const fullmag_fem_mechanics_v21_ext_v1 * = nullptr) {
+    std::string &error, const fullmag_fem_mechanics_v21_ext_v1 * = nullptr,
+    const fullmag_fem_mechanics_piezo_ext_v1 * = nullptr) {
     error = "FEM GPU mechanics requires CUDA runtime build";
     return false;
 }
@@ -679,6 +818,13 @@ inline bool query_gpu_mechanics_v21_telemetry(
     out = {};
     out.abi_version = FULLMAG_FEM_MECHANICS_V21_TELEMETRY_ABI_VERSION;
     out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v21_telemetry_v1));
+    return true;
+}
+inline bool query_gpu_mechanics_piezo_telemetry(
+    Context &, fullmag_fem_mechanics_piezo_telemetry_v1 &out, std::string &) {
+    out = {};
+    out.abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out.struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1));
     return true;
 }
 inline bool restore_gpu_mechanics_snapshot(Context &, std::string &) { return true; }
@@ -1001,6 +1147,38 @@ void launch_reconstruct_mechanical_fields_kernel(
     const double *d_dm_dt_y_opt = nullptr,
     const double *d_dm_dt_z_opt = nullptr,
     bool allow_barnett_edh = false);
+
+void launch_evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    const int *d_phi_ess_bc_owner,
+    const double *d_phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *d_specs,
+    const double *d_tab_times,
+    const double *d_tab_values,
+    double t_s,
+    double *d_phi_dir_out,
+    cudaStream_t stream);
+
+void launch_combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    double s_phi_scale,
+    const double *d_phi_tilde_free,
+    const double *d_phi_dir,
+    double *d_phi_out,
+    cudaStream_t stream);
+
+void launch_reconstruct_piezo_fields_kernel(
+    const DevicePiezoReconTable &table,
+    const double *d_u,
+    const double *d_phi_cond,
+    double *d_out_phi_e,
+    double *d_out_e_field3,
+    double *d_out_d_field3,
+    double *d_out_sigma6_accum,
+    cudaStream_t stream);
 
 #endif // FULLMAG_HAS_CUDA_RUNTIME
 

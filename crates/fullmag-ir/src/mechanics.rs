@@ -424,3 +424,97 @@ pub enum MechanicsIR {
         mechanical_dt: Option<f64>,
     },
 }
+
+// ---------------------------------------------------------------------------
+// Piezoelectricity & Electric Boundary Conditions IR types (Track B1 / G12)
+// ---------------------------------------------------------------------------
+
+fn default_idt_bipolar() -> bool {
+    true
+}
+
+/// Coupled piezoelectric module attached to an elastic solid (`Ω_NM`) or
+/// magnetoelastic ferromagnet (`Ω_FM`) object alongside `ObjectElasticityModuleIR`.
+///
+/// Exact SI stress-charge constitutive law (IEEE Std 176-1987):
+///   `T_V = C^E_V * eps_V - e_V^T * E`
+///   `D   = e_V   * eps_V + eps^S * E`,   `E = -grad(phi_e)`,   `div(D) = rho_free`
+///
+/// Voigt order: `[11, 22, 33, 23, 13, 12]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectPiezoelectricModuleIR {
+    pub id: String,
+    pub object_id: String,
+    /// Crystal-frame piezoelectric stress tensor `e_{kI}` [C/m^2],
+    /// 3 rows (electric axes x, y, z) x 6 Voigt columns `[11, 22, 33, 23, 13, 12]`.
+    pub e_voigt_c_per_m2: [[f64; 6]; 3],
+    /// Crystal-frame symmetric SPD clamped-strain permittivity `epsilon^S` [F/m],
+    /// row-major upper triangle `[eps_11, eps_12, eps_13, eps_22, eps_23, eps_33]`.
+    pub epsilon_s_upper_f_per_m: [f64; 6],
+    /// Optional prescribed free volume charge density `rho_free` [C/m^3] (default 0.0).
+    #[serde(default)]
+    pub free_charge_density_c_per_m3: f64,
+    /// Optional explicit crystal-to-lab rotation `R in SO(3)`.
+    /// When `None`, inherits `crystal_rotation_so3` from the owner's `ObjectElasticityModuleIR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+}
+
+/// Quasi-electrostatic / piezoelectric boundary condition on `∂Ω_piezo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ElectricBoundaryConditionIR {
+    /// Prescribed Dirichlet electric potential `phi_e = voltage_v * envelope(t)` [V]
+    /// (or complex harmonic phasor `voltage_phasor_v = [Re, Im]` [V] in FrequencyResponse).
+    DirichletPotential {
+        surface: String,
+        voltage_v: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voltage_phasor_v: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<crate::TimeEnvelopeIR>,
+    },
+    /// Grounded short-circuit electrode: `phi_e = 0` [V] on `surface`.
+    Grounded {
+        surface: String,
+    },
+    /// Electrically open-circuit insulating boundary: `D · n = 0` on `surface`.
+    OpenCircuit {
+        surface: String,
+    },
+    /// Floating equipotential electrode: `phi_e = V_float` (unknown constant on `surface`)
+    /// subject to total free electrode charge constraint
+    /// `Q_0 = -∫_Γ (D · n_out) dS = ∫_Γ (D · n_in) dS = total_charge_c` [C].
+    FloatingElectrode {
+        electrode_id: String,
+        surface: String,
+        #[serde(default)]
+        total_charge_c: f64,
+    },
+    /// Interdigital transducer (IDT) alternating-finger voltage drive on `surface`.
+    ///
+    /// Periodic along unit `direction` with spatial wavelength `lambda_SAW = 2 * pitch_m`
+    /// and `finger_pairs` pairs of alternating fingers (`+V, -V` when `bipolar = true`;
+    /// `+V, 0` when `bipolar = false`).
+    IdtVoltageDrive {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        center_m: [f64; 3],
+        direction: [f64; 3],
+        pitch_m: f64,
+        finger_pairs: u32,
+        metallization_ratio: f64,
+        aperture_m: f64,
+        voltage_amplitude_v: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voltage_phasor_v: Option<[f64; 2]>,
+        frequency_hz: f64,
+        #[serde(default)]
+        phase_rad: f64,
+        #[serde(default = "default_idt_bipolar")]
+        bipolar: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<crate::TimeEnvelopeIR>,
+    },
+}

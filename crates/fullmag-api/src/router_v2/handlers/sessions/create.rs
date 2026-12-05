@@ -274,6 +274,8 @@ pub(crate) fn create_empty_scene_document(
         antenna_spectrum_requests: Vec::new(),
         elasticity_modules: Vec::new(),
         magnetoelastic_modules: Vec::new(),
+        piezoelectric_modules: Vec::new(),
+        electric_bcs: Vec::new(),
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
         study: SceneStudyState {

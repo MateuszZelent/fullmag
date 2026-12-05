@@ -14,6 +14,7 @@ use super::boundary_closure::{
     solve_boundary_ghost_closure_v21, Bdf2SurfaceHistory, DynamicGhostTractions,
     GhostClosureConfig, ViscoelasticGhostStep,
 };
+use super::piezo::PiezoEvalState;
 use super::staggered_grid::{
     CellMagneticAnisotropy, ElasticStiffnessMode, MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
@@ -31,7 +32,21 @@ pub fn compute_explicit_cfl_s(grid: &StaggeredVirieuxGrid, cfl_safety: f64) -> f
     let inv_h = inv_h2.sqrt().max(1.0e-30);
     let mut dt_min = f64::INFINITY;
     for mat in &grid.materials {
-        let v = mat.v_max.max(1.0e-30);
+        let mut v = mat.v_max.max(1.0e-30);
+        if let Some(pz) = &mat.piezoelectric {
+            if mat.density > 0.0 {
+                // Account for piezoelectric stiffening C^D = C^E + e^T (eps^S)^{-1} e in explicit CFL bound.
+                let mut max_diag = 0.0_f64;
+                for a in 0..3 {
+                    let eps_aa = pz.eps_s[a][a].max(1.0e-30);
+                    for i in 0..6 {
+                        let c_d_ii = mat.c_lab[i][i] + (pz.e_voigt[a][i] * pz.e_voigt[a][i]) / eps_aa;
+                        max_diag = max_diag.max(c_d_ii);
+                    }
+                }
+                v = v.max((max_diag / mat.density).max(0.0).sqrt());
+            }
+        }
         let dt_hyp = 1.0 / (v * inv_h);
         let dt_mat = if mat.nu_max > 0.0 {
             let dt_par = 1.0 / (2.0 * mat.nu_max * inv_h2);
@@ -91,6 +106,8 @@ pub struct ForceEvalScratch {
     pub cell_omega_lat: Vec<[f64; 3]>,
     pub cell_edh_rot: Vec<[f64; 3]>,
     pub cell_drive_stress: Vec<[f64; 6]>,
+    pub cell_drv_piezo: Vec<[f64; 6]>,
+    pub piezo_state: PiezoEvalState,
     pub ghost_tractions: DynamicGhostTractions,
     pub cell_sigma_norm: Vec<[f64; 3]>,
     pub edge_sigma_sym: [Vec<f64>; 3],
@@ -110,6 +127,9 @@ impl ForceEvalScratch {
             self.cell_omega_lat.resize(nc, [0.0; 3]);
             self.cell_edh_rot.resize(nc, [0.0; 3]);
             self.cell_sigma_norm.resize(nc, [0.0; 3]);
+        }
+        if grid.piezo.is_some() && self.cell_drv_piezo.len() != nc {
+            self.cell_drv_piezo.resize(nc, [0.0; 6]);
         }
         for fam in 0..3 {
             let ne = grid.edges[fam].len();
@@ -342,6 +362,10 @@ pub fn evaluate_total_forces_v21(
     )?;
 
     // 3. Edge & cell kinematics for u (with ADE-CFS-PML coordinate stretching).
+    let pml_active = pml.enabled && pml_state.enabled;
+    let defer_pml_commit = pml_active && advance_history && grid.piezo.is_some() && ng > 0;
+    let pml_step_advance = advance_history && !defer_pml_commit;
+
     grid.compute_edge_kinematics(
         ux,
         uy,
@@ -351,7 +375,7 @@ pub fn evaluate_total_forces_v21(
         &mut scratch.edge_eps,
         &mut scratch.edge_omega,
     );
-    if pml.enabled && pml_state.enabled {
+    if pml_active {
         pml.stretch_edge_kinematics(
             grid,
             ux,
@@ -361,7 +385,7 @@ pub fn evaluate_total_forces_v21(
             &mut scratch.edge_omega,
             pml_state,
             dt_visc_pml,
-            advance_history,
+            pml_step_advance,
         );
     }
     grid.compute_cell_strains_and_rotations(
@@ -373,15 +397,170 @@ pub fn evaluate_total_forces_v21(
         &mut scratch.cell_e_voigt,
         &mut scratch.cell_omega,
     );
-    if pml.enabled && pml_state.enabled {
+    if pml_active {
         pml.stretch_cell_normal_strains(
             grid,
             &mut scratch.cell_e_voigt,
             pml_state,
             dt_visc_pml,
-            advance_history,
+            pml_step_advance,
         );
     }
+
+    // 3b. Coupled quasi-electrostatic piezoelectric Gauss solve + exact free-surface ghost closure.
+    let cell_drv_final_opt = if let Some(piezo) = &grid.piezo {
+        piezo.solve_for_strain(grid, &scratch.cell_e_voigt, t_s, false, &mut scratch.piezo_state)?;
+        let merge_drv_piezo = |drv: &[[f64; 6]], sig_p: &[[f64; 6]], out: &mut [[f64; 6]]| {
+            let has_drv = !drv.is_empty();
+            for c in 0..nc {
+                for a in 0..6 {
+                    out[c][a] = (if has_drv { drv[c][a] } else { 0.0 }) + sig_p[c][a];
+                }
+            }
+        };
+        merge_drv_piezo(
+            &scratch.cell_drive_stress,
+            &scratch.piezo_state.sigma_piezo,
+            &mut scratch.cell_drv_piezo,
+        );
+
+        let mut has_piezo_shear = false;
+        if ng > 0 {
+            for cd in &piezo.cells {
+                let sp = scratch.piezo_state.sigma_piezo[cd.cell_idx];
+                if sp[3] != 0.0 || sp[4] != 0.0 || sp[5] != 0.0 {
+                    has_piezo_shear = true;
+                    break;
+                }
+            }
+        }
+        if ng > 0 && has_piezo_shear {
+            let mut prev_ghost = vec![0.0_f64; ng];
+            for _iter in 0..64 {
+                prev_ghost.copy_from_slice(ghost_eps);
+                let _ = solve_boundary_ghost_closure_v21(
+                    grid,
+                    ux,
+                    uy,
+                    uz,
+                    mag_src,
+                    edh_opt,
+                    Some(scratch.cell_drv_piezo.as_slice()),
+                    dyn_tr_opt,
+                    visc_step.as_ref(),
+                    true,
+                    false,
+                    GhostClosureConfig {
+                        stiffness_mode,
+                        ..GhostClosureConfig::default()
+                    },
+                    ghost_eps,
+                )?;
+                let mut max_dg = 0.0_f64;
+                let mut max_g = 0.0_f64;
+                for g in 0..ng {
+                    max_dg = max_dg.max((ghost_eps[g] - prev_ghost[g]).abs());
+                    max_g = max_g.max(ghost_eps[g].abs());
+                }
+                grid.compute_edge_kinematics(
+                    ux,
+                    uy,
+                    uz,
+                    ghost_eps,
+                    false,
+                    &mut scratch.edge_eps,
+                    &mut scratch.edge_omega,
+                );
+                if pml_active {
+                    pml.stretch_edge_kinematics(
+                        grid,
+                        ux,
+                        uy,
+                        uz,
+                        &mut scratch.edge_eps,
+                        &mut scratch.edge_omega,
+                        pml_state,
+                        dt_visc_pml,
+                        false,
+                    );
+                }
+                grid.compute_cell_strains_and_rotations(
+                    ux,
+                    uy,
+                    uz,
+                    &scratch.edge_eps,
+                    &scratch.edge_omega,
+                    &mut scratch.cell_e_voigt,
+                    &mut scratch.cell_omega,
+                );
+                if pml_active {
+                    pml.stretch_cell_normal_strains(
+                        grid,
+                        &mut scratch.cell_e_voigt,
+                        pml_state,
+                        dt_visc_pml,
+                        false,
+                    );
+                }
+                piezo.solve_for_strain(
+                    grid,
+                    &scratch.cell_e_voigt,
+                    t_s,
+                    false,
+                    &mut scratch.piezo_state,
+                )?;
+                merge_drv_piezo(
+                    &scratch.cell_drive_stress,
+                    &scratch.piezo_state.sigma_piezo,
+                    &mut scratch.cell_drv_piezo,
+                );
+                if max_dg <= 1.0e-15 * (max_g + 1.0e-18) {
+                    break;
+                }
+            }
+        }
+        if defer_pml_commit {
+            grid.compute_edge_kinematics(
+                ux,
+                uy,
+                uz,
+                ghost_eps,
+                false,
+                &mut scratch.edge_eps,
+                &mut scratch.edge_omega,
+            );
+            pml.stretch_edge_kinematics(
+                grid,
+                ux,
+                uy,
+                uz,
+                &mut scratch.edge_eps,
+                &mut scratch.edge_omega,
+                pml_state,
+                dt_visc_pml,
+                true,
+            );
+            grid.compute_cell_strains_and_rotations(
+                ux,
+                uy,
+                uz,
+                &scratch.edge_eps,
+                &scratch.edge_omega,
+                &mut scratch.cell_e_voigt,
+                &mut scratch.cell_omega,
+            );
+            pml.stretch_cell_normal_strains(
+                grid,
+                &mut scratch.cell_e_voigt,
+                pml_state,
+                dt_visc_pml,
+                true,
+            );
+        }
+        Some(scratch.cell_drv_piezo.as_slice())
+    } else {
+        cell_drv_opt
+    };
 
     // 4. Optional velocity kinematics for Kelvin–Voigt viscosity (using BDF2/BDF1 rate on ghost edges!).
     let (cell_edot_opt, edge_edot_opt) = if use_viscous_bdf2 && grid.has_any_viscosity {
@@ -474,7 +653,7 @@ pub fn evaluate_total_forces_v21(
         edge_edot_opt,
         &scratch.cell_mel_sym,
         &scratch.cell_mel_rot,
-        cell_drv_opt,
+        cell_drv_final_opt,
         true,
         stiffness_mode,
         cell_pressure,

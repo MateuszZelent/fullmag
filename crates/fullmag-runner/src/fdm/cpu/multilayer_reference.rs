@@ -360,6 +360,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
         fem_mechanics_v21_telemetry: None,
+        piezoelectric_telemetry: None,
         executed_physics_kinds: Vec::new(),
         executed_physics_module_ids: Vec::new(),
         execution_engine: "cpu_reference_multilayer".to_string(),
@@ -582,13 +583,20 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         Ok(Some((summary, layer_h_mel)))
     };
 
+    let has_piezo = plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|p| p.has_piezoelectricity);
     let apply_mech_to_stats = |stats: &mut StepStats, summary: Option<MechanicalEnergySummary>| {
         if let Some(m) = summary {
             stats.e_mel = m.e_mel;
             stats.e_el = m.e_el;
             stats.e_kin_el = m.e_kin_el;
+            stats.e_elec = m.e_elec;
+            stats.h_piezo = m.h_piezo;
             stats.elastic_residual_norm = m.elastic_residual_norm;
-            stats.e_total += m.e_el + m.e_mel + m.e_kin_el;
+            stats.gauss_residual_norm = m.gauss_residual_norm;
+            stats.e_total += if has_piezo { m.h_piezo } else { m.e_el } + m.e_mel + m.e_kin_el;
         }
     };
 
@@ -1237,6 +1245,22 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                     magnetization_carrier: magnetization_carrier.clone(),
                 });
             }
+        }
+    }
+
+    if let (Some(elasto_plan), Some((_, mst, _))) =
+        (plan.elastodynamics.as_ref(), mech_coupled.as_ref())
+    {
+        if let Some(piezo_tel) = super::elastodynamics_driver::build_fdm_piezo_telemetry(
+            elasto_plan,
+            mst.last_e_elec,
+            mst.last_h_piezo,
+            mst.last_gauss_residual_norm,
+            mst.last_max_abs_phi_e_v,
+        ) {
+            let mut rec_prov = artifacts.provenance_snapshot();
+            rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+            artifacts.replace_provenance_synchronously(rec_prov)?;
         }
     }
 

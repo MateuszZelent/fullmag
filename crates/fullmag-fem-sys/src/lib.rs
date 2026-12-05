@@ -141,6 +141,7 @@ pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION: u64 = 1 << 13;
 pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE: u64 = 1 << 14;
 pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG: u64 = 1 << 15;
 pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG: u64 = 1 << 16;
+pub const FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE: u64 = 1 << 17;
 pub const FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION: u32 = 1;
 /// `fullmag_fem_gpu_demag_linear_solver_v1` values.
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE: u32 = 0;
@@ -8590,6 +8591,169 @@ extern "C" {
         out_branch_ids: *mut u32,
         branch_id_capacity: u64,
         out_tracking_omega_ref_rad_s: *mut f64,
+        out_strain: *mut f64,
+        out_stress: *mut f64,
+        tensor_capacity: u64,
+    ) -> i32;
+}
+
+pub const FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_MECH_FIELD_PHI_E: u32 = 15;
+pub const FULLMAG_FEM_MECH_FIELD_E_FIELD: u32 = 16;
+pub const FULLMAG_FEM_MECH_FIELD_D_FIELD: u32 = 17;
+
+pub const FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT: u32 = 0;
+pub const FULLMAG_FEM_ELECTRIC_BC_GROUNDED: u32 = 1;
+pub const FULLMAG_FEM_ELECTRIC_BC_DIRICHLET_POTENTIAL: u32 = 2;
+pub const FULLMAG_FEM_ELECTRIC_BC_FLOATING_ELECTRODE: u32 = 3;
+pub const FULLMAG_FEM_ELECTRIC_BC_IDT_VOLTAGE: u32 = 4;
+
+pub const FULLMAG_FEM_PIEZO_GAUSS_SOLVER_AUTO: u32 = 0;
+pub const FULLMAG_FEM_PIEZO_GAUSS_SOLVER_DIRECT: u32 = 1;
+pub const FULLMAG_FEM_PIEZO_GAUSS_SOLVER_PCG: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_region_piezo_v1 {
+    pub cell_marker: u32,
+    pub piezo_active: u32,
+    pub e_voigt_lab_c_m2: [f64; 18],
+    pub epsilon_s_lab_upper: [f64; 6],
+    pub free_charge_density_c_m3: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_electric_bc_desc_v1 {
+    pub facet_marker: u32,
+    pub kind: u32,
+    pub face_mask: u32,
+    pub region_marker: u32,
+    pub electrode_index: u32,
+    pub finger_pairs: u32,
+    pub bipolar: u32,
+    pub env_kind: u32,
+    pub env_table_offset: u32,
+    pub env_table_count: u32,
+    pub env_interp_extrap: u32,
+    pub reserved0: u32,
+    pub voltage_v: f64,
+    pub voltage_phasor_re_im: [f64; 2],
+    pub total_charge_c: f64,
+    pub center_m: [f64; 3],
+    pub direction_unit: [f64; 3],
+    pub pitch_m: f64,
+    pub metallization_ratio: f64,
+    pub aperture_m: f64,
+    pub frequency_hz: f64,
+    pub phase_rad: f64,
+    pub env_params: [f64; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_piezo_ext_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub potential_order: u32,
+    pub floating_electrode_count: u32,
+    pub gauss_solver_policy: u32,
+    pub reserved0: u32,
+    pub gauss_rel_tol: f64,
+    pub gauss_abs_tol: f64,
+    pub region_piezo: *const fullmag_fem_region_piezo_v1,
+    pub region_piezo_count: u64,
+    pub electric_bcs: *const fullmag_fem_electric_bc_desc_v1,
+    pub electric_bc_count: u64,
+    pub env_times_s: *const f64,
+    pub env_values: *const f64,
+    pub env_table_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_piezo_telemetry_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub piezo_active: u32,
+    pub potential_order: u32,
+    pub potential_dofs: u64,
+    pub floating_electrode_dofs: u64,
+    pub e_elec_j: f64,
+    pub h_piezo_j: f64,
+    pub gauss_residual_norm: f64,
+    pub max_abs_phi_e_v: f64,
+}
+
+impl Default for fullmag_fem_mechanics_piezo_telemetry_v1 {
+    fn default() -> Self {
+        Self {
+            abi_version: FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION,
+            struct_size: std::mem::size_of::<Self>() as u32,
+            piezo_active: 0,
+            potential_order: 0,
+            potential_dofs: 0,
+            floating_electrode_dofs: 0,
+            e_elec_j: 0.0,
+            h_piezo_j: 0.0,
+            gauss_residual_norm: 0.0,
+            max_abs_phi_e_v: 0.0,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_region_piezo_v1>() == 208);
+    assert!(std::mem::align_of::<fullmag_fem_region_piezo_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_region_piezo_v1, e_voigt_lab_c_m2) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_region_piezo_v1, epsilon_s_lab_upper) == 152);
+    assert!(std::mem::offset_of!(fullmag_fem_region_piezo_v1, free_charge_density_c_m3) == 200);
+
+    assert!(std::mem::size_of::<fullmag_fem_electric_bc_desc_v1>() == 200);
+    assert!(std::mem::align_of::<fullmag_fem_electric_bc_desc_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_electric_bc_desc_v1, voltage_v) == 48);
+    assert!(std::mem::offset_of!(fullmag_fem_electric_bc_desc_v1, total_charge_c) == 72);
+    assert!(std::mem::offset_of!(fullmag_fem_electric_bc_desc_v1, pitch_m) == 128);
+    assert!(std::mem::offset_of!(fullmag_fem_electric_bc_desc_v1, env_params) == 168);
+
+    assert!(std::mem::size_of::<fullmag_fem_mechanics_piezo_ext_v1>() == 96);
+    assert!(std::mem::align_of::<fullmag_fem_mechanics_piezo_ext_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_ext_v1, gauss_rel_tol) == 24);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_ext_v1, region_piezo) == 40);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_ext_v1, electric_bcs) == 56);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_ext_v1, env_table_len) == 88);
+
+    assert!(std::mem::size_of::<fullmag_fem_mechanics_piezo_telemetry_v1>() == 64);
+    assert!(std::mem::align_of::<fullmag_fem_mechanics_piezo_telemetry_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_telemetry_v1, potential_dofs) == 16);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_telemetry_v1, e_elec_j) == 32);
+    assert!(std::mem::offset_of!(fullmag_fem_mechanics_piezo_telemetry_v1, max_abs_phi_e_v) == 56);
+};
+
+extern "C" {
+    pub fn fullmag_fem_backend_configure_mechanics_piezo_v1(
+        handle: *mut fullmag_fem_backend,
+        desc: *const fullmag_fem_mechanics_desc_v1,
+        ext: *const fullmag_fem_mechanics_ext_v1,
+        piezo: *const fullmag_fem_mechanics_piezo_ext_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_get_mechanics_piezo_telemetry_v1(
+        handle: *mut fullmag_fem_backend,
+        out_telemetry: *mut fullmag_fem_mechanics_piezo_telemetry_v1,
+    ) -> i32;
+    pub fn fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        ext: *const fullmag_fem_magnon_polaron_ext_v1,
+        piezo: *const fullmag_fem_mechanics_piezo_ext_v1,
+        out: *mut fullmag_fem_magnon_polaron_result_v1,
+        out_max_cudss_pivots: *mut i32,
+        out_branch_ids: *mut u32,
+        branch_id_capacity: u64,
+        out_tracking_omega_ref_rad_s: *mut f64,
+        out_phi_e_re_im: *mut f64,
+        phi_e_capacity: u64,
         out_strain: *mut f64,
         out_stress: *mut f64,
         tensor_capacity: u64,
