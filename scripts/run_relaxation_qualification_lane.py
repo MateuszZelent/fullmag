@@ -1222,7 +1222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
         )
         managed_manifest = args.managed_runtime_manifest.resolve() if args.managed_runtime_manifest else None
-        if lane != "fdm_cpu_reference":
+        if args.lane != "fdm_cpu_reference":
             require(managed_manifest is not None and managed_manifest.is_file(), "managed runtime manifest is required for this lane")
         for precision in LANE_PRECISIONS[args.lane]:
             for algorithm in LANE_ALGORITHMS[args.lane]:
