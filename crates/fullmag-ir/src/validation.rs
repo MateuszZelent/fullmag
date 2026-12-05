@@ -4600,6 +4600,17 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         &known_v03_owners,
         errors,
     );
+    let has_v22_green_lagrange = canonical_elasticity
+        .iter()
+        .any(|m| m.kinematics == crate::ElasticKinematicsIR::GreenLagrange);
+    if (!canonical_interfaces.is_empty() || has_v22_green_lagrange)
+        && problem.backend_policy.execution_precision != crate::ExecutionPrecision::Double
+    {
+        errors.push(
+            "v22_mechanics_requires_fp64: Track B2 v2.2 mechanics features (Schoenberg interfaces and finite-strain Green-Lagrange kinematics) require FP64 (execution_precision='double') across all 4 lanes"
+                .to_string(),
+        );
+    }
 
     let has_mechanics_model = has_magnetoelastic
         || !problem.elasticity_modules.is_empty()
