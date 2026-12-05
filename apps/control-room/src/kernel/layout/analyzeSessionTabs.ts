@@ -350,6 +350,7 @@ function restoreLiveSessionFromBackup(): void {
       if (liveSessionBackup.activeViewportMainModuleId) {
         viewportModuleWriter?.(liveSessionBackup.activeViewportMainModuleId);
       }
+      analyzeShellState.setForcedAnalyzeByNonLiveMode(false);
       liveSessionBackup = null;
     } else {
       analysisContextStore.reset();
