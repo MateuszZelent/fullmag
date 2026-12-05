@@ -335,7 +335,16 @@ def extract_lane_and_receipt(
     ):
         lane = "fem_native_gpu"
     else:
-        lane = str(engine_tok or f"{backend}_{device}" or "unknown")
+        if expected_engine == "fem" and expected_device == "cpu":
+            lane = "fem_cpu_native"
+        elif expected_engine == "fem" and expected_device == "gpu":
+            lane = "fem_native_gpu"
+        elif expected_engine == "fdm" and expected_device == "cpu":
+            lane = "fdm_cpu_reference"
+        elif expected_engine == "fdm" and expected_device == "gpu":
+            lane = "fdm_gpu_cuda"
+        else:
+            lane = str(engine_tok or f"{backend}_{device}" or "unknown")
 
     fallback = (prov.get("execution_resolution") or {}).get("fallback_occurred")
     if fallback is True:
@@ -3160,7 +3169,10 @@ def run_g13_1(
         device=neg_dev, nu=0.475, thickness_m=d_plate, kx_rad_m=kx_plate, nz=4
     )
     plan_lock = plan_problem_json(ir_lock, work_dir / "g13_1a_neg_tet4_nu0p475.plan_in.json")
-    assert (plan_lock.get("backend_plan") or {}).get("mechanics", {}).get("use_taylor_hood_p2_p1") is False
+    mech_lock = (plan_lock.get("backend_plan") or {}).get("mechanical_plan") or (
+        plan_lock.get("backend_plan") or {}
+    ).get("mechanics") or {}
+    assert mech_lock.get("use_taylor_hood_p2_p1") is False, mech_lock
     out_lock = work_dir / "g13_1a_neg_tet4_nu0p475"
     s_lock, out_lock = run_problem_direct(ir_lock, until_s=None, out_dir=out_lock)
     lane_lock, rec_lock = extract_lane_and_receipt(
@@ -3236,7 +3248,10 @@ def run_g13_1(
             rayleigh_alpha_r=alpha_r,
         )
         plan_eig = plan_problem_json(ir_eig, work_dir / f"g13_1b_eig_fem_{dev}.plan_in.json")
-        assert (plan_eig.get("backend_plan") or {}).get("mechanics", {}).get("use_taylor_hood_p2_p1") is True
+        mech_eig = (plan_eig.get("backend_plan") or {}).get("mechanical_plan") or (
+            plan_eig.get("backend_plan") or {}
+        ).get("mechanics") or {}
+        assert mech_eig.get("use_taylor_hood_p2_p1") is True, mech_eig
         out_eig = work_dir / f"g13_1b_eig_fem_{dev}"
         s_eig, out_eig = run_problem_direct(ir_eig, until_s=None, out_dir=out_eig)
         lane_eig, rec_eig = extract_lane_and_receipt(
