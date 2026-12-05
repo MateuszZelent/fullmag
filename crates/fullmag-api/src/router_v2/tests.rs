@@ -31007,6 +31007,103 @@ async fn session_export_returns_fms_payload_with_session() {
 }
 
 #[tokio::test]
+async fn compact_session_export_restores_stl_after_removing_the_original_upload() {
+    use base64::Engine;
+
+    let (app, state, repo_root) = test_router_with_session_store_state().await;
+    let live_artifacts = repo_root.join("live-artifacts");
+    let uploads = live_artifacts.join("imports");
+    fs::create_dir_all(&uploads).unwrap();
+    let stl = b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+    let source = uploads.join("asset-body-triangle.stl");
+    fs::write(&source, stl).unwrap();
+    fs::write(uploads.join("asset-body.asset.json"), b"{}").unwrap();
+    fs::write(uploads.join("unused.stl"), stl).unwrap();
+    fs::write(live_artifacts.join("solver-result.csv"), b"step,value\n0,1\n").unwrap();
+    let digest = fullmag_session::hex_sha256(stl);
+    let archive_path = format!("project/assets/{digest}.stl");
+    {
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current.as_mut().unwrap();
+        snapshot.run = None;
+        snapshot.session.artifact_dir = live_artifacts.display().to_string();
+        snapshot.artifacts = crate::session::read_artifacts_from_dir(Some(&live_artifacts)).unwrap();
+        snapshot.scene_document = Some(serde_json::from_value(serde_json::json!({
+            "version": "scene.v2", "revision": 3,
+            "objects": [{
+                "id": "body", "name": "Body", "material_ref": "",
+                "geometry": {
+                    "geometry_kind": "ImportedGeometry",
+                    "geometry_params": {"format": "stl", "source": source, "scale": 1e-9},
+                    "source_asset": {
+                        "asset_id": "asset-body", "archive_path": archive_path,
+                        "content_sha256": digest,
+                    },
+                },
+            }],
+        })).unwrap());
+    }
+
+    let response = app.clone().oneshot(
+        Request::builder().method("POST")
+            .uri("/v2/sessions/current/persistence/exports")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"profile":"compact"}"#)).unwrap(),
+    ).await.unwrap();
+    let status = response.status();
+    let exported = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let encoded = exported["fms_base64"].as_str().unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+    let mut archive = fullmag_session::preflight_fms(std::io::Cursor::new(bytes), &[]).unwrap();
+    assert_eq!(archive.documents[&archive_path], stl);
+    assert!(archive.reachability.complete);
+    assert_eq!(archive.documents["project/main.py"], b"study = fullmag.Study()\n");
+    assert!(archive.documents.keys().all(|path| !path.contains("/artifacts/")));
+    let archived_scene: fullmag_authoring::SceneDocument =
+        serde_json::from_slice(&archive.documents["project/scene_document.json"]).unwrap();
+    assert_eq!(archived_scene.objects[0].geometry.geometry_params["source"], archive_path);
+
+    use fullmag_session::reachability::{walk_archive_documents, ReachabilityMode};
+    archive.documents.remove(&archive_path);
+    let missing = walk_archive_documents(&archive.documents, ReachabilityMode::Restore).unwrap_err();
+    assert!(missing.to_string().contains("portable STL source"));
+    archive.documents.insert(archive_path, b"wrong geometry".to_vec());
+    let corrupt = walk_archive_documents(&archive.documents, ReachabilityMode::Restore).unwrap_err();
+    assert!(corrupt.to_string().contains("pinned SHA-256"));
+
+    fs::remove_dir_all(&live_artifacts).unwrap();
+    let restored = app.clone().oneshot(
+        Request::builder().method("POST")
+            .uri("/v2/sessions/current/persistence/imports")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"fms_base64": encoded}).to_string())).unwrap(),
+    ).await.unwrap();
+    let status = restored.status();
+    let restored = body_json(restored).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["restore_class"], "config_only");
+    let current = state.current_live_state.read().await;
+    let geometry = &current.as_ref().unwrap().scene_document.as_ref().unwrap().objects[0].geometry;
+    let restored_path = Path::new(geometry.geometry_params["source"].as_str().unwrap());
+    assert!(restored_path.starts_with(crate::session_persistence::session_store_root(&state).join("imports")));
+    assert_eq!(fs::read(restored_path).unwrap(), stl);
+    assert_eq!(geometry.source_asset.as_ref().unwrap().content_sha256, digest);
+    drop(current);
+
+    let surface = app.oneshot(
+        Request::builder().uri("/v2/sessions/current/model/objects/body/source-surface")
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let status = surface.status();
+    let surface = body_json(surface).await;
+    assert_eq!(status, StatusCode::OK, "{surface}");
+    assert_eq!(surface["source_sha256"], digest);
+    assert_eq!(surface["triangle_count"], 1);
+    let _ = fs::remove_dir_all(&repo_root);
+}
+
+#[tokio::test]
 async fn session_import_inspect_round_trips_exported_session() {
     let (app, repo_root) = test_router_with_session_store().await;
     let export_response = app

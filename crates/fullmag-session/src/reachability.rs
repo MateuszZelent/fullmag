@@ -430,7 +430,7 @@ pub(crate) fn walk_export_file_documents(
 pub(crate) fn walk_export_file_documents_with_project(
     documents: &HashMap<String, ArchiveFileSnapshot>,
     root: &Path,
-    inline_project_documents: &HashMap<String, Vec<u8>>,
+    inline_project_documents: &HashMap<String, &[u8]>,
 ) -> Result<ReachabilityReport> {
     for name in inline_project_documents.keys() {
         validate_file_ref(name)
@@ -713,11 +713,15 @@ impl StoreWalker {
             "asset_index.json",
         ];
         for entry in read_directory(directory)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = format!("project/{name}");
+            if name == "assets" && entry.file_type()?.is_dir() {
+                self.walk_store_stl_inputs(&entry.path())?;
+                continue;
+            }
             if entry.file_type()?.is_symlink() || !entry.file_type()?.is_file() {
                 bail!("unsupported project entry `{}`", entry.path().display())
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let relative = format!("project/{name}");
             let data = self.read_file(&entry.path(), &relative)?;
             if name == "current_live_snapshot.json" {
                 let inspection = crate::typed_documents::inspect_live_snapshot(&data);
@@ -748,6 +752,28 @@ impl StoreWalker {
                     "project document `{relative}` has untyped object references; conservative GC required"
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn walk_store_stl_inputs(&mut self, directory: &Path) -> Result<()> {
+        let scene: serde_json::Value = serde_json::from_slice(
+            &self.read_json("project/scene_document.json")?,
+        )?;
+        let references = crate::typed_documents::inspect_portable_stl_refs(&scene)
+            .map_err(anyhow::Error::msg)?;
+        self.walk_arbitrary_files(directory, "project/assets")?;
+        for (relative, digest) in &references {
+            let source = crate::repository_path::checked_path(&self.root, relative)?;
+            crate::cas::verified_file_length(&source, digest)
+                .with_context(|| format!("validating portable STL source `{relative}`"))?;
+        }
+        if self.report.file_refs.iter().any(|path| {
+            path.starts_with("project/assets/") && !references.contains_key(path)
+        }) {
+            self.report.mark_blocking_incomplete(
+                "unreferenced project assets require conservative retention".to_string(),
+            );
         }
         Ok(())
     }
@@ -3431,10 +3457,11 @@ impl<'a> ArchiveWalker<'a> {
     fn walk_archive_live_snapshot(&mut self) -> Result<()> {
         const NAME: &str = "project/current_live_snapshot.json";
         let Some(data) = self.documents.read(NAME)? else {
-            return Ok(());
+            return self.walk_archive_stl_inputs(&BTreeMap::new());
         };
         self.report.file_refs.insert(NAME.to_string());
         let inspection = crate::typed_documents::inspect_live_snapshot(&data);
+        self.walk_archive_stl_inputs(&inspection.portable_stl_refs.map_err(anyhow::Error::msg)?)?;
         match inspection.object_refs {
             Ok(object_refs) => {
                 for object_ref in object_refs {
@@ -3495,6 +3522,36 @@ impl<'a> ArchiveWalker<'a> {
             Err(reason) => self.report.mark_blocking_incomplete(format!(
                 "archive project document `{NAME}` has invalid live artifact references ({reason}); conservative retention required"
             )),
+        }
+        Ok(())
+    }
+
+    fn walk_archive_stl_inputs(&mut self, references: &BTreeMap<String, String>) -> Result<()> {
+        if !references.is_empty() {
+            let project_scene = self.documents.read("project/scene_document.json")?
+                .context("portable STL inputs require the project scene document")?;
+            let declared = crate::typed_documents::inspect_portable_stl_refs(
+                &serde_json::from_slice(&project_scene)?,
+            ).map_err(anyhow::Error::msg)?;
+            if declared != *references {
+                bail!("portable STL references differ between the project scene and live snapshot");
+            }
+        }
+        for (relative, digest) in references {
+            validate_file_ref(relative)?;
+            let payload = self.documents.identity(relative)
+                .with_context(|| format!("portable STL source `{relative}` is missing"))?;
+            if payload.content_sha256 != *digest {
+                bail!("portable STL source `{relative}` does not match its pinned SHA-256");
+            }
+            self.report.file_refs.insert(relative.clone());
+        }
+        for name in self.documents.keys().filter(|name| name.starts_with("project/assets/")) {
+            if !references.contains_key(name) {
+                self.report.mark_blocking_incomplete(format!(
+                    "unreferenced archive project asset `{name}` requires conservative retention"
+                ));
+            }
         }
         Ok(())
     }
@@ -3592,6 +3649,10 @@ impl<'a> ArchiveWalker<'a> {
                     self.namespace_files.insert(name.clone());
                 }
                 "project" => {
+                    if remainder.starts_with("assets/") {
+                        // Portable imported geometry is verified against the scene.
+                        continue;
+                    }
                     if !KNOWN_PROJECT_LEAFS.contains(&remainder) {
                         self.report.mark_blocking_incomplete(format!(
                             "unknown archive project document `{name}` requires conservative retention"
@@ -5703,7 +5764,7 @@ mod tests {
             ),
         ]);
         let inline_project =
-            HashMap::from([("project/current_live_snapshot.json".to_string(), snapshot)]);
+            HashMap::from([("project/current_live_snapshot.json".to_string(), snapshot.as_slice())]);
         let export_report =
             walk_export_file_documents_with_project(&snapshots, &inventory_root, &inline_project)
                 .unwrap();
@@ -5749,7 +5810,7 @@ mod tests {
         let inventory_root = directory.path().join("empty-inventory");
         fs::create_dir_all(&inventory_root).unwrap();
         let inline_project =
-            HashMap::from([("project/current_live_snapshot.json".to_string(), snapshot)]);
+            HashMap::from([("project/current_live_snapshot.json".to_string(), snapshot.as_slice())]);
         let export_report = walk_export_file_documents_with_project(
             &HashMap::new(),
             &inventory_root,
@@ -5846,9 +5907,10 @@ mod tests {
             relative.to_string(),
             ArchiveFileSnapshot::from_bytes(b"outside"),
         )]);
+        let snapshot_bytes = live_snapshot_bytes("run-link", &[("spectrum.json", "json")], false);
         let inline_project = HashMap::from([(
             "project/current_live_snapshot.json".to_string(),
-            live_snapshot_bytes("run-link", &[("spectrum.json", "json")], false),
+            snapshot_bytes.as_slice(),
         )]);
         assert!(
             walk_export_file_documents_with_project(&snapshots, &inventory_root, &inline_project,)
@@ -5864,7 +5926,7 @@ mod tests {
             snapshot_path.to_string(),
             ArchiveFileSnapshot::from_bytes(b"inventory"),
         )]);
-        let shadow = HashMap::from([(snapshot_path.to_string(), b"inline".to_vec())]);
+        let shadow = HashMap::from([(snapshot_path.to_string(), b"inline".as_slice())]);
         assert!(
             walk_export_file_documents_with_project(&snapshots, directory.path(), &shadow).is_err()
         );
@@ -5872,7 +5934,7 @@ mod tests {
         let nonproject = HashMap::from([(
             "objects/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
-            b"inline".to_vec(),
+            b"inline".as_slice(),
         )]);
         assert!(
             walk_export_file_documents_with_project(&HashMap::new(), directory.path(), &nonproject)

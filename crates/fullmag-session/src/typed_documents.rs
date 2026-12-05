@@ -14,7 +14,7 @@
 //! sure opaque inline fields cannot hide missing run files from reachability.
 use crate::types::BackendStatePayload;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Known checkpoint schemas; v2 declares an explicit committed-output CAS edge.
 const COUPLED_M3_SCHEMA: &str = "fullmag.fdm.coupled_m3_checkpoint.v1";
@@ -112,6 +112,7 @@ pub(crate) struct LiveSnapshotArtifactReferences {
 pub(crate) struct LiveSnapshotInspection {
     pub object_refs: Result<Vec<String>, String>,
     pub artifact_refs: Result<LiveSnapshotArtifactReferences, String>,
+    pub portable_stl_refs: Result<BTreeMap<String, String>, String>,
 }
 
 fn is_reference_key(key: &str) -> bool {
@@ -1058,13 +1059,45 @@ pub(crate) fn inspect_live_snapshot(data: &[u8]) -> LiveSnapshotInspection {
             return LiveSnapshotInspection {
                 object_refs: Err(reason.clone()),
                 artifact_refs: Err(reason),
+                portable_stl_refs: Ok(BTreeMap::new()),
             };
         }
     };
     LiveSnapshotInspection {
         object_refs: inspect_live_snapshot_object_refs(&value),
         artifact_refs: inspect_live_snapshot_artifact_refs(&value),
+        portable_stl_refs: inspect_portable_stl_refs(&value["scene_document"]),
     }
+}
+
+pub(crate) fn inspect_portable_stl_refs(scene: &Value) -> Result<BTreeMap<String, String>, String> {
+    let mut references = BTreeMap::new();
+    let Some(objects) = scene.get("objects").and_then(Value::as_array) else {
+        return Ok(references);
+    };
+    for object in objects {
+        let geometry = &object["geometry"];
+        let pin = &geometry["source_asset"];
+        let source = geometry.pointer("/geometry_params/source").and_then(Value::as_str);
+        if pin.is_null() || !source.is_some_and(|path| path.starts_with("project/assets/")) {
+            continue;
+        }
+        let reference: fullmag_authoring::SceneImportedGeometryAssetRef =
+            serde_json::from_value(pin.clone()).map_err(|error| error.to_string())?;
+        reference.validate().map_err(str::to_string)?;
+        if geometry["geometry_kind"] != "ImportedGeometry"
+            || source != Some(reference.archive_path.as_str())
+        {
+            return Err("portable STL reference does not match the scene geometry".into());
+        }
+        if let Some(prior) = references.get(&reference.archive_path) {
+            if prior != &reference.content_sha256 {
+                return Err("portable STL path has conflicting pinned digests".into());
+            }
+        }
+        references.insert(reference.archive_path, reference.content_sha256);
+    }
+    Ok(references)
 }
 
 fn inspect_live_snapshot_object_refs(value: &Value) -> Result<Vec<String>, String> {

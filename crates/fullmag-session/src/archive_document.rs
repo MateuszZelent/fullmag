@@ -61,7 +61,7 @@ pub(crate) enum ArchiveDocuments<'a> {
     FilesWithInline {
         snapshots: &'a HashMap<String, ArchiveFileSnapshot>,
         root: &'a Path,
-        inline: &'a HashMap<String, Vec<u8>>,
+        inline: &'a HashMap<String, &'a [u8]>,
     },
 }
 
@@ -118,7 +118,7 @@ impl<'a> ArchiveDocuments<'a> {
                 .transpose(),
             Self::FilesWithInline { snapshots, root, inline } => {
                 if let Some(data) = inline.get(path) {
-                    return Ok(Some(Cow::Borrowed(data.as_slice())));
+                    return Ok(Some(Cow::Borrowed(data)));
                 }
                 snapshots
                     .get(path)
@@ -179,7 +179,7 @@ mod tests {
         )]);
         let inline = HashMap::from([(
             "project/current_live_snapshot.json".to_string(),
-            b"snapshot".to_vec(),
+            b"snapshot".as_slice(),
         )]);
         let documents = ArchiveDocuments::FilesWithInline {
             snapshots: &snapshots,
