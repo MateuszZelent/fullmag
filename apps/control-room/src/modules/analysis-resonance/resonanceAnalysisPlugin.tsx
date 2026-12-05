@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
@@ -36,6 +36,17 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [registryRev, setRegistryRev] = useState(0);
   const [nativeEigenModes, setNativeEigenModes] = useState<{
     readonly sourceId: string | null;
@@ -136,11 +147,14 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         fitModel,
         fitChannel,
         cursorWindowGHz,
+        api: kernelApi,
+        sessionScopeKey: activeSessionScopeKey,
         ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
       });
     },
     [
       activeDerivedDatasetId,
+      activeSessionScopeKey,
       activeSource,
       analyticOverlayEnabled,
       antennaConfig,
@@ -149,6 +163,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       derivedRegistry,
       fitChannel,
       fitModel,
+      kernelApi,
       material,
       registryRev,
       scopedNativeModes,

@@ -71,6 +71,7 @@ export function ModeVisualizationOverviewPanel({
   const fallbackActiveStudyId = buildActiveStudySourceId({
     apiBaseUrl: fallbackApiBaseUrl,
     sessionId: fallbackSessionId,
+    sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
     runId: "current",
   });
 

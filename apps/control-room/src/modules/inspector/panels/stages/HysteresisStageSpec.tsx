@@ -1196,6 +1196,7 @@ function HysteresisLiveProgressSummary({
         id: buildActiveStudySourceId({
           apiBaseUrl,
           sessionId,
+          sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
           runId: "current",
         }),
         sessionId,

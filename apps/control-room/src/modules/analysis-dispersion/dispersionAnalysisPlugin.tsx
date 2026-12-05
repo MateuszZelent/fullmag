@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type JSX } from "react";
 import { Waves } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
   useAnalysisContextSelector,
@@ -22,6 +23,8 @@ import { resolveDispersionBundle } from "./dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "./dispersionStore";
 
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
@@ -29,6 +32,17 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
   const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [registryRev, setRegistryRev] = useState(0);
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
@@ -60,15 +74,19 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         f0GHz,
         pathKind,
         angleDeg,
+        api: kernelApi,
+        sessionScopeKey: activeSessionScopeKey,
       });
     },
     [
       activeDerivedDatasetId,
+      activeSessionScopeKey,
       activeSource,
       analyticOverlayEnabled,
       angleDeg,
       derivedRegistry,
       f0GHz,
+      kernelApi,
       material,
       pathKind,
       registryRev,

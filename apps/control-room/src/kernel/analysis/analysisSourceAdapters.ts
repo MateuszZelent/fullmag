@@ -29,6 +29,7 @@ import type {
   StandaloneFileAnalysisSource,
 } from "./analysisContextTypes";
 import {
+  buildDerivedDatasetOwnerKey,
   derivedDatasetRegistry,
   type DerivedDatasetRegistry,
 } from "./derivedDatasetRegistry";
@@ -421,7 +422,15 @@ export class ActiveStudySourceAdapter
       // Optional trajectory listing failure must never block stage datasets.
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -500,7 +509,15 @@ export class SavedRunSourceAdapter implements AnalysisSourceAdapter<SavedRunAnal
       }
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -585,7 +602,15 @@ export class FolderBatchSourceAdapter
       });
     }
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 
@@ -673,7 +698,15 @@ export class StandaloneTrajectorySourceAdapter
       },
     });
 
-    for (const derived of registry.listForSource(source.id)) {
+    for (const derived of registry.listForSource(
+      source.id,
+      buildDerivedDatasetOwnerKey({
+        api: this.deps.api,
+        apiBaseUrl: this.deps.clientOptions?.baseUrl,
+        sessionId: this.deps.clientOptions?.sessionId,
+        sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+      }),
+    )) {
       descriptors.push(derivedToDescriptor(derived));
     }
 

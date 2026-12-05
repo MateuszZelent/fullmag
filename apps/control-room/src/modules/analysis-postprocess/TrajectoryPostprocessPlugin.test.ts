@@ -11,7 +11,13 @@ import {
   type OpenAnalyzeForSourceLayoutLike,
   type StandaloneFileAnalysisSource,
 } from "@/kernel/analysis";
+import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import type { LiveStatusResource, SessionListResource } from "@/kernel/api/apiTypes";
 import { ControlRoomApi, ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { createCommandSessionScopeSource } from "@/kernel/commands/commandSessionScopeSource";
+import { ResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import {
   createTrajectoryPostprocessingClient,
   runLocalTrajectoryTransform,
@@ -1357,5 +1363,132 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     releaseCurrentList();
     expect(await lateCurrentPromise).toEqual([]);
     expect(currentController.get().availableTrajectories).toEqual([]);
+  });
+
+  it("drops stale A@1 scope and aborts in-flight postprocess list when /v2/sessions advances to A@2 while status is still stale", async () => {
+    const scopeA1 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a1",
+      requestScopeEpoch: "inst-1:1",
+    })!;
+    const scopeA2 = sessionRequestScopeKey({
+      sessionId: "session-a",
+      sessionEpoch: "ep-a2",
+      requestScopeEpoch: "inst-1:2",
+    })!;
+
+    const runScenario = async (sessionId: string | null) => {
+      const runtimeStore = new ResourceRuntimeStore();
+      const staleStatus = {
+        session: {
+          session_id: "session-a",
+          session_epoch: "ep-a1",
+          request_scope_epoch: "inst-1:1",
+        },
+      } as unknown as LiveStatusResource;
+      const listA1 = {
+        sessions: [
+          {
+            current: true,
+            session_id: "session-a",
+            status: "ready",
+            session_epoch: 1,
+            session_scope: scopeA1,
+          },
+        ],
+      } as unknown as SessionListResource;
+      const listA2 = {
+        sessions: [
+          {
+            current: true,
+            session_id: "session-a",
+            status: "ready",
+            session_epoch: 2,
+            session_scope: scopeA2,
+          },
+        ],
+      } as unknown as SessionListResource;
+
+      runtimeStore.updateData(SESSIONS_PATH, listA1, "rev-a1");
+      runtimeStore.updateData(SESSION_STATUS_RESOURCE_KEY, staleStatus, 1);
+
+      let listAborted = false;
+      let releaseList!: () => void;
+      let markListEntered!: () => void;
+      const listGate = new Promise<void>((r) => {
+        releaseList = r;
+      });
+      const listEntered = new Promise<void>((r) => {
+        markListEntered = r;
+      });
+
+      const api = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        baseUrl: "http://127.0.0.1:8765",
+        expectedApiInstance: null,
+        sessionId,
+        fetchImpl: async (_input, init) => {
+          init?.signal?.addEventListener("abort", () => {
+            listAborted = true;
+          });
+          markListEntered();
+          await listGate;
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/runs/a1/old-A.zarr",
+                  name: "old-A.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 256,
+                  source: "session",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      const scopeSource = createCommandSessionScopeSource(
+        runtimeStore,
+        null,
+        () => api.getActiveSessionId(),
+        (listener) => api.subscribeActiveSessionId(listener),
+      );
+      api.setSessionScopeKey(scopeSource.getScopeKey());
+      expect(api.getSessionScopeKey()).toBe(scopeA1);
+      const unsub = scopeSource.subscribe(() => {
+        api.setSessionScopeKey(scopeSource.getScopeKey());
+      });
+
+      const controller = createPostprocessWorkspaceController({
+        analysisContext: createAnalysisContextStore(),
+        derivedRegistry: createDerivedDatasetRegistry(),
+        hasLiveSession: () => true,
+      });
+      controller.setRuntimeApi(api);
+
+      try {
+        const inFlight = controller.refreshTrajectoryList();
+        await listEntered;
+
+        // /v2/sessions updates to A@2 while SESSION_STATUS_RESOURCE_KEY still holds stale A@1!
+        runtimeStore.updateData(SESSIONS_PATH, listA2, "rev-a2");
+        expect(scopeSource.getScopeKey()).toBeNull();
+        expect(api.getSessionScopeKey()).toBeNull();
+        expect(listAborted).toBe(true);
+
+        releaseList();
+        expect(await inFlight).toEqual([]);
+        expect(controller.get().availableTrajectories).toEqual([]);
+      } finally {
+        unsub();
+      }
+    };
+
+    await runScenario("session-a");
+    await runScenario(null);
   });
 });

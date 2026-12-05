@@ -76,7 +76,7 @@ export function PostprocessLeftPanel({
   const kernel = useContext(KernelContext);
   const controller = usePostprocessWorkspaceController(explicitController);
   const derivedRegistry = useDerivedDatasetRegistry();
-  const workspaceOwnerKey = controller.getWorkspaceOwnerKey();
+  const derivedOwnerKey = controller.getDerivedDatasetOwnerKey();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const availableTrajectories = usePostprocessWorkspaceSelector(
@@ -97,7 +97,9 @@ export function PostprocessLeftPanel({
     activeSource?.kind === "folder-batch" ? activeSource.memberPaths : [];
   const derivedList = allDerived.filter(
     (d) =>
-      (d.ownerKey === undefined || d.ownerKey === workspaceOwnerKey) &&
+      (d.ownerKey === undefined ||
+        derivedOwnerKey === undefined ||
+        d.ownerKey === derivedOwnerKey) &&
       (d.compatibleModules.includes(POSTPROCESS_MODULE_ID) ||
         d.recipe.kind === "single-trajectory" ||
         d.recipe.kind === "folder-batch"),

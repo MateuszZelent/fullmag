@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, type JSX } from "react";
+import { useCallback, useContext, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity, Download, Layers, Radio } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -421,10 +422,23 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function ResonanceExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
   const antennaConfig = useResonanceSelector((s) => s.antennaConfig);
@@ -446,6 +460,8 @@ function ResonanceExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
     fitModel,
     fitChannel,
     cursorWindowGHz,
+    api: kernelApi,
+    sessionScopeKey: activeSessionScopeKey,
   });
 
   const snippet = generateResonancePythonSnippet(

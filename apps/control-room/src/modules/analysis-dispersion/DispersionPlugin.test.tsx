@@ -4,10 +4,13 @@ import { describe, expect, it } from "vitest";
 import { dispersionAnalysisPlugin } from "./dispersionAnalysisPlugin";
 
 import {
+  buildActiveStudySourceId,
+  buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
 } from "@/kernel/analysis";
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
   evalDispersionFreqGHz,
   evalKalinikosSlavinFreqGHz,
@@ -379,5 +382,135 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     const commandIds = (dispersionAnalysisPlugin.commands ?? []).map((c) => c.id);
     expect(commandIds).toContain("analysis.dispersion.export-png");
     expect(commandIds).toContain("analysis.dispersion.export-3d");
+  });
+
+  it("does not auto-select or load a prior session epoch's dispersion_1d derived dataset after session reopen", () => {
+    const scopeA1 = "session=sess-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=sess-a&epoch=ep-a2&request_scope_epoch=inst-1%3A2";
+    const api = new ControlRoomApi({
+      baseUrl: "https://dispersion-scope.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const sourceIdA1 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA1,
+    });
+    const sourceIdA2 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA2,
+    });
+
+    const registry = createDerivedDatasetRegistry();
+    const kzAxis = [-4e6, 0, 4e6];
+    const kyAxis = [-4e6, 0, 4e6];
+    const surfHz = [10e9, 11e9, 12e9, 11e9, 12e9, 13e9, 12e9, 13e9, 14e9];
+    const simResult: TrajectoryPostprocessResult = {
+      cache_key: "disp-a1",
+      cached: false,
+      operation: "dispersion_3d",
+      frequencies_hz: [10e9, 12e9, 14e9],
+      psd: [],
+      chi_real: [],
+      chi_imag: [],
+      peaks: [],
+      k_axis_rad_per_m: kzAxis,
+      k2_axis_rad_per_m: kyAxis,
+      surface_3d_freq_hz: {
+        values: surfHz,
+        shape: [kzAxis.length, kyAxis.length],
+      },
+      stft_times_s: [],
+      python_script: "",
+    };
+    const dsA1 = registry.register({
+      cacheKey: "disp-a1",
+      label: "A@1 Dispersion 3D",
+      ownerKey: buildDerivedDatasetOwnerKey({ api, sessionScopeKey: scopeA1 }),
+      parentSourceId: sourceIdA1,
+      parentSourceKind: "active-study",
+      datasetKind: "dsf_3d",
+      recipe: makeBaseRecipe("dispersion_3d"),
+      payload: simResult,
+    });
+
+    const bundleA1 = resolveDispersionBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA1,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@1",
+      },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_DISPERSION_MATERIAL },
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: true,
+      f0GHz: null,
+      pathKind: "de",
+      angleDeg: 45,
+      surfaceGridSize: 16,
+      ifcGridSize: 16,
+      api,
+    });
+    expect(bundleA1.isAnalyticModel).toBe(false);
+    expect(bundleA1.activeDerivedDataset?.id).toBe(dsA1.id);
+
+    // Transition SAME sessionId & runId to A@2 -> MUST NOT auto-select or load A@1's dispersion dataset!
+    api.setSessionScopeKey(scopeA2);
+
+    const bundleA2NoSource = resolveDispersionBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_DISPERSION_MATERIAL },
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: true,
+      f0GHz: null,
+      pathKind: "de",
+      angleDeg: 45,
+      surfaceGridSize: 16,
+      ifcGridSize: 16,
+      api,
+    });
+    expect(bundleA2NoSource.isAnalyticModel).toBe(true);
+    expect(bundleA2NoSource.activeDerivedDataset).toBeNull();
+
+    const bundleA2ExplicitStaleId = resolveDispersionBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA2,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@2",
+      },
+      activeDerivedDatasetId: dsA1.id,
+      registry,
+      material: { ...DEFAULT_DISPERSION_MATERIAL },
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: true,
+      f0GHz: null,
+      pathKind: "de",
+      angleDeg: 45,
+      surfaceGridSize: 16,
+      ifcGridSize: 16,
+      api,
+    });
+    expect(bundleA2ExplicitStaleId.isAnalyticModel).toBe(true);
+    expect(bundleA2ExplicitStaleId.activeDerivedDataset).toBeNull();
   });
 });

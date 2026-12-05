@@ -15,6 +15,7 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  buildDerivedDatasetOwnerKey,
   createAnalysisPersistenceAdapter,
   getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
@@ -473,9 +474,10 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
     };
   }, [activeSource, adapterRegistry]);
 
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernelApi });
   const derivedDatasets = useMemo(
-    () => (activeSource ? derivedRegistry.listForSource(activeSource.id) : []),
-    [activeSource, derivedRegistry],
+    () => (activeSource ? derivedRegistry.listForSource(activeSource.id, derivedOwnerKey) : []),
+    [activeSource, derivedOwnerKey, derivedRegistry],
   );
 
   const provenanceRows = useMemo(

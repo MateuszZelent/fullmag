@@ -1635,23 +1635,26 @@ export class ControlRoomApi {
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
     create: async (input: CreateSessionRequest, options?: RequestOptions) => {
+      // Match API precedence: when `create_new_slot: true` is requested (even alongside
+      // a contradictory `replace_current: true`), no predecessor session is replaced or retired.
+      const isReplaceRequest = Boolean(input.replace_current) && input.create_new_slot !== true;
       const explicitReplaceSessionId =
-        input.replace_current && typeof input.replace_session_id === "string"
+        isReplaceRequest && typeof input.replace_session_id === "string"
           ? input.replace_session_id.trim() || null
           : null;
       const explicitReplaceEpoch =
-        input.replace_current && typeof input.replace_session_epoch === "number"
+        isReplaceRequest && typeof input.replace_session_epoch === "number"
           ? input.replace_session_epoch
           : null;
       const explicitReplaceScope =
-        input.replace_current && typeof input.replace_session_scope === "string"
+        isReplaceRequest && typeof input.replace_session_scope === "string"
           ? input.replace_session_scope.trim() || null
           : null;
-      const diagnosticScopeBeforeCreate = input.replace_current
+      const diagnosticScopeBeforeCreate = isReplaceRequest
         ? this.getSessionScopeKey()
         : null;
       const previousSessionScopeKey =
-        input.replace_current && !explicitReplaceSessionId
+        isReplaceRequest && !explicitReplaceSessionId
           ? diagnosticScopeBeforeCreate
           : null;
       const { data: response, apiInstanceId: postResponseApiInstanceId } =
@@ -1660,7 +1663,7 @@ export class ControlRoomApi {
           input,
           options,
         );
-      if (input.replace_current) {
+      if (isReplaceRequest) {
         const serverConfirmedScope =
           typeof response.replaced_session_scope === "string"
             ? response.replaced_session_scope.trim() || null

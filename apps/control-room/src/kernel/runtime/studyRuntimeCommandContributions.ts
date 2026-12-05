@@ -3749,6 +3749,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           id: buildActiveStudySourceId({
             apiBaseUrl: context.api?.getBaseUrl?.(),
             sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
             runId: "current",
           }),
           sessionId: fallbackSessionId,
@@ -3800,6 +3801,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           id: buildActiveStudySourceId({
             apiBaseUrl: context.api?.getBaseUrl?.(),
             sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
             runId: "current",
           }),
           sessionId: fallbackSessionId,
@@ -3863,6 +3865,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           id: buildActiveStudySourceId({
             apiBaseUrl: context.api?.getBaseUrl?.(),
             sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
             runId: "current",
           }),
           sessionId: fallbackSessionId,
@@ -3936,6 +3939,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           id: buildActiveStudySourceId({
             apiBaseUrl: context.api?.getBaseUrl?.(),
             sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
             runId: "current",
           }),
           sessionId: fallbackSessionId,
@@ -3993,6 +3997,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           id: buildActiveStudySourceId({
             apiBaseUrl: context.api?.getBaseUrl?.(),
             sessionId: fallbackSessionId,
+            sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
             runId: "current",
           }),
           sessionId: fallbackSessionId,
@@ -4223,6 +4228,7 @@ function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | nu
     id: buildActiveStudySourceId({
       apiBaseUrl: context.api?.getBaseUrl?.(),
       sessionId: resolvedSessionId,
+      sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
       runId: resolvedRunId,
     }),
     sessionId: resolvedSessionId,

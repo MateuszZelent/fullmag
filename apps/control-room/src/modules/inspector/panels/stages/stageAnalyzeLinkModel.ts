@@ -130,6 +130,7 @@ export function buildStageLiveTelemetryAnalyzeAction(
   options: {
     readonly runId?: string | null;
     readonly sessionId?: string | null;
+    readonly sessionScopeKey?: string | null;
     readonly apiBaseUrl?: string | null;
     readonly stageConfig?: Readonly<Record<string, unknown>> | null;
   } = {},
@@ -158,6 +159,7 @@ export function buildStageLiveTelemetryAnalyzeAction(
         id: buildActiveStudySourceId({
           apiBaseUrl: options.apiBaseUrl,
           sessionId,
+          sessionScopeKey: options.sessionScopeKey,
           runId,
         }),
         sessionId,

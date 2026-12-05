@@ -5,14 +5,20 @@ import { describe, expect, it, vi } from "vitest";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
+  buildActiveStudySourceId,
+  buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
-import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import {
+  findElement,
+  installSimulationPreparationTestDom,
+} from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import type { KernelApi } from "@/kernel/types";
 import { DEFAULT_PERMALLOY_PARAMS } from "@/shared/domain/analysis/magnonicsPhysics";
 import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics";
+import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
 import {
   buildModeVectorCacheKey,
@@ -1081,6 +1087,313 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
         await act(async () => rootB.unmount());
       }
     } finally {
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
+
+  it("isolates active-study source IDs and eigen_spectrum derived datasets across same-session epoch transitions", () => {
+    const scopeA1 = "session=sess-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const scopeA2 = "session=sess-a&epoch=ep-a2&request_scope_epoch=inst-1%3A2";
+    const api = new ControlRoomApi({
+      baseUrl: "https://eigen-scope.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    const sourceIdA1 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA1,
+    });
+    const sourceIdA2 = buildActiveStudySourceId({
+      apiBaseUrl: api.getBaseUrl(),
+      sessionId: "sess-a",
+      runId: "run-1",
+      sessionScopeKey: scopeA2,
+    });
+    expect(sourceIdA1).not.toBe(sourceIdA2);
+
+    const registry = createDerivedDatasetRegistry();
+    const loader = createBoundedModeLruLoader();
+    const ownerA1 = buildDerivedDatasetOwnerKey({ api, sessionScopeKey: scopeA1 });
+    const dsA1 = registry.register({
+      cacheKey: "eigen-a1",
+      label: "A@1 Modes",
+      ownerKey: ownerA1,
+      parentSourceId: sourceIdA1,
+      parentSourceKind: "active-study",
+      datasetKind: "eigen_spectrum",
+      recipe: {
+        kind: "single-trajectory",
+        spec: {
+          path: "/a1/m.zarr",
+          baseline: "initial",
+          roi_crop_absorber: false,
+          window: "hann",
+          zero_pad_factor: 1,
+          component: "mz",
+          operation: "temporal_fft",
+          persist_to_results: false,
+        },
+      },
+      payload: {
+        modes: [{ id: "mode-a1", label: "A@1 1 GHz", frequency_real_hz: 1.0e9 }],
+      },
+    });
+
+    // Under A@1, bundle resolves A@1's 1 GHz mode cleanly.
+    const bundleA1 = resolveEigensolveBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA1,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@1",
+      },
+      activeDerivedDatasetId: null,
+      registry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: null,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      api,
+    });
+    expect(bundleA1.activeDerivedDataset?.id).toBe(dsA1.id);
+    expect(bundleA1.sortedModes.map((m) => m.id)).toEqual(["mode-a1"]);
+
+    // Transition SAME sessionId "sess-a" and runId "run-1" to A@2.
+    api.setSessionScopeKey(scopeA2);
+
+    const bundleA2NoSource = resolveEigensolveBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: null,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      api,
+    });
+    expect(bundleA2NoSource.activeDerivedDataset).toBeNull();
+    expect(bundleA2NoSource.sortedModes).toEqual([]);
+
+    const bundleA2NewSource = resolveEigensolveBundle({
+      activeSource: {
+        kind: "active-study",
+        id: sourceIdA2,
+        sessionId: "sess-a",
+        runId: "run-1",
+        status: "completed",
+        label: "Study A@2",
+      },
+      activeDerivedDatasetId: dsA1.id,
+      registry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: null,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      api,
+    });
+    expect(bundleA2NewSource.activeDerivedDataset).toBeNull();
+    expect(bundleA2NewSource.sortedModes).toEqual([]);
+  });
+
+  it("scopes OverlapMatrixCard bulkLoadProgress and Cancel to the active workspace and aborts in-flight loads on workspace switch", async () => {
+    const dom = installSimulationPreparationTestDom();
+    eigensolveModuleStore.reset();
+
+    const apiA = new ControlRoomApi({
+      baseUrl: "https://bulk-a.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const apiB = new ControlRoomApi({
+      baseUrl: "https://bulk-b.example/api",
+      sessionId: "sess-b",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    apiA.setSessionScopeKey("session=sess-a&epoch=ep-a1&request_scope_epoch=inst-a%3A1");
+    apiB.setSessionScopeKey("session=sess-b&epoch=ep-b1&request_scope_epoch=inst-b%3A1");
+
+    let signalA: AbortSignal | undefined;
+    let releaseFetchA!: () => void;
+    let markFetchAStarted!: () => void;
+    const fetchAGate = new Promise<void>((resolve) => {
+      releaseFetchA = resolve;
+    });
+    const fetchAStarted = new Promise<void>((resolve) => {
+      markFetchAStarted = resolve;
+    });
+
+    const loader = createBoundedModeLruLoader({
+      maxModes: 8,
+      maxBytes: 1024 * 1024,
+      fetcher: async (_req, signal) => {
+        signalA = signal;
+        markFetchAStarted();
+        await fetchAGate;
+        if (signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        return makeCircularVector(16);
+      },
+    });
+
+    const modeA: EigenModeEntry = {
+      id: "mode-a-0",
+      label: "Mode A0",
+      frequencyGHz: 4.5,
+      dampingRateGHz: 0.05,
+      runId: "run-a",
+      quantityId: "eigen_mode_0",
+      hasSpatialVector: true,
+    };
+    const modeB: EigenModeEntry = {
+      id: "mode-b-0",
+      label: "Mode B0",
+      frequencyGHz: 8.2,
+      dampingRateGHz: 0.05,
+      runId: "run-b",
+      quantityId: "eigen_mode_0",
+      hasSpatialVector: true,
+    };
+
+    const sourceA = {
+      kind: "active-study" as const,
+      id: buildActiveStudySourceId({
+        apiBaseUrl: apiA.getBaseUrl(),
+        sessionId: "sess-a",
+        runId: "run-a",
+        sessionScopeKey: apiA.getSessionScopeKey(),
+      }),
+      sessionId: "sess-a",
+      runId: "run-a",
+      status: "completed" as const,
+      label: "Study A",
+    };
+    const sourceB = {
+      kind: "active-study" as const,
+      id: buildActiveStudySourceId({
+        apiBaseUrl: apiB.getBaseUrl(),
+        sessionId: "sess-b",
+        runId: "run-b",
+        sessionScopeKey: apiB.getSessionScopeKey(),
+      }),
+      sessionId: "sess-b",
+      runId: "run-b",
+      status: "completed" as const,
+      label: "Study B",
+    };
+
+    const bundleA = resolveEigensolveBundle({
+      activeSource: sourceA,
+      activeDerivedDatasetId: null,
+      registry: createDerivedDatasetRegistry(),
+      loader,
+      sortBy: "frequency",
+      selectedModeId: modeA.id,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [modeA],
+      api: apiA,
+    });
+    const bundleB = resolveEigensolveBundle({
+      activeSource: sourceB,
+      activeDerivedDatasetId: null,
+      registry: createDerivedDatasetRegistry(),
+      loader,
+      sortBy: "frequency",
+      selectedModeId: modeB.id,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [modeB],
+      api: apiB,
+    });
+
+    const kernelA = {
+      api: apiA,
+      analysisContext: createAnalysisContextStore(),
+      derivedDatasets: createDerivedDatasetRegistry(),
+    } as unknown as KernelApi;
+    const kernelB = {
+      api: apiB,
+      analysisContext: createAnalysisContextStore(),
+      derivedDatasets: createDerivedDatasetRegistry(),
+    } as unknown as KernelApi;
+
+    const containerA = dom.document.createElement("div");
+    const containerB = dom.document.createElement("div");
+    dom.document.body.appendChild(containerA);
+    dom.document.body.appendChild(containerB);
+    const rootA = createRoot(containerA as unknown as Element);
+    const rootB = createRoot(containerB as unknown as Element);
+
+    try {
+      await act(async () => {
+        rootA.render(
+          <KernelContext.Provider value={kernelA}>
+            <OverlapMatrixCard bundle={bundleA} loader={loader} />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const loadBtnA = findElement(
+        containerA,
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("Load Modes"),
+        "Load Modes button A",
+      );
+      await act(async () => {
+        loadBtnA.click();
+      });
+      await fetchAStarted;
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Workspace A renders its own running progress bar and Cancel button.
+      expect(containerA.textContent).toContain("Cancel");
+      expect(containerA.textContent).toContain("Loading spatial mode vectors");
+      expect(signalA?.aborted).toBe(false);
+
+      // Even while Workspace A is still mounted & running, Workspace B MUST NOT render A's progress/Cancel!
+      await act(async () => {
+        rootB.render(
+          <KernelContext.Provider value={kernelB}>
+            <OverlapMatrixCard bundle={bundleB} loader={loader} />
+          </KernelContext.Provider>,
+        );
+      });
+      expect(containerB.textContent).not.toContain("Cancel");
+      expect(containerB.textContent).not.toContain("Loading spatial mode vectors");
+      expect(containerB.textContent).toContain("Load Modes");
+
+      // Unmounting Workspace A aborts Workspace A's in-flight AbortSignal cleanly.
+      await act(async () => {
+        rootA.unmount();
+      });
+      expect(signalA?.aborted).toBe(true);
+
+      // Workspace B still renders clean idle state without A's cancelled notice.
+      expect(containerB.textContent).not.toContain("Bulk mode load cancelled");
+      expect(containerB.textContent).not.toContain("Cancel");
+    } finally {
+      releaseFetchA();
+      await act(async () => {
+        rootB.unmount();
+      });
       eigensolveModuleStore.reset();
       dom.restore();
     }

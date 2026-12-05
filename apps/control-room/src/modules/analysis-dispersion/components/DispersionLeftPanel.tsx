@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -22,11 +23,24 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 const REGIMES: readonly DispersionUiRegime[] = ["dipolar_de_bv", "exchange_wide", "oop_fvmsw"];
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [, setRegistryRev] = useState(0);
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
@@ -51,6 +65,8 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     angleDeg,
     surfaceGridSize: 20,
     ifcGridSize: 24,
+    api: kernelApi,
+    sessionScopeKey: activeSessionScopeKey,
   });
 
   return (

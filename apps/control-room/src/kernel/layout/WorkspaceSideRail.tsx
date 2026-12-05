@@ -30,6 +30,7 @@ import {
 import {
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
+  buildDerivedDatasetOwnerKey,
   useAnalysisContextSelector,
   useDerivedDatasetRegistry,
 } from "@/kernel/analysis";
@@ -200,13 +201,14 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     useCallback(() => derivedRegistry.listAll().length, [derivedRegistry]),
   );
 
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernel.api });
   const activeDatasetKinds = useMemo(() => {
     void derivedVersion;
     if (!activeAnalysisSource) return [];
     return derivedRegistry
-      .listForSource(activeAnalysisSource.id)
+      .listForSource(activeAnalysisSource.id, derivedOwnerKey)
       .map((item) => item.datasetKind);
-  }, [activeAnalysisSource, derivedRegistry, derivedVersion]);
+  }, [activeAnalysisSource, derivedOwnerKey, derivedRegistry, derivedVersion]);
 
   const open = side === "left" ? panelVisible.left : panelVisible.right;
   const setOpen = (visible: boolean) =>

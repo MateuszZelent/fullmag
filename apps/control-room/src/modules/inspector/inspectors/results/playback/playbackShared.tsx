@@ -135,6 +135,7 @@ export function PostprocessingModelInspectorView({
       id: buildActiveStudySourceId({
         apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
         sessionId,
+        sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
         runId,
       }),
       sessionId,

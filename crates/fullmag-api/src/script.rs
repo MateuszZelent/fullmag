@@ -682,10 +682,27 @@ fn merge_solver_overrides(
     }
 }
 
+fn validate_explicit_script_overrides(explicit: &Value) -> Result<(), ApiError> {
+    let explicit_map = explicit.as_object().ok_or_else(|| {
+        ApiError::bad_request("explicit script overrides must be a JSON object")
+    })?;
+    if let Some(solver_value) = explicit_map.get("solver") {
+        if !solver_value.is_object() {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_script_override",
+                "explicit script override 'solver' must be a JSON object and cannot be null",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn merge_explicit_overrides_onto_scene_overrides(
     mut base: Value,
     explicit: &Value,
 ) -> Result<Value, ApiError> {
+    validate_explicit_script_overrides(explicit)?;
     const ATOMIC_OBJECT_OVERRIDE_KEYS: &[&str] = &[
         "pbc",
         "thermal_noise",
@@ -714,12 +731,19 @@ fn merge_explicit_overrides_onto_scene_overrides(
             continue;
         }
         if key == "solver" {
-            if let (Some(Value::Object(existing_solver)), Value::Object(patch_solver)) =
-                (base_map.get_mut(key), value)
-            {
+            let Some(patch_solver) = value.as_object() else {
+                return Err(ApiError::with_status_and_code(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid_script_override",
+                    "explicit script override 'solver' must be a JSON object and cannot be null",
+                ));
+            };
+            if let Some(Value::Object(existing_solver)) = base_map.get_mut(key) {
                 merge_solver_overrides(existing_solver, patch_solver);
                 continue;
             }
+            base_map.insert(key.clone(), value.clone());
+            continue;
         }
         match (base_map.get_mut(key), value) {
             (Some(Value::Object(existing_obj)), Value::Object(patch_obj)) => {
@@ -791,17 +815,54 @@ fn solver_text_value_preserved(before: &str, after: &str) -> bool {
     }
 }
 
+fn stage_f64_text(value: &fullmag_authoring::SceneStageF64) -> Option<String> {
+    match value {
+        fullmag_authoring::SceneStageF64::Number(v) => Some(v.to_string()),
+        fullmag_authoring::SceneStageF64::LegacyText(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    }
+}
+
+fn json_scalar_as_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_solver_integrator(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "auto"
+    } else {
+        trimmed
+    }
+}
+
 fn verify_non_overridden_solver_preserved(
     before: &fullmag_authoring::ScriptBuilderSolverState,
     after: &fullmag_authoring::ScriptBuilderSolverState,
+    existing_stages: &[fullmag_authoring::SceneStudyStageState],
     has_relax_stage: bool,
     explicit_overrides: &Value,
 ) -> Result<(), ApiError> {
     let explicit_solver_value = explicit_overrides
         .as_object()
         .and_then(|map| map.get("solver"));
-    if matches!(explicit_solver_value, Some(Value::Null)) {
-        return Ok(());
+    if let Some(val) = explicit_solver_value {
+        if !val.is_object() {
+            return Err(ApiError::with_status_and_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_script_override",
+                "explicit script override 'solver' must be a JSON object and cannot be null",
+            ));
+        }
     }
     let explicit_solver = explicit_solver_value.and_then(Value::as_object);
     let solver_key_present = |key: &str| explicit_solver.is_some_and(|map| map.contains_key(key));
@@ -818,25 +879,32 @@ fn verify_non_overridden_solver_preserved(
             .any(|key| solver_value_is_active_scalar(map.get(*key)))
     });
 
-    fn normalize_integrator(value: &str) -> &str {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            "auto"
-        } else {
-            trimmed
-        }
-    }
     if !solver_key_present("integrator")
-        && !normalize_integrator(&before.integrator)
-            .eq_ignore_ascii_case(normalize_integrator(&after.integrator))
+        && !normalize_solver_integrator(&before.integrator)
+            .eq_ignore_ascii_case(normalize_solver_integrator(&after.integrator))
     {
-        return Err(ApiError::conflict_with_code(
-            "sync_override_reverted_scene_field",
-            format!(
-                "partial script sync reverted committed study.solver.integrator ('{}' -> '{}')",
-                before.integrator, after.integrator
-            ),
-        ));
+        let canonically_hoisted_from_stage = normalize_solver_integrator(&before.integrator)
+            .eq_ignore_ascii_case("auto")
+            && !normalize_solver_integrator(&after.integrator).eq_ignore_ascii_case("auto")
+            && !existing_stages.is_empty()
+            && existing_stages.iter().all(|stage| {
+                !normalize_solver_integrator(&stage.integrator).eq_ignore_ascii_case("auto")
+            })
+            && existing_stages.iter().any(|stage| {
+                stage
+                    .integrator
+                    .trim()
+                    .eq_ignore_ascii_case(after.integrator.trim())
+            });
+        if !canonically_hoisted_from_stage {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                format!(
+                    "partial script sync reverted committed study.solver.integrator ('{}' -> '{}')",
+                    before.integrator, after.integrator
+                ),
+            ));
+        }
     }
 
     if !solver_key_present("demag_interval_s")
@@ -868,13 +936,25 @@ fn verify_non_overridden_solver_preserved(
         && !solver_key_present("fixed_timestep")
         && !solver_text_value_preserved(&before.fixed_timestep, &after.fixed_timestep)
     {
-        return Err(ApiError::conflict_with_code(
-            "sync_override_reverted_scene_field",
-            format!(
-                "partial script sync reverted committed study.solver.fixed_timestep ('{}' -> '{}')",
-                before.fixed_timestep, after.fixed_timestep
-            ),
-        ));
+        let canonically_hoisted_from_stage = before.fixed_timestep.trim().is_empty()
+            && !after.fixed_timestep.trim().is_empty()
+            && !existing_stages.is_empty()
+            && existing_stages
+                .iter()
+                .all(|stage| stage_f64_text(&stage.fixed_timestep).is_some())
+            && existing_stages.iter().any(|stage| {
+                stage_f64_text(&stage.fixed_timestep)
+                    .is_some_and(|dt| solver_text_value_preserved(&dt, &after.fixed_timestep))
+            });
+        if !canonically_hoisted_from_stage {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                format!(
+                    "partial script sync reverted committed study.solver.fixed_timestep ('{}' -> '{}')",
+                    before.fixed_timestep, after.fixed_timestep
+                ),
+            ));
+        }
     }
 
     if !switched_to_fixed && !switched_to_adaptive {
@@ -901,15 +981,15 @@ fn verify_non_overridden_solver_preserved(
             .and_then(Value::as_object);
         let adapt_key_present =
             |key: &str| explicit_adapt.is_some_and(|map| map.contains_key(key));
+        let switched_to_max_error = explicit_adapt
+            .and_then(|map| map.get("tolerance_mode"))
+            .and_then(Value::as_str)
+            == Some("max_error");
         match (
             before.adaptive_timestep.as_ref(),
             after.adaptive_timestep.as_ref(),
         ) {
             (Some(b_adapt), Some(a_adapt)) => {
-                let switched_to_max_error = explicit_adapt
-                    .and_then(|map| map.get("tolerance_mode"))
-                    .and_then(Value::as_str)
-                    == Some("max_error");
                 if !adapt_key_present("tolerance_mode")
                     && b_adapt.tolerance_mode.trim() != a_adapt.tolerance_mode.trim()
                 {
@@ -957,11 +1037,70 @@ fn verify_non_overridden_solver_preserved(
                     }
                 }
             }
+            (Some(b_adapt), None) if switched_to_max_error => {
+                // Canonical `max_error` lowering writes `max_err=<atol>` (and optional
+                // `dt_initial`/`dt_min`/`dt_max`) without an `fm.AdaptiveTimestep(...)`
+                // call, so re-export lowers it to top-level `study.solver.max_err` with
+                // `adaptive_timestep: None`. Verify that the requested `atol` and any
+                // non-overridden `dt_*` controls were faithfully preserved!
+                let expected_max_err = explicit_adapt
+                    .and_then(|map| map.get("atol").or_else(|| map.get("max_err")))
+                    .and_then(json_scalar_as_text)
+                    .unwrap_or_else(|| b_adapt.atol.clone());
+                if !solver_text_value_preserved(&expected_max_err, &after.max_err) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync max_error lowering did not preserve requested max_err ('{expected_max_err}' -> '{}')",
+                            after.max_err
+                        ),
+                    ));
+                }
+                for (field, b_val, a_val) in [
+                    ("dt_initial", &b_adapt.dt_initial, &after.dt_initial),
+                    ("dt_min", &b_adapt.dt_min, &after.dt_min),
+                    ("dt_max", &b_adapt.dt_max, &after.dt_max),
+                ] {
+                    if adapt_key_present(field) {
+                        continue;
+                    }
+                    if field == "dt_min"
+                        && b_val.trim().is_empty()
+                        && solver_text_value_preserved("1e-15", a_val)
+                    {
+                        continue;
+                    }
+                    if !solver_text_value_preserved(b_val, a_val) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync max_error lowering reverted committed study.solver.adaptive_timestep.{field} ('{b_val}' -> '{a_val}')"
+                            ),
+                        ));
+                    }
+                }
+            }
             (Some(_), None) => {
                 return Err(ApiError::conflict_with_code(
                     "sync_override_reverted_scene_field",
                     "partial script sync dropped committed study.solver.adaptive_timestep",
                 ));
+            }
+            (None, None) if switched_to_max_error => {
+                if let Some(expected_max_err) = explicit_adapt
+                    .and_then(|map| map.get("atol").or_else(|| map.get("max_err")))
+                    .and_then(json_scalar_as_text)
+                {
+                    if !solver_text_value_preserved(&expected_max_err, &after.max_err) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync max_error lowering did not preserve requested max_err ('{expected_max_err}' -> '{}')",
+                                after.max_err
+                            ),
+                        ));
+                    }
+                }
             }
             (None, Some(_)) if explicit_adapt.is_none() => {
                 return Err(ApiError::conflict_with_code(
@@ -1129,53 +1268,205 @@ fn verify_non_overridden_scene_fields_preserved(
         }
     }
 
-    fn stage_f64_text(value: &fullmag_authoring::SceneStageF64) -> Option<String> {
-        match value {
-            fullmag_authoring::SceneStageF64::Number(v) => Some(v.to_string()),
-            fullmag_authoring::SceneStageF64::LegacyText(s) => {
-                let trimmed = s.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            }
-        }
-    }
-
-    let mut effective_before_solver = existing.study.solver.clone();
-    if effective_before_solver.integrator.trim().is_empty() {
-        if let Some(stage_integrator) = existing
-            .study
-            .stages
-            .iter()
-            .map(|stage| stage.integrator.trim())
-            .find(|value| !value.is_empty())
-        {
-            effective_before_solver.integrator = stage_integrator.to_string();
-        }
-    }
-    if effective_before_solver.fixed_timestep.trim().is_empty()
-        && effective_before_solver.adaptive_timestep.is_none()
-    {
-        if let Some(stage_fixed_dt) = existing
-            .study
-            .stages
-            .iter()
-            .find_map(|stage| stage_f64_text(&stage.fixed_timestep))
-        {
-            effective_before_solver.fixed_timestep = stage_fixed_dt;
-        }
-    }
-
     let has_relax_stage = existing
         .study
         .stages
         .iter()
         .any(|stage| stage.kind.eq_ignore_ascii_case("relax"));
     verify_non_overridden_solver_preserved(
-        &effective_before_solver,
+        &existing.study.solver,
         &lowered.study.solver,
+        &existing.study.stages,
         has_relax_stage,
         explicit_overrides,
     )?;
+    verify_non_overridden_stages_preserved(existing, lowered, explicit_overrides)?;
 
+    Ok(())
+}
+
+fn stable_stage_key(stage: &fullmag_authoring::SceneStudyStageState) -> Option<&str> {
+    for key in ["id", "stage_id", "name"] {
+        if let Some(val) = stage
+            .extra
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn verify_non_overridden_stages_preserved(
+    existing: &SceneDocument,
+    lowered: &SceneDocument,
+    explicit_overrides: &Value,
+) -> Result<(), ApiError> {
+    if overrides_has_key(explicit_overrides, "stages")
+        || overrides_has_key(explicit_overrides, "study_pipeline")
+        || existing.study.stages.is_empty()
+    {
+        return Ok(());
+    }
+    let explicit_solver = explicit_overrides
+        .as_object()
+        .and_then(|map| map.get("solver"))
+        .and_then(Value::as_object);
+    let solver_key_present = |key: &str| explicit_solver.is_some_and(|map| map.contains_key(key));
+    let switched_to_fixed = explicit_solver
+        .is_some_and(|map| solver_value_is_active_scalar(map.get("fixed_timestep")));
+    let switched_to_adaptive = explicit_solver
+        .is_some_and(|map| map.get("adaptive_timestep").is_some_and(Value::is_object));
+    let cleared_adaptive = explicit_solver
+        .is_some_and(|map| map.get("adaptive_timestep").is_some_and(Value::is_null));
+    let switched_to_convenience = explicit_solver.is_some_and(|map| {
+        SOLVER_CONVENIENCE_TIMESTEP_KEYS
+            .iter()
+            .any(|key| solver_value_is_active_scalar(map.get(*key)))
+    });
+
+    for (idx, before_stage) in existing.study.stages.iter().enumerate() {
+        let after_stage = if let Some(stage_key) = stable_stage_key(before_stage) {
+            let mut matches = lowered
+                .study
+                .stages
+                .iter()
+                .filter(|candidate| stable_stage_key(candidate) == Some(stage_key));
+            let first = matches.next();
+            if matches.next().is_none() {
+                first
+            } else {
+                lowered.study.stages.get(idx)
+            }
+        } else {
+            lowered
+                .study
+                .stages
+                .get(idx)
+                .filter(|candidate| candidate.kind.eq_ignore_ascii_case(&before_stage.kind))
+        };
+        let Some(after_stage) = after_stage else {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                format!(
+                    "partial script sync dropped committed study.stages[{idx}] ('{}')",
+                    before_stage.kind
+                ),
+            ));
+        };
+
+        if !solver_key_present("integrator") && !before_stage.integrator.trim().is_empty() {
+            let effective_after = if after_stage.integrator.trim().is_empty() {
+                lowered.study.solver.integrator.as_str()
+            } else {
+                after_stage.integrator.as_str()
+            };
+            if !normalize_solver_integrator(&before_stage.integrator)
+                .eq_ignore_ascii_case(normalize_solver_integrator(effective_after))
+            {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync reverted committed study.stages[{idx}].integrator ('{}' -> '{}')",
+                        before_stage.integrator, effective_after
+                    ),
+                ));
+            }
+        }
+
+        if !switched_to_adaptive
+            && !switched_to_convenience
+            && !solver_key_present("fixed_timestep")
+        {
+            if let Some(before_dt) = stage_f64_text(&before_stage.fixed_timestep) {
+                let effective_after_dt = stage_f64_text(&after_stage.fixed_timestep).or_else(|| {
+                    (!lowered.study.solver.fixed_timestep.trim().is_empty())
+                        .then(|| lowered.study.solver.fixed_timestep.clone())
+                });
+                if !effective_after_dt
+                    .as_deref()
+                    .is_some_and(|after_dt| solver_text_value_preserved(&before_dt, after_dt))
+                {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed study.stages[{idx}].fixed_timestep ('{before_dt}' -> '{}')",
+                            effective_after_dt.as_deref().unwrap_or("")
+                        ),
+                    ));
+                }
+            } else if existing.study.solver.fixed_timestep.trim().is_empty()
+                && !switched_to_fixed
+            {
+                if let Some(unexpected_dt) = stage_f64_text(&after_stage.fixed_timestep) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync unexpectedly introduced study.stages[{idx}].fixed_timestep ('{unexpected_dt}')"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if !switched_to_fixed
+            && !switched_to_adaptive
+            && !switched_to_convenience
+            && !cleared_adaptive
+        {
+            if let Some(before_adapt) = before_stage.adaptive_timestep.as_ref() {
+                let stage_adapt_fields = |a: &fullmag_authoring::SceneStageAdaptiveTimestepState| {
+                    [
+                        ("atol", stage_f64_text(&a.atol).unwrap_or_default()),
+                        ("rtol", stage_f64_text(&a.rtol).unwrap_or_default()),
+                        (
+                            "dt_initial",
+                            stage_f64_text(&a.dt_initial).unwrap_or_default(),
+                        ),
+                        ("dt_min", stage_f64_text(&a.dt_min).unwrap_or_default()),
+                        ("dt_max", stage_f64_text(&a.dt_max).unwrap_or_default()),
+                    ]
+                };
+                let before_fields = stage_adapt_fields(before_adapt);
+                let after_fields = after_stage
+                    .adaptive_timestep
+                    .as_ref()
+                    .map(stage_adapt_fields)
+                    .or_else(|| {
+                        lowered.study.solver.adaptive_timestep.as_ref().map(|a| {
+                            [
+                                ("atol", a.atol.clone()),
+                                ("rtol", a.rtol.clone()),
+                                ("dt_initial", a.dt_initial.clone()),
+                                ("dt_min", a.dt_min.clone()),
+                                ("dt_max", a.dt_max.clone()),
+                            ]
+                        })
+                    });
+                let Some(after_fields) = after_fields else {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync dropped committed study.stages[{idx}].adaptive_timestep"
+                        ),
+                    ));
+                };
+                for ((field, b_val), (_, a_val)) in before_fields.iter().zip(after_fields.iter()) {
+                    if !b_val.trim().is_empty() && !solver_text_value_preserved(b_val, a_val) {
+                        return Err(ApiError::conflict_with_code(
+                            "sync_override_reverted_scene_field",
+                            format!(
+                                "partial script sync reverted committed study.stages[{idx}].adaptive_timestep.{field} ('{b_val}' -> '{a_val}')"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1413,6 +1704,9 @@ async fn sync_current_live_script_with_request_inner(
                 "script path does not exist: {}",
                 script_path.display()
             )));
+        }
+        if let Some(explicit_overrides) = req.overrides.as_ref() {
+            validate_explicit_script_overrides(explicit_overrides)?;
         }
         let overrides = match (req.overrides.as_ref(), scene_document.as_ref()) {
             (Some(explicit_overrides), Some(existing_scene)) => {
@@ -6340,7 +6634,7 @@ mod python_command_env_tests {
         after_ok.adaptive_timestep.as_mut().unwrap().atol = "3e-07".to_string();
         let explicit = serde_json::json!({ "solver": { "adaptive_timestep": { "atol": 3e-7 } } });
         assert!(
-            super::verify_non_overridden_solver_preserved(&before, &after_ok, false, &explicit)
+            super::verify_non_overridden_solver_preserved(&before, &after_ok, &[], false, &explicit)
                 .is_ok()
         );
 
@@ -6349,6 +6643,7 @@ mod python_command_env_tests {
         let err = super::verify_non_overridden_solver_preserved(
             &before,
             &after_reverted,
+            &[],
             false,
             &explicit,
         )

@@ -12,11 +12,14 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import {
   DIAGNOSTICS_SESSION_ERRORS_PATH,
   SESSION_CURRENT_PATH,
+  SESSIONS_PATH,
   VISUALIZATION_STATE_PATH,
 } from "./api/apiPaths";
 import { planarMonitorFramePreviewStore } from "./workspace/planarMonitorFramePreview";
 import type {
+  LiveStatusResource,
   ResourceRevision,
+  SessionListResource,
   VisualizationStatePatch,
   VisualizationStateResource,
 } from "./api/apiTypes";
@@ -91,7 +94,15 @@ import {
 } from "./resources/hiddenInstanceTabResourcePolicy";
 import { listenForInstanceTabVisibility } from "./layout/instanceTabVisibility";
 import { useRuntimeCommandControlResourceData } from "./resources/studyRuntimeResources";
-import { confirmedSessionResourceIdentity, sessionRequestScopeKey, sessionScopedResourceKey, type SessionResourceIdentity } from "./resources/sessionResourceIdentity";
+import {
+  confirmedSessionResourceIdentity,
+  sessionCollectionTargetScope,
+  sessionIdentityRecoveryRevision,
+  sessionRequestScopeKey,
+  sessionResourceIdentityFromStatus,
+  sessionScopedResourceKey,
+  type SessionResourceIdentity,
+} from "./resources/sessionResourceIdentity";
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "./resources/useSessionStatus";
 import { useActiveSessionId, useSessionCollection } from "./resources/useSessionCollection";
 import { isProjectWorkspaceCommand } from "./commands/projectWorkspaceCommandPolicy";
@@ -104,6 +115,7 @@ import { CameraRegistryController } from "./visualization/CameraRegistryControll
 import { AnalysisFieldOverlayController } from "./visualization/AnalysisFieldOverlayController";
 import { ModeCompositionController } from "./visualization/ModeCompositionController";
 import {
+  buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
   createOpenAnalyzeForSourceCommand,
@@ -1357,6 +1369,52 @@ export function KernelProvider({
   useEffect(() => {
     let previousSessionId: string | null = kernel.api.getActiveSessionId();
     let lastConfirmedScopeKey: string | null = kernel.api.getSessionScopeKey();
+    const sessionsKey = resourceRuntimeKeyForClientScope(
+      SESSIONS_PATH,
+      kernel.api.resourceCacheScope,
+    );
+    const statusKey = resourceRuntimeKeyForClientScope(
+      SESSION_STATUS_RESOURCE_KEY,
+      kernel.api.resourceCacheScope,
+    );
+
+    const resetSessionAnalysisState = (nextScopeKey?: string | null) => {
+      kernel.analysisContext?.reset();
+      kernel.derivedDatasets?.pruneForSessionTransition(
+        buildDerivedDatasetOwnerKey({
+          api: kernel.api,
+          ...(nextScopeKey !== undefined ? { sessionScopeKey: nextScopeKey } : {}),
+        }),
+      );
+    };
+
+    const reconcileCollectionAgainstStatus = () => {
+      const collection =
+        sharedResourceRuntimeStore.getSnapshot<SessionListResource>(sessionsKey).data;
+      if (!collection) return;
+      const status =
+        sharedResourceRuntimeStore.getSnapshot<LiveStatusResource>(statusKey).data;
+      const statusIdentity = sessionResourceIdentityFromStatus(status);
+      const activeId = kernel.api.getActiveSessionId();
+      const recoveryRevision = sessionIdentityRecoveryRevision(
+        statusIdentity,
+        collection,
+        activeId,
+      );
+      if (recoveryRevision) {
+        kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, recoveryRevision);
+      }
+      const listTargetScope = sessionCollectionTargetScope(collection, activeId);
+      if (
+        listTargetScope !== null &&
+        lastConfirmedScopeKey !== null &&
+        listTargetScope !== lastConfirmedScopeKey
+      ) {
+        lastConfirmedScopeKey = listTargetScope;
+        resetSessionAnalysisState(listTargetScope);
+      }
+    };
+
     const unsubSessionId = kernel.api.subscribeActiveSessionId((nextSessionId) => {
       const activeSource = kernel.analysisContext?.get().activeSource ?? null;
       const shouldReset =
@@ -1369,23 +1427,29 @@ export function KernelProvider({
       }
       previousSessionId = nextSessionId;
       if (shouldReset) {
-        kernel.analysisContext?.reset();
+        resetSessionAnalysisState();
       }
     });
     const unsubSessionScope = kernel.api.subscribeSessionScope((nextScopeKey) => {
       if (nextScopeKey === null) {
+        reconcileCollectionAgainstStatus();
         return;
       }
       const scopeChanged =
         lastConfirmedScopeKey !== null && lastConfirmedScopeKey !== nextScopeKey;
       lastConfirmedScopeKey = nextScopeKey;
       if (scopeChanged) {
-        kernel.analysisContext?.reset();
+        resetSessionAnalysisState(nextScopeKey);
       }
     });
+    const unsubSessionsList = sharedResourceRuntimeStore.subscribe(
+      sessionsKey,
+      reconcileCollectionAgainstStatus,
+    );
     return () => {
       unsubSessionId();
       unsubSessionScope();
+      unsubSessionsList();
     };
   }, [kernel]);
 

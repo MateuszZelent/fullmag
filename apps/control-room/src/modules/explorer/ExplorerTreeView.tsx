@@ -530,6 +530,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
         ? (rawInput as OpenAnalyzeForSourceInput)
         : buildOpenAnalyzeInputForLink(link, {
             sessionId: kernel.api?.getActiveSessionId?.() ?? null,
+            sessionScopeKey: kernel.api?.getSessionScopeKey?.() ?? null,
             apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
           });
     if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {

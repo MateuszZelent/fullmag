@@ -19,6 +19,7 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  buildDerivedDatasetOwnerKey,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useDerivedDatasetRegistry,
@@ -280,16 +281,18 @@ export function HysteresisCenterWorkspace({
   }, [compareKey, compareTargets, effectiveLoadDeps, viewStore]);
 
   const derivedRegistry = useDerivedDatasetRegistry();
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernel?.api });
   const derivedOverlayBundle = useMemo<FolderBatchOverlayBundlePayload | null>(() => {
     if (!activeDerivedDatasetId) return null;
     const payload = derivedRegistry.getPayloadForDataset<{ kind?: string }>(
       activeDerivedDatasetId,
+      derivedOwnerKey,
     );
     if (payload && payload.kind === "folder_overlay_bundle") {
       return payload as FolderBatchOverlayBundlePayload;
     }
     return null;
-  }, [activeDerivedDatasetId, derivedRegistry]);
+  }, [activeDerivedDatasetId, derivedOwnerKey, derivedRegistry]);
 
   const points = useMemo(() => stageData?.points ?? [], [stageData?.points]);
   const activePointIndex = useMemo(() => {

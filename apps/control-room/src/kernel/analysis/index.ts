@@ -68,6 +68,7 @@ export {
 } from "./analysisContextStore";
 
 export {
+  buildDerivedDatasetOwnerKey,
   compatibleModulesForDatasetKind,
   createDerivedDatasetRegistry,
   DEFAULT_DERIVED_PAYLOAD_CACHE_MAX_BYTES,
@@ -75,6 +76,7 @@ export {
   derivedDatasetRegistry,
   DerivedPayloadCache,
   estimatePayloadBytes,
+  type DerivedDatasetOwnerIdentity,
   type DerivedDatasetRegistryOptions,
   type DerivedPayloadCacheStats,
   type DerivedPayloadPutResult,

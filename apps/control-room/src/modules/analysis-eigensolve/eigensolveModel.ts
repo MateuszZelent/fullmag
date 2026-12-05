@@ -9,6 +9,7 @@
  */
 
 import {
+  buildDerivedDatasetOwnerKey,
   mapProductKindToDatasetKind,
   type ActiveResultFieldRef,
   type AnalysisContextStore,
@@ -851,17 +852,26 @@ export function resolveEigensolveBundle(input: {
   readonly explicitModes?: readonly EigenModeEntry[];
   readonly api?: ControlRoomApiTargetLike | null;
   readonly cacheScope?: ModeVectorCacheScope | null;
+  readonly ownerKey?: string | null;
 }): ResolvedEigensolveBundle {
   const activeSourceId = input.activeSource?.id;
+  const effectiveOwnerKey =
+    input.ownerKey?.trim() ||
+    buildDerivedDatasetOwnerKey({
+      api: input.api,
+      apiBaseUrl: input.cacheScope?.apiBaseUrl,
+      sessionId: input.cacheScope?.sessionId,
+      sessionScopeKey: input.cacheScope?.sessionScopeKey,
+    });
   const rawModuleDatasets =
     activeSourceId !== undefined
-      ? input.registry.listForModule("analysis.eigensolve", activeSourceId)
-      : input.registry.listForModule("analysis.eigensolve");
+      ? input.registry.listForModule("analysis.eigensolve", activeSourceId, effectiveOwnerKey)
+      : input.registry.listForModule("analysis.eigensolve", undefined, effectiveOwnerKey);
   const availableDerivedDatasets = rawModuleDatasets.filter((d) => d.isSynthetic !== true);
 
   let activeDerivedDataset: DerivedDataset | null = null;
   if (input.activeDerivedDatasetId) {
-    const direct = input.registry.get(input.activeDerivedDatasetId);
+    const direct = input.registry.get(input.activeDerivedDatasetId, effectiveOwnerKey);
     const matchesSource =
       activeSourceId === undefined || direct?.parentSourceId === activeSourceId;
     if (

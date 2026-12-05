@@ -8040,4 +8040,74 @@ describe("session deletion scope precondition and active session generation trac
       }
     }
   });
+
+  it("does not retire any session scope when sessions.create receives contradictory create_new_slot: true and replace_current: true", async () => {
+    const scopeA1 = "session=session-a&epoch=ep-a1&request_scope_epoch=inst-1%3A1";
+    const statusUrls: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (url.endsWith("/v2/sessions") && method === "POST") {
+        // Legacy/contradictory 200 response without replaced_session_scope.
+        return jsonResponse({
+          session_id: "session-new",
+          name: "New Slot",
+          backend: "fdm",
+          device: "cpu",
+          precision: "double",
+          state_version: 1,
+          status: "ready",
+        });
+      }
+      if (url.includes("/status")) {
+        statusUrls.push(url);
+        return jsonResponse({
+          state_version: 1,
+          session: {
+            session_id: "session-a",
+            session_epoch: "ep-a1",
+            request_scope_epoch: "inst-1:1",
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl,
+      sessionId: "session-a",
+    });
+    api.setSessionScopeKey(scopeA1);
+
+    await api.sessions.create({
+      backend: "fdm",
+      create_new_slot: true,
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+      replace_session_scope: scopeA1,
+    });
+
+    // Contradictory create_new_slot: true && replace_current: true MUST NOT retire scopeA1!
+    const status = await api.sessions.current.status({ sessionScopeKey: scopeA1 });
+    expect(status.session.session_id).toBe("session-a");
+    expect(statusUrls).toHaveLength(1);
+
+    // By contrast, a genuine replacement (create_new_slot: false, replace_current: true) DOES retire scopeA1.
+    await api.sessions.create({
+      backend: "fdm",
+      create_new_slot: false,
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+      replace_session_scope: scopeA1,
+    });
+    await expect(
+      api.sessions.current.status({ sessionScopeKey: scopeA1 }),
+    ).rejects.toThrow(/superseded|retired|aborted/i);
+  });
 });

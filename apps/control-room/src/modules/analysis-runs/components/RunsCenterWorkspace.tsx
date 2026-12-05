@@ -16,6 +16,7 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   ANALYZE_MODULE_REGISTRY,
+  buildDerivedDatasetOwnerKey,
   deriveCapabilitiesFromDatasets,
   getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
@@ -74,11 +75,28 @@ export function RunsCenterWorkspace({
     useCallback(() => null, []),
   );
 
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({
+    api: kernelApi,
+    sessionId: activeSessionId,
+    sessionScopeKey: activeSessionScopeKey,
+  });
+
   const adapterRegistry = useMemo(
     () => getAnalysisSourceAdapterRegistryForApi(kernelApi, client, derivedRegistry),
     [client, derivedRegistry, kernelApi],
   );
-  const apiScopeSignature = `${kernelApi?.getBaseUrl?.() ?? ""}|${activeSessionId ?? ""}|${client ? "custom-client" : "kernel-api"}`;
+  const apiScopeSignature = `${kernelApi?.getBaseUrl?.() ?? ""}|${activeSessionId ?? ""}|${activeSessionScopeKey ?? ""}|${client ? "custom-client" : "kernel-api"}`;
 
   const derivedVersion = useSyncExternalStore(
     useCallback((cb) => derivedRegistry.subscribe(cb), [derivedRegistry]),
@@ -112,14 +130,14 @@ export function RunsCenterWorkspace({
     const map = new Map<string, string>();
     for (const src of targets) {
       const derivedIds = derivedRegistry
-        .listForSource(src.id)
+        .listForSource(src.id, derivedOwnerKey)
         .map((d) => `${d.id}@${d.createdAtIso}`)
         .join(",");
       const rev = src.kind === "folder-batch" ? `rev=${src.discoveryRevision}` : "";
       map.set(src.id, `${src.id}|${rev}|${derivedIds}|${apiScopeSignature}`);
     }
     return map;
-  }, [apiScopeSignature, derivedRegistry, derivedVersion, targets]);
+  }, [apiScopeSignature, derivedOwnerKey, derivedRegistry, derivedVersion, targets]);
 
   const targetsKey = useMemo(
     () => targets.map((src) => sourceSignatures.get(src.id) ?? src.id).join("||"),
@@ -205,8 +223,8 @@ export function RunsCenterWorkspace({
 
   const activeDerived = useMemo(() => {
     void derivedVersion;
-    return activeSource ? derivedRegistry.listForSource(activeSource.id) : [];
-  }, [activeSource, derivedRegistry, derivedVersion]);
+    return activeSource ? derivedRegistry.listForSource(activeSource.id, derivedOwnerKey) : [];
+  }, [activeSource, derivedOwnerKey, derivedRegistry, derivedVersion]);
 
   const compareRows = useMemo(
     () => buildCompareMatrixRows(activeSource, pinnedCompareSources, datasetsBySource),

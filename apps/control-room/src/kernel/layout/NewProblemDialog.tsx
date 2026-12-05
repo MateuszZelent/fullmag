@@ -224,7 +224,12 @@ export function NewProblemDialog({
   const [overrides, setOverrides] = useState<Partial<OutputStorageDefaultsRequest>>({});
   const [remember, setRemember] = useState(true);
   const [sessionMode, setSessionMode] = useState<"replace" | "concurrent">("concurrent");
-  const [replaceConfirmed, setReplaceConfirmed] = useState(false);
+  const [confirmedReplaceTarget, setConfirmedReplaceTarget] = useState<{
+    readonly scope: string | null;
+    readonly sessionId: string | null;
+    readonly sessionEpoch: number | null;
+    readonly confirmedForReplace: boolean;
+  } | null>(null);
   const [pending, setPending] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const canBrowse = useSyncExternalStore(
@@ -288,6 +293,22 @@ export function NewProblemDialog({
     (typeof kernel.api.getActiveSessionId === "function"
       ? kernel.api.getActiveSessionId()
       : null);
+  const currentReplaceScope = activeSessionIdentity
+    ? sessionRequestScopeKey(activeSessionIdentity)
+    : (kernel.commands?.getSessionScopeKey?.() ?? null);
+  const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
+  const scopeEpochTail =
+    rawScopeEpoch && rawScopeEpoch.includes(":")
+      ? rawScopeEpoch.slice(rawScopeEpoch.lastIndexOf(":") + 1)
+      : rawScopeEpoch;
+  const parsedScopeEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
+  const currentReplaceEpoch =
+    Number.isSafeInteger(parsedScopeEpoch) && parsedScopeEpoch >= 0 ? parsedScopeEpoch : null;
+  const replaceConfirmed =
+    confirmedReplaceTarget !== null &&
+    confirmedReplaceTarget.confirmedForReplace === replaceCurrent &&
+    confirmedReplaceTarget.scope === currentReplaceScope &&
+    confirmedReplaceTarget.sessionId === targetSessionId;
   const gpuReservationOwnerId = replaceCurrent ? targetSessionId : null;
   const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
   const disabled = pending || browsing || creationAccepted;
@@ -425,20 +446,19 @@ export function NewProblemDialog({
 
   const create = async () => {
     if (!canCreate || !execution.creationDevice) return;
+    if (replaceCurrent && !replaceConfirmed) return;
     setPending(true);
     setError(null);
     try {
-      const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
-      const targetSessionScope = activeSessionIdentity
-        ? sessionRequestScopeKey(activeSessionIdentity)
-        : (kernel.commands?.getSessionScopeKey?.() ?? null);
-      const scopeEpochTail =
-        rawScopeEpoch && rawScopeEpoch.includes(":")
-          ? rawScopeEpoch.slice(rawScopeEpoch.lastIndexOf(":") + 1)
-          : rawScopeEpoch;
-      const parsedEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
-      const targetSessionEpoch =
-        Number.isSafeInteger(parsedEpoch) && parsedEpoch >= 0 ? parsedEpoch : null;
+      const submitSessionId = replaceCurrent
+        ? (confirmedReplaceTarget?.sessionId ?? targetSessionId)
+        : null;
+      const submitSessionEpoch = replaceCurrent
+        ? (confirmedReplaceTarget?.sessionEpoch ?? currentReplaceEpoch)
+        : null;
+      const submitSessionScope = replaceCurrent
+        ? (confirmedReplaceTarget?.scope ?? null)
+        : null;
       const requestDevice = execution.sessionRequestDevice ?? execution.creationDevice;
       const includeGpuSelection =
         requestDevice !== "cpu" &&
@@ -462,9 +482,9 @@ export function NewProblemDialog({
           output_storage: storage,
           ...(replaceCurrent
             ? {
-                ...(targetSessionId ? { replace_session_id: targetSessionId } : {}),
-                ...(targetSessionEpoch !== null ? { replace_session_epoch: targetSessionEpoch } : {}),
-                ...(targetSessionScope ? { replace_session_scope: targetSessionScope } : {}),
+                ...(submitSessionId ? { replace_session_id: submitSessionId } : {}),
+                ...(submitSessionEpoch !== null ? { replace_session_epoch: submitSessionEpoch } : {}),
+                ...(submitSessionScope ? { replace_session_scope: submitSessionScope } : {}),
               }
             : {}),
           ...(gpuWire
@@ -1121,7 +1141,10 @@ export function NewProblemDialog({
                     { label: "Open as new concurrent session", value: "concurrent" },
                   ]}
                   value={sessionMode}
-                  onValueChange={(value) => setSessionMode(value as "replace" | "concurrent")}
+                  onValueChange={(value) => {
+                    setSessionMode(value as "replace" | "concurrent");
+                    setConfirmedReplaceTarget(null);
+                  }}
                 />
               </div>
             ) : null}
@@ -1134,7 +1157,18 @@ export function NewProblemDialog({
                   checked={replaceConfirmed}
                   disabled={disabled}
                   id="fm-new-problem-replace"
-                  onChange={(event) => setReplaceConfirmed(event.target.checked)}
+                  onChange={(event) => {
+                    if (event.target.checked) {
+                      setConfirmedReplaceTarget({
+                        scope: currentReplaceScope,
+                        sessionId: targetSessionId,
+                        sessionEpoch: currentReplaceEpoch,
+                        confirmedForReplace: replaceCurrent,
+                      });
+                    } else {
+                      setConfirmedReplaceTarget(null);
+                    }
+                  }}
                 />
                 <span>
                   Replace the active simulation and its unsaved project changes.

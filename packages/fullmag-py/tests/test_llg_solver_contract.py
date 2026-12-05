@@ -1149,6 +1149,62 @@ class CanonicalLlgSolverContractTests(unittest.TestCase):
         adaptive = reloaded.problem.study.to_ir()["dynamics"]["adaptive_timestep"]
         self.assertIsNone(adaptive["dt_initial"])
 
+    def test_switch_advanced_adaptive_to_max_error_mode_lowers_canonically_and_rejects_advanced_controls(
+        self,
+    ) -> None:
+        source = """
+        import fullmag as fm
+
+        study = fm.study("switch_to_max_error")
+        study.engine("fdm")
+        study.cell(5e-9, 5e-9, 5e-9)
+        body = study.geometry(fm.Box(100e-9, 20e-9, 5e-9), name="track")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.alpha = 0.1
+        body.m = fm.texture.uniform(1, 0, 0)
+        study.solver(
+            integrator="rk45",
+            adaptive_timestep=fm.AdaptiveTimestep(
+                atol=1e-6, rtol=1e-4, dt_min=2e-15, safety=0.9, growth_limit=5.0, shrink_limit=0.1
+            ),
+        )
+        study.stages.add_run(until=2e-12)
+        """
+        with TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "switch_to_max_error.py"
+            path.write_text(textwrap.dedent(source), encoding="utf-8")
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            rewritten = rewrite_loaded_problem_script(
+                loaded,
+                overrides={
+                    "solver": {
+                        "adaptive_timestep": {
+                            "tolerance_mode": "max_error",
+                            "atol": 5e-7,
+                            "dt_min": 2e-15,
+                        }
+                    }
+                },
+            )["rendered_source"]
+            solver_line = next(line for line in rewritten.splitlines() if ".solver(" in line)
+            self.assertIn("max_err=5e-07", solver_line)
+            self.assertIn("dt_min=2e-15", solver_line)
+            self.assertNotIn("fm.AdaptiveTimestep(", solver_line)
+            with self.assertRaisesRegex(ValueError, "unrenderable advanced controls"):
+                rewrite_loaded_problem_script(
+                    loaded,
+                    overrides={
+                        "solver": {
+                            "adaptive_timestep": {
+                                "tolerance_mode": "max_error",
+                                "atol": 5e-7,
+                                "safety": 0.75,
+                            }
+                        }
+                    },
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

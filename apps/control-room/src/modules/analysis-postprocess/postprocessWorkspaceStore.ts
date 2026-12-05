@@ -7,6 +7,7 @@ import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   analysisContextStore,
+  buildDerivedDatasetOwnerKey,
   createAnalysisPersistenceAdapter,
   DEFAULT_FOLDER_BATCH_CONCURRENCY,
   derivedDatasetRegistry,
@@ -466,6 +467,16 @@ export class PostprocessWorkspaceController {
 
   getWorkspaceOwnerKey(): string {
     return this.computeWorkspaceOwnerKey(this.runtimeApi, this.getContextStore());
+  }
+
+  getDerivedDatasetOwnerKey(): string | undefined {
+    const effectiveApi = this.runtimeApi ?? this.deps.clientOptions?.api ?? null;
+    return buildDerivedDatasetOwnerKey({
+      api: effectiveApi,
+      apiBaseUrl: this.deps.clientOptions?.baseUrl,
+      sessionId: this.deps.clientOptions?.sessionId,
+      sessionScopeKey: this.deps.clientOptions?.sessionScopeKey,
+    });
   }
 
   private computeWorkspaceOwnerKey(
@@ -1094,15 +1105,18 @@ export class PostprocessWorkspaceController {
                 ? "STFT"
                 : "Core Q(t)";
 
-      const hasExplicitOwner = ownerToken.workspaceOwnerKey !== "default";
+      const derivedOwnerKey =
+        this.getDerivedDatasetOwnerKey() ??
+        (ownerToken.workspaceOwnerKey !== "default" ? ownerToken.workspaceOwnerKey : undefined);
+      const hasExplicitOwner = Boolean(derivedOwnerKey);
       const derivedDataset = this.getDerivedRegistry().register({
         ...(hasExplicitOwner
           ? {
-              id: `derived:${ownerToken.workspaceOwnerKey}:${result.cache_key}`,
-              payloadLeaseId: `lease:${ownerToken.workspaceOwnerKey}:${result.cache_key}`,
+              id: `derived:${derivedOwnerKey}:${result.cache_key}`,
+              payloadLeaseId: `lease:${derivedOwnerKey}:${result.cache_key}`,
             }
           : {}),
-        ownerKey: ownerToken.workspaceOwnerKey,
+        ...(derivedOwnerKey ? { ownerKey: derivedOwnerKey } : {}),
         cacheKey: result.cache_key,
         label: isSynthetic ? `${baseName} · ${opTag} (Synthetic preview)` : `${baseName} · ${opTag}`,
         parentSourceId: pinnedSource.id,
@@ -1652,13 +1666,16 @@ export class PostprocessWorkspaceController {
 
     try {
       const persistence = this.getPersistenceAdapter(effectiveSource, pinnedClient);
+      const batchDerivedOwnerKey =
+        this.getDerivedDatasetOwnerKey() ??
+        (ownerToken.workspaceOwnerKey !== "default" ? ownerToken.workspaceOwnerKey : undefined);
       const outcome = await runFolderBatchRecipe(effectiveSource, batchSpec, {
         aggregationMode,
         concurrency,
         signal: abortController.signal,
         client: pinnedClient,
         registry: this.getDerivedRegistry(),
-        ownerKey: ownerToken.workspaceOwnerKey,
+        ...(batchDerivedOwnerKey ? { ownerKey: batchDerivedOwnerKey } : {}),
         persistence,
         sweepParamName: effectiveSource.sweepParameter?.name,
         sweepParamUnit: effectiveSource.sweepParameter?.unit,

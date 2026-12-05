@@ -782,6 +782,7 @@ function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
     id: buildActiveStudySourceId({
       apiBaseUrl: context.api?.getBaseUrl?.(),
       sessionId,
+      sessionScopeKey: context.api?.getSessionScopeKey?.() ?? context.sessionScopeKey ?? null,
       runId,
     }),
     sessionId,

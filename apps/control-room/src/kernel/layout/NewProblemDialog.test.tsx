@@ -18,6 +18,7 @@ import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import { KernelContext } from "../KernelContext";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import type { KernelApi } from "../types";
 import {
   findElement,
@@ -559,6 +560,75 @@ describe("NewProblemDialog", () => {
       expect(invalidations.invalidatePrefix).toHaveBeenCalledWith(
         SESSION_CURRENT_PATH,
         "session:session-fem-replacement",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("invalidates replace-current confirmation when the active session scope changes behind the open dialog", async () => {
+    const scopeA1Identity = {
+      requestScopeEpoch: "api-1:1",
+      sessionEpoch: "epoch-a-1",
+      sessionId: "session-active-a",
+    };
+    const scopeA2Identity = {
+      requestScopeEpoch: "api-1:2",
+      sessionEpoch: "epoch-a-2",
+      sessionId: "session-active-a",
+    };
+    testMockState.identity = scopeA1Identity;
+    const create = vi.fn(async () => createResponse(2, "session-new"));
+    const { body, rerender, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      await act(async () => findRadio(body, "Replace current").click());
+
+      const createButton = findButton(body, "Create simulation");
+      const getCheckbox = () =>
+        findElements(body, (element) => element.tagName === "INPUT").at(-1)!;
+      expect(createButton.disabled).toBe(true);
+
+      // User confirms replacement of A@1.
+      const checkboxBefore = getCheckbox();
+      Object.assign(checkboxBefore, { checked: true });
+      await act(async () => {
+        checkboxBefore.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      // Active session advances from A@1 to A@2 while dialog stays open.
+      testMockState.identity = scopeA2Identity;
+      await rerender();
+      await settle();
+
+      // Prior consent MUST be invalidated: checkbox unchecked, submit disabled, and form submit blocked.
+      expect((getCheckbox() as TestElement & { checked?: boolean }).checked).toBe(false);
+      expect(createButton.disabled).toBe(true);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+
+      // Re-confirming explicitly binds A@2 and submits exact A@2 scope/epoch.
+      const checkboxAfter = getCheckbox();
+      Object.assign(checkboxAfter, { checked: true });
+      await act(async () => {
+        checkboxAfter.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-a",
+          replace_session_epoch: 2,
+          replace_session_scope: sessionRequestScopeKey(scopeA2Identity),
+        }),
       );
     } finally {
       await dispose();

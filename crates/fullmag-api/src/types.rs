@@ -117,6 +117,13 @@ pub(crate) struct SyncedCanonicalScript {
     pub script_sha256: String,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct AfterCreateGpuHandoffHook {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingGpuReservationReconcile {
     /// PUT committed new GPU lease `keep_reservation_id`; finish releasing `release_reservation_id`
@@ -427,6 +434,20 @@ pub(crate) struct AppState {
     /// that GPU leases remain intact and the session remains active and mutable.
     #[cfg(test)]
     pub fail_next_retirement_final_validation_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing directory fsync failure inside
+    /// `write_pending_gpu_release` so tests verify retirement aborts before GPU release.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_write_sync_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing remove/sync failure inside
+    /// `clear_pending_gpu_release` so tests verify the retirement fence stays armed
+    /// until retry on an empty workspace clears the sidecar.
+    #[cfg(test)]
+    pub fail_next_retirement_sidecar_clear_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only hook invoked inside `POST /v2/sessions` right after a GPU handoff
+    /// completes and before session publication/rollback, allowing tests to cancel
+    /// the Axum HTTP future mid-flight and verify detached completion/compensation.
+    #[cfg(test)]
+    pub after_create_gpu_handoff_hook: Arc<Mutex<Option<AfterCreateGpuHandoffHook>>>,
     /// Test-only hook invoked inside `GET /model/script` right between rendering
     /// a stale generated canonical script and acquiring the CAS commit write lock,
     /// allowing deterministic interleaving with concurrent `POST /model/script/save`.

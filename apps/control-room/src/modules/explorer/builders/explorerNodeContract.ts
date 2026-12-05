@@ -28,6 +28,8 @@ export interface ExplorerTreeResources {
   apiBaseUrl?: string | null;
   /** Optional active session ID of the owning ControlRoomApi when currentRun omits session_id. */
   activeSessionId?: string | null;
+  /** Optional confirmed session scope key of the owning ControlRoomApi for generation-scoped Analyze sources. */
+  sessionScopeKey?: string | null;
   /** Optional pre-inspected Analyze source capabilities for living shortcuts. */
   analysisCapabilities?: AnalysisSourceCapabilities | null;
   /** User-created Results nodes saved with the project (ADR 0054). */

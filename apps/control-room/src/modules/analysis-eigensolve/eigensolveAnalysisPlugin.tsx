@@ -246,7 +246,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         <OverlapMatrixCard
           bundle={bundle}
           loader={eigensolveBulkModeLoader}
-          ownerScopeKey={scopedSourceKey}
+          ownerScopeKey={scopedSourceKey ?? undefined}
         />
       </div>
     </div>
@@ -281,6 +281,7 @@ export const eigensolveAnalysisPlugin: AnalyzeModulePlugin = {
       scope: "workspace",
       run: () => {
         eigensolveBulkModeLoader.clear();
+        eigensolveModuleStore.cancelBulkLoadTransfer();
         eigensolveModuleStore.patchState({ bulkLoadProgress: null });
         return { status: "completed" };
       },

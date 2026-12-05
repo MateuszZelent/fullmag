@@ -202,6 +202,7 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         variant="secondary"
         onClick={() => {
           eigensolveBulkModeLoader.clear();
+          eigensolveModuleStore.cancelBulkLoadTransfer(scopedSourceKey);
           eigensolveModuleStore.patchState({ bulkLoadProgress: null });
         }}
       >

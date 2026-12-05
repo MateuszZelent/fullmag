@@ -488,12 +488,14 @@ export const analysisContextStore = new AnalysisContextStore();
 
 /**
  * Builds a collision-free `active-study` source ID scoped by optional backend `apiBaseUrl`,
- * `sessionId`, and `runId` so concurrent sessions or remote backends with identical `runId`
+ * `sessionId`, confirmed `sessionScopeKey` (generation/epoch), and `runId` so concurrent
+ * sessions, same-ID session reopens (`A@1 -> A@2`), or remote backends with identical `runId`
  * (or `"current"`) never collide in `AnalysisContextStore`, derived registries, or recipes.
  */
 export function buildActiveStudySourceId(options: {
   readonly apiBaseUrl?: string | null;
   readonly sessionId?: string | null;
+  readonly sessionScopeKey?: string | null;
   readonly runId?: string | null;
 }): string {
   const runId = options.runId?.trim() || "current";
@@ -501,9 +503,15 @@ export function buildActiveStudySourceId(options: {
   const normalizedBase = options.apiBaseUrl
     ? (normalizeControlRoomApiBase(options.apiBaseUrl) ?? options.apiBaseUrl.trim())
     : null;
-  return normalizedBase
-    ? `active-study:${encodeURIComponent(normalizedBase)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`
-    : `active-study:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`;
+  const normalizedScope = options.sessionScopeKey?.trim() || null;
+  const parts = [
+    "active-study",
+    ...(normalizedBase ? [encodeURIComponent(normalizedBase)] : []),
+    encodeURIComponent(sessionId),
+    ...(normalizedScope ? [`scope=${encodeURIComponent(normalizedScope)}`] : []),
+    encodeURIComponent(runId),
+  ];
+  return parts.join(":");
 }
 
 export interface UseAnalysisContextSelectorOptions<T> {

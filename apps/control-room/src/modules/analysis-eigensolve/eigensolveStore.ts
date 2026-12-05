@@ -32,6 +32,11 @@ export const INITIAL_NATIVE_EIGEN_MODES_STATE: NativeEigenModesLoadState = Objec
   error: null,
 });
 
+export interface OwnedBulkModeLoadProgress extends BulkModeLoadProgress {
+  readonly ownerScopeKey: string | null;
+  readonly transferId: number;
+}
+
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
   readonly selectionOwnerKey: string | null;
@@ -43,7 +48,7 @@ export interface EigensolveModuleState {
   readonly material: MagnonicsMaterialParams;
   readonly maxModesCap: number;
   readonly maxBytesCap: number;
-  readonly bulkLoadProgress: BulkModeLoadProgress | null;
+  readonly bulkLoadProgress: OwnedBulkModeLoadProgress | null;
   readonly nativeModes: NativeEigenModesLoadState;
 }
 
@@ -67,6 +72,12 @@ export class EigensolveModuleStore {
   private state: EigensolveModuleState;
   private readonly initialState: EigensolveModuleState;
   private readonly listeners = new Set<Listener>();
+  private activeBulkTransfer: {
+    readonly ownerScopeKey: string | null;
+    readonly transferId: number;
+    readonly controller: AbortController;
+  } | null = null;
+  private nextBulkTransferId = 0;
 
   constructor(initialPatch?: Partial<EigensolveModuleState>) {
     this.initialState = {
@@ -92,6 +103,10 @@ export class EigensolveModuleStore {
   }
 
   reset(): void {
+    if (this.activeBulkTransfer && !this.activeBulkTransfer.controller.signal.aborted) {
+      this.activeBulkTransfer.controller.abort("Eigensolve store reset");
+    }
+    this.activeBulkTransfer = null;
     this.commit({
       ...this.initialState,
       material: { ...this.initialState.material },
@@ -102,15 +117,98 @@ export class EigensolveModuleStore {
     this.commit({ ...this.state, ...patch });
   }
 
+  startBulkLoadTransfer(ownerScopeKey: string | null): {
+    readonly transferId: number;
+    readonly controller: AbortController;
+  } {
+    if (this.activeBulkTransfer && !this.activeBulkTransfer.controller.signal.aborted) {
+      this.activeBulkTransfer.controller.abort("Superseded by newer bulk mode transfer");
+    }
+    const transferId = ++this.nextBulkTransferId;
+    const controller = new AbortController();
+    this.activeBulkTransfer = { ownerScopeKey, transferId, controller };
+    return { transferId, controller };
+  }
+
+  reportBulkLoadProgress(
+    ownerScopeKey: string | null,
+    transferId: number,
+    progress: BulkModeLoadProgress,
+  ): void {
+    const isActiveTransfer = this.activeBulkTransfer?.transferId === transferId;
+    const matchesExisting = this.state.bulkLoadProgress?.transferId === transferId;
+    if (!isActiveTransfer && !matchesExisting) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      bulkLoadProgress: {
+        ...progress,
+        ownerScopeKey,
+        transferId,
+      },
+    });
+  }
+
+  cancelBulkLoadTransfer(ownerScopeKey?: string | null, transferId?: number): boolean {
+    const active = this.activeBulkTransfer;
+    const activeMatches =
+      active !== null &&
+      (ownerScopeKey === undefined || active.ownerScopeKey === ownerScopeKey) &&
+      (transferId === undefined || active.transferId === transferId);
+    if (activeMatches && active) {
+      this.activeBulkTransfer = null;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort("Bulk mode load cancelled");
+      }
+    }
+    const currentProgress = this.state.bulkLoadProgress;
+    const progressMatches =
+      currentProgress !== null &&
+      (ownerScopeKey === undefined || currentProgress.ownerScopeKey === ownerScopeKey) &&
+      (transferId === undefined || currentProgress.transferId === transferId);
+    if (progressMatches && currentProgress) {
+      this.commit({
+        ...this.state,
+        bulkLoadProgress: {
+          ...currentProgress,
+          running: false,
+          cancelled: true,
+        },
+      });
+    }
+    return activeMatches || progressMatches;
+  }
+
+  finishBulkLoadTransfer(transferId: number): void {
+    if (this.activeBulkTransfer?.transferId === transferId) {
+      this.activeBulkTransfer = null;
+    }
+  }
+
   bindSelectionOwner(ownerKey: string | null): void {
-    if (this.state.selectionOwnerKey === ownerKey) {
+    const staleTransfer =
+      this.activeBulkTransfer !== null && this.activeBulkTransfer.ownerScopeKey !== ownerKey;
+    if (staleTransfer && this.activeBulkTransfer) {
+      const prior = this.activeBulkTransfer;
+      this.activeBulkTransfer = null;
+      if (!prior.controller.signal.aborted) {
+        prior.controller.abort("Eigensolve workspace switched");
+      }
+    }
+    const staleProgress =
+      this.state.bulkLoadProgress !== null &&
+      this.state.bulkLoadProgress.ownerScopeKey !== ownerKey;
+    if (this.state.selectionOwnerKey === ownerKey && !staleProgress) {
       return;
     }
     this.commit({
       ...this.state,
       selectionOwnerKey: ownerKey,
-      selectedModeId: null,
-      comparePairIds: null,
+      ...(this.state.selectionOwnerKey !== ownerKey
+        ? { selectedModeId: null, comparePairIds: null }
+        : {}),
+      ...(staleProgress ? { bulkLoadProgress: null } : {}),
     });
   }
 
@@ -179,6 +277,16 @@ export function useEigensolveSelector<T>(
   }, [selector, store]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function resolveBulkLoadProgressForOwner(
+  progress: OwnedBulkModeLoadProgress | null,
+  ownerKey: string | null,
+): OwnedBulkModeLoadProgress | null {
+  if (!progress || progress.ownerScopeKey !== ownerKey) {
+    return null;
+  }
+  return progress;
 }
 
 export function resolveEigensolveSelectionForOwner(

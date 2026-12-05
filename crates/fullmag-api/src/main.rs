@@ -4219,6 +4219,528 @@ mod live_retirement_router_tests {
             "mutations must reopen and GPU_A must be immediately reservable after committed op completes"
         );
     }
+
+    #[tokio::test]
+    async fn live_retirement_captures_pending_handoff_rollback_and_propagates_sidecar_sync_and_clear_errors() {
+        use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+        use fullmag_runner::gpu_reservations::{
+            now_unix_ms, GpuReservationOwnerKind, GpuReservationRegistry, GpuReservationRequest,
+            OwnerReleaseScope, PendingHandoffRollback, PendingReservationTarget,
+        };
+
+        let _env_lock = RETIREMENT_ENV_LOCK.lock().await;
+        const GPU_A: &str = "GPU-aaaaaaaa-1111-2222-3333-444444444444";
+        const GPU_B: &str = "GPU-bbbbbbbb-1111-2222-3333-444444444444";
+        let fake_gpus = vec![
+            GpuInventoryDevice {
+                uuid: GPU_A.to_string(),
+                host_index: 0,
+                cuda_ordinal: Some(0),
+                name: "NVIDIA RTX A".to_string(),
+                pci_bus_id: "0000:01:00.0".to_string(),
+                compute_capability: "8.6".to_string(),
+                compute_capability_major: 8,
+                compute_capability_minor: 6,
+                memory_total_bytes: 24 * 1024 * 1024 * 1024,
+                memory_free_bytes: 23 * 1024 * 1024 * 1024,
+                memory_used_bytes: 1024 * 1024 * 1024,
+                utilization_gpu_percent: 1.0,
+                utilization_memory_percent: 5.0,
+                temperature_c: Some(40.0),
+                arch_compatible: true,
+                arch_compatibility_reason: None,
+                policy_allowed: true,
+                reservation: None,
+            },
+            GpuInventoryDevice {
+                uuid: GPU_B.to_string(),
+                host_index: 1,
+                cuda_ordinal: Some(1),
+                name: "NVIDIA RTX B".to_string(),
+                pci_bus_id: "0000:02:00.0".to_string(),
+                compute_capability: "8.6".to_string(),
+                compute_capability_major: 8,
+                compute_capability_minor: 6,
+                memory_total_bytes: 24 * 1024 * 1024 * 1024,
+                memory_free_bytes: 23 * 1024 * 1024 * 1024,
+                memory_used_bytes: 1024 * 1024 * 1024,
+                utilization_gpu_percent: 1.0,
+                utilization_memory_percent: 5.0,
+                temperature_c: Some(40.0),
+                arch_compatible: true,
+                arch_compatibility_reason: None,
+                policy_allowed: true,
+                reservation: None,
+            },
+        ];
+
+        let tempdir = tempfile::tempdir().expect("tempdir for retirement p1-7/p1-8 test");
+        let store_root = tempdir.path().join("accepted-store");
+        let app_state_root = tempdir.path().join("app-state");
+        std::fs::create_dir_all(&app_state_root).unwrap();
+        let ledger_root = tempdir.path().join("host-ledger");
+        let store = fullmag_session::SessionStore::open(&store_root).unwrap();
+        let budget = fullmag_session::FmsResourceBudget {
+            cpu_millis: 1000,
+            memory_bytes: 1024,
+            storage_bytes: 1024,
+            gpu_memory_bytes: 0,
+        };
+        let policy = fullmag_session::host_resource_ledger::HostResourceLedgerPolicy {
+            schema_version:
+                fullmag_session::host_resource_ledger::HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+            host_id: "host-retire-p1-7-p1-8".into(),
+            topology_sha256: "d".repeat(64),
+            revision: 1,
+            owner_epoch: 1,
+            total_budget: fullmag_session::FmsResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: 8192,
+                storage_bytes: 8192,
+                gpu_memory_bytes: 0,
+            },
+            allowed_cpu_ids: std::collections::BTreeSet::new(),
+            gpu_vram_bytes_by_uuid: std::collections::BTreeMap::new(),
+        };
+        let _ledger =
+            fullmag_session::host_resource_ledger::HostResourceLedger::initialize_for_application(
+                &app_state_root,
+                &ledger_root,
+                policy.clone(),
+            )
+            .unwrap();
+        let config_path = store.root().join("runtime-services/APPLICATION.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let config = fullmag_session::runtime_service::RuntimeServiceConfig {
+            schema_version: "runtime_service_config.v2".into(),
+            store_root: store.root().to_owned(),
+            target_id: "desktop".into(),
+            compute_pool_id: "compute.retire-p1-8".into(),
+            preparation_pool_id: "prep.retire-p1-8".into(),
+            compute_resources: vec![fullmag_session::FmsSchedulerResourceOffer {
+                resource_id: "compute.retire-p1-8".into(),
+                kind: fullmag_session::FmsResourceKind::Cpu,
+                budget: budget.clone(),
+            }],
+            preparation_resources: vec![fullmag_session::FmsPreparationResourceOffer {
+                resource_id: "prep.retire-p1-8".into(),
+                budget,
+            }],
+            worker_timeout_seconds: 30,
+            preparation_timeout_seconds: 30,
+            heartbeat_interval_milliseconds: 1000,
+            startup_timeout_seconds: 10,
+            drain_timeout_seconds: 30,
+            host_execution: Some(
+                fullmag_session::runtime_service_host::RuntimeServiceHostExecution {
+                    schema_version:
+                        fullmag_session::runtime_service_host::RUNTIME_SERVICE_HOST_EXECUTION_SCHEMA_V1
+                            .into(),
+                    ledger_root,
+                    policy,
+                    runtime_generation_sha256: None,
+                    compute_max_concurrency: 1,
+                    preparation_max_concurrency: 1,
+                    compute_placements: std::collections::BTreeMap::from([(
+                        "compute.retire-p1-8".into(),
+                        fullmag_session::runtime_service_host::RuntimeServiceHostPlacement {
+                            cpu_ids: std::collections::BTreeSet::new(),
+                            gpu_uuid: None,
+                        },
+                    )]),
+                    preparation_cpu_ids: std::collections::BTreeMap::from([(
+                        "prep.retire-p1-8".into(),
+                        std::collections::BTreeSet::new(),
+                    )]),
+                },
+            ),
+        };
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.prev.as_ref() {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let _state_root_guard = EnvRestore {
+            key: "FULLMAG_STATE_ROOT",
+            prev: std::env::var_os("FULLMAG_STATE_ROOT"),
+        };
+        std::env::set_var("FULLMAG_STATE_ROOT", &app_state_root);
+
+        let ledger_path = tempdir.path().join("gpu-reservations.v1.json");
+        let mut state = operator_state();
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("unique test state");
+            state_mut.request_scope_instance_id = "inst-retire-p1-8".to_string();
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.submit_store_root = Some(store_root.clone());
+            state_mut.current_workspace_root = tempdir.path().join("workspace");
+            state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+        }
+        *state.test_gpu_inventory_override.lock().unwrap() = Some(fake_gpus.clone());
+        let admitted_v2 = crate::router_v2::build_v2_app(state.clone()).layer(
+            axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::router_v2::middleware::development_admission::mutation_admission_middleware,
+            ),
+        );
+
+        let create_s1 = admitted_v2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Rollback & Sidecar Clear Session",
+                            "backend": "fem",
+                            "device": "gpu",
+                            "precision": "double",
+                            "gpu_selection": {
+                                "selector": "required",
+                                "device_uuids": [GPU_A],
+                                "allocation_mode": "session_reserved"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_s1.status(), StatusCode::CREATED);
+        let s1 = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(create_s1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Mark S1 terminal (unadmitted startup_failed).
+        let s1_ctx = state.get_live_session(&s1).unwrap();
+        let s1_run_id = {
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.scene.id = s1.clone();
+            let mut guard = s1_ctx.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            let run_id = snap.session.run_id.clone();
+            snap.scene_document = Some(scene);
+            snap.session.status = "startup_failed".to_string();
+            snap.runtime_status = crate::session::build_runtime_status_view("startup_failed");
+            snap.run = None;
+            snap.stage_execution = None;
+            snap.live_state = None;
+            run_id
+        };
+
+        // P1 #7 setup: move S1's GPU_A lease OUT of active reservations and into a persisted
+        // `PendingHandoffRollback.restore_records` (with aborted GPU_B held by `aborted-new`).
+        let lease_s1 = state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &s1)
+            .unwrap()[0]
+            .clone();
+        let s1_gen = lease_s1.owner_generation.clone().unwrap();
+        let aborted_b = state
+            .gpu_reservations
+            .reserve_with_scoped_owner_handoff_detailed(
+                GpuReservationRequest {
+                    gpu_uuid: GPU_B.into(),
+                    gpu_name: "NVIDIA RTX B".into(),
+                    gpu_ordinal_hint: Some(1),
+                    owner_kind: GpuReservationOwnerKind::Session,
+                    owner_id: "aborted-new".into(),
+                    owner_label: "Aborted New".into(),
+                    api_instance_id: Some("inst-retire-p1-8".into()),
+                    owner_generation: Some("inst-retire-p1-8:99".into()),
+                    ttl_ms: Some(120_000),
+                    replace_owner_reservations: true,
+                },
+                Some((
+                    GpuReservationOwnerKind::Session,
+                    &s1,
+                    OwnerReleaseScope::from_scope_epoch(&s1_gen),
+                )),
+                None,
+            )
+            .unwrap();
+        assert!(state
+            .gpu_reservations
+            .record_handoff_rollback_recovery(PendingHandoffRollback {
+                recovery_id: "rb-for-retire-p1-7".into(),
+                owner_kind: GpuReservationOwnerKind::Session,
+                new_owner_id: "aborted-new".into(),
+                remove_target: PendingReservationTarget::from_record(&aborted_b.record),
+                restore_records: vec![lease_s1.clone()],
+                conflict_detail: Some("aborted handoff before retirement".into()),
+                recorded_at_unix_ms: now_unix_ms(),
+            })
+            .unwrap());
+        assert!(state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &s1)
+            .unwrap()
+            .is_empty());
+
+        let (header_name, header_value) = operator_header();
+        let ctx_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, &header_value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx_resp.status(), StatusCode::OK);
+        let s1_scope = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(ctx_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["request_scope_epoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // ── (a) P1 #8: injected `write_pending_gpu_release` dir fsync failure aborts BEFORE GPU release! ──
+        let op_write_fail = "op-write-sync-fail";
+        state
+            .fail_next_retirement_sidecar_write_sync_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
+        let write_fail_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, &header_value)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.live-workspace-retirement-request.v1",
+                            "operation_id": op_write_fail,
+                            "session_id": s1,
+                            "run_id": s1_run_id,
+                            "request_scope_epoch": s1_scope,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_fail_resp.status(), StatusCode::CONFLICT);
+        // S1's restore record MUST STILL be untouched (aborted before GPU release!)
+        assert_eq!(
+            state.gpu_reservations.pending_handoff_rollbacks()[0]
+                .restore_records
+                .len(),
+            1,
+            "write_pending_gpu_release sync failure must abort BEFORE touching GPU leases/rollbacks"
+        );
+        // Verify that a failed fresh write_pending_gpu_release sync cleans up the unsynced
+        // sidecar so RAM and disk do not diverge on restart!
+        let write_fail_sidecar = store_root
+            .join("retirements")
+            .join(format!(".{op_write_fail}.pending-gpu-release.v1.json"));
+        assert!(
+            !write_fail_sidecar.exists(),
+            "failed fresh write_pending_gpu_release dir fsync must not leave an un-fsynced sidecar"
+        );
+        let mut restart_after_write_fail = operator_state();
+        Arc::get_mut(&mut restart_after_write_fail)
+            .expect("unique restart_after_write_fail")
+            .submit_store_root = Some(store_root.clone());
+        let (diag_after_write_fail, _) =
+            initialize_startup_admission_fences(&restart_after_write_fail);
+        assert!(!diag_after_write_fail);
+        assert!(
+            restart_after_write_fail
+                .development_admission
+                .admit()
+                .await
+                .is_ok(),
+            "restarted API must not be falsely fenced after aborted pre-commit write sync failure"
+        );
+
+        // ── (b) P1 #7 + P1 #8: retirement captures rollback target, prunes it, clears workspace,
+        //        then injected `clear_pending_gpu_release` failure keeps fence ARMED! ──
+        let op_clear = "op-clear-fail-and-retry";
+        state
+            .fail_next_retirement_sidecar_clear_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
+        let clear_fail_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, &header_value)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.live-workspace-retirement-request.v1",
+                            "operation_id": op_clear,
+                            "session_id": s1,
+                            "run_id": s1_run_id,
+                            "request_scope_epoch": s1_scope,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            clear_fail_resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sidecar removal/sync failure must NOT return 200 or unlock mutations"
+        );
+        let sidecar_path = store_root
+            .join("retirements")
+            .join(format!(".{op_clear}.pending-gpu-release.v1.json"));
+        assert!(sidecar_path.is_file());
+        // Verify P1 #7: sidecar captured S1's rollback target (`targets` non-empty!)
+        let sidecar_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(sidecar_json["targets_captured"], serde_json::json!(true));
+        assert_eq!(
+            sidecar_json["targets"][0]["reservation_id"].as_str(),
+            Some(lease_s1.reservation_id.as_str()),
+            "retirement MUST capture S1's PendingHandoffRollback restore record"
+        );
+        // Verify P1 #7: reconciling reopened ledger leaves 0 active leases (S1 NEVER resurrected, GPU_B freed)!
+        let reopened_ledger = GpuReservationRegistry::open(&ledger_path);
+        let _ = reopened_ledger.reconcile_pending_releases().unwrap();
+        assert!(
+            reopened_ledger.list_active().unwrap().is_empty(),
+            "after retirement prunes PendingHandoffRollback, reconcile must leave 0 active leases"
+        );
+
+        // Mutations MUST stay fenced (409) while sidecar clear failed!
+        let fenced_mut = admitted_v2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Blocked Until Clear Retries",
+                            "backend": "fdm",
+                            "device": "cpu",
+                            "precision": "double"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fenced_mut.status(), StatusCode::CONFLICT);
+
+        // Even a fresh restarted AppState against the store restores the fence because sidecar remains!
+        let mut restarted_check = operator_state();
+        Arc::get_mut(&mut restarted_check)
+            .expect("unique restarted check")
+            .submit_store_root = Some(store_root.clone());
+        let (diag, _) = initialize_startup_admission_fences(&restarted_check);
+        assert!(!diag);
+        assert!(
+            restarted_check.development_admission.admit().await.is_err(),
+            "restarted API must restore fence while lingering sidecar exists"
+        );
+
+        // ── (c) Retry exact same `op_clear` on empty workspace clears lingering sidecar and reopens mutations! ──
+        let empty_ctx = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, &header_value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_ctx.status(), StatusCode::OK);
+        let empty_scope = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(empty_ctx.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["request_scope_epoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let manifest_bytes = std::fs::read(
+            store_root
+                .join("retirements")
+                .join(op_clear)
+                .join("project")
+                .join("retirement-manifest.json"),
+        )
+        .unwrap();
+        let proof_sha256 = fullmag_session::hex_sha256(&manifest_bytes);
+
+        let retry_empty = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, &header_value)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": "fullmag.live-workspace-retirement-request.v1",
+                            "operation_id": op_clear,
+                            "session_id": s1,
+                            "run_id": s1_run_id,
+                            "request_scope_epoch": empty_scope,
+                            "predecessor": {
+                                "request_scope_epoch": s1_scope,
+                                "proof_sha256": proof_sha256,
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_empty.status(), StatusCode::OK);
+        assert!(
+            !sidecar_path.exists(),
+            "empty-workspace retry of committed op must remove lingering sidecar"
+        );
+
+        // Mutations MUST now be reopened!
+        let reopened_mut = admitted_v2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v2/sessions")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Reopened After Sidecar Clear",
+                            "backend": "fdm",
+                            "device": "cpu",
+                            "precision": "double"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened_mut.status(), StatusCode::CREATED);
+    }
 }
 
 #[cfg(test)]
@@ -5420,6 +5942,12 @@ async fn serve_api() {
         fail_next_replace_after_handoff_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         #[cfg(test)]
         fail_next_retirement_final_validation_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(test)]
+        fail_next_retirement_sidecar_write_sync_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(test)]
+        fail_next_retirement_sidecar_clear_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(test)]
+        after_create_gpu_handoff_hook: Arc::new(tokio::sync::Mutex::new(None)),
         #[cfg(test)]
         before_generated_script_refresh_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,

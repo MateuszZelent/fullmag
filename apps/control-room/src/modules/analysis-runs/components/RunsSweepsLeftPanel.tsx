@@ -13,6 +13,7 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  buildDerivedDatasetOwnerKey,
   getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
@@ -231,9 +232,10 @@ export function RunsSweepsLeftPanel({
     [workspaceItems],
   );
 
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernelApi });
   const derivedForActive = useMemo(
-    () => (activeSource ? derivedRegistry.listForSource(activeSource.id) : []),
-    [activeSource, derivedRegistry],
+    () => (activeSource ? derivedRegistry.listForSource(activeSource.id, derivedOwnerKey) : []),
+    [activeSource, derivedOwnerKey, derivedRegistry],
   );
 
   const provenanceRows = useMemo(

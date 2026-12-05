@@ -30,7 +30,14 @@ pub async fn create(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
-    let name = request.name.trim();
+    if request.create_new_slot && request.replace_current {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_create_flags",
+            "create_new_slot and replace_current cannot both be true",
+        ));
+    }
+    let name = request.name.trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad_request("session name must not be empty"));
     }
@@ -58,7 +65,41 @@ pub async fn create(
     }
     let session_id = scene_document.scene.id.clone();
 
-    let _registry_transition = state.session_registry_transition.lock().await;
+    // Acquire `session_registry_transition` BEFORE spawning the detached task
+    // so (a) cancellation before the lock spawns nothing, and (b) cancellation
+    // after spawning holds `session_registry_transition` until the detached
+    // GPU handoff -> publication / rollback sequence finishes, blocking any
+    // concurrent `development_restart` / `live_retirement` freeze from racing
+    // ahead while the HTTP admission permit is dropped.
+    let registry_transition = state.session_registry_transition.clone().lock_owned().await;
+    tokio::spawn(async move {
+        create_session_detached(
+            state,
+            registry_transition,
+            request,
+            name,
+            execution,
+            validated_gpu_ir,
+            scene_document,
+            session_id,
+        )
+        .await
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("session creation task failed: {err}")))?
+}
+
+async fn create_session_detached(
+    state: Arc<AppState>,
+    _registry_transition: tokio::sync::OwnedMutexGuard<()>,
+    request: CreateSessionRequest,
+    name: String,
+    execution: SessionExecutionResource,
+    validated_gpu_ir: Option<fullmag_ir::GpuResourcesIR>,
+    mut scene_document: SceneDocument,
+    session_id: String,
+) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
+    let name = name.as_str();
     let new_ctx = state.new_live_session_context(
         256,
         u64::try_from(unix_time_millis_now()).unwrap_or(u64::MAX),
@@ -224,6 +265,15 @@ pub async fn create(
                 Some(new_owner_generation),
             )
             .await?;
+
+            #[cfg(test)]
+            if acquired_handoff.is_some() {
+                let maybe_hook = state.after_create_gpu_handoff_hook.lock().await.take();
+                if let Some(hook) = maybe_hook {
+                    hook.entered.notify_one();
+                    hook.resume.notified().await;
+                }
+            }
 
             // Complete ALL fallible post-handoff steps BEFORE detaching/clearing `old_ctx`.
             // If ANY step fails after a GPU-to-GPU handoff, atomically roll back the

@@ -267,6 +267,7 @@ function normalizeActiveStudySourceForApi(
   const scopedId = buildActiveStudySourceId({
     apiBaseUrl: api.getBaseUrl?.(),
     sessionId: effectiveSessionId,
+    sessionScopeKey: api.getSessionScopeKey?.() ?? null,
     runId: source.runId,
   });
   if (source.id === scopedId && source.sessionId === effectiveSessionId) {

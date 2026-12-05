@@ -1087,6 +1087,7 @@ export function StageLiveTelemetryPanel({
   const analyzeAction = buildStageLiveTelemetryAnalyzeAction(stageModel, {
     runId,
     sessionId: sessionId ?? kernel?.api?.getActiveSessionId?.() ?? null,
+    sessionScopeKey: kernel?.api?.getSessionScopeKey?.() ?? null,
     apiBaseUrl: kernel?.api?.getBaseUrl?.() ?? null,
     stageConfig,
   });
