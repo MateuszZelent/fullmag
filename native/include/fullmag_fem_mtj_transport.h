@@ -113,6 +113,31 @@ FULLMAG_FEM_API int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     size_t error_len);
 
 /*
+ * Milestone 3.1b Additive Fiorentini Formulation 2B Volumetric Effective-Sigma Descriptor.
+ */
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fem_mtj_volumetric_barrier_desc_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    double barrier_thickness_m;
+    uint64_t barrier_element_count;
+    const uint32_t *barrier_element_indices;
+    const uint32_t *barrier_element_facet_indices;
+} fullmag_fem_mtj_volumetric_barrier_desc_v1; /* MIN_SIZE_V1 = 64 */
+
+#define FULLMAG_FEM_MTJ_VOLUMETRIC_BARRIER_DESC_V1_MIN_SIZE_V1 UINT32_C(64)
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_mtj_volumetric_barrier_desc_v1) == 64,
+              "fullmag_fem_mtj_volumetric_barrier_desc_v1 ABI size must stay 64 bytes");
+#endif
+
+FULLMAG_FEM_API int fullmag_fem_mtj_tunnel_robin_solve_cpu_v2(
+    const fullmag_fem_tunnel_robin_problem_v1 *problem,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric,
+    fullmag_fem_tunnel_robin_result_v1 *result,
+    char *error,
+    size_t error_len);
+
+/*
  * Milestone 2.2c Persistent FEM CPU Coupled Tunnel-Transport + Interface-STT ABI.
  */
 typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fem_mtj_tunnel_transport_config_v1 {
@@ -178,6 +203,11 @@ static_assert(sizeof(fullmag_fem_mtj_tunnel_transport_state_v1) == 224,
 FULLMAG_FEM_API int fullmag_fem_mtj_configure_tunnel_transport_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config);
+
+FULLMAG_FEM_API int fullmag_fem_mtj_configure_tunnel_transport_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric);
 
 FULLMAG_FEM_API int fullmag_fem_mtj_query_tunnel_transport_state_v1(
     fullmag_fem_backend *handle,

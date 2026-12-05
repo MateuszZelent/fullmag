@@ -57,6 +57,7 @@ pub(crate) fn execute_fem<'a>(
     let dynamic_waveform = |waveform: &fullmag_ir::TimeDependenceIR| {
         !matches!(waveform, fullmag_ir::TimeDependenceIR::Constant)
     };
+    let consumed_mtj_antenna = crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan);
     let has_dynamic_drive = plan
         .field_drives
         .iter()
@@ -64,7 +65,10 @@ pub(crate) fn execute_fem<'a>(
         || plan
             .solved_antenna_drive_bases
             .iter()
-            .any(|basis| dynamic_waveform(&basis.drive.waveform))
+            .any(|basis| {
+                Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+                    && dynamic_waveform(&basis.drive.waveform)
+            })
         || plan.antenna_zeeman_masks.iter().any(|mask| {
             mask.waveform.as_ref().is_some_and(dynamic_waveform)
         })
@@ -245,9 +249,16 @@ fn execute_native_fem(
             message: "until_seconds must be positive".to_string(),
         });
     }
+    let consumed_mtj_antenna = crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan);
+    let standalone_solved_bases: Vec<_> = plan
+        .solved_antenna_drive_bases
+        .iter()
+        .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+        .cloned()
+        .collect();
     let time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
         &plan.field_drives,
-        &plan.solved_antenna_drive_bases,
+        &standalone_solved_bases,
         plan.time_stage.start_time_s,
         plan.time_stage.waveform_origin_time_s(),
         plan.time_stage.start_time_s + until_seconds,

@@ -14,6 +14,7 @@
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
+#include "gpu/cuda/transport/tier2_spin_transport_gpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +41,8 @@ bool has_direct_torque_operator(const Context &ctx)
 {
     return ctx.stt.slonczewski_enabled || ctx.stt.zhang_li_enabled || ctx.sot.enabled ||
            gpu_mechanics_has_barnett_direct_torque(ctx) ||
-           (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled);
+           (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled) ||
+           (ctx.tier2_spin_transport.enabled && ctx.tier2_spin_transport.apply_torque_in_rk);
 }
 
 // The linear-solve bit follows the realization the device Poisson workspace
@@ -298,6 +300,10 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
     }
     if (ctx.tunnel_transport.enabled && !gpu_tunnel_transport_ready(ctx)) {
         reason = "GPU RK device-resident MTJ tunnel transport requires initialized CUDA + cuDSS tunnel transport resources";
+        return plan;
+    }
+    if (ctx.tier2_spin_transport.enabled && !gpu_tier2_spin_transport_ready(ctx)) {
+        reason = "GPU RK device-resident Tier-2 spin transport requires initialized CUDA + cuDSS resources";
         return plan;
     }
     if (ctx.frozen_spins.enabled()) {

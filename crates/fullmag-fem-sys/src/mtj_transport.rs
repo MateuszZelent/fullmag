@@ -24,6 +24,7 @@ pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE: u32 = 0;
 pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z: u32 = 1;
 
 pub const FULLMAG_MTJ_TUNNEL_BARRIER_DESC_V1_MIN_SIZE_V1: u32 = 184;
+pub const FULLMAG_FEM_MTJ_VOLUMETRIC_BARRIER_DESC_V1_MIN_SIZE_V1: u32 = 64;
 pub const FULLMAG_FEM_TUNNEL_ROBIN_PROBLEM_V1_MIN_SIZE_V1: u32 = 176;
 pub const FULLMAG_FEM_TUNNEL_ROBIN_RESULT_V1_MIN_SIZE_V1: u32 = 176;
 pub const FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1: u32 = 168;
@@ -56,6 +57,16 @@ pub struct fullmag_mtj_tunnel_barrier_desc_v1 {
     pub v_breakdown_v: f64,
     pub refresh_epsilon_m: f64,
     pub stack_normal_unit: [f64; 3],
+}
+
+#[repr(C, align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct fullmag_fem_mtj_volumetric_barrier_desc_v1 {
+    pub prefix: FullmagAbiPrefixV1,
+    pub barrier_thickness_m: f64,
+    pub barrier_element_count: u64,
+    pub barrier_element_indices: *const u32,
+    pub barrier_element_facet_indices: *const u32,
 }
 
 #[repr(C, align(8))]
@@ -242,6 +253,7 @@ pub struct fullmag_fem_mtj_circuit_config_v1 {
 
 const _: () = {
     assert!(std::mem::size_of::<fullmag_mtj_tunnel_barrier_desc_v1>() == 184);
+    assert!(std::mem::size_of::<fullmag_fem_mtj_volumetric_barrier_desc_v1>() == 64);
     assert!(std::mem::size_of::<fullmag_fem_tunnel_robin_problem_v1>() == 176);
     assert!(std::mem::size_of::<fullmag_fem_tunnel_robin_result_v1>() == 176);
     assert!(std::mem::size_of::<fullmag_fem_mtj_tunnel_transport_config_v1>() == 168);
@@ -260,9 +272,23 @@ extern "C" {
         error_len: usize,
     ) -> c_int;
 
+    pub fn fullmag_fem_mtj_tunnel_robin_solve_cpu_v2(
+        problem: *const fullmag_fem_tunnel_robin_problem_v1,
+        volumetric: *const fullmag_fem_mtj_volumetric_barrier_desc_v1,
+        result: *mut fullmag_fem_tunnel_robin_result_v1,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+
     pub fn fullmag_fem_mtj_configure_tunnel_transport_v1(
         handle: *mut fullmag_fem_backend,
         config: *const fullmag_fem_mtj_tunnel_transport_config_v1,
+    ) -> c_int;
+
+    pub fn fullmag_fem_mtj_configure_tunnel_transport_v2(
+        handle: *mut fullmag_fem_backend,
+        config: *const fullmag_fem_mtj_tunnel_transport_config_v1,
+        volumetric: *const fullmag_fem_mtj_volumetric_barrier_desc_v1,
     ) -> c_int;
 
     pub fn fullmag_fem_mtj_query_tunnel_transport_state_v1(
@@ -314,6 +340,43 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(fullmag_mtj_tunnel_barrier_desc_v1, stack_normal_unit),
             160
+        );
+
+        assert_eq!(
+            std::mem::size_of::<fullmag_fem_mtj_volumetric_barrier_desc_v1>(),
+            64
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_fem_mtj_volumetric_barrier_desc_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_mtj_volumetric_barrier_desc_v1,
+                barrier_thickness_m
+            ),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_mtj_volumetric_barrier_desc_v1,
+                barrier_element_count
+            ),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_mtj_volumetric_barrier_desc_v1,
+                barrier_element_indices
+            ),
+            48
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_mtj_volumetric_barrier_desc_v1,
+                barrier_element_facet_indices
+            ),
+            56
         );
 
         assert_eq!(

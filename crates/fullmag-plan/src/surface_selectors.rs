@@ -380,11 +380,12 @@ fn facet_is_on_bbox_face(
     target: f64,
     tolerance: f64,
 ) -> bool {
-    nodes.iter().all(|node_index| {
-        mesh.nodes
-            .get(*node_index as usize)
-            .is_some_and(|node| (node[axis] - target).abs() <= tolerance)
-    })
+    !nodes.is_empty()
+        && nodes.iter().all(|node_index| {
+            mesh.nodes
+                .get(*node_index as usize)
+                .is_some_and(|node| (node[axis] - target).abs() <= tolerance)
+        })
 }
 
 fn sorted_facet(nodes: &[u32]) -> Vec<u32> {

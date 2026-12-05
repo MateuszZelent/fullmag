@@ -295,6 +295,10 @@ class SolvedAntennaDrive:
         object.__setattr__(self, "time_origin", origin)
         object.__setattr__(self, "activation", resolved_activation)
 
+    def as_field_line_ref(self) -> dict[str, str]:
+        """Return the canonical ExternalCircuit field_line_drive reference (no standalone waveform)."""
+        return {"drive_id": self.id}
+
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "id": self.id,

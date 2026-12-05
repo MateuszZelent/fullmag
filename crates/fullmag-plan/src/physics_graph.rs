@@ -1722,6 +1722,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

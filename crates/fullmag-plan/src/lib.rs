@@ -162,6 +162,7 @@ fn routes_to_fdm_multilayer(problem: &ProblemIR) -> bool {
     problem.magnets.len() > 1
         || requested_demag_strategy == "multilayer_convolution"
         || mtj::has_mtj_m1_fdm_interfaces(problem)
+        || spin_transport::is_fdm_multilayer_tier2_request(problem)
 }
 
 /// Packs a shared-domain mesh realized from geometry alone (ADR 0074) into

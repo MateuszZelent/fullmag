@@ -4,6 +4,7 @@
 #include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
 #include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
+#include "gpu/cuda/transport/tier2_spin_transport_gpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -231,7 +232,8 @@ bool copy_authoritative_device_state(
     if (!copy_component(gpu.magnetization.m, rk.transaction_m, "GPU RK transaction magnetization copy") ||
         !copy_component(rk.k[0], rk.transaction_k0, "GPU RK transaction FSAL copy") ||
         !gpu_mtj_copy_transaction_scalars(ctx, restore, stream, error) ||
-        !gpu_tunnel_transport_copy_transaction_state(ctx, restore, stream, error)) {
+        !gpu_tunnel_transport_copy_transaction_state(ctx, restore, stream, error) ||
+        !gpu_tier2_spin_transport_copy_transaction_state(ctx, restore, stream, error)) {
         return false;
     }
 

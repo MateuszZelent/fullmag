@@ -202,11 +202,51 @@ pub(crate) fn build_mtj_field_line_basis(
             }
             Ok(Some(basis_per_layer_m_inv.clone()))
         }
-        ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive { drive_id, .. } => Err(RunError {
-            message: format!(
-                "MTJ solved_antenna_drive '{drive_id}' must be projected into precomputed_per_layer before multilayer FDM execution"
-            ),
-        }),
+        ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            projected_per_layer_m_inv,
+            ..
+        } => {
+            let Some(basis_per_layer) = projected_per_layer_m_inv.as_ref() else {
+                return Err(RunError {
+                    message: format!(
+                        "mtj_field_line_basis_missing: SolvedAntennaDrive '{drive_id}' must be projected onto multilayer FDM layers before execution"
+                    ),
+                });
+            };
+            if basis_per_layer.len() != plan.layers.len() {
+                return Err(RunError {
+                    message: format!(
+                        "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' layer count {} != plan layer count {}",
+                        basis_per_layer.len(),
+                        plan.layers.len()
+                    ),
+                });
+            }
+            for (li, (basis, layer)) in basis_per_layer.iter().zip(plan.layers.iter()).enumerate() {
+                let expected = layer
+                    .native_grid
+                    .iter()
+                    .map(|&n| n as usize)
+                    .product::<usize>();
+                if basis.len() != expected {
+                    return Err(RunError {
+                        message: format!(
+                            "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' layer {li} cell count {} != {expected}",
+                            basis.len()
+                        ),
+                    });
+                }
+                if basis.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(RunError {
+                        message: format!(
+                            "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' layer {li} contains non-finite values"
+                        ),
+                    });
+                }
+            }
+            Ok(Some(basis_per_layer.clone()))
+        }
     }
 }
 

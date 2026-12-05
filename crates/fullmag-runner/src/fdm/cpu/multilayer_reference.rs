@@ -200,6 +200,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 message: "bidirectional multilayer FDM CPU elastodynamics does not support direct PG-BB minimization yet; use LLG overdamped relaxation or single-grid PG-BB".to_string(),
             });
         }
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "combined multilayer elastodynamics + Tier-2 spin transport is unsupported in v1".to_string(),
+            });
+        }
         if plan.integrator == IntegratorChoice::Abm3 {
             return Err(RunError {
                 message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics; select Heun, Rk4, Rk23, or Rk45".to_string(),
@@ -207,6 +212,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         }
     }
     if direct_multilayer_bb {
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "mtj_relaxation_nonconservative_stt_forbidden: multilayer FDM ProjectedGradientBb relaxation forbids non-conservative Tier-2 spin-transport torque".to_string(),
+            });
+        }
         validate_multilayer_bb_scope(plan)?;
         if checkpoint.is_some() {
             return Err(RunError {
@@ -216,6 +226,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     } else {
         crate::fdm::reject_adaptive_multilayer_plan(plan)?;
     }
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
     if let Some(layer) = plan
         .layers
         .iter()
@@ -717,6 +728,13 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, current_time(&states))?;
     }
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, current_time(&states))?;
+    }
 
     let initial_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
     let initial_mech_summary = initial_mech.as_ref().map(|(s, _)| *s);
@@ -726,6 +744,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         demag_runtime.as_ref(),
         initial_mech.as_ref().map(|(_, h)| h.as_slice()),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     let all_active_dofs_frozen = frozen_spins
         .as_ref()
@@ -795,6 +814,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 abm3_history.as_mut(),
                 mech_coupled.as_mut(),
                 mtj_driver.as_mut(),
+                tier2_driver.as_mut(),
             )?;
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
             last_accepted_dt = dt_step;
@@ -821,6 +841,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 demag_runtime.as_ref(),
                 step_mech.as_ref().map(|(_, h)| h.as_slice()),
                 mtj_driver.as_ref(),
+                tier2_driver.as_ref(),
             )?;
             let mut latest_stats = make_step_stats(
                 step_count,
@@ -1033,6 +1054,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 &states,
                 demag_runtime.as_ref(),
                 mtj_driver.as_ref(),
+                tier2_driver.as_ref(),
             )?;
             let time = current_time(&states);
             let mut stats = make_step_stats(step_count, time, 0.0, 0, &observables);
@@ -1090,6 +1112,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         demag_runtime.as_ref(),
         final_mech.as_ref().map(|(_, h)| h.as_slice()),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     let mut final_stats = make_step_stats(
         step_count,
@@ -1283,6 +1306,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 .to_string(),
             bytes: serde_json::to_vec_pretty(&electrical).map_err(|error| RunError {
                 message: format!("serializing final MTJ electrical artifact: {error}"),
+            })?,
+        });
+    }
+    if let Some(tier2_artifact) = tier2_driver
+        .as_ref()
+        .and_then(super::multilayer_tier2_driver::MultilayerTier2Driver::final_tier2_artifact)
+    {
+        auxiliary_artifacts.push(crate::types::AuxiliaryArtifact {
+            relative_path: super::multilayer_tier2_driver::MTJ_TIER2_FINAL_ARTIFACT_PATH
+                .to_string(),
+            bytes: serde_json::to_vec_pretty(&tier2_artifact).map_err(|error| RunError {
+                message: format!("serializing final Tier-2 spin transport artifact: {error}"),
             })?,
         });
     }
@@ -1481,6 +1516,11 @@ impl PersistentCpuMultilayerMtjSession {
             .map(|c| c.problem.material.damping)
             .collect();
         let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
+        if plan.tier2_spin_transport.is_some() {
+            return Err(RunError {
+                message: "mtj_tier2_unsupported_persistent_session: PersistentCpuMultilayerMtjSession does not support Tier-2 sweeps yet".to_string(),
+            });
+        }
         let demag_runtime = if plan.enable_demag {
             Some(build_multilayer_demag_runtime(plan)?)
         } else {
@@ -1723,6 +1763,7 @@ impl PersistentCpuMultilayerMtjSession {
             None,
             None,
             self.mtj_driver.as_mut(),
+            None,
         )?;
         let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
         self.step_count += 1;
@@ -1731,6 +1772,7 @@ impl PersistentCpuMultilayerMtjSession {
             &self.states,
             self.demag_runtime.as_ref(),
             self.mtj_driver.as_ref(),
+            None,
         )?;
         let mut stats = make_step_stats(
             self.step_count,
@@ -1761,6 +1803,7 @@ impl PersistentCpuMultilayerMtjSession {
             &self.states,
             self.demag_runtime.as_ref(),
             self.mtj_driver.as_ref(),
+            None,
         )?;
         let mut stats = make_step_stats(
             self.step_count,
@@ -2439,7 +2482,21 @@ pub(crate) fn observe_accepted_state(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, time_seconds)?;
     }
-    observe_multilayer_with_mtj(&contexts, &states, demag_runtime.as_ref(), mtj_driver.as_ref())
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, time_seconds)?;
+    }
+    observe_multilayer_with_mtj(
+        &contexts,
+        &states,
+        demag_runtime.as_ref(),
+        mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
+    )
 }
 
 fn snapshot_fields(
@@ -2480,11 +2537,20 @@ fn snapshot_fields(
         let views = build_mtj_layer_views(&contexts, &layer_m_refs);
         driver.initialize_consistent_state(&views, current_time(&states))?;
     }
+    let mut tier2_driver = super::multilayer_tier2_driver::MultilayerTier2Driver::from_plan(plan)?;
+    if let Some(ref mut driver) = tier2_driver {
+        let layer_ms = states
+            .iter()
+            .map(|s| s.magnetization().to_vec())
+            .collect::<Vec<_>>();
+        driver.initialize_consistent_state(&layer_ms, current_time(&states))?;
+    }
     let observables = observe_multilayer_with_mtj(
         &contexts,
         &states,
         demag_runtime.as_ref(),
         mtj_driver.as_ref(),
+        tier2_driver.as_ref(),
     )?;
     snapshot_fields_from_observables(plan, &contexts, &states, &observables, None, mtj_driver.as_ref(), quantities, request)
 }
@@ -3373,7 +3439,7 @@ fn observe_multilayer(
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None)
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None, None)
 }
 
 fn observe_multilayer_with_mtj(
@@ -3381,8 +3447,16 @@ fn observe_multilayer_with_mtj(
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
     mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, mtj_driver)
+    observe_multilayer_with_extra_and_mtj(
+        contexts,
+        states,
+        demag_runtime,
+        None,
+        mtj_driver,
+        tier2_driver,
+    )
 }
 
 fn observe_multilayer_with_extra_and_mtj(
@@ -3391,6 +3465,7 @@ fn observe_multilayer_with_extra_and_mtj(
     demag_runtime: Option<&MultilayerDemagRuntime>,
     extra_h_mel: Option<&[Vec<[f64; 3]>]>,
     mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<StateObservables, RunError> {
     let mut layer_demag = compute_demag_fields(contexts, states, demag_runtime)?;
     let layer_m_refs = states
@@ -3398,7 +3473,13 @@ fn observe_multilayer_with_extra_and_mtj(
         .map(ExchangeLlgState::magnetization)
         .collect::<Vec<_>>();
     let mtj_views = build_mtj_layer_views(contexts, &layer_m_refs);
-    let mtj_coupling = mtj_driver.and_then(|d| d.latest_observation_coupling(&mtj_views));
+    let mtj_coupling = mtj_driver
+        .and_then(|d| d.latest_observation_coupling(&mtj_views))
+        .or_else(|| {
+            tier2_driver.and_then(
+                super::multilayer_tier2_driver::MultilayerTier2Driver::latest_observation_coupling,
+            )
+        });
     let mtj_acc = accumulate_multilayer_mtj_for_contexts_with_vcma(
         contexts,
         &layer_m_refs,
@@ -3688,6 +3769,7 @@ fn step_multilayer(
         MultilayerMagneticMapping,
     )>,
     mtj_driver: Option<&mut super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    tier2_driver: Option<&mut super::multilayer_tier2_driver::MultilayerTier2Driver>,
 ) -> Result<(), RunError> {
     if integrator == IntegratorChoice::Abm3 {
         if mech_coupled.is_some() {
@@ -3695,9 +3777,9 @@ fn step_multilayer(
                 message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics".to_string(),
             });
         }
-        if mtj_driver.is_some() {
+        if mtj_driver.is_some() || tier2_driver.is_some() {
             return Err(RunError {
-                message: "multilayer MTJ transport/circuit requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
+                message: "multilayer MTJ/Tier-2 transport requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
             });
         }
         let history = abm3_history.ok_or_else(|| RunError {
@@ -3718,9 +3800,9 @@ fn step_multilayer(
     // When bidirectional elastodynamics is active, synchronize mechanical stages directly inside
     // every magnetic RK stage (Heun, RK4, RK23+Hermite, DP45+Hermite)!
     if let Some((eng, mst, map)) = mech_coupled.as_deref_mut() {
-        if mtj_driver.is_some() {
+        if mtj_driver.is_some() || tier2_driver.is_some() {
             return Err(RunError {
-                message: "combined multilayer elastodynamics + MTJ transport/circuit is unsupported in v1".to_string(),
+                message: "combined multilayer elastodynamics + MTJ/Tier-2 transport is unsupported in v1".to_string(),
             });
         }
         let eval_ml_rhs = |eng_in: &mut FdmCpuElastodynamicsEngine,
@@ -4136,6 +4218,55 @@ fn step_multilayer(
         let next_views = build_mtj_layer_views(contexts, &next_refs);
         if let Err(err) = driver.commit_accepted_step(&next_views, t0 + dt, dt) {
             driver.rollback_step(mtj_snap);
+            return Err(err);
+        }
+        accepted
+    } else if let Some(driver) = tier2_driver {
+        let t2_snap = driver.begin_step_snapshot();
+        let stage_result = crate::fdm::multilayer::explicit_rk_step_staged(
+            &m0,
+            t0,
+            dt,
+            integrator,
+            |_stage_idx, t_stage, _dt_stage, m| {
+                let mut constrained = m.to_vec();
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)
+                        .map_err(|error| error.message)?;
+                }
+                let coupling = driver
+                    .evaluate_stage(&constrained, t_stage)
+                    .map_err(|error| error.message)?;
+                let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
+                    contexts,
+                    &constrained,
+                    demag_runtime,
+                    None,
+                    Some(&coupling),
+                )
+                .map_err(|error| error.message)?;
+                if let Some(frozen) = frozen_spins {
+                    zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)
+                        .map_err(|error| error.message)?;
+                }
+                Ok(rhs)
+            },
+        );
+        let mut accepted = match stage_result {
+            Ok(next) => next,
+            Err(message) => {
+                driver.rollback_step(t2_snap);
+                return Err(RunError { message });
+            }
+        };
+        if let Some(frozen) = frozen_spins {
+            if let Err(err) = restore_frozen_reference_by_layer_offsets(frozen, &mut accepted) {
+                driver.rollback_step(t2_snap);
+                return Err(err);
+            }
+        }
+        if let Err(err) = driver.commit_accepted_step(&accepted, t0 + dt) {
+            driver.rollback_step(t2_snap);
             return Err(err);
         }
         accepted
@@ -5104,6 +5235,7 @@ mod tests {
             interfacial_anisotropies: Vec::new(),
             mtj_transport: None,
             mtj_circuit: None,
+            tier2_spin_transport: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

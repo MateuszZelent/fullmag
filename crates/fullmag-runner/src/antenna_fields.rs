@@ -14,6 +14,7 @@ const FIELD_EPSILON2: f64 = 1e-30;
 /// Returns `true` if any antenna drive uses a time-varying waveform.
 #[cfg_attr(not(feature = "fem-gpu"), allow(dead_code))]
 pub(crate) fn has_time_varying_antenna(plan: &FemPlanIR) -> bool {
+    let consumed_mtj_antenna = crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan);
     plan.current_modules.iter().any(|m| {
         matches!(
             m,
@@ -25,7 +26,8 @@ pub(crate) fn has_time_varying_antenna(plan: &FemPlanIR) -> bool {
         )
     }) || has_time_varying_antenna_zeeman_masks(&plan.antenna_zeeman_masks)
         || plan.solved_antenna_drive_bases.iter().any(|basis| {
-            drive_is_active(&basis.drive.activation, plan)
+            Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+                && drive_is_active(&basis.drive.activation, plan)
                 && !matches!(basis.drive.waveform, TimeDependenceIR::Constant)
         })
 }
@@ -373,8 +375,10 @@ pub(crate) fn static_antenna_field(
             }
         }
     }
+    let consumed_mtj_antenna = crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan);
     for basis in &plan.solved_antenna_drive_bases {
-        if drive_is_active(&basis.drive.activation, plan)
+        if Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+            && drive_is_active(&basis.drive.activation, plan)
             && matches!(basis.drive.waveform, TimeDependenceIR::Constant)
         {
             authored = true;
@@ -422,8 +426,10 @@ pub(crate) fn dynamic_antenna_drive_terms(
             });
         }
     }
+    let consumed_mtj_antenna = crate::native_fem::mtj_circuit_consumed_antenna_drive_id(plan);
     for basis in &plan.solved_antenna_drive_bases {
-        if drive_is_active(&basis.drive.activation, plan)
+        if Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+            && drive_is_active(&basis.drive.activation, plan)
             && !matches!(basis.drive.waveform, TimeDependenceIR::Constant)
         {
             terms.push(RegionalFieldDriveTerm {

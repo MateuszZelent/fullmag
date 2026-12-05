@@ -479,6 +479,110 @@ struct TunnelTransportSnapshot {
     }
 };
 
+struct Tier2SpinTransportSnapshot {
+    bool enabled = false;
+    bool apply_torque_in_rk = true;
+    bool has_valid_solution = false;
+    bool last_converged = false;
+    bool resolved_on_gpu = false;
+    uint32_t execution_lane = FULLMAG_FEM_TIER2_LANE_CPU_DOUBLE;
+    uint32_t last_linear_iterations = 0u;
+    uint64_t solve_count = 0u;
+    double relative_residual = 0.0;
+    double max_onsager_asymmetry = 0.0;
+    double total_charge_current_a = 0.0;
+    double max_torque_per_s = 0.0;
+    double torque_balance_rel_error = 0.0;
+    std::string resolved_solver;
+    std::vector<double> potential_v;
+    std::vector<double> mu_s_xyz;
+    std::vector<double> torque_g_xyz_per_s;
+    std::vector<fullmag_fem_tier2_interface_obs_v1> interface_obs;
+
+    uint64_t prepare_like(const Context &ctx)
+    {
+        const auto &t2 = ctx.tier2_spin_transport;
+        if (!t2.enabled) {
+            return 0u;
+        }
+        uint64_t allocations = 0u;
+        allocations += prepare_vector_capacity(potential_v, t2.potential_v);
+        allocations += prepare_vector_capacity(mu_s_xyz, t2.mu_s_xyz);
+        allocations += prepare_vector_capacity(torque_g_xyz_per_s, t2.torque_g_xyz_per_s);
+        allocations += prepare_vector_capacity(interface_obs, t2.interface_obs);
+        return allocations;
+    }
+
+    void capture_from(const Context &ctx)
+    {
+        const auto &t2 = ctx.tier2_spin_transport;
+        enabled = t2.enabled;
+        if (!enabled) {
+            return;
+        }
+        apply_torque_in_rk = t2.apply_torque_in_rk;
+        has_valid_solution = t2.has_valid_solution;
+        last_converged = t2.last_converged;
+        resolved_on_gpu = t2.resolved_on_gpu;
+        execution_lane = t2.execution_lane;
+        last_linear_iterations = t2.last_linear_iterations;
+        solve_count = t2.solve_count;
+        relative_residual = t2.relative_residual;
+        max_onsager_asymmetry = t2.max_onsager_asymmetry;
+        total_charge_current_a = t2.total_charge_current_a;
+        max_torque_per_s = t2.max_torque_per_s;
+        torque_balance_rel_error = t2.torque_balance_rel_error;
+        resolved_solver = t2.resolved_solver;
+        if (!t2.resolved_on_gpu) {
+            potential_v.assign(t2.potential_v.begin(), t2.potential_v.end());
+            mu_s_xyz.assign(t2.mu_s_xyz.begin(), t2.mu_s_xyz.end());
+            torque_g_xyz_per_s.assign(t2.torque_g_xyz_per_s.begin(), t2.torque_g_xyz_per_s.end());
+            interface_obs.assign(t2.interface_obs.begin(), t2.interface_obs.end());
+        }
+    }
+
+    void restore_into(Context &ctx) const
+    {
+        auto &t2 = ctx.tier2_spin_transport;
+        if (!enabled && !t2.enabled) {
+            return;
+        }
+        t2.enabled = enabled;
+        t2.apply_torque_in_rk = apply_torque_in_rk;
+        t2.has_valid_solution = has_valid_solution;
+        t2.last_converged = last_converged;
+        t2.resolved_on_gpu = resolved_on_gpu;
+        t2.execution_lane = execution_lane;
+        t2.last_linear_iterations = last_linear_iterations;
+        t2.solve_count = solve_count;
+        t2.relative_residual = relative_residual;
+        t2.max_onsager_asymmetry = max_onsager_asymmetry;
+        t2.total_charge_current_a = total_charge_current_a;
+        t2.max_torque_per_s = max_torque_per_s;
+        t2.torque_balance_rel_error = torque_balance_rel_error;
+        t2.resolved_solver = resolved_solver;
+        if (!t2.resolved_on_gpu) {
+            t2.potential_v.assign(potential_v.begin(), potential_v.end());
+            t2.mu_s_xyz.assign(mu_s_xyz.begin(), mu_s_xyz.end());
+            t2.torque_g_xyz_per_s.assign(torque_g_xyz_per_s.begin(), torque_g_xyz_per_s.end());
+            t2.interface_obs.assign(interface_obs.begin(), interface_obs.end());
+        }
+    }
+
+    uint64_t payload_bytes() const
+    {
+        if (!enabled) {
+            return 0u;
+        }
+        uint64_t bytes = 0u;
+        add_payload_bytes(bytes, vector_payload_bytes(potential_v));
+        add_payload_bytes(bytes, vector_payload_bytes(mu_s_xyz));
+        add_payload_bytes(bytes, vector_payload_bytes(torque_g_xyz_per_s));
+        add_payload_bytes(bytes, vector_payload_bytes(interface_obs));
+        return bytes;
+    }
+};
+
 /*
  * CPU RK keeps published fields in one generation and evaluates the trial in
  * another.  Moving a generation across the transaction boundary is a vector
@@ -619,6 +723,7 @@ struct RkStepTransaction::Impl {
         if (!cpu_storage_prepared) {
             cpu_storage_allocation_count += cpu_buffers.prepare_like(ctx);
             cpu_storage_allocation_count += tunnel_transport_snapshot.prepare_like(ctx);
+            cpu_storage_allocation_count += tier2_spin_transport_snapshot.prepare_like(ctx);
             cpu_storage_prepared = true;
         }
     }
@@ -685,6 +790,7 @@ struct RkStepTransaction::Impl {
         cpu_scalars.thermal_raw_draw_valid = ctx.thermal_brown.raw_draw_valid;
         cpu_buffers.swap_with(ctx);
         tunnel_transport_snapshot.capture_from(ctx);
+        tier2_spin_transport_snapshot.capture_from(ctx);
     }
 
     void capture_host()
@@ -718,6 +824,7 @@ struct RkStepTransaction::Impl {
         mtj_ipma_energy_joules = ctx.interfacial_anisotropy.energy_joules;
         mtj_ipma_max_field_apm = ctx.interfacial_anisotropy.max_field_apm;
         tunnel_transport_snapshot.capture_from(ctx);
+        tier2_spin_transport_snapshot.capture_from(ctx);
         transfer_audit = ctx.transfer_audit.audit;
         gpu_residency = ctx.gpu_state.device.residency;
         gpu_fsal_valid = ctx.gpu_state.device.rk.fsal_valid;
@@ -828,6 +935,7 @@ struct RkStepTransaction::Impl {
         add(vector_payload_bytes(mtj_eb_h_xyz));
         add(vector_payload_bytes(mtj_ipma_h_xyz));
         add(tunnel_transport_snapshot.payload_bytes());
+        add(tier2_spin_transport_snapshot.payload_bytes());
         add(vector_payload_bytes(gpu_hybrid_stage_m));
         add(vector_payload_bytes(gpu_hybrid_demag));
         add(vector_payload_bytes(cpu_k0));
@@ -917,6 +1025,7 @@ struct RkStepTransaction::Impl {
                 cpu_scalars.thermal_raw_draw_valid;
             ctx.stepper.workspace.fsal_valid = false;
             tunnel_transport_snapshot.restore_into(ctx);
+            tier2_spin_transport_snapshot.restore_into(ctx);
 #if FULLMAG_HAS_MFEM_STACK
             ctx.poisson_demag.fresh_initial_guess_required = true;
             if (auto *workspace = demag_fem_bem_workspace(ctx)) {
@@ -951,6 +1060,7 @@ struct RkStepTransaction::Impl {
         ctx.interfacial_anisotropy.energy_joules = mtj_ipma_energy_joules;
         ctx.interfacial_anisotropy.max_field_apm = mtj_ipma_max_field_apm;
         tunnel_transport_snapshot.restore_into(ctx);
+        tier2_spin_transport_snapshot.restore_into(ctx);
         ctx.transfer_audit.audit = transfer_audit;
         ctx.gpu_state.device.residency = gpu_residency;
         ctx.gpu_state.device.rk.fsal_valid = gpu_fsal_valid;
@@ -1025,6 +1135,7 @@ struct RkStepTransaction::Impl {
     OerstedRuntimeState oersted;
     TransportStageRuntimeState stage_transport;
     TunnelTransportSnapshot tunnel_transport_snapshot{};
+    Tier2SpinTransportSnapshot tier2_spin_transport_snapshot{};
     ThermalBrownRuntimeState thermal_brown;
     std::vector<double> mtj_iec_h_xyz;
     double mtj_iec_energy_joules = 0.0;
@@ -1289,6 +1400,7 @@ struct RkAttemptCacheSnapshot::Impl {
         // Trial fields are overwritten by the next attempt. Cache validity and
         // stateful tunnel-transport / VCMA buffers cross the retry boundary.
         tunnel_transport_snapshot.capture_from(ctx);
+        tier2_spin_transport_snapshot.capture_from(ctx);
     }
 
     void restore()
@@ -1304,15 +1416,18 @@ struct RkAttemptCacheSnapshot::Impl {
         }
 #endif
         tunnel_transport_snapshot.restore_into(ctx);
+        tier2_spin_transport_snapshot.restore_into(ctx);
     }
 
     uint64_t snapshot_payload_bytes() const
     {
-        return tunnel_transport_snapshot.payload_bytes();
+        return tunnel_transport_snapshot.payload_bytes() +
+               tier2_spin_transport_snapshot.payload_bytes();
     }
 
     Context &ctx;
     TunnelTransportSnapshot tunnel_transport_snapshot{};
+    Tier2SpinTransportSnapshot tier2_spin_transport_snapshot{};
 };
 
 RkAttemptCacheSnapshot::RkAttemptCacheSnapshot(Context &ctx)
