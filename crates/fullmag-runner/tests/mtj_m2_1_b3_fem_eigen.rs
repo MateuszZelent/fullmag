@@ -4275,7 +4275,8 @@ st.stages.add_eigenmodes(
             );
             fs::write(&run_script_path, run_script).expect("write run_b3_gpu.py");
 
-            let cli_out = std::process::Command::new(&fullmag_bin)
+            let mut cli_cmd = std::process::Command::new(&fullmag_bin);
+            cli_cmd
                 .arg(&run_script_path)
                 .arg("--headless")
                 .arg("--output-dir")
@@ -4283,6 +4284,24 @@ st.stages.add_eigenmodes(
                 .arg("--workspace-root")
                 .arg(&ws_dir)
                 .env_remove("FULLMAG_API_PORT")
+                .env_remove("FULLMAG_FEM_LIB_DIR")
+                .env_remove("FULLMAG_FDM_LIB_DIR");
+            if let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH") {
+                let filtered: Vec<&str> = ld_path
+                    .split(':')
+                    .filter(|entry| {
+                        !entry.is_empty()
+                            && !entry.starts_with("/build/tmp/fem-build")
+                            && !entry.starts_with("/build/tmp/fdm-lib")
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    cli_cmd.env_remove("LD_LIBRARY_PATH");
+                } else {
+                    cli_cmd.env("LD_LIBRARY_PATH", filtered.join(":"));
+                }
+            }
+            let cli_out = cli_cmd
                 .output()
                 .unwrap_or_else(|err| {
                     panic!(

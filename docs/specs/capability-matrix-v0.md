@@ -1008,5 +1008,23 @@ parity) execute in development builds, but no source-bound managed release
 qualification receipt exists yet. Accordingly, `fdm_gpu_production` remains
 `implemented`, `validation_state` remains `unvalidated`, `validated_workloads`
 remains empty, requested intent (`auto` vs explicit `cpu`/`gpu`) remains
-separate from resolved execution, and FEM CPU/GPU remain `unsupported` pending
-Milestone 2.
+separate from resolved execution, and swept-prism FEM MTJ support is tracked
+separately in the Milestone 2 rows below.
+
+### Swept-prism FEM MTJ interfaces, broken-H1 transport, circuit, eigenmodes, and sweeps (Milestone 2)
+
+Milestone 2 adds three FP64 swept-prism FEM MTJ capability rows in
+`docs/specs/capability-matrix-v0.json` without altering the Milestone 1 FDM rows:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.multilayer_interfaces_and_eigenmodes.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Conforming swept-prism (`mixed_certificate_v3`, cylinder and tapered `Cone` frusta) FEM FP64 RKKY (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), `InterfacialAnisotropy` (iPMA + live VCMA), and linearized `Full2x2` eigenmodes (CPU & CUDA cuDSS Hermitian/general); `Relaxation` rejects non-conservative STT and `BrokenH1Robin`, FP32 and Voronoi fields fail closed. |
+| `mtj.broken_h1_transport_circuit_demag.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 broken-$H^1$ Robin tunnel transport (`fem_charge_tunnel_broken_h1_robin.v1`, linear and nonlinear BDR), `InterfaceCppSTT` (FL + optional RL reaction), stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/`AnalyticStrip` Oersted superposition, and split-interface airbox demag (`matched_facet_pair`); `SolvedAntennaDrive` (`0950`), `VolumetricEffectiveSigma`, `Relaxation` with active STT/circuit, and FP32 fail closed, and forced GPU fails closed without CPU fallback. |
+| `mtj.observables_and_sweeps.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 persistent `PersistentFemMtjSession` electrical `R(H)` hysteresis (`hysteresis.zarr`, implicit 4T probe + DC-biased settle, `per_layer_m_avg`), `IvSweep` (breakdown guardrail), `BiasCurrentSweep`, `RfFrequencySweep` (lock-in + Zarr node snapshots), and volume-weighted polarity-agnostic `compute_fem_vortex_core`; `core_local_energy_j` returns `0.0` placeholder pending Milestone 3 moving-aperture $E_{\mathrm{core}}$. |
+
+Development-build Milestone 2 CPU and CUDA RTX 3080 contract suites (`B1` SAF,
+`B2` broken-$H^1$ transport, `B3` cylinder/cone `Full2x2` & cuDSS eigenmodes,
+`B4` tapered-cone chirality/rectenna parity, and `B6` BDR breakdown/sweeps) pass,
+but no source-bound managed release qualification receipt exists yet, so
+`fem_cpu_public` and `fem_gpu_public` remain `implemented` with
+`validation_state = "unvalidated"` and `validated_workloads = []`.

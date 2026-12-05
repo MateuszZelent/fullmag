@@ -1086,8 +1086,24 @@ fn fem_b1_saf_cpu_vcma_and_fail_closed_gates() {
         );
     }
 
-    // 3. M2.2 broken-H1 tunnel barrier must stay fail closed in M2.1
+    // 3. BrokenH1Robin on conservative Relaxation fails closed with ERR_MTJ_BROKEN_H1_UNIMPLEMENTED
     let mut broken_h1 = with_runtime_device(b1_saf_two_layer_base(true, true), "cpu");
+    broken_h1.study = StudyIR::Relaxation {
+        algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+        dynamics: None,
+        stop: RelaxStopIR {
+            torque_tolerance_apm: None,
+            energy_tolerance_j: None,
+            max_steps: Some(10),
+            max_relaxation_time_s: None,
+        },
+        sampling: SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: Vec::new(),
+        },
+        mechanics: None,
+    };
     broken_h1.tunnel_barriers.push(TunnelBarrierInterfaceIR {
         id: "mgo".to_string(),
         schema_version: "mtj_tunnel_barrier.v1".to_string(),
@@ -1120,7 +1136,9 @@ fn fem_b1_saf_cpu_vcma_and_fail_closed_gates() {
         reaction_on_reference: true,
         enabled: true,
     });
-    let err = plan(&broken_h1).expect_err("BrokenH1Robin tunnel barrier must fail closed in M2.1");
+    let err = plan(&broken_h1).expect_err(
+        "BrokenH1Robin tunnel barrier on conservative Relaxation must fail closed",
+    );
     assert!(
         err.reasons
             .iter()

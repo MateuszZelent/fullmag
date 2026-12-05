@@ -6,53 +6,53 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Electrical QuantityId variants, add_iv_sweep/add_rf_frequency_sweep/add_bias_current_sweep, polarity-agnostic online VortexCoreState, and VortexCoreLocalEnergy are planned_contract (Milestone 1 target); only magnetic HysteresisPoint and offline vortex.py/spectrum.py exist today."
+      "status": "implemented_partial",
+      "reason": "Milestone 1.2 FP64 reference online electrical/spin-diode/vortex observables (QuantityId), electrical Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep, and offline compute_spatial_fft_mode_map/compute_core_local_energy match FDM GPU; Control Room API v2 wiring awaits M3."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Device-resident electrical/vortex reductions and MTJ sweep orchestration are planned_contract (Milestone 1 target)."
+      "status": "implemented_partial",
+      "reason": "Milestone 1.2 device-resident CUDA FP64 segmented reductions and persistent MTJ sweep orchestration match FDM CPU with zero warm-step full-vector H2D/D2H transfers; formal managed release receipts and Control Room wiring remain pending."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "M2.2d-2 implements FEM CPU FP64 electrical Hysteresis (hysteresis.zarr, implicit 4T probe, DC bias, per_layer_m_avg), IvSweep (with breakdown guardrail), BiasCurrentSweep (volume-weighted compute_fem_vortex_core + PSD Zarr), and RfFrequencySweep (SeriesRectenna lock-in + Zarr [n_t, n_nodes, 3] snapshots + node_positions_m) verified against FDM M1.2 CPU; core_local_energy_j returns 0.0 placeholder (moving-aperture E_core unimplemented), and SolvedAntennaDrive + FEM GPU (M2.2e) fail closed."
+      "reason": "M2.2d-2 implements FEM CPU FP64 electrical Hysteresis (hysteresis.zarr, implicit 4T probe, DC bias, per_layer_m_avg), IvSweep (with breakdown guardrail), BiasCurrentSweep (volume-weighted compute_fem_vortex_core + PSD Zarr), and RfFrequencySweep (SeriesRectenna lock-in + Zarr [n_t, n_nodes, 3] snapshots + node_positions_m) verified against FDM M1.2 CPU; core_local_energy_j returns 0.0 placeholder (moving-aperture E_core unimplemented), and SolvedAntennaDrive fails closed."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "CUDA device-resident FEM electrical/vortex reductions and MTJ sweeps are planned_contract (Milestone 2 target)."
+      "status": "implemented_partial",
+      "reason": "Milestone 2.2e CUDA FP64 PersistentFemMtjSession and gpu_tunnel_transport_query_electrical_observables match FEM CPU across electrical Hysteresis, IvSweep (including breakdown stop), BiasCurrentSweep, and RfFrequencySweep on RTX 3080 with zero silent CPU fallback; core_local_energy_j == 0.0 placeholder, SolvedAntennaDrive, FP32, and managed release receipts remain pending/fail-closed."
     }
   ],
   "equations": [
     {
       "id": "eq-1040-terminal-scalars",
       "symbols": ["I_MTJ", "Gamma_MgO", "J_n", "r_s", "t", "G_MTJ", "V_junc", "R_MTJ", "TMR_eff", "R_P"],
-      "sources": ["plan-electrical-quantities", "src-quantity-id", "runner-fem-mtj-sweeps", "test-fem-m22d2-hysteresis"]
+      "sources": ["plan-electrical-quantities", "src-quantity-id", "runner-fem-mtj-sweeps", "test-fem-m22d2-hysteresis", "fem-gpu-query-electrical-api", "test-fem-m22e-hysteresis", "test-fem-m22e-sweeps"]
     },
     {
       "id": "eq-1040-joule-breakdown",
       "symbols": ["P_J", "Omega_c", "J_c", "E", "r", "t", "Gamma_MgO", "J_n", "Delta_Phi", "r_s", "eta_bd", "V_bd"],
-      "sources": ["plan-electrical-quantities", "src-quantity-id", "runner-fem-mtj-sweeps"]
+      "sources": ["plan-electrical-quantities", "src-quantity-id", "runner-fem-mtj-sweeps", "fem-gpu-query-electrical-api", "test-fem-m22e-sweeps"]
     },
     {
       "id": "eq-1040-spin-diode-dc",
       "symbols": ["V_rec", "N_c", "T", "t_0", "V_node", "t"],
-      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "src-stages-builder", "runner-fem-mtj-sweeps"]
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "src-stages-builder", "runner-fem-mtj-sweeps", "fem-gpu-query-electrical-api", "test-fem-m22e-sweeps"]
     },
     {
       "id": "eq-1040-harvesting-sensitivity",
       "symbols": ["V_DC_load", "R_load", "R_0", "R_s", "I_rf", "delta_R_MTJ", "T", "P_DC_load", "eta_RF_DC", "P_inc", "S_sens", "V_rec", "t"],
-      "sources": ["plan-spin-diode-lockin", "src-quantity-id"]
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "test-fem-m22e-sweeps"]
     },
     {
       "id": "eq-1040-lockin-quadrature",
       "symbols": ["V_in_phase", "V_quad", "N_c", "T", "t_0", "V_node", "omega", "t"],
-      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "runner-fem-mtj-sweeps"]
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "runner-fem-mtj-sweeps", "fem-gpu-query-electrical-api", "test-fem-m22e-sweeps"]
     },
     {
       "id": "eq-1040-small-signal-lineshape",
@@ -168,7 +168,7 @@
         "si_unit": "$1$",
         "validation": "Must be in `{\"voltage\", \"current\"}`; raises `ValueError` otherwise",
         "meaning": "Selects DC voltage-controlled or current-controlled bias sweep",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].iv_sweep.mode"
       },
       {
@@ -178,7 +178,7 @@
         "si_unit": "$\\mathrm{V}$",
         "validation": "Non-empty finite sequence (units $\\mathrm{V}$ in voltage mode or $\\mathrm{A}$ in current mode)",
         "meaning": "Ordered bias points for forward and return $I(V)$ / $R(I)$ branches",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].iv_sweep.schedule"
       },
       {
@@ -188,7 +188,7 @@
         "si_unit": "$1$",
         "validation": "Finite and `> 0`; aborts sweep safely when $\\eta_{\\mathrm{bd}}$ exceeds threshold",
         "meaning": "Dielectric breakdown safety cutoff matching INL Fig. 20 rupture limit",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].iv_sweep.stop_on_breakdown_ratio"
       },
       {
@@ -198,7 +198,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Non-empty finite strictly positive frequencies",
         "meaning": "Carrier frequency grid for time-domain spin-diode spectroscopy",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].rf_frequency_sweep.frequencies_hz"
       },
       {
@@ -208,7 +208,7 @@
         "si_unit": "$1$",
         "validation": "Finite float in `[-120.0, 30.0]`; converted to $P_{\\mathrm{inc}}$ in $\\mathrm{W}$",
         "meaning": "Incident microwave power per frequency point (INL Fig. 40 uses $-20\\;\\mathrm{dBm}$)",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].rf_frequency_sweep.rf_power_dbm"
       },
       {
@@ -218,7 +218,7 @@
         "si_unit": "$1$",
         "validation": "Integer `>= 1`; raises `ValueError` otherwise",
         "meaning": "Number of RF cycles discarded before lock-in accumulation",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].rf_frequency_sweep.transient_cycles"
       },
       {
@@ -228,7 +228,7 @@
         "si_unit": "$1$",
         "validation": "Integer `>= 1`; raises `ValueError` otherwise",
         "meaning": "Number of complete integer RF cycles $N_c$ averaged for $V_{\\mathrm{rec}}$ and quadrature",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].rf_frequency_sweep.average_cycles"
       },
       {
@@ -238,7 +238,7 @@
         "si_unit": "$\\mathrm{A}$",
         "validation": "Non-empty finite DC currents oriented RL to FL",
         "meaning": "DC bias current points for STNO threshold and chirality sweeps",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].bias_current_sweep.currents_a"
       },
       {
@@ -248,7 +248,7 @@
         "si_unit": "$1$",
         "validation": "Boolean; requires active `TunnelBarrierInterface` when `True`",
         "meaning": "Appends $R(H), G(H), V(H), I(H), \\mathrm{TMR}(H)$ to `HysteresisPoint`",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].hysteresis.record_electrical"
       },
       {
@@ -258,7 +258,7 @@
         "si_unit": "$1$",
         "validation": "Boolean; records per-layer $\\langle\\mathbf{m}_l\\rangle(H)$ projections in Zarr",
         "meaning": "Separates SAF spin-flop from free-layer vortex expulsion (INL Fig. 1)",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].hysteresis.per_layer_magnetization"
       },
       {
@@ -268,7 +268,7 @@
         "si_unit": "$\\mathrm{A}$",
         "validation": "Finite float; requires time-domain settle step when nonzero",
         "meaning": "Concurrent DC bias current during $R(H)$ field sweep",
-        "backend_support": "FEM CPU implemented (M2.2d-2); Planned M1 FDM CPU/GPU, M2.2e FEM GPU",
+        "backend_support": "FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed)",
         "problem_ir": "stages[].hysteresis.dc_bias_current"
       },
       {
@@ -367,15 +367,15 @@
     {
       "id": "runner-fem-mtj-sweeps",
       "path": "crates/fullmag-runner/src/mtj_sweeps.rs",
-      "symbol": "PersistentFemCpuMtjSession",
-      "responsibility": "Persistent FEM CPU MTJ session driving IvSweep, BiasCurrentSweep, RfFrequencySweep, Zarr traces/PSDs, and [n_t, n_nodes, 3] snapshots.",
+      "symbol": "PersistentFemMtjSession",
+      "responsibility": "Persistent FEM CPU/GPU MTJ session driving IvSweep, BiasCurrentSweep, RfFrequencySweep, Zarr traces/PSDs, and [n_t, n_nodes, 3] snapshots.",
       "evidence_status": "contract_test"
     },
     {
       "id": "runner-fem-vortex-core",
       "path": "crates/fullmag-runner/src/native_fem/mtj_transport.rs",
       "symbol": "compute_fem_vortex_core",
-      "responsibility": "Volume-weighted FEM CPU polarity-agnostic vortex core position, chirality, polarity, and radius tracker.",
+      "responsibility": "Volume-weighted FEM CPU/GPU polarity-agnostic vortex core position, chirality, polarity, and radius tracker.",
       "evidence_status": "contract_test"
     },
     {
@@ -390,6 +390,27 @@
       "path": "crates/fullmag-runner/tests/mtj_m2_2d2_fem_demag_sweeps.rs",
       "symbol": "fem_m22d2_electrical_hysteresis_implicit_4t_probe_and_fdm_parity",
       "responsibility": "M2.2d-2 FEM CPU vs FDM M1.2 electrical Hysteresis (hysteresis.zarr, implicit 4T probe, DC bias) parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-gpu-query-electrical-api",
+      "path": "backends/fem/gpu/cuda/transport/tunnel_barrier_robin_gpu.cu",
+      "symbol": "finalize_nonlinear_stage_scalars_kernel",
+      "responsibility": "CUDA device kernel reducing barrier current, breakdown ratio, and stage electrical scalars.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-hysteresis",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_electrical_hysteresis_with_split_demag_parity",
+      "responsibility": "M2.2e RTX 3080 vs FEM CPU parity gate for electrical Hysteresis with split-interface airbox demag.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-sweeps",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_iv_bias_rf_sweeps_parity",
+      "responsibility": "M2.2e RTX 3080 vs FEM CPU parity gate across IvSweep, BiasCurrentSweep, and RfFrequencySweep.",
       "evidence_status": "contract_test"
     },
     {

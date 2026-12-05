@@ -1329,22 +1329,28 @@ fn attach_split_two_layer_prism_v3_mesh(
     });
 }
 
-fn attach_vortex_disk_split_two_layer_v3_mesh(
+fn attach_vortex_axisymmetric_split_two_layer_v3_mesh(
     ir: &mut ProblemIR,
-    radius_m: f64,
-    inner_r_m: f64,
+    z_radii: [f64; 4],
+    inner_frac: f64,
     l1: f64,
     l2: f64,
+    geometry_kind: &str,
+    frustum_rl: [f64; 2],
+    frustum_fl: [f64; 2],
+    mesh_name: &str,
     rl_mat: &MaterialIR,
     fl_mat: &MaterialIR,
 ) {
     let n_sec = 8usize;
     let pts_per_plane = 1 + 2 * n_sec;
     let z_levels = [0.0, l1, l1, l1 + l2];
+    let r_max = z_radii.into_iter().fold(0.0_f64, f64::max);
     let mut nodes = Vec::with_capacity(4 * pts_per_plane);
-    for &z in &z_levels {
+    for (&z, &r_outer) in z_levels.iter().zip(z_radii.iter()) {
+        let r_inner = inner_frac * r_outer;
         nodes.push([0.0, 0.0, z]);
-        for &r in &[inner_r_m, radius_m] {
+        for &r in &[r_inner, r_outer] {
             for k in 0..n_sec {
                 let ang = 2.0 * std::f64::consts::PI * (k as f64) / (n_sec as f64);
                 nodes.push([r * ang.cos(), r * ang.sin(), z]);
@@ -1455,7 +1461,7 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
-        mesh_name: "fem-m22e-vortex-disk".to_string(),
+        mesh_name: mesh_name.to_string(),
         nodes,
         cells: FemConnectivityIR {
             types: cell_types,
@@ -1515,8 +1521,8 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
                 object_id: "rl".to_string(),
                 body_marker: 1,
                 material_marker: 1,
-                geometry_kind: "cylinder".to_string(),
-                frustum_radii_m: Some([radius_m, radius_m]),
+                geometry_kind: geometry_kind.to_string(),
+                frustum_radii_m: Some(frustum_rl),
                 material_basis: "element_dg0".to_string(),
                 cell_family_counts: stats.per_marker_families[&1].clone(),
                 node_count: stats.per_marker_nodes[&1].len() as u64,
@@ -1540,8 +1546,8 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
                 object_id: "fl".to_string(),
                 body_marker: 2,
                 material_marker: 2,
-                geometry_kind: "cylinder".to_string(),
-                frustum_radii_m: Some([radius_m, radius_m]),
+                geometry_kind: geometry_kind.to_string(),
+                frustum_radii_m: Some(frustum_fl),
                 material_basis: "element_dg0".to_string(),
                 cell_family_counts: stats.per_marker_families[&2].clone(),
                 node_count: stats.per_marker_nodes[&2].len() as u64,
@@ -1590,10 +1596,10 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
         transition_shell_interface_tri3_count: 0,
         interface_marker: 10,
         outer_boundary_marker: 2,
-        magnetic_bounds_min_m: [-radius_m, -radius_m, 0.0],
-        magnetic_bounds_max_m: [radius_m, radius_m, l1 + l2],
-        airbox_bounds_min_m: [-radius_m, -radius_m, 0.0],
-        airbox_bounds_max_m: [radius_m, radius_m, l1 + l2],
+        magnetic_bounds_min_m: [-r_max, -r_max, 0.0],
+        magnetic_bounds_max_m: [r_max, r_max, l1 + l2],
+        airbox_bounds_min_m: [-r_max, -r_max, 0.0],
+        airbox_bounds_max_m: [r_max, r_max, l1 + l2],
         magnetic_bounds_relative_error: 0.0,
         airbox_bounds_relative_error: 0.0,
         jacobian_minima_m3_by_family: stats.jmin,
@@ -1681,6 +1687,56 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
         }),
         fdm_grid_assets: Vec::new(),
     });
+}
+
+fn attach_vortex_disk_split_two_layer_v3_mesh(
+    ir: &mut ProblemIR,
+    radius_m: f64,
+    inner_r_m: f64,
+    l1: f64,
+    l2: f64,
+    rl_mat: &MaterialIR,
+    fl_mat: &MaterialIR,
+) {
+    attach_vortex_axisymmetric_split_two_layer_v3_mesh(
+        ir,
+        [radius_m; 4],
+        inner_r_m / radius_m,
+        l1,
+        l2,
+        "cylinder",
+        [radius_m, radius_m],
+        [radius_m, radius_m],
+        "fem-m22e-vortex-disk",
+        rl_mat,
+        fl_mat,
+    );
+}
+
+fn attach_tapered_cone_vortex_split_two_layer_v3_mesh(
+    ir: &mut ProblemIR,
+    r_bot: f64,
+    r_mid: f64,
+    r_top: f64,
+    inner_frac: f64,
+    l1: f64,
+    l2: f64,
+    rl_mat: &MaterialIR,
+    fl_mat: &MaterialIR,
+) {
+    attach_vortex_axisymmetric_split_two_layer_v3_mesh(
+        ir,
+        [r_bot, r_mid, r_mid, r_top],
+        inner_frac,
+        l1,
+        l2,
+        "cone_frustum",
+        [r_bot, r_mid],
+        [r_mid, r_top],
+        "fem-m22e-tapered-cone-vortex",
+        rl_mat,
+        fl_mat,
+    );
 }
 
 fn attach_fem_double_hints(ir: &mut ProblemIR, hmax: f64, gpu_strategy: Option<&str>) {
@@ -2939,4 +2995,304 @@ fn fem_gpu_mtj_fail_closed_and_auto_provenance_contracts() {
     );
         },
     );
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TaperedConeB4CaseSummary {
+    tag: String,
+    final_magnetization: Vec<[f64; 3]>,
+    mtj_resistance_ohm: f64,
+    spin_diode_in_phase_v: f64,
+    spin_diode_quadrature_v: f64,
+    spin_diode_rectified_voltage_v: f64,
+}
+
+#[test]
+fn fem_gpu_tapered_cone_vortex_b4_chirality_and_rectenna_parity() {
+    let r_bot = 40.0e-9;
+    let r_mid = 38.0e-9;
+    let r_top = 34.0e-9;
+    let inner_frac = 0.5;
+    let l1 = 4.0e-9;
+    let l2 = 12.0e-9;
+    let freq_hz = 5.0e9;
+
+    let build_cone_b4 = |circulation: i64, hy_t: f64| -> ProblemIR {
+        let (mut ir, mut rl_mat, mut fl_mat) = base_fem_two_layer_ir(r_bot, l1, l2);
+        ir.geometry = GeometryIR {
+            entries: vec![
+                GeometryEntryIR::Translate {
+                    name: "rl".to_string(),
+                    base: Box::new(GeometryEntryIR::Cone {
+                        name: "rl_cone".to_string(),
+                        radius_bottom: r_bot,
+                        radius_top: r_mid,
+                        height: l1,
+                        axis: [0.0, 0.0, 1.0],
+                    }),
+                    by: [0.0, 0.0, 0.5 * l1],
+                },
+                GeometryEntryIR::Translate {
+                    name: "fl".to_string(),
+                    base: Box::new(GeometryEntryIR::Cone {
+                        name: "fl_cone".to_string(),
+                        radius_bottom: r_mid,
+                        radius_top: r_top,
+                        height: l2,
+                        axis: [0.0, 0.0, 1.0],
+                    }),
+                    by: [0.0, 0.0, l1 + 0.5 * l2],
+                },
+            ],
+        };
+        rl_mat.saturation_magnetisation = 1.0e6;
+        rl_mat.exchange_stiffness = 1.8e-11;
+        rl_mat.damping = 0.05;
+        rl_mat.uniaxial_anisotropy = Some(5.0e5);
+        rl_mat.anisotropy_axis = Some([0.0, 1.0, 0.0]);
+        fl_mat.saturation_magnetisation = 550.0e3;
+        fl_mat.exchange_stiffness = 1.3e-11;
+        fl_mat.damping = 0.02;
+        fl_mat.uniaxial_anisotropy = None;
+        fl_mat.anisotropy_axis = None;
+        ir.materials = vec![rl_mat.clone(), fl_mat.clone()];
+        ir.magnets[0].initial_magnetization = Some(InitialMagnetizationIR::Uniform {
+            value: [0.0, 1.0, 0.0],
+        });
+        ir.magnets[1].initial_magnetization = Some(InitialMagnetizationIR::PresetTexture {
+            preset_kind: "vortex".to_string(),
+            preset_version: 2,
+            preset_params: BTreeMap::from([
+                ("circulation".to_string(), serde_json::json!(circulation)),
+                ("core_polarity".to_string(), serde_json::json!(1)),
+                ("core_radius".to_string(), serde_json::json!(12.0e-9)),
+                ("plane".to_string(), serde_json::json!("xy")),
+            ]),
+            mapping: TextureMappingIR::default(),
+            texture_transform: TextureTransform3DIR::default(),
+        });
+        ir.energy_terms = vec![
+            EnergyTermIR::Exchange,
+            EnergyTermIR::Zeeman { b: [0.0, hy_t, 0.0] },
+        ];
+        let circ = ExternalCircuitIR {
+            id: "circ_cone_b4".to_string(),
+            schema_version: "mtj_external_circuit.v1".to_string(),
+            topology: ExternalCircuitTopologyIR::SeriesRectenna,
+            tunnel_barrier_id: "mgo".to_string(),
+            top_terminal_id: "top".to_string(),
+            bottom_terminal_id: "bottom".to_string(),
+            z0: 50.0,
+            r_series: 22.0,
+            r_shunt: Some(1200.0),
+            c_pad: 35.0e-15,
+            l_field_line: 0.45e-9,
+            bias_tee_c: None,
+            bias_tee_l: None,
+            r_load: None,
+            dc_bias_current: 0.0,
+            dc_bias_voltage: None,
+            dc_envelope: None,
+            rf_power_dbm: Some(-15.0),
+            rf_frequency_hz: Some(freq_hz),
+            rf_phase_rad: 0.25,
+            field_line_drive: Some(serde_json::json!({
+                "kind": "analytic_strip",
+                "width_m": 200.0e-9,
+                "height_m": 100.0e-9,
+                "direction": [1.0, 0.0, 0.0]
+            })),
+            enabled: true,
+        };
+        attach_tunnel_transport_and_circuit(&mut ir, Some(circ), 1.0e-9, true, true, true, 0.0);
+        ir.tunnel_barriers[0].ra_p = Some(1.5e-12);
+        attach_fem_double_hints(&mut ir, 20.0e-9, None);
+        ir.problem_meta.runtime_metadata.insert(
+            "mtj_sweep_dt_s".to_string(),
+            serde_json::json!(2.0e-13),
+        );
+        ir.study = StudyIR::RfFrequencySweep {
+            schema_version: "mtj_rf_frequency_sweep_stage.v1".to_string(),
+            frequencies_hz: vec![freq_hz],
+            rf_power_dbm: RfPowerSpecIR::Scalar(-15.0),
+            circuit_id: Some("circ_cone_b4".to_string()),
+            field_vector_t: Some([0.0, hy_t, 0.0]),
+            field_schedule_t: None,
+            dc_bias_current: 0.0,
+            transient_cycles: 1,
+            average_cycles: 1,
+            lockin_demodulation: true,
+            record_spatial_fft_snapshots: false,
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: Vec::new(),
+            },
+        };
+        attach_tapered_cone_vortex_split_two_layer_v3_mesh(
+            &mut ir,
+            r_bot,
+            r_mid,
+            r_top,
+            inner_frac,
+            l1,
+            l2,
+            &rl_mat,
+            &fl_mat,
+        );
+        ir
+    };
+
+    let b4_cases = [
+        ("hy0-cpos", 1i64, 0.0_f64),
+        ("hy0-cneg", -1i64, 0.0_f64),
+        ("hy15-cpos", 1i64, 0.015_f64),
+        ("hy15-cneg", -1i64, 0.015_f64),
+    ];
+
+    const B4_PHASE_ENV: &str = "FULLMAG_M22E_B4_PHASE";
+    const B4_ROOT_ENV: &str = "FULLMAG_M22E_B4_ROOT";
+    match std::env::var(B4_PHASE_ENV).ok().as_deref() {
+        Some("cpu") => {
+            let require_cuda = std::env::var_os("FULLMAG_REQUIRE_CUDA_TESTS").is_some();
+            if !is_native_fem_cpu_available() {
+                assert!(!require_cuda, "FULLMAG_REQUIRE_CUDA_TESTS set, but FEM CPU backend is unavailable");
+                return;
+            }
+            let root = PathBuf::from(std::env::var(B4_ROOT_ENV).expect("FULLMAG_M22E_B4_ROOT set"));
+            let mut summaries = Vec::with_capacity(b4_cases.len());
+            for (tag, circ_sign, hy_t) in b4_cases {
+                let ir_cpu = with_runtime_device(build_cone_b4(circ_sign, hy_t), "cpu");
+                plan(&ir_cpu).expect("tapered cone B4 FEM CPU plan must succeed");
+                let d_cpu = root.join(format!("{tag}-cpu"));
+                fs::create_dir_all(&d_cpu).expect("create b4 cpu dir");
+                let r_cpu = run_problem(&ir_cpu, 0.0, &d_cpu)
+                    .unwrap_or_else(|e| panic!("{tag}: FEM CPU B4 failed: {}", e.message));
+                assert_eq!(r_cpu.status, RunStatus::Completed);
+                let pts: Vec<SpinDiodeSweepPoint> = serde_json::from_str(
+                    &fs::read_to_string(d_cpu.join("spin_diode_sweep_points.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(pts.len(), 1);
+                let pt = &pts[0];
+                summaries.push(TaperedConeB4CaseSummary {
+                    tag: tag.to_string(),
+                    final_magnetization: r_cpu.final_magnetization,
+                    mtj_resistance_ohm: pt.mtj_resistance_ohm,
+                    spin_diode_in_phase_v: pt.spin_diode_in_phase_v,
+                    spin_diode_quadrature_v: pt.spin_diode_quadrature_v,
+                    spin_diode_rectified_voltage_v: pt.spin_diode_rectified_voltage_v,
+                });
+            }
+            fs::write(
+                root.join("b4-cpu-summaries.json"),
+                serde_json::to_string(&summaries).unwrap(),
+            )
+            .unwrap();
+        }
+        Some("gpu") => {
+            let require_cuda = std::env::var_os("FULLMAG_REQUIRE_CUDA_TESTS").is_some();
+            if !is_native_fem_gpu_available() {
+                assert!(!require_cuda, "FULLMAG_REQUIRE_CUDA_TESTS set, but FEM GPU backend is unavailable");
+                return;
+            }
+            let root = PathBuf::from(std::env::var(B4_ROOT_ENV).expect("FULLMAG_M22E_B4_ROOT set"));
+            let cpu_summaries: Vec<TaperedConeB4CaseSummary> = serde_json::from_str(
+                &fs::read_to_string(root.join("b4-cpu-summaries.json")).unwrap(),
+            )
+            .unwrap();
+
+            let mut cpu_vrec = BTreeMap::new();
+            let mut gpu_vrec = BTreeMap::new();
+            for ((tag, circ_sign, hy_t), sc) in b4_cases.iter().zip(cpu_summaries.iter()) {
+                assert_eq!(sc.tag, *tag);
+                let ir_gpu = with_runtime_device(build_cone_b4(*circ_sign, *hy_t), "cuda");
+                plan(&ir_gpu).expect("tapered cone B4 FEM GPU plan must succeed");
+                let d_gpu = root.join(format!("{tag}-gpu"));
+                fs::create_dir_all(&d_gpu).expect("create b4 gpu dir");
+                let r_gpu = run_problem(&ir_gpu, 0.0, &d_gpu)
+                    .unwrap_or_else(|e| panic!("{tag}: FEM GPU B4 failed: {}", e.message));
+                assert_eq!(r_gpu.status, RunStatus::Completed);
+                assert_mag_close(&format!("{tag} m_final"), &r_gpu.final_magnetization, &sc.final_magnetization, 1.0e-6);
+
+                let pts_gpu: Vec<SpinDiodeSweepPoint> = serde_json::from_str(
+                    &fs::read_to_string(d_gpu.join("spin_diode_sweep_points.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(pts_gpu.len(), 1);
+                let pg = &pts_gpu[0];
+                assert_scalar_close(&format!("{tag} R_mtj"), pg.mtj_resistance_ohm, sc.mtj_resistance_ohm, 1.0e-4, 1.0e-12);
+                assert_scalar_close(&format!("{tag} V_in_phase"), pg.spin_diode_in_phase_v, sc.spin_diode_in_phase_v, 1.0e-4, 1.0e-12);
+                assert_scalar_close(&format!("{tag} V_quad"), pg.spin_diode_quadrature_v, sc.spin_diode_quadrature_v, 1.0e-4, 1.0e-12);
+                assert_scalar_close(
+                    &format!("{tag} V_rec"),
+                    pg.spin_diode_rectified_voltage_v,
+                    sc.spin_diode_rectified_voltage_v,
+                    1.0e-4,
+                    1.0e-12,
+                );
+
+                let man: MtjSweepManifestV1 = serde_json::from_str(
+                    &fs::read_to_string(d_gpu.join("mtj_sweep_manifest.v1.json")).unwrap(),
+                )
+                .unwrap();
+                assert_strict_fem_gpu_provenance_json(
+                    &format!("{tag}-manifest"),
+                    &serde_json::to_value(&man.execution_provenance).unwrap(),
+                );
+                assert_strict_fem_gpu_provenance_json(
+                    &format!("{tag}-metadata"),
+                    &read_metadata_provenance(&d_gpu),
+                );
+                cpu_vrec.insert(*tag, sc.spin_diode_rectified_voltage_v);
+                gpu_vrec.insert(*tag, pg.spin_diode_rectified_voltage_v);
+            }
+
+            let dv_chir_0_cpu = (cpu_vrec["hy0-cpos"] - cpu_vrec["hy0-cneg"]).abs();
+            let dv_chir_0_gpu = (gpu_vrec["hy0-cpos"] - gpu_vrec["hy0-cneg"]).abs();
+            let dv_chir_15_cpu = (cpu_vrec["hy15-cpos"] - cpu_vrec["hy15-cneg"]).abs();
+            let dv_chir_15_gpu = (gpu_vrec["hy15-cpos"] - gpu_vrec["hy15-cneg"]).abs();
+            eprintln!(
+                "[B4 tapered-cone chirality] |dV_chir(0)| CPU={dv_chir_0_cpu:.3e} V GPU={dv_chir_0_gpu:.3e} V; |dV_chir(15mT)| CPU={dv_chir_15_cpu:.3e} V GPU={dv_chir_15_gpu:.3e} V"
+            );
+            assert!(
+                dv_chir_15_gpu > 1.0e-9 && dv_chir_15_cpu > 1.0e-9,
+                "expected nonzero B4 chirality splitting at Hy=15mT, got CPU={dv_chir_15_cpu:.3e} GPU={dv_chir_15_gpu:.3e}"
+            );
+            assert!(
+                dv_chir_15_gpu > dv_chir_0_gpu && dv_chir_15_cpu > dv_chir_0_cpu,
+                "expected |dV_chir(15mT)| > |dV_chir(0)|, got 0mT=(cpu={dv_chir_0_cpu:.3e}, gpu={dv_chir_0_gpu:.3e}) vs 15mT=(cpu={dv_chir_15_cpu:.3e}, gpu={dv_chir_15_gpu:.3e})"
+            );
+            assert_scalar_close("B4 dV_chir(15mT)", dv_chir_15_gpu, dv_chir_15_cpu, 1.0e-4, 1.0e-12);
+        }
+        other => {
+            if let Some(unexpected) = other {
+                panic!("unexpected {B4_PHASE_ENV}={unexpected}");
+            }
+            let _guard = FEM_GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let root = TempDirGuard::new("tapered-cone-b4");
+            let exe = std::env::current_exe().expect("resolve test executable path");
+            let test_name = "fem_gpu_tapered_cone_vortex_b4_chirality_and_rectenna_parity";
+            for phase in ["cpu", "gpu"] {
+                let output = std::process::Command::new(&exe)
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(B4_PHASE_ENV, phase)
+                    .env(B4_ROOT_ENV, root.path())
+                    .output()
+                    .unwrap_or_else(|e| panic!("spawn {phase} child for {test_name}: {e}"));
+                if !output.stderr.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                }
+                assert!(
+                    output.status.success(),
+                    "isolated {phase} child '{test_name}' failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        }
+    }
 }

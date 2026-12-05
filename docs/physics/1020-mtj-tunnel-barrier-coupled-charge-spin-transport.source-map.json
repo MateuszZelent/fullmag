@@ -7,25 +7,25 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented_partial",
-      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1), M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, FEM vs FDM parity gates), M2.2d-1 stage-coupled ExternalCircuit DAE (exact broken-H1 tangent conductance, MtjCircuitBridge, dynamic 3D pillar Biot-Savart + AnalyticStrip Oersted superposition, mtj/electrical_final.v1.json), and M2.2d-2 tie-reduced airbox Poisson demag (fullmag_fem_backend_create_v6_with_mtj_ties_v1, PoissonRobin/PoissonDirichlet on touching_split_interface v3 meshes), matched_facet_pair physical-gap Oersted closure, and persistent FEM CPU Hysteresis/IvSweep/BiasCurrentSweep/RfFrequencySweep are implemented and verified. SolvedAntennaDrive field-line basis, FredkinKoehler on split interfaces, Tier-2 drift-diffusion, and FEM GPU (M2.2e) remain fail-closed."
+      "reason": "M2.2a standalone broken-H1 Robin steady charge oracle (fem_charge_tunnel_broken_h1_robin.v1 / fem_charge_tunnel_robin_hypre_cpu_v1), M2.2c coupled FEM CPU FP64 TimeEvolution single BrokenH1Robin barrier on split_coincident_pair meshes (TunnelBarrierRobinSession, dynamic BarrierVoltageView, Dunavant-6 / DG0-W_i interface_stt, RK45 rollback, FEM vs FDM parity gates), M2.2d-1 stage-coupled ExternalCircuit DAE (exact broken-H1 tangent conductance, MtjCircuitBridge, dynamic 3D pillar Biot-Savart + AnalyticStrip Oersted superposition, mtj/electrical_final.v1.json), and M2.2d-2 tie-reduced airbox Poisson demag (fullmag_fem_backend_create_v6_with_mtj_ties_v1, PoissonRobin/PoissonDirichlet on touching_split_interface v3 meshes), matched_facet_pair physical-gap Oersted closure, and persistent FEM CPU Hysteresis/IvSweep/BiasCurrentSweep/RfFrequencySweep are implemented and verified. SolvedAntennaDrive field-line basis, FredkinKoehler on split interfaces, Tier-2 drift-diffusion, and managed release receipts remain fail-closed/pending."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "No backends/fem/gpu/cuda/transport/ directory exists (fail-closed at spin_transport.rs:1176-1181); requires native CUDA broken-H1 PCG/BoomerAMG and interface-STT kernels in Milestone 2."
+      "status": "implemented_partial",
+      "reason": "M2.2e native CUDA FP64 realization (backends/fem/gpu/cuda/transport/{tunnel_barrier_robin_gpu.cu,interface_stt_gpu.cu,mtj_circuit_gpu_bridge.cu}) with cuDSS direct and HYPRE BoomerAMG device Krylov, nonlinear BDR and V_1/2 damped Newton, device BarrierVoltageView VCMA, Dunavant-6 / DG0-W_i InterfaceCppSTT, MtjCircuitGpuBridge, device Biot-Savart pillar + AnalyticStrip Oersted, tie-reduced split-interface airbox Poisson demag (reduce_sparse_matrix_by_tie_classes_to_device_csr), RK45 device rollback, and RTX 3080 parity against FEM CPU with zero hot-loop compute transfers and zero silent CPU fallback; FP32, SolvedAntennaDrive, FredkinKoehler split-interface, Tier-2 drift-diffusion, and managed release receipts fail closed/remain pending."
     },
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "Single-grid ohmic/Valet-Fert exists, but variable-dz multilayer FVM tunnel-barrier transport, nonlinear g(theta,V), and InterfaceCppSTT fail closed pending Milestone 1."
+      "status": "implemented_partial",
+      "reason": "M1.2 multilayer variable-dz FP64 FVM tunnel charge (fdm_multilayer_fvm_robin_v1), nonlinear BDR + V_1/2 chord conductance, dynamic-RL InterfaceCppSTT, and open-boundary pillar Oersted are implemented and verified; Tier-2 drift-diffusion, FP32, and managed release receipts remain pending."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Bounded single-grid M1 CUDA transport lacks multilayer variable-dz FVM MgO jump, nonlinear bias torkances, InterfaceCppSTT, and cuFFT open-boundary Oersted; Milestone 1 target."
+      "status": "implemented_partial",
+      "reason": "M1.2 native CUDA FP64 multilayer FVM tunnel charge, InterfaceCppSTT, circuit DAE, and cuFFT open-boundary Oersted run device-resident with zero CPU fallback; Tier-2 drift-diffusion, FP32, and managed release receipts remain pending."
     }
   ],
   "symbols": [
@@ -272,10 +272,52 @@
       "evidence_status": "contract_test"
     },
     {
+      "id": "fem-gpu-tunnel-eval",
+      "path": "backends/fem/gpu/cuda/transport/tunnel_barrier_robin_gpu.cu",
+      "symbol": "facet_robin_assemble_kernel",
+      "responsibility": "M2.2e CUDA broken-H1 Robin linear/nonlinear barrier charge and BDR conductance assembly kernel.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-gpu-interface-stt",
+      "path": "backends/fem/gpu/cuda/transport/interface_stt_gpu.hpp",
+      "symbol": "gpu_rk_add_interface_stt_torque",
+      "responsibility": "M2.2e CUDA Dunavant-6 / DG0-W_i interface STT and reaction torque assembly prior to Gilbert conversion.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "fem-gpu-tie-csr",
+      "path": "backends/fem/gpu/cuda/demag_poisson/operators.cpp",
+      "symbol": "reduce_sparse_matrix_by_tie_classes_to_device_csr",
+      "responsibility": "M2.2e device CSR tie-class reduction for split-interface airbox Poisson demagnetization.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-time-evo",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_time_evolution_linear_and_nonlinear_bdr_vcma_stt_split_demag_parity",
+      "responsibility": "M2.2e RTX 3080 FEM CPU-GPU parity gate (cudss_direct, hypre_krylov, BDR, VCMA, STT, split-interface demag).",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-m22e-cone-b4",
+      "path": "crates/fullmag-runner/tests/mtj_m2_2e_fem_gpu_parity.rs",
+      "symbol": "fem_gpu_tapered_cone_vortex_b4_chirality_and_rectenna_parity",
+      "responsibility": "M2.2e tapered cone_frustum B4 vortex chirality (C=+1/-1) and SeriesRectenna FEM CPU-GPU parity gate.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "contract-m2-2c-interface-stt",
       "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
       "symbol": "DOC-ANCHOR:mtj-1020-m2-2c-interface-stt",
       "responsibility": "M2.2c coupled FEM CPU broken-H1 Robin stage transport, VCMA view update, and Dunavant-6 / DG0-W_i interface STT specification.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-m2-2e-fem-gpu",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-m2-2e-fem-gpu",
+      "responsibility": "M2.2e native CUDA FEM GPU broken-H1 Robin transport, circuit DAE, interface STT, split demag, and process-isolation rules.",
       "evidence_status": "planned_contract"
     },
     {
@@ -327,12 +369,12 @@
     {
       "id": "eq-1020-interface-flux-llg",
       "symbols": ["test_v", "T_sl", "dSdV", "Gamma_mgo", "gamma_e", "Ms_alpha", "tau_surf", "m_vecs"],
-      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "fem-cpu-interface-stt", "contract-torkance-stt", "contract-m2-2c-interface-stt"]
+      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "fem-cpu-interface-stt", "fem-gpu-interface-stt", "test-fem-m22e-time-evo", "contract-torkance-stt", "contract-m2-2c-interface-stt", "contract-m2-2e-fem-gpu"]
     },
     {
       "id": "eq-1020-broken-h1-weak",
       "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
-      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "fem-cpu-configure-circuit-api", "fem-cpu-circuit-bridge", "fem-cpu-tie-demag", "test-fem-m22d2-demag-sweeps", "contract-m2-2c-interface-stt"]
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1", "contract-m2-2a-robin-oracle", "plan-fem-tunnel-transport", "fem-cpu-tunnel-robin-c-api", "fem-cpu-tunnel-transport-config", "runner-fem-tunnel-transport", "fem-cpu-configure-circuit-api", "fem-cpu-circuit-bridge", "fem-cpu-tie-demag", "test-fem-m22d2-demag-sweeps", "fem-gpu-tunnel-eval", "fem-gpu-tie-csr", "test-fem-m22e-time-evo", "test-fem-m22e-cone-b4", "contract-m2-2c-interface-stt", "contract-m2-2e-fem-gpu"]
     },
     {
       "id": "eq-1020-tier2-valet-fert",
@@ -342,7 +384,7 @@
     {
       "id": "eq-1020-dynamic-oersted",
       "symbols": ["H_oe", "J_c", "Omega_c", "dSdV", "V_bd", "Gamma_mgo", "dPhi"],
-      "sources": ["fem-cpu-rt0-oersted", "fem-cpu-pillar-oersted", "test-fem-m22d1-oersted", "test-fem-m22d2-demag-sweeps", "contract-pillar-oersted"]
+      "sources": ["fem-cpu-rt0-oersted", "fem-cpu-pillar-oersted", "test-fem-m22d1-oersted", "test-fem-m22d2-demag-sweeps", "test-fem-m22e-cone-b4", "contract-pillar-oersted"]
     }
   ],
   "public_api": {
@@ -354,7 +396,7 @@
         "si_unit": "\\Omega\\cdot\\mathrm{m}^2",
         "validation": "Strictly positive float; mutually exclusive with explicit `g_p`",
         "meaning": "Parallel-state zero-bias resistance-area product $(RA)_{\\mathrm{P},0} = g_{\\mathrm{P},0}^{-1}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].ra_p"
       },
       {
@@ -364,7 +406,7 @@
         "si_unit": "1",
         "validation": "Finite float $\\ge 0$; mutually exclusive with explicit `g_ap`",
         "meaning": "Zero-bias tunneling magnetoresistance ratio $(g_{\\mathrm{P},0}-g_{\\mathrm{AP},0})/g_{\\mathrm{AP},0}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].tmr_0"
       },
       {
@@ -374,7 +416,7 @@
         "si_unit": "\\mathrm{S\\,m^{-2}}",
         "validation": "Strictly positive float (or derived from `1/ra_p`); `ValueError` if $\\le 0$",
         "meaning": "Parallel-state zero-bias areal chord conductance $g_{\\mathrm{P},0}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].g_p"
       },
       {
@@ -384,7 +426,7 @@
         "si_unit": "\\mathrm{S\\,m^{-2}}",
         "validation": "Strictly positive float $\\le g_{\\mathrm{P},0}$ (or derived from `g_p/(1+tmr_0)`)",
         "meaning": "Antiparallel-state zero-bias areal chord conductance $g_{\\mathrm{AP},0}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].g_ap"
       },
       {
@@ -394,7 +436,7 @@
         "si_unit": "\\mathrm{V}",
         "validation": "Strictly positive float or `None`; `ValueError` if $\\le 0$",
         "meaning": "Half-TMR bias roll-off voltage $V_{1/2}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].v_half"
       },
       {
@@ -404,7 +446,7 @@
         "si_unit": "\\mathrm{V^{-1}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Linear chord-conductance bias coefficient $c_{\\mathrm{P},1}$ in P state",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].bdr_c1_p"
       },
       {
@@ -414,7 +456,7 @@
         "si_unit": "\\mathrm{V^{-2}}",
         "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
         "meaning": "Quadratic chord-conductance bias coefficient $c_{\\mathrm{P},2}$ in P state",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].bdr_c2_p"
       },
       {
@@ -424,7 +466,7 @@
         "si_unit": "\\mathrm{V^{-1}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Linear chord-conductance bias coefficient $c_{\\mathrm{AP},1}$ in AP state",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].bdr_c1_ap"
       },
       {
@@ -434,7 +476,7 @@
         "si_unit": "\\mathrm{V^{-2}}",
         "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
         "meaning": "Quadratic chord-conductance bias coefficient $c_{\\mathrm{AP},2}$ in AP state",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].bdr_c2_ap"
       },
       {
@@ -444,7 +486,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-1}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Linear damping-like interfacial torkance $a_1$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].torkance_dl_a1"
       },
       {
@@ -454,7 +496,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-2}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Quadratic bias-asymmetry damping-like torque coefficient $a_2$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].torkance_dl_a2"
       },
       {
@@ -464,7 +506,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Zero-bias field-like / MgO interlayer exchange coefficient $b_0 = -J_{\\mathrm{IEC}}^{\\mathrm{MgO}}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].torkance_fl_b0"
       },
       {
@@ -474,7 +516,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-1}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Linear field-like interfacial torkance $b_1$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].torkance_fl_b1"
       },
       {
@@ -484,7 +526,7 @@
         "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-2}}",
         "validation": "Finite float; `ValueError` if NaN/Inf",
         "meaning": "Quadratic field-like interfacial torque coefficient $b_2$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].torkance_fl_b2"
       },
       {
@@ -494,7 +536,7 @@
         "si_unit": "\\mathrm{V}",
         "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
         "meaning": "Dielectric breakdown voltage limit $V_{\\mathrm{BD}}$ for barrier monitoring",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].v_breakdown"
       },
       {
@@ -504,7 +546,7 @@
         "si_unit": "1",
         "validation": "Enum in `{\"per_rk_stage\", \"unit_bias_linear_scaling\", \"magnetization_threshold\"}`; `ValueError` otherwise",
         "meaning": "Quasi-static transport refresh cadence inside RK time integration",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].refresh_mode"
       },
       {
@@ -514,7 +556,7 @@
         "si_unit": "1",
         "validation": "Enum in `{\"broken_h1_robin\", \"volumetric_effective_sigma\"}`; `ValueError` otherwise",
         "meaning": "Selects canonical broken-$H^1$ Robin jump (Formulation 2A) or comparative volumetric $\\sigma_{\\mathrm{MgO}}$ (Formulation 2B)",
-        "backend_support": "Planned M1 (FVM face jump), M2 (`broken_h1_robin`), M3 (`volumetric_effective_sigma`)",
+        "backend_support": "implemented_partial M1 (FVM face jump), M2 (`broken_h1_robin` FEM CPU/GPU FP64); Planned M3 (`volumetric_effective_sigma`)",
         "problem_ir": "transport.tunnel_barriers[].barrier_formulation"
       },
       {
@@ -524,7 +566,7 @@
         "si_unit": "1",
         "validation": "Boolean; `TypeError` if non-bool",
         "meaning": "Enables angular-momentum-conserving reaction torque $\\boldsymbol{\\tau}_{\\mathrm{surf}}^{\\mathrm{RL}}$ on RL",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "transport.tunnel_barriers[].reaction_on_reference"
       },
       {
@@ -534,7 +576,7 @@
         "si_unit": "1",
         "validation": "Must equal `\"slonczewski_interface_flux.v1\"`; mutually exclusive with thin-layer homogenized STT on the same interface",
         "meaning": "Binds interfacial spin-transfer torque flux directly to $\\Gamma_{\\mathrm{MgO}}$",
-        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`semantic_only` today)",
+        "backend_support": "implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64)",
         "problem_ir": "spin_torques[].realization"
       }
     ]
