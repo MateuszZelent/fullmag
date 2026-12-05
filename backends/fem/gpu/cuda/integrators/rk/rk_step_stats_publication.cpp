@@ -11,6 +11,7 @@
 #include "context.hpp"
 #include "cpu/mfem/runtime/stage_completion.hpp"
 #include "cpu/mfem/runtime/step_metrics.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstddef>
@@ -27,11 +28,10 @@ uint64_t saturating_add(uint64_t lhs, uint64_t rhs)
         : lhs + rhs;
 }
 
-} // namespace
-
-void gpu_rk_publish_final_step_stats(
+void publish_final_step_stats_impl(
     Context &ctx,
     const std::array<double, kGpuFinalScalarSlots> &scalars,
+    double mtj_variational_energy_j,
     fullmag_fem_step_stats &stats)
 {
     auto scalar = [&](GpuFinalScalarSlot slot) {
@@ -80,9 +80,11 @@ void gpu_rk_publish_final_step_stats(
     stats.anisotropy_energy_joules = anisotropy_energy + cubic_anisotropy_energy;
     stats.dmi_energy_joules = dmi_energy + bulk_dmi_energy;
     stats.magnetoelastic_energy_joules = magnetoelastic_energy;
+    const double mtj_energy =
+        gpu_mtj_any_variational_active(ctx) ? mtj_variational_energy_j : 0.0;
     stats.total_energy_joules =
         exchange_energy + demag_energy + external_energy + drive_energy + anisotropy_energy + cubic_anisotropy_energy +
-        dmi_energy + bulk_dmi_energy + magnetoelastic_energy;
+        dmi_energy + bulk_dmi_energy + magnetoelastic_energy + mtj_energy;
     if (gpu_mechanics_is_active(ctx)) {
         stats.total_energy_joules +=
             ctx.gpu_mechanics->last_e_el_j + ctx.gpu_mechanics->last_e_kin_el_j;
@@ -147,6 +149,25 @@ void gpu_rk_publish_final_step_stats(
     stats.effective_omp_threads = ctx.cpu_threads.effective_omp_threads;
     stats.cpu_thread_cap_reason = ctx.cpu_threads.cap_reason;
     context_update_stage_completion_from_stats(ctx, stats);
+}
+
+} // namespace
+
+void gpu_rk_publish_final_step_stats(
+    Context &ctx,
+    const std::array<double, kGpuFinalScalarSlots> &scalars,
+    fullmag_fem_step_stats &stats)
+{
+    publish_final_step_stats_impl(ctx, scalars, 0.0, stats);
+}
+
+void gpu_rk_publish_final_step_stats_with_mtj(
+    Context &ctx,
+    const std::array<double, kGpuFinalScalarSlots> &scalars,
+    double mtj_variational_energy_j,
+    fullmag_fem_step_stats &stats)
+{
+    publish_final_step_stats_impl(ctx, scalars, mtj_variational_energy_j, stats);
 }
 
 } // namespace fullmag::fem

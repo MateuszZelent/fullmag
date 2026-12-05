@@ -3066,13 +3066,15 @@ fn accepted_relax_handoff_from_completed_stage_with_exact_artifacts(
         return Ok(None);
     }
     let accepted_path = artifact_dir.join(
-        fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+        fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         ),
     );
     let (certified_relative_path, recomputed_relative_path) =
-        fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         );
     let certified_path = artifact_dir.join(certified_relative_path);
     let recomputed_path = artifact_dir.join(recomputed_relative_path);
@@ -12832,16 +12834,18 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let next_continuation_completion = stage_result.completion.clone();
         let native_equilibrium_artifact_paths = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(
-                fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+                fullmag_runner::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                     &plan.material,
+                    plan.mtj_interfaces.as_ref(),
                 ),
             ),
             _ => None,
         };
         let native_accepted_equilibrium_artifact_path = match &execution_plan.backend_plan {
             BackendPlanIR::Fem(plan) => Some(
-                fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+                fullmag_runner::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                     &plan.material,
+                    plan.mtj_interfaces.as_ref(),
                 ),
             ),
             _ => None,
@@ -19682,6 +19686,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         })
     }
 
@@ -19828,6 +19833,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         })
     }
 
@@ -20059,6 +20065,7 @@ mod tests {
             max_h_demag_difference_a_per_m: 0.0,
             max_h_ext_difference_a_per_m: 0.0,
             max_h_anisotropy_difference_a_per_m: None,
+            max_h_mtj_difference_a_per_m: None,
             max_h_eff_difference_a_per_m: 0.0,
             max_phi_difference_a: 0.0,
             field_absolute_tolerance_a_per_m: 1.0e-6,
@@ -20987,6 +20994,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
             include_mechanics: false,
             mechanical_plan: None,
             equilibrium_mechanics: None,

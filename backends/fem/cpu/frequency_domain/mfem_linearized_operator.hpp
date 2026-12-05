@@ -7,11 +7,14 @@
 #include "cpu/frequency_domain/mfem_zeeman_operator.hpp"
 #include "frequency_domain/anisotropy_operator.hpp"
 #include "frequency_domain/operator_terms.hpp"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include <cstdint>
 #include <string>
 
 namespace fullmag::fem::frequency_domain {
+
+class CanonicalDigestBuilder;
 
 struct MfemLinearizedOperatorWorkspace {
     TangentOperatorLocalBlock *zeeman_blocks = nullptr;
@@ -81,7 +84,26 @@ struct MfemLinearizedPencilDependency {
     const std::uint64_t *static_periodic_node_pairs = nullptr;
     std::uint64_t static_periodic_node_pair_count = 0;
     bool periodic_airbox = false;
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
+    std::uint32_t mtj_term_presence_mask = 0;
 };
+
+FrequencyDomainStatus validate_modal_mtj_extension_v1(
+    const FullmagFemModalMtjExtensionV1 &extension,
+    std::uint32_t term_presence_mask,
+    std::uint64_t node_count,
+    std::uint64_t element_count,
+    char error_message[256]) noexcept;
+
+void add_modal_mtj_extension_to_digest(
+    CanonicalDigestBuilder &digest,
+    const FullmagFemModalMtjExtensionV1 *extension,
+    std::uint32_t term_presence_mask);
+
+bool modal_mtj_extension_is_non_hermitian(
+    const FullmagFemModalMtjExtensionV1 *extension,
+    std::uint32_t term_presence_mask,
+    bool include_gilbert_damping) noexcept;
 
 std::string mfem_linearized_pencil_dependency_digest(
     const MfemLinearizedPencilDependency &dependency);

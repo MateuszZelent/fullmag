@@ -117,6 +117,7 @@ struct PoissonAirboxEigenBlockProblem {
     // Internal window children retain the already reconstructed physical pool.
     // Public nearest solves keep their requested-mode publication cap.
     bool retain_window_discovery_pool = false;
+    bool require_cudss_general = false;
 
     // Runtime control callbacks are appended to preserve the algebraic block
     // layout.  Production CPU/GPU lanes poll cancellation from PETSc KSP
@@ -474,7 +475,8 @@ struct PoissonAirboxModalEigenResult {
     double frequency_hz = 0.0;
     double eigen_residual_relative = 0.0;
     double full_residual_reconstruction_relative_error = 0.0;
-    double slepc_reported_backward_error = 0.0;
+    double slepc_reported_backward_error = std::numeric_limits<double>::quiet_NaN();
+    double slepc_reported_relative_error = std::numeric_limits<double>::quiet_NaN();
     double reconstructed_full_descriptor_backward_error = 0.0;
     double reconstruction_vs_slepc_ratio = 0.0;
     double magnetic_block_backward_error = 0.0;
@@ -604,6 +606,8 @@ struct PoissonAirboxModalEigenResult {
     bool positive_frequency_branch_found = false;
     bool full_residual_certified = false;
     bool reference_frequency_certified = false;
+    std::uint32_t cudss_matrix_type_code = 0;
+    std::uint32_t cudss_matrix_view_code = 0;
 
     struct AcceptedMode {
         std::uint32_t eigenpair_index = 0;
@@ -613,7 +617,8 @@ struct PoissonAirboxModalEigenResult {
         // The backend-reported SLEPc error is diagnostic only.  The public
         // relative_residual below is always the reconstructed full descriptor
         // residual certified against the original coupled blocks.
-        double slepc_reported_backward_error = 0.0;
+        double slepc_reported_backward_error = std::numeric_limits<double>::quiet_NaN();
+        double slepc_reported_relative_error = std::numeric_limits<double>::quiet_NaN();
         double frequency_hz = 0.0;
         double relative_residual = 0.0;
         double full_residual_reconstruction_relative_error = 0.0;
@@ -636,7 +641,8 @@ struct PoissonAirboxModalEigenResult {
 };
 
 struct PoissonAirboxModalResidualMetrics {
-    double slepc_reported_backward_error = 0.0;
+    double slepc_reported_backward_error = std::numeric_limits<double>::quiet_NaN();
+    double slepc_reported_relative_error = std::numeric_limits<double>::quiet_NaN();
     double reconstructed_full_descriptor_backward_error = 0.0;
     double reconstruction_vs_slepc_ratio = 0.0;
     double magnetic_block_backward_error = 0.0;

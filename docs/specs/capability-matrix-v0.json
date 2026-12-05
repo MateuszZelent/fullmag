@@ -1077,6 +1077,72 @@
       "validation_state": "unvalidated",
       "validated_workloads": [],
       "notes": "Slice M1.2 online CPU and CUDA reductions, persistent sweep sessions, Zarr/CSV/JSON artifacts, and INL B2/B3/B4/B6 CPU-GPU parity contracts are implemented. Requested intent (including auto) remains distinct from resolved execution and provenance. No source-bound managed release qualification receipt exists yet, so fdm_gpu_production remains implemented with validation_state=unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.multilayer_interfaces_and_eigenmodes.fem_m2.v1",
+      "capability_id": "mtj.multilayer_interfaces_and_eigenmodes.fem_m2",
+      "formula_version": "mtj_interfaces_and_eigenmodes_fem.fullmag.v1",
+      "operator_versions": [
+        "mixed_certificate_v3",
+        "fem_full2x2_llg_eigen_v1"
+      ],
+      "label": "FEM swept-prism MTJ interfaces (J1/J2, EB, iPMA/VCMA) and Full2x2/cuDSS eigenmodes",
+      "lanes": {
+        "fdm_cpu_reference": "unsupported",
+        "fdm_gpu_production": "unsupported",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Conforming swept-prism (mixed_certificate_v3, cylinder and tapered Cone frusta) FEM FP64 InterlayerExchangeCoupling (J1, J2), static unidirectional ExchangeBiasInterface (EB-1), InterfacialAnisotropy (iPMA plus live VCMA), and linearized Full2x2 eigenmodes (CPU and CUDA cuDSS Hermitian/general); Relaxation rejects BrokenH1Robin and non-conservative STT; FP32 and Voronoi spatial fields fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 2 FEM CPU and CUDA RTX 3080 SAF B1 (0 warm H2D/D2H transfers) and B3 cylinder/cone Full2x2 and cuDSS eigenmode contract suites pass in development builds with requested intent kept distinct from resolved execution and zero silent GPU-to-CPU fallback. No source-bound managed release qualification receipt exists yet, so fem_cpu_public and fem_gpu_public remain implemented with validation_state=unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.broken_h1_transport_circuit_demag.fem_m2.v1",
+      "capability_id": "mtj.broken_h1_transport_circuit_demag.fem_m2",
+      "formula_version": "mtj_broken_h1_transport_circuit_fem.fullmag.v1",
+      "operator_versions": [
+        "fem_charge_tunnel_broken_h1_robin.v1",
+        "mtj_circuit_trapezoidal_dae_v1",
+        "fem_demag_tie_reduced_airbox_v1"
+      ],
+      "label": "FEM broken-H1 Robin tunnel transport, InterfaceCppSTT, ExternalCircuit DAE, dynamic Oersted, and split-interface demag",
+      "lanes": {
+        "fdm_cpu_reference": "unsupported",
+        "fdm_gpu_production": "unsupported",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Swept-prism FEM FP64 broken-H1 Robin tunnel transport (Formulation 2A, linear and nonlinear BDR), InterfaceCppSTT (FL plus optional RL reaction), stage-coupled ExternalCircuit DAE (four_terminal, two_terminal_with_field_line, series_rectenna, finite/ideal bias-tee), dynamic pillar plus AnalyticStrip Oersted superposition (with matched_facet_pair gap closure), and split-interface airbox demag; SolvedAntennaDrive (0950), VolumetricEffectiveSigma (Formulation 2B), Relaxation with active STT/circuit/BrokenH1Robin, and FP32 fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 2.2d/2.2e FEM CPU and CUDA RTX 3080 MtjCircuitGpuBridge, broken-H1 Robin transport, split-interface demag, and tapered-cone B4 chirality/rectenna parity suites pass in development builds with zero silent GPU-to-CPU fallback. No source-bound managed release qualification receipt exists yet, so validation_state remains unvalidated and validated_workloads=[]."
+    },
+    {
+      "id": "mtj.observables_and_sweeps.fem_m2.v1",
+      "capability_id": "mtj.observables_and_sweeps.fem_m2",
+      "formula_version": "mtj_observables_sweeps_fem.fullmag.v1",
+      "label": "FEM MTJ electrical/spin-diode/vortex observables, electrical R(H) hysteresis, and Iv/Bias/RF sweeps",
+      "lanes": {
+        "fdm_cpu_reference": "unsupported",
+        "fdm_gpu_production": "unsupported",
+        "fem_cpu_public": "implemented",
+        "fem_gpu_public": "implemented"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Swept-prism FEM FP64 PersistentFemMtjSession driving electrical R(H) hysteresis (hysteresis.zarr, implicit 4T probe and DC-biased LlgOverdamped settle, per_layer_m_avg), IvSweep (with breakdown guardrail), BiasCurrentSweep, RfFrequencySweep (lock-in and Zarr node snapshots), and volume-weighted polarity-agnostic compute_fem_vortex_core; core_local_energy_j returns 0.0 placeholder pending Milestone 3 moving-aperture E_core.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Milestone 2.2d-2/2.2e FEM CPU and CUDA RTX 3080 PersistentFemMtjSession sweep, hysteresis, breakdown abort, and lock-in parity tests pass against FDM M1.2 CPU and FEM CPU in development builds. No source-bound managed release qualification receipt exists yet, so fem_cpu_public and fem_gpu_public remain implemented with validation_state=unvalidated and validated_workloads=[]."
     }
   ]
 }

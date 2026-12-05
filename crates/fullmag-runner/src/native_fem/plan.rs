@@ -1,9 +1,9 @@
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(super) fn preserve_mixed_body_markers_for_runtime(plan: &fullmag_ir::FemPlanIR) -> bool {
-    plan.mesh_build_report
-        .as_ref()
-        .and_then(|report| report.mixed_layer_topology_certificate_v2.as_ref())
-        .is_some()
+    plan.mesh_build_report.as_ref().is_some_and(|report| {
+        report.mixed_layer_topology_certificate_v2.is_some()
+            || report.mixed_layer_topology_certificate_v3.is_some()
+    })
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]

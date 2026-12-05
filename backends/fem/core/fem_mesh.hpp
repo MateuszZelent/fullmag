@@ -42,6 +42,13 @@ struct FemMeshRuntimeState {
     uint32_t periodic_reduced_node_count = 0;
     // Stable content revision for the local-node periodic reduction map.
     uint64_t periodic_map_revision = 0;
+    // Scalar-potential-only continuity ties across split coincident MTJ interfaces.
+    // Must stay disjoint from periodic_* so magnetization m and recovery remain independent.
+    std::vector<uint32_t> scalar_potential_tie_pairs;
+    std::vector<uint32_t> scalar_potential_tie_reduced_node;
+    std::vector<uint32_t> scalar_potential_tie_representative_nodes;
+    uint32_t scalar_potential_tie_reduced_node_count = 0;
+    uint64_t scalar_potential_tie_revision = 0;
     std::unordered_set<uint32_t> periodic_boundary_marker_set;
     std::unordered_set<uint32_t> non_magnetic_solid_markers;
     std::vector<uint8_t> magnetic_element_mask;
@@ -110,7 +117,8 @@ bool validate_mixed_body_certificate_v2(
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
     std::string &error,
     const std::unordered_set<uint32_t> *non_magnetic_solid_markers = nullptr,
-    bool rotated_dmi = false);
+    bool rotated_dmi = false,
+    bool has_scalar_potential_ties = false);
 
 /*
  * Initialize magnetic element and node masks from imported FEM mesh markers.
@@ -134,6 +142,8 @@ bool validate_magnetic_mesh_has_active_region(const Context &ctx, std::string &e
 bool validate_periodic_plan_compatibility(Context &ctx, std::string &error);
 
 bool build_static_periodic_reduction(Context &ctx, std::string &error);
+
+bool build_static_scalar_potential_tie_reduction(Context &ctx, std::string &error);
 
 bool validate_periodic_scalar_field_classes(
     const Context &ctx,

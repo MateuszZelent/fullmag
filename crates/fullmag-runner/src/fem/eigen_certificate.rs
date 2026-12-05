@@ -884,12 +884,14 @@ pub(super) fn modal_participation_mesh_context(
 fn modal_v6_part_registry(
     mesh: &fullmag_ir::MeshIR,
     mesh_parts: &[fullmag_ir::FemMeshPartIR],
+    allow_open_identity: bool,
 ) -> Result<ModalV6PartRegistry, RunError> {
     use fullmag_ir::{FemMeshPartRole, FemMeshPartSelector};
 
-    let cells = mesh
-        .require_tet4_elements()
-        .map_err(|_| modal_v6_error("mesh_part_tet4_topology_invalid"))?;
+    let cell_count = mesh.cells.types.len();
+    if cell_count == 0 || mesh.element_markers.len() != cell_count {
+        return Err(modal_v6_error("mesh_part_cell_topology_invalid"));
+    }
     if mesh_parts.is_empty() {
         return Err(modal_v6_error("mesh_part_registry_missing"));
     }
@@ -912,18 +914,29 @@ fn modal_v6_part_registry(
         return Err(modal_v6_error("mesh_part_role_registry_invalid"));
     }
     let air_part = air_parts[0];
-    let magnetic_object_id = magnetic_parts[0]
-        .object_id
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| modal_v6_error("magnetic_part_owner_missing"))?;
-    if magnetic_parts.iter().any(|part| {
-        part.object_id.as_deref() != Some(magnetic_object_id)
-            || part
-                .geometry_id
-                .as_deref()
-                .is_some_and(|value| value.is_empty())
-    }) {
+    let mut magnetic_object_ids = BTreeSet::new();
+    for part in &magnetic_parts {
+        let object_id = part
+            .object_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                if allow_open_identity {
+                    modal_v6_error("magnetic_part_owner_missing")
+                } else {
+                    modal_v6_error("multiple_magnetic_objects_unsupported")
+                }
+            })?;
+        if part
+            .geometry_id
+            .as_deref()
+            .is_some_and(|value| value.is_empty())
+        {
+            return Err(modal_v6_error("multiple_magnetic_objects_unsupported"));
+        }
+        magnetic_object_ids.insert(object_id);
+    }
+    if !allow_open_identity && magnetic_object_ids.len() != 1 {
         return Err(modal_v6_error("multiple_magnetic_objects_unsupported"));
     }
     if air_part.id != "part:__air__"
@@ -939,7 +952,7 @@ fn modal_v6_part_registry(
                 let start = *start as usize;
                 let end = start
                     .checked_add(*count as usize)
-                    .filter(|end| *end <= cells.len())
+                    .filter(|end| *end <= cell_count)
                     .ok_or_else(|| modal_v6_error("mesh_part_element_selector_out_of_bounds"))?;
                 (start..end).collect::<BTreeSet<_>>()
             }
@@ -1094,11 +1107,14 @@ fn modal_v6_part_registry(
             (owned_node_cursor..owned_node_cursor + owned_node_count).collect::<BTreeSet<_>>();
         owned_node_cursor += owned_node_count;
         let selected_nodes = resolve_nodes(part)?;
-        let expected_nodes = selected_elements
-            .iter()
-            .flat_map(|element| cells[*element].iter().copied())
-            .map(|node| node as usize)
-            .collect::<BTreeSet<_>>();
+        let mut expected_nodes = BTreeSet::new();
+        for element in &selected_elements {
+            let cell_nodes = mesh
+                .cells
+                .item_nodes(*element)
+                .ok_or_else(|| modal_v6_error("mesh_part_cell_nodes_invalid"))?;
+            expected_nodes.extend(cell_nodes.iter().map(|node| *node as usize));
+        }
         if selected_nodes != expected_nodes || !owned_nodes.is_subset(&selected_nodes) {
             return Err(modal_v6_error("mesh_part_node_selector_topology_mismatch"));
         }
@@ -1119,7 +1135,11 @@ fn modal_v6_part_registry(
     }
     let mut magnetic_mask = vec![false; mesh.nodes.len()];
     for element in &selected_magnetic_elements {
-        for node in &cells[*element] {
+        let cell_nodes = mesh
+            .cells
+            .item_nodes(*element)
+            .ok_or_else(|| modal_v6_error("mesh_part_cell_nodes_invalid"))?;
+        for node in cell_nodes {
             let is_magnetic = magnetic_mask
                 .get_mut(*node as usize)
                 .ok_or_else(|| modal_v6_error("marker_node_invalid"))?;
@@ -1144,16 +1164,24 @@ fn modal_v6_part_registry(
         return Err(modal_v6_error("mesh_part_node_selector_ownership_mismatch"));
     }
     let selected_air_nodes = resolve_nodes(air_part)?;
-    let expected_air_nodes = selected_air_elements
-        .iter()
-        .flat_map(|element| cells[*element].iter().copied())
-        .map(|node| node as usize)
-        .collect::<BTreeSet<_>>();
+    let mut expected_air_nodes = BTreeSet::new();
+    for element in &selected_air_elements {
+        let cell_nodes = mesh
+            .cells
+            .item_nodes(*element)
+            .ok_or_else(|| modal_v6_error("mesh_part_cell_nodes_invalid"))?;
+        expected_air_nodes.extend(cell_nodes.iter().map(|node| *node as usize));
+    }
     if selected_air_nodes != expected_air_nodes {
         return Err(modal_v6_error("mesh_part_node_selector_topology_mismatch"));
     }
     validate_boundary_selector(air_part)?;
 
+    let magnetic_object_id = magnetic_object_ids
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("+");
     let mut magnetic_identity = format!(
         "magnetic:object-id={}:{};part-count={}",
         magnetic_object_id.len(),
@@ -1182,7 +1210,7 @@ pub(super) fn modal_v6_part_identities(
     mesh_parts: &[fullmag_ir::FemMeshPartIR],
     magnetic_node_count: usize,
 ) -> Result<(String, String), RunError> {
-    let registry = modal_v6_part_registry(mesh, mesh_parts)?;
+    let registry = modal_v6_part_registry(mesh, mesh_parts, false)?;
     if registry.magnetic_node_count != magnetic_node_count {
         return Err(modal_v6_error("magnetic_node_count_registry_mismatch"));
     }
@@ -1234,13 +1262,10 @@ pub(super) fn build_owned_modal_certificate_v6_binding(
     {
         return Err(modal_v6_error("accepted_certificate_missing_or_stale"));
     }
-    let cells = mesh
-        .require_tet4_elements()
-        .map_err(|_| modal_v6_error("tet4_marker_map_invalid"))?;
-    if mesh.element_markers.len() != cells.len() {
+    if mesh.cells.types.is_empty() || mesh.element_markers.len() != mesh.cells.types.len() {
         return Err(modal_v6_error("marker_map_invalid"));
     }
-    let part_registry = modal_v6_part_registry(mesh, mesh_parts)?;
+    let part_registry = modal_v6_part_registry(mesh, mesh_parts, allow_open_identity)?;
     let node_count = mesh.nodes.len();
     let magnetic_node_count = part_registry.magnetic_node_count;
     let magnetic_mask = part_registry.magnetic_mask;

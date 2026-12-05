@@ -14,8 +14,10 @@
 #include "context.hpp"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_oersted_field.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -125,7 +127,13 @@ bool gpu_rk_accumulate_effective_field(
         gpu.fields.h_eff.z,
         n,
         stream);
-    return cuda_launch_ok(base_label, reason);
+    if (!cuda_launch_ok(base_label, reason)) {
+        return false;
+    }
+    if (!gpu_mtj_accumulate_effective_field_inplace(ctx, stream, n, reason)) {
+        return false;
+    }
+    return gpu_tunnel_transport_accumulate_oersted_heff(ctx, stream, n, reason);
 }
 
 } // namespace fullmag::fem

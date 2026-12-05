@@ -14,6 +14,7 @@
 #include "gpu/cuda/demag_poisson/mixed_operator_assembly.hpp"
 
 #include "context.hpp"
+#include "core/fem_material_runtime.hpp"
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
 
@@ -43,6 +44,17 @@ bool assemble_mixed_demag_operators_with_row_maps(
     mfem::FiniteElementSpace *potential_fes = input.potential_fes;
     mfem::FiniteElementSpace *state_fes = input.state_fes;
     const bool periodic_node_class_reduction = input.periodic_node_class_reduction;
+    const bool tie_node_class_reduction = input.tie_node_class_reduction;
+    const bool dg0_lumped = input.dg0_lumped;
+    const auto scalar_class_dof = [&](uint32_t dof) -> uint32_t {
+        if (periodic_node_class_reduction) {
+            return periodic_scalar_column(ctx, dof);
+        }
+        if (tie_node_class_reduction) {
+            return tie_scalar_column(ctx, dof);
+        }
+        return dof;
+    };
     const int expected_potential_order = input.expected_potential_order;
     const uint64_t state_rows = input.state_rows;
     const uint64_t potential_rows = input.potential_rows;
@@ -90,8 +102,8 @@ bool assemble_mixed_demag_operators_with_row_maps(
         const mfem::FiniteElement *potential_fe = potential_fes->GetFE(elem);
         const mfem::FiniteElement *state_fe = state_fes->GetFE(elem);
         if (potential_fe == nullptr || potential_fe->GetOrder() != expected_potential_order) {
-            error = periodic_node_class_reduction
-                ? "strict FEM GPU periodic demag found a non-P1 element in the potential FE space"
+            error = (periodic_node_class_reduction || tie_node_class_reduction)
+                ? "strict FEM GPU node-class-reduced demag found a non-P1 element in the potential FE space"
                 : "strict FEM GPU nonperiodic demag found an element whose order differs from the resolved potential order";
             return false;
         }
@@ -165,7 +177,12 @@ bool assemble_mixed_demag_operators_with_row_maps(
             potential_fe->CalcPhysDShape(*T, potential_dshape);
 
             double ms = ctx.material_fields.material.saturation_magnetisation;
-            if (!ctx.material_fields.Ms_field.empty()) {
+            if (dg0_lumped) {
+                ms = magnetic_element
+                    ? ctx.material_fields.runtime->realization().ms_a_per_m(
+                          static_cast<size_t>(elem))
+                    : 0.0;
+            } else if (!ctx.material_fields.Ms_field.empty()) {
                 ms = 0.0;
                 for (int k = 0; k < state_ndof; ++k) {
                     ms += state_shape(k) * scalar_ms_value(
@@ -184,9 +201,12 @@ bool assemble_mixed_demag_operators_with_row_maps(
                 }
                 if (magnetic_element) {
                     magnetic_state_node[static_cast<size_t>(node_i)] = true;
+                    const double phys_projection_weight = dg0_lumped
+                        ? projection_weight * ms
+                        : projection_weight;
                     if (!add_finite(
                             recovery_weight[static_cast<size_t>(node_i)],
-                            projection_weight,
+                            phys_projection_weight,
                             "magnetic recovery weight")) {
                         return false;
                     }
@@ -196,9 +216,7 @@ bool assemble_mixed_demag_operators_with_row_maps(
             if (magnetic_element) {
                 for (int i = 0; i < potential_ndof; ++i) {
                     const uint32_t potential_dof = potential_true_dofs[static_cast<size_t>(i)];
-                    const uint32_t row = periodic_node_class_reduction
-                        ? periodic_scalar_column(ctx, potential_dof)
-                        : potential_dof;
+                    const uint32_t row = scalar_class_dof(potential_dof);
                     for (int k = 0; k < state_ndof; ++k) {
                         Triple &entry = rhs_entries[static_cast<size_t>(row)]
                             [state_nodes[static_cast<size_t>(k)]];
@@ -225,9 +243,8 @@ bool assemble_mixed_demag_operators_with_row_maps(
                 const uint32_t row = state_nodes[static_cast<size_t>(i)];
                 const double projection_weight = state_shape(i) * w;
                 for (int k = 0; k < potential_ndof; ++k) {
-                    const uint32_t scalar_col = periodic_node_class_reduction
-                        ? periodic_scalar_column(ctx, potential_true_dofs[static_cast<size_t>(k)])
-                        : potential_true_dofs[static_cast<size_t>(k)];
+                    const uint32_t scalar_col =
+                        scalar_class_dof(potential_true_dofs[static_cast<size_t>(k)]);
                     const double signed_weight = projection_weight *
                         potential_signs[static_cast<size_t>(k)];
                     if (!add_finite(
@@ -245,17 +262,20 @@ bool assemble_mixed_demag_operators_with_row_maps(
                         return false;
                     }
                     if (magnetic_element) {
+                        const double phys_weight = dg0_lumped
+                            ? -signed_weight * ms
+                            : -signed_weight;
                         if (!add_finite(
                                 rec_x[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 0),
+                                phys_weight * potential_dshape(k, 0),
                                 "magnetic recovery x value") ||
                             !add_finite(
                                 rec_y[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 1),
+                                phys_weight * potential_dshape(k, 1),
                                 "magnetic recovery y value") ||
                             !add_finite(
                                 rec_z[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 2),
+                                phys_weight * potential_dshape(k, 2),
                                 "magnetic recovery z value")) {
                             return false;
                         }

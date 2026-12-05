@@ -214,6 +214,15 @@ pub struct InterfacialAnisotropyIR {
 
 impl InterfacialAnisotropyIR {
     pub fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        self.validate_with_context(path, false, errors);
+    }
+
+    pub fn validate_with_context(
+        &self,
+        path: &str,
+        allow_prescribed_voltage_without_barrier: bool,
+        errors: &mut Vec<String>,
+    ) {
         if self.id.trim().is_empty() {
             errors.push(format!("{path}.id must not be empty"));
         }
@@ -249,6 +258,7 @@ impl InterfacialAnisotropyIR {
             ));
         }
         if self.vcma_xi != 0.0
+            && !allow_prescribed_voltage_without_barrier
             && self
                 .tunnel_barrier_id
                 .as_deref()
@@ -612,6 +622,166 @@ pub struct ResolvedFdmInterfacialAnisotropyIR {
     pub face_areas_m2: Vec<f64>,
     pub k_s_j_per_m2: f64,
     pub normal_unit: [f64; 3],
+}
+
+/// Resolved FEM interlayer exchange coupling (`J1, J2`) on packed 1-to-1 `tri3` facet pairs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemInterlayerCouplingIR {
+    pub coupling_id: String,
+    pub marker_name: String,
+    pub minus_object_id: String,
+    pub plus_object_id: String,
+    pub minus_body_marker: u32,
+    pub plus_body_marker: u32,
+    pub unit_normal: [f64; 3],
+    pub minus_facet_nodes: Vec<[u32; 3]>,
+    pub plus_facet_nodes: Vec<[u32; 3]>,
+    pub facet_areas_m2: Vec<f64>,
+    pub j1_j_per_m2: f64,
+    pub j2_j_per_m2: f64,
+    pub interface_topology_digest: String,
+}
+
+/// Resolved FEM static unidirectional + rotatable exchange bias (`J_eb, K_rot`) on packed `tri3` facets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemExchangeBiasIR {
+    pub id: String,
+    pub marker_name: String,
+    pub target_object_id: String,
+    pub target_body_marker: u32,
+    pub facet_nodes: Vec<[u32; 3]>,
+    pub facet_areas_m2: Vec<f64>,
+    pub j_eb_j_per_m2: f64,
+    pub k_rot_j_per_m2: f64,
+    pub direction_unit: [f64; 3],
+    pub interface_topology_digest: String,
+}
+
+/// Resolved FEM interfacial PMA + VCMA (`K_s0, xi_vcma, t_barrier`) on packed `tri3` facets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemInterfacialAnisotropyIR {
+    pub id: String,
+    pub marker_name: String,
+    pub target_object_id: String,
+    pub target_body_marker: u32,
+    pub facet_nodes: Vec<[u32; 3]>,
+    pub facet_areas_m2: Vec<f64>,
+    pub k_s_j_per_m2: f64,
+    #[serde(default)]
+    pub vcma_xi_j_per_v_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_thickness_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prescribed_delta_phi_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_barrier_id: Option<String>,
+    pub normal_unit: [f64; 3],
+    pub interface_topology_digest: String,
+}
+
+/// Resolved FEM MTJ broken-$H^1$ Robin tunnel barrier descriptor (`Formulation 2A`, Milestone 2.2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemTunnelBarrierIR {
+    pub id: String,
+    pub marker_name: String,
+    pub minus_object_id: String,
+    pub plus_object_id: String,
+    pub minus_body_marker: u32,
+    pub plus_body_marker: u32,
+    pub unit_normal: [f64; 3],
+    pub minus_facet_nodes: Vec<[u32; 3]>,
+    pub plus_facet_nodes: Vec<[u32; 3]>,
+    pub facet_areas_m2: Vec<f64>,
+    pub g_p_s_per_m2: f64,
+    pub g_ap_s_per_m2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_half_v: Option<f64>,
+    #[serde(default)]
+    pub bdr_c1_p_per_v: f64,
+    #[serde(default)]
+    pub bdr_c2_p_per_v2: f64,
+    #[serde(default)]
+    pub bdr_c1_ap_per_v: f64,
+    #[serde(default)]
+    pub bdr_c2_ap_per_v2: f64,
+    #[serde(default)]
+    pub torkance_dl_a1: f64,
+    #[serde(default)]
+    pub torkance_dl_a2: f64,
+    #[serde(default)]
+    pub torkance_fl_b0: f64,
+    #[serde(default)]
+    pub torkance_fl_b1: f64,
+    #[serde(default)]
+    pub torkance_fl_b2: f64,
+    pub v_breakdown_v: f64,
+    pub breakdown_policy: TunnelBreakdownPolicyIR,
+    pub refresh_mode: TunnelRefreshModeIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_epsilon_m: Option<f64>,
+    pub barrier_formulation: TunnelBarrierFormulationIR,
+    pub reaction_on_reference: bool,
+    pub interface_topology_digest: String,
+}
+
+/// Resolved FEM MTJ steady broken-$H^1$ Robin tunnel-barrier charge transport descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemMtjTransportIR {
+    pub operator_version: String,
+    pub engine: String,
+    pub tunnel_barriers: Vec<ResolvedFemTunnelBarrierIR>,
+    pub conduction_object_ids: Vec<String>,
+    pub element_conductivity_spm: Vec<f64>,
+    pub minus_terminal_nodes: Vec<u32>,
+    pub plus_terminal_nodes: Vec<u32>,
+    pub linear_rel_tol: f64,
+    pub linear_max_iters: u32,
+    pub newton_rel_tol: f64,
+    pub newton_max_iters: u32,
+    #[serde(default)]
+    pub minus_terminal_potential_v: f64,
+    #[serde(default)]
+    pub plus_terminal_potential_v: f64,
+    #[serde(default)]
+    pub enable_interface_stt: bool,
+    #[serde(default)]
+    pub bind_vcma_voltage_view: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_circuit: Option<ResolvedFdmExternalCircuitIR>,
+    #[serde(default)]
+    pub oersted: ResolvedFdmMtjOerstedIR,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance_identifiers: Vec<String>,
+}
+
+/// Aggregated Milestone 2.1 resolved FEM MTJ interface bundle carried on `FemPlanIR` and `FemEigenPlanIR`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFemMtjInterfacesIR {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interlayer_couplings: Vec<ResolvedFemInterlayerCouplingIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<ResolvedFemExchangeBiasIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<ResolvedFemInterfacialAnisotropyIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms_element_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a_element_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_consistent_mass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_transport: Option<ResolvedFemMtjTransportIR>,
+}
+
+impl ResolvedFemMtjInterfacesIR {
+    pub fn is_empty(&self) -> bool {
+        self.interlayer_couplings.is_empty()
+            && self.exchange_bias_interfaces.is_empty()
+            && self.interfacial_anisotropies.is_empty()
+            && self.ms_element_field.is_none()
+            && self.a_element_field.is_none()
+            && self.tunnel_transport.is_none()
+    }
 }
 
 /// Default metallic conductivity [S/m] assigned when an MTJ multilayer stack

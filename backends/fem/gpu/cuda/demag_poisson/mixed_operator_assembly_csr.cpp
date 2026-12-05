@@ -18,6 +18,7 @@
 #include "gpu/cuda/demag_poisson/mixed_operator_assembly.hpp"
 
 #include "context.hpp"
+#include "core/fem_material_runtime.hpp"
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
 
@@ -295,6 +296,7 @@ bool assemble_mixed_demag_operators_with_csr(
     mfem::Mesh *mesh = input.mesh;
     mfem::FiniteElementSpace *potential_fes = input.potential_fes;
     mfem::FiniteElementSpace *state_fes = input.state_fes;
+    const bool dg0_lumped = input.dg0_lumped;
     const int expected_potential_order = input.expected_potential_order;
     const uint64_t state_rows = input.state_rows;
     const uint64_t potential_rows = input.potential_rows;
@@ -500,7 +502,12 @@ bool assemble_mixed_demag_operators_with_csr(
             potential_fe->CalcPhysDShape(*T, potential_dshape);
 
             double ms = ctx.material_fields.material.saturation_magnetisation;
-            if (!ctx.material_fields.Ms_field.empty()) {
+            if (dg0_lumped) {
+                ms = magnetic_element
+                    ? ctx.material_fields.runtime->realization().ms_a_per_m(
+                          static_cast<size_t>(elem))
+                    : 0.0;
+            } else if (!ctx.material_fields.Ms_field.empty()) {
                 ms = 0.0;
                 for (int k = 0; k < state_ndof; ++k) {
                     ms += state_shape(k) * scalar_ms_value(
@@ -519,9 +526,12 @@ bool assemble_mixed_demag_operators_with_csr(
                 }
                 if (magnetic_element) {
                     magnetic_state_node[static_cast<size_t>(node_i)] = true;
+                    const double phys_projection_weight = dg0_lumped
+                        ? projection_weight * ms
+                        : projection_weight;
                     if (!add_finite(
                             recovery_weight[static_cast<size_t>(node_i)],
-                            projection_weight,
+                            phys_projection_weight,
                             "magnetic recovery weight")) {
                         return false;
                     }
@@ -575,17 +585,20 @@ bool assemble_mixed_demag_operators_with_csr(
                     }
                     if (magnetic_element) {
                         const size_t recovery_position = recovery_positions[pair];
+                        const double phys_weight = dg0_lumped
+                            ? -signed_weight * ms
+                            : -signed_weight;
                         if (!add_finite(
                                 rec_x[recovery_position],
-                                -signed_weight * potential_dshape(k, 0),
+                                phys_weight * potential_dshape(k, 0),
                                 "magnetic recovery x value") ||
                             !add_finite(
                                 rec_y[recovery_position],
-                                -signed_weight * potential_dshape(k, 1),
+                                phys_weight * potential_dshape(k, 1),
                                 "magnetic recovery y value") ||
                             !add_finite(
                                 rec_z[recovery_position],
-                                -signed_weight * potential_dshape(k, 2),
+                                phys_weight * potential_dshape(k, 2),
                                 "magnetic recovery z value")) {
                             return false;
                         }

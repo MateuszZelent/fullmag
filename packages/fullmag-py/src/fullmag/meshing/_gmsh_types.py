@@ -44,6 +44,7 @@ FEM_TOPOLOGY_RELATIVE_DETERMINANT_EPS = 64.0 * np.finfo(np.float64).eps
 FEM_EXACT_LAYER_PLANE_ABS_TOLERANCE_M = 1.0e-15
 FEM_EXACT_LAYER_PLANE_REL_TOLERANCE = 1.0e-8
 MIXED_SHARED_GMSH_VERSION = "4.15.2"
+MIXED_ANALYTIC_GENERATOR_VERSION = "analytic_concentric_rings.v1"
 MIXED_SHARED_GEO_STRATEGY = "shared_geo_extrusion_partitioned_pyramid_tet.v2"
 MIXED_INTERFACE_MARKER = 10
 MIXED_QUALITY_METRIC = "mixed_topology_scaled_jacobian.v1"
@@ -52,6 +53,9 @@ MIXED_PYRAMID_APEX_SCALE_STEP = 0.001
 MIXED_PYRAMID_APEX_SCALE_MAX = 1.25
 PURE_PRISM_CERT_SCHEMA_VERSION = "pure_prism_topology_certificate.v1"
 PURE_PRISM_SHARED_GEO_STRATEGY = "pure_prism_extruded_shared_domain"
+MIXED_CERTIFICATE_V3_SCHEMA_VERSION = "mixed_layer_topology_certificate.v3"
+MIXED_V3_STRATEGY_SHARED_AIRBOX = "shared_swept_frustum_stack_pyramid_tet.v3"
+MIXED_V3_STRATEGY_BODY_ONLY = "swept_frustum_stack_body_only.v3"
 
 _PURE_PRISM_CERT_REQUIRED_FIELDS = frozenset(
     {
@@ -2110,7 +2114,1571 @@ class MixedLayerTopologyCertificateV2:
         )
 
 
-MixedLayerTopologyCertificateLike = MixedLayerTopologyCertificate | MixedLayerTopologyCertificateV2
+def _mixed_v3_canonical_f64(value: object, name: str = "value") -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TypeError(f"mixed v3 {name} must be a finite real number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"mixed v3 {name} must be finite")
+    return 0.0 if result == 0.0 else result
+
+
+def _mixed_v3_exact_int(value: object, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"mixed v3 {name} must be an integer")
+    integer = int(value)
+    if integer < minimum:
+        raise ValueError(f"mixed v3 {name} must be >= {minimum}")
+    return integer
+
+
+def _mixed_v3_canonical_material_values(values: Mapping[str, object]) -> dict[str, object]:
+    required = ("Ms", "Aex", "alpha", "Ku1", "anisotropy_axis")
+    if not isinstance(values, Mapping) or set(values) != set(required):
+        raise ValueError("mixed v3 material values must contain Ms, Aex, alpha, Ku1, anisotropy_axis")
+    axis_raw = values["anisotropy_axis"]
+    if not isinstance(axis_raw, (list, tuple)) or len(axis_raw) != 3:
+        raise ValueError("mixed v3 material anisotropy_axis must contain three finite floats")
+    return {
+        "Ms": _mixed_v3_canonical_f64(values["Ms"], "Ms"),
+        "Aex": _mixed_v3_canonical_f64(values["Aex"], "Aex"),
+        "alpha": _mixed_v3_canonical_f64(values["alpha"], "alpha"),
+        "Ku1": _mixed_v3_canonical_f64(values["Ku1"], "Ku1"),
+        "anisotropy_axis": [
+            _mixed_v3_canonical_f64(component, f"anisotropy_axis[{idx}]")
+            for idx, component in enumerate(axis_raw)
+        ],
+    }
+
+
+def _mixed_v3_encode_typed_value(value: object) -> bytes:
+    """Encode a JSON-compatible value identically to Rust mixed_certificate_v3::encode_typed_value."""
+    if value is None:
+        return b"n"
+    if isinstance(value, (bool, np.bool_)):
+        return b"b1" if bool(value) else b"b0"
+    if isinstance(value, (int, np.integer)):
+        return b"i" + struct.pack("<q", int(value))
+    if isinstance(value, (float, np.floating)):
+        return b"f" + struct.pack("<d", _mixed_v3_canonical_f64(float(value)))
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        return b"s" + struct.pack("<I", len(encoded)) + encoded
+    if isinstance(value, (list, tuple)):
+        return b"a" + struct.pack("<I", len(value)) + b"".join(
+            _mixed_v3_encode_typed_value(item) for item in value
+        )
+    if isinstance(value, Mapping):
+        items = sorted((str(key), item) for key, item in value.items())
+        encoded_items: list[bytes] = []
+        for key, item in items:
+            key_bytes = key.encode("utf-8")
+            encoded_items.append(
+                struct.pack("<I", len(key_bytes))
+                + key_bytes
+                + _mixed_v3_encode_typed_value(item)
+            )
+        return b"m" + struct.pack("<I", len(encoded_items)) + b"".join(encoded_items)
+    raise TypeError(f"unsupported mixed v3 typed digest value {type(value).__name__}")
+
+
+def _mixed_v3_node_order_digest(node_ids: object) -> str:
+    """Hash sorted unique node IDs matching Rust mixed_v3_node_order_digest."""
+    ordered = np.unique(np.asarray(node_ids, dtype=np.int64).reshape(-1))
+    payload = b"fullmag:fem-body-node-order:v1" + struct.pack("<I", int(ordered.size))
+    payload += b"".join(struct.pack("<Q", int(node)) for node in ordered.tolist())
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _mixed_v3_element_order_digest(element_ordinals: object) -> str:
+    """Hash element ordinals in storage order matching Rust mixed_v3_element_order_digest."""
+    ordinals = np.asarray(element_ordinals, dtype=np.int64).reshape(-1)
+    payload = b"fullmag:fem-body-element-order:v1" + struct.pack("<I", int(ordinals.size))
+    payload += b"".join(struct.pack("<Q", int(ordinal)) for ordinal in ordinals.tolist())
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _mixed_v3_scalar_tie_pairs_digest(pairs: object) -> str:
+    """Hash scalar potential tie pairs matching Rust mixed_v3_scalar_tie_pairs_digest."""
+    pair_list = [(int(a), int(b)) for a, b in pairs]  # type: ignore[union-attr]
+    payload = b"fullmag:fem-scalar-tie-pairs-v3:v1" + struct.pack("<I", len(pair_list))
+    for left, right in pair_list:
+        payload += struct.pack("<QQ", left, right)
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _mixed_v3_deterministic_inputs(
+    *,
+    strategy: str,
+    requested_algorithm_3d: int = 1,
+    transition_algorithm_3d: int = 1,
+    tetrahedral_algorithm_3d: int = 1,
+    optimizer: str | None = None,
+    optimizer_iterations: int = 0,
+    gmsh_version: str = MIXED_SHARED_GMSH_VERSION,
+) -> dict[str, object]:
+    return {
+        "algorithm_2d": 6,
+        "algorithm_3d": int(requested_algorithm_3d),
+        "requested_algorithm_3d": int(requested_algorithm_3d),
+        "transition_algorithm_3d": int(transition_algorithm_3d),
+        "tetrahedral_algorithm_3d": int(tetrahedral_algorithm_3d),
+        "optimizer": optimizer,
+        "optimizer_iterations": int(optimizer_iterations),
+        "element_order": 1,
+        "gmsh_version": str(gmsh_version),
+        "random_factor": 0.0,
+        "thread_count": 1,
+        "strategy": str(strategy),
+        "scaled_jacobian_p05_min": MIXED_SCALED_JACOBIAN_P05_MIN,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class ExactSweepEvidenceV3:
+    """Per-region exact swept-prism evidence without the legacy v2 1..3 layer cap."""
+
+    sweep_direction_requested: str
+    sweep_direction_resolved: str
+    requested_layer_count: int
+    realized_layer_count: int
+    magnetic_plane_coordinates_m: tuple[float, ...]
+    plane_tolerance_m: float
+    topology_fingerprint_version: str
+    topology_fingerprint: str
+    node_order_digest: str
+
+    def __post_init__(self) -> None:
+        if self.sweep_direction_requested not in {"auto", "x", "y", "z"}:
+            raise ValueError("mixed v3 exact sweep requested direction is invalid")
+        if self.sweep_direction_resolved not in {"x", "y", "z"}:
+            raise ValueError("mixed v3 exact sweep resolved direction is invalid")
+        if (
+            self.sweep_direction_requested != "auto"
+            and self.sweep_direction_requested != self.sweep_direction_resolved
+        ):
+            raise ValueError("mixed v3 exact sweep cannot change requested direction")
+        req = _mixed_v3_exact_int(self.requested_layer_count, "requested_layer_count", minimum=1)
+        real = _mixed_v3_exact_int(self.realized_layer_count, "realized_layer_count", minimum=1)
+        if req != real:
+            raise ValueError("mixed v3 exact sweep requested and realized layer counts must match")
+        planes = tuple(_mixed_v3_canonical_f64(value, "magnetic_plane_coordinates_m") for value in self.magnetic_plane_coordinates_m)
+        if len(planes) != real + 1 or any(right <= left for left, right in zip(planes, planes[1:], strict=False)):
+            raise ValueError("mixed v3 exact sweep plane coordinates must strictly increase with realized_layer_count + 1 planes")
+        tol = _mixed_v3_canonical_f64(self.plane_tolerance_m, "plane_tolerance_m")
+        if tol <= 0.0:
+            raise ValueError("mixed v3 exact sweep plane_tolerance_m must be positive")
+        if self.topology_fingerprint_version != "v3" or not _is_sha256_digest(self.topology_fingerprint):
+            raise ValueError("mixed v3 exact sweep requires a v3 sha256 topology fingerprint")
+        if not _is_sha256_digest(self.node_order_digest):
+            raise ValueError("mixed v3 exact sweep node_order_digest must be a sha256 digest")
+        object.__setattr__(self, "requested_layer_count", req)
+        object.__setattr__(self, "realized_layer_count", real)
+        object.__setattr__(self, "magnetic_plane_coordinates_m", planes)
+        object.__setattr__(self, "plane_tolerance_m", tol)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "sweep_direction_requested": self.sweep_direction_requested,
+            "sweep_direction_resolved": self.sweep_direction_resolved,
+            "requested_layer_count": self.requested_layer_count,
+            "realized_layer_count": self.realized_layer_count,
+            "magnetic_plane_coordinates_m": list(self.magnetic_plane_coordinates_m),
+            "plane_tolerance_m": self.plane_tolerance_m,
+            "topology_fingerprint_version": self.topology_fingerprint_version,
+            "topology_fingerprint": self.topology_fingerprint,
+            "node_order_digest": self.node_order_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "ExactSweepEvidenceV3":
+        expected = {
+            "sweep_direction_requested",
+            "sweep_direction_resolved",
+            "requested_layer_count",
+            "realized_layer_count",
+            "magnetic_plane_coordinates_m",
+            "plane_tolerance_m",
+            "topology_fingerprint_version",
+            "topology_fingerprint",
+            "node_order_digest",
+        }
+        if set(payload) != expected:
+            raise ValueError("mixed v3 exact sweep evidence has an unexpected field set")
+        planes = payload["magnetic_plane_coordinates_m"]
+        if not isinstance(planes, list):
+            raise TypeError("mixed v3 exact sweep plane coordinates must be a list")
+        return cls(
+            sweep_direction_requested=str(payload["sweep_direction_requested"]),
+            sweep_direction_resolved=str(payload["sweep_direction_resolved"]),
+            requested_layer_count=_mixed_v3_exact_int(payload["requested_layer_count"], "requested_layer_count", minimum=1),
+            realized_layer_count=_mixed_v3_exact_int(payload["realized_layer_count"], "realized_layer_count", minimum=1),
+            magnetic_plane_coordinates_m=tuple(float(v) for v in planes),
+            plane_tolerance_m=float(payload["plane_tolerance_m"]),  # type: ignore[arg-type]
+            topology_fingerprint_version=str(payload["topology_fingerprint_version"]),
+            topology_fingerprint=str(payload["topology_fingerprint"]),
+            node_order_digest=str(payload["node_order_digest"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MagneticRegionV3:
+    """Certified magnetic body region inside a v3 mixed-layer topology."""
+
+    object_id: str
+    body_marker: int
+    material_marker: int
+    geometry_kind: str
+    frustum_radii_m: tuple[float, float] | None
+    material_basis: str
+    cell_family_counts: dict[str, int]
+    node_count: int
+    element_count: int
+    volume_m3: float
+    node_order_digest: str
+    element_order_digest: str
+    exact_sweep: ExactSweepEvidenceV3 | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.object_id, str) or not self.object_id.strip():
+            raise ValueError("mixed v3 magnetic region object_id must be non-empty")
+        bm = _mixed_v3_exact_int(self.body_marker, "body_marker", minimum=1)
+        mm = _mixed_v3_exact_int(self.material_marker, "material_marker", minimum=1)
+        if self.geometry_kind not in {"box", "cylinder", "cone_frustum", "tet_region"}:
+            raise ValueError(f"mixed v3 magnetic region geometry_kind {self.geometry_kind!r} is unsupported")
+        if self.geometry_kind in {"cone_frustum", "cylinder"}:
+            if self.frustum_radii_m is None or len(self.frustum_radii_m) != 2:
+                raise ValueError(f"mixed v3 region {self.object_id!r} requires frustum_radii_m [r_bot, r_top]")
+            rb = _mixed_v3_canonical_f64(self.frustum_radii_m[0], "frustum_radii_m[0]")
+            rt = _mixed_v3_canonical_f64(self.frustum_radii_m[1], "frustum_radii_m[1]")
+            if rb <= 0.0 or rt <= 0.0:
+                raise ValueError(f"mixed v3 region {self.object_id!r} requires strictly positive frustum radii")
+            radii: tuple[float, float] | None = (rb, rt)
+        else:
+            if self.frustum_radii_m is not None:
+                raise ValueError(f"mixed v3 region {self.object_id!r} must not set frustum_radii_m for {self.geometry_kind!r}")
+            radii = None
+        if self.material_basis not in {"body_owned_p1", "element_dg0"}:
+            raise ValueError(f"mixed v3 region {self.object_id!r} has invalid material_basis {self.material_basis!r}")
+        if not isinstance(self.cell_family_counts, Mapping) or not self.cell_family_counts:
+            raise ValueError(f"mixed v3 region {self.object_id!r} requires non-empty cell_family_counts")
+        counts: dict[str, int] = {}
+        for family, count in self.cell_family_counts.items():
+            if family not in {"prism6", "tet4"}:
+                raise ValueError(f"mixed v3 region {self.object_id!r} has unsupported cell family {family!r}")
+            counts[str(family)] = _mixed_v3_exact_int(count, f"cell_family_counts[{family}]", minimum=1)
+        nc = _mixed_v3_exact_int(self.node_count, "node_count", minimum=1)
+        ec = _mixed_v3_exact_int(self.element_count, "element_count", minimum=1)
+        vol = _mixed_v3_canonical_f64(self.volume_m3, "volume_m3")
+        if vol <= 0.0:
+            raise ValueError(f"mixed v3 region {self.object_id!r} volume_m3 must be positive")
+        if not _is_sha256_digest(self.node_order_digest) or not _is_sha256_digest(self.element_order_digest):
+            raise ValueError(f"mixed v3 region {self.object_id!r} requires sha256 node/element order digests")
+        if self.exact_sweep is not None:
+            if not isinstance(self.exact_sweep, ExactSweepEvidenceV3):
+                raise TypeError("mixed v3 region exact_sweep must be ExactSweepEvidenceV3 or None")
+            if self.exact_sweep.node_order_digest != self.node_order_digest:
+                raise ValueError(f"mixed v3 region {self.object_id!r} exact_sweep node_order_digest disagrees with region")
+        object.__setattr__(self, "body_marker", bm)
+        object.__setattr__(self, "material_marker", mm)
+        object.__setattr__(self, "frustum_radii_m", radii)
+        object.__setattr__(self, "cell_family_counts", dict(sorted(counts.items())))
+        object.__setattr__(self, "node_count", nc)
+        object.__setattr__(self, "element_count", ec)
+        object.__setattr__(self, "volume_m3", vol)
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "object_id": self.object_id,
+            "body_marker": self.body_marker,
+            "material_marker": self.material_marker,
+            "geometry_kind": self.geometry_kind,
+            "material_basis": self.material_basis,
+            "cell_family_counts": dict(self.cell_family_counts),
+            "node_count": self.node_count,
+            "element_count": self.element_count,
+            "volume_m3": self.volume_m3,
+            "node_order_digest": self.node_order_digest,
+            "element_order_digest": self.element_order_digest,
+        }
+        if self.frustum_radii_m is not None:
+            result["frustum_radii_m"] = [self.frustum_radii_m[0], self.frustum_radii_m[1]]
+        if self.exact_sweep is not None:
+            result["exact_sweep"] = self.exact_sweep.to_dict()
+        return result
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "MagneticRegionV3":
+        required = {
+            "object_id",
+            "body_marker",
+            "material_marker",
+            "geometry_kind",
+            "material_basis",
+            "cell_family_counts",
+            "node_count",
+            "element_count",
+            "volume_m3",
+            "node_order_digest",
+            "element_order_digest",
+        }
+        optional = {"frustum_radii_m", "exact_sweep"}
+        if not required.issubset(payload) or set(payload) - (required | optional):
+            raise ValueError("mixed v3 magnetic region has an unexpected field set")
+        raw_radii = payload.get("frustum_radii_m")
+        radii: tuple[float, float] | None = None
+        if raw_radii is not None:
+            if not isinstance(raw_radii, list) or len(raw_radii) != 2:
+                raise TypeError("mixed v3 frustum_radii_m must be a 2-element list")
+            radii = (float(raw_radii[0]), float(raw_radii[1]))
+        raw_sweep = payload.get("exact_sweep")
+        sweep = ExactSweepEvidenceV3.from_dict(raw_sweep) if isinstance(raw_sweep, Mapping) else None
+        if raw_sweep is not None and sweep is None:
+            raise TypeError("mixed v3 exact_sweep must be an object or null")
+        raw_counts = payload["cell_family_counts"]
+        if not isinstance(raw_counts, Mapping):
+            raise TypeError("mixed v3 cell_family_counts must be an object")
+        return cls(
+            object_id=str(payload["object_id"]),
+            body_marker=_mixed_v3_exact_int(payload["body_marker"], "body_marker", minimum=1),
+            material_marker=_mixed_v3_exact_int(payload["material_marker"], "material_marker", minimum=1),
+            geometry_kind=str(payload["geometry_kind"]),
+            frustum_radii_m=radii,
+            material_basis=str(payload["material_basis"]),
+            cell_family_counts={str(k): _mixed_v3_exact_int(v, f"cell_family_counts[{k}]", minimum=1) for k, v in raw_counts.items()},
+            node_count=_mixed_v3_exact_int(payload["node_count"], "node_count", minimum=1),
+            element_count=_mixed_v3_exact_int(payload["element_count"], "element_count", minimum=1),
+            volume_m3=float(payload["volume_m3"]),  # type: ignore[arg-type]
+            node_order_digest=str(payload["node_order_digest"]),
+            element_order_digest=str(payload["element_order_digest"]),
+            exact_sweep=sweep,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SpacerRegionV3:
+    """Explicit physical nonmagnetic prism6 spacer slab between magnetic layers."""
+
+    spacer_id: str
+    spacer_kind: str
+    lower_object_id: str
+    upper_object_id: str
+    thickness_m: float
+    z_bounds_m: tuple[float, float]
+    prism_element_count: int
+    volume_m3: float
+    interface_marker_name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.spacer_id, str) or not self.spacer_id.strip():
+            raise ValueError("mixed v3 spacer_id must be non-empty")
+        if self.spacer_kind not in {"metallic_ohmic", "tunnel_barrier", "insulating"}:
+            raise ValueError(f"mixed v3 spacer_kind {self.spacer_kind!r} is unsupported")
+        if (
+            not isinstance(self.lower_object_id, str)
+            or not self.lower_object_id.strip()
+            or not isinstance(self.upper_object_id, str)
+            or not self.upper_object_id.strip()
+            or self.lower_object_id == self.upper_object_id
+        ):
+            raise ValueError("mixed v3 spacer requires distinct non-empty lower/upper object IDs")
+        thickness = _mixed_v3_canonical_f64(self.thickness_m, "thickness_m")
+        if thickness <= 0.0:
+            raise ValueError("mixed v3 spacer thickness_m must be positive")
+        if len(self.z_bounds_m) != 2:
+            raise ValueError("mixed v3 spacer z_bounds_m must have length 2")
+        z0 = _mixed_v3_canonical_f64(self.z_bounds_m[0], "z_bounds_m[0]")
+        z1 = _mixed_v3_canonical_f64(self.z_bounds_m[1], "z_bounds_m[1]")
+        if z1 <= z0:
+            raise ValueError("mixed v3 spacer z_bounds_m must strictly increase")
+        prisms = _mixed_v3_exact_int(self.prism_element_count, "prism_element_count", minimum=1)
+        vol = _mixed_v3_canonical_f64(self.volume_m3, "volume_m3")
+        if vol <= 0.0:
+            raise ValueError("mixed v3 spacer volume_m3 must be positive")
+        if not isinstance(self.interface_marker_name, str) or not self.interface_marker_name.strip():
+            raise ValueError("mixed v3 spacer interface_marker_name must be non-empty")
+        object.__setattr__(self, "thickness_m", thickness)
+        object.__setattr__(self, "z_bounds_m", (z0, z1))
+        object.__setattr__(self, "prism_element_count", prisms)
+        object.__setattr__(self, "volume_m3", vol)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "spacer_id": self.spacer_id,
+            "spacer_kind": self.spacer_kind,
+            "lower_object_id": self.lower_object_id,
+            "upper_object_id": self.upper_object_id,
+            "thickness_m": self.thickness_m,
+            "z_bounds_m": [self.z_bounds_m[0], self.z_bounds_m[1]],
+            "prism_element_count": self.prism_element_count,
+            "volume_m3": self.volume_m3,
+            "interface_marker_name": self.interface_marker_name,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "SpacerRegionV3":
+        expected = {
+            "spacer_id",
+            "spacer_kind",
+            "lower_object_id",
+            "upper_object_id",
+            "thickness_m",
+            "z_bounds_m",
+            "prism_element_count",
+            "volume_m3",
+            "interface_marker_name",
+        }
+        if set(payload) != expected:
+            raise ValueError("mixed v3 spacer region has an unexpected field set")
+        zb = payload["z_bounds_m"]
+        if not isinstance(zb, list) or len(zb) != 2:
+            raise TypeError("mixed v3 spacer z_bounds_m must be a 2-element list")
+        return cls(
+            spacer_id=str(payload["spacer_id"]),
+            spacer_kind=str(payload["spacer_kind"]),
+            lower_object_id=str(payload["lower_object_id"]),
+            upper_object_id=str(payload["upper_object_id"]),
+            thickness_m=float(payload["thickness_m"]),  # type: ignore[arg-type]
+            z_bounds_m=(float(zb[0]), float(zb[1])),
+            prism_element_count=_mixed_v3_exact_int(payload["prism_element_count"], "prism_element_count", minimum=1),
+            volume_m3=float(payload["volume_m3"]),  # type: ignore[arg-type]
+            interface_marker_name=str(payload["interface_marker_name"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BodyPairContactV3:
+    """Explicit inter-body contact state between every unordered pair of magnetic bodies."""
+
+    body_a: str
+    body_b: str
+    contact_state: str
+    min_gap_m: float
+    shared_node_count: int
+    spacer_id: str | None = None
+    interface_marker_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.body_a, str) or not isinstance(self.body_b, str) or self.body_a >= self.body_b:
+            raise ValueError("mixed v3 body pair contact requires body_a < body_b")
+        if self.contact_state not in {
+            "separated",
+            "spacer_coupled",
+            "touching_conformal",
+            "touching_split_interface",
+        }:
+            raise ValueError(f"mixed v3 body pair contact_state {self.contact_state!r} is unsupported")
+        gap = _mixed_v3_canonical_f64(self.min_gap_m, "min_gap_m")
+        if gap < 0.0:
+            raise ValueError("mixed v3 body pair min_gap_m must be non-negative")
+        shared = _mixed_v3_exact_int(self.shared_node_count, "shared_node_count", minimum=0)
+        object.__setattr__(self, "min_gap_m", gap)
+        object.__setattr__(self, "shared_node_count", shared)
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "body_a": self.body_a,
+            "body_b": self.body_b,
+            "contact_state": self.contact_state,
+            "min_gap_m": self.min_gap_m,
+            "shared_node_count": self.shared_node_count,
+        }
+        if self.spacer_id is not None:
+            result["spacer_id"] = self.spacer_id
+        if self.interface_marker_name is not None:
+            result["interface_marker_name"] = self.interface_marker_name
+        return result
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "BodyPairContactV3":
+        required = {"body_a", "body_b", "contact_state", "min_gap_m", "shared_node_count"}
+        optional = {"spacer_id", "interface_marker_name"}
+        if not required.issubset(payload) or set(payload) - (required | optional):
+            raise ValueError("mixed v3 body pair contact has an unexpected field set")
+        spacer_id = payload.get("spacer_id")
+        iface = payload.get("interface_marker_name")
+        return cls(
+            body_a=str(payload["body_a"]),
+            body_b=str(payload["body_b"]),
+            contact_state=str(payload["contact_state"]),
+            min_gap_m=float(payload["min_gap_m"]),  # type: ignore[arg-type]
+            shared_node_count=_mixed_v3_exact_int(payload["shared_node_count"], "shared_node_count", minimum=0),
+            spacer_id=str(spacer_id) if spacer_id is not None else None,
+            interface_marker_name=str(iface) if iface is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InterfaceFacetPairV3:
+    """One paired tri3 facet entry across a spacer or split coincident interface."""
+
+    minus_facet_global_ordinal: int
+    plus_facet_global_ordinal: int
+    minus_nodes: tuple[int, int, int]
+    plus_nodes: tuple[int, int, int]
+    area_m2: float
+
+    def __post_init__(self) -> None:
+        m_ord = _mixed_v3_exact_int(self.minus_facet_global_ordinal, "minus_facet_global_ordinal", minimum=0)
+        p_ord = _mixed_v3_exact_int(self.plus_facet_global_ordinal, "plus_facet_global_ordinal", minimum=0)
+        if len(self.minus_nodes) != 3 or len(self.plus_nodes) != 3:
+            raise ValueError("mixed v3 interface facet pair requires 3-node triangles")
+        m_nodes = tuple(_mixed_v3_exact_int(n, "minus_nodes", minimum=0) for n in self.minus_nodes)
+        p_nodes = tuple(_mixed_v3_exact_int(n, "plus_nodes", minimum=0) for n in self.plus_nodes)
+        area = _mixed_v3_canonical_f64(self.area_m2, "area_m2")
+        if area <= 0.0:
+            raise ValueError("mixed v3 interface facet pair area_m2 must be positive")
+        object.__setattr__(self, "minus_facet_global_ordinal", m_ord)
+        object.__setattr__(self, "plus_facet_global_ordinal", p_ord)
+        object.__setattr__(self, "minus_nodes", m_nodes)
+        object.__setattr__(self, "plus_nodes", p_nodes)
+        object.__setattr__(self, "area_m2", area)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "minus_facet_global_ordinal": self.minus_facet_global_ordinal,
+            "plus_facet_global_ordinal": self.plus_facet_global_ordinal,
+            "minus_nodes": list(self.minus_nodes),
+            "plus_nodes": list(self.plus_nodes),
+            "area_m2": self.area_m2,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "InterfaceFacetPairV3":
+        expected = {
+            "minus_facet_global_ordinal",
+            "plus_facet_global_ordinal",
+            "minus_nodes",
+            "plus_nodes",
+            "area_m2",
+        }
+        if set(payload) != expected:
+            raise ValueError("mixed v3 interface facet pair has an unexpected field set")
+        mn = payload["minus_nodes"]
+        pn = payload["plus_nodes"]
+        if not isinstance(mn, list) or len(mn) != 3 or not isinstance(pn, list) or len(pn) != 3:
+            raise TypeError("mixed v3 interface facet pair nodes must be 3-element lists")
+        return cls(
+            minus_facet_global_ordinal=_mixed_v3_exact_int(payload["minus_facet_global_ordinal"], "minus_facet_global_ordinal"),
+            plus_facet_global_ordinal=_mixed_v3_exact_int(payload["plus_facet_global_ordinal"], "plus_facet_global_ordinal"),
+            minus_nodes=(int(mn[0]), int(mn[1]), int(mn[2])),
+            plus_nodes=(int(pn[0]), int(pn[1]), int(pn[2])),
+            area_m2=float(payload["area_m2"]),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InterfaceSingleFacetV3:
+    """One tri3 facet entry for a single-sided or conformal-shared interface marker."""
+
+    facet_global_ordinal: int
+    nodes: tuple[int, int, int]
+    area_m2: float
+
+    def __post_init__(self) -> None:
+        f_ord = _mixed_v3_exact_int(self.facet_global_ordinal, "facet_global_ordinal", minimum=0)
+        if len(self.nodes) != 3:
+            raise ValueError("mixed v3 single-sided facet requires 3 nodes")
+        f_nodes = tuple(_mixed_v3_exact_int(n, "nodes", minimum=0) for n in self.nodes)
+        area = _mixed_v3_canonical_f64(self.area_m2, "area_m2")
+        if area <= 0.0:
+            raise ValueError("mixed v3 single-sided facet area_m2 must be positive")
+        object.__setattr__(self, "facet_global_ordinal", f_ord)
+        object.__setattr__(self, "nodes", f_nodes)
+        object.__setattr__(self, "area_m2", area)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "facet_global_ordinal": self.facet_global_ordinal,
+            "nodes": list(self.nodes),
+            "area_m2": self.area_m2,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "InterfaceSingleFacetV3":
+        expected = {"facet_global_ordinal", "nodes", "area_m2"}
+        if set(payload) != expected:
+            raise ValueError("mixed v3 single-sided facet has an unexpected field set")
+        nodes = payload["nodes"]
+        if not isinstance(nodes, list) or len(nodes) != 3:
+            raise TypeError("mixed v3 single-sided facet nodes must be a 3-element list")
+        return cls(
+            facet_global_ordinal=_mixed_v3_exact_int(payload["facet_global_ordinal"], "facet_global_ordinal"),
+            nodes=(int(nodes[0]), int(nodes[1]), int(nodes[2])),
+            area_m2=float(payload["area_m2"]),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InterfaceMarkerV3:
+    """Named interface facet marker with exact 1-to-1 facet pairing and SHA-256 topology digest."""
+
+    marker_name: str
+    minus_facet_marker: int
+    plus_facet_marker: int | None
+    minus_object_id: str
+    plus_object_id: str | None
+    unit_normal: tuple[float, float, float]
+    pairing_kind: str
+    facet_count: int
+    area_m2: float
+    max_in_plane_offset_m: float
+    facet_pairs: tuple[InterfaceFacetPairV3, ...] = ()
+    single_sided_facets: tuple[InterfaceSingleFacetV3, ...] = ()
+    interface_topology_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.marker_name, str) or not self.marker_name.strip():
+            raise ValueError("mixed v3 interface marker_name must be non-empty")
+        m_marker = _mixed_v3_exact_int(self.minus_facet_marker, "minus_facet_marker", minimum=1)
+        p_marker = (
+            _mixed_v3_exact_int(self.plus_facet_marker, "plus_facet_marker", minimum=1)
+            if self.plus_facet_marker is not None
+            else None
+        )
+        if not isinstance(self.minus_object_id, str) or not self.minus_object_id.strip():
+            raise ValueError("mixed v3 interface minus_object_id must be non-empty")
+        if len(self.unit_normal) != 3:
+            raise ValueError("mixed v3 interface unit_normal must be a 3-vector")
+        normal = tuple(_mixed_v3_canonical_f64(c, "unit_normal") for c in self.unit_normal)
+        norm = math.sqrt(normal[0] ** 2 + normal[1] ** 2 + normal[2] ** 2)
+        if abs(norm - 1.0) > 1.0e-6:
+            raise ValueError(f"mixed v3 interface {self.marker_name!r} unit_normal is not normalized")
+        if self.pairing_kind not in {
+            "single_sided",
+            "conformal_shared",
+            "matched_facet_pair",
+            "split_coincident_pair",
+        }:
+            raise ValueError(f"mixed v3 interface pairing_kind {self.pairing_kind!r} is unsupported")
+        fc = _mixed_v3_exact_int(self.facet_count, "facet_count", minimum=1)
+        area = _mixed_v3_canonical_f64(self.area_m2, "area_m2")
+        if area <= 0.0:
+            raise ValueError(f"mixed v3 interface {self.marker_name!r} area_m2 must be positive")
+        offset = _mixed_v3_canonical_f64(self.max_in_plane_offset_m, "max_in_plane_offset_m")
+        if offset < 0.0:
+            raise ValueError(f"mixed v3 interface {self.marker_name!r} max_in_plane_offset_m must be non-negative")
+        pairs = tuple(self.facet_pairs)
+        singles = tuple(self.single_sided_facets)
+        object.__setattr__(self, "minus_facet_marker", m_marker)
+        object.__setattr__(self, "plus_facet_marker", p_marker)
+        object.__setattr__(self, "unit_normal", normal)
+        object.__setattr__(self, "facet_count", fc)
+        object.__setattr__(self, "area_m2", area)
+        object.__setattr__(self, "max_in_plane_offset_m", offset)
+        object.__setattr__(self, "facet_pairs", pairs)
+        object.__setattr__(self, "single_sided_facets", singles)
+        expected_digest = _mixed_v3_interface_marker_digest(self)
+        if not self.interface_topology_digest:
+            object.__setattr__(self, "interface_topology_digest", expected_digest)
+        elif self.interface_topology_digest != expected_digest:
+            raise ValueError(
+                f"mixed v3 interface {self.marker_name!r} interface_topology_digest is stale"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "marker_name": self.marker_name,
+            "minus_facet_marker": self.minus_facet_marker,
+            "minus_object_id": self.minus_object_id,
+            "unit_normal": list(self.unit_normal),
+            "pairing_kind": self.pairing_kind,
+            "facet_count": self.facet_count,
+            "area_m2": self.area_m2,
+            "max_in_plane_offset_m": self.max_in_plane_offset_m,
+            "interface_topology_digest": self.interface_topology_digest,
+        }
+        if self.plus_facet_marker is not None:
+            result["plus_facet_marker"] = self.plus_facet_marker
+        if self.plus_object_id is not None:
+            result["plus_object_id"] = self.plus_object_id
+        if self.facet_pairs:
+            result["facet_pairs"] = [pair.to_dict() for pair in self.facet_pairs]
+        if self.single_sided_facets:
+            result["single_sided_facets"] = [facet.to_dict() for facet in self.single_sided_facets]
+        return result
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "InterfaceMarkerV3":
+        required = {
+            "marker_name",
+            "minus_facet_marker",
+            "minus_object_id",
+            "unit_normal",
+            "pairing_kind",
+            "facet_count",
+            "area_m2",
+            "max_in_plane_offset_m",
+            "interface_topology_digest",
+        }
+        optional = {"plus_facet_marker", "plus_object_id", "facet_pairs", "single_sided_facets"}
+        if not required.issubset(payload) or set(payload) - (required | optional):
+            raise ValueError("mixed v3 interface marker has an unexpected field set")
+        normal = payload["unit_normal"]
+        if not isinstance(normal, list) or len(normal) != 3:
+            raise TypeError("mixed v3 interface unit_normal must be a 3-element list")
+        raw_pairs = payload.get("facet_pairs") or []
+        raw_singles = payload.get("single_sided_facets") or []
+        if not isinstance(raw_pairs, list) or not isinstance(raw_singles, list):
+            raise TypeError("mixed v3 interface facet lists must be arrays")
+        plus_marker = payload.get("plus_facet_marker")
+        plus_obj = payload.get("plus_object_id")
+        return cls(
+            marker_name=str(payload["marker_name"]),
+            minus_facet_marker=_mixed_v3_exact_int(payload["minus_facet_marker"], "minus_facet_marker", minimum=1),
+            plus_facet_marker=_mixed_v3_exact_int(plus_marker, "plus_facet_marker", minimum=1) if plus_marker is not None else None,
+            minus_object_id=str(payload["minus_object_id"]),
+            plus_object_id=str(plus_obj) if plus_obj is not None else None,
+            unit_normal=(float(normal[0]), float(normal[1]), float(normal[2])),
+            pairing_kind=str(payload["pairing_kind"]),
+            facet_count=_mixed_v3_exact_int(payload["facet_count"], "facet_count", minimum=1),
+            area_m2=float(payload["area_m2"]),  # type: ignore[arg-type]
+            max_in_plane_offset_m=float(payload["max_in_plane_offset_m"]),  # type: ignore[arg-type]
+            facet_pairs=tuple(InterfaceFacetPairV3.from_dict(item) for item in raw_pairs),
+            single_sided_facets=tuple(InterfaceSingleFacetV3.from_dict(item) for item in raw_singles),
+            interface_topology_digest=str(payload["interface_topology_digest"]),
+        )
+
+
+def _mixed_v3_interface_marker_digest(marker: InterfaceMarkerV3) -> str:
+    """Compute canonical SHA-256 digest matching Rust mixed_v3_interface_marker_digest."""
+    def push_str(buf: bytearray, text: str) -> None:
+        encoded = text.encode("utf-8")
+        buf.extend(struct.pack("<I", len(encoded)))
+        buf.extend(encoded)
+
+    payload = bytearray(b"fullmag:fem-interface-marker-v3:v1")
+    push_str(payload, marker.marker_name)
+    push_str(payload, marker.pairing_kind)
+    push_str(payload, marker.minus_object_id)
+    push_str(payload, marker.plus_object_id or "")
+    payload.extend(struct.pack("<I", int(marker.minus_facet_marker)))
+    payload.extend(struct.pack("<I", int(marker.plus_facet_marker or 0)))
+    for component in marker.unit_normal:
+        payload.extend(struct.pack("<d", _mixed_v3_canonical_f64(component)))
+    payload.extend(struct.pack("<Q", int(marker.facet_count)))
+    payload.extend(struct.pack("<I", len(marker.facet_pairs)))
+    for pair in marker.facet_pairs:
+        payload.extend(
+            struct.pack(
+                "<QQ",
+                int(pair.minus_facet_global_ordinal),
+                int(pair.plus_facet_global_ordinal),
+            )
+        )
+        for node in pair.minus_nodes:
+            payload.extend(struct.pack("<I", int(node)))
+        for node in pair.plus_nodes:
+            payload.extend(struct.pack("<I", int(node)))
+        payload.extend(struct.pack("<d", _mixed_v3_canonical_f64(pair.area_m2)))
+    payload.extend(struct.pack("<I", len(marker.single_sided_facets)))
+    for facet in marker.single_sided_facets:
+        payload.extend(struct.pack("<Q", int(facet.facet_global_ordinal)))
+        for node in facet.nodes:
+            payload.extend(struct.pack("<I", int(node)))
+        payload.extend(struct.pack("<d", _mixed_v3_canonical_f64(facet.area_m2)))
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+@dataclass(frozen=True, slots=True)
+class BodyMaterialFieldV3:
+    """Body-owned P1 or sharp element-DG0 material field provenance for v3 certificates."""
+
+    object_id: str
+    field_basis: str
+    coefficient_domains: tuple[str, ...]
+    air_interpolation_policy: str
+    cross_body_interpolation_policy: str
+    node_order_digest: str
+    element_order_digest: str
+    field_digest: str
+    values: dict[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.object_id, str) or not self.object_id.strip():
+            raise ValueError("mixed v3 body material field object_id must be non-empty")
+        if self.field_basis not in {"body_owned_p1", "element_dg0"}:
+            raise ValueError(f"mixed v3 body material field_basis {self.field_basis!r} is unsupported")
+        domains = tuple(str(d) for d in self.coefficient_domains)
+        if domains != ("Ms", "Aex", "alpha", "Ku1", "anisotropy_axis"):
+            raise ValueError("mixed v3 body material coefficient_domains must be (Ms, Aex, alpha, Ku1, anisotropy_axis)")
+        if self.air_interpolation_policy != "forbidden" or self.cross_body_interpolation_policy != "forbidden":
+            raise ValueError("mixed v3 body material interpolation policies must be 'forbidden'")
+        if not _is_sha256_digest(self.node_order_digest) or not _is_sha256_digest(self.element_order_digest):
+            raise ValueError("mixed v3 body material node/element order digests must be sha256")
+        if not _is_sha256_digest(self.field_digest):
+            raise ValueError("mixed v3 body material field_digest must be sha256")
+        canonical_values = _mixed_v3_canonical_material_values(self.values)
+        object.__setattr__(self, "coefficient_domains", domains)
+        object.__setattr__(self, "values", canonical_values)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "object_id": self.object_id,
+            "field_basis": self.field_basis,
+            "coefficient_domains": list(self.coefficient_domains),
+            "air_interpolation_policy": self.air_interpolation_policy,
+            "cross_body_interpolation_policy": self.cross_body_interpolation_policy,
+            "node_order_digest": self.node_order_digest,
+            "element_order_digest": self.element_order_digest,
+            "field_digest": self.field_digest,
+            "values": dict(self.values),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "BodyMaterialFieldV3":
+        expected = {
+            "object_id",
+            "field_basis",
+            "coefficient_domains",
+            "air_interpolation_policy",
+            "cross_body_interpolation_policy",
+            "node_order_digest",
+            "element_order_digest",
+            "field_digest",
+            "values",
+        }
+        if set(payload) != expected:
+            raise ValueError("mixed v3 body material field has an unexpected field set")
+        domains = payload["coefficient_domains"]
+        values = payload["values"]
+        if not isinstance(domains, list) or not isinstance(values, Mapping):
+            raise TypeError("mixed v3 body material field domains/values have invalid types")
+        return cls(
+            object_id=str(payload["object_id"]),
+            field_basis=str(payload["field_basis"]),
+            coefficient_domains=tuple(str(item) for item in domains),
+            air_interpolation_policy=str(payload["air_interpolation_policy"]),
+            cross_body_interpolation_policy=str(payload["cross_body_interpolation_policy"]),
+            node_order_digest=str(payload["node_order_digest"]),
+            element_order_digest=str(payload["element_order_digest"]),
+            field_digest=str(payload["field_digest"]),
+            values=dict(values),
+        )
+
+
+def _mixed_v3_body_material_field_digest(
+    field_value: BodyMaterialFieldV3,
+    *,
+    topology_fingerprint_version: str,
+    topology_fingerprint: str,
+    body_marker: int,
+    material_marker: int,
+) -> str:
+    """Compute canonical SHA-256 digest matching Rust mixed_v3_body_material_field_digest."""
+    canonical_values = _mixed_v3_canonical_material_values(field_value.values)
+    values = {
+        key: canonical_values.get(key)
+        for key in ("Aex", "Ku1", "Ms", "alpha", "anisotropy_axis")
+    }
+    fields_map: dict[str, object] = {
+        "air_interpolation_policy": field_value.air_interpolation_policy,
+        "body_marker": int(body_marker),
+        "coefficient_domains": list(field_value.coefficient_domains),
+        "cross_body_interpolation_policy": field_value.cross_body_interpolation_policy,
+        "element_order_digest": field_value.element_order_digest,
+        "field_basis": field_value.field_basis,
+        "material_marker": int(material_marker),
+        "node_order_digest": field_value.node_order_digest,
+        "object_id": field_value.object_id,
+        "topology_fingerprint": topology_fingerprint,
+        "topology_fingerprint_version": topology_fingerprint_version,
+        "values": values,
+    }
+    encoded = bytearray(b"fullmag:fem-body-material-field:v2")
+    for key in sorted(fields_map):
+        key_bytes = key.encode("utf-8")
+        encoded.extend(struct.pack("<I", len(key_bytes)))
+        encoded.extend(key_bytes)
+        encoded.extend(_mixed_v3_encode_typed_value(fields_map[key]))
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _mixed_v3_certificate_digest_from_summary(
+    *,
+    schema_version: str,
+    strategy: str,
+    topology_fingerprint_version: str,
+    topology_fingerprint: str,
+    magnetic_regions: tuple[MagneticRegionV3, ...],
+    spacer_regions: tuple[SpacerRegionV3, ...],
+    body_separation_pairs: tuple[BodyPairContactV3, ...],
+    interface_markers: tuple[InterfaceMarkerV3, ...],
+    body_material_fields: tuple[BodyMaterialFieldV3, ...],
+    scalar_potential_tie_pairs_digest: str | None,
+) -> str:
+    """Compute canonical SHA-256 digest matching Rust mixed_v3_certificate_digest."""
+    summary: dict[str, object] = {
+        "schema_version": schema_version,
+        "strategy": strategy,
+        "topology_fingerprint_version": topology_fingerprint_version,
+        "topology_fingerprint": topology_fingerprint,
+        "magnetic_regions": [
+            {
+                "object_id": r.object_id,
+                "body_marker": int(r.body_marker),
+                "material_marker": int(r.material_marker),
+                "geometry_kind": r.geometry_kind,
+                "frustum_radii_m": (
+                    [float(r.frustum_radii_m[0]), float(r.frustum_radii_m[1])]
+                    if r.frustum_radii_m is not None
+                    else None
+                ),
+                "material_basis": r.material_basis,
+                "node_count": int(r.node_count),
+                "element_count": int(r.element_count),
+                "node_order_digest": r.node_order_digest,
+                "element_order_digest": r.element_order_digest,
+            }
+            for r in magnetic_regions
+        ],
+        "spacer_regions": [
+            {
+                "spacer_id": s.spacer_id,
+                "spacer_kind": s.spacer_kind,
+                "lower_object_id": s.lower_object_id,
+                "upper_object_id": s.upper_object_id,
+                "prism_element_count": int(s.prism_element_count),
+                "interface_marker_name": s.interface_marker_name,
+                "thickness_m": float(s.thickness_m),
+                "z_bounds_m": [float(s.z_bounds_m[0]), float(s.z_bounds_m[1])],
+            }
+            for s in spacer_regions
+        ],
+        "body_separation_pairs": [
+            {
+                "body_a": p.body_a,
+                "body_b": p.body_b,
+                "contact_state": p.contact_state,
+                "shared_node_count": int(p.shared_node_count),
+                "spacer_id": p.spacer_id,
+                "interface_marker_name": p.interface_marker_name,
+            }
+            for p in body_separation_pairs
+        ],
+        "interface_markers": [
+            {
+                "marker_name": m.marker_name,
+                "pairing_kind": m.pairing_kind,
+                "minus_facet_marker": int(m.minus_facet_marker),
+                "plus_facet_marker": int(m.plus_facet_marker) if m.plus_facet_marker is not None else None,
+                "facet_count": int(m.facet_count),
+                "interface_topology_digest": m.interface_topology_digest,
+            }
+            for m in interface_markers
+        ],
+        "body_material_fields": [
+            {
+                "object_id": f.object_id,
+                "field_basis": f.field_basis,
+                "field_digest": f.field_digest,
+            }
+            for f in body_material_fields
+        ],
+        "scalar_potential_tie_pairs_digest": scalar_potential_tie_pairs_digest,
+    }
+    payload = b"fullmag:fem-mixed-certificate-v3:v1" + _mixed_v3_encode_typed_value(summary)
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _mixed_v3_certificate_digest(cert: "MixedLayerTopologyCertificateV3") -> str:
+    return _mixed_v3_certificate_digest_from_summary(
+        schema_version=cert.schema_version,
+        strategy=cert.strategy,
+        topology_fingerprint_version=cert.topology_fingerprint_version,
+        topology_fingerprint=cert.topology_fingerprint,
+        magnetic_regions=cert.magnetic_regions,
+        spacer_regions=cert.spacer_regions,
+        body_separation_pairs=cert.body_separation_pairs,
+        interface_markers=cert.interface_markers,
+        body_material_fields=cert.body_material_fields,
+        scalar_potential_tie_pairs_digest=cert.scalar_potential_tie_pairs_digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MixedLayerTopologyCertificateV3:
+    """Certified multilayer/tapered frustum MTJ mixed-P1/DG0 topology proof (v3)."""
+
+    certificate_status: str
+    magnetic_regions: tuple[MagneticRegionV3, ...]
+    spacer_regions: tuple[SpacerRegionV3, ...]
+    body_separation_pairs: tuple[BodyPairContactV3, ...]
+    interface_markers: tuple[InterfaceMarkerV3, ...]
+    body_material_fields: tuple[BodyMaterialFieldV3, ...]
+    scalar_potential_tie_pairs: tuple[tuple[int, int], ...]
+    scalar_potential_tie_pairs_digest: str | None
+    requested_algorithm_3d: int
+    transition_algorithm_3d: int
+    tetrahedral_algorithm_3d: int
+    optimizer: str | None
+    optimizer_iterations: int
+    requested_sweep_direction: str
+    resolved_sweep_direction: str
+    transition_shell_thickness_m: float
+    transition_shell_interface_tri3_count: int
+    interface_marker: int
+    outer_boundary_marker: int
+    magnetic_bounds_min_m: tuple[float, float, float]
+    magnetic_bounds_max_m: tuple[float, float, float]
+    airbox_bounds_min_m: tuple[float, float, float]
+    airbox_bounds_max_m: tuple[float, float, float]
+    magnetic_bounds_relative_error: float
+    airbox_bounds_relative_error: float
+    jacobian_minima_m3_by_family: dict[str, float]
+    quality_metric: str
+    scaled_jacobian_minima_by_family: dict[str, float]
+    scaled_jacobian_p05_by_family: dict[str, float]
+    magnetic_volume_m3: float
+    expected_magnetic_volume_m3: float
+    magnetic_relative_volume_error: float
+    air_volume_m3: float
+    shared_domain_volume_m3: float
+    expected_shared_domain_volume_m3: float
+    shared_domain_relative_volume_error: float
+    marker_coverage_complete: bool
+    nonconforming_face_count: int
+    orphan_face_count: int
+    nonmanifold_face_count: int
+    coincident_interface_face_count: int
+    deterministic_inputs: dict[str, object]
+    topology_fingerprint_version: str
+    topology_fingerprint: str
+    certificate_digest: str
+    gmsh_version: str
+    strategy: str
+    effective_gmsh_thread_count: int
+    fallbacks_triggered: tuple[str, ...] = ()
+    cell_family_counts_by_marker: dict[str, dict[str, int]] = field(default_factory=dict)
+    cell_family_counts_by_part: dict[str, dict[str, int]] = field(default_factory=dict)
+    facet_family_counts_by_role_marker: dict[str, dict[str, int]] = field(default_factory=dict)
+    schema_version: str = MIXED_CERTIFICATE_V3_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def has_airbox(self) -> bool:
+        return self.strategy == MIXED_V3_STRATEGY_SHARED_AIRBOX
+
+    def interface_marker_by_name(self, name: str) -> InterfaceMarkerV3 | None:
+        for marker in self.interface_markers:
+            if marker.marker_name == name:
+                return marker
+        return None
+
+    def body_pair_contact(self, object_a: str, object_b: str) -> BodyPairContactV3 | None:
+        first, second = (object_a, object_b) if object_a <= object_b else (object_b, object_a)
+        for pair in self.body_separation_pairs:
+            if pair.body_a == first and pair.body_b == second:
+                return pair
+        return None
+
+    def validate(self) -> None:
+        if self.schema_version != MIXED_CERTIFICATE_V3_SCHEMA_VERSION:
+            raise ValueError("mixed v3 certificate schema_version is invalid")
+        if self.certificate_status != "accepted":
+            raise ValueError("mixed v3 certificate must be accepted")
+        if self.strategy not in {MIXED_V3_STRATEGY_SHARED_AIRBOX, MIXED_V3_STRATEGY_BODY_ONLY}:
+            raise ValueError(f"mixed v3 certificate strategy {self.strategy!r} is unsupported")
+        if not self.magnetic_regions:
+            raise ValueError("mixed v3 certificate requires at least one magnetic region")
+        object_ids: set[str] = set()
+        body_markers: set[int] = set()
+        material_markers: set[int] = set()
+        swept_count = 0
+        for region in self.magnetic_regions:
+            if region.object_id in object_ids:
+                raise ValueError(f"mixed v3 certificate duplicate magnetic region {region.object_id!r}")
+            object_ids.add(region.object_id)
+            if region.body_marker in body_markers:
+                raise ValueError(f"mixed v3 certificate duplicate body_marker {region.body_marker}")
+            body_markers.add(region.body_marker)
+            if region.material_marker in material_markers:
+                raise ValueError(f"mixed v3 certificate duplicate material_marker {region.material_marker}")
+            material_markers.add(region.material_marker)
+            if region.exact_sweep is not None:
+                swept_count += 1
+        if swept_count == 0:
+            raise ValueError("mixed v3 certificate requires at least one exact swept region")
+
+        interface_by_name: dict[str, InterfaceMarkerV3] = {}
+        for marker in self.interface_markers:
+            if marker.marker_name in interface_by_name:
+                raise ValueError(f"mixed v3 certificate duplicate interface marker {marker.marker_name!r}")
+            if marker.minus_object_id not in object_ids or (
+                marker.plus_object_id is not None and marker.plus_object_id not in object_ids
+            ):
+                raise ValueError(f"mixed v3 certificate interface {marker.marker_name!r} references unknown body")
+            if marker.pairing_kind == "single_sided":
+                if (
+                    marker.plus_object_id is not None
+                    or marker.plus_facet_marker is not None
+                    or marker.facet_pairs
+                    or len(marker.single_sided_facets) != marker.facet_count
+                ):
+                    raise ValueError(f"mixed v3 single_sided interface {marker.marker_name!r} has invalid payload")
+            elif marker.pairing_kind == "conformal_shared":
+                if (
+                    marker.plus_object_id is None
+                    or marker.plus_object_id == marker.minus_object_id
+                    or marker.plus_facet_marker is not None
+                    or marker.facet_pairs
+                    or len(marker.single_sided_facets) != marker.facet_count
+                ):
+                    raise ValueError(f"mixed v3 conformal_shared interface {marker.marker_name!r} has invalid payload")
+            else:
+                if (
+                    marker.plus_object_id is None
+                    or marker.plus_object_id == marker.minus_object_id
+                    or marker.plus_facet_marker is None
+                    or marker.single_sided_facets
+                    or len(marker.facet_pairs) != marker.facet_count
+                ):
+                    raise ValueError(f"mixed v3 paired interface {marker.marker_name!r} has invalid payload")
+            if _mixed_v3_interface_marker_digest(marker) != marker.interface_topology_digest:
+                raise ValueError(f"mixed v3 interface {marker.marker_name!r} digest is stale")
+            interface_by_name[marker.marker_name] = marker
+
+        spacer_ids: set[str] = set()
+        for spacer in self.spacer_regions:
+            if spacer.spacer_id in spacer_ids:
+                raise ValueError(f"mixed v3 certificate duplicate spacer_id {spacer.spacer_id!r}")
+            spacer_ids.add(spacer.spacer_id)
+            if spacer.lower_object_id not in object_ids or spacer.upper_object_id not in object_ids:
+                raise ValueError(f"mixed v3 spacer {spacer.spacer_id!r} references unknown body")
+            iface = interface_by_name.get(spacer.interface_marker_name)
+            if iface is None or iface.pairing_kind != "matched_facet_pair":
+                raise ValueError(f"mixed v3 spacer {spacer.spacer_id!r} requires a matched_facet_pair interface")
+
+        expected_pairs = len(object_ids) * (len(object_ids) - 1) // 2
+        if len(self.body_separation_pairs) != expected_pairs:
+            raise ValueError("mixed v3 certificate body_separation_pairs coverage is incomplete")
+        seen_pairs: set[tuple[str, str]] = set()
+        has_split = False
+        has_conformal = False
+        for pair in self.body_separation_pairs:
+            if pair.body_a not in object_ids or pair.body_b not in object_ids or (pair.body_a, pair.body_b) in seen_pairs:
+                raise ValueError("mixed v3 certificate body_separation_pair is invalid or duplicated")
+            seen_pairs.add((pair.body_a, pair.body_b))
+            if pair.contact_state == "separated":
+                if pair.min_gap_m <= 0.0 or pair.shared_node_count != 0 or pair.spacer_id is not None:
+                    raise ValueError(f"mixed v3 separated pair {pair.body_a!r}/{pair.body_b!r} is invalid")
+            elif pair.contact_state == "spacer_coupled":
+                iface = interface_by_name.get(pair.interface_marker_name or "")
+                if (
+                    pair.min_gap_m <= 0.0
+                    or pair.shared_node_count != 0
+                    or pair.spacer_id not in spacer_ids
+                    or iface is None
+                    or iface.pairing_kind != "matched_facet_pair"
+                ):
+                    raise ValueError(f"mixed v3 spacer_coupled pair {pair.body_a!r}/{pair.body_b!r} is invalid")
+            elif pair.contact_state == "touching_conformal":
+                has_conformal = True
+                iface = interface_by_name.get(pair.interface_marker_name or "")
+                if (
+                    pair.min_gap_m > 1.0e-15
+                    or pair.shared_node_count == 0
+                    or pair.spacer_id is not None
+                    or iface is None
+                    or iface.pairing_kind != "conformal_shared"
+                ):
+                    raise ValueError(f"mixed v3 touching_conformal pair {pair.body_a!r}/{pair.body_b!r} is invalid")
+            elif pair.contact_state == "touching_split_interface":
+                has_split = True
+                iface = interface_by_name.get(pair.interface_marker_name or "")
+                if (
+                    pair.min_gap_m > 1.0e-15
+                    or pair.shared_node_count != 0
+                    or pair.spacer_id is not None
+                    or iface is None
+                    or iface.pairing_kind != "split_coincident_pair"
+                ):
+                    raise ValueError(f"mixed v3 touching_split_interface pair {pair.body_a!r}/{pair.body_b!r} is invalid")
+
+        if has_split:
+            expected_tie_digest = _mixed_v3_scalar_tie_pairs_digest(self.scalar_potential_tie_pairs)
+            if not self.scalar_potential_tie_pairs or self.scalar_potential_tie_pairs_digest != expected_tie_digest:
+                raise ValueError(
+                    "mixed v3 touching_split_interface requires non-empty scalar_potential_tie_pairs and valid digest"
+                )
+        elif self.scalar_potential_tie_pairs or self.scalar_potential_tie_pairs_digest is not None:
+            raise ValueError(
+                "mixed v3 scalar_potential_tie_pairs must be empty without touching_split_interface"
+            )
+
+        regions_by_obj = {r.object_id: r for r in self.magnetic_regions}
+        material_objects: set[str] = set()
+        for material in self.body_material_fields:
+            region = regions_by_obj.get(material.object_id)
+            if region is None or material.object_id in material_objects:
+                raise ValueError(f"mixed v3 body material field {material.object_id!r} is unknown or duplicated")
+            if (
+                material.field_basis != region.material_basis
+                or material.node_order_digest != region.node_order_digest
+                or material.element_order_digest != region.element_order_digest
+            ):
+                raise ValueError(f"mixed v3 body material field {material.object_id!r} disagrees with region metadata")
+            if has_conformal:
+                touches = any(
+                    p.contact_state == "touching_conformal"
+                    and (p.body_a == material.object_id or p.body_b == material.object_id)
+                    for p in self.body_separation_pairs
+                )
+                if touches and material.field_basis != "element_dg0":
+                    raise ValueError(
+                        f"mixed v3 touching_conformal body {material.object_id!r} requires field_basis='element_dg0'"
+                    )
+            material_objects.add(material.object_id)
+        if material_objects != object_ids:
+            raise ValueError("mixed v3 certificate body_material_fields coverage is incomplete")
+
+        if self.fallbacks_triggered:
+            raise ValueError("mixed v3 certificate must not contain fallbacks")
+        if (
+            self.requested_algorithm_3d not in {1, 10}
+            or self.transition_algorithm_3d != 1
+            or self.tetrahedral_algorithm_3d not in {1, 10}
+            or (self.requested_algorithm_3d == 1 and self.tetrahedral_algorithm_3d != 1)
+            or (self.requested_algorithm_3d == 10 and self.tetrahedral_algorithm_3d != 10)
+        ):
+            raise ValueError("mixed v3 certificate 3D meshing algorithm policy is invalid")
+        if self.optimizer is not None and self.optimizer != "Gmsh":
+            raise ValueError("mixed v3 certificate optimizer must be None or 'Gmsh'")
+        if (
+            self.optimizer_iterations < 0
+            or (self.optimizer is None and self.optimizer_iterations != 0)
+            or (self.optimizer == "Gmsh" and self.optimizer_iterations < 1)
+        ):
+            raise ValueError("mixed v3 certificate optimizer iteration policy is invalid")
+        expected_det = _mixed_v3_deterministic_inputs(
+            strategy=self.strategy,
+            requested_algorithm_3d=self.requested_algorithm_3d,
+            transition_algorithm_3d=self.transition_algorithm_3d,
+            tetrahedral_algorithm_3d=self.tetrahedral_algorithm_3d,
+            optimizer=self.optimizer,
+            optimizer_iterations=self.optimizer_iterations,
+            gmsh_version=self.gmsh_version,
+        )
+        if not isinstance(self.deterministic_inputs, dict) or self.deterministic_inputs != expected_det:
+            raise ValueError("mixed v3 certificate deterministic_inputs are stale")
+        if self.requested_sweep_direction not in {"auto", "x", "y", "z"} or self.resolved_sweep_direction not in {"x", "y", "z"}:
+            raise ValueError("mixed v3 certificate sweep direction is invalid")
+        if self.requested_sweep_direction != "auto" and self.requested_sweep_direction != self.resolved_sweep_direction:
+            raise ValueError("mixed v3 certificate cannot change requested sweep direction")
+        if self.has_airbox():
+            if (
+                not math.isfinite(self.transition_shell_thickness_m)
+                or self.transition_shell_thickness_m <= 0.0
+                or self.transition_shell_interface_tri3_count < 1
+                or not math.isfinite(self.air_volume_m3)
+                or self.air_volume_m3 <= 0.0
+            ):
+                raise ValueError("mixed v3 shared-airbox certificate requires positive transition shell and air volume")
+        else:
+            if (
+                self.transition_shell_thickness_m != 0.0
+                or self.transition_shell_interface_tri3_count != 0
+                or not math.isfinite(self.air_volume_m3)
+                or self.air_volume_m3 < 0.0
+            ):
+                raise ValueError("mixed v3 body-only certificate requires zero transition shell")
+        for name in ("interface_marker", "outer_boundary_marker"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"mixed v3 certificate {name} must be positive")
+        if self.interface_marker == self.outer_boundary_marker:
+            raise ValueError("mixed v3 certificate interface_marker and outer_boundary_marker must differ")
+        for prefix in ("magnetic", "airbox"):
+            minimum = _strict_bounds_vector(getattr(self, f"{prefix}_bounds_min_m"), f"{prefix}_bounds_min_m")
+            maximum = _strict_bounds_vector(getattr(self, f"{prefix}_bounds_max_m"), f"{prefix}_bounds_max_m")
+            if any(right <= left for left, right in zip(minimum, maximum, strict=True)):
+                raise ValueError(f"mixed v3 certificate {prefix} bounds must strictly increase")
+            object.__setattr__(self, f"{prefix}_bounds_min_m", minimum)
+            object.__setattr__(self, f"{prefix}_bounds_max_m", maximum)
+        for name in (
+            "magnetic_volume_m3",
+            "expected_magnetic_volume_m3",
+            "shared_domain_volume_m3",
+            "expected_shared_domain_volume_m3",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"mixed v3 certificate {name} must be positive")
+        for name in (
+            "magnetic_bounds_relative_error",
+            "airbox_bounds_relative_error",
+            "magnetic_relative_volume_error",
+            "shared_domain_relative_volume_error",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val < 0.0 or val > 1.0e-8:
+                raise ValueError(f"mixed v3 certificate {name} exceeds 1e-8")
+        if not self.marker_coverage_complete or any(
+            getattr(self, name) != 0
+            for name in (
+                "nonconforming_face_count",
+                "orphan_face_count",
+                "nonmanifold_face_count",
+                "coincident_interface_face_count",
+            )
+        ):
+            raise ValueError("mixed v3 certificate conformity proof failed")
+        for name, mapping in (
+            ("jacobian_minima_m3_by_family", self.jacobian_minima_m3_by_family),
+            ("scaled_jacobian_minima_by_family", self.scaled_jacobian_minima_by_family),
+            ("scaled_jacobian_p05_by_family", self.scaled_jacobian_p05_by_family),
+        ):
+            if not isinstance(mapping, dict) or not mapping or any(
+                not isinstance(k, str) or not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0.0
+                for k, v in mapping.items()
+            ):
+                raise ValueError(f"mixed v3 certificate {name} must map families to positive finite numbers")
+        if self.quality_metric != MIXED_QUALITY_METRIC:
+            raise ValueError(f"mixed v3 certificate quality_metric must be {MIXED_QUALITY_METRIC}")
+        if any(float(v) < MIXED_SCALED_JACOBIAN_P05_MIN for v in self.scaled_jacobian_p05_by_family.values()):
+            raise ValueError("mixed v3 certificate scaled Jacobian p05 is below 0.1")
+        if (
+            self.gmsh_version not in (MIXED_SHARED_GMSH_VERSION, MIXED_ANALYTIC_GENERATOR_VERSION)
+            or self.effective_gmsh_thread_count != 1
+            or self.topology_fingerprint_version != "v3"
+            or not _is_sha256_digest(self.topology_fingerprint)
+            or not _is_sha256_digest(self.certificate_digest)
+        ):
+            raise ValueError("mixed v3 certificate realization or digest metadata is invalid")
+        if _mixed_v3_certificate_digest(self) != self.certificate_digest:
+            raise ValueError("mixed v3 certificate certificate_digest is stale")
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "schema_version": self.schema_version,
+            "certificate_status": self.certificate_status,
+            "magnetic_regions": [region.to_dict() for region in self.magnetic_regions],
+            "body_material_fields": [item.to_dict() for item in self.body_material_fields],
+            "requested_algorithm_3d": self.requested_algorithm_3d,
+            "transition_algorithm_3d": self.transition_algorithm_3d,
+            "tetrahedral_algorithm_3d": self.tetrahedral_algorithm_3d,
+            "optimizer": self.optimizer,
+            "optimizer_iterations": self.optimizer_iterations,
+            "requested_sweep_direction": self.requested_sweep_direction,
+            "resolved_sweep_direction": self.resolved_sweep_direction,
+            "transition_shell_thickness_m": self.transition_shell_thickness_m,
+            "transition_shell_interface_tri3_count": self.transition_shell_interface_tri3_count,
+            "interface_marker": self.interface_marker,
+            "outer_boundary_marker": self.outer_boundary_marker,
+            "magnetic_bounds_min_m": list(self.magnetic_bounds_min_m),
+            "magnetic_bounds_max_m": list(self.magnetic_bounds_max_m),
+            "airbox_bounds_min_m": list(self.airbox_bounds_min_m),
+            "airbox_bounds_max_m": list(self.airbox_bounds_max_m),
+            "magnetic_bounds_relative_error": self.magnetic_bounds_relative_error,
+            "airbox_bounds_relative_error": self.airbox_bounds_relative_error,
+            "jacobian_minima_m3_by_family": dict(self.jacobian_minima_m3_by_family),
+            "quality_metric": self.quality_metric,
+            "scaled_jacobian_minima_by_family": dict(self.scaled_jacobian_minima_by_family),
+            "scaled_jacobian_p05_by_family": dict(self.scaled_jacobian_p05_by_family),
+            "magnetic_volume_m3": self.magnetic_volume_m3,
+            "expected_magnetic_volume_m3": self.expected_magnetic_volume_m3,
+            "magnetic_relative_volume_error": self.magnetic_relative_volume_error,
+            "air_volume_m3": self.air_volume_m3,
+            "shared_domain_volume_m3": self.shared_domain_volume_m3,
+            "expected_shared_domain_volume_m3": self.expected_shared_domain_volume_m3,
+            "shared_domain_relative_volume_error": self.shared_domain_relative_volume_error,
+            "marker_coverage_complete": self.marker_coverage_complete,
+            "nonconforming_face_count": self.nonconforming_face_count,
+            "orphan_face_count": self.orphan_face_count,
+            "nonmanifold_face_count": self.nonmanifold_face_count,
+            "coincident_interface_face_count": self.coincident_interface_face_count,
+            "deterministic_inputs": dict(self.deterministic_inputs),
+            "fallbacks_triggered": list(self.fallbacks_triggered),
+            "topology_fingerprint_version": self.topology_fingerprint_version,
+            "topology_fingerprint": self.topology_fingerprint,
+            "certificate_digest": self.certificate_digest,
+            "gmsh_version": self.gmsh_version,
+            "strategy": self.strategy,
+            "effective_gmsh_thread_count": self.effective_gmsh_thread_count,
+        }
+        if self.spacer_regions:
+            result["spacer_regions"] = [spacer.to_dict() for spacer in self.spacer_regions]
+        if self.body_separation_pairs:
+            result["body_separation_pairs"] = [pair.to_dict() for pair in self.body_separation_pairs]
+        if self.interface_markers:
+            result["interface_markers"] = [marker.to_dict() for marker in self.interface_markers]
+        if self.scalar_potential_tie_pairs:
+            result["scalar_potential_tie_pairs"] = [
+                [int(a), int(b)] for a, b in self.scalar_potential_tie_pairs
+            ]
+        if self.scalar_potential_tie_pairs_digest is not None:
+            result["scalar_potential_tie_pairs_digest"] = self.scalar_potential_tie_pairs_digest
+        if self.cell_family_counts_by_marker:
+            result["cell_family_counts_by_marker"] = dict(self.cell_family_counts_by_marker)
+        if self.cell_family_counts_by_part:
+            result["cell_family_counts_by_part"] = dict(self.cell_family_counts_by_part)
+        if self.facet_family_counts_by_role_marker:
+            result["facet_family_counts_by_role_marker"] = dict(self.facet_family_counts_by_role_marker)
+        return result
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "MixedLayerTopologyCertificateV3":
+        required = {
+            "schema_version",
+            "certificate_status",
+            "magnetic_regions",
+            "body_material_fields",
+            "requested_sweep_direction",
+            "resolved_sweep_direction",
+            "transition_shell_thickness_m",
+            "transition_shell_interface_tri3_count",
+            "interface_marker",
+            "outer_boundary_marker",
+            "magnetic_bounds_min_m",
+            "magnetic_bounds_max_m",
+            "airbox_bounds_min_m",
+            "airbox_bounds_max_m",
+            "magnetic_bounds_relative_error",
+            "airbox_bounds_relative_error",
+            "jacobian_minima_m3_by_family",
+            "quality_metric",
+            "scaled_jacobian_minima_by_family",
+            "scaled_jacobian_p05_by_family",
+            "magnetic_volume_m3",
+            "expected_magnetic_volume_m3",
+            "magnetic_relative_volume_error",
+            "air_volume_m3",
+            "shared_domain_volume_m3",
+            "expected_shared_domain_volume_m3",
+            "shared_domain_relative_volume_error",
+            "marker_coverage_complete",
+            "nonconforming_face_count",
+            "orphan_face_count",
+            "nonmanifold_face_count",
+            "coincident_interface_face_count",
+            "deterministic_inputs",
+            "topology_fingerprint_version",
+            "topology_fingerprint",
+            "certificate_digest",
+            "gmsh_version",
+            "strategy",
+            "effective_gmsh_thread_count",
+        }
+        optional = {
+            "spacer_regions",
+            "body_separation_pairs",
+            "interface_markers",
+            "scalar_potential_tie_pairs",
+            "scalar_potential_tie_pairs_digest",
+            "requested_algorithm_3d",
+            "transition_algorithm_3d",
+            "tetrahedral_algorithm_3d",
+            "optimizer",
+            "optimizer_iterations",
+            "fallbacks_triggered",
+            "cell_family_counts_by_marker",
+            "cell_family_counts_by_part",
+            "facet_family_counts_by_role_marker",
+        }
+        if not required.issubset(payload) or set(payload) - (required | optional):
+            raise ValueError("mixed v3 certificate has an unexpected field set")
+        raw_regions = payload["magnetic_regions"]
+        raw_spacers = payload.get("spacer_regions") or []
+        raw_pairs = payload.get("body_separation_pairs") or []
+        raw_ifaces = payload.get("interface_markers") or []
+        raw_fields = payload["body_material_fields"]
+        raw_ties = payload.get("scalar_potential_tie_pairs") or []
+        raw_fallbacks = payload.get("fallbacks_triggered") or []
+        if any(
+            not isinstance(item, list)
+            for item in (raw_regions, raw_spacers, raw_pairs, raw_ifaces, raw_fields, raw_ties, raw_fallbacks)
+        ):
+            raise TypeError("mixed v3 certificate array fields have invalid types")
+
+        def vector3(name: str) -> tuple[float, float, float]:
+            raw = payload[name]
+            if not isinstance(raw, list) or len(raw) != 3:
+                raise TypeError(f"mixed v3 certificate {name} must be a 3-element list")
+            return (float(raw[0]), float(raw[1]), float(raw[2]))
+
+        def float_map(name: str) -> dict[str, float]:
+            raw = payload[name]
+            if not isinstance(raw, Mapping):
+                raise TypeError(f"mixed v3 certificate {name} must be an object")
+            return {str(k): float(v) for k, v in raw.items()}
+
+        def nested_counts(name: str) -> dict[str, dict[str, int]]:
+            raw = payload.get(name) or {}
+            if not isinstance(raw, Mapping):
+                raise TypeError(f"mixed v3 certificate {name} must be an object")
+            return _normalize_nested_counts(dict(raw), name)
+
+        ties: list[tuple[int, int]] = []
+        for entry in raw_ties:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise TypeError("mixed v3 scalar_potential_tie_pairs entries must be 2-element lists")
+            ties.append((_mixed_v3_exact_int(entry[0], "tie_pair[0]"), _mixed_v3_exact_int(entry[1], "tie_pair[1]")))
+
+        tie_digest = payload.get("scalar_potential_tie_pairs_digest")
+        optimizer = payload.get("optimizer")
+        return cls(
+            schema_version=str(payload["schema_version"]),
+            certificate_status=str(payload["certificate_status"]),
+            magnetic_regions=tuple(MagneticRegionV3.from_dict(item) for item in raw_regions),
+            spacer_regions=tuple(SpacerRegionV3.from_dict(item) for item in raw_spacers),
+            body_separation_pairs=tuple(BodyPairContactV3.from_dict(item) for item in raw_pairs),
+            interface_markers=tuple(InterfaceMarkerV3.from_dict(item) for item in raw_ifaces),
+            body_material_fields=tuple(BodyMaterialFieldV3.from_dict(item) for item in raw_fields),
+            scalar_potential_tie_pairs=tuple(ties),
+            scalar_potential_tie_pairs_digest=str(tie_digest) if tie_digest is not None else None,
+            requested_algorithm_3d=_mixed_v3_exact_int(payload.get("requested_algorithm_3d", 1), "requested_algorithm_3d", minimum=1),
+            transition_algorithm_3d=_mixed_v3_exact_int(payload.get("transition_algorithm_3d", 1), "transition_algorithm_3d", minimum=1),
+            tetrahedral_algorithm_3d=_mixed_v3_exact_int(payload.get("tetrahedral_algorithm_3d", 1), "tetrahedral_algorithm_3d", minimum=1),
+            optimizer=str(optimizer) if optimizer is not None else None,
+            optimizer_iterations=_mixed_v3_exact_int(payload.get("optimizer_iterations", 0), "optimizer_iterations", minimum=0),
+            requested_sweep_direction=str(payload["requested_sweep_direction"]),
+            resolved_sweep_direction=str(payload["resolved_sweep_direction"]),
+            transition_shell_thickness_m=float(payload["transition_shell_thickness_m"]),  # type: ignore[arg-type]
+            transition_shell_interface_tri3_count=_mixed_v3_exact_int(payload["transition_shell_interface_tri3_count"], "transition_shell_interface_tri3_count", minimum=0),
+            interface_marker=_mixed_v3_exact_int(payload["interface_marker"], "interface_marker", minimum=1),
+            outer_boundary_marker=_mixed_v3_exact_int(payload["outer_boundary_marker"], "outer_boundary_marker", minimum=1),
+            magnetic_bounds_min_m=vector3("magnetic_bounds_min_m"),
+            magnetic_bounds_max_m=vector3("magnetic_bounds_max_m"),
+            airbox_bounds_min_m=vector3("airbox_bounds_min_m"),
+            airbox_bounds_max_m=vector3("airbox_bounds_max_m"),
+            magnetic_bounds_relative_error=float(payload["magnetic_bounds_relative_error"]),  # type: ignore[arg-type]
+            airbox_bounds_relative_error=float(payload["airbox_bounds_relative_error"]),  # type: ignore[arg-type]
+            jacobian_minima_m3_by_family=float_map("jacobian_minima_m3_by_family"),
+            quality_metric=str(payload["quality_metric"]),
+            scaled_jacobian_minima_by_family=float_map("scaled_jacobian_minima_by_family"),
+            scaled_jacobian_p05_by_family=float_map("scaled_jacobian_p05_by_family"),
+            magnetic_volume_m3=float(payload["magnetic_volume_m3"]),  # type: ignore[arg-type]
+            expected_magnetic_volume_m3=float(payload["expected_magnetic_volume_m3"]),  # type: ignore[arg-type]
+            magnetic_relative_volume_error=float(payload["magnetic_relative_volume_error"]),  # type: ignore[arg-type]
+            air_volume_m3=float(payload["air_volume_m3"]),  # type: ignore[arg-type]
+            shared_domain_volume_m3=float(payload["shared_domain_volume_m3"]),  # type: ignore[arg-type]
+            expected_shared_domain_volume_m3=float(payload["expected_shared_domain_volume_m3"]),  # type: ignore[arg-type]
+            shared_domain_relative_volume_error=float(payload["shared_domain_relative_volume_error"]),  # type: ignore[arg-type]
+            marker_coverage_complete=bool(payload["marker_coverage_complete"]),
+            nonconforming_face_count=_mixed_v3_exact_int(payload["nonconforming_face_count"], "nonconforming_face_count", minimum=0),
+            orphan_face_count=_mixed_v3_exact_int(payload["orphan_face_count"], "orphan_face_count", minimum=0),
+            nonmanifold_face_count=_mixed_v3_exact_int(payload["nonmanifold_face_count"], "nonmanifold_face_count", minimum=0),
+            coincident_interface_face_count=_mixed_v3_exact_int(payload["coincident_interface_face_count"], "coincident_interface_face_count", minimum=0),
+            deterministic_inputs=dict(payload["deterministic_inputs"]),  # type: ignore[arg-type]
+            fallbacks_triggered=tuple(str(item) for item in raw_fallbacks),
+            topology_fingerprint_version=str(payload["topology_fingerprint_version"]),
+            topology_fingerprint=str(payload["topology_fingerprint"]),
+            certificate_digest=str(payload["certificate_digest"]),
+            gmsh_version=str(payload["gmsh_version"]),
+            strategy=str(payload["strategy"]),
+            effective_gmsh_thread_count=_mixed_v3_exact_int(payload["effective_gmsh_thread_count"], "effective_gmsh_thread_count", minimum=1),
+            cell_family_counts_by_marker=nested_counts("cell_family_counts_by_marker"),
+            cell_family_counts_by_part=nested_counts("cell_family_counts_by_part"),
+            facet_family_counts_by_role_marker=nested_counts("facet_family_counts_by_role_marker"),
+        )
+
+
+MixedLayerTopologyCertificateLike = (
+    MixedLayerTopologyCertificate
+    | MixedLayerTopologyCertificateV2
+    | MixedLayerTopologyCertificateV3
+)
 
 
 def _is_sha256_digest(value: object) -> bool:
@@ -2448,7 +4016,11 @@ class MeshData:
             raise TypeError("realization_report must be a MeshRealizationReport")
         if self.mixed_layer_topology_certificate is not None and not isinstance(
             self.mixed_layer_topology_certificate,
-            (MixedLayerTopologyCertificate, MixedLayerTopologyCertificateV2),
+            (
+                MixedLayerTopologyCertificate,
+                MixedLayerTopologyCertificateV2,
+                MixedLayerTopologyCertificateV3,
+            ),
         ):
             raise TypeError(
                 "mixed_layer_topology_certificate must be a supported mixed certificate"
@@ -2692,6 +4264,9 @@ class MeshData:
             return
         if isinstance(certificate, MixedLayerTopologyCertificateV2):
             self._validate_mixed_layer_topology_certificate_v2(certificate)
+            return
+        if isinstance(certificate, MixedLayerTopologyCertificateV3):
+            self._validate_mixed_layer_topology_certificate_v3(certificate)
             return
 
         # The production certificate is minted by the native mixed-mesh
@@ -2955,6 +4530,262 @@ class MeshData:
                 owners.setdefault(int(node), set()).add(marker)
         if any(len(markers) > 1 for markers in owners.values()):
             raise ValueError("mixed v2 magnetic bodies share a mesh node without an interface operator")
+
+    def _validate_mixed_layer_topology_certificate_v3(
+        self,
+        certificate: MixedLayerTopologyCertificateV3,
+    ) -> None:
+        """Validate mixed_layer_topology_certificate.v3 against this exact mesh fail-closed."""
+        certificate.validate()
+        actual = self.topology_fingerprint_v3()
+        if certificate.topology_fingerprint != actual:
+            raise ValueError(
+                "mixed v3 certificate topology fingerprint is stale: "
+                f"certificate={certificate.topology_fingerprint}, actual={actual}"
+            )
+        if self.cell_mesh_parts.shape != (self.n_elements,):
+            raise ValueError("mixed v3 mesh must carry cell_mesh_parts for every cell")
+
+        marker_counts: dict[str, dict[str, int]] = {}
+        part_counts: dict[str, dict[str, int]] = {}
+        nonmagnetic_prism_count = 0
+        region_by_marker = {region.body_marker: region for region in certificate.magnetic_regions}
+        region_by_object = {region.object_id: region for region in certificate.magnetic_regions}
+        body_elements: dict[int, list[int]] = {marker: [] for marker in region_by_marker}
+        for ordinal, (family, marker, part) in enumerate(
+            zip(
+                self.cell_types.tolist(),
+                self.element_markers.tolist(),
+                self.cell_mesh_parts.tolist(),
+                strict=True,
+            )
+        ):
+            m_int = int(marker)
+            f_str = str(family)
+            p_str = str(part)
+            if p_str == "magnetic":
+                if m_int not in region_by_marker or f_str not in {"prism6", "tet4"}:
+                    raise ValueError(f"mixed v3 magnetic cell {ordinal} has invalid marker/family")
+                g_ord = (
+                    int(self.cell_global_ordinals[ordinal])
+                    if ordinal < len(self.cell_global_ordinals)
+                    else ordinal
+                )
+                body_elements[m_int].append(g_ord)
+            elif p_str == "transition_air":
+                if m_int != 0 or f_str not in {"prism6", "pyramid5", "tet4"}:
+                    raise ValueError(f"mixed v3 transition_air cell {ordinal} has invalid marker/family")
+                if f_str == "prism6":
+                    nonmagnetic_prism_count += 1
+            elif p_str == "far_air":
+                if not certificate.has_airbox() or m_int != 0 or f_str != "tet4":
+                    raise ValueError(f"mixed v3 far_air cell {ordinal} is invalid for strategy {certificate.strategy!r}")
+            else:
+                raise ValueError(f"mixed v3 cell {ordinal} has unsupported mesh part {p_str!r}")
+            marker_counts.setdefault(str(m_int), {})[f_str] = (
+                marker_counts.setdefault(str(m_int), {}).get(f_str, 0) + 1
+            )
+            part_counts.setdefault(p_str, {})[f_str] = (
+                part_counts.setdefault(p_str, {}).get(f_str, 0) + 1
+            )
+
+        if marker_counts != certificate.cell_family_counts_by_marker:
+            raise ValueError("mixed v3 certificate cell_family_counts_by_marker disagrees with mesh")
+        if part_counts != certificate.cell_family_counts_by_part:
+            raise ValueError("mixed v3 certificate cell_family_counts_by_part disagrees with mesh")
+        facet_counts = _facet_counts_by_role_marker(self)
+        if facet_counts != certificate.facet_family_counts_by_role_marker:
+            raise ValueError("mixed v3 certificate facet_family_counts_by_role_marker disagrees with mesh")
+        expected_spacer_prisms = sum(s.prism_element_count for s in certificate.spacer_regions)
+        if nonmagnetic_prism_count != expected_spacer_prisms:
+            raise ValueError(
+                f"mixed v3 nonmagnetic prism6 count {nonmagnetic_prism_count} disagrees with spacer_regions sum {expected_spacer_prisms}"
+            )
+
+        body_nodes: dict[int, NDArray[np.int64]] = {}
+        body_node_sets: dict[int, set[int]] = {}
+        body_bounds: dict[int, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
+        for marker, region in region_by_marker.items():
+            if marker_counts.get(str(marker), {}) != region.cell_family_counts:
+                raise ValueError(f"mixed v3 region {region.object_id!r} cell counts disagree with mesh")
+            ordinals = np.flatnonzero(self.element_markers == marker)
+            if not len(ordinals):
+                raise ValueError(f"mixed v3 region {region.object_id!r} has no cells")
+            nodes = np.unique(
+                np.concatenate([self.cell_node_ids(int(index)) for index in ordinals])
+            ).astype(np.int64, copy=False)
+            body_nodes[marker] = nodes
+            body_node_sets[marker] = set(int(n) for n in nodes.tolist())
+            if (
+                len(nodes) != region.node_count
+                or len(body_elements[marker]) != region.element_count
+                or _mixed_v3_node_order_digest(nodes) != region.node_order_digest
+                or _mixed_v3_element_order_digest(body_elements[marker]) != region.element_order_digest
+            ):
+                raise ValueError(
+                    f"mixed v3 region {region.object_id!r} node/element counts or order digests disagree with mesh"
+                )
+            pts = self.nodes[nodes]
+            body_bounds[marker] = (np.min(pts, axis=0), np.max(pts, axis=0))
+            if region.exact_sweep is not None:
+                sweep = region.exact_sweep
+                axis = {"x": 0, "y": 1, "z": 2}[sweep.sweep_direction_resolved]
+                coords = sorted(float(self.nodes[int(n), axis]) for n in nodes.tolist())
+                planes: list[float] = []
+                for c in coords:
+                    if not planes or abs(c - planes[-1]) > sweep.plane_tolerance_m:
+                        planes.append(c)
+                if (
+                    len(planes) != sweep.realized_layer_count + 1
+                    or len(planes) != len(sweep.magnetic_plane_coordinates_m)
+                    or any(
+                        abs(a - b) > sweep.plane_tolerance_m
+                        for a, b in zip(planes, sweep.magnetic_plane_coordinates_m, strict=True)
+                    )
+                    or sweep.topology_fingerprint != actual
+                    or sweep.node_order_digest != region.node_order_digest
+                ):
+                    raise ValueError(
+                        f"mixed v3 exact_sweep evidence for {region.object_id!r} disagrees with mesh"
+                    )
+
+        # Verify interface markers against mesh facets.
+        facet_by_global_ordinal: dict[int, int] = {}
+        for ordinal in range(self.n_boundary_faces):
+            g_ord = (
+                int(self.facet_global_ordinals[ordinal])
+                if ordinal < len(self.facet_global_ordinals)
+                else ordinal
+            )
+            facet_by_global_ordinal[g_ord] = ordinal
+
+        def tri_area(node_triple: tuple[int, int, int]) -> float:
+            pa = self.nodes[node_triple[0]]
+            pb = self.nodes[node_triple[1]]
+            pc = self.nodes[node_triple[2]]
+            return 0.5 * float(np.linalg.norm(np.cross(pb - pa, pc - pa)))
+
+        for iface in certificate.interface_markers:
+            minus_reg = region_by_object[iface.minus_object_id]
+            minus_set = body_node_sets[minus_reg.body_marker]
+            plus_set = (
+                body_node_sets[region_by_object[iface.plus_object_id].body_marker]
+                if iface.plus_object_id is not None
+                else None
+            )
+            total_area = 0.0
+            for pair in iface.facet_pairs:
+                m_ord = facet_by_global_ordinal.get(pair.minus_facet_global_ordinal)
+                p_ord = facet_by_global_ordinal.get(pair.plus_facet_global_ordinal)
+                if m_ord is None or p_ord is None:
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} references missing facet ordinal")
+                if (
+                    str(self.facet_types[m_ord]) != "tri3"
+                    or str(self.facet_types[p_ord]) != "tri3"
+                    or int(self.boundary_markers[m_ord]) != iface.minus_facet_marker
+                    or int(self.boundary_markers[p_ord]) != iface.plus_facet_marker
+                ):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} facet pair type/marker mismatch")
+                if (
+                    sorted(pair.minus_nodes) != sorted(int(n) for n in self.facet_node_ids(m_ord).tolist())
+                    or sorted(pair.plus_nodes) != sorted(int(n) for n in self.facet_node_ids(p_ord).tolist())
+                ):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} facet pair nodes disagree with mesh")
+                if not all(n in minus_set for n in pair.minus_nodes) or (
+                    plus_set is None or not all(n in plus_set for n in pair.plus_nodes)
+                ):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} facet pair nodes outside claimed bodies")
+                mean_area = 0.5 * (tri_area(pair.minus_nodes) + tri_area(pair.plus_nodes))
+                if not math.isclose(pair.area_m2, mean_area, rel_tol=1.0e-11, abs_tol=1.0e-30):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} facet pair area disagrees with mesh")
+                total_area += mean_area
+            for facet in iface.single_sided_facets:
+                f_ord = facet_by_global_ordinal.get(facet.facet_global_ordinal)
+                if f_ord is None:
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} references missing facet ordinal")
+                if (
+                    str(self.facet_types[f_ord]) != "tri3"
+                    or int(self.boundary_markers[f_ord]) != iface.minus_facet_marker
+                ):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} single-sided facet type/marker mismatch")
+                if sorted(facet.nodes) != sorted(int(n) for n in self.facet_node_ids(f_ord).tolist()):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} single-sided facet nodes disagree with mesh")
+                if not all(n in minus_set for n in facet.nodes):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} single-sided facet nodes outside minus body")
+                area = tri_area(facet.nodes)
+                if not math.isclose(facet.area_m2, area, rel_tol=1.0e-11, abs_tol=1.0e-30):
+                    raise ValueError(f"mixed v3 interface {iface.marker_name!r} single-sided facet area disagrees with mesh")
+                total_area += area
+            if not math.isclose(iface.area_m2, total_area, rel_tol=1.0e-11, abs_tol=1.0e-30):
+                raise ValueError(f"mixed v3 interface {iface.marker_name!r} total area_m2 disagrees with mesh")
+
+        # Verify body_separation_pairs shared_node_count, AABB gap, split tie-pairs, and uncertified shared nodes.
+        conformal_marker_pairs: set[tuple[int, int]] = set()
+        tie_pair_set = {
+            (a, b) if a <= b else (b, a) for a, b in certificate.scalar_potential_tie_pairs
+        }
+        for pair in certificate.body_separation_pairs:
+            reg_a = region_by_object[pair.body_a]
+            reg_b = region_by_object[pair.body_b]
+            actual_shared = len(body_node_sets[reg_a.body_marker] & body_node_sets[reg_b.body_marker])
+            if actual_shared != pair.shared_node_count:
+                raise ValueError(
+                    f"mixed v3 body pair {pair.body_a!r}/{pair.body_b!r} shared_node_count disagrees with mesh"
+                )
+            bmin_a, bmax_a = body_bounds[reg_a.body_marker]
+            bmin_b, bmax_b = body_bounds[reg_b.body_marker]
+            sep = np.maximum(np.maximum(bmin_a - bmax_b, bmin_b - bmax_a), 0.0)
+            actual_gap = float(np.linalg.norm(sep))
+            if not math.isclose(pair.min_gap_m, actual_gap, rel_tol=1.0e-11, abs_tol=1.0e-15):
+                raise ValueError(
+                    f"mixed v3 body pair {pair.body_a!r}/{pair.body_b!r} min_gap_m disagrees with mesh"
+                )
+            if pair.contact_state == "touching_conformal":
+                m_a, m_b = reg_a.body_marker, reg_b.body_marker
+                conformal_marker_pairs.add((m_a, m_b) if m_a <= m_b else (m_b, m_a))
+            elif pair.contact_state == "touching_split_interface":
+                iface = certificate.interface_marker_by_name(pair.interface_marker_name or "")
+                if iface is None:
+                    raise ValueError(f"mixed v3 split interface {pair.interface_marker_name!r} is missing")
+                for fp in iface.facet_pairs:
+                    for k in range(3):
+                        u, v = fp.minus_nodes[k], fp.plus_nodes[k]
+                        key = (u, v) if u <= v else (v, u)
+                        if u == v or key not in tie_pair_set:
+                            raise ValueError(
+                                f"mixed v3 touching_split_interface {iface.marker_name!r} missing tie pair ({u}, {v})"
+                            )
+
+        node_owners: dict[int, set[int]] = {}
+        for marker, nset in body_node_sets.items():
+            for node in nset:
+                node_owners.setdefault(node, set()).add(marker)
+        for node, markers in node_owners.items():
+            if len(markers) <= 1:
+                continue
+            ordered_markers = sorted(markers)
+            for i in range(len(ordered_markers)):
+                for j in range(i + 1, len(ordered_markers)):
+                    mpair = (ordered_markers[i], ordered_markers[j])
+                    if mpair not in conformal_marker_pairs:
+                        raise ValueError(
+                            f"mixed v3 magnetic node {node} is shared by uncertified body markers {mpair}"
+                        )
+
+        # Verify body material field digests.
+        for material in certificate.body_material_fields:
+            region = region_by_object[material.object_id]
+            expected_digest = _mixed_v3_body_material_field_digest(
+                material,
+                topology_fingerprint_version=certificate.topology_fingerprint_version,
+                topology_fingerprint=actual,
+                body_marker=region.body_marker,
+                material_marker=region.material_marker,
+            )
+            if material.field_digest != expected_digest:
+                raise ValueError(
+                    f"mixed v3 body material field digest for {material.object_id!r} is stale"
+                )
 
     def _validate_mixed_layer_topology_certificate_binding(
         self,
@@ -3692,7 +5523,7 @@ class MeshData:
         accepted geometry pass in performance-sensitive serialization paths.
         """
         certificate = self.mixed_layer_topology_certificate
-        if certificate is None:
+        if certificate is None or isinstance(certificate, MixedLayerTopologyCertificateV3):
             return False
         try:
             from fullmag import _core
@@ -4341,7 +6172,14 @@ def _mixed_layer_topology_certificate_from_serialized(
 ) -> MixedLayerTopologyCertificateLike | None:
     if value is None:
         return None
-    if isinstance(value, (MixedLayerTopologyCertificate, MixedLayerTopologyCertificateV2)):
+    if isinstance(
+        value,
+        (
+            MixedLayerTopologyCertificate,
+            MixedLayerTopologyCertificateV2,
+            MixedLayerTopologyCertificateV3,
+        ),
+    ):
         return value
     if isinstance(value, dict):
         schema_version = value.get("schema_version")
@@ -4349,6 +6187,8 @@ def _mixed_layer_topology_certificate_from_serialized(
             return MixedLayerTopologyCertificate.from_dict(value)
         if schema_version == "mixed_layer_topology_certificate.v2":
             return MixedLayerTopologyCertificateV2.from_dict(value)
+        if schema_version == MIXED_CERTIFICATE_V3_SCHEMA_VERSION:
+            return MixedLayerTopologyCertificateV3.from_dict(value)
         raise ValueError(
             "serialized mixed_layer_topology_certificate has an unsupported schema_version"
         )
@@ -5957,6 +7797,155 @@ def _rebuild_mixed_layer_topology_certificate_v2(
         ),
         topology_fingerprint_version=topology_fingerprint_version,
         topology_fingerprint=topology_fingerprint,
+    )
+    return replace(mesh, mixed_layer_topology_certificate=certificate)
+
+
+def _rebuild_mixed_layer_topology_certificate_v3(
+    mesh: MeshData,
+    template: MixedLayerTopologyCertificateV3,
+    *,
+    authored_scale: float = 1.0,
+) -> MeshData:
+    """Rebind a v3 certificate after a qualified isotropic coordinate scale."""
+    scale = float(authored_scale)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("mixed v3 certificate scale must be finite and positive")
+    area_scale = scale**2
+    volume_scale = scale**3
+
+    def scale_vector(values: tuple[float, float, float]) -> tuple[float, float, float]:
+        return tuple(float(value * scale) for value in values)  # type: ignore[return-value]
+
+    topology_fingerprint = mesh.topology_fingerprint_v3()
+    regions: list[MagneticRegionV3] = []
+    for region in template.magnetic_regions:
+        sweep = region.exact_sweep
+        if sweep is not None:
+            sweep = replace(
+                sweep,
+                magnetic_plane_coordinates_m=tuple(
+                    float(value * scale)
+                    for value in sweep.magnetic_plane_coordinates_m
+                ),
+                plane_tolerance_m=float(sweep.plane_tolerance_m * scale),
+                topology_fingerprint_version="v3",
+                topology_fingerprint=topology_fingerprint,
+            )
+        radii = (
+            (float(region.frustum_radii_m[0] * scale), float(region.frustum_radii_m[1] * scale))
+            if region.frustum_radii_m is not None
+            else None
+        )
+        regions.append(
+            replace(
+                region,
+                frustum_radii_m=radii,
+                volume_m3=float(region.volume_m3 * volume_scale),
+                exact_sweep=sweep,
+            )
+        )
+
+    spacers = tuple(
+        replace(
+            spacer,
+            thickness_m=float(spacer.thickness_m * scale),
+            z_bounds_m=(
+                float(spacer.z_bounds_m[0] * scale),
+                float(spacer.z_bounds_m[1] * scale),
+            ),
+            volume_m3=float(spacer.volume_m3 * volume_scale),
+        )
+        for spacer in template.spacer_regions
+    )
+    pairs = tuple(
+        replace(pair, min_gap_m=float(pair.min_gap_m * scale))
+        for pair in template.body_separation_pairs
+    )
+    ifaces: list[InterfaceMarkerV3] = []
+    for iface in template.interface_markers:
+        scaled_pairs = tuple(
+            replace(fp, area_m2=float(fp.area_m2 * area_scale))
+            for fp in iface.facet_pairs
+        )
+        scaled_singles = tuple(
+            replace(sf, area_m2=float(sf.area_m2 * area_scale))
+            for sf in iface.single_sided_facets
+        )
+        ifaces.append(
+            InterfaceMarkerV3(
+                marker_name=iface.marker_name,
+                minus_facet_marker=iface.minus_facet_marker,
+                plus_facet_marker=iface.plus_facet_marker,
+                minus_object_id=iface.minus_object_id,
+                plus_object_id=iface.plus_object_id,
+                unit_normal=iface.unit_normal,
+                pairing_kind=iface.pairing_kind,
+                facet_count=iface.facet_count,
+                area_m2=float(iface.area_m2 * area_scale),
+                max_in_plane_offset_m=float(iface.max_in_plane_offset_m * scale),
+                facet_pairs=scaled_pairs,
+                single_sided_facets=scaled_singles,
+                interface_topology_digest="",
+            )
+        )
+    region_by_object_id = {region.object_id: region for region in regions}
+    material_fields: list[BodyMaterialFieldV3] = []
+    for field_item in template.body_material_fields:
+        region = region_by_object_id[field_item.object_id]
+        material_fields.append(
+            replace(
+                field_item,
+                field_digest=_mixed_v3_body_material_field_digest(
+                    field_item,
+                    topology_fingerprint_version="v3",
+                    topology_fingerprint=topology_fingerprint,
+                    body_marker=region.body_marker,
+                    material_marker=region.material_marker,
+                ),
+            )
+        )
+    regions_tuple = tuple(regions)
+    ifaces_tuple = tuple(ifaces)
+    fields_tuple = tuple(material_fields)
+    cert_digest = _mixed_v3_certificate_digest_from_summary(
+        schema_version=template.schema_version,
+        strategy=template.strategy,
+        topology_fingerprint_version="v3",
+        topology_fingerprint=topology_fingerprint,
+        magnetic_regions=regions_tuple,
+        spacer_regions=spacers,
+        body_separation_pairs=pairs,
+        interface_markers=ifaces_tuple,
+        body_material_fields=fields_tuple,
+        scalar_potential_tie_pairs_digest=template.scalar_potential_tie_pairs_digest,
+    )
+    certificate = replace(
+        template,
+        magnetic_regions=regions_tuple,
+        spacer_regions=spacers,
+        body_separation_pairs=pairs,
+        interface_markers=ifaces_tuple,
+        body_material_fields=fields_tuple,
+        transition_shell_thickness_m=float(template.transition_shell_thickness_m * scale),
+        magnetic_bounds_min_m=scale_vector(template.magnetic_bounds_min_m),
+        magnetic_bounds_max_m=scale_vector(template.magnetic_bounds_max_m),
+        airbox_bounds_min_m=scale_vector(template.airbox_bounds_min_m),
+        airbox_bounds_max_m=scale_vector(template.airbox_bounds_max_m),
+        jacobian_minima_m3_by_family={
+            family: float(value * volume_scale)
+            for family, value in template.jacobian_minima_m3_by_family.items()
+        },
+        magnetic_volume_m3=float(template.magnetic_volume_m3 * volume_scale),
+        expected_magnetic_volume_m3=float(template.expected_magnetic_volume_m3 * volume_scale),
+        air_volume_m3=float(template.air_volume_m3 * volume_scale),
+        shared_domain_volume_m3=float(template.shared_domain_volume_m3 * volume_scale),
+        expected_shared_domain_volume_m3=float(
+            template.expected_shared_domain_volume_m3 * volume_scale
+        ),
+        topology_fingerprint_version="v3",
+        topology_fingerprint=topology_fingerprint,
+        certificate_digest=cert_digest,
     )
     return replace(mesh, mixed_layer_topology_certificate=certificate)
 

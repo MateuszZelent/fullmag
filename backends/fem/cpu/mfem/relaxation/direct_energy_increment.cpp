@@ -4,7 +4,10 @@
 #include "cpu/mfem/interactions/anisotropy_cubic.hpp"
 #include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
 #include "cpu/mfem/interactions/demag_poisson_energy.hpp"
+#include "cpu/mfem/interactions/exchange_bias.hpp"
 #include "cpu/mfem/interactions/exchange_energy_difference.hpp"
+#include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
+#include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/interactions/zeeman_energy.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
@@ -30,12 +33,32 @@ relaxation::EnergyDifference direct_energy_difference(
     const fullmag_fem_step_stats &trial_stats,
     std::string &error)
 {
+    if (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled) {
+        error = std::string(algorithm_name) +
+            " rejects non-conservative MTJ interface-STT tunnel transport in conservative minimization";
+        relaxation::EnergyDifference invalid{};
+        invalid.delta_joules = invalid.absolute_term_sum_joules =
+            invalid.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+        return invalid;
+    }
+    if (ctx.interfacial_anisotropy.enabled &&
+        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        error = std::string(algorithm_name) +
+            " rejects non-variational m-dependent VCMA interfacial anisotropy in conservative minimization";
+        relaxation::EnergyDifference invalid{};
+        invalid.delta_joules = invalid.absolute_term_sum_joules =
+            invalid.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+        return invalid;
+    }
     const auto demag = demag_poisson_energy_difference_from_endpoint_fields(
         ctx, previous_m, trial_m, previous_h_demag, ctx.demag.h_xyz);
     const auto zeeman = zeeman_energy_difference_from_field(ctx, previous_m, trial_m);
     const auto uniaxial = uniaxial_anisotropy_energy_difference(ctx, previous_m, trial_m);
     const auto exchange = exchange_energy_difference(
         ctx, previous_m, trial_m, true, error);
+    const auto iec = interlayer_exchange_energy_difference(ctx, previous_m, trial_m);
+    const auto eb = exchange_bias_energy_difference(ctx, previous_m, trial_m);
+    const auto ipma = interfacial_anisotropy_energy_difference(ctx, previous_m, trial_m);
     double current_cubic_energy = 0.0;
     double trial_cubic_energy = 0.0;
     std::vector<double> cubic_field_scratch;
@@ -106,13 +129,19 @@ relaxation::EnergyDifference direct_energy_difference(
         return result;
     }
     result.delta_joules = demag.delta_joules + zeeman.delta_joules +
-        uniaxial.delta_joules + exchange.delta_joules + residual_delta;
+        uniaxial.delta_joules + exchange.delta_joules +
+        iec.delta_joules + eb.delta_joules + ipma.delta_joules + residual_delta;
     result.absolute_term_sum_joules = demag.absolute_term_sum_joules +
         zeeman.absolute_term_sum_joules + uniaxial.absolute_term_sum_joules +
-        exchange.absolute_term_sum_joules + residual_operand_abs;
+        exchange.absolute_term_sum_joules +
+        iec.absolute_term_sum_joules + eb.absolute_term_sum_joules +
+        ipma.absolute_term_sum_joules + residual_operand_abs;
     result.roundoff_bound_joules = demag.roundoff_bound_joules +
         zeeman.roundoff_bound_joules + uniaxial.roundoff_bound_joules +
         exchange.roundoff_bound_joules +
+        relaxation::reduction_roundoff_bound(iec.scalar_term_count) * iec.absolute_term_sum_joules +
+        relaxation::reduction_roundoff_bound(eb.scalar_term_count) * eb.absolute_term_sum_joules +
+        relaxation::reduction_roundoff_bound(ipma.scalar_term_count) * ipma.absolute_term_sum_joules +
         relaxation::reduction_roundoff_bound(8u) * residual_operand_abs;
     if (!std::isfinite(result.delta_joules) ||
         !std::isfinite(result.absolute_term_sum_joules) ||
