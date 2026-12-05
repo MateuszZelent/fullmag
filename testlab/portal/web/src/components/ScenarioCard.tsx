@@ -9,6 +9,7 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -31,6 +32,7 @@ export interface ScenarioCardProps {
   readonly onVerifyVersion?: (versionId: string) => void;
   readonly onActivateVersion?: (versionId: string, criteriaApproved: boolean) => void;
   readonly onRollbackVersion?: () => void;
+  readonly onDeleteScenario?: (scenarioId: string) => void;
   readonly onOpenYamlTab: () => void;
   readonly queueing: boolean;
   readonly environments?: readonly EnvironmentRecord[];
@@ -164,164 +166,189 @@ export function ScenarioCard(props: ScenarioCardProps) {
             <p className="tl-surface-card__subtitle">{version.goal}</p>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-            {props.environments && props.onSelectEnvironment ? (
-              <select
-                className="tl-select"
-                style={{ width: 210, height: 32, fontSize: 12 }}
-                aria-label="Wybierz środowisko uruchomienia"
-                data-testid="card-env-select"
-                value={props.selectedEnvironmentId ?? ""}
-                onChange={(e) => props.onSelectEnvironment?.(e.target.value)}
-              >
-                {props.environments
-                  .filter((e) => e.supported_modes.includes(scenario.mode))
-                  .map((e) => (
-                    <option key={e.environment_id} value={e.environment_id}>
-                      {e.name}
-                    </option>
-                  ))}
-              </select>
-            ) : null}
-            {props.environments?.find((e) => e.environment_id === props.selectedEnvironmentId)
-              ?.capabilities.includes("fullmag-checkout-provision") &&
-            props.onSelectCheckout ? (
-              <>
+          <div className="tl-card-toolbar">
+            <div className="tl-card-target-row">
+              {props.environments && props.onSelectEnvironment ? (
                 <select
-                  className="tl-select tl-input--mono"
-                  style={{ width: 215, height: 32, fontSize: 12 }}
-                  aria-label="Wybierz checkout Fullmag"
-                  data-testid="card-checkout-select"
-                  value={props.selectedCheckout || "master"}
-                  onChange={(e) => props.onSelectCheckout?.(e.target.value)}
+                  className="tl-select"
+                  aria-label="Wybierz środowisko uruchomienia"
+                  data-testid="card-env-select"
+                  title={
+                    props.environments.find((e) => e.environment_id === props.selectedEnvironmentId)
+                      ?.name ?? "Środowisko uruchomienia"
+                  }
+                  value={props.selectedEnvironmentId ?? ""}
+                  onChange={(e) => props.onSelectEnvironment?.(e.target.value)}
                 >
-                  {(props.checkouts && props.checkouts.length > 0
-                    ? props.checkouts
-                    : [{ checkout_id: "master", label: "master", running: false, healthy: false }]
-                  ).map((c) => (
-                    <option key={c.checkout_id} value={c.checkout_id}>
-                      {c.label} {c.healthy ? "(online)" : "(zbuduje)"}
-                    </option>
-                  ))}
+                  {props.environments
+                    .filter((e) => e.supported_modes.includes(scenario.mode))
+                    .map((e) => (
+                      <option key={e.environment_id} value={e.environment_id}>
+                        {e.name}
+                      </option>
+                    ))}
                 </select>
-                {props.onSelectProvisionMode ? (
+              ) : null}
+              {props.environments?.find((e) => e.environment_id === props.selectedEnvironmentId)
+                ?.capabilities.includes("fullmag-checkout-provision") &&
+              props.onSelectCheckout ? (
+                <>
                   <select
-                    className="tl-select"
-                    style={{ width: 155, height: 32, fontSize: 12 }}
-                    aria-label="Tryb przygotowania kontenera Fullmag"
-                    value={props.provisionMode ?? "reuse_or_build"}
-                    onChange={(e) =>
-                      props.onSelectProvisionMode?.(
-                        e.target.value as "reuse_or_build" | "rebuild",
-                      )
+                    className="tl-select tl-input--mono"
+                    aria-label="Wybierz checkout Fullmag"
+                    data-testid="card-checkout-select"
+                    title={
+                      props.checkouts?.find((c) => c.checkout_id === props.selectedCheckout)
+                        ?.label ?? "Checkout Fullmag"
                     }
+                    value={props.selectedCheckout || "master"}
+                    onChange={(e) => props.onSelectCheckout?.(e.target.value)}
                   >
-                    <option value="reuse_or_build">Użyj lub zbuduj</option>
-                    <option value="rebuild">Zawsze uruchom up</option>
+                    {(props.checkouts && props.checkouts.length > 0
+                      ? props.checkouts
+                      : [{ checkout_id: "master", label: "master", running: false, healthy: false }]
+                    ).map((c) => (
+                      <option key={c.checkout_id} value={c.checkout_id}>
+                        {c.checkout_id} {c.healthy ? "(online)" : "(zbuduje)"}
+                      </option>
+                    ))}
                   </select>
-                ) : null}
-              </>
-            ) : null}
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              style={{ paddingInline: 12 }}
-              onClick={props.onEditAsNewVersion}
-              data-testid="card-new-version-btn"
-            >
-              <FilePlus2 size={14} aria-hidden="true" />
-              <span>Nowa wersja</span>
-            </button>
-            <button
-              type="button"
-              className="fm-button fm-button--primary"
-              style={{ paddingInline: 14 }}
-              disabled={props.queueing}
-              onClick={() => props.onEnqueueRun(version.version_id)}
-              data-testid="card-enqueue-run-btn"
-            >
-              <Play size={14} aria-hidden="true" />
-              <span>{props.queueing ? "Kolejkowanie…" : "Uruchom pipeline (RUN)"}</span>
-            </button>
+                  {props.onSelectProvisionMode ? (
+                    <select
+                      className="tl-select"
+                      style={{ flex: "0 1 165px", minWidth: 145 }}
+                      aria-label="Tryb przygotowania kontenera Fullmag"
+                      value={props.provisionMode ?? "reuse_or_build"}
+                      onChange={(e) =>
+                        props.onSelectProvisionMode?.(
+                          e.target.value as "reuse_or_build" | "rebuild",
+                        )
+                      }
+                    >
+                      <option value="reuse_or_build">Użyj lub zbuduj</option>
+                      <option value="rebuild">Zawsze uruchom up</option>
+                    </select>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+
+            <div className="tl-card-actions-row">
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ paddingInline: 14 }}
+                disabled={props.queueing}
+                onClick={() => props.onEnqueueRun(version.version_id)}
+                data-testid="card-enqueue-run-btn"
+              >
+                <Play size={14} aria-hidden="true" />
+                <span>{props.queueing ? "Kolejkowanie…" : "Uruchom pipeline (RUN)"}</span>
+              </button>
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                style={{ paddingInline: 12 }}
+                onClick={props.onEditAsNewVersion}
+                data-testid="card-new-version-btn"
+              >
+                <FilePlus2 size={14} aria-hidden="true" />
+                <span>Nowa wersja</span>
+              </button>
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                style={{ paddingInline: 10, fontSize: 12 }}
+                onClick={() => setShowDiff((prev) => !prev)}
+                data-testid="card-toggle-diff-btn"
+              >
+                <FileDiff size={13} aria-hidden="true" />
+                <span>{showDiff ? "Ukryj Diff" : "Diff wersji"}</span>
+              </button>
+
+              {props.onVerifyVersion && hasExecutablePackage ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--secondary"
+                  style={{ paddingInline: 10, fontSize: 12 }}
+                  disabled={props.queueing}
+                  onClick={() => props.onVerifyVersion?.(version.version_id)}
+                  data-testid="card-verify-version-btn"
+                >
+                  <ShieldCheck size={13} aria-hidden="true" />
+                  <span>Kwalifikuj (3×)</span>
+                </button>
+              ) : null}
+
+              {props.onActivateVersion &&
+              version.qualification_status === "qualified" &&
+              !isActiveVersion ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--primary"
+                  style={{ paddingInline: 12, fontSize: 12 }}
+                  disabled={props.queueing}
+                  onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
+                  data-testid="card-activate-version-btn"
+                >
+                  <CheckCircle2 size={13} aria-hidden="true" />
+                  <span>Aktywuj wersję</span>
+                </button>
+              ) : null}
+
+              {props.onRollbackVersion && canRollback ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--ghost"
+                  style={{ paddingInline: 10, fontSize: 12 }}
+                  disabled={props.queueing}
+                  onClick={() => props.onRollbackVersion?.()}
+                  data-testid="card-rollback-version-btn"
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>Cofnij</span>
+                </button>
+              ) : null}
+
+              {props.onDeleteScenario ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--ghost"
+                  style={{
+                    marginLeft: "auto",
+                    paddingInline: 10,
+                    color: "var(--fm-danger-text, #ef4444)",
+                  }}
+                  disabled={props.queueing}
+                  title="Usuń scenariusz i jego historię uruchomień"
+                  data-testid="card-delete-scenario-btn"
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `Usunąć scenariusz '${scenario.scenario_id}' wraz z jego wersjami i uruchomieniami?`,
+                      )
+                    ) {
+                      props.onDeleteScenario?.(scenario.scenario_id);
+                    }
+                  }}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                  <span>Usuń</span>
+                </button>
+              ) : null}
+            </div>
           </div>
         </div>
 
-        {/* Stage 3 Lifecycle Controls: Diff, Qualification (3x), Activation & Rollback */}
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 8,
-            marginTop: 10,
-            paddingTop: 10,
-            borderTop: "1px solid var(--fm-border-subtle)",
-          }}
-        >
-          <button
-            type="button"
-            className="fm-button fm-button--secondary"
-            style={{ paddingInline: 10, fontSize: 12 }}
-            onClick={() => setShowDiff((prev) => !prev)}
-            data-testid="card-toggle-diff-btn"
-          >
-            <FileDiff size={13} aria-hidden="true" />
-            <span>{showDiff ? "Ukryj różnice (Diff)" : "Porównaj wersje (Diff)"}</span>
-          </button>
-
-          {props.onVerifyVersion && hasExecutablePackage ? (
-            <button
-              type="button"
-              className="fm-button fm-button--secondary"
-              style={{ paddingInline: 10, fontSize: 12 }}
-              disabled={props.queueing}
-              onClick={() => props.onVerifyVersion?.(version.version_id)}
-              data-testid="card-verify-version-btn"
-            >
-              <ShieldCheck size={13} aria-hidden="true" />
-              <span>Kwalifikuj (3× RUN)</span>
-            </button>
-          ) : null}
-
-          {props.onActivateVersion &&
-          version.qualification_status === "qualified" &&
-          !isActiveVersion ? (
-            <button
-              type="button"
-              className="fm-button fm-button--primary"
-              style={{ paddingInline: 12, fontSize: 12 }}
-              disabled={props.queueing}
-              onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
-              data-testid="card-activate-version-btn"
-            >
-              <CheckCircle2 size={13} aria-hidden="true" />
-              <span>Aktywuj wersję</span>
-            </button>
-          ) : null}
-
-          {props.onRollbackVersion && canRollback ? (
-            <button
-              type="button"
-              className="fm-button fm-button--ghost"
-              style={{ paddingInline: 10, fontSize: 12 }}
-              disabled={props.queueing}
-              onClick={() => props.onRollbackVersion?.()}
-              data-testid="card-rollback-version-btn"
-            >
-              <RotateCcw size={13} aria-hidden="true" />
-              <span>Cofnij do poprzedniej</span>
-            </button>
-          ) : null}
-        </div>
-
         {/* Version switcher & Git layout */}
-        <div className="tl-form-grid" style={{ marginTop: 10 }}>
+        <div className="tl-card-meta-grid">
           <div className="tl-fact-tile">
             <span className="tl-fact-tile__label">Wersja scenariusza</span>
             <select
               className="tl-select tl-input--mono"
               style={{ marginTop: 4, height: 28, fontSize: 12 }}
               aria-label="Wybierz wersję scenariusza"
+              title={version.version_id}
               value={version.version_id}
               onChange={(e) => props.onSelectVersion(e.target.value)}
             >

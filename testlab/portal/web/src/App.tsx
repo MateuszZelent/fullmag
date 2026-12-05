@@ -767,6 +767,31 @@ export function App() {
     }
   }, [refreshPortal, selectedScenario]);
 
+  const handleDeleteScenario = useCallback(
+    async (scenarioId: string) => {
+      setQueueingRun(true);
+      setBannerNotice(null);
+      try {
+        const res = await testlabApi.deleteScenario(scenarioId);
+        if (selectedScenario?.scenario_id === scenarioId) {
+          setSelectedScenario(null);
+          setSelectedVersionId(null);
+        }
+        setBannerNotice(
+          `Usunięto scenariusz '${scenarioId}' (oraz ${res.removed_runs} powiązanych uruchomień).`,
+        );
+        await refreshPortal();
+      } catch (error) {
+        setBannerNotice(
+          error instanceof Error ? `Błąd usuwania: ${error.message}` : "Błąd usuwania scenariusza.",
+        );
+      } finally {
+        setQueueingRun(false);
+      }
+    },
+    [refreshPortal, selectedScenario],
+  );
+
   // Global keyboard shortcuts (Control Room conventions + Alt+1 / Alt+2 mode switches)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1230,7 +1255,7 @@ export function App() {
                             </div>
 
                             <span
-                              className={`tl-pill ${
+                              className={`tl-pill tl-center-mode-badge ${
                                 activeMode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
                               }`}
                             >
@@ -1364,6 +1389,7 @@ export function App() {
                                   void handleActivateVersion(verId, approved)
                                 }
                                 onRollbackVersion={() => void handleRollbackVersion()}
+                                onDeleteScenario={(sid) => void handleDeleteScenario(sid)}
                                 onOpenYamlTab={() => setCenterTab("yaml")}
                                 queueing={queueingRun}
                                 environments={environments}

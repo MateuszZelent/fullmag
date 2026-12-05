@@ -8,6 +8,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -262,6 +264,105 @@ function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void
   }
 }
 
+interface LoopbackTargetProxy {
+  readonly baseUrl: string;
+  readonly close: () => Promise<void>;
+}
+
+async function startLoopbackTargetProxy(upstreamUrl: string): Promise<LoopbackTargetProxy | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(upstreamUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") {
+    return null;
+  }
+  const upstreamHost = parsed.hostname;
+  const upstreamPort = Number(parsed.port || "80");
+
+  const sockets = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    const addr = server.address();
+    const localPort = addr && typeof addr === "object" ? addr.port : 80;
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    headers.host = `127.0.0.1:${localPort}`;
+    const proxyReq = http.request(
+      {
+        hostname: upstreamHost,
+        port: upstreamPort,
+        method: req.method,
+        path: req.url,
+        headers,
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+      }
+      res.end(`Loopback proxy error: ${err.message}`);
+    });
+    req.pipe(proxyReq);
+  });
+
+  server.on("connection", (sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+  });
+
+  server.on("upgrade", (req, clientSocket, head) => {
+    const addr = server.address();
+    const localPort = addr && typeof addr === "object" ? addr.port : 80;
+    const upstreamSocket = net.connect(upstreamPort, upstreamHost, () => {
+      const headerLines: string[] = [`${req.method ?? "GET"} ${req.url ?? "/"} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const key = req.rawHeaders[i]!;
+        const val = req.rawHeaders[i + 1] ?? "";
+        if (key.toLowerCase() === "host") {
+          headerLines.push(`Host: 127.0.0.1:${localPort}`);
+        } else {
+          headerLines.push(`${key}: ${val}`);
+        }
+      }
+      upstreamSocket.write(`${headerLines.join("\r\n")}\r\n\r\n`);
+      if (head && head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+    });
+    sockets.add(upstreamSocket);
+    upstreamSocket.on("close", () => sockets.delete(upstreamSocket));
+    upstreamSocket.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstreamSocket.destroy());
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const localPort = addr && typeof addr === "object" ? addr.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${localPort}`,
+    close: async () => {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 export interface PlaywrightUiExecutorOptions {
   readonly observer?: UiTargetObserverAdapter;
   readonly overrideTargetUrl?: string;
@@ -319,6 +420,34 @@ export class PlaywrightUiExecutor {
     ).replace(/\/+$/, "");
     let resolvedCommitSha: string | null = null;
     let provisionedLabel: string | null = null;
+    let provisionedCheckoutId: string | null = null;
+    let ephemeralBackendContainer: string | null = null;
+    let ephemeralDir: string | null = null;
+    let ephemeralResultsDir: string | null = null;
+    let ephemeralTempDir: string | null = null;
+
+    const cleanupEphemeralIfAllocated = async (): Promise<void> => {
+      if (!ephemeralDir || !ephemeralBackendContainer || !provisionedCheckoutId) return;
+      const targetDir = ephemeralDir;
+      const targetContainer = ephemeralBackendContainer;
+      ephemeralDir = null;
+      try {
+        await ctx.cleanupFullmagEphemeralDir({
+          checkoutId: provisionedCheckoutId,
+          backendContainer: targetContainer,
+          ephemeralDir: targetDir,
+          stageKey: "execution",
+        });
+      } catch (cleanupErr) {
+        const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        ctx.appendLog(
+          "execution",
+          `[CLEANUP] Ostrzeżenie: nie udało się usunąć katalogu ${targetDir} w kontenerze ${targetContainer}: ${msg}`,
+          "stderr",
+        );
+      }
+      await ctx.flushLogs();
+    };
 
     const wantsFullmagProvision =
       Boolean(assignment.target_checkout) ||
@@ -340,6 +469,11 @@ export class PlaywrightUiExecutor {
         });
         targetUrl = provisioned.targetUrl.replace(/\/+$/, "");
         resolvedCommitSha = provisioned.commitSha || null;
+        provisionedCheckoutId = provisioned.checkoutId;
+        ephemeralBackendContainer = provisioned.backendContainer;
+        ephemeralDir = provisioned.ephemeralDir;
+        ephemeralResultsDir = provisioned.resultsDir;
+        ephemeralTempDir = provisioned.tempDir;
         provisionedLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
         await ctx.updateStage("checkout_build", "completed", {
           summary: provisioned.reusedRunningGroup
@@ -408,6 +542,7 @@ export class PlaywrightUiExecutor {
       await ctx.updateStage("execution", "skipped", {
         summary: "Pominięto — cel UI nie przeszedł healthchecku.",
       });
+      await cleanupEphemeralIfAllocated();
       await ctx.flushLogs();
       return {
         status: "failed",
@@ -492,6 +627,18 @@ export default class TestLabLiveReporter {
 `.trimStart();
     writeFileSync(liveReporterPath, liveReporterSource, "utf8");
 
+    // Start local 127.0.0.1 loopback HTTP+WS proxy when target is a Docker bridge IP so Next.js
+    // `allowedDevOrigins` and Chromium Secure Context (`crypto.subtle`, WebGL, HMR, WS) work natively.
+    const loopbackProxy = await startLoopbackTargetProxy(targetUrl);
+    const browserBaseUrl = loopbackProxy ? loopbackProxy.baseUrl : targetUrl;
+    if (loopbackProxy) {
+      ctx.appendLog(
+        "execution",
+        `Uruchomiono lokalny proxy loopback ${browserBaseUrl} → ${targetUrl} (Next.js allowedDevOrigins + Chromium Secure Context).`,
+        "system",
+      );
+    }
+
     const configSource = `
 export default {
   testDir: ${JSON.stringify(ctx.packageDir)},
@@ -506,11 +653,11 @@ export default {
     ["list"]
   ],
   use: {
-    baseURL: ${JSON.stringify(targetUrl)},
+    baseURL: ${JSON.stringify(browserBaseUrl)},
     headless: true,
     trace: "on",
     screenshot: "only-on-failure",
-    viewport: { width: 1280, height: 800 }
+    viewport: { width: 1920, height: 1080 }
   },
   projects: [
     {
@@ -551,8 +698,12 @@ export default {
       TESTLAB_LIVE_FRAME_PATH: liveFramePath,
       TESTLAB_LIVE_ACTION_LOG_PATH: liveActionLogPath,
       TESTLAB_BROWSER_SESSION_ID: sessionId,
+      TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_OBSERVER_URL: targetUrl,
-      TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(10_000, assignment.timeout_s * 500)),
+      TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
+      ...(ephemeralDir ? { TESTLAB_FULLMAG_EPHEMERAL_DIR: ephemeralDir } : {}),
+      ...(ephemeralResultsDir ? { TESTLAB_FULLMAG_RESULTS_DIR: ephemeralResultsDir } : {}),
+      ...(ephemeralTempDir ? { TESTLAB_FULLMAG_TEMP_DIR: ephemeralTempDir } : {}),
     };
 
     const stdoutChunks: Buffer[] = [];
@@ -616,8 +767,8 @@ export default {
           .pushLiveFrame({
             contentBase64: imgBuf.toString("base64"),
             mimeType: "image/jpeg",
-            width: meta.width ?? 1280,
-            height: meta.height ?? 800,
+            width: meta.width ?? 1920,
+            height: meta.height ?? 1080,
             url: meta.url ?? targetUrl,
             activeStep: meta.active_step ?? null,
             activeAction: meta.active_action ?? null,
@@ -637,66 +788,74 @@ export default {
     }, 200);
     livePollTimer.unref();
 
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        [playwrightCli, "test", "--config", pwConfigPath],
-        {
-          cwd: ctx.workDir,
-          env: childEnv,
-          detached: process.platform !== "win32",
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+    let exitCode: number | null = null;
+    try {
+      exitCode = await new Promise<number | null>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [playwrightCli, "test", "--config", pwConfigPath],
+          {
+            cwd: ctx.workDir,
+            env: childEnv,
+            detached: process.platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutChunks.push(chunk);
-        stdoutPartial += chunk.toString("utf8");
-        const lines = stdoutPartial.split(/\r?\n/);
-        stdoutPartial = lines.pop() ?? "";
-        for (const l of lines) {
-          if (l.trim()) ctx.appendLog("execution", l, "stdout");
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdoutChunks.push(chunk);
+          stdoutPartial += chunk.toString("utf8");
+          const lines = stdoutPartial.split(/\r?\n/);
+          stdoutPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.trim()) ctx.appendLog("execution", l, "stdout");
+          }
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stderrChunks.push(chunk);
+          stderrPartial += chunk.toString("utf8");
+          const lines = stderrPartial.split(/\r?\n/);
+          stderrPartial = lines.pop() ?? "";
+          for (const l of lines) {
+            if (l.trim()) ctx.appendLog("execution", l, "stderr");
+          }
+        });
+
+        const onAbort = () => {
+          killProcessGroup(child.pid, "SIGTERM");
+          const forceKill = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
+          forceKill.unref();
+        };
+
+        if (ctx.signal.aborted) {
+          onAbort();
+        } else {
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
         }
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrChunks.push(chunk);
-        stderrPartial += chunk.toString("utf8");
-        const lines = stderrPartial.split(/\r?\n/);
-        stderrPartial = lines.pop() ?? "";
-        for (const l of lines) {
-          if (l.trim()) ctx.appendLog("execution", l, "stderr");
-        }
-      });
 
-      const onAbort = () => {
-        killProcessGroup(child.pid, "SIGTERM");
-        const forceKill = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
-        forceKill.unref();
-      };
+        child.on("error", (err) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
 
-      if (ctx.signal.aborted) {
-        onAbort();
-      } else {
-        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        child.on("close", (code) => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          resolve(code);
+        });
+      });
+    } finally {
+      clearInterval(livePollTimer);
+      if (stdoutPartial.trim()) ctx.appendLog("execution", stdoutPartial, "stdout");
+      if (stderrPartial.trim()) ctx.appendLog("execution", stderrPartial, "stderr");
+      drainLiveActions();
+      pollLiveFrame();
+      if (loopbackProxy) {
+        await loopbackProxy.close().catch(() => {});
       }
-
-      child.on("error", (err) => {
-        ctx.signal.removeEventListener("abort", onAbort);
-        reject(err);
-      });
-
-      child.on("close", (code) => {
-        ctx.signal.removeEventListener("abort", onAbort);
-        resolve(code);
-      });
-    });
-
-    clearInterval(livePollTimer);
-    if (stdoutPartial.trim()) ctx.appendLog("execution", stdoutPartial, "stdout");
-    if (stderrPartial.trim()) ctx.appendLog("execution", stderrPartial, "stderr");
-    drainLiveActions();
-    pollLiveFrame();
-    await ctx.flushLogs();
+      // ALWAYS remove the Fullmag isolated test directory on disk, regardless of pass/fail/abort.
+      await cleanupEphemeralIfAllocated();
+      await ctx.flushLogs();
+    }
 
     if (existsSync(liveFramePath)) {
       try {
@@ -731,17 +890,26 @@ export default {
     for (const fullFile of pwFiles) {
       const base = path.basename(fullFile).toLowerCase();
       if (base === "trace.zip") {
-        const uploaded = await ctx.uploadFile("trace.zip", fullFile, "application/zip", "observer");
-        traceArtifactPath = uploaded.relative_path;
-        traceArtifactSha = uploaded.sha256;
+        try {
+          const uploaded = await ctx.uploadFile("trace.zip", fullFile, "application/zip", "observer");
+          traceArtifactPath = uploaded.relative_path;
+          traceArtifactSha = uploaded.sha256;
+        } catch (traceErr) {
+          const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
+          ctx.appendLog("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
+        }
       } else if (base.endsWith(".png")) {
         screenshotIdx += 1;
-        await ctx.uploadFile(
-          `screenshots/failure-${screenshotIdx}.png`,
-          fullFile,
-          "image/png",
-          "observer",
-        );
+        try {
+          await ctx.uploadFile(
+            `screenshots/failure-${screenshotIdx}.png`,
+            fullFile,
+            "image/png",
+            "observer",
+          );
+        } catch {
+          // Best-effort failure screenshot upload.
+        }
       }
     }
 

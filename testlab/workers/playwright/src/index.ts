@@ -274,9 +274,9 @@ export const test = base.extend<{ lab: LabFixture }>({
         });
         await cdp.send("Page.startScreencast", {
           format: "jpeg",
-          quality: 65,
-          maxWidth: 1280,
-          maxHeight: 800,
+          quality: 68,
+          maxWidth: 1920,
+          maxHeight: 1080,
           everyNthFrame: 1,
         });
       } catch {

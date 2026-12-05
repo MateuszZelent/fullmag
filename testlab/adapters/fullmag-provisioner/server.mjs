@@ -87,6 +87,7 @@ function discoverRegisteredCheckouts() {
 
   const blocks = raw.split(/\n\n+/).filter((b) => b.trim().length > 0);
   const checkouts = [];
+  const seenIds = new Set();
   for (const block of blocks) {
     const lines = block.split(/\r?\n/);
     let wtPath = "";
@@ -102,7 +103,12 @@ function discoverRegisteredCheckouts() {
     if (!wtPath || !existsSync(wtPath)) continue;
     const isMain = path.resolve(wtPath) === path.resolve(MAIN_REPO);
     const baseName = path.basename(wtPath);
-    const checkoutId = isMain ? "master" : baseName;
+    let checkoutId = isMain ? "master" : baseName;
+    if (seenIds.has(checkoutId)) {
+      const parentName = path.basename(path.dirname(wtPath));
+      checkoutId = `${parentName}-${baseName}-${headSha.slice(0, 7)}`;
+    }
+    seenIds.add(checkoutId);
     const expectedPrefix = isMain ? "fullmag-master" : `fullmag-worktree-${baseName}`;
 
     const matchedFrontend = containers.find(
@@ -122,7 +128,7 @@ function discoverRegisteredCheckouts() {
 
     checkouts.push({
       checkout_id: checkoutId,
-      label: isMain ? `master (${branch})` : `${baseName} (${branch})`,
+      label: isMain ? `master (${branch})` : `${checkoutId} (${branch})`,
       path: wtPath,
       branch,
       commit_sha: headSha,
@@ -132,6 +138,7 @@ function discoverRegisteredCheckouts() {
       healthy: Boolean(matchedFrontend?.healthy && (!matchedBackend || matchedBackend.healthy)),
       frontend_port: matchedFrontend?.frontendPort ?? null,
       frontend_container: matchedFrontend?.name ?? null,
+      backend_container: matchedBackend?.name ?? null,
       frontend_network: matchedFrontend?.networks?.[0] ?? null,
     });
   }
@@ -196,10 +203,47 @@ async function checkLocalFullmagReady(port) {
   }
 }
 
+const SAFE_EPHEMERAL_DIR_RE = /^\/tmp\/testlab-ephemeral-[a-zA-Z0-9_-]+$/;
+const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
+
+function buildEphemeralDir(attemptId) {
+  const safeId = String(attemptId || "run").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  return `/tmp/testlab-ephemeral-${safeId}`;
+}
+
+function createEphemeralWorkspaceInContainer(containerName, ephemeralDir) {
+  if (!SAFE_CONTAINER_NAME_RE.test(containerName) || !SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
+    throw new Error(`Niebezpieczna ścieżka katalogu izolowanego: ${ephemeralDir}`);
+  }
+  execFileSync(
+    "docker",
+    ["exec", containerName, "mkdir", "-p", `${ephemeralDir}/results`, `${ephemeralDir}/temp`],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
+  );
+}
+
+function cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir) {
+  if (!SAFE_CONTAINER_NAME_RE.test(containerName) || !SAFE_EPHEMERAL_DIR_RE.test(ephemeralDir)) {
+    throw new Error(`Odmowa usunięcia ścieżki spoza prefiksu /tmp/testlab-ephemeral-*: ${ephemeralDir}`);
+  }
+  execFileSync("docker", ["exec", containerName, "rm", "-rf", ephemeralDir], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 15_000,
+  });
+  execFileSync(
+    "docker",
+    ["exec", containerName, "sh", "-c", `test ! -e '${ephemeralDir}'`],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 },
+  );
+}
+
 async function executeProvisionJob(job) {
+  const isCleanup = job.mode === "cleanup";
+  const defaultStage = isCleanup ? "execution" : "checkout_build";
   const logQueue = [];
-  const pushLog = (line, stream = "build") => {
-    logQueue.push({ stage_key: "checkout_build", stream, line, created_at: new Date().toISOString() });
+  const pushLog = (line, stream = "build", stageKey = defaultStage) => {
+    logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
   };
   const flushLogs = async () => {
     if (logQueue.length === 0) return;
@@ -214,6 +258,26 @@ async function executeProvisionJob(job) {
   flushTimer.unref();
 
   try {
+    if (isCleanup) {
+      const containerName = String(job.backend_container || "").trim();
+      const ephemeralDir = String(job.ephemeral_dir || "").trim();
+      if (!containerName || !ephemeralDir) {
+        throw new Error("Brak backend_container lub ephemeral_dir w zadaniu czyszczenia.");
+      }
+      cleanupEphemeralWorkspaceInContainer(containerName, ephemeralDir);
+      pushLog(
+        `[CLEANUP] Usunięto izolowany katalog testowy ${ephemeralDir} z kontenera ${containerName} i potwierdzono brak pozostałości na dysku.`,
+        "system",
+        "execution",
+      );
+      await flushLogs();
+      await portalFetch(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        status: "ready",
+        result: { cleaned: true, ephemeral_dir: ephemeralDir, backend_container: containerName },
+      });
+      return;
+    }
+
     const checkouts = discoverRegisteredCheckouts();
     const target = checkouts.find((c) => c.checkout_id === job.checkout_id);
     if (!target) {
@@ -234,6 +298,7 @@ async function executeProvisionJob(job) {
     let reused = false;
     let frontendPort = target.frontend_port;
     let frontendContainer = target.frontend_container;
+    let backendContainer = target.backend_container;
     let frontendNetwork = target.frontend_network;
 
     if (job.mode === "reuse_or_build" && target.running && frontendPort && frontendContainer) {
@@ -306,12 +371,23 @@ async function executeProvisionJob(job) {
       const refreshed = discoverRegisteredCheckouts().find((c) => c.checkout_id === job.checkout_id);
       frontendPort = refreshed?.frontend_port ?? frontendPort;
       frontendContainer = refreshed?.frontend_container ?? frontendContainer;
+      backendContainer = refreshed?.backend_container ?? backendContainer;
       frontendNetwork = refreshed?.frontend_network ?? frontendNetwork;
     }
 
     if (!frontendContainer || !frontendNetwork) {
       throw new Error(
         `Nie znaleziono kontenera frontendu lub sieci Docker dla grupy ${target.compose_project}.`,
+      );
+    }
+
+    let ephemeralDir = null;
+    if (backendContainer) {
+      ephemeralDir = buildEphemeralDir(job.attempt_id);
+      createEphemeralWorkspaceInContainer(backendContainer, ephemeralDir);
+      pushLog(
+        `[PROVISIONER] Utworzono izolowany katalog testowy ${ephemeralDir} w kontenerze ${backendContainer} (zostanie usunięty po teście niezależnie od wyniku).`,
+        "system",
       );
     }
 
@@ -340,6 +416,10 @@ async function executeProvisionJob(job) {
         host_url: frontendPort ? `http://127.0.0.1:${frontendPort}` : null,
         target_url: targetUrl,
         reused_running_group: reused,
+        backend_container: backendContainer ?? null,
+        ephemeral_dir: ephemeralDir,
+        results_dir: ephemeralDir ? `${ephemeralDir}/results` : null,
+        temp_dir: ephemeralDir ? `${ephemeralDir}/temp` : null,
       },
     });
   } catch (err) {
@@ -372,7 +452,7 @@ async function mainLoop() {
       const now = Date.now();
       if (now - lastHeartbeat >= 5000) {
         const checkouts = discoverRegisteredCheckouts().map(
-          ({ frontend_container: _fc, frontend_network: _fn, ...pub }) => pub,
+          ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
         );
         await portalFetch("/api/provisioner/heartbeat", {
           main_repo: MAIN_REPO,

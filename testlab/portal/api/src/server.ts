@@ -41,7 +41,7 @@ export interface PortalServerOptions {
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_ARTIFACT_BODY_BYTES = 24 * 1024 * 1024;
+const MAX_ARTIFACT_BODY_BYTES = 128 * 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -184,8 +184,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     attempt_id: string;
     worker_id: string;
     checkout_id: string;
-    mode: "reuse_or_build" | "rebuild";
+    mode: "reuse_or_build" | "rebuild" | "cleanup";
     gpu_access: "auto" | "disabled" | "required";
+    ephemeral_dir: string | null;
+    backend_container: string | null;
     status: "pending" | "running" | "ready" | "failed";
     result: Record<string, unknown> | null;
     error: string | null;
@@ -483,6 +485,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             sendJson(res, 200, { scenario });
+            return;
+          }
+
+          if (method === "DELETE" && scenarioMatch) {
+            const deleted = store.deleteScenario(scenarioMatch[1]!);
+            sendJson(res, 200, deleted);
             return;
           }
 
@@ -1180,8 +1188,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               worker_id: string;
               checkout_id: string;
-              mode?: "reuse_or_build" | "rebuild";
+              mode?: "reuse_or_build" | "rebuild" | "cleanup";
               gpu_access?: "auto" | "disabled" | "required";
+              ephemeral_dir?: string | null;
+              backend_container?: string | null;
             }>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
             const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
@@ -1199,11 +1209,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               attempt_id: workerProvisionCreateMatch[1]!,
               worker_id: binding.worker_id,
               checkout_id: String(body.checkout_id || "master").trim(),
-              mode: body.mode === "rebuild" ? "rebuild" : "reuse_or_build",
+              mode:
+                body.mode === "rebuild" || body.mode === "cleanup" ? body.mode : "reuse_or_build",
               gpu_access:
                 body.gpu_access === "disabled" || body.gpu_access === "required"
                   ? body.gpu_access
                   : "auto",
+              ephemeral_dir:
+                typeof body.ephemeral_dir === "string" && body.ephemeral_dir.trim()
+                  ? body.ephemeral_dir.trim()
+                  : null,
+              backend_container:
+                typeof body.backend_container === "string" && body.backend_container.trim()
+                  ? body.backend_container.trim()
+                  : null,
               status: "pending",
               result: null,
               error: null,

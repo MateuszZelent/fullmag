@@ -514,6 +514,29 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
       };
       assert.equal(autoBody.run.environment_id, "env-fullmag-ui");
       assert.equal(autoBody.run.target_checkout, "master");
+
+      // Deleting a scenario with an active queued run is rejected with 409, then succeeds after cancel
+      const blockedDel = await fetch(
+        `${portal.baseUrl}/api/scenarios/fullmag-target-mismatch-check`,
+        { method: "DELETE" },
+      );
+      assert.equal(blockedDel.status, 409);
+
+      const listRunsRes = await fetch(`${portal.baseUrl}/api/runs`);
+      const { runs } = (await listRunsRes.json()) as { runs: Array<{ lab_run_id: string }> };
+      for (const r of runs) {
+        await fetch(`${portal.baseUrl}/api/runs/${r.lab_run_id}/cancel`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ requested_by: "test" }),
+        });
+      }
+      const okDel = await fetch(`${portal.baseUrl}/api/scenarios/fullmag-target-mismatch-check`, {
+        method: "DELETE",
+      });
+      assert.equal(okDel.status, 200);
+      const afterDel = await fetch(`${portal.baseUrl}/api/scenarios/fullmag-target-mismatch-check`);
+      assert.equal(afterDel.status, 404);
     } finally {
       await portal.close();
     }

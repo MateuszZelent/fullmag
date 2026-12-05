@@ -186,8 +186,10 @@ export class WorkerProtocolClient {
     input: {
       worker_id: string;
       checkout_id: string;
-      mode?: "reuse_or_build" | "rebuild";
+      mode?: "reuse_or_build" | "rebuild" | "cleanup";
       gpu_access?: "auto" | "disabled" | "required";
+      ephemeral_dir?: string | null;
+      backend_container?: string | null;
     },
   ): Promise<{ job_id: string; status: string }> {
     const { data } = await this.requestJson<{ job: { job_id: string; status: string } }>(

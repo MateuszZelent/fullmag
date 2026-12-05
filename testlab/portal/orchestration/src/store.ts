@@ -165,7 +165,7 @@ export function computePackageSha256(
   return hash.digest("hex");
 }
 
-const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES = 96 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 function sanitizeRelativePath(raw: string, fieldName = "relative_path"): string {
@@ -588,6 +588,64 @@ export class TestLabStore {
       .prepare("SELECT * FROM scenario_versions WHERE version_id = ?")
       .get(versionId) as Record<string, unknown> | undefined;
     return row ? this.mapVersion(row) : null;
+  }
+
+  deleteScenario(scenarioId: string): { deleted: boolean; scenario_id: string; removed_runs: number } {
+    const existing = this.db
+      .prepare("SELECT scenario_id FROM scenarios WHERE scenario_id = ?")
+      .get(scenarioId) as { scenario_id: string } | undefined;
+    if (!existing) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+
+    const activeAttempt = this.db
+      .prepare(
+        `SELECT attempt_id, status FROM run_attempts
+          WHERE scenario_id = ? AND status IN ('queued', 'claimed', 'running', 'reconciling')
+          LIMIT 1`,
+      )
+      .get(scenarioId) as { attempt_id: string; status: string } | undefined;
+    if (activeAttempt) {
+      throw new ConflictError(
+        `Nie można usunąć scenariusza '${scenarioId}', ponieważ próba '${activeAttempt.attempt_id}' jest aktywna (${activeAttempt.status}). Anuluj uruchomienie przed usunięciem.`,
+        "SCENARIO_HAS_ACTIVE_RUNS",
+      );
+    }
+
+    const attemptRows = this.db
+      .prepare("SELECT attempt_id FROM run_attempts WHERE scenario_id = ?")
+      .all(scenarioId) as Array<{ attempt_id: string }>;
+    const runCountRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM lab_runs WHERE scenario_id = ?")
+      .get(scenarioId) as { cnt: number };
+
+    this.runInTransaction(() => {
+      this.db.prepare("DELETE FROM version_activations WHERE scenario_id = ?").run(scenarioId);
+      this.db.prepare("DELETE FROM version_qualifications WHERE scenario_id = ?").run(scenarioId);
+      this.db.prepare("DELETE FROM authoring_sessions WHERE scenario_id = ?").run(scenarioId);
+      this.db.prepare("DELETE FROM run_attempts WHERE scenario_id = ?").run(scenarioId);
+      this.db.prepare("DELETE FROM lab_runs WHERE scenario_id = ?").run(scenarioId);
+      this.db
+        .prepare("DELETE FROM schedules WHERE target_kind = 'scenario' AND target_id = ?")
+        .run(scenarioId);
+      this.db.prepare("DELETE FROM scenarios WHERE scenario_id = ?").run(scenarioId);
+    });
+
+    for (const row of attemptRows) {
+      this.liveFrames.delete(row.attempt_id);
+      const attemptDir = path.join(this.artifactsDir, "attempts", row.attempt_id);
+      try {
+        rmSync(attemptDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of attempt artifacts.
+      }
+    }
+
+    return {
+      deleted: true,
+      scenario_id: scenarioId,
+      removed_runs: Number(runCountRow?.cnt ?? 0),
+    };
   }
 
   createScenarioDraft(
@@ -1101,7 +1159,9 @@ export class TestLabStore {
     }
     const content = Buffer.from(req.content_base64, "base64");
     if (content.length > MAX_ARTIFACT_BYTES) {
-      throw new ValidationError("Rozmiar artefaktu przekracza limit 16 MiB.");
+      throw new ValidationError(
+        `Rozmiar artefaktu przekracza limit ${Math.round(MAX_ARTIFACT_BYTES / (1024 * 1024))} MiB.`,
+      );
     }
     const safeRel = sanitizeRelativePath(req.relative_path, "relative_path");
     const contentType =

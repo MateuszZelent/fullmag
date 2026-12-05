@@ -27,6 +27,10 @@ export interface ProvisionedTargetResult {
   readonly commitSha: string;
   readonly composeProject: string;
   readonly reusedRunningGroup: boolean;
+  readonly backendContainer: string | null;
+  readonly ephemeralDir: string | null;
+  readonly resultsDir: string | null;
+  readonly tempDir: string | null;
 }
 
 export interface AttemptExecutionContext {
@@ -73,6 +77,12 @@ export interface AttemptExecutionContext {
     gpuAccess?: "auto" | "disabled" | "required";
     stageKey?: AttemptStageKey;
   }) => Promise<ProvisionedTargetResult>;
+  readonly cleanupFullmagEphemeralDir: (options: {
+    checkoutId: string;
+    backendContainer: string;
+    ephemeralDir: string;
+    stageKey?: AttemptStageKey;
+  }) => Promise<void>;
   readonly uploadArtifact: (
     relativePath: string,
     content: Buffer | string,
@@ -487,6 +497,11 @@ export class WorkerRunnerLoop {
               commitSha: String(evt.commit_sha ?? ""),
               composeProject: String(evt.compose_project ?? ""),
               reusedRunningGroup: Boolean(evt.reused_running_group),
+              backendContainer:
+                typeof evt.backend_container === "string" ? evt.backend_container : null,
+              ephemeralDir: typeof evt.ephemeral_dir === "string" ? evt.ephemeral_dir : null,
+              resultsDir: typeof evt.results_dir === "string" ? evt.results_dir : null,
+              tempDir: typeof evt.temp_dir === "string" ? evt.temp_dir : null,
             };
             if (!ready.targetUrl) {
               throw new Error("Provisioner nie zwrócił docelowego adresu URL kontenera Fullmag.");
@@ -497,6 +512,33 @@ export class WorkerRunnerLoop {
         }
         throw new Error("Anulowano lub przekroczono czas oczekiwania na provisioner Fullmaga.");
       };
+
+      // Unconditional cleanup runs even when the attempt aborted/timed out/failed.
+      const cleanupFullmagEphemeralDir: AttemptExecutionContext["cleanupFullmagEphemeralDir"] =
+        async (options) => {
+          const job = await this.options.client.requestProvision(assignment.attempt_id, {
+            worker_id: this.options.workerId,
+            checkout_id: options.checkoutId,
+            mode: "cleanup",
+            backend_container: options.backendContainer,
+            ephemeral_dir: options.ephemeralDir,
+          });
+          const deadline = Date.now() + 20_000;
+          while (Date.now() < deadline) {
+            const state = await this.options.client.getProvisionJob(
+              assignment.attempt_id,
+              job.job_id,
+            );
+            if (state.status === "ready") {
+              return;
+            }
+            if (state.status === "failed") {
+              throw new Error(state.error || "Czyszczenie katalogu izolowanego nie powiodło się.");
+            }
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          throw new Error("Przekroczono czas oczekiwania na czyszczenie katalogu izolowanego.");
+        };
 
       const ctx: AttemptExecutionContext = {
         assignment,
@@ -514,6 +556,7 @@ export class WorkerRunnerLoop {
         flushLogs,
         pushLiveFrame,
         provisionFullmagCheckout,
+        cleanupFullmagEphemeralDir,
         uploadArtifact,
         uploadFile,
       };

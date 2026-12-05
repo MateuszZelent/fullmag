@@ -103,6 +103,15 @@ export const testlabApi = {
     return res.scenario;
   },
 
+  async deleteScenario(
+    scenarioId: string,
+  ): Promise<{ deleted: boolean; scenario_id: string; removed_runs: number }> {
+    return apiRequest<{ deleted: boolean; scenario_id: string; removed_runs: number }>(
+      `/api/scenarios/${encodeURIComponent(scenarioId)}`,
+      { method: "DELETE" },
+    );
+  },
+
   async getVersion(versionId: string): Promise<ScenarioVersionRecord> {
     const res = await apiRequest<{ version: ScenarioVersionRecord }>(
       `/api/versions/${encodeURIComponent(versionId)}`,
