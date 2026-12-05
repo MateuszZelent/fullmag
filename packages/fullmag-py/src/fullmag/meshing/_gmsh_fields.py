@@ -205,6 +205,7 @@ def _apply_mesh_options(
     gmsh.option.setNumber("Mesh.Algorithm", opts.algorithm_2d)
     gmsh.option.setNumber("Mesh.Algorithm3D", algorithm_3d)
     gmsh.option.setNumber("Mesh.RandomSeed", 1)
+    gmsh.option.setNumber("Mesh.RandomFactor", 1.0e-9)
     gmsh.option.setNumber("Mesh.RandomFactor3D", 1.0e-9)
     gmsh.option.setNumber("Mesh.Reproducible", 1)
     gmsh.option.setNumber("Mesh.MeshSizeFactor", opts.size_factor)

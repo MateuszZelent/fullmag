@@ -58,6 +58,7 @@ from ._gmsh_swept import (
     generate_pure_prism_box_airbox_mesh,
     _supports_scoped_layer_partitioned_box,
 )
+from ._gmsh_extraction import recertify_tet4_quality_reports
 from ._gmsh_types import FEM_TOPOLOGY_VOLUME_EPS, MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
 from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
 from .voxelization import VoxelMaskData, voxelize_geometry
@@ -1151,34 +1152,78 @@ def _drop_degenerate_tetrahedra(
     keep = keep_tetrahedra
     if removed == mesh.n_elements:
         raise ValueError(f"{context} produced only degenerate tetrahedra")
-    # A topology mutation invalidates every element-indexed quality summary.
-    # Never publish a report that still describes the pre-cleanup connectivity;
-    # the caller must recertify the cleaned mesh before exposing it.
+    kept_elements = mesh.elements[keep]
+    kept_markers = mesh.element_markers[keep]
+    recertified_quality: MeshQualityReport | None = None
+    recertified_per_domain_quality: dict[int, MeshQualityReport] | None = None
+    # A topology mutation invalidates every pre-cleanup element-indexed quality
+    # summary. Recertify exact Gmsh-equivalent tet4 quality metrics on the kept
+    # cells rather than publishing stale counts or silently dropping quality;
+    # fail closed with MeshQualityUnavailableError if recertification fails.
     if mesh.quality is not None or mesh.per_domain_quality:
-        raise MeshQualityUnavailableError(
-            context=context,
-            old_element_count=mesh.n_elements,
-            new_element_count=mesh.n_elements - removed,
+        has_non_gmsh_domain = bool(
+            mesh.per_domain_quality
+            and any(
+                report.quality_source != "gmsh"
+                for report in mesh.per_domain_quality.values()
+            )
         )
+        if has_non_gmsh_domain or (
+            mesh.quality is not None and mesh.quality.quality_source != "gmsh"
+        ):
+            raise MeshQualityUnavailableError(
+                context=context,
+                old_element_count=mesh.n_elements,
+                new_element_count=mesh.n_elements - removed,
+            )
+        try:
+            recomputed_quality, recomputed_per_domain = recertify_tet4_quality_reports(
+                mesh.nodes,
+                kept_elements,
+                kept_markers,
+                source_quality=mesh.quality,
+                keep_mask=keep,
+            )
+        except ValueError as exc:
+            raise MeshQualityUnavailableError(
+                context=context,
+                old_element_count=mesh.n_elements,
+                new_element_count=mesh.n_elements - removed,
+            ) from exc
+        if mesh.quality is not None:
+            recertified_quality = recomputed_quality
+        if mesh.per_domain_quality:
+            recertified_per_domain_quality = recomputed_per_domain
     marker = "shared_domain_degenerate_tetra_cleanup"
     if marker not in fallbacks_triggered:
         fallbacks_triggered.append(marker)
+    quality_note = (
+        " and recertified tet4 quality metrics"
+        if recertified_quality is not None or recertified_per_domain_quality is not None
+        else ""
+    )
     emit_progress(
         f"{context}: removed {removed} degenerate tetrahedra below strict volume threshold"
+        f"{quality_note}"
     )
     boundary_faces, boundary_markers = _boundary_faces_for_kept_elements(mesh, keep)
-    return MeshData.from_legacy_tet4(
+    cleaned = MeshData.from_legacy_tet4(
         nodes=mesh.nodes,
         vertex_identity=mesh.vertex_identity,
-        elements=mesh.elements[keep],
-        element_markers=mesh.element_markers[keep],
+        elements=kept_elements,
+        element_markers=kept_markers,
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
         periodic_boundary_pairs=mesh.periodic_boundary_pairs,
         periodic_node_pairs=mesh.periodic_node_pairs,
-        quality=None,
-        per_domain_quality=None,
+        quality=recertified_quality,
+        per_domain_quality=recertified_per_domain_quality,
     )
+    cleaned.validate_strict(
+        require_positive_orientation=bool(np.all(volumes[keep] > 0.0)),
+        eps_volume=eps,
+    )
+    return cleaned
 
 
 def _conformal_occ_degenerate_retry(

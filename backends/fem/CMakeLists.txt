@@ -226,6 +226,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/spectral_transform.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
+    gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp
     gpu/cuda/demag_poisson/hypre_residual_certification.cpp
     gpu/cuda/demag_poisson/hypre_validation_policy.cpp
     gpu/cuda/runtime/hypre_device_policy.cpp
@@ -392,6 +393,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/interactions/zeeman/regional_field_kernels.cu
             gpu/cuda/demag_poisson/demag_kernels.cu
             gpu/cuda/demag_poisson/demag_predictor.cu
+            gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cu
             gpu/cuda/demag_fem_bem/fem_bem_kernels.cu
             gpu/cuda/observables/observable_kernels.cu
             gpu/cuda/relaxation/pgbb_kernels.cu
@@ -2193,6 +2195,31 @@ endif()
 add_test(
     NAME fem_cudss_poisson_budget_contract
     COMMAND fem_cudss_poisson_budget_contract
+)
+
+add_executable(
+    fem_hypre_pcg_graph_contract
+    tests/hypre_pcg_graph_contract.cpp
+)
+target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE fullmag_fem)
+target_include_directories(fem_hypre_pcg_graph_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
+    target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE mfem)
+    endif()
+    if(MFEM_USE_MPI)
+        target_link_libraries(fem_hypre_pcg_graph_contract PRIVATE MPI::MPI_CXX)
+    endif()
+endif()
+add_test(
+    NAME fem_hypre_pcg_graph_contract
+    COMMAND fem_hypre_pcg_graph_contract
 )
 
 add_executable(fem_state_io_contract tests/state_io_contract.cpp)
