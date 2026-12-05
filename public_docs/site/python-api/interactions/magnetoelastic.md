@@ -200,11 +200,11 @@ A requested scheme or linear solver is recorded in `problem_meta.runtime_metadat
   drives, and stage policies verbatim in `ProblemIR` independently of **resolved execution**.
 - **Validation errors** reject missing `.elasticity` on coupled ferromagnets, unknown drive target
   object IDs, invalid stage modes or tolerances, and empty legacy link strings before planning.
-- **Unsupported combinations** (such as `Float32` coupled/spectral/FEM mechanics, `Hybrid`
-  coupling, `include_shape_rotation=True` with non-in-plane `shape_normal` on an FDM
-  `PlaneStress2D` monolayer $N_z = 1$, FDM `GeometricMg` / `SpectralZThomasPcg` at
-  $\nu_{\mathrm{eff}} \ge 0.499$, FEM Taylor–Hood `P2/P1` paired with `CentralDifference`,
-  `HypreBoomerAMG`, or coupled FEM frequency-domain spectral stages, or magnetic terms in a
+- **Unsupported combinations** (such as `Float32` coupled/spectral/FEM/piezoelectric/finite-strain
+  mechanics, `Hybrid` coupling, anisotropic Neo-Hookean, Green–Lagrange in linear spectral stages,
+  `include_shape_rotation=True` with non-in-plane `shape_normal` on an FDM `PlaneStress2D` monolayer
+  $N_z = 1$, FDM `GeometricMg` / `SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, FEM
+  Taylor–Hood `P2/P1` paired with `CentralDifference` or `HypreBoomerAMG`, or magnetic terms in a
   zero-magnet `elastic_only` study) fail closed at planning without silent fallback.
 
 (python-api-interactions-magnetoelastic-discrete-realization)=
@@ -212,10 +212,10 @@ A requested scheme or linear solver is recorded in `problem_meta.runtime_metadat
 
 | Backend lane | Authoring & IR | Runtime status & discretization notes |
 |---|---|---|
-| FEM CPU | Supported | Validated (`G1`–`G12`, 4-rank MPI `G8`, `elastic_only`): `SubMesh`, `Tet10` $\bar{\mathbf{B}}$ & Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, coupled 2D/3D piezoelectric Gauss-law PDE & IDT SAW-FMR, `Generalized-alpha`, `Central Difference`, `PGBB`/`NCG`, `oneMKL PARDISO` (`mtype=2/-2/13`), `MUMPS`, `SLEPc EPS_GNHEP`, coupled `FrequencyResponse`. |
-| FEM GPU | Supported | Validated (`G1`–`G12`, `elastic_only`, RTX 4080 SUPER): `GpuElasticCudssSolver` Frozen-Factor PCG, symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$) & coupled piezoelectric saddle-point, Barnett/EdH, Nanson shape rotation, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & coupled `FrequencyResponse`. |
-| FDM CPU | Supported | Validated (`G1`–`G12`, `elastic_only`): Virieux, 4-grid Lebedev, `HEVI IMEX-z`, `SpectralZThomasPCG`, `oneMKL PARDISO`, staggered mixed $u$–$p$ (`AL-Uzawa`/`PARDISO mtype=-2` for $\nu_{\mathrm{eff}} \ge 0.499$), coupled piezoelectric Gauss-law PDE & vacuum DtN Floquet SAW, Barnett/EdH, Nanson shape rotation, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance. |
-| FDM GPU | Supported | Validated (`G1`–`G12`, `elastic_only`, RTX 4080 SUPER): 3.5D ping-pong CUDA `Verlet`/`IMEX-z`, `cuDSS`/`GMG`, staggered mixed $u$–$p$ & piezoelectric saddle-point `cuDSS`, Barnett/EdH, Nanson shape rotation, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance. |
+| FEM CPU | Supported | Validated (`G1`–`G13`, 4-rank MPI `G8`, `elastic_only`): `SubMesh`, `Tet10` $\bar{\mathbf{B}}$ & Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$, static, dynamics & coupled spectral `Eigenmodes`/`FrequencyResponse`), Barnett/EdH, Nanson shape rotation, coupled 2D/3D piezoelectric Gauss-law PDE & IDT SAW-FMR, split-facet Schoenberg interfaces (`fm.SchoenbergInterface`), Total-Lagrangian Green–Lagrange SVK/Neo-Hookean (`kinematics="green_lagrange"`), `Generalized-alpha`, `Central Difference`, `PGBB`/`NCG`, `oneMKL PARDISO` (`mtype=2/-2/13`), `MUMPS`, `SLEPc EPS_GNHEP`. |
+| FEM GPU | Supported | Validated (`G1`–`G13`, `elastic_only`, RTX 4080 SUPER): `GpuElasticCudssSolver` Frozen-Factor PCG, symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$) & coupled piezoelectric saddle-point, split-facet Schoenberg interfaces, Total-Lagrangian Green–Lagrange SVK/Neo-Hookean Newton–Raphson + dynamics, Barnett/EdH, Nanson shape rotation, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & coupled `FrequencyResponse`. |
+| FDM CPU | Supported | Validated (`G1`–`G13`, `elastic_only`): Virieux, 4-grid Lebedev, `HEVI IMEX-z`, `SpectralZThomasPCG`, `oneMKL PARDISO`, staggered mixed $u$–$p$ (`AL-Uzawa`/`PARDISO mtype=-2` for $\nu_{\mathrm{eff}} \ge 0.499$), coupled piezoelectric Gauss-law PDE & vacuum DtN Floquet SAW, split-face Schoenberg linear-slip interfaces (`K_if`, `D_if`), Total-Lagrangian Green–Lagrange SVK/Neo-Hookean Newton–Raphson + Verlet/HHT, Barnett/EdH, Nanson shape rotation, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance. |
+| FDM GPU | Supported | Validated (`G1`–`G13`, `elastic_only`, RTX 4080 SUPER): 3.5D ping-pong CUDA `Verlet`/`IMEX-z`, `cuDSS`/`GMG`, staggered mixed $u$–$p$ & piezoelectric saddle-point `cuDSS`, split-face Schoenberg interfaces, Total-Lagrangian Green–Lagrange SVK/Neo-Hookean CUDA Newton–Raphson + Verlet (0 hot-loop H2D transfers), Barnett/EdH, Nanson shape rotation, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance. |
 
 (python-api-interactions-magnetoelastic-implementation-mapping)=
 ## Implementation mapping
@@ -232,21 +232,26 @@ Python authoring lives in `packages/fullmag-py/src/fullmag/world.py` (`class Sol
 ## Validation
 
 All four lanes are verified end-to-end by `examples/validation/magnetoelastic_g1_variational_fd.py`
-through `magnetoelastic_g12_piezo_saw.py` (including 4-rank MPI `G8`, Barnett/EdH `G9`, Nanson
-shape rotation `G10`, near-incompressible Taylor–Hood/mixed $u$–$p$ `G11`, and coupled 2D/3D
-piezoelectricity & SAW-FMR `G12`) and `examples/validation/test_task15b_pure_phonon_elastic_only.py`.
+through `magnetoelastic_g13_v22_th_schoenberg_nl.py` (including 4-rank MPI `G8`, Barnett/EdH `G9`,
+Nanson shape rotation `G10`, near-incompressible Taylor–Hood/mixed $u$–$p$ `G11`, coupled 2D/3D
+piezoelectricity & SAW-FMR `G12`, and FEM Taylor–Hood spectral, Schoenberg linear-slip interfaces &
+finite-strain Green–Lagrange elasticity `G13`) and
+`examples/validation/test_task15b_pure_phonon_elastic_only.py`.
 See {doc}`../../examples/magnetoelastic/index` for worked scripts and measured results.
 
 (python-api-interactions-magnetoelastic-limitations)=
 ## Limitations and Control Room
 
-Coupled elastodynamics, spectral magnon–polarons, piezoelectric Gauss-law solves, and FEM mechanics
-require FP64 (`double`). Snapshot schedules support `"u"`, `"u_dot"`, `"eps"`, `"sigma"`,
-`"eden_el"`, `"eden_mel"`, `"eden_kin_el"`, `"omega_rot"`, `"sigma_rot"`, the v2.1 fields
+Coupled elastodynamics, spectral magnon–polarons, piezoelectric Gauss-law solves, compliant
+Schoenberg interfaces (`fm.SchoenbergInterface` via `study.mechanical_interfaces`), finite-strain
+Green–Lagrange elasticity (`kinematics="green_lagrange"`, `constitutive_model="svk" | "neo_hookean"`),
+and FEM mechanics require FP64 (`double`). Snapshot schedules support `"u"`, `"u_dot"`, `"eps"`,
+`"sigma"`, `"eden_el"`, `"eden_mel"`, `"eden_kin_el"`, `"omega_rot"`, `"sigma_rot"`, the v2.1 fields
 `"pressure"` ($\mathrm{Pa}$), `"omega_lat_dot"` ($\mathrm{rad\,s^{-1}}$), and `"sigma_edh"`
-($\mathrm{Pa}$), and the v2.2 piezoelectric fields `"phi_e"` ($\mathrm{V}$), `"e_field"`
+($\mathrm{Pa}$), the v2.2 piezoelectric fields `"phi_e"` ($\mathrm{V}$), `"e_field"`
 ($\mathrm{V\,m^{-1}}$), and `"d_field"` ($\mathrm{C\,m^{-2}}$) alongside scalars `E_elec`,
-`H_piezo`, and `gauss_residual_norm`.
+`H_piezo`, and `gauss_residual_norm`, and the v2.2 finite-strain fields `"gl_strain"`, `"pk2_stress"`
+($\mathrm{Pa}$), and `"pk1_stress"` ($\mathrm{Pa}$) alongside Schoenberg interface energy `E_if`.
 Check {doc}`/frontend/capability-register` for Control Room coverage of magnetoelastic inspectors
 and `FMVP v5` mechanical field streaming (`u`, `u_dot`, `eps`, `sigma:von_mises`).
 
