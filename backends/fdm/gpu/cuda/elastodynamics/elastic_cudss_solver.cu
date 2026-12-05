@@ -2081,7 +2081,7 @@ bool elasto_cudss_solve(
                     ws->piezo.d_cell_sigma_piezo, /*skip_internal_piezo=*/true)) {
                 return false;
             }
-            for (int iter = 0; iter < 8; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 const cudaError_t ce = cudaMemcpyAsync(
                     ws->piezo.d_cell_sigma_prev, ws->piezo.d_cell_sigma_piezo,
                     6u * ws->n_cells * sizeof(double), cudaMemcpyDeviceToDevice, stream);
@@ -2098,7 +2098,7 @@ bool elasto_cudss_solve(
                         max_ds, max_s, stream)) {
                     return false;
                 }
-                if (max_ds <= 1.0e-14 * (max_s + 1.0e-15)) break;
+                if (max_ds <= 1.0e-15 * (max_s + 1.0e-18)) break;
                 if (!elasto_apply_stiffness_matvec_ex(
                         ctx, in_vec, out_vec, 0.0, stream, true, kStiffFull,
                         ws->piezo.d_cell_sigma_piezo, /*skip_internal_piezo=*/true)) {

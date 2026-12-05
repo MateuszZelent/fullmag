@@ -1590,7 +1590,7 @@ bool MklPardisoElasticSolver::solve_elastic(
                 return false;
             }
             /* Re-evaluate exact piezo stress including cell-local OpenCircuit C_oc * eps and exact Gauss row */
-            for (int iter = 0; iter < 8; ++iter) {
+            for (int iter = 0; iter < 64; ++iter) {
                 tmp_sig_prev.swap(tmp_sig_cur);
                 cpu_hpc_piezo_eval_given_phi(
                     ws, ws.cell_eps_voigt.data(), tmp_phi.data(), 0.0, true,
@@ -1600,7 +1600,7 @@ bool MklPardisoElasticSolver::solve_elastic(
                     max_ds = std::max(max_ds, std::fabs(tmp_sig_cur[i] - tmp_sig_prev[i]));
                     max_s = std::max(max_s, std::fabs(tmp_sig_cur[i]));
                 }
-                if (max_ds <= 1.0e-14 * (max_s + 1.0e-15)) break;
+                if (max_ds <= 1.0e-15 * (max_s + 1.0e-18)) break;
                 if (!cpu_hpc_apply_stiffness_matvec_with_extra_stress(
                         ws, tmp_xu, tmp_sig_cur.data(), tmp_yu, m_mech, 0.0, false, /*skip_internal_piezo=*/true)) {
                     err_out = ws.last_error.empty() ? "MklPardisoElasticSolver: piezo saddle matvec failed" : ws.last_error;
