@@ -50,6 +50,7 @@ fn fem_eigen_smoke_completes_without_errors() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let outputs = vec![
@@ -149,6 +150,7 @@ fn fem_eigen_lowest_mode_order_of_magnitude() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let outputs = vec![OutputIR::EigenSpectrum {
@@ -223,6 +225,7 @@ fn fem_eigen_modes_are_non_trivial() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let outputs = vec![
@@ -343,6 +346,7 @@ fn fem_eigen_frequency_is_stable_across_resolutions() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         };
         let outputs = vec![OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
@@ -429,6 +433,7 @@ fn fem_eigen_periodic_k_zero_runs_with_periodic_node_pairs() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(
@@ -504,6 +509,7 @@ fn fem_eigen_floquet_runs_with_phase_aware_metadata() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(
@@ -571,6 +577,7 @@ fn fem_eigen_damping_include_emits_nonzero_imaginary_frequency() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
     let result = fullmag_runner::run_reference_fem_eigen(
         &plan,
@@ -638,6 +645,7 @@ fn fem_eigen_surface_anisotropy_runs_and_reports_term() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
     let result = fullmag_runner::run_reference_fem_eigen(
         &plan,
@@ -714,6 +722,7 @@ fn fem_eigen_floquet_exchange_only_is_reciprocal_for_plus_minus_k() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -802,6 +811,7 @@ fn fem_eigen_floquet_bulk_dmi_is_nonreciprocal_for_plus_minus_k() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -892,6 +902,7 @@ fn fem_eigen_demag_lowers_frequency() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -998,6 +1009,7 @@ fn fem_eigen_poisson_robin_demag_runs_on_shared_domain_mesh() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let outputs = [OutputIR::EigenSpectrum {
@@ -1077,6 +1089,7 @@ fn eigen_bc_free_baseline() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(
@@ -1185,6 +1198,7 @@ fn eigen_bc_pinned_higher_frequency() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -1300,6 +1314,7 @@ fn eigen_bc_periodic_requires_pairs_error() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(
@@ -1390,6 +1405,7 @@ fn eigen_bc_periodic_k_zero_matches_free() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -1485,6 +1501,7 @@ fn floquet_k0_equals_periodic() {
             dmi_interface_normal: None,
             mode_tracking: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     };
 
@@ -1578,6 +1595,7 @@ fn fem_eigen_path_writes_v2_dispersion_artifacts() {
         dmi_interface_normal: None,
         mode_tracking: Some(fullmag_ir::ModeTrackingIR::default()),
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(
@@ -1703,6 +1721,7 @@ fn fem_eigen_single_k_dispersion_request_writes_v2_dispersion_artifact() {
         dmi_interface_normal: None,
         mode_tracking: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     };
 
     let result = fullmag_runner::run_reference_fem_eigen(

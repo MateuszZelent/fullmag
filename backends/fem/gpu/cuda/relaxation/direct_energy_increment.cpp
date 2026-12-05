@@ -8,6 +8,7 @@
 #include "context.hpp"
 #include "gpu/cuda/exchange/exchange_kernels.hpp"
 #include "gpu/cuda/interactions/dmi/dmi_csr_kernels.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
 #include "gpu/cuda/integrators/rk/rk_energy_reductions.hpp"
 #include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
@@ -134,6 +135,7 @@ const char *gpu_final_scalar_slot_name(GpuFinalScalarSlot slot)
 bool unpack_energy_snapshot(
     const Context &ctx,
     const double *energy_terms,
+    bool has_mtj_variational_slot,
     GpuDirectEnergySnapshot &snapshot,
     const char *non_finite_reason,
     std::string &reason)
@@ -157,6 +159,14 @@ bool unpack_energy_snapshot(
     add(GpuFinalScalarSlot::BulkDmiEnergy, ctx.dmi.bulk_enabled);
     add(GpuFinalScalarSlot::MagnetoelasticEnergy,
         ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx));
+    if (has_mtj_variational_slot && gpu_mtj_any_variational_active(ctx)) {
+        const double mtj_energy = energy_terms[kGpuMtjVariationalEnergySlot];
+        if (!std::isfinite(mtj_energy)) {
+            reason = non_finite_reason;
+            return false;
+        }
+        snapshot.total_energy_j += mtj_energy;
+    }
     if (!std::isfinite(snapshot.total_energy_j)) {
         reason = non_finite_reason;
         return false;
@@ -430,8 +440,20 @@ bool direct_difference(
         }
     }
 
+    if (gpu_mtj_any_enabled(ctx)) {
+        if (!gpu_mtj_direct_energy_difference(
+                ctx, stream, base_m, gpu.magnetization.m,
+                tail + kDirectLocalDeltaTailSlot,
+                tail + kDirectLocalAbsoluteTailSlot,
+                reason)) {
+            return false;
+        }
+    }
+
     std::array<double, FEM_GPU_SCALAR_RESULT_SLOTS> scalars{};
-    const size_t read_count = kGpuFinalScalarSlots + kDirectEnergyTailSlots;
+    const size_t read_count = gpu_mtj_any_variational_active(ctx)
+        ? FEM_GPU_SCALAR_RESULT_SLOTS
+        : (kGpuFinalScalarSlots + kDirectEnergyTailSlots);
     if (!gpu_rk_read_control_scalar_results(
             ctx, stream,
             "cudaMemcpyAsync GPU direct minimizer energy batch device->host",
@@ -441,6 +463,7 @@ bool direct_difference(
     if (!unpack_energy_snapshot(
             ctx,
             scalars.data(),
+            gpu_mtj_any_variational_active(ctx),
             trial,
             "GPU direct minimizer produced non-finite trial energy",
             reason)) {
@@ -584,6 +607,7 @@ bool gpu_unpack_direct_energy_snapshot(
     return unpack_energy_snapshot(
         ctx,
         energy_terms,
+        false,
         snapshot,
         "GPU direct minimizer produced non-finite snapshot energy",
         reason);
@@ -663,7 +687,9 @@ bool gpu_direct_energy_reduction_counts(
         ((ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled) &&
          !checked_add_scaled(counts.interfacial_dmi, element_count, 512u)) ||
         (ctx.dmi.bulk_enabled &&
-         !checked_add_scaled(counts.bulk_dmi, element_count, 512u))) {
+         !checked_add_scaled(counts.bulk_dmi, element_count, 512u)) ||
+        (gpu_mtj_any_variational_active(ctx) &&
+         !checked_add_scaled(counts.local, gpu_mtj_direct_energy_term_count(ctx), 1u))) {
         counts = {};
         return false;
     }
@@ -813,16 +839,20 @@ bool gpu_direct_energy_snapshot(
     GpuDirectEnergySnapshot &snapshot,
     std::string &reason)
 {
-    std::array<double, kGpuFinalScalarSlots> energy_terms{};
+    std::array<double, FEM_GPU_SCALAR_RESULT_SLOTS> energy_terms{};
+    const size_t read_count = gpu_mtj_any_variational_active(ctx)
+        ? FEM_GPU_SCALAR_RESULT_SLOTS
+        : kGpuFinalScalarSlots;
     if (!gpu_rk_read_control_scalar_results(
             ctx, stream,
             "cudaMemcpyAsync GPU direct minimizer energy terms device->host",
-            energy_terms.data(), energy_terms.size(), reason)) {
+            energy_terms.data(), read_count, reason)) {
         return false;
     }
     return unpack_energy_snapshot(
         ctx,
         energy_terms.data(),
+        gpu_mtj_any_variational_active(ctx),
         snapshot,
         "GPU direct minimizer produced non-finite snapshot energy",
         reason);
@@ -848,6 +878,7 @@ bool gpu_unpack_pgbb_current_metrics(
         !unpack_energy_snapshot(
             ctx,
             packed_scalars.data(),
+            gpu_mtj_any_variational_active(ctx),
             metrics.energy_snapshot,
             "GPU projected-gradient BB produced non-finite total energy",
             reason)) {

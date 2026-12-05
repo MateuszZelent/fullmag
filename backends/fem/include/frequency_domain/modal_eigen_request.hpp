@@ -3,6 +3,7 @@
 #include "frequency_domain/frequency_domain_contract.hpp"
 #include "frequency_domain/mode_kinematics.hpp"
 #include "fullmag_fem.h"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include <cstdint>
 
@@ -180,6 +181,7 @@ struct ModalEigenRequest {
        intentionally separate from the legacy synthetic CSR descriptor. */
     int poisson_airbox_shared_domain_enabled = 0;
     const FullmagFemModalSharedDomainPayload *poisson_airbox_shared_domain_payload = nullptr;
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
 };
 
 struct DrivenResponseContractRequest {

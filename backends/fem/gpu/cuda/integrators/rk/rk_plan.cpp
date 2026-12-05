@@ -13,6 +13,7 @@
 #include "gpu/cuda/exchange/exchange_plan.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,13 +32,15 @@ bool has_local_field_operator(const Context &ctx)
         ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled ||
         ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx) ||
         ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+        (ctx.tunnel_transport.enabled && ctx.tunnel_transport.oersted_enabled) ||
         ctx.thermal_brown.temperature > 0.0;
 }
 
 bool has_direct_torque_operator(const Context &ctx)
 {
     return ctx.stt.slonczewski_enabled || ctx.stt.zhang_li_enabled || ctx.sot.enabled ||
-           gpu_mechanics_has_barnett_direct_torque(ctx);
+           gpu_mechanics_has_barnett_direct_torque(ctx) ||
+           (ctx.tunnel_transport.enabled && ctx.tunnel_transport.interface_stt_enabled);
 }
 
 // The linear-solve bit follows the realization the device Poisson workspace
@@ -292,6 +295,10 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
             reason = "GPU RK prescribed SOT requires the canonical target-node mask on device";
             return plan;
         }
+    }
+    if (ctx.tunnel_transport.enabled && !gpu_tunnel_transport_ready(ctx)) {
+        reason = "GPU RK device-resident MTJ tunnel transport requires initialized CUDA + cuDSS tunnel transport resources";
+        return plan;
     }
     if (ctx.frozen_spins.enabled()) {
         if (ctx.gpu_state.device.mesh_regions.frozen_mask == nullptr ||

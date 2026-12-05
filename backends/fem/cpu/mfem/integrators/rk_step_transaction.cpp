@@ -1,6 +1,7 @@
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
@@ -248,6 +249,236 @@ void restore_phase_timings(
     target.rhs_overflow_count = source.rhs_overflow_count;
 }
 
+template <typename T>
+uint64_t prepare_vector_capacity(std::vector<T> &target, const std::vector<T> &source)
+{
+    const uint64_t allocated = source.size() > target.capacity() ? 1u : 0u;
+    target.resize(source.size());
+    return allocated;
+}
+
+struct TunnelTransportSnapshot {
+    bool enabled = false;
+    bool interface_stt_enabled = false;
+    bool vcma_bound = false;
+    bool has_valid_solution = false;
+    bool unit_potential_valid = false;
+    bool breakdown_triggered = false;
+    bool last_converged = false;
+    bool circuit_enabled = false;
+    bool oersted_enabled = false;
+    bool circuit_has_snapshot = false;
+    uint32_t last_newton_iterations = 0u;
+    uint32_t last_linear_iterations = 0u;
+    uint32_t oersted_lead_closure = FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z;
+    uint64_t solve_count = 0u;
+    uint64_t cache_hit_count = 0u;
+    uint64_t breakdown_warning_count = 0u;
+    double minus_terminal_potential_v = 0.0;
+    double plus_terminal_potential_v = 0.0;
+    double last_stage_time_s = 0.0;
+    double current_a = 0.0;
+    double terminal_current_a = 0.0;
+    double mean_delta_phi_v = 0.0;
+    double max_abs_delta_phi_v = 0.0;
+    double resistance_ohm = 0.0;
+    double breakdown_ratio = 0.0;
+    double flux_balance_rel_error = 0.0;
+    double unit_current_a = 0.0;
+    double unit_terminal_current_a = 0.0;
+    double unit_mean_delta_phi_v = 0.0;
+    double unit_max_abs_delta_phi_v = 0.0;
+    double unit_resistance_ohm = 0.0;
+    double unit_flux_balance_rel_error = 0.0;
+    std::string resolved_solver;
+    bool stt_enabled = false;
+    double stt_max_torque_per_s = 0.0;
+    uint64_t barrier_voltage_view_revision = 0u;
+    uint64_t barrier_voltage_view_facet_count = 0u;
+    bool barrier_voltage_view_m_dependent_nonvariational = false;
+    const double *barrier_voltage_view_device_delta_phi = nullptr;
+    std::vector<double> potential_v;
+    std::vector<double> unit_potential_v;
+    std::vector<double> delta_phi_per_facet;
+    std::vector<double> vcma_delta_phi_buffer;
+    std::vector<double> refresh_ref_m;
+    std::vector<double> stt_torque_g_xyz_per_s;
+    std::vector<double> oersted_h_xyz;
+    transport::MtjCircuitSnapshotData circuit_snapshot{};
+
+    uint64_t prepare_like(const Context &ctx)
+    {
+        const auto &tt = ctx.tunnel_transport;
+        if (!tt.enabled) {
+            return 0u;
+        }
+        uint64_t allocations = 0u;
+        allocations += prepare_vector_capacity(potential_v, tt.potential_v);
+        allocations += prepare_vector_capacity(unit_potential_v, tt.unit_potential_v);
+        allocations += prepare_vector_capacity(delta_phi_per_facet, tt.delta_phi_per_facet);
+        allocations += prepare_vector_capacity(vcma_delta_phi_buffer, tt.vcma_delta_phi_buffer);
+        allocations += prepare_vector_capacity(refresh_ref_m, tt.refresh_ref_m);
+        allocations += prepare_vector_capacity(stt_torque_g_xyz_per_s, tt.stt.torque_g_xyz_per_s);
+        allocations += prepare_vector_capacity(oersted_h_xyz, tt.oersted_h_xyz);
+        return allocations;
+    }
+
+    void capture_from(const Context &ctx)
+    {
+        const auto &tt = ctx.tunnel_transport;
+        enabled = tt.enabled;
+        if (!enabled) {
+            return;
+        }
+        interface_stt_enabled = tt.interface_stt_enabled;
+        vcma_bound = tt.vcma_bound;
+        has_valid_solution = tt.has_valid_solution;
+        unit_potential_valid = tt.unit_potential_valid;
+        breakdown_triggered = tt.breakdown_triggered;
+        last_converged = tt.last_converged;
+        circuit_enabled = tt.circuit_enabled;
+        oersted_enabled = tt.oersted_enabled;
+        oersted_lead_closure = tt.oersted_lead_closure;
+        minus_terminal_potential_v = tt.minus_terminal_potential_v;
+        plus_terminal_potential_v = tt.plus_terminal_potential_v;
+        last_stage_time_s = tt.last_stage_time_s;
+        last_newton_iterations = tt.last_newton_iterations;
+        last_linear_iterations = tt.last_linear_iterations;
+        solve_count = tt.solve_count;
+        cache_hit_count = tt.cache_hit_count;
+        breakdown_warning_count = tt.breakdown_warning_count;
+        current_a = tt.current_a;
+        terminal_current_a = tt.terminal_current_a;
+        mean_delta_phi_v = tt.mean_delta_phi_v;
+        max_abs_delta_phi_v = tt.max_abs_delta_phi_v;
+        resistance_ohm = tt.resistance_ohm;
+        breakdown_ratio = tt.breakdown_ratio;
+        flux_balance_rel_error = tt.flux_balance_rel_error;
+        unit_current_a = tt.unit_current_a;
+        unit_terminal_current_a = tt.unit_terminal_current_a;
+        unit_mean_delta_phi_v = tt.unit_mean_delta_phi_v;
+        unit_max_abs_delta_phi_v = tt.unit_max_abs_delta_phi_v;
+        unit_resistance_ohm = tt.unit_resistance_ohm;
+        unit_flux_balance_rel_error = tt.unit_flux_balance_rel_error;
+        resolved_solver = tt.resolved_solver;
+        stt_enabled = tt.stt.enabled;
+        stt_max_torque_per_s = tt.stt.max_torque_per_s;
+        barrier_voltage_view_revision = ctx.interfacial_anisotropy.barrier_voltage_view.revision;
+        barrier_voltage_view_facet_count =
+            ctx.interfacial_anisotropy.barrier_voltage_view.facet_count;
+        barrier_voltage_view_m_dependent_nonvariational =
+            ctx.interfacial_anisotropy.barrier_voltage_view.m_dependent_nonvariational;
+        barrier_voltage_view_device_delta_phi =
+            ctx.interfacial_anisotropy.barrier_voltage_view.device_delta_phi;
+        if (tt.gpu == nullptr) {
+            potential_v.assign(tt.potential_v.begin(), tt.potential_v.end());
+            unit_potential_v.assign(tt.unit_potential_v.begin(), tt.unit_potential_v.end());
+            delta_phi_per_facet.assign(tt.delta_phi_per_facet.begin(), tt.delta_phi_per_facet.end());
+            vcma_delta_phi_buffer.assign(
+                tt.vcma_delta_phi_buffer.begin(), tt.vcma_delta_phi_buffer.end());
+            refresh_ref_m.assign(tt.refresh_ref_m.begin(), tt.refresh_ref_m.end());
+            stt_torque_g_xyz_per_s.assign(
+                tt.stt.torque_g_xyz_per_s.begin(), tt.stt.torque_g_xyz_per_s.end());
+            oersted_h_xyz.assign(tt.oersted_h_xyz.begin(), tt.oersted_h_xyz.end());
+        }
+        if (tt.gpu == nullptr && tt.circuit_enabled && tt.circuit != nullptr) {
+            circuit_has_snapshot = true;
+            circuit_snapshot = tt.circuit->capture_snapshot();
+        } else {
+            circuit_has_snapshot = false;
+            circuit_snapshot.runtime_bytes.clear();
+        }
+    }
+
+    void restore_into(Context &ctx) const
+    {
+        auto &tt = ctx.tunnel_transport;
+        if (!enabled && !tt.enabled) {
+            return;
+        }
+        tt.enabled = enabled;
+        tt.interface_stt_enabled = interface_stt_enabled;
+        tt.vcma_bound = vcma_bound;
+        tt.has_valid_solution = has_valid_solution;
+        tt.unit_potential_valid = unit_potential_valid;
+        tt.breakdown_triggered = breakdown_triggered;
+        tt.last_converged = last_converged;
+        tt.circuit_enabled = circuit_enabled;
+        tt.oersted_enabled = oersted_enabled;
+        tt.oersted_lead_closure = oersted_lead_closure;
+        tt.minus_terminal_potential_v = minus_terminal_potential_v;
+        tt.plus_terminal_potential_v = plus_terminal_potential_v;
+        tt.last_stage_time_s = last_stage_time_s;
+        tt.last_newton_iterations = last_newton_iterations;
+        tt.last_linear_iterations = last_linear_iterations;
+        tt.solve_count = solve_count;
+        tt.cache_hit_count = cache_hit_count;
+        tt.breakdown_warning_count = breakdown_warning_count;
+        tt.current_a = current_a;
+        tt.terminal_current_a = terminal_current_a;
+        tt.mean_delta_phi_v = mean_delta_phi_v;
+        tt.max_abs_delta_phi_v = max_abs_delta_phi_v;
+        tt.resistance_ohm = resistance_ohm;
+        tt.breakdown_ratio = breakdown_ratio;
+        tt.flux_balance_rel_error = flux_balance_rel_error;
+        tt.unit_current_a = unit_current_a;
+        tt.unit_terminal_current_a = unit_terminal_current_a;
+        tt.unit_mean_delta_phi_v = unit_mean_delta_phi_v;
+        tt.unit_max_abs_delta_phi_v = unit_max_abs_delta_phi_v;
+        tt.unit_resistance_ohm = unit_resistance_ohm;
+        tt.unit_flux_balance_rel_error = unit_flux_balance_rel_error;
+        tt.resolved_solver = resolved_solver;
+        tt.stt.enabled = stt_enabled;
+        tt.stt.max_torque_per_s = stt_max_torque_per_s;
+        if (tt.gpu == nullptr) {
+            tt.potential_v.assign(potential_v.begin(), potential_v.end());
+            tt.unit_potential_v.assign(unit_potential_v.begin(), unit_potential_v.end());
+            tt.delta_phi_per_facet.assign(delta_phi_per_facet.begin(), delta_phi_per_facet.end());
+            tt.vcma_delta_phi_buffer.assign(vcma_delta_phi_buffer.begin(), vcma_delta_phi_buffer.end());
+            tt.refresh_ref_m.assign(refresh_ref_m.begin(), refresh_ref_m.end());
+            tt.stt.torque_g_xyz_per_s.assign(
+                stt_torque_g_xyz_per_s.begin(), stt_torque_g_xyz_per_s.end());
+            tt.oersted_h_xyz.assign(oersted_h_xyz.begin(), oersted_h_xyz.end());
+            if (circuit_has_snapshot && tt.circuit != nullptr) {
+                tt.circuit->restore_snapshot(circuit_snapshot);
+            }
+        }
+        if (tt.vcma_bound && ctx.interfacial_anisotropy.enabled) {
+            ctx.interfacial_anisotropy.barrier_voltage_view.host_delta_phi =
+                (tt.gpu == nullptr && !tt.vcma_delta_phi_buffer.empty())
+                    ? tt.vcma_delta_phi_buffer.data()
+                    : nullptr;
+            ctx.interfacial_anisotropy.barrier_voltage_view.device_delta_phi =
+                barrier_voltage_view_device_delta_phi;
+            ctx.interfacial_anisotropy.barrier_voltage_view.facet_count =
+                barrier_voltage_view_facet_count;
+            ctx.interfacial_anisotropy.barrier_voltage_view.revision =
+                barrier_voltage_view_revision;
+            ctx.interfacial_anisotropy.barrier_voltage_view.m_dependent_nonvariational =
+                barrier_voltage_view_m_dependent_nonvariational;
+            ctx.interfacial_anisotropy.m_dependent_nonvariational =
+                barrier_voltage_view_m_dependent_nonvariational;
+        }
+    }
+
+    uint64_t payload_bytes() const
+    {
+        if (!enabled) {
+            return 0u;
+        }
+        uint64_t bytes = 0u;
+        add_payload_bytes(bytes, vector_payload_bytes(potential_v));
+        add_payload_bytes(bytes, vector_payload_bytes(unit_potential_v));
+        add_payload_bytes(bytes, vector_payload_bytes(delta_phi_per_facet));
+        add_payload_bytes(bytes, vector_payload_bytes(vcma_delta_phi_buffer));
+        add_payload_bytes(bytes, vector_payload_bytes(refresh_ref_m));
+        add_payload_bytes(bytes, vector_payload_bytes(stt_torque_g_xyz_per_s));
+        add_payload_bytes(bytes, vector_payload_bytes(oersted_h_xyz));
+        add_payload_bytes(bytes, vector_payload_bytes(circuit_snapshot.runtime_bytes));
+        return bytes;
+    }
+};
+
 /*
  * CPU RK keeps published fields in one generation and evaluates the trial in
  * another.  Moving a generation across the transaction boundary is a vector
@@ -272,6 +503,9 @@ struct CpuPublishedFieldBuffers {
     std::vector<double> transport;
     std::vector<double> thermal_draw;
     std::vector<double> thermal_field;
+    std::vector<double> mtj_iec;
+    std::vector<double> mtj_eb;
+    std::vector<double> mtj_ipma;
 
     uint64_t prepare_like(const Context &ctx)
     {
@@ -299,6 +533,9 @@ struct CpuPublishedFieldBuffers {
         resize(transport, ctx.stage_transport.torque_xyz_per_s);
         resize(thermal_draw, ctx.thermal_brown.xi_xyz);
         resize(thermal_field, ctx.thermal_brown.h_xyz);
+        resize(mtj_iec, ctx.interlayer_exchange.h_xyz);
+        resize(mtj_eb, ctx.exchange_bias.h_xyz);
+        resize(mtj_ipma, ctx.interfacial_anisotropy.h_xyz);
         return allocations;
     }
 
@@ -321,6 +558,9 @@ struct CpuPublishedFieldBuffers {
         transport.swap(ctx.stage_transport.torque_xyz_per_s);
         thermal_draw.swap(ctx.thermal_brown.xi_xyz);
         thermal_field.swap(ctx.thermal_brown.h_xyz);
+        mtj_iec.swap(ctx.interlayer_exchange.h_xyz);
+        mtj_eb.swap(ctx.exchange_bias.h_xyz);
+        mtj_ipma.swap(ctx.interfacial_anisotropy.h_xyz);
     }
 };
 
@@ -337,6 +577,12 @@ struct CpuStepScalarSnapshot {
     double anisotropy_energy_joules = 0.0;
     double magnetoelastic_energy_joules = 0.0;
     double dmi_energy_joules = 0.0;
+    double mtj_iec_energy_joules = 0.0;
+    double mtj_iec_max_field_apm = 0.0;
+    double mtj_eb_energy_joules = 0.0;
+    double mtj_eb_max_field_apm = 0.0;
+    double mtj_ipma_energy_joules = 0.0;
+    double mtj_ipma_max_field_apm = 0.0;
     double zeeman_last_evaluation_time_s = 0.0;
     uint64_t zeeman_regional_drive_revision = 0;
     uint64_t oersted_stage_identity = 0;
@@ -372,6 +618,7 @@ struct RkStepTransaction::Impl {
     {
         if (!cpu_storage_prepared) {
             cpu_storage_allocation_count += cpu_buffers.prepare_like(ctx);
+            cpu_storage_allocation_count += tunnel_transport_snapshot.prepare_like(ctx);
             cpu_storage_prepared = true;
         }
     }
@@ -393,6 +640,12 @@ struct RkStepTransaction::Impl {
         cpu_scalars.magnetoelastic_energy_joules =
             ctx.magnetoelastic.energy_joules;
         cpu_scalars.dmi_energy_joules = ctx.dmi.energy_joules;
+        cpu_scalars.mtj_iec_energy_joules = ctx.interlayer_exchange.energy_joules;
+        cpu_scalars.mtj_iec_max_field_apm = ctx.interlayer_exchange.max_field_apm;
+        cpu_scalars.mtj_eb_energy_joules = ctx.exchange_bias.energy_joules;
+        cpu_scalars.mtj_eb_max_field_apm = ctx.exchange_bias.max_field_apm;
+        cpu_scalars.mtj_ipma_energy_joules = ctx.interfacial_anisotropy.energy_joules;
+        cpu_scalars.mtj_ipma_max_field_apm = ctx.interfacial_anisotropy.max_field_apm;
         cpu_scalars.zeeman_last_evaluation_time_s =
             ctx.zeeman.last_evaluation_time_s;
         cpu_scalars.zeeman_regional_drive_revision =
@@ -431,6 +684,7 @@ struct RkStepTransaction::Impl {
             ctx.thermal_brown.accepted_interval_index;
         cpu_scalars.thermal_raw_draw_valid = ctx.thermal_brown.raw_draw_valid;
         cpu_buffers.swap_with(ctx);
+        tunnel_transport_snapshot.capture_from(ctx);
     }
 
     void capture_host()
@@ -454,6 +708,16 @@ struct RkStepTransaction::Impl {
         oersted = ctx.oersted;
         stage_transport = ctx.stage_transport;
         thermal_brown = ctx.thermal_brown;
+        mtj_iec_h_xyz = ctx.interlayer_exchange.h_xyz;
+        mtj_iec_energy_joules = ctx.interlayer_exchange.energy_joules;
+        mtj_iec_max_field_apm = ctx.interlayer_exchange.max_field_apm;
+        mtj_eb_h_xyz = ctx.exchange_bias.h_xyz;
+        mtj_eb_energy_joules = ctx.exchange_bias.energy_joules;
+        mtj_eb_max_field_apm = ctx.exchange_bias.max_field_apm;
+        mtj_ipma_h_xyz = ctx.interfacial_anisotropy.h_xyz;
+        mtj_ipma_energy_joules = ctx.interfacial_anisotropy.energy_joules;
+        mtj_ipma_max_field_apm = ctx.interfacial_anisotropy.max_field_apm;
+        tunnel_transport_snapshot.capture_from(ctx);
         transfer_audit = ctx.transfer_audit.audit;
         gpu_residency = ctx.gpu_state.device.residency;
         gpu_fsal_valid = ctx.gpu_state.device.rk.fsal_valid;
@@ -560,6 +824,10 @@ struct RkStepTransaction::Impl {
         add(vector_payload_bytes(stage_transport.torque_xyz_per_s));
         add(vector_payload_bytes(thermal_brown.xi_xyz));
         add(vector_payload_bytes(thermal_brown.h_xyz));
+        add(vector_payload_bytes(mtj_iec_h_xyz));
+        add(vector_payload_bytes(mtj_eb_h_xyz));
+        add(vector_payload_bytes(mtj_ipma_h_xyz));
+        add(tunnel_transport_snapshot.payload_bytes());
         add(vector_payload_bytes(gpu_hybrid_stage_m));
         add(vector_payload_bytes(gpu_hybrid_demag));
         add(vector_payload_bytes(cpu_k0));
@@ -601,6 +869,12 @@ struct RkStepTransaction::Impl {
             ctx.magnetoelastic.energy_joules =
                 cpu_scalars.magnetoelastic_energy_joules;
             ctx.dmi.energy_joules = cpu_scalars.dmi_energy_joules;
+            ctx.interlayer_exchange.energy_joules = cpu_scalars.mtj_iec_energy_joules;
+            ctx.interlayer_exchange.max_field_apm = cpu_scalars.mtj_iec_max_field_apm;
+            ctx.exchange_bias.energy_joules = cpu_scalars.mtj_eb_energy_joules;
+            ctx.exchange_bias.max_field_apm = cpu_scalars.mtj_eb_max_field_apm;
+            ctx.interfacial_anisotropy.energy_joules = cpu_scalars.mtj_ipma_energy_joules;
+            ctx.interfacial_anisotropy.max_field_apm = cpu_scalars.mtj_ipma_max_field_apm;
             ctx.zeeman.last_evaluation_time_s =
                 cpu_scalars.zeeman_last_evaluation_time_s;
             ctx.zeeman.regional_drive_revision =
@@ -642,6 +916,7 @@ struct RkStepTransaction::Impl {
             ctx.thermal_brown.raw_draw_valid =
                 cpu_scalars.thermal_raw_draw_valid;
             ctx.stepper.workspace.fsal_valid = false;
+            tunnel_transport_snapshot.restore_into(ctx);
 #if FULLMAG_HAS_MFEM_STACK
             ctx.poisson_demag.fresh_initial_guess_required = true;
             if (auto *workspace = demag_fem_bem_workspace(ctx)) {
@@ -666,6 +941,16 @@ struct RkStepTransaction::Impl {
         ctx.oersted = oersted;
         ctx.stage_transport = stage_transport;
         ctx.thermal_brown = thermal_brown;
+        ctx.interlayer_exchange.h_xyz = mtj_iec_h_xyz;
+        ctx.interlayer_exchange.energy_joules = mtj_iec_energy_joules;
+        ctx.interlayer_exchange.max_field_apm = mtj_iec_max_field_apm;
+        ctx.exchange_bias.h_xyz = mtj_eb_h_xyz;
+        ctx.exchange_bias.energy_joules = mtj_eb_energy_joules;
+        ctx.exchange_bias.max_field_apm = mtj_eb_max_field_apm;
+        ctx.interfacial_anisotropy.h_xyz = mtj_ipma_h_xyz;
+        ctx.interfacial_anisotropy.energy_joules = mtj_ipma_energy_joules;
+        ctx.interfacial_anisotropy.max_field_apm = mtj_ipma_max_field_apm;
+        tunnel_transport_snapshot.restore_into(ctx);
         ctx.transfer_audit.audit = transfer_audit;
         ctx.gpu_state.device.residency = gpu_residency;
         ctx.gpu_state.device.rk.fsal_valid = gpu_fsal_valid;
@@ -739,7 +1024,17 @@ struct RkStepTransaction::Impl {
     EffectiveFieldRuntimeState effective_field;
     OerstedRuntimeState oersted;
     TransportStageRuntimeState stage_transport;
+    TunnelTransportSnapshot tunnel_transport_snapshot{};
     ThermalBrownRuntimeState thermal_brown;
+    std::vector<double> mtj_iec_h_xyz;
+    double mtj_iec_energy_joules = 0.0;
+    double mtj_iec_max_field_apm = 0.0;
+    std::vector<double> mtj_eb_h_xyz;
+    double mtj_eb_energy_joules = 0.0;
+    double mtj_eb_max_field_apm = 0.0;
+    std::vector<double> mtj_ipma_h_xyz;
+    double mtj_ipma_energy_joules = 0.0;
+    double mtj_ipma_max_field_apm = 0.0;
     TransferAudit transfer_audit;
     FemGpuResidencyDeviceState gpu_residency;
     bool gpu_fsal_valid = false;
@@ -991,8 +1286,9 @@ struct RkAttemptCacheSnapshot::Impl {
 
     void capture()
     {
-        // Trial fields are overwritten by the next attempt.  Only cache
-        // validity crosses the retry boundary; no O(N) payload is captured.
+        // Trial fields are overwritten by the next attempt. Cache validity and
+        // stateful tunnel-transport / VCMA buffers cross the retry boundary.
+        tunnel_transport_snapshot.capture_from(ctx);
     }
 
     void restore()
@@ -1007,14 +1303,16 @@ struct RkAttemptCacheSnapshot::Impl {
             workspace->fresh_initial_guess_required = true;
         }
 #endif
+        tunnel_transport_snapshot.restore_into(ctx);
     }
 
     uint64_t snapshot_payload_bytes() const
     {
-        return 0;
+        return tunnel_transport_snapshot.payload_bytes();
     }
 
     Context &ctx;
+    TunnelTransportSnapshot tunnel_transport_snapshot{};
 };
 
 RkAttemptCacheSnapshot::RkAttemptCacheSnapshot(Context &ctx)

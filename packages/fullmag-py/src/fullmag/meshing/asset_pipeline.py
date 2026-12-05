@@ -17,6 +17,7 @@ from fullmag.model.domain_frame import geometry_bounds
 from fullmag.model.geometry import (
     ArchWaveguide,
     Box,
+    Cone,
     Cylinder,
     Difference,
     Ellipse,
@@ -53,11 +54,14 @@ from ._gmsh_swept import (
     _is_box_cylinder_ring,
     _mixed_v2_transition_shell_parameters_m,
     _mixed_v2_body_aabb,
+    CoaxialStackLayerSpec,
     attach_disconnected_mixed_p1_certificate_v2,
     generate_disconnected_mixed_p1_mesh,
     generate_pure_prism_box_airbox_mesh,
+    generate_swept_frustum_stack_mesh,
     _supports_scoped_layer_partitioned_box,
 )
+from ._gmsh_extraction import recertify_tet4_quality_reports
 from ._gmsh_types import FEM_TOPOLOGY_VOLUME_EPS, MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
 from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
 from .voxelization import VoxelMaskData, voxelize_geometry
@@ -1151,34 +1155,78 @@ def _drop_degenerate_tetrahedra(
     keep = keep_tetrahedra
     if removed == mesh.n_elements:
         raise ValueError(f"{context} produced only degenerate tetrahedra")
-    # A topology mutation invalidates every element-indexed quality summary.
-    # Never publish a report that still describes the pre-cleanup connectivity;
-    # the caller must recertify the cleaned mesh before exposing it.
+    kept_elements = mesh.elements[keep]
+    kept_markers = mesh.element_markers[keep]
+    recertified_quality: MeshQualityReport | None = None
+    recertified_per_domain_quality: dict[int, MeshQualityReport] | None = None
+    # A topology mutation invalidates every pre-cleanup element-indexed quality
+    # summary. Recertify exact Gmsh-equivalent tet4 quality metrics on the kept
+    # cells rather than publishing stale counts or silently dropping quality;
+    # fail closed with MeshQualityUnavailableError if recertification fails.
     if mesh.quality is not None or mesh.per_domain_quality:
-        raise MeshQualityUnavailableError(
-            context=context,
-            old_element_count=mesh.n_elements,
-            new_element_count=mesh.n_elements - removed,
+        has_non_gmsh_domain = bool(
+            mesh.per_domain_quality
+            and any(
+                report.quality_source != "gmsh"
+                for report in mesh.per_domain_quality.values()
+            )
         )
+        if has_non_gmsh_domain or (
+            mesh.quality is not None and mesh.quality.quality_source != "gmsh"
+        ):
+            raise MeshQualityUnavailableError(
+                context=context,
+                old_element_count=mesh.n_elements,
+                new_element_count=mesh.n_elements - removed,
+            )
+        try:
+            recomputed_quality, recomputed_per_domain = recertify_tet4_quality_reports(
+                mesh.nodes,
+                kept_elements,
+                kept_markers,
+                source_quality=mesh.quality,
+                keep_mask=keep,
+            )
+        except ValueError as exc:
+            raise MeshQualityUnavailableError(
+                context=context,
+                old_element_count=mesh.n_elements,
+                new_element_count=mesh.n_elements - removed,
+            ) from exc
+        if mesh.quality is not None:
+            recertified_quality = recomputed_quality
+        if mesh.per_domain_quality:
+            recertified_per_domain_quality = recomputed_per_domain
     marker = "shared_domain_degenerate_tetra_cleanup"
     if marker not in fallbacks_triggered:
         fallbacks_triggered.append(marker)
+    quality_note = (
+        " and recertified tet4 quality metrics"
+        if recertified_quality is not None or recertified_per_domain_quality is not None
+        else ""
+    )
     emit_progress(
         f"{context}: removed {removed} degenerate tetrahedra below strict volume threshold"
+        f"{quality_note}"
     )
     boundary_faces, boundary_markers = _boundary_faces_for_kept_elements(mesh, keep)
-    return MeshData.from_legacy_tet4(
+    cleaned = MeshData.from_legacy_tet4(
         nodes=mesh.nodes,
         vertex_identity=mesh.vertex_identity,
-        elements=mesh.elements[keep],
-        element_markers=mesh.element_markers[keep],
+        elements=kept_elements,
+        element_markers=kept_markers,
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
         periodic_boundary_pairs=mesh.periodic_boundary_pairs,
         periodic_node_pairs=mesh.periodic_node_pairs,
-        quality=None,
-        per_domain_quality=None,
+        quality=recertified_quality,
+        per_domain_quality=recertified_per_domain_quality,
     )
+    cleaned.validate_strict(
+        require_positive_orientation=bool(np.all(volumes[keep] > 0.0)),
+        eps_volume=eps,
+    )
+    return cleaned
 
 
 def _conformal_occ_degenerate_retry(
@@ -2789,6 +2837,343 @@ def _resolve_mixed_v2_body_hmaxes(
     return values[0], values[1]
 
 
+def _unwrap_translated_coaxial_primitive(
+    geometry: Geometry,
+) -> tuple[Cylinder | Cone, tuple[float, float, float]] | None:
+    cur: Geometry = geometry
+    dx = dy = dz = 0.0
+    while isinstance(cur, Translate):
+        dx += float(cur.offset[0])
+        dy += float(cur.offset[1])
+        dz += float(cur.offset[2])
+        cur = cur.geometry
+    if isinstance(cur, (Cylinder, Cone)):
+        return cur, (dx, dy, dz)
+    return None
+
+
+def _resolve_coaxial_per_geometry_map(
+    mesh_workflow: Mapping[str, object] | None,
+    geometries: Sequence[Geometry],
+    geometry_object_ids: Mapping[str, str] | None,
+) -> dict[str, Mapping[str, object]]:
+    """Map coaxial stack geometry names to per_geometry workflow overrides."""
+    if not isinstance(mesh_workflow, Mapping):
+        return {}
+    raw_entries = mesh_workflow.get("per_geometry")
+    if not isinstance(raw_entries, list):
+        return {}
+    rev_oid_to_geom: dict[str, str] = {}
+    if geometry_object_ids:
+        for gname, oid in geometry_object_ids.items():
+            rev_oid_to_geom[str(oid)] = str(gname)
+    geom_names = {g.geometry_name for g in geometries}
+    alias_to_geom: dict[str, str] = {}
+    for gname in geom_names:
+        for alias in _geometry_name_aliases(gname):
+            alias_to_geom.setdefault(alias, gname)
+    per_geometry_by_name: dict[str, Mapping[str, object]] = {}
+    for entry in raw_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_owner = (
+            entry.get("geometry")
+            or entry.get("geometry_name")
+            or entry.get("object_id")
+        )
+        if not isinstance(raw_owner, str) or not raw_owner.strip():
+            continue
+        key = raw_owner.strip()
+        target_geom: str | None = None
+        if key in geom_names:
+            target_geom = key
+        elif key in rev_oid_to_geom and rev_oid_to_geom[key] in geom_names:
+            target_geom = rev_oid_to_geom[key]
+        elif key in alias_to_geom:
+            target_geom = alias_to_geom[key]
+        if target_geom is not None:
+            per_geometry_by_name.setdefault(target_geom, entry)
+    return per_geometry_by_name
+
+
+def _coaxial_stack_requests_swept_prism(
+    geometries: Sequence[Geometry],
+    *,
+    surface_mesh_options: MeshOptions,
+    mesh_workflow: Mapping[str, object] | None = None,
+    per_object_recipes: Mapping[str, PerObjectMeshRecipe] | None = None,
+    body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    geometry_object_ids: Mapping[str, str] | None = None,
+) -> bool:
+    if surface_mesh_options.mesh_strategy == "swept_prism":
+        return True
+    per_geo_map = _resolve_coaxial_per_geometry_map(
+        mesh_workflow,
+        geometries,
+        geometry_object_ids,
+    )
+    mag_geoms = [
+        g
+        for g in geometries
+        if not body_material_fields or g.geometry_name in body_material_fields
+    ]
+    if not mag_geoms:
+        return False
+    for geom in mag_geoms:
+        recipe = (per_object_recipes or {}).get(geom.geometry_name)
+        pg = per_geo_map.get(geom.geometry_name)
+        strategy = (
+            recipe.mesh_strategy
+            if recipe is not None and recipe.mesh_strategy is not None
+            else (
+                pg.get("mesh_strategy")
+                if pg is not None and pg.get("mesh_strategy") is not None
+                else surface_mesh_options.mesh_strategy
+            )
+        )
+        if strategy != "swept_prism":
+            return False
+    return True
+
+
+def _resolve_coaxial_swept_frustum_stack(
+    geometries: Sequence[Geometry],
+    *,
+    surface_mesh_options: MeshOptions,
+    mesh_workflow: Mapping[str, object] | None = None,
+    per_object_recipes: Mapping[str, PerObjectMeshRecipe] | None = None,
+    body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    geometry_object_ids: Mapping[str, str] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
+) -> tuple[list[CoaxialStackLayerSpec], tuple[float, float], list[tuple[str, int]]] | None:
+    if not geometries:
+        return None
+    records: list[tuple[Geometry, float, float, float, float, float, float]] = []
+    common_xy: tuple[float, float] | None = None
+    for geom in geometries:
+        unwrapped = _unwrap_translated_coaxial_primitive(geom)
+        if unwrapped is None:
+            return None
+        prim, (dx, dy, dz) = unwrapped
+        axis = tuple(float(v) for v in prim.axis)
+        if abs(axis[0]) > 1.0e-12 or abs(axis[1]) > 1.0e-12 or abs(axis[2] - 1.0) > 1.0e-12:
+            return None
+        if isinstance(prim, Cylinder):
+            rb = rt = float(prim.radius)
+            h = float(prim.height)
+        else:
+            rb = float(prim.radius_bottom)
+            rt = float(prim.radius_top)
+            h = float(prim.height)
+            if rb <= 0.0 or rt <= 0.0:
+                return None
+        if common_xy is None:
+            common_xy = (dx, dy)
+        elif abs(dx - common_xy[0]) > 1.0e-12 or abs(dy - common_xy[1]) > 1.0e-12:
+            return None
+        records.append((geom, dz - 0.5 * h, dz + 0.5 * h, rb, rt, dx, dy))
+
+    assert common_xy is not None
+    records.sort(key=lambda item: (item[1], item[2]))
+    is_spacer_flags = [
+        bool(body_material_fields) and (geom.geometry_name not in body_material_fields)
+        for geom, *_ in records
+    ]
+    if is_spacer_flags[0] or is_spacer_flags[-1]:
+        return None
+    for idx in range(1, len(records)):
+        if is_spacer_flags[idx] and is_spacer_flags[idx - 1]:
+            return None
+
+    per_geometry_by_name = _resolve_coaxial_per_geometry_map(
+        mesh_workflow,
+        geometries,
+        geometry_object_ids,
+    )
+
+    def _obj_id(geom: Geometry) -> str:
+        return str((geometry_object_ids or {}).get(geom.geometry_name, geom.geometry_name))
+
+    def _resolve_spacer_kind(
+        lower_oid: str,
+        upper_oid: str,
+        spacer_geom_name: str | None = None,
+    ) -> str:
+        canon_pair = (lower_oid, upper_oid) if lower_oid <= upper_oid else (upper_oid, lower_oid)
+        if spacer_kinds_by_pair:
+            for cand in (canon_pair, (lower_oid, upper_oid), (upper_oid, lower_oid)):
+                if cand in spacer_kinds_by_pair:
+                    return str(spacer_kinds_by_pair[cand])
+        if vcma_interface_hints:
+            for hint in vcma_interface_hints:
+                oid = str(hint.get("object_id", ""))
+                nz = float(hint.get("normal_z", 0.0))
+                if (oid == lower_oid and nz > 0.5) or (oid == upper_oid and nz < -0.5):
+                    return "tunnel_barrier"
+        if spacer_geom_name is not None and auxiliary_geometry_roles:
+            role = str(auxiliary_geometry_roles.get(spacer_geom_name, "")).strip().lower()
+            if role in {"conductor", "electrode"}:
+                return "metallic_ohmic"
+        return "insulating"
+
+    specs: list[CoaxialStackLayerSpec] = []
+    marker_pairs: list[tuple[str, int]] = []
+    default_n_layers = int(surface_mesh_options.through_thickness_elements or 1)
+    default_dist = str(surface_mesh_options.through_thickness_distribution or "fixed")
+    default_ratio = float(
+        surface_mesh_options.through_thickness_element_ratio
+        if surface_mesh_options.through_thickness_element_ratio is not None
+        else 1.0
+    )
+    default_sym = bool(surface_mesh_options.through_thickness_symmetric)
+    next_body_marker = 1
+
+    for idx, (geom, z_bot, z_top, rb, rt, _dx, _dy) in enumerate(records):
+        recipe = (per_object_recipes or {}).get(geom.geometry_name)
+        pg = per_geometry_by_name.get(geom.geometry_name)
+        is_explicit_spacer = is_spacer_flags[idx]
+
+        pg_layers = pg.get("through_thickness_elements") if pg is not None else None
+        if recipe is not None and recipe.through_thickness_elements is not None:
+            n_layers = int(recipe.through_thickness_elements)
+        elif pg_layers is not None:
+            n_layers = int(pg_layers)
+        else:
+            n_layers = 1 if is_explicit_spacer else default_n_layers
+        if n_layers < 1:
+            return None
+
+        pg_dist = pg.get("through_thickness_distribution") if pg is not None else None
+        dist = str(
+            recipe.through_thickness_distribution
+            if recipe is not None and recipe.through_thickness_distribution is not None
+            else (pg_dist if pg_dist is not None else default_dist)
+        )
+        pg_ratio = pg.get("through_thickness_element_ratio") if pg is not None else None
+        ratio = float(
+            recipe.through_thickness_element_ratio
+            if recipe is not None and recipe.through_thickness_element_ratio is not None
+            else (pg_ratio if pg_ratio is not None else default_ratio)
+        )
+        sym = (
+            True
+            if (recipe is not None and recipe.through_thickness_symmetric)
+            else (
+                bool(pg["through_thickness_symmetric"])
+                if pg is not None and pg.get("through_thickness_symmetric") is not None
+                else default_sym
+            )
+        )
+
+        obj_id = _obj_id(geom)
+        if idx > 0:
+            prev_geom, _pzb, p_z_top, _prb, p_rt, _pdx, _pdy = records[idx - 1]
+            prev_obj_id = _obj_id(prev_geom)
+            gap = z_bot - p_z_top
+            if is_explicit_spacer or is_spacer_flags[idx - 1]:
+                if abs(gap) > 1.0e-12:
+                    return None
+                if not math.isclose(p_rt, rb, rel_tol=1.0e-12, abs_tol=1.0e-15):
+                    return None
+
+        if is_explicit_spacer:
+            lower_oid = _obj_id(records[idx - 1][0])
+            upper_oid = _obj_id(records[idx + 1][0])
+            specs.append(
+                CoaxialStackLayerSpec(
+                    object_id=obj_id,
+                    z_bottom_m=z_bot,
+                    z_top_m=z_top,
+                    radius_bottom_m=rb,
+                    radius_top_m=rt,
+                    n_layers=n_layers,
+                    body_marker=0,
+                    material_marker=0,
+                    is_spacer=True,
+                    spacer_kind=_resolve_spacer_kind(
+                        lower_oid,
+                        upper_oid,
+                        geom.geometry_name,
+                    ),
+                    top_interface_name=f"Gamma_{lower_oid}_{upper_oid}",
+                    distribution=dist,
+                    element_ratio=ratio,
+                    symmetric=sym,
+                )
+            )
+            continue
+
+        mat_vals = (
+            dict(body_material_fields[geom.geometry_name])
+            if body_material_fields is not None and geom.geometry_name in body_material_fields
+            else None
+        )
+        bm = next_body_marker
+        next_body_marker += 1
+        marker_pairs.append((geom.geometry_name, bm))
+        contact_with_below: str | None = None
+        mat_basis: str | None = None
+        if idx > 0:
+            if is_spacer_flags[idx - 1]:
+                contact_with_below = "spacer_coupled"
+            else:
+                prev_geom, _pzb, p_z_top, _prb, p_rt, _pdx, _pdy = records[idx - 1]
+                prev_obj_id = _obj_id(prev_geom)
+                gap = z_bot - p_z_top
+                if gap < -1.0e-12:
+                    return None
+                if gap > 1.0e-13:
+                    iface_name = f"Gamma_{prev_obj_id}_{obj_id}"
+                    specs.append(
+                        CoaxialStackLayerSpec(
+                            object_id=f"spacer_{bm - 1}_{prev_obj_id}_{obj_id}",
+                            z_bottom_m=p_z_top,
+                            z_top_m=z_bot,
+                            radius_bottom_m=p_rt,
+                            radius_top_m=rb,
+                            n_layers=1,
+                            body_marker=0,
+                            material_marker=0,
+                            is_spacer=True,
+                            spacer_kind=_resolve_spacer_kind(
+                                prev_obj_id,
+                                obj_id,
+                                None,
+                            ),
+                            top_interface_name=iface_name,
+                        )
+                    )
+                    contact_with_below = "spacer_coupled"
+                else:
+                    if not math.isclose(p_rt, rb, rel_tol=1.0e-12, abs_tol=1.0e-15):
+                        return None
+                    contact_with_below = "touching_conformal"
+                    mat_basis = "element_dg0"
+                    # CoaxialStackLayerSpec on both sides of touching_conformal will get element_dg0 in generator.
+        specs.append(
+            CoaxialStackLayerSpec(
+                object_id=obj_id,
+                z_bottom_m=z_bot,
+                z_top_m=z_top,
+                radius_bottom_m=rb,
+                radius_top_m=rt,
+                n_layers=n_layers,
+                body_marker=bm,
+                material_marker=bm,
+                is_spacer=False,
+                material_values=mat_vals,
+                material_basis=mat_basis,
+                contact_with_below=contact_with_below,
+                distribution=dist,
+                element_ratio=ratio,
+                symmetric=sym,
+            )
+        )
+    return specs, common_xy, marker_pairs
+
+
 def _realize_fem_domain_mesh_asset_from_components_impl(
     geometries: list[Geometry],
     hints: FEM,
@@ -2800,6 +3185,9 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     object_regions: list[dict[str, object]] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
     geometry_object_ids: Mapping[str, str] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]], SharedDomainBuildReport]:
     """Component-aware shared FEM domain mesh with stable geometry identity.
 
@@ -3036,7 +3424,37 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         )
     resolved_transition_policy = _resolved_swept_transition_policy(mesh_workflow)
     is_pure_prism_policy = resolved_transition_policy == "pure_prism"
-    if surface_mesh_options.mesh_strategy == "swept_prism" and not mixed_v2_candidate:
+    coaxial_swept_requested = _coaxial_stack_requests_swept_prism(
+        geometries,
+        surface_mesh_options=surface_mesh_options,
+        mesh_workflow=mesh_workflow,
+        per_object_recipes=per_object_recipes,
+        body_material_fields=body_material_fields,
+        geometry_object_ids=geometry_object_ids,
+    )
+    coaxial_stack = (
+        _resolve_coaxial_swept_frustum_stack(
+            geometries,
+            surface_mesh_options=surface_mesh_options,
+            mesh_workflow=mesh_workflow,
+            per_object_recipes=per_object_recipes,
+            body_material_fields=body_material_fields,
+            geometry_object_ids=geometry_object_ids,
+            auxiliary_geometry_roles=auxiliary_geometry_roles,
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            vcma_interface_hints=vcma_interface_hints,
+        )
+        if (
+            coaxial_swept_requested
+            and not mixed_v2_candidate
+            and frozen_payload is None
+            and not conformal_object_regions
+            and hints.order == 1
+        )
+        else None
+    )
+    coaxial_swept_v3_direct = coaxial_stack is not None
+    if surface_mesh_options.mesh_strategy == "swept_prism" and not mixed_v2_candidate and not coaxial_swept_v3_direct:
         qualified_mixed_body_hmax = _qualified_mixed_per_geometry_body_hmax(
             mesh_workflow,
             geometries,
@@ -3097,6 +3515,57 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             raise ValueError(
                 "qualified mixed shared-domain route rejects: " + ", ".join(reasons)
             )
+    if coaxial_swept_v3_direct:
+        coaxial_reasons: list[str] = []
+        raw_mesh_options = (
+            mesh_workflow.get("mesh_options", {})
+            if isinstance(mesh_workflow, Mapping)
+            else {}
+        )
+        if object_regions:
+            coaxial_reasons.append("object/conformal regions")
+        if hints.order != 1:
+            coaxial_reasons.append("element order")
+        if isinstance(raw_mesh_options, Mapping) and raw_mesh_options.get("recombine") is True:
+            coaxial_reasons.append("recombine")
+        has_coaxial_size_fields = (
+            (
+                isinstance(raw_mesh_options, Mapping)
+                and bool(
+                    raw_mesh_options.get("size_fields")
+                    or raw_mesh_options.get("lower_bound_fields")
+                )
+            )
+            or bool(surface_mesh_options.size_fields)
+            or bool(surface_mesh_options.lower_bound_fields)
+            or any(
+                bool(recipe.size_fields) or bool(recipe.operations)
+                for recipe in (per_object_recipes or {}).values()
+            )
+            or (
+                isinstance(mesh_workflow, Mapping)
+                and any(
+                    isinstance(entry, Mapping)
+                    and bool(entry.get("size_fields") or entry.get("lower_bound_fields"))
+                    for entry in (mesh_workflow.get("per_geometry") or [])
+                )
+            )
+        )
+        for name, active in (
+            ("local/size fields", has_coaxial_size_fields),
+            ("boundary layers", surface_mesh_options.boundary_layer_count is not None),
+            ("optimizer", surface_mesh_options.optimize not in (None, "Gmsh")),
+            ("periodic pairs", bool(surface_mesh_options.periodic_pair_ids)),
+            ("non-triangular sweep face", surface_mesh_options.sweep_face_meshing not in (None, "triangular")),
+            ("2D algorithm", surface_mesh_options.algorithm_2d != 6),
+            ("3D algorithm", surface_mesh_options.algorithm_3d not in (1, 10)),
+        ):
+            if active:
+                coaxial_reasons.append(name)
+        if coaxial_reasons:
+            raise ValueError(
+                "coaxial swept frustum stack v3 route rejects: " + ", ".join(coaxial_reasons)
+            )
     pure_prism_shared_geo_direct = (
         len(geometries) == 1
         and isinstance(geometries[0], Box)
@@ -3130,7 +3599,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         and _coincident_ring_airbox_bounds(geometries[0], airbox) is not None
     )
     single_geometry_occ_direct = (
-        pure_prism_shared_geo_direct
+        coaxial_swept_v3_direct
+        or pure_prism_shared_geo_direct
         or mixed_shared_geo_direct
         or ring_shared_geo_direct
         or box_layered_geo_direct
@@ -3288,6 +3758,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         used_size_field_kinds = _unique_size_field_kinds(list(mesh_options.size_fields))
         if mixed_v2_direct:
             planned_build_mode = "multi_geometry_geo_mixed_v2"
+        elif coaxial_swept_v3_direct:
+            planned_build_mode = "coaxial_swept_frustum_stack_v3"
         elif pure_prism_shared_geo_direct:
             planned_build_mode = "pure_prism_extruded_shared_domain"
         elif mixed_shared_geo_direct:
@@ -3451,6 +3923,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             if (
                 not (
                     mixed_v2_direct
+                    or coaxial_swept_v3_direct
                     or pure_prism_shared_geo_direct
                     or mixed_shared_geo_direct
                     or ring_shared_geo_direct
@@ -3463,6 +3936,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 effective_hmax = float(airbox.maximum_element_size)
             if not (
                 mixed_v2_direct
+                or coaxial_swept_v3_direct
                 or pure_prism_shared_geo_direct
                 or mixed_shared_geo_direct
                 or ring_shared_geo_direct
@@ -3612,6 +4086,91 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         if mixed_options.optimize is not None
                         else 0
                     ),
+                )
+            elif coaxial_swept_v3_direct:
+                assert coaxial_stack is not None
+                specs, stack_center_xy, _coaxial_markers = coaxial_stack
+                build_mode = "coaxial_swept_frustum_stack_v3"
+                emit_progress_event(
+                    {
+                        "kind": "mesh_build_phase",
+                        "phase": "meshing",
+                        "message": "Generating certified swept-prism coaxial frustum/cylinder v3 mesh",
+                    }
+                )
+                stack_hmax_candidates = [float(hints.hmax)]
+                raw_coaxial_mesh_options = (
+                    mesh_workflow.get("mesh_options", {})
+                    if isinstance(mesh_workflow, Mapping)
+                    else {}
+                )
+                if isinstance(raw_coaxial_mesh_options, Mapping):
+                    for key in ("hmax", "maximum_element_size"):
+                        mo_hmax = _coerce_positive_float(raw_coaxial_mesh_options.get(key))
+                        if mo_hmax is not None:
+                            stack_hmax_candidates.append(float(mo_hmax))
+                for geom in geometries:
+                    recipe = (per_object_recipes or {}).get(geom.geometry_name)
+                    if recipe is not None:
+                        if recipe.hmax is not None:
+                            stack_hmax_candidates.append(float(recipe.hmax))
+                        elif recipe.maximum_element_size is not None:
+                            stack_hmax_candidates.append(float(recipe.maximum_element_size))
+                coaxial_per_geo = _resolve_coaxial_per_geometry_map(
+                    mesh_workflow,
+                    geometries,
+                    geometry_object_ids,
+                )
+                for pg_entry in coaxial_per_geo.values():
+                    pg_hmax = (
+                        pg_entry.get("hmax")
+                        if pg_entry.get("hmax") is not None
+                        else pg_entry.get("maximum_element_size")
+                    )
+                    if pg_hmax is not None:
+                        stack_hmax_candidates.append(float(pg_hmax))
+                coaxial_hmax = min(stack_hmax_candidates)
+                requested_sweep_direction = mesh_options.sweep_direction
+                if requested_sweep_direction in (None, "auto"):
+                    mag_geoms = [
+                        g
+                        for g in geometries
+                        if not body_material_fields or g.geometry_name in body_material_fields
+                    ]
+                    body_dirs: set[str] = set()
+                    for geom in mag_geoms:
+                        recipe = (per_object_recipes or {}).get(geom.geometry_name)
+                        pg = coaxial_per_geo.get(geom.geometry_name)
+                        raw_dir = (
+                            recipe.sweep_direction
+                            if recipe is not None and recipe.sweep_direction is not None
+                            else (
+                                pg.get("sweep_direction")
+                                if pg is not None and pg.get("sweep_direction") is not None
+                                else None
+                            )
+                        )
+                        if isinstance(raw_dir, str) and raw_dir not in ("", "auto"):
+                            body_dirs.add(raw_dir)
+                    if len(body_dirs) > 1:
+                        raise ValueError(
+                            "coaxial swept frustum stack v3 route rejects conflicting "
+                            f"per-body sweep_direction values: {sorted(body_dirs)}"
+                        )
+                    if len(body_dirs) == 1:
+                        requested_sweep_direction = next(iter(body_dirs))
+                coaxial_options = _dc_replace(
+                    mesh_options,
+                    size_fields=[],
+                    lower_bound_fields=[],
+                )
+                mesh = generate_swept_frustum_stack_mesh(
+                    specs,
+                    hmax=coaxial_hmax,
+                    center_xy=stack_center_xy,
+                    airbox=airbox,
+                    options=coaxial_options,
+                    requested_direction=requested_sweep_direction or "z",
                 )
             elif pure_prism_shared_geo_direct:
                 build_mode = "pure_prism_extruded_shared_domain"
@@ -4038,6 +4597,19 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 {"geometry_name": box.geometry_name, "marker": 1},
                 {"geometry_name": ring_geometry.geometry_name, "marker": 2},
             ]
+        elif coaxial_swept_v3_direct:
+            assert coaxial_stack is not None
+            _specs, _center_xy, coaxial_marker_pairs = coaxial_stack
+            expected_markers = {0, *(marker for _name, marker in coaxial_marker_pairs)}
+            if not all(int(m) in expected_markers for m in np.unique(source_markers).tolist()):
+                raise ValueError(
+                    f"coaxial_v3_marker_coverage_invalid: expected markers {sorted(expected_markers)}"
+                )
+            assigned_markers = np.asarray(source_markers, dtype=np.uint32).copy()
+            region_markers = [
+                {"geometry_name": name, "marker": marker}
+                for name, marker in coaxial_marker_pairs
+            ]
         elif result is not None:
             for used_marker, geometry in enumerate(geometries, start=1):
                 source_marker = result.component_marker_tags.get(geometry.geometry_name)
@@ -4204,17 +4776,19 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         )
         if classified_mesh.mixed_layer_topology_certificate is not None:
             certificate_payload = classified_mesh.mixed_layer_topology_certificate.to_dict()
-            is_v2 = (
-                certificate_payload.get("schema_version")
-                == "mixed_layer_topology_certificate.v2"
-            )
+            schema_version = certificate_payload.get("schema_version")
+            is_v2 = schema_version == "mixed_layer_topology_certificate.v2"
+            is_v3 = schema_version == "mixed_layer_topology_certificate.v3"
             report = _dc_replace(
                 report,
                 mixed_layer_topology_certificate=(
-                    None if is_v2 else certificate_payload
+                    None if (is_v2 or is_v3) else certificate_payload
                 ),
                 mixed_layer_topology_certificate_v2=(
                     certificate_payload if is_v2 else None
+                ),
+                mixed_layer_topology_certificate_v3=(
+                    certificate_payload if is_v3 else None
                 ),
             )
         if classified_mesh.pure_prism_topology_certificate is not None:
@@ -4267,6 +4841,9 @@ def realize_fem_domain_mesh_asset_from_components(
     object_regions: list[dict[str, object]] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
     geometry_object_ids: Mapping[str, str] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]]]:
     mesh, region_markers, _report = _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
@@ -4278,6 +4855,9 @@ def realize_fem_domain_mesh_asset_from_components(
         object_regions=object_regions,
         body_material_fields=body_material_fields,
         geometry_object_ids=geometry_object_ids,
+        auxiliary_geometry_roles=auxiliary_geometry_roles,
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
     )
     return mesh, region_markers
 
@@ -4293,6 +4873,9 @@ def realize_fem_domain_mesh_asset_from_components_with_report(
     object_regions: list[dict[str, object]] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
     geometry_object_ids: Mapping[str, str] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]], SharedDomainBuildReport]:
     return _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
@@ -4304,6 +4887,9 @@ def realize_fem_domain_mesh_asset_from_components_with_report(
         object_regions=object_regions,
         body_material_fields=body_material_fields,
         geometry_object_ids=geometry_object_ids,
+        auxiliary_geometry_roles=auxiliary_geometry_roles,
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
     )
 
 

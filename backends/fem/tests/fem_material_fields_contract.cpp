@@ -340,13 +340,18 @@ void elementwise_material_runtime_support_distinguishes_a_from_ms() {
 
     ctx.mfem_device.device_string_override = "cuda";
     check(
+        fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
+        "GPU lumped-mass lane must accept elementwise A");
+    ctx.exchange.mfem.use_consistent_mass = true;
+    check(
         !fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
-        "GPU lane must reject elementwise A before state upload");
+        "GPU consistent-mass lane must reject elementwise A before state upload");
     check(
         error.find("A_element_field") != std::string::npos &&
-            error.find("GPU material-state upload") != std::string::npos &&
+            error.find("GPU consistent-mass exchange projection") != std::string::npos &&
             error.find("resolved device 'gpu'") != std::string::npos,
-        "GPU elementwise A rejection must name field, first unsupported lane, and device");
+        "GPU consistent-mass elementwise A rejection must name field, owner, and device");
+    ctx.exchange.mfem.use_consistent_mass = false;
 
     ctx.mfem_device.device_string_override = "cpu";
     ctx.zeeman.has_external_field = true;
@@ -369,32 +374,50 @@ void elementwise_material_runtime_support_distinguishes_a_from_ms() {
     ctx.exchange.enabled = true;
     ctx.mfem_device.device_string_override = "cuda";
     check(
+        fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
+        "GPU lumped-moment lane must accept elementwise Ms");
+    check(
+        fullmag::fem::validate_elementwise_ms_relaxation_support(ctx, error),
+        "lumped-moment DG0 Ms must allow native FEM relaxation");
+    ctx.exchange.mfem.use_consistent_mass = true;
+    check(
         !fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
-        "GPU lane must reject elementwise Ms before state upload");
+        "GPU consistent-mass lane must reject elementwise Ms");
     check(
         error.find("Ms_element_field") != std::string::npos &&
-            error.find("GPU material-state upload") != std::string::npos &&
+            error.find("GPU consistent-mass exchange projection") != std::string::npos &&
             error.find("resolved device 'gpu'") != std::string::npos,
-        "GPU elementwise Ms rejection must name field, first unsupported owner, and device");
+        "GPU consistent-mass elementwise Ms rejection must name field, owner, and device");
+    check(
+        !fullmag::fem::validate_elementwise_ms_relaxation_support(ctx, error) &&
+            error.find("Ms_element_field") != std::string::npos &&
+            error.find("relaxation") != std::string::npos,
+        "consistent-mass DG0 Ms must still reject native FEM relaxation");
 
     ctx.mfem_device.device_string_override = "cpu";
+    ctx.exchange.mfem.use_consistent_mass = false;
     check(
-        !fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
-        "CPU elementwise Ms must reject lumped-mass exchange projection");
-    check(
-        error.find("lumped-mass exchange projection") != std::string::npos,
-        "CPU DG0 Ms rejection must identify the missing consistent-mass prerequisite");
+        fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
+        "CPU lumped-moment lane must accept elementwise Ms");
 
     ctx.exchange.mfem.use_consistent_mass = true;
     check(
         fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
         "CPU consistent-mass exchange must accept elementwise Ms through the common material adapter");
 
+    ctx.exchange.mfem.use_consistent_mass = false;
     ctx.demag.enabled = true;
     ctx.zeeman.has_external_field = true;
     check(
         fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error),
-        "CPU Poisson demag and Zeeman must accept elementwise Ms through the common material adapter");
+        "CPU Poisson demag and Zeeman must accept lumped-moment elementwise Ms");
+
+    ctx.demag.realization = FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER;
+    check(
+        !fullmag::fem::validate_elementwise_ms_runtime_support(ctx, error) &&
+            error.find("FEM-BEM demag") != std::string::npos,
+        "FEM-BEM demag must reject elementwise Ms");
+    ctx.demag.realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
 
     ctx.demag.enabled = false;
     ctx.zeeman.has_external_field = false;
@@ -555,8 +578,12 @@ void elementwise_material_context_builder_fails_closed_before_backend_initializa
              plan.has_external_field = 1;
              plan.external_field_am[2] = 1.0;
          }},
-        {"CPU Ms missing consistent mass", true, false, false, "Ms_element_field", "lumped-mass exchange projection", "cpu", [](fullmag_fem_plan_desc &plan) {
+        {"CPU Ms lumped mass", true, false, true, "", "", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.use_consistent_mass = 0;
+         }},
+        {"CPU Ms FEM-BEM demag", true, false, false, "Ms_element_field", "FEM-BEM demag", "cpu", [](fullmag_fem_plan_desc &plan) {
+             plan.enable_demag = 1;
+             plan.demag_realization = FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER;
          }},
         {"CPU Ms Zeeman-only", true, false, false, "Ms_element_field", "exchange-disabled plan", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.enable_exchange = 0;
@@ -633,8 +660,9 @@ void elementwise_material_context_builder_fails_closed_before_backend_initializa
         {"CPU Ms exchange-disabled", true, false, false, "Ms_element_field", "exchange-disabled plan", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.enable_exchange = 0;
          }},
-        {"CUDA Ms GPU", true, false, false, "Ms_element_field", "GPU material-state upload", "gpu", [](fullmag_fem_plan_desc &plan) {
+        {"CUDA Ms consistent-mass GPU", true, false, false, "Ms_element_field", "GPU consistent-mass exchange projection", "gpu", [](fullmag_fem_plan_desc &plan) {
              plan.mfem_device_string = "cuda";
+             plan.use_consistent_mass = 1;
          }},
         {"CPU A Zeeman", false, true, true, "", "", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.has_external_field = 1;
@@ -643,8 +671,9 @@ void elementwise_material_context_builder_fails_closed_before_backend_initializa
         {"CPU A exchange-disabled", false, true, false, "A_element_field", "exchange-disabled plan", "cpu", [](fullmag_fem_plan_desc &plan) {
              plan.enable_exchange = 0;
          }},
-        {"CUDA A GPU", false, true, false, "A_element_field", "GPU material-state upload", "gpu", [](fullmag_fem_plan_desc &plan) {
+        {"CUDA A consistent-mass GPU", false, true, false, "A_element_field", "GPU consistent-mass exchange projection", "gpu", [](fullmag_fem_plan_desc &plan) {
              plan.mfem_device_string = "cuda";
+             plan.use_consistent_mass = 1;
          }},
     };
 

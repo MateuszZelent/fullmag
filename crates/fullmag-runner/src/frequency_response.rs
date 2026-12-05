@@ -3117,6 +3117,7 @@ fn frequency_response_demag_backend_plan(
             .and_then(|index| i32::try_from(index).ok()),
         mfem_device_string: Some(mfem_device_string),
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 

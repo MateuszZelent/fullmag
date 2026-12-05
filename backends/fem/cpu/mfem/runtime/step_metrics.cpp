@@ -284,10 +284,21 @@ void fill_common_step_metrics(
     stats.dmi_energy_joules = ctx.dmi.energy_joules;
     stats.magnetoelastic_energy_joules = ctx.magnetoelastic.energy_joules;
 
-    stats.total_energy_joules =
+    double total_energy =
         stats.exchange_energy_joules + stats.demag_energy_joules +
         stats.external_energy_joules + stats.drive_energy_joules + stats.anisotropy_energy_joules +
         stats.dmi_energy_joules + stats.magnetoelastic_energy_joules;
+    if (ctx.interlayer_exchange.enabled) {
+        total_energy += ctx.interlayer_exchange.energy_joules;
+    }
+    if (ctx.exchange_bias.enabled) {
+        total_energy += ctx.exchange_bias.energy_joules;
+    }
+    if (ctx.interfacial_anisotropy.enabled &&
+        !ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        total_energy += ctx.interfacial_anisotropy.energy_joules;
+    }
+    stats.total_energy_joules = total_energy;
     if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
         stats.total_energy_joules += ctx.cpu_mechanics->e_el_j + ctx.cpu_mechanics->e_kin_el_j;
     }

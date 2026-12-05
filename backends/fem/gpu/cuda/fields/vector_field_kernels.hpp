@@ -43,6 +43,9 @@ enum FemGpuHeffTermBits : uint32_t {
     FEM_GPU_HEFF_TERM_OE_EXPLICIT = 1u << 7,
     FEM_GPU_HEFF_TERM_MEL = 1u << 8,
     FEM_GPU_HEFF_TERM_THERM = 1u << 9,
+    FEM_GPU_HEFF_TERM_IEC = 1u << 10,
+    FEM_GPU_HEFF_TERM_EB = 1u << 11,
+    FEM_GPU_HEFF_TERM_IPMA = 1u << 12,
 };
 
 struct FemGpuHeffAccumulateTerms {

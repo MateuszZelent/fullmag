@@ -13,6 +13,7 @@
 #include "context.hpp"
 #include "core/demag_linear_solve_validation.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
@@ -23,6 +24,7 @@
 #include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_kernels.hpp"
+#include "gpu/cuda/demag_poisson/hypre_pcg_graph_solver.hpp"
 #include "gpu/cuda/demag_poisson/hypre_residual_certification.hpp"
 #include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
 
@@ -279,14 +281,22 @@ bool initialize_demag_poisson_hypre_device_solver(
         return false;
     }
 
+    const bool periodic_reduction = demag_periodic_poisson_reduction_requested(ctx);
+    const bool tie_reduction = demag_scalar_potential_tie_reduction_requested(ctx);
+    if (periodic_reduction && tie_reduction) {
+        error = "GPU Poisson demag cannot combine periodic and scalar-potential tie reductions";
+        return false;
+    }
     auto *A_bc = static_cast<mfem::SparseMatrix *>(
-        demag_periodic_poisson_reduction_requested(ctx)
+        periodic_reduction
             ? ctx.poisson_demag.periodic_matrix
-            : ctx.poisson_demag.poisson_bc_op);
+            : (tie_reduction ? ctx.poisson_demag.tie_matrix : ctx.poisson_demag.poisson_bc_op));
     if (A_bc == nullptr) {
-        error = demag_periodic_poisson_reduction_requested(ctx)
+        error = periodic_reduction
             ? "GPU periodic Poisson demag requires an initialized periodic reduced operator"
-            : "GPU Poisson demag requires an initialized Poisson boundary-conditioned operator";
+            : (tie_reduction
+                   ? "GPU scalar-potential tie Poisson demag requires an initialized tie reduced operator"
+                   : "GPU Poisson demag requires an initialized Poisson boundary-conditioned operator");
         return false;
     }
     ensure_mpi_initialized();
@@ -344,11 +354,12 @@ bool initialize_demag_poisson_hypre_device_solver(
         std::fprintf(
             stderr,
             "fullmag: FEM GPU Poisson demag uses the cuDSS direct solve "
-            "(strategy=%u, periodic=%d): rows=%lld lower_nnz=%lld "
+            "(strategy=%u, periodic=%d, deterministic=%d): rows=%lld lower_nnz=%lld "
             "factor_nnz=%lld estimated_device_peak_bytes=%lld device_budget_bytes=%llu "
             "device_bytes=%llu analysis_ms=%.1f factorization_ms=%.1f\n",
             static_cast<unsigned>(ctx.poisson_demag.gpu_cudss_resolution.effective_strategy),
             demag_periodic_poisson_reduction_requested(ctx) ? 1 : 0,
+            stats.deterministic_mode ? 1 : 0,
             static_cast<long long>(stats.rows), static_cast<long long>(stats.lower_nnz),
             static_cast<long long>(stats.factor_nnz),
             static_cast<long long>(stats.estimated_device_peak_bytes),
@@ -366,12 +377,42 @@ bool initialize_demag_poisson_hypre_device_solver(
         return false;
     }
     const auto setup_start = FemSteadyClock::now();
+    workspace.pcg_graph_solver.reset();
+    workspace.pcg_graph_stats = GpuDemagHyprePcgGraphStats{};
+    workspace.last_pcg_graph_result = GpuDemagHyprePcgGraphSolveResult{};
+    workspace.last_solve_used_pcg_graph = false;
     workspace.solver->Setup(*workspace.b_par, *workspace.x_par);
     fem_memory_trace_phase("hypre:krylov_setup_done");
     if (ctx.demag.solver.preconditioner == FULLMAG_FEM_PRECONDITIONER_AMG &&
         !validate_demag_amg_coarse_relax_type(
             static_cast<HYPRE_Solver>(*workspace.preconditioner), error)) {
         return false;
+    }
+    if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_CG &&
+        ctx.demag.solver.preconditioner == FULLMAG_FEM_PRECONDITIONER_AMG) {
+        const auto *amg = dynamic_cast<const mfem::HypreBoomerAMG *>(
+            workspace.preconditioner.get());
+        if (amg != nullptr) {
+            std::string ineligible_reason;
+            if (!try_create_demag_hypre_pcg_graph_solver(
+                    *workspace.A_par,
+                    *amg,
+                    workspace.pcg_graph_solver,
+                    workspace.pcg_graph_stats,
+                    ineligible_reason,
+                    error)) {
+                return false;
+            }
+            if (workspace.pcg_graph_solver != nullptr) {
+                workspace.device_bytes += workspace.pcg_graph_stats.device_bytes;
+            } else if (demag_gpu_pcg_diag_requested() && !ineligible_reason.empty()) {
+                std::fprintf(
+                    stderr,
+                    "fullmag: FEM GPU Poisson demag PCG graph fast path inactive (%s); "
+                    "using legacy HYPRE PCG\n",
+                    ineligible_reason.c_str());
+            }
+        }
     }
     ctx.poisson_demag.last_setup_wall_time_ns = elapsed_ns(setup_start);
     workspace.solver_setup_count += 1;
@@ -417,6 +458,7 @@ bool prepare_demag_poisson_hypre_device_solver_apply(
     } else {
         workspace.warm_start_count += 1;
     }
+    workspace.last_solve_used_pcg_graph = false;
     return set_demag_poisson_hypre_solver_iterative_mode(
         ctx, workspace, !fresh_zero, error);
 #else
@@ -497,6 +539,12 @@ void read_demag_poisson_hypre_solver_stats(
         // One factor application; the caller certifies the residual independently.
         iterations = 1;
         solver_reported_converged = true;
+        return;
+    }
+    if (workspace.last_solve_used_pcg_graph) {
+        iterations = workspace.last_pcg_graph_result.iterations;
+        residual = workspace.last_pcg_graph_result.relative_residual;
+        solver_reported_converged = workspace.last_pcg_graph_result.converged;
         return;
     }
     mfem::real_t raw_residual = 0.0;

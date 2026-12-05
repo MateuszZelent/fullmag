@@ -24,13 +24,21 @@ double zeeman_energy_from_field(
         return 0.0;
     }
 
-    if (!ctx.material_fields.Ms_element_field.empty() &&
-        ctx.material_fields.runtime.has_value()) {
+    const bool has_dg0_ms = !ctx.material_fields.Ms_element_field.empty() &&
+        ctx.material_fields.runtime.has_value();
+    if (has_dg0_ms && ctx.exchange.mfem.use_consistent_mass) {
         return -kMu0 * ctx.material_fields.runtime->ms_weighted_aos3_mass_bilinear(
             m_xyz, ctx.zeeman.h_ext_xyz);
     }
 
-    const size_t n = std::min(ctx.integration_weights.mfem_lumped_mass.size(), m_xyz.size() / 3u);
+    const bool dg0_lumped = has_dg0_ms && !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+    }
+    const size_t n = std::min(
+        dg0_lumped ? dg0_w_ms.size() : ctx.integration_weights.mfem_lumped_mass.size(),
+        m_xyz.size() / 3u);
     double energy = 0.0;
     for (size_t i = 0; i < n; ++i) {
         const size_t base = i * 3u;
@@ -38,11 +46,14 @@ double zeeman_energy_from_field(
             m_xyz[base + 0] * ctx.zeeman.h_ext_xyz[base + 0] +
             m_xyz[base + 1] * ctx.zeeman.h_ext_xyz[base + 1] +
             m_xyz[base + 2] * ctx.zeeman.h_ext_xyz[base + 2];
-        const double Ms_i = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            i,
-            ctx.material_fields.material.saturation_magnetisation);
-        energy += -kMu0 * Ms_i * mdoth * ctx.integration_weights.mfem_lumped_mass[i];
+        const double moment_weight = dg0_lumped
+            ? dg0_w_ms[i]
+            : scalar_field_value(
+                  ctx.material_fields.Ms_field,
+                  i,
+                  ctx.material_fields.material.saturation_magnetisation) *
+                ctx.integration_weights.mfem_lumped_mass[i];
+        energy += -kMu0 * moment_weight * mdoth;
     }
     return energy;
 }
@@ -64,8 +75,9 @@ relaxation::EnergyDifference zeeman_energy_difference_from_field(
     if (!ctx.zeeman.has_external_field) {
         return result;
     }
-    if (!ctx.material_fields.Ms_element_field.empty() &&
-        ctx.material_fields.runtime.has_value()) {
+    const bool has_dg0_ms = !ctx.material_fields.Ms_element_field.empty() &&
+        ctx.material_fields.runtime.has_value();
+    if (has_dg0_ms && ctx.exchange.mfem.use_consistent_mass) {
         std::vector<double> delta(trial_m_xyz.size());
         for (size_t index = 0; index < delta.size(); ++index) {
             delta[index] = trial_m_xyz[index] - current_m_xyz[index];
@@ -79,14 +91,24 @@ relaxation::EnergyDifference zeeman_energy_difference_from_field(
             termwise.scalar_term_count) * result.absolute_term_sum_joules;
         return result;
     }
-    if (ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
+    const bool dg0_lumped = has_dg0_ms && !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() < nodes) {
+            return result;
+        }
+    } else if (ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
         return result;
     }
     for (size_t node = 0; node < nodes; ++node) {
         if (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask[node] == 0u) continue;
-        const double ms = scalar_field_value(ctx.material_fields.Ms_field, node,
-            ctx.material_fields.material.saturation_magnetisation);
-        const double weight = -kMu0 * ms * ctx.integration_weights.mfem_lumped_mass[node];
+        const double moment_weight = dg0_lumped
+            ? dg0_w_ms[node]
+            : scalar_field_value(ctx.material_fields.Ms_field, node,
+                  ctx.material_fields.material.saturation_magnetisation) *
+                ctx.integration_weights.mfem_lumped_mass[node];
+        const double weight = -kMu0 * moment_weight;
         const size_t base = 3u * node;
         for (size_t c = 0; c < 3u; ++c) {
             const double term = weight * (trial_m_xyz[base+c] - current_m_xyz[base+c]) *

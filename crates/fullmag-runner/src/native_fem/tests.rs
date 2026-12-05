@@ -118,6 +118,7 @@ fn make_test_plan() -> FemPlanIR {
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 fn make_exchange_only_plan() -> FemPlanIR {
@@ -240,6 +241,7 @@ fn make_exchange_only_plan() -> FemPlanIR {
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 

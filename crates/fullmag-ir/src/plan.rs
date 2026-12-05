@@ -2019,6 +2019,10 @@ pub struct FemPlanIR {
     /// `None` or `false` = lumped (default), `true` = consistent (CG solve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_consistent_mass: Option<bool>,
+
+    /// Milestone 2.1 resolved FEM MTJ surface/interface interactions (IEC, EB, iPMA/VCMA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_interfaces: Option<crate::ResolvedFemMtjInterfacesIR>,
 }
 
 /// Empty, non-executable FEM plan scaffold for programmatic builders.
@@ -2103,6 +2107,7 @@ impl Default for FemPlanIR {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         }
     }
 }
@@ -2418,6 +2423,9 @@ pub struct FemEigenPlanIR {
         skip_serializing_if = "crate::MagnetostaticBoundaryConditionIR::is_open"
     )]
     pub magnetostatic_bc: crate::MagnetostaticBoundaryConditionIR,
+    /// Milestone 2.1 resolved FEM MTJ surface/interface interactions & DG0 element fields for `Full2x2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_interfaces: Option<crate::ResolvedFemMtjInterfacesIR>,
     #[serde(default, skip_serializing_if = "plan_flag_is_false")]
     pub include_mechanics: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

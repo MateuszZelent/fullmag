@@ -83,7 +83,7 @@ fn binary_artifact(path: impl Into<String>, bytes: Vec<u8>) -> AuxiliaryArtifact
 /// mapping in one Rust contract so single-k and multi-k publication cannot
 /// silently diverge.  `{:04}` is a minimum width: sample 10000 is therefore
 /// canonically named `sample_10000`, not padded to an arbitrary width.
-pub(crate) const R4_SIDECAR_DEFINITIONS: [(&str, &str, Option<&str>); 9] = [
+pub(crate) const R4_SIDECAR_DEFINITIONS: [(&str, &str, Option<&str>); 12] = [
     (
         "accepted_fem_equilibrium_fields_v1_paths",
         "accepted_fem_equilibrium_fields.v1.json",
@@ -93,6 +93,11 @@ pub(crate) const R4_SIDECAR_DEFINITIONS: [(&str, &str, Option<&str>); 9] = [
         "accepted_fem_equilibrium_fields_v2_paths",
         "accepted_fem_equilibrium_fields.v2.json",
         Some("v2"),
+    ),
+    (
+        "accepted_fem_equilibrium_fields_v3_paths",
+        "accepted_fem_equilibrium_fields.v3.json",
+        Some("v3"),
     ),
     (
         "linearization_identity_v2_paths",
@@ -115,6 +120,11 @@ pub(crate) const R4_SIDECAR_DEFINITIONS: [(&str, &str, Option<&str>); 9] = [
         Some("v2"),
     ),
     (
+        "certified_fem_equilibrium_fields_v3_paths",
+        "certified_fem_equilibrium_fields.v3.json",
+        Some("v3"),
+    ),
+    (
         "recomputed_fem_linearization_certificate_v1_paths",
         "recomputed_fem_linearization_certificate.v1.json",
         Some("v1"),
@@ -123,6 +133,11 @@ pub(crate) const R4_SIDECAR_DEFINITIONS: [(&str, &str, Option<&str>); 9] = [
         "recomputed_fem_linearization_certificate_v2_paths",
         "recomputed_fem_linearization_certificate.v2.json",
         Some("v2"),
+    ),
+    (
+        "recomputed_fem_linearization_certificate_v3_paths",
+        "recomputed_fem_linearization_certificate.v3.json",
+        Some("v3"),
     ),
     (
         "consumer_plan_snapshot_v1_paths",
@@ -688,15 +703,20 @@ fn validate_r4_identity_links(
     allow_unscoped_state_paths: bool,
 ) -> Result<(), String> {
     let sample_index = identity.sample_index;
-    let equilibrium_name = if accepted_family == "v1" {
-        "equilibrium_artifact.v7.json"
-    } else {
-        "equilibrium_artifact.v8.json"
+    let use_v8_v7 = match accepted_family {
+        "v1" => false,
+        "v2" => true,
+        _ => identity.equilibrium_artifact_schema == "equilibrium_artifact.v8",
     };
-    let state_name = if accepted_family == "v1" {
-        "linearization_state.v6.json"
+    let equilibrium_name = if use_v8_v7 {
+        "equilibrium_artifact.v8.json"
     } else {
+        "equilibrium_artifact.v7.json"
+    };
+    let state_name = if use_v8_v7 {
         "linearization_state.v7.json"
+    } else {
+        "linearization_state.v6.json"
     };
     let fields_version = accepted_family;
     let expected = [
@@ -912,24 +932,27 @@ pub(crate) fn inspect_r4_sidecars(
     }
     let accepted_v1 = r4_path_set(&paths_by_key, "accepted_fem_equilibrium_fields_v1_paths");
     let accepted_v2 = r4_path_set(&paths_by_key, "accepted_fem_equilibrium_fields_v2_paths");
-    let (accepted_family, accepted_sample_indices) = match (accepted_v1.is_empty(), accepted_v2.is_empty()) {
-        (false, false) => {
-            return R4SidecarCoverage {
-                status: "invalid".to_string(),
-                reason: "R4 accepted sidecars mix v1 and v2 families".to_string(),
-                ..empty()
-            };
-        }
-        (false, true) => ("v1", accepted_v1),
-        (true, false) => ("v2", accepted_v2),
-        (true, true) => {
-            return R4SidecarCoverage {
-                status: "missing_accepted".to_string(),
-                reason: "R4 identity/certified/recomputed sidecars require accepted fields".to_string(),
-                ..empty()
-            };
-        }
-    };
+    let accepted_v3 = r4_path_set(&paths_by_key, "accepted_fem_equilibrium_fields_v3_paths");
+    let (accepted_family, accepted_sample_indices) =
+        match (accepted_v1.is_empty(), accepted_v2.is_empty(), accepted_v3.is_empty()) {
+            (false, true, true) => ("v1", accepted_v1),
+            (true, false, true) => ("v2", accepted_v2),
+            (true, true, false) => ("v3", accepted_v3),
+            (true, true, true) => {
+                return R4SidecarCoverage {
+                    status: "missing_accepted".to_string(),
+                    reason: "R4 identity/certified/recomputed sidecars require accepted fields".to_string(),
+                    ..empty()
+                };
+            }
+            _ => {
+                return R4SidecarCoverage {
+                    status: "invalid".to_string(),
+                    reason: "R4 accepted sidecars mix v1, v2, and v3 families".to_string(),
+                    ..empty()
+                };
+            }
+        };
     if accepted_sample_indices != computed_sample_indices {
         return R4SidecarCoverage {
             status: "invalid".to_string(),
@@ -971,27 +994,39 @@ pub(crate) fn inspect_r4_sidecars(
             ..empty()
         };
     }
-    let required_new = if accepted_family == "v1" {
-        [
+    let required_new = match accepted_family {
+        "v1" => [
             "certified_fem_equilibrium_fields_v1_paths",
             "recomputed_fem_linearization_certificate_v1_paths",
-        ]
-    } else {
-        [
+        ],
+        "v2" => [
             "certified_fem_equilibrium_fields_v2_paths",
             "recomputed_fem_linearization_certificate_v2_paths",
-        ]
+        ],
+        _ => [
+            "certified_fem_equilibrium_fields_v3_paths",
+            "recomputed_fem_linearization_certificate_v3_paths",
+        ],
     };
-    let opposite_new = if accepted_family == "v1" {
-        [
+    let opposite_new = match accepted_family {
+        "v1" => [
             "certified_fem_equilibrium_fields_v2_paths",
             "recomputed_fem_linearization_certificate_v2_paths",
-        ]
-    } else {
-        [
+            "certified_fem_equilibrium_fields_v3_paths",
+            "recomputed_fem_linearization_certificate_v3_paths",
+        ],
+        "v2" => [
             "certified_fem_equilibrium_fields_v1_paths",
             "recomputed_fem_linearization_certificate_v1_paths",
-        ]
+            "certified_fem_equilibrium_fields_v3_paths",
+            "recomputed_fem_linearization_certificate_v3_paths",
+        ],
+        _ => [
+            "certified_fem_equilibrium_fields_v1_paths",
+            "recomputed_fem_linearization_certificate_v1_paths",
+            "certified_fem_equilibrium_fields_v2_paths",
+            "recomputed_fem_linearization_certificate_v2_paths",
+        ],
     };
     if opposite_new
         .iter()
@@ -4469,6 +4504,7 @@ mod linearization_identity_sidecar_tests {
                 max_h_demag_difference_a_per_m: 0.0,
                 max_h_ext_difference_a_per_m: 0.0,
                 max_h_anisotropy_difference_a_per_m: Some(0.0),
+                max_h_mtj_difference_a_per_m: None,
                 max_h_eff_difference_a_per_m: 0.0,
                 max_phi_difference_a: 0.0,
                 field_absolute_tolerance_a_per_m:

@@ -315,4 +315,39 @@ bool gpu_runtime_coefficients_upload(
 #endif
 }
 
+bool gpu_mtj_runtime_coefficients_upload(
+    const double *ms_weighted_node_volumes,
+    uint64_t node_count,
+    double *device_ms_weighted_node_volumes,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (node_count == 0u) {
+        return true;
+    }
+    if (ms_weighted_node_volumes == nullptr || device_ms_weighted_node_volumes == nullptr) {
+        error = "gpu_mtj_runtime_coefficients_upload requires non-null nodal mass buffers";
+        return false;
+    }
+#if FULLMAG_HAS_CUDA_RUNTIME
+    const size_t bytes = static_cast<size_t>(node_count) * sizeof(double);
+    if (!cuda_ok(
+            cudaMemcpy(
+                device_ms_weighted_node_volumes,
+                ms_weighted_node_volumes,
+                bytes,
+                cudaMemcpyHostToDevice),
+            "cudaMemcpy MTJ Ms-weighted nodal volumes host->device",
+            error)) {
+        return false;
+    }
+    record_host_to_device(audit, static_cast<uint64_t>(bytes));
+    return true;
+#else
+    (void)audit;
+    error = "gpu_mtj_runtime_coefficients_upload requires FULLMAG_HAS_CUDA_RUNTIME=1";
+    return false;
+#endif
+}
+
 } // namespace fullmag::fem

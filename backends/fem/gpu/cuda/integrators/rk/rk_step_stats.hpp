@@ -44,6 +44,10 @@ static constexpr size_t kGpuFinalScalarSlots =
 static_assert(
     kGpuFinalScalarSlots <= FEM_GPU_SCALAR_RESULT_SLOTS,
     "FemGpuState scalar result allocation must cover GPU RK final stats slots");
+static constexpr size_t kGpuFinalMtjVariationalEnergySlot = FEM_GPU_SCALAR_RESULT_SLOTS - 1u;
+static_assert(
+    kGpuFinalMtjVariationalEnergySlot >= kGpuFinalScalarSlots,
+    "MTJ variational energy slot must not overlap standard RK final scalar slots");
 
 double *gpu_rk_final_scalar_result(FemGpuState &gpu, GpuFinalScalarSlot slot);
 

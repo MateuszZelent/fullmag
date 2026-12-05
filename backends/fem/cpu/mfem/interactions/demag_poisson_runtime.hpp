@@ -25,6 +25,7 @@ namespace fullmag::fem {
 struct Context;
 struct DemagRecoveryWorkspace;
 struct PeriodicPoissonReducedWorkspace;
+struct TiePoissonReducedWorkspace;
 struct PoissonHypreWorkspace;
 struct PoissonRhsWorkspace;
 
@@ -45,6 +46,7 @@ struct PoissonOperatorDependencyKey {
     std::uint64_t material_membership_revision = 0;
     std::uint64_t boundary_revision = 0;
     std::uint64_t periodic_revision = 0;
+    std::uint64_t tie_revision = 0;
     std::uint64_t realization_revision = 0;
     std::uint64_t solver_policy_revision = 0;
     std::uint32_t device_mode = 0;
@@ -60,6 +62,7 @@ struct PoissonOperatorDependencyKey {
             material_membership_revision == other.material_membership_revision &&
             boundary_revision == other.boundary_revision &&
             periodic_revision == other.periodic_revision &&
+            tie_revision == other.tie_revision &&
             realization_revision == other.realization_revision &&
             solver_policy_revision == other.solver_policy_revision &&
             device_mode == other.device_mode &&
@@ -134,6 +137,11 @@ struct PoissonDemagRuntimeState {
     mfem::Vector *periodic_solution = nullptr;
     PeriodicPoissonReducedWorkspace *periodic_workspace = nullptr;
     bool periodic_reduced_ready = false;
+    mfem::SparseMatrix *tie_matrix = nullptr;
+    mfem::Vector *tie_rhs = nullptr;
+    mfem::Vector *tie_solution = nullptr;
+    TiePoissonReducedWorkspace *tie_workspace = nullptr;
+    bool tie_reduced_ready = false;
     void *gpu_workspace = nullptr;
     bool gpu_workspace_ready = false;
     uint64_t gpu_workspace_device_bytes = 0;

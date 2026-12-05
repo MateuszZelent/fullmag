@@ -23,6 +23,9 @@
 #include "gpu/cuda/integrators/rk/rk_local_fields.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
+
+#include <algorithm>
 
 #include <string>
 #include <vector>
@@ -165,6 +168,13 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
     }
     if (!gpu_rk_compute_dmi_field_contributions(ctx, m, stream, n, reason)) {
         return false;
+    }
+    if (pass_rk_stage_time && ctx.tunnel_transport.enabled) {
+        const double dt_stage_s = std::max(0.0, evaluation_time_s - ctx.state.current_time);
+        if (!gpu_tunnel_transport_evaluate_stage(
+                ctx, m, stream, evaluation_time_s, dt_stage_s, false, reason)) {
+            return false;
+        }
     }
     const bool demag_ok = fresh_demag_initial_guess
         ? gpu_rk_compute_demag_for_device_stage_fresh(ctx, m, stream, reason)

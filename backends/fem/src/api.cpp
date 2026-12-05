@@ -9,6 +9,7 @@
 
 #include "gpu/cuda/reductions/object_average.hpp"
 #include "fullmag_fem.h"
+#include "fullmag_fem_mtj_eigen.h"
 #include "fullmag_time_expression.h"
 
 #include "backend_handle.hpp"
@@ -3271,7 +3272,8 @@ void fullmag_fem_frequency_domain_solve_result_release(
 static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
     const FullmagFemModalEigenRequest *request,
     bool caller_supports_v20,
-    fullmag::fem::frequency_domain::ModalGpuExecutionAttestation *out_gpu_attestation
+    fullmag::fem::frequency_domain::ModalGpuExecutionAttestation *out_gpu_attestation,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr
 )
 {
     if (out_gpu_attestation != nullptr) {
@@ -3968,7 +3970,10 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
-            if ((descriptor->term_presence_mask & ~kKnownTermMask) != 0u) {
+            const std::uint32_t allowed_term_mask =
+                kKnownTermMask |
+                (mtj_extension != nullptr ? FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS : 0u);
+            if ((descriptor->term_presence_mask & ~allowed_term_mask) != 0u) {
                 return validation_error(
                     "native FEM linearization descriptor has unknown term flags",
                     "linearization_descriptor_term_mask_invalid",
@@ -4209,6 +4214,27 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                         : "linearization_descriptor_contract_invalid");
             }
 #endif
+            if (mtj_extension != nullptr) {
+                char mtj_err[256]{};
+                const std::uint64_t mesh_node_count =
+                    payload->mesh != nullptr ? (payload->mesh->nodes_xyz_len / 3u) : 0u;
+                const std::uint64_t mesh_element_count =
+                    payload->mesh != nullptr ? payload->mesh->cell_types_len : 0u;
+                if (fullmag_fem_modal_mtj_extension_v1_validate(
+                        mtj_extension,
+                        descriptor->term_presence_mask,
+                        mesh_node_count,
+                        mesh_element_count,
+                        mtj_err,
+                        sizeof(mtj_err)) != FULLMAG_FEM_OK) {
+                    return validation_error(
+                        mtj_err[0] != '\0' ? mtj_err : "invalid MTJ modal extension",
+                        "mtj_modal_extension_invalid",
+                        FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_INVALID,
+                        "",
+                        "mtj_modal_extension_invalid");
+                }
+            }
         }
         if (accepted_certificate_binding_status ==
             FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNSPECIFIED) {
@@ -4595,6 +4621,11 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
         native_request.poisson_airbox_shared_domain_enabled = 1;
         native_request.poisson_airbox_shared_domain_payload =
             request->shared_domain_payload;
+        native_request.mtj_extension = mtj_extension;
+    } else if (mtj_extension != nullptr) {
+        return validation_error(
+            "MTJ modal extension requires a shared-domain payload",
+            "mtj_modal_extension_requires_shared_domain_payload");
     }
     if (native_request.execution_target == fd::ModalExecutionTarget::production_gpu &&
         !caller_supports_v20) {
@@ -4716,8 +4747,32 @@ FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve(
     return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr);
 }
 
+FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_with_mtj_extension(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension
+)
+{
+    return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr, mtj_extension);
+}
+
 int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
+    FullmagFemFrequencyDomainResultV20 *out_result,
+    const std::uint8_t *runtime_manifest_sha256,
+    const std::uint8_t *stage_session_sha256
+)
+{
+    return fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+        request,
+        nullptr,
+        out_result,
+        runtime_manifest_sha256,
+        stage_session_sha256);
+}
+
+int fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension,
     FullmagFemFrequencyDomainResultV20 *out_result,
     const std::uint8_t *runtime_manifest_sha256,
     const std::uint8_t *stage_session_sha256
@@ -4753,7 +4808,7 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
         }
 #endif
         out_result->scientific_result_v18 =
-            fullmag_fem_modal_eigen_solve_impl(request, true, &gpu_snapshot);
+            fullmag_fem_modal_eigen_solve_impl(request, true, &gpu_snapshot, mtj_extension);
         native_result_initialized = true;
         if (runtime_manifest_sha256 != nullptr) {
             bool any_nonzero = false;
@@ -4962,6 +5017,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                 add_optional_text(terms_digest, "demag_term_digest", linearization.demag_term_digest);
                 add_optional_text(terms_digest, "operator_input_digest", linearization.operator_input_digest);
                 add_optional_text(terms_digest, "demag_provider_signature", linearization.demag_provider_signature);
+                if (mtj_extension != nullptr) {
+                    terms_digest.add_u64("mtj_flags", mtj_extension->mtj_flags);
+                    add_optional_text(terms_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
+                }
                 (void)digest_builder_to_bytes(
                     terms_digest,
                     gpu_snapshot.operator_terms_sha256.data());
@@ -4973,6 +5032,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                 physics_digest.add_u64("term_presence_mask", linearization.term_presence_mask);
                 add_optional_text(physics_digest, "operator_input_digest", linearization.operator_input_digest);
                 add_optional_text(physics_digest, "demag_provider_signature", linearization.demag_provider_signature);
+                if (mtj_extension != nullptr) {
+                    physics_digest.add_u64("mtj_flags", mtj_extension->mtj_flags);
+                    add_optional_text(physics_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
+                }
                 (void)digest_builder_to_bytes(
                     physics_digest,
                     gpu_snapshot.physics_sha256.data());
@@ -4999,6 +5062,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                             "saturation_magnetisation_a_per_m",
                             payload.saturation_magnetisation_a_per_m[index]);
                     }
+                }
+                if (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr) {
+                    material_digest.add_u64("dg0_element_count", mtj_extension->dg0_materials->element_count);
+                    add_optional_text(material_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
                 }
                 (void)digest_builder_to_bytes(
                     material_digest,
@@ -5836,10 +5903,17 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     fullmag::fem::GpuDemagSolverStrategy gpu_demag_solver_strategy =
         fullmag::fem::GpuDemagSolverStrategy::Auto,
     const uint32_t *non_magnetic_solid_markers = nullptr,
-    uint64_t non_magnetic_solid_marker_count = 0u)
+    uint64_t non_magnetic_solid_marker_count = 0u,
+    const uint32_t *scalar_potential_tie_pairs = nullptr,
+    uint64_t scalar_potential_tie_pair_count = 0u)
 {
     if (plan == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 received null plan");
+        return nullptr;
+    }
+    if (scalar_potential_tie_pair_count > 0u && scalar_potential_tie_pairs == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null tie pairs with non-zero count");
         return nullptr;
     }
     if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V3_ABI_VERSION ||
@@ -5901,6 +5975,11 @@ static fullmag_fem_backend *create_versioned_plan_backend(
                     non_magnetic_solid_markers[i]);
             }
         }
+    }
+    if (scalar_potential_tie_pairs != nullptr && scalar_potential_tie_pair_count > 0u) {
+        handle->context.mesh.scalar_potential_tie_pairs.assign(
+            scalar_potential_tie_pairs,
+            scalar_potential_tie_pairs + (scalar_potential_tie_pair_count * 2u));
     }
 
     std::string error;
@@ -6089,6 +6168,69 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_markers_v1(
         strategy,
         non_magnetic_solid_markers,
         non_magnetic_solid_marker_count);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count)
+{
+    if (plan == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null plan");
+        return nullptr;
+    }
+    if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION ||
+        plan->struct_size != sizeof(fullmag_fem_plan_desc_v5) || plan->reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    switch (plan->gpu_demag_solver_strategy) {
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    default:
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received unsupported gpu_demag_solver_strategy");
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base;
+    if (base_v4.abi_version != FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION ||
+        base_v4.struct_size != sizeof(fullmag_fem_plan_desc_v4) || base_v4.reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 base v4 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    if (non_magnetic_solid_marker_count > 0u && non_magnetic_solid_markers == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null markers with non-zero count");
+        return nullptr;
+    }
+    if (scalar_potential_tie_pair_count > 0u && scalar_potential_tie_pairs == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null tie pairs with non-zero count");
+        return nullptr;
+    }
+    return create_versioned_plan_backend(
+        &base_v4.base,
+        adaptive_config,
+        &base_v4.poisson_boundary_marker,
+        strategy,
+        non_magnetic_solid_markers,
+        non_magnetic_solid_marker_count,
+        scalar_potential_tie_pairs,
+        scalar_potential_tie_pair_count);
 }
 
 int fullmag_fem_get_regional_field_drive_abi_layout(

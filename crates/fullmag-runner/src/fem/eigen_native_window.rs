@@ -48,9 +48,11 @@ use super::eigen_progress::{
     FemEigenProgressCallback,
 };
 use super::eigen_reduction::ReductionMap;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+use super::eigen_shared_domain::{ModalMtjEigenExtensionConfig, OwnedModalMtjExtensionV1};
 use super::eigen_shared_domain::{
     build_native_shared_domain_modal_problem, build_shared_domain_linearization_state,
-    full_physical_magnetic_reduction_map,
+    full_physical_magnetic_reduction_map, mtj_interfaces_require_modal_extension,
 };
 use super::eigen_shared_domain_geometry::modal_shared_domain_equivalence_classes;
 use super::eigen_solve::{
@@ -1018,7 +1020,69 @@ pub(super) fn execute_native_modal_window(
         Vec::new()
     };
     let solver_policy = native_modal_solver_policy(plan);
-    let native_result = native_fem::solve_native_modal_eigen(native_fem::NativeModalEigenRequest {
+    let mtj_modal_needed = shared_domain_mode && mtj_interfaces_require_modal_extension(plan);
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    let owned_mtj_ext = if mtj_modal_needed {
+        let shared_problem = shared_domain_problem.as_ref().ok_or_else(|| RunError {
+            message: "MTJ shared-domain modal solve requires shared_domain_problem".to_string(),
+        })?;
+        let surface_terms_active =
+            crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+        let (volume_only_h_eff0_xyz, h_eff0_excludes_surface) = if surface_terms_active {
+            let Some(h_mtj) = source_relax_handoff
+                .and_then(|handoff| handoff.certified_fields.h_mtj_a_per_m.as_ref())
+            else {
+                return Err(RunError {
+                    message: "mtj_surface_double_counting_risk: missing certified h_mtj_a_per_m handoff for MTJ surface linearization"
+                        .to_string(),
+                });
+            };
+            if h_mtj.len() != topology.n_nodes
+                || shared_problem.linearization_h_eff0_xyz.len() != topology.n_nodes * 3
+            {
+                return Err(RunError {
+                    message: "MTJ modal handoff h_mtj_a_per_m length mismatch with mesh"
+                        .to_string(),
+                });
+            }
+            let mut volume_only = Vec::with_capacity(shared_problem.linearization_h_eff0_xyz.len());
+            for (node, mtj_vec) in h_mtj.iter().enumerate() {
+                let base = node * 3;
+                volume_only.push(shared_problem.linearization_h_eff0_xyz[base] - mtj_vec[0]);
+                volume_only.push(shared_problem.linearization_h_eff0_xyz[base + 1] - mtj_vec[1]);
+                volume_only.push(shared_problem.linearization_h_eff0_xyz[base + 2] - mtj_vec[2]);
+            }
+            (Some(volume_only), false)
+        } else {
+            (None, false)
+        };
+        let use_lumped_mass = plan
+            .mtj_interfaces
+            .as_ref()
+            .is_none_or(|mtj| mtj.use_consistent_mass != Some(true));
+        if surface_terms_active && !use_lumped_mass {
+            return Err(RunError {
+                message: "mtj_consistent_mass_surface_unsupported: FEM MTJ surface Eigenmodes require lumped mass (use_consistent_mass != true)".to_string(),
+            });
+        }
+        let mtj_config = ModalMtjEigenExtensionConfig {
+            volume_only_h_eff0_xyz,
+            h_eff0_excludes_surface,
+            include_gilbert_damping: false,
+            require_cudss_general: false,
+            use_lumped_mass,
+            stt_facets: Vec::new(),
+        };
+        Some(OwnedModalMtjExtensionV1::from_inputs(
+            plan,
+            topology,
+            &shared_problem.linearization_h_eff0_xyz,
+            &mtj_config,
+        )?)
+    } else {
+        None
+    };
+    let native_request = native_fem::NativeModalEigenRequest {
         mesh_asset_id: &plan.mesh_name,
         equilibrium_source_kind: native_modal_equilibrium_source_kind(&plan.equilibrium),
         gamma_rad_s_t: plan.gyromagnetic_ratio / MU0,
@@ -1060,8 +1124,30 @@ pub(super) fn execute_native_modal_window(
         poisson_airbox_block_problem: None,
         shared_domain_problem,
         shared_domain_floquet_periodic_pairs: &shared_domain_pairs,
-    })
-    .map_err(|message| RunError { message })?;
+    };
+    let native_result = if mtj_modal_needed {
+        #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+        {
+            let owned_ext = owned_mtj_ext.as_ref().ok_or_else(|| RunError {
+                message: "MTJ shared-domain modal extension was not built".to_string(),
+            })?;
+            let ext_ffi = owned_ext.as_ffi();
+            native_fem::solve_native_modal_eigen_with_mtj_extension(
+                native_request,
+                Some((&ext_ffi, owned_ext.digest_str())),
+            )
+            .map_err(|message| RunError { message })?
+        }
+        #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+        {
+            return Err(RunError {
+                message: "MTJ shared-domain modal solve requires the fem-native or fem-gpu feature"
+                    .to_string(),
+            });
+        }
+    } else {
+        native_fem::solve_native_modal_eigen(native_request).map_err(|message| RunError { message })?
+    };
     progress = live_progress_sink.into_inner();
 
     let native_interrupted =
@@ -1462,7 +1548,14 @@ pub(super) fn execute_native_modal_window(
         },
     )?;
     let interrupted = terminal_state.is_interrupted();
-    if shared_domain_mode && !interrupted && plan.enable_demag && plan.operator.include_demag {
+    if shared_domain_mode
+        && !interrupted
+        && plan.enable_demag
+        && plan.operator.include_demag
+        && modes
+            .iter()
+            .any(|mode| !mode.phi_vector.is_empty() || !mode.floquet_potential_real_split.is_empty())
+    {
         let (_, _, _, scalar_classes, scalar_class_count) =
             shared_mode_context_data.as_ref().ok_or_else(|| RunError {
                 message: "shared-domain scalar class map was not constructed".to_string(),

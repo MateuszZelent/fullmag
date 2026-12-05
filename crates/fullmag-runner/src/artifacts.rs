@@ -384,12 +384,14 @@ fn fem_relaxation_producer_provenance_artifact(
         return Ok(None);
     };
 
-    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
         &source_plan.material,
+        source_plan.mtj_interfaces.as_ref(),
     );
     let (certified_path, recomputed_path) =
-        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         );
     let exact_bytes = |path: &str, label: &str| -> std::io::Result<&[u8]> {
         let mut matches = executed
@@ -5598,11 +5600,28 @@ impl ScalarsCsvSchema {
         let has_ml_transport = matches!(
             &plan.backend_plan,
             BackendPlanIR::FdmMultilayer(ml) if ml.mtj_transport.is_some()
+        ) || matches!(
+            &plan.backend_plan,
+            BackendPlanIR::Fem(fem)
+                if fem
+                    .mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .is_some()
         );
         let has_ml_rf = matches!(
             &plan.backend_plan,
             BackendPlanIR::FdmMultilayer(ml)
                 if ml.mtj_circuit.as_ref().is_some_and(|c| c.rf_enabled)
+        ) || matches!(
+            &plan.backend_plan,
+            BackendPlanIR::Fem(fem)
+                if fem
+                    .mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .and_then(|t| t.external_circuit.as_ref())
+                    .is_some_and(|c| c.rf_enabled)
         );
         let mut has_mtj_scalar = false;
         let mut has_spin_diode_scalar = false;
@@ -5667,6 +5686,13 @@ fn mtj_observables_metadata(
     if !schema.include_mtj_electrical && !schema.include_spin_diode && !schema.include_vortex_core {
         return None;
     }
+    let circuit_topology_label = |topology: fullmag_ir::ExternalCircuitTopologyIR| match topology {
+        fullmag_ir::ExternalCircuitTopologyIR::FourTerminal => "four_terminal",
+        fullmag_ir::ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
+            "two_terminal_field_line"
+        }
+        fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna => "series_rectenna",
+    };
     let (barrier_ids, circuit_id, terminal_mode, r_series_ohm) = match &plan.backend_plan {
         BackendPlanIR::FdmMultilayer(ml) => {
             let bids: Vec<String> = ml
@@ -5677,18 +5703,32 @@ fn mtj_observables_metadata(
             let (cid, topo, rs) = ml
                 .mtj_circuit
                 .as_ref()
-                .map(|c| {
-                    let t = match c.topology {
-                        fullmag_ir::ExternalCircuitTopologyIR::FourTerminal => "four_terminal",
-                        fullmag_ir::ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
-                            "two_terminal_field_line"
-                        }
-                        fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna => "series_rectenna",
-                    };
-                    (Some(c.id.clone()), Some(t), c.r_series_ohm)
-                })
+                .map(|c| (Some(c.id.clone()), Some(circuit_topology_label(c.topology)), c.r_series_ohm))
                 .unwrap_or((None, None, 0.0));
             (bids, cid, topo, rs)
+        }
+        BackendPlanIR::Fem(fem) => {
+            if let Some(tr) = fem
+                .mtj_interfaces
+                .as_ref()
+                .and_then(|m| m.tunnel_transport.as_ref())
+            {
+                let bids: Vec<String> = tr.tunnel_barriers.iter().map(|b| b.id.clone()).collect();
+                let (cid, topo, rs) = tr
+                    .external_circuit
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            Some(c.id.clone()),
+                            Some(circuit_topology_label(c.topology)),
+                            c.r_series_ohm,
+                        )
+                    })
+                    .unwrap_or((None, None, 0.0));
+                (bids, cid, topo, rs)
+            } else {
+                (Vec::new(), None, None, 0.0)
+            }
         }
         _ => (Vec::new(), None, None, 0.0),
     };
@@ -9502,6 +9542,7 @@ mod tests {
                 gpu_device_index: None,
                 mfem_device_string: None,
                 use_consistent_mass: None,
+                mtj_interfaces: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9651,6 +9692,7 @@ mod tests {
                 k0_kittel_validation: None,
                 solver_policy: None,
                 magnetostatic_bc: Default::default(),
+                mtj_interfaces: None,
                 include_mechanics: false,
                 mechanical_plan: None,
                 equilibrium_mechanics: None,

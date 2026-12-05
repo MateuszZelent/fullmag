@@ -14,6 +14,7 @@
 #include "gpu/cuda/integrators/rk/rk_anisotropy_field.hpp"
 #include "gpu/cuda/integrators/rk/rk_magnetoelastic_field.hpp"
 #include "gpu/cuda/integrators/rk/rk_thermal_field.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 
 #include <string>
 
@@ -34,6 +35,9 @@ bool gpu_rk_compute_local_field_contributions(
         return false;
     }
     if (!gpu_rk_compute_thermal_field_contribution(ctx, stream, n, reason)) {
+        return false;
+    }
+    if (!gpu_mtj_compute_fields(ctx, m, stream, n, reason)) {
         return false;
     }
     return true;
