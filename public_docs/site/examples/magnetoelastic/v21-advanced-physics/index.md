@@ -458,4 +458,6 @@ python3 examples/validation/magnetoelastic_g11_taylor_hood.py --json-out /tmp/g1
 
 For pure-phonon (`elastic_only`) Bulk, Lamb, Rayleigh, Love, and Sezawa examples, see
 {doc}`../isolated-phonons/index`; for `G4`–`G7` coupled magnon–polaron benchmarks, see
-{doc}`../coupled-magnon-polarons/index`.
+{doc}`../coupled-magnon-polarons/index`; and for v2.2 piezoelectricity (`G12`), FEM Taylor–Hood
+spectral, Schoenberg linear-slip interfaces, and finite-strain Green–Lagrange elasticity (`G13`),
+see {doc}`../v22-piezo-nonlinear/index`.

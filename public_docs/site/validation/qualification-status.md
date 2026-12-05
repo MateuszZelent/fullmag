@@ -124,7 +124,9 @@ element inversion ($J = \det\mathbf{F} \le 0$), `Tet4` at $\nu_{\mathrm{eff}} \g
 monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal` (`|n0.z| > 1e-12`), FDM `GeometricMg` or
 `SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, and FEM Taylor–Hood `P2/P1` paired with
 explicit `CentralDifference` or SPD `HypreBoomerAMG` fail closed at planning or runtime. See
-{doc}`../examples/magnetoelastic/index` for reproducible scripts.
+{doc}`../examples/magnetoelastic/index` and
+{doc}`../examples/magnetoelastic/v22-piezo-nonlinear/index` for reproducible scripts and `G12`–`G13`
+worked examples.
 
 ### Spectral, frequency-domain, and specialized capabilities
 
