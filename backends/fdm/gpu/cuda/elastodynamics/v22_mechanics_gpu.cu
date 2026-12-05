@@ -3927,6 +3927,26 @@ bool elasto_v22_hht_substep_gpu(
     return true;
 }
 
+__global__ void k_v22_store_energy_reduce(
+    double * __restrict__ d_energy_reduce,
+    double e_el_total,
+    double e_kin,
+    double e_mel,
+    double max_u,
+    double max_eps)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d_energy_reduce[0] = e_el_total;
+        d_energy_reduce[1] = e_kin;
+        d_energy_reduce[2] = e_mel;
+        d_energy_reduce[3] = max_u;
+        d_energy_reduce[4] = max_eps;
+        d_energy_reduce[5] = 0.0;
+        d_energy_reduce[6] = 0.0;
+        d_energy_reduce[7] = 0.0;
+    }
+}
+
 bool elasto_v22_eval_h_mel_and_energies_gpu(
     Context &ctx,
     double time_s,
@@ -3993,14 +4013,17 @@ bool elasto_v22_eval_h_mel_and_energies_gpu(
         v.d_edge_g2[0], v.d_edge_g2[1], v.d_edge_g2[2],
         v.d_cell_e_voigt, v.d_cell_s_el_voigt, ws->d_cell_sigma_voigt);
 
-    /* Populate ws->d_energy_reduce so elasto_get_scalars reads exact [e_el_total, e_kin, e_mel, max_u, max_eps] */
-    double h_red[8] = {
-        sc.e_el_bulk + sc.e_if, sc.e_kin, sc.e_mel, sc.max_u, sc.max_gl_strain, 0.0, 0.0, 0.0
-    };
-    const cudaError_t err = fullmag_fdm_receipt_cuda_memcpy_async(
-        ctx, ws->d_energy_reduce, h_red, sizeof(h_red), cudaMemcpyHostToDevice, stream);
+    /* Populate ws->d_energy_reduce on device (ZERO hot-loop H2D cudaMemcpy!) */
+    k_v22_store_energy_reduce<<<1, 1, 0, stream>>>(
+        ws->d_energy_reduce,
+        sc.e_el_bulk + sc.e_if,
+        sc.e_kin,
+        sc.e_mel,
+        sc.max_u,
+        sc.max_gl_strain);
+    const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        set_cuda_error(ctx, "v22.obs.energy_reduce.h2d", err);
+        set_cuda_error(ctx, "v22.obs.energy_reduce.kernel", err);
         return false;
     }
 

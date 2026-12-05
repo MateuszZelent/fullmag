@@ -2522,11 +2522,14 @@ bool solve_magnon_polaron_slepc(
             pending.pop_back();
             const int64_t count = w.nu_hi - w.nu_lo;
             if (count <= 0) continue;
-            if (count <= max_per_win || (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
+            if ((count <= max_per_win && (count <= 1 || w.w_hi <= 2.5 * w.w_lo)) ||
+                (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
                 leaves.push_back(w);
                 continue;
             }
-            const double w_mid = 0.5 * (w.w_lo + w.w_hi);
+            const double w_mid = (w.w_lo > 0.0 && w.w_hi > 2.5 * w.w_lo)
+                ? std::sqrt(w.w_lo * w.w_hi)
+                : 0.5 * (w.w_lo + w.w_hi);
             SylvesterInertiaResult mid_in{};
             if (!compute_lossless_sylvester_inertia_mumps(
                     pencil, w_mid,
@@ -2543,25 +2546,34 @@ bool solve_magnon_polaron_slepc(
         std::sort(leaves.begin(), leaves.end(), [](const SliceWindow &a, const SliceWindow &b) {
             return a.w_lo < b.w_lo;
         });
-        out_result.window_count = static_cast<int>(leaves.size());
 
-        // Solve each non-empty leaf window via SLEPc EPS_GNHEP until exact Sylvester count is matched!
+        // Solve each non-empty leaf window via SLEPc EPS_GNHEP, adaptively bisecting via
+        // Sylvester inertia if a leaf window fails to recover all expected modes.
         std::vector<UnscaledModeCertification> collected;
-        for (const auto &leaf : leaves) {
+        std::vector<SliceWindow> work_queue(leaves.rbegin(), leaves.rend());
+        int adaptive_splits = 0;
+        const int max_adaptive_splits = std::max(32, 4 * static_cast<int>(total_modes) + 16);
+        int solved_leaves = 0;
+        while (!work_queue.empty()) {
+            const SliceWindow leaf = work_queue.back();
+            work_queue.pop_back();
             const int expected = static_cast<int>(leaf.nu_hi - leaf.nu_lo);
+            if (expected <= 0) continue;
             std::vector<UnscaledModeCertification> win_modes;
 
-            const std::array<double, 3> shifts{{
+            const std::array<double, 5> shifts{{
                 0.5 * (leaf.w_lo + leaf.w_hi),
                 leaf.w_lo + 0.25 * (leaf.w_hi - leaf.w_lo),
                 leaf.w_lo + 0.75 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.10 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.90 * (leaf.w_hi - leaf.w_lo),
             }};
-            for (int s_idx = 0; s_idx < 3 && static_cast<int>(win_modes.size()) < expected; ++s_idx) {
+            for (int s_idx = 0; s_idx < 5 && static_cast<int>(win_modes.size()) < expected; ++s_idx) {
                 std::vector<UnscaledModeCertification> cand;
                 if (!solve_magnon_polaron_slepc_single_window(
                         pencil,
                         shifts[static_cast<size_t>(s_idx)],
-                        expected + 4,
+                        expected + (s_idx >= 3 ? 10 : 4),
                         opts.modal_residual_tol,
                         opts.slepc_tol,
                         opts.max_slepc_iterations,
@@ -2577,12 +2589,37 @@ bool solve_magnon_polaron_slepc(
                     }
                 }
             }
+            if (static_cast<int>(win_modes.size()) < expected &&
+                adaptive_splits < max_adaptive_splits &&
+                (leaf.w_hi - leaf.w_lo) > 1.0e-6 * leaf.w_hi) {
+                ++adaptive_splits;
+                const double w_mid = (leaf.w_lo > 0.0 && leaf.w_hi > 2.0 * leaf.w_lo)
+                    ? std::sqrt(leaf.w_lo * leaf.w_hi)
+                    : 0.5 * (leaf.w_lo + leaf.w_hi);
+                SylvesterInertiaResult mid_in{};
+                if (!compute_lossless_sylvester_inertia_mumps(
+                        pencil, w_mid,
+#if defined(MFEM_USE_MPI)
+                        comm,
+#endif
+                        mid_in, error)) {
+                    return false;
+                }
+                if (mid_in.evaluated_omega_rad_s > leaf.w_lo &&
+                    mid_in.evaluated_omega_rad_s < leaf.w_hi) {
+                    work_queue.push_back({mid_in.evaluated_omega_rad_s, leaf.w_hi, mid_in.nu_neg_herm, leaf.nu_hi});
+                    work_queue.push_back({leaf.w_lo, mid_in.evaluated_omega_rad_s, leaf.nu_lo, mid_in.nu_neg_herm});
+                    continue;
+                }
+            }
+            ++solved_leaves;
             for (auto &m : win_modes) {
                 if (!is_duplicate_mode(collected, m, pencil.scales)) {
                     collected.push_back(std::move(m));
                 }
             }
         }
+        out_result.window_count = std::max(1, solved_leaves);
 
         std::sort(collected.begin(), collected.end(), [](const auto &a, const auto &b) {
             return a.frequency_hz < b.frequency_hz;

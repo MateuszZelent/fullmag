@@ -628,13 +628,25 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
                 family_payload: serde_json::to_value(iface).expect("mechanical interface payload"),
             },
         )?;
-        edges.push(PhysicsEdgeIR {
-            kind: "mechanical_interface_coupling".to_string(),
-            source_id: object_a,
-            target_id: object_b,
-            status: activation,
-            reason: None,
-        });
+        let el_a = elasticity_by_object.get(&object_a).cloned();
+        let el_b = elasticity_by_object.get(&object_b).cloned();
+        if let (Some(src_el), Some(dst_el)) = (el_a.clone(), el_b) {
+            edges.push(PhysicsEdgeIR {
+                kind: "mechanical_interface_coupling".to_string(),
+                source_id: src_el,
+                target_id: dst_el,
+                status: activation,
+                reason: None,
+            });
+        } else {
+            edges.push(PhysicsEdgeIR {
+                kind: "mechanical_interface_coupling".to_string(),
+                source_id: el_a.unwrap_or_else(|| format!("missing_elasticity:{object_a}")),
+                target_id: iface_id,
+                status: PhysicsActivation::Blocked,
+                reason: None,
+            });
+        }
     }
 
     modules.sort_by(|left, right| module_sort_key(left).cmp(&module_sort_key(right)));

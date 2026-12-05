@@ -311,8 +311,19 @@ def build_physics_graph(problem: Any) -> PhysicsGraph:
                 scopes=scopes,
             )
         )
-        if obj_a and obj_b:
-            edges.append(_edge("mechanical_interface_coupling", obj_a, obj_b, activation))
+        el_a = elasticity_by_object.get(obj_a)
+        el_b = elasticity_by_object.get(obj_b)
+        if el_a is not None and el_b is not None:
+            edges.append(_edge("mechanical_interface_coupling", el_a, el_b, activation))
+        elif obj_a and obj_b:
+            edges.append(
+                _edge(
+                    "mechanical_interface_coupling",
+                    el_a or f"missing_elasticity:{obj_a}",
+                    iface_id,
+                    PhysicsActivation.BLOCKED,
+                )
+            )
 
     modules.sort(key=lambda module: (_module_rank(module.kind), module.id))
     edges.sort(key=lambda edge: (edge.kind, edge.source_id, edge.target_id))

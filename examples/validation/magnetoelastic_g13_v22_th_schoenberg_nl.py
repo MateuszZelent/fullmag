@@ -3027,7 +3027,9 @@ def run_g13_1(
             device=dev, nu=NU_ELASTOMER, thickness_m=d_plate, kx_rad_m=kx_plate, nz=6
         )
         plan_json = plan_problem_json(ir, work_dir / f"g13_1a_plate_fem_{dev}.plan_in.json")
-        mech_p = (plan_json.get("backend_plan") or {}).get("mechanics") or {}
+        mech_p = (plan_json.get("backend_plan") or {}).get("mechanical_plan") or (
+            plan_json.get("backend_plan") or {}
+        ).get("mechanics") or {}
         assert mech_p.get("use_taylor_hood_p2_p1") is True, (
             f"[G13.1a:fem_{dev}] Expected planner use_taylor_hood_p2_p1=True, got {mech_p}"
         )
