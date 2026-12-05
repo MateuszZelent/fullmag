@@ -294,7 +294,7 @@ function useResolvedSpatialField(
             component: ref.component,
             decode: true,
           },
-          undefined,
+          api ? { api } : undefined,
           { signal: controller.signal },
         );
         let topology = null;
@@ -310,7 +310,7 @@ function useResolvedSpatialField(
                 snapshotId: ref.snapshotId,
                 decode: true,
               },
-              undefined,
+              api ? { api } : undefined,
               { signal: controller.signal },
             );
             topology = meshResp.decoded ?? null;

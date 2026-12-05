@@ -97,7 +97,7 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
         }
         await openAnalyzeForSource(
           { source, moduleId: "analysis.runs" },
-          { layout: context.layout },
+          { ...(context.api ? { api: context.api } : {}), layout: context.layout },
         );
         return {
           status: "completed",

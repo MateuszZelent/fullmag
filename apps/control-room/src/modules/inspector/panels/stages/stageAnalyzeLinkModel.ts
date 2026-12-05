@@ -118,6 +118,7 @@ export async function openStageResultInAnalyze(
   }
   await openAnalyzeForSource(input, {
     analysisContext: kernel.analysisContext,
+    api: kernel.api,
     layout: kernel.layout,
   });
 }

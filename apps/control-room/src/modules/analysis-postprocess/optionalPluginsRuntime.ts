@@ -284,7 +284,12 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
         if (active) {
           await openAnalyzeForSource(
             { source: active, moduleId: spec.upstreamModuleId },
-            context.layout ? { layout: context.layout } : undefined,
+            context.api || context.layout
+              ? {
+                  ...(context.api ? { api: context.api } : {}),
+                  ...(context.layout ? { layout: context.layout } : {}),
+                }
+              : undefined,
           );
         } else {
           analysisContextStore.setActiveModuleId(spec.upstreamModuleId);

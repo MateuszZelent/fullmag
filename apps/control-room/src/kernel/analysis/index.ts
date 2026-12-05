@@ -86,6 +86,7 @@ export {
   deriveCapabilitiesFromDatasets,
   deriveSupportedModules,
   FolderBatchSourceAdapter,
+  getAnalysisSourceAdapterRegistryForApi,
   mapProductKindToDatasetKind,
   SavedRunSourceAdapter,
   StandaloneTrajectorySourceAdapter,

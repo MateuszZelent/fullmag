@@ -896,6 +896,7 @@ pub(crate) fn resolve_and_bind_problem_gpu(
                     owner_id: run_owner,
                     owner_label: format!("{} compute ({})", backend.to_uppercase(), problem.problem_meta.name),
                     api_instance_id: None,
+                    owner_generation: None,
                     ttl_ms: Some(DEFAULT_COMPUTE_RESERVATION_TTL_MS),
                     replace_owner_reservations: false,
                 },

@@ -1104,6 +1104,7 @@ export function StageLiveTelemetryPanel({
     }
     void openAnalyzeForSource(analyzeAction.input, {
       analysisContext: kernel?.analysisContext,
+      api: kernel?.api,
       layout: kernel?.layout,
     });
   };

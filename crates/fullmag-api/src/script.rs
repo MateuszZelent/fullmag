@@ -564,11 +564,149 @@ impl Drop for TempFileCleanup {
     }
 }
 
+/// Preserve non-physics authoring metadata (`scene.id`, `editor`, `analysis`,
+/// un-overridden `compute_resources`) and unambiguous `material.id` /
+/// `magnetization_asset.id` identities from `existing` onto a freshly lowered
+/// `SceneDocument` produced by `POST /model/syncs` with explicit `overrides`.
+fn preserve_existing_scene_identities_for_sync(
+    existing: &SceneDocument,
+    lowered: &mut SceneDocument,
+    overrides: &Value,
+) {
+    if !existing.scene.id.trim().is_empty() {
+        lowered.scene.id = existing.scene.id.clone();
+    }
+    if lowered.scene.name.trim().is_empty() && !existing.scene.name.trim().is_empty() {
+        lowered.scene.name = existing.scene.name.clone();
+    }
+    lowered.editor = existing.editor.clone();
+    lowered.analysis = existing.analysis.clone();
+    let compute_resources_overridden = overrides
+        .as_object()
+        .is_some_and(|map| map.contains_key("compute_resources"));
+    if !compute_resources_overridden && lowered.study.compute_resources.is_none() {
+        lowered.study.compute_resources = existing.study.compute_resources.clone();
+    }
+
+    // Build unambiguous name -> object lookup for both scenes.
+    let mut existing_by_name: std::collections::HashMap<&str, Option<&fullmag_authoring::SceneObject>> =
+        std::collections::HashMap::new();
+    for obj in &existing.objects {
+        existing_by_name
+            .entry(obj.name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(obj));
+    }
+    let mut lowered_name_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for obj in &lowered.objects {
+        *lowered_name_counts.entry(obj.name.as_str()).or_insert(0) += 1;
+    }
+
+    // Collect unambiguous `material.id` renames (`new_id -> old_id`).
+    let mut mat_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut mag_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for new_obj in &lowered.objects {
+        if lowered_name_counts.get(new_obj.name.as_str()) != Some(&1) {
+            continue;
+        }
+        let Some(Some(old_obj)) = existing_by_name.get(new_obj.name.as_str()) else {
+            continue;
+        };
+        if !old_obj.material_ref.trim().is_empty()
+            && !new_obj.material_ref.trim().is_empty()
+            && old_obj.material_ref != new_obj.material_ref
+            && !lowered
+                .materials
+                .iter()
+                .any(|mat| mat.id == old_obj.material_ref)
+        {
+            mat_renames
+                .entry(new_obj.material_ref.clone())
+                .or_insert_with(|| old_obj.material_ref.clone());
+        }
+        if let (Some(old_mag), Some(new_mag)) = (
+            old_obj.magnetization_ref.as_deref(),
+            new_obj.magnetization_ref.as_deref(),
+        ) {
+            if !old_mag.trim().is_empty()
+                && !new_mag.trim().is_empty()
+                && old_mag != new_mag
+                && !lowered
+                    .magnetization_assets
+                    .iter()
+                    .any(|asset| asset.id == old_mag)
+            {
+                mag_renames
+                    .entry(new_mag.to_string())
+                    .or_insert_with(|| old_mag.to_string());
+            }
+        }
+    }
+
+    // Apply only 1-to-1 non-colliding renames.
+    let mut used_mat_targets = std::collections::HashSet::new();
+    mat_renames.retain(|_, target| used_mat_targets.insert(target.clone()));
+    if !mat_renames.is_empty() {
+        for mat in &mut lowered.materials {
+            if let Some(target) = mat_renames.get(&mat.id) {
+                mat.id = target.clone();
+            }
+        }
+        for obj in &mut lowered.objects {
+            if let Some(target) = mat_renames.get(&obj.material_ref) {
+                obj.material_ref = target.clone();
+            }
+        }
+    }
+
+    let mut used_mag_targets = std::collections::HashSet::new();
+    mag_renames.retain(|_, target| used_mag_targets.insert(target.clone()));
+    if !mag_renames.is_empty() {
+        for asset in &mut lowered.magnetization_assets {
+            if let Some(target) = mag_renames.get(&asset.id) {
+                asset.id = target.clone();
+            }
+        }
+        for obj in &mut lowered.objects {
+            if let Some(ref mut mag_ref) = obj.magnetization_ref {
+                if let Some(target) = mag_renames.get(mag_ref.as_str()) {
+                    *mag_ref = target.clone();
+                }
+            }
+            for region_override in obj.region_overrides.values_mut() {
+                if let Some(ref mut mag_ref) = region_override.magnetization_ref {
+                    if let Some(target) = mag_renames.get(mag_ref.as_str()) {
+                        *mag_ref = target.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn sync_current_live_script_with_request(
     state: &Arc<AppState>,
     req: ScriptSyncRequest,
 ) -> Result<ScriptSyncResponse, ApiError> {
+    sync_current_live_script_with_request_inner(state, req, None).await
+}
+
+pub(crate) async fn sync_current_live_script_with_request_under_transition_lock(
+    state: &Arc<AppState>,
+    req: ScriptSyncRequest,
+    transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<ScriptSyncResponse, ApiError> {
+    sync_current_live_script_with_request_inner(state, req, Some(transition)).await
+}
+
+async fn sync_current_live_script_with_request_inner(
+    state: &Arc<AppState>,
+    req: ScriptSyncRequest,
+    existing_transition: Option<&tokio::sync::MutexGuard<'_, ()>>,
+) -> Result<ScriptSyncResponse, ApiError> {
     let workspace_root = state.current_workspace_root.clone();
+    let request_context = crate::capture_current_live_read_context(state).await?;
     let (session_id, script_path, scene_document, has_input_script, origin) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
@@ -718,6 +856,58 @@ pub(crate) async fn sync_current_live_script_with_request(
     .await?;
     let script_sha256 = fullmag_session::hex_sha256(&staged_bytes);
     let source = response.source.take().unwrap_or(staged_text);
+    // When explicit `overrides` are provided on a session that has a live
+    // `SceneDocument`, lower the rewritten staged script back into a
+    // `SceneDocument` BEFORE publishing or certifying it. Never stamp the
+    // unchanged pre-sync `scene_document`'s SHA-256 onto a rewritten script
+    // whose physics (e.g. PBC or materials) diverged from `scene_document`!
+    let reconciled_scene_to_commit: Option<SceneDocument> = if has_input_script
+        && !render_scene
+        && req.overrides.is_some()
+    {
+        if let Some(existing_scene) = scene_document.as_ref() {
+            let repo_root = state.repo_root.clone();
+            let ws_for_export = workspace_root.clone();
+            let logical_path = script_path.clone();
+            let staged_bytes_for_export = staged_bytes.clone();
+            let exported = run_blocking_script_operation(move || {
+                export_scene_document_from_source_snapshot(
+                    &repo_root,
+                    &ws_for_export,
+                    &logical_path,
+                    &staged_bytes_for_export,
+                )
+            })
+            .await?;
+            let mut lowered_scene = exported.scene_document;
+            preserve_existing_scene_identities_for_sync(
+                existing_scene,
+                &mut lowered_scene,
+                req.overrides.as_ref().expect("checked is_some"),
+            );
+            let existing_exec = fullmag_authoring::scene_execution_input_identity(existing_scene)
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to hash existing scene execution input: {error}"
+                    ))
+                })?;
+            let lowered_exec = fullmag_authoring::scene_execution_input_identity(&lowered_scene)
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to hash lowered override scene execution input: {error}"
+                    ))
+                })?;
+            if existing_exec != lowered_exec {
+                Some(lowered_scene)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let final_script_path_display = managed_copy
         .as_ref()
         .map(|copy| copy.display().to_string())
@@ -748,7 +938,113 @@ pub(crate) async fn sync_current_live_script_with_request(
     // rendered from: hold the session state lock across validation, atomic
     // rename, and state update so a 409 mismatch never corrupts the file or
     // diverges from applied_script.
-    let ws_invalidation = {
+    let (final_scene_revision, ws_invalidation) = if let Some(reconciled_scene) =
+        reconciled_scene_to_commit
+    {
+        let expected_session_id = session_id.clone();
+        let expected_rev = scene_revision;
+        let expected_sha = expected_scene_sha256.clone();
+        let temp_path_for_rename = temp_target_path.clone();
+        let final_path_for_rename = final_target_path.clone();
+        let final_path_for_snapshot = final_target_path.clone();
+        let workspace_root_for_commit = workspace_root.clone();
+        let (committed_scene, ws_invalidation, _scope_header) =
+            crate::commit_current_live_scene_document_with_sync_publish(
+                state,
+                &request_context,
+                reconciled_scene,
+                Some((final_target_path.clone(), script_sha256)),
+                existing_transition,
+                move |snapshot, _next_scene| {
+                    let session_id_after = snapshot.session.session_id.as_str();
+                    let revision_after = snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(|document| document.revision);
+                    let scene_sha256_after = snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(canonical_scene_document_sha256)
+                        .transpose()?;
+                    if session_id_after != expected_session_id
+                        || revision_after != expected_rev
+                        || scene_sha256_after != expected_sha
+                    {
+                        return Err(ApiError::conflict_with_code(
+                            "scene_revision_mismatch",
+                            format!(
+                                "scene changed while the canonical script was rendered (session {} -> {}, revision {:?} -> {:?}); export again",
+                                expected_session_id, session_id_after, expected_rev, revision_after
+                            ),
+                        ));
+                    }
+                    Ok(())
+                },
+                move |_snapshot, _committed_scene| {
+                    fs::rename(&temp_path_for_rename, &final_path_for_rename).map_err(|error| {
+                        ApiError::internal(format!(
+                            "failed to publish canonical script '{}': {}",
+                            final_path_for_rename.display(),
+                            error
+                        ))
+                    })
+                },
+                move |snapshot, committed_scene| {
+                    if !has_input_script && snapshot.session.script_path.trim().is_empty() {
+                        snapshot.session.script_path =
+                            final_path_for_snapshot.display().to_string();
+                    }
+                    let (script_binding_id, binding_revision) =
+                        snapshot.ensure_script_binding_identity(&workspace_root_for_commit);
+                    if let Some((source_for_applied, source_sha256, bindings)) = prepared_applied {
+                        let should_refresh_applied = snapshot
+                            .applied_script
+                            .as_ref()
+                            .is_none_or(|applied| {
+                                applied.generated_canonical || applied.unpatched_scene_drift
+                            });
+                        if should_refresh_applied {
+                            snapshot.script_revision =
+                                snapshot.script_revision.saturating_add(1).max(1);
+                            let next_script_rev = snapshot.script_revision;
+                            let s_rev = committed_scene.revision;
+                            let committed_scene_sha =
+                                canonical_scene_document_sha256(committed_scene).ok();
+                            let applied = AppliedScriptSnapshot {
+                                source: source_for_applied,
+                                source_sha256: source_sha256.clone(),
+                                disk_sha256_at_apply: Some(source_sha256),
+                                scene_revision: s_rev,
+                                bindings,
+                                runtime_trace: Vec::new(),
+                                unpatched_scene_drift: false,
+                                dependency_fingerprints: std::collections::BTreeMap::new(),
+                                generated_canonical: true,
+                                generated_scene_sha256: committed_scene_sha,
+                            };
+                            snapshot.applied_script = Some(applied.clone());
+                            snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                                scene_revision: s_rev,
+                                script_revision: next_script_rev,
+                                scene_document: committed_scene.clone(),
+                                applied_script: applied,
+                                script_binding_id,
+                                binding_revision,
+                            });
+                            return Some((
+                                snapshot.session.session_id.clone(),
+                                snapshot.run.as_ref().map(|run| run.run_id.clone()),
+                                next_script_rev,
+                            ));
+                        }
+                    }
+                    None
+                },
+            )
+            .await?;
+        temp_cleanup.disarm();
+        (Some(committed_scene.revision), ws_invalidation)
+    } else {
         let mut current = state.current_live_state.write().await;
         let snapshot = current.as_mut().ok_or_else(|| {
             ApiError::conflict_with_code(
@@ -792,9 +1088,10 @@ pub(crate) async fn sync_current_live_script_with_request(
         let (script_binding_id, binding_revision) =
             snapshot.ensure_script_binding_identity(&workspace_root);
         // Track the synced canonical script's `(path, scene_revision, scene_sha256,
-        // script_sha256)` for BOTH plain Sync AND Sync with explicit `overrides` so
-        // exports at the synced revision preserve the synced bytes while any later
-        // API scene edit is detected by both `GET /model/script` and `.fms` export.
+        // script_sha256)` for BOTH plain Sync AND Sync with verified equivalent
+        // `overrides` so exports at the synced revision preserve the synced bytes
+        // while any later API scene edit is detected by both `GET /model/script`
+        // and `.fms` export.
         if let (Some(doc), Some(scene_sha256)) =
             (snapshot.scene_document.as_ref(), scene_sha256_after.as_ref())
         {
@@ -807,7 +1104,9 @@ pub(crate) async fn sync_current_live_script_with_request(
         } else {
             *state.last_synced_canonical_script.write().await = None;
         }
-        if let Some((source_for_applied, source_sha256, bindings)) = prepared_applied {
+        let ws_invalidation = if let Some((source_for_applied, source_sha256, bindings)) =
+            prepared_applied
+        {
             let should_refresh_applied = snapshot
                 .applied_script
                 .as_ref()
@@ -850,7 +1149,8 @@ pub(crate) async fn sync_current_live_script_with_request(
             }
         } else {
             None
-        }
+        };
+        (scene_revision, ws_invalidation)
     };
 
     if let Some(copy) = managed_copy.as_ref() {
@@ -866,7 +1166,7 @@ pub(crate) async fn sync_current_live_script_with_request(
         response.source_script_modified = has_input_script;
     }
     response.source = Some(source);
-    response.scene_revision = scene_revision;
+    response.scene_revision = final_scene_revision;
     // No round-trip comparison runs on this path; never claim one.
     response.fidelity = SCRIPT_SYNC_FIDELITY_NOT_CHECKED.to_string();
     if let Some((session_id, run_id, next_script_rev)) = ws_invalidation {
@@ -1252,6 +1552,7 @@ fn get_current_live_script_source_inner(
                             None => synced_matches_scene,
                         };
                     if !applied_matches_scene {
+                        let expected_script_revision = script_revision;
                         let prev_applied_sha = effective_source_sha256.clone();
                         let prev_disk_sha_at_apply = applied.disk_sha256_at_apply.clone();
                         match render_canonical_scene_source_text(
@@ -1273,10 +1574,24 @@ fn get_current_live_script_source_inner(
                                 let rendered_sha = sha256_hex(rendered_source.as_bytes());
                                 let rendered_bindings = analysis.bindings;
 
+                                #[cfg(test)]
+                                {
+                                    let hook = state
+                                        .before_generated_script_refresh_commit_hook
+                                        .lock()
+                                        .await
+                                        .take();
+                                    if let Some(hook) = hook {
+                                        hook.entered.notify_one();
+                                        hook.resume.notified().await;
+                                    }
+                                }
+
                                 // Commit refreshed `S2_applied` atomically ONLY if the
-                                // session, scene revision/hash, and prior generated
-                                // `applied_script` still match (never clobbering a
-                                // concurrent manual `/apply` or newer scene edit).
+                                // session, scene revision/hash, script_revision, and
+                                // prior generated `applied_script` (including
+                                // `disk_sha256_at_apply`) still match — never clobbering
+                                // a concurrent manual `/apply`, `/save`, or scene edit.
                                 let commit_outcome = {
                                     let mut current = state.current_live_state.write().await;
                                     let Some(snapshot) = current.as_mut() else {
@@ -1296,10 +1611,15 @@ fn get_current_live_script_source_inner(
                                                 },
                                             );
                                     let current_applied_matches =
-                                        snapshot.applied_script.as_ref().is_some_and(|curr| {
-                                            curr.generated_canonical
-                                                && curr.source_sha256 == prev_applied_sha
-                                        });
+                                        snapshot.script_revision == expected_script_revision
+                                            && snapshot.applied_script.as_ref().is_some_and(
+                                                |curr| {
+                                                    curr.generated_canonical
+                                                        && curr.source_sha256 == prev_applied_sha
+                                                        && curr.disk_sha256_at_apply
+                                                            == prev_disk_sha_at_apply
+                                                },
+                                            );
                                     if current_scene_matches && current_applied_matches {
                                         snapshot.script_revision =
                                             snapshot.script_revision.saturating_add(1).max(1);

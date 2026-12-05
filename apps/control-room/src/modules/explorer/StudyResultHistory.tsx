@@ -81,6 +81,7 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
     } else {
       await openAnalyzeForSource(input, {
         analysisContext: kernel.analysisContext,
+        api: kernel.api,
         layout: kernel.layout,
       });
     }

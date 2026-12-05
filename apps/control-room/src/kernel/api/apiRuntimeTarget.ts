@@ -256,6 +256,61 @@ export function sameControlRoomApiOrigin(a: string, b: string): boolean {
   }
 }
 
+/**
+ * Compares two Control Room API deployment base URLs strictly, including
+ * scheme, hostname, port, and normalized reverse-proxy path prefix (so
+ * `https://proxy.example/team-a` and `https://proxy.example/team-b` never
+ * share credentials or instance pins).
+ */
+export function sameControlRoomApiBaseUrl(a: string, b: string): boolean {
+  const normalizedA = normalizeControlRoomApiBase(a);
+  const normalizedB = normalizeControlRoomApiBase(b);
+  if (!normalizedA || !normalizedB) {
+    return false;
+  }
+  try {
+    const urlA = new URL(normalizedA);
+    const urlB = new URL(normalizedB);
+    const pathA = urlA.pathname.replace(/\/+$/, "");
+    const pathB = urlB.pathname.replace(/\/+$/, "");
+    return (
+      urlA.protocol === urlB.protocol &&
+      urlA.hostname.toLowerCase() === urlB.hostname.toLowerCase() &&
+      urlA.port === urlB.port &&
+      pathA === pathB &&
+      urlA.search === urlB.search &&
+      urlA.hash === urlB.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+function requestUrlMatchesApiBase(requestUrl: string, apiBaseUrl: string): boolean {
+  const normalizedBase = normalizeControlRoomApiBase(apiBaseUrl);
+  if (!normalizedBase) {
+    return false;
+  }
+  try {
+    const req = new URL(requestUrl);
+    const base = new URL(normalizedBase);
+    if (
+      req.protocol !== base.protocol ||
+      req.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
+      req.port !== base.port
+    ) {
+      return false;
+    }
+    const basePath = base.pathname.replace(/\/+$/, "");
+    if (!basePath) {
+      return true;
+    }
+    return req.pathname === basePath || req.pathname.startsWith(`${basePath}/`);
+  } catch {
+    return false;
+  }
+}
+
 function getWindowTauriInvoke(): WindowTauriInvokeFn | null {
   if (typeof window === "undefined") {
     return null;
@@ -515,10 +570,10 @@ export function createAuthenticatedApiFetch(options: {
     }
     const token = await options.resolveAuthToken();
     if (token && !headers.has("authorization")) {
-      const originMatches =
+      const targetMatches =
         !options.requireExactOriginForResolvedToken ||
-        sameControlRoomApiOrigin(requestUrl, options.baseUrl);
-      if (originMatches) {
+        requestUrlMatchesApiBase(requestUrl, options.baseUrl);
+      if (targetMatches) {
         headers.set("Authorization", `Bearer ${token}`);
       }
     }

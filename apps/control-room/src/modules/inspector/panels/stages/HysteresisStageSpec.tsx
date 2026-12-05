@@ -1209,6 +1209,7 @@ function HysteresisLiveProgressSummary({
     }
     void openAnalyzeForSource(input, {
       analysisContext: kernel.analysisContext,
+      api: kernel.api,
       layout: kernel.layout,
     });
   }, [isRunning, kernel, stageId]);

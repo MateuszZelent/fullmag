@@ -43,15 +43,16 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::verified_loopback_http::{
-    connect_and_verify_loopback_socket, connect_loopback_tcp, format_http_host_header,
-    is_loopback_host, normalize_api_auth_host, optional_single_header, parse_header_lines,
+    connect_and_verify_loopback_socket, format_http_host_header, is_loopback_host,
+    normalize_api_auth_host, optional_single_header, parse_header_lines,
     read_http_response_head_from_reader, validate_non_followed_redirect_status, ApiEndpoint,
     ChunkedBodyReader, HttpBodyFraming, VerifiedLoopbackHttpClient,
 };
@@ -505,11 +506,11 @@ struct CancellableTcpIo<'a> {
 }
 
 impl<'a> CancellableTcpIo<'a> {
-    fn new_fixed_deadline(tcp: TcpStream, stop: &'a AtomicBool, timeout: Duration) -> Self {
+    fn new_fixed_deadline_at(tcp: TcpStream, stop: &'a AtomicBool, deadline: Instant) -> Self {
         Self {
             tcp,
             stop,
-            mode: TimeoutMode::FixedDeadline(Instant::now() + timeout),
+            mode: TimeoutMode::FixedDeadline(deadline),
         }
     }
 
@@ -522,6 +523,10 @@ impl<'a> CancellableTcpIo<'a> {
                 last_progress: Instant::now(),
             },
         }
+    }
+
+    fn switch_to_fixed_deadline_at(&mut self, deadline: Instant) {
+        self.mode = TimeoutMode::FixedDeadline(deadline);
     }
 
     fn switch_to_renewable_idle(&mut self, idle: Duration) {
@@ -669,6 +674,10 @@ struct IdleRenewingTlsStream<'a>(
 );
 
 impl<'a> IdleRenewingTlsStream<'a> {
+    fn switch_to_fixed_deadline_at(&mut self, deadline: Instant) {
+        self.0.sock.switch_to_fixed_deadline_at(deadline);
+    }
+
     fn switch_to_renewable_idle(&mut self, idle: Duration) {
         self.0.sock.switch_to_renewable_idle(idle);
     }
@@ -1574,6 +1583,47 @@ fn build_upstream_https_request_bytes(
     Ok(req_bytes)
 }
 
+fn complete_tls_handshake_cancellable(
+    tls_conn: &mut rustls::ClientConnection,
+    io: &mut CancellableTcpIo<'_>,
+) -> std::io::Result<()> {
+    while tls_conn.is_handshaking() {
+        match tls_conn.complete_io(io) {
+            Ok((0, 0)) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "peer closed connection before completing TLS handshake",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_tls_streaming(
+    tls_stream: &mut IdleRenewingTlsStream<'_>,
+    data: &[u8],
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    if data.is_empty() {
+        return tls_stream.flush();
+    }
+    for chunk in data.chunks(16 * 1024) {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "HTTPS request upload cancelled during shutdown",
+            ));
+        }
+        tls_stream.write_all(chunk)?;
+        tls_stream.flush()?;
+    }
+    Ok(())
+}
+
 fn send_verified_https_bridge_request_streaming<F>(
     method: &str,
     target: &str,
@@ -1592,29 +1642,38 @@ where
         .context("failed to build verified TLS configuration for HTTPS window bridge")?;
     let server_name = rustls_pki_types::ServerName::try_from(state.upstream.host.clone())
         .map_err(|err| anyhow::anyhow!("invalid HTTPS upstream server name: {err}"))?;
-    let tls_conn = rustls::ClientConnection::new(tls_config, server_name)
+    let mut tls_conn = rustls::ClientConnection::new(tls_config, server_name)
         .context("failed to create rustls ClientConnection for HTTPS window bridge")?;
     let req_bytes = build_upstream_https_request_bytes(method, target, extra_headers, body, state)?;
 
+    // Phase 1: DNS resolution + non-blocking TCP connect + verified TLS handshake
+    // share the single `https_connect` deadline while polling `state.stop` every <= 100ms.
+    let connect_deadline = Instant::now() + state.timeouts.https_connect;
     let upstream_tcp = connect_upstream_tcp_for_tls_cancellable(
         &state.upstream.host,
         state.upstream.port,
-        state.timeouts.https_connect,
+        connect_deadline,
         &state.stop,
     )?;
     let _ = upstream_tcp.set_nodelay(true);
 
-    // Phase 1: Fixed header deadline covers TLS handshake, request write, and
-    // HTTP response header reception while polling `state.stop` every <=100ms.
-    let cancellable_io =
-        CancellableTcpIo::new_fixed_deadline(upstream_tcp, &state.stop, state.timeouts.https_header);
+    let mut cancellable_io =
+        CancellableTcpIo::new_fixed_deadline_at(upstream_tcp, &state.stop, connect_deadline);
+    complete_tls_handshake_cancellable(&mut tls_conn, &mut cancellable_io)
+        .context("failed to complete verified TLS handshake for HTTPS window bridge")?;
+
+    // Phase 2: Request upload (headers + body write + TLS flush) uses renewable
+    // `https_idle` timeout reset whenever >= 1 byte makes write progress, so large
+    // active uploads (up to 128 MiB) never hit the 30s response-header timeout.
+    cancellable_io.switch_to_renewable_idle(state.timeouts.https_idle);
     let mut tls_stream =
         IdleRenewingTlsStream(rustls::StreamOwned::new(tls_conn, cancellable_io));
-    tls_stream
-        .write_all(&req_bytes)
-        .and_then(|()| tls_stream.flush())
+    write_all_tls_streaming(&mut tls_stream, &req_bytes, &state.stop)
         .context("failed to write verified HTTPS window bridge request")?;
 
+    // Phase 3: Response header wait starts its fixed `https_header` deadline strictly
+    // AFTER the full request has been written and flushed (-> 504 on timeout).
+    tls_stream.switch_to_fixed_deadline_at(Instant::now() + state.timeouts.https_header);
     let mut tls_reader = BufReader::new(tls_stream);
     let head = read_http_response_head_from_reader(&mut tls_reader, method)
         .context("failed reading HTTPS window bridge response headers")?;
@@ -1629,8 +1688,8 @@ where
         }
     }
 
-    // Phase 2: Switch to renewable idle-between-chunks timeout for response body
-    // streaming so long active downloads succeed while stalled transfers abort promptly.
+    // Phase 4: Response body streaming switches to renewable idle-between-chunks
+    // timeout (renewed strictly on decrypted response bytes > 0).
     tls_reader
         .get_mut()
         .switch_to_renewable_idle(state.timeouts.https_idle);
@@ -1789,6 +1848,66 @@ fn relay_plain_tcp_one_way(
     let _ = writer.shutdown(Shutdown::Write);
 }
 
+enum WsUpgradeHeaderReadError {
+    Stopped,
+    TimedOut,
+    HeadersTooLarge,
+    ClosedOrFailed,
+}
+
+/// Read upstream HTTP/1.1 WebSocket upgrade response headers in stop-polling
+/// slices while preserving partial bytes accumulated in `line` across
+/// `WouldBlock` / `TimedOut` / `Interrupted` errors.
+fn read_ws_upgrade_response_headers_cancellable<R: BufRead>(
+    reader: &mut R,
+    header_deadline: Instant,
+    stop: &AtomicBool,
+) -> std::result::Result<Vec<u8>, WsUpgradeHeaderReadError> {
+    let mut resp_header_buf = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(WsUpgradeHeaderReadError::Stopped);
+        }
+        if Instant::now() >= header_deadline {
+            return Err(WsUpgradeHeaderReadError::TimedOut);
+        }
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return Err(WsUpgradeHeaderReadError::ClosedOrFailed),
+            Ok(_) => {
+                if resp_header_buf.len().saturating_add(line.len())
+                    > MAX_BRIDGE_REQUEST_HEADER_BYTES
+                {
+                    return Err(WsUpgradeHeaderReadError::HeadersTooLarge);
+                }
+                if !line.ends_with(b"\n") {
+                    // EOF arrived mid-line before header terminator.
+                    return Err(WsUpgradeHeaderReadError::ClosedOrFailed);
+                }
+                resp_header_buf.extend_from_slice(&line);
+                line.clear();
+                if resp_header_buf.ends_with(b"\r\n\r\n") || resp_header_buf.ends_with(b"\n\n") {
+                    return Ok(resp_header_buf);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                if resp_header_buf.len().saturating_add(line.len())
+                    > MAX_BRIDGE_REQUEST_HEADER_BYTES
+                {
+                    return Err(WsUpgradeHeaderReadError::HeadersTooLarge);
+                }
+                continue;
+            }
+            Err(_) => return Err(WsUpgradeHeaderReadError::ClosedOrFailed),
+        }
+    }
+}
+
 fn handle_loopback_http_websocket_upgrade(
     mut client_stream: TcpStream,
     client_leftover: Vec<u8>,
@@ -1839,15 +1958,17 @@ fn handle_loopback_http_websocket_upgrade(
         return;
     }
 
-    // 2. Read upstream WebSocket upgrade response headers with stop-polling slices.
+    // 2. Read upstream WebSocket upgrade response headers with stop-polling slices
+    //    without discarding partial line bytes on timeout retries.
     let header_deadline = Instant::now() + Duration::from_secs(10);
-    let mut resp_header_buf = Vec::new();
-    let mut line = Vec::new();
-    loop {
-        if state.stop.load(Ordering::Acquire) {
-            return;
-        }
-        if Instant::now() >= header_deadline {
+    let resp_header_buf = match read_ws_upgrade_response_headers_cancellable(
+        &mut upstream_reader,
+        header_deadline,
+        &state.stop,
+    ) {
+        Ok(buf) => buf,
+        Err(WsUpgradeHeaderReadError::Stopped) => return,
+        Err(WsUpgradeHeaderReadError::TimedOut) => {
             write_simple_json_response(
                 &mut client_stream,
                 "504 Gateway Timeout",
@@ -1856,47 +1977,25 @@ fn handle_loopback_http_websocket_upgrade(
             );
             return;
         }
-        line.clear();
-        match upstream_reader.read_until(b'\n', &mut line) {
-            Ok(0) => {
-                write_simple_json_response(
-                    &mut client_stream,
-                    "502 Bad Gateway",
-                    "window_bridge_ws_upgrade_read_failed",
-                    "Upstream closed connection during WebSocket upgrade",
-                );
-                return;
-            }
-            Ok(_) => {
-                resp_header_buf.extend_from_slice(&line);
-                if resp_header_buf.len() > MAX_BRIDGE_REQUEST_HEADER_BYTES {
-                    write_simple_json_response(
-                        &mut client_stream,
-                        "502 Bad Gateway",
-                        "window_bridge_ws_upgrade_headers_too_large",
-                        "Upstream WebSocket upgrade headers exceeded limit",
-                    );
-                    return;
-                }
-                if resp_header_buf.ends_with(b"\r\n\r\n") || resp_header_buf.ends_with(b"\n\n") {
-                    break;
-                }
-            }
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => {
-                write_simple_json_response(
-                    &mut client_stream,
-                    "502 Bad Gateway",
-                    "window_bridge_ws_upgrade_read_failed",
-                    "Upstream closed connection during WebSocket upgrade",
-                );
-                return;
-            }
+        Err(WsUpgradeHeaderReadError::HeadersTooLarge) => {
+            write_simple_json_response(
+                &mut client_stream,
+                "502 Bad Gateway",
+                "window_bridge_ws_upgrade_headers_too_large",
+                "Upstream WebSocket upgrade headers exceeded limit",
+            );
+            return;
         }
-    }
+        Err(WsUpgradeHeaderReadError::ClosedOrFailed) => {
+            write_simple_json_response(
+                &mut client_stream,
+                "502 Bad Gateway",
+                "window_bridge_ws_upgrade_read_failed",
+                "Upstream closed connection during WebSocket upgrade",
+            );
+            return;
+        }
+    };
 
     let status_code =
         match validate_ws_upgrade_response_headers(&resp_header_buf, &state.expected_instance_id) {
@@ -1989,30 +2088,405 @@ fn build_verified_tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+#[cfg(test)]
+type TestDnsResolverFn =
+    Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_DNS_RESOLVER: std::sync::RwLock<Option<TestDnsResolverFn>> =
+    std::sync::RwLock::new(None);
+
+#[cfg(test)]
+static TEST_TCP_CONNECT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+fn resolve_upstream_addrs_cancellable(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<Vec<SocketAddr>> {
+    if stop.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "HTTPS DNS resolution cancelled during shutdown",
+        )
+        .into());
+    }
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out before resolving HTTPS upstream '{host}:{port}'"),
+        )
+        .into());
+    }
+    let normalized = normalize_api_auth_host(host);
+    if normalized.is_empty() {
+        bail!("HTTPS upstream host must not be empty");
+    }
+    if port == 0 {
+        bail!("HTTPS upstream port must be nonzero");
+    }
+
+    // Fast path: IP literals bypass DNS completely with zero helper thread.
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let is_loopback = is_loopback_host(&normalized);
+    let resolve_host = normalized.clone();
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<SocketAddr>>>(1);
+    thread::Builder::new()
+        .name("fullmag-bridge-dns".to_string())
+        .spawn(move || {
+            #[cfg(test)]
+            let custom = TEST_DNS_RESOLVER
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            #[cfg(test)]
+            let result = if let Some(resolver) = custom {
+                resolver(&resolve_host, port)
+            } else {
+                (resolve_host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect())
+            };
+            #[cfg(not(test))]
+            let result = (resolve_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect());
+            let _ = tx.send(result);
+        })
+        .context("failed to spawn DNS resolver thread for HTTPS upstream")?;
+
+    let mut addrs = loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "HTTPS DNS resolution cancelled during shutdown",
+            )
+            .into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out resolving HTTPS upstream '{host}:{port}'"),
+            )
+            .into());
+        }
+        let slice = remaining.min(BRIDGE_STOP_POLL_SLICE);
+        match rx.recv_timeout(slice) {
+            Ok(Ok(resolved)) => break resolved,
+            Ok(Err(err)) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("failed to resolve HTTPS upstream '{normalized}:{port}'")));
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                bail!("DNS resolver thread exited unexpectedly for HTTPS upstream '{normalized}:{port}'");
+            }
+        }
+    };
+
+    if is_loopback {
+        addrs.retain(|addr| addr.ip().is_loopback());
+        if normalized == "localhost" {
+            for fallback in [
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+            ] {
+                if !addrs.contains(&fallback) {
+                    addrs.push(fallback);
+                }
+            }
+        }
+        addrs.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
+    }
+    let mut deduped = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !deduped.contains(&addr) {
+            deduped.push(addr);
+        }
+    }
+    if deduped.is_empty() {
+        bail!("no address resolved for HTTPS upstream '{host}:{port}'");
+    }
+    Ok(deduped)
+}
+
+#[cfg(unix)]
+struct OwnedFdGuard(Option<std::os::unix::io::RawFd>);
+
+#[cfg(unix)]
+impl OwnedFdGuard {
+    fn take(&mut self) -> std::os::unix::io::RawFd {
+        self.0.take().expect("OwnedFdGuard fd already taken")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedFdGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.0.take() {
+            // SAFETY: `fd` is an owned socket FD not yet transferred to `TcpStream`.
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_tcp_addr_cancellable(
+    addr: SocketAddr,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> std::io::Result<TcpStream> {
+    use std::os::unix::io::FromRawFd;
+
+    if stop.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "HTTPS TCP connect cancelled during shutdown",
+        ));
+    }
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out connecting to {addr}"),
+        ));
+    }
+
+    let domain = match addr {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    // SAFETY: Standard POSIX `socket(2)` with validated domain and SOCK_STREAM.
+    let raw_fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut guard = OwnedFdGuard(Some(raw_fd));
+
+    // SAFETY: `raw_fd` is an open socket FD owned by `guard`.
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: Setting FD_CLOEXEC on owned `raw_fd`.
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: Reading status flags on owned `raw_fd`.
+    let fl_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if fl_flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: Switching owned `raw_fd` to non-blocking mode for cancellable connect.
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let connect_rc = match addr {
+        SocketAddr::V4(v4) => {
+            // SAFETY: `sockaddr_in` is a POD C struct valid when zero-initialized.
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from(*v4.ip()).to_be(),
+            };
+            // SAFETY: `sin` is initialized and matches `size_of::<sockaddr_in>()`.
+            unsafe {
+                libc::connect(
+                    raw_fd,
+                    (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            // SAFETY: `sockaddr_in6` is a POD C struct valid when zero-initialized.
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo().to_be();
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: v6.ip().octets(),
+            };
+            sin6.sin6_scope_id = v6.scope_id();
+            // SAFETY: `sin6` is initialized and matches `size_of::<sockaddr_in6>()`.
+            unsafe {
+                libc::connect(
+                    raw_fd,
+                    (&sin6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+
+    if connect_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINPROGRESS) || err.kind() == ErrorKind::WouldBlock {
+            #[cfg(test)]
+            TEST_TCP_CONNECT_IN_PROGRESS.store(true, Ordering::Release);
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "HTTPS TCP connect cancelled during shutdown",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("timed out connecting to {addr}"),
+                    ));
+                }
+                let slice_ms = remaining
+                    .min(BRIDGE_STOP_POLL_SLICE)
+                    .as_millis()
+                    .clamp(10, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a valid single-element `pollfd` for live `raw_fd`.
+                let poll_rc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+                if poll_rc == 0 {
+                    continue;
+                }
+                if poll_rc < 0 {
+                    let poll_err = std::io::Error::last_os_error();
+                    if poll_err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(poll_err);
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `so_err` and `so_len` are valid stack outputs for `getsockopt(SO_ERROR)`.
+                let gso_rc = unsafe {
+                    libc::getsockopt(
+                        raw_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut so_len,
+                    )
+                };
+                if gso_rc < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if so_err != 0 {
+                    return Err(std::io::Error::from_raw_os_error(so_err));
+                }
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid socket descriptor during TCP connect",
+                    ));
+                }
+                if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0
+                    && pfd.revents & libc::POLLOUT == 0
+                {
+                    return Err(std::io::Error::new(
+                        ErrorKind::ConnectionRefused,
+                        format!("TCP connect failed for {addr}"),
+                    ));
+                }
+                break;
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    // Restore blocking mode so downstream `CancellableTcpIo` timeout slices govern I/O.
+    // SAFETY: Clearing O_NONBLOCK on owned `raw_fd`.
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, fl_flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let connected_fd = guard.take();
+    // SAFETY: `connected_fd` is an open, connected, blocking TCP socket FD exclusively owned here.
+    Ok(unsafe { TcpStream::from_raw_fd(connected_fd) })
+}
+
+#[cfg(not(unix))]
+fn connect_tcp_addr_cancellable(
+    addr: SocketAddr,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> std::io::Result<TcpStream> {
+    if stop.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "HTTPS TCP connect cancelled during shutdown",
+        ));
+    }
+    let initial_remaining = deadline.saturating_duration_since(Instant::now());
+    if initial_remaining.is_zero() {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out connecting to {addr}"),
+        ));
+    }
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<TcpStream>>(1);
+    thread::Builder::new()
+        .name("fullmag-bridge-connect".to_string())
+        .spawn(move || {
+            let _ = tx.send(TcpStream::connect_timeout(&addr, initial_remaining));
+        })?;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "HTTPS TCP connect cancelled during shutdown",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to {addr}"),
+            ));
+        }
+        let slice = remaining.min(BRIDGE_STOP_POLL_SLICE);
+        match rx.recv_timeout(slice) {
+            Ok(res) => return res,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::Other,
+                    format!("TCP connect helper exited unexpectedly for {addr}"),
+                ));
+            }
+        }
+    }
+}
+
 fn connect_upstream_tcp_for_tls_cancellable(
     host: &str,
     port: u16,
-    timeout: Duration,
+    connect_deadline: Instant,
     stop: &AtomicBool,
 ) -> Result<TcpStream> {
-    if stop.load(Ordering::Acquire) {
-        bail!("HTTPS upstream connect cancelled during shutdown");
-    }
-    if is_loopback_host(host) {
-        return connect_loopback_tcp(host, port, timeout);
-    }
-    let normalized = normalize_api_auth_host(host);
-    let addrs: Vec<SocketAddr> = (normalized.as_str(), port)
-        .to_socket_addrs()
-        .with_context(|| format!("failed to resolve HTTPS upstream '{normalized}:{port}'"))?
-        .collect();
-    let deadline = Instant::now() + timeout;
-    let mut last_err = None;
-    for addr in addrs {
+    let addrs = resolve_upstream_addrs_cancellable(host, port, connect_deadline, stop)?;
+    let total = addrs.len();
+    let mut last_err: Option<std::io::Error> = None;
+    for (idx, addr) in addrs.into_iter().enumerate() {
         if stop.load(Ordering::Acquire) {
-            bail!("HTTPS upstream connect cancelled during shutdown");
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "HTTPS upstream connect cancelled during shutdown",
+            )
+            .into());
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
                 ErrorKind::TimedOut,
@@ -2020,8 +2494,18 @@ fn connect_upstream_tcp_for_tls_cancellable(
             )
             .into());
         }
-        match TcpStream::connect_timeout(&addr, remaining) {
+        let attempts_left = (total - idx) as u32;
+        let attempt_deadline = if attempts_left > 1 {
+            let slice = (remaining / attempts_left)
+                .max(Duration::from_millis(250))
+                .min(remaining);
+            Instant::now() + slice
+        } else {
+            connect_deadline
+        };
+        match connect_tcp_addr_cancellable(addr, attempt_deadline, stop) {
             Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == ErrorKind::ConnectionAborted => return Err(err.into()),
             Err(err) => last_err = Some(err),
         }
     }
@@ -2084,10 +2568,11 @@ fn handle_https_websocket_upgrade(
             return;
         }
     };
+    let connect_deadline = Instant::now() + state.timeouts.https_connect;
     let upstream_tcp = match connect_upstream_tcp_for_tls_cancellable(
         &state.upstream.host,
         state.upstream.port,
-        state.timeouts.https_connect,
+        connect_deadline,
         &state.stop,
     ) {
         Ok(stream) => stream,
@@ -2110,12 +2595,30 @@ fn handle_https_websocket_upgrade(
     };
     let _ = upstream_tcp.set_nodelay(true);
 
-    // 1. Perform verified TLS handshake & transmit Bearer-authenticated WS upgrade
-    //    under fixed `https_header` timeout with stop-flag cancellation.
-    let upgrade_req = build_upstream_ws_upgrade_request(request, state);
+    // Phase 1: Verified TLS handshake shares `https_connect` deadline with DNS & TCP connect.
     let mut cancellable_io =
-        CancellableTcpIo::new_fixed_deadline(upstream_tcp, &state.stop, state.timeouts.https_header);
-    let (resp_header_bytes, upstream_leftover) = {
+        CancellableTcpIo::new_fixed_deadline_at(upstream_tcp, &state.stop, connect_deadline);
+    if let Err(error) = complete_tls_handshake_cancellable(&mut tls_conn, &mut cancellable_io) {
+        if !state.stop.load(Ordering::Acquire) {
+            let status = if error.kind() == ErrorKind::TimedOut {
+                "504 Gateway Timeout"
+            } else {
+                "502 Bad Gateway"
+            };
+            write_simple_json_response(
+                &mut client_stream,
+                status,
+                "window_bridge_tls_ws_handshake_failed",
+                &format!("TLS WebSocket upgrade handshake failed: {error}"),
+            );
+        }
+        return;
+    }
+
+    // Phase 2: Transmit Bearer-authenticated WS upgrade request under renewable `https_idle`.
+    let upgrade_req = build_upstream_ws_upgrade_request(request, state);
+    cancellable_io.switch_to_renewable_idle(state.timeouts.https_idle);
+    {
         let mut tls_stream = rustls::Stream::new(&mut tls_conn, &mut cancellable_io);
         if let Err(error) = tls_stream
             .write_all(upgrade_req.as_bytes())
@@ -2130,14 +2633,19 @@ fn handle_https_websocket_upgrade(
                 write_simple_json_response(
                     &mut client_stream,
                     status,
-                    "window_bridge_tls_ws_handshake_failed",
-                    &format!("TLS WebSocket upgrade handshake or write failed: {error}"),
+                    "window_bridge_tls_ws_write_failed",
+                    &format!("TLS WebSocket upgrade request write failed: {error}"),
                 );
             }
             return;
         }
+    }
 
-        // 2. Read upstream HTTP upgrade response headers over verified TLS.
+    // Phase 3: Read upstream HTTP upgrade response headers over verified TLS under
+    // fixed `https_header` deadline started strictly AFTER request write/flush.
+    cancellable_io.switch_to_fixed_deadline_at(Instant::now() + state.timeouts.https_header);
+    let (resp_header_bytes, upstream_leftover) = {
+        let mut tls_stream = rustls::Stream::new(&mut tls_conn, &mut cancellable_io);
         let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         let header_end = loop {
@@ -4599,6 +5107,703 @@ mod tests {
 
         drop(script_bridge);
         drop(main_bridge);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn https_bridge_cancels_blocked_dns_and_tcp_connect_on_drop_and_enforces_connect_timeout() {
+        let _lock = TEST_TLS_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let uuid = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+        let secret = "p1-6-dns-tcp-cancel-secret";
+
+        struct ResetTestDnsResolver;
+        impl Drop for ResetTestDnsResolver {
+            fn drop(&mut self) {
+                *TEST_DNS_RESOLVER
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        }
+        let _dns_reset = ResetTestDnsResolver;
+
+        let dns_entered = Arc::new(AtomicBool::new(false));
+        let dns_release = Arc::new(AtomicBool::new(false));
+        {
+            let entered = Arc::clone(&dns_entered);
+            let release = Arc::clone(&dns_release);
+            *TEST_DNS_RESOLVER.write().unwrap() = Some(Arc::new(move |_host, _port| {
+                entered.store(true, Ordering::Release);
+                let limit = Instant::now() + Duration::from_secs(20);
+                while !release.load(Ordering::Acquire) && Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "synthetic blocked DNS released",
+                ))
+            }));
+        }
+
+        // 1A. Blocked DNS obeys the shared `https_connect` timeout and returns 504 promptly.
+        let dns_timeout_bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "blocked-dns.example".to_string(),
+                port: 443,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            WindowBridgeTimeouts {
+                https_connect: Duration::from_millis(350),
+                https_header: Duration::from_secs(5),
+                https_idle: Duration::from_secs(5),
+            },
+        )
+        .expect("start DNS timeout bridge");
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let t_dns = Instant::now();
+        let dns_resp = http
+            .get(format!("{}/v2/sessions", dns_timeout_bridge.base_url()))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                dns_timeout_bridge
+                    .session_bootstrap()
+                    .to_bearer_header_value(),
+            )
+            .send()
+            .expect("blocked DNS should return 504");
+        assert_eq!(dns_resp.status().as_u16(), 504);
+        assert!(
+            t_dns.elapsed() < Duration::from_secs(2),
+            "blocked DNS 504 took too long: {:?}",
+            t_dns.elapsed()
+        );
+        drop(dns_timeout_bridge);
+
+        // 1B. Bridge Drop cancels a worker blocked in DNS resolution in < 1s (with 15s connect timeout).
+        dns_entered.store(false, Ordering::Release);
+        let dns_drop_bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "blocked-dns.example".to_string(),
+                port: 443,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            WindowBridgeTimeouts {
+                https_connect: Duration::from_secs(15),
+                https_header: Duration::from_secs(15),
+                https_idle: Duration::from_secs(15),
+            },
+        )
+        .expect("start DNS drop-cancel bridge");
+        let dns_drop_url = format!("{}/v2/sessions", dns_drop_bridge.base_url());
+        let dns_drop_bearer = dns_drop_bridge.session_bootstrap().to_bearer_header_value();
+        let dns_client = thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let _ = client
+                .get(dns_drop_url)
+                .header(reqwest::header::AUTHORIZATION, dns_drop_bearer)
+                .send();
+        });
+        let wait_dns = Instant::now() + Duration::from_secs(3);
+        while !dns_entered.load(Ordering::Acquire) && Instant::now() < wait_dns {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            dns_entered.load(Ordering::Acquire),
+            "worker should have entered blocked DNS lookup before drop"
+        );
+        let drop_dns_start = Instant::now();
+        drop(dns_drop_bridge);
+        assert!(
+            drop_dns_start.elapsed() < Duration::from_secs(1),
+            "dropping bridge during blocked DNS must finish in < 1s, took {:?}",
+            drop_dns_start.elapsed()
+        );
+        dns_client.join().unwrap();
+        dns_release.store(true, Ordering::Release);
+        *TEST_DNS_RESOLVER.write().unwrap() = None;
+
+        // 1C & 1D (Unix): Real kernel non-blocking TCP connect stalled in EINPROGRESS/poll()
+        // via a non-accepting listen(fd, 1) loopback socket with a full backlog.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+
+            let srv_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(srv_fd >= 0);
+            let _srv_guard = OwnedFdGuard(Some(srv_fd));
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = 0;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+            };
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        srv_fd,
+                        (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockname(
+                        srv_fd,
+                        (&mut bound as *mut libc::sockaddr_in).cast::<libc::sockaddr>(),
+                        &mut bound_len,
+                    )
+                },
+                0
+            );
+            let blackhole_port = u16::from_be(bound.sin_port);
+            assert_ne!(blackhole_port, 0);
+            assert_eq!(unsafe { libc::listen(srv_fd, 1) }, 0);
+
+            // Fill the listen(1) accept queue so subsequent connects stall in SYN_SENT/EINPROGRESS.
+            let mut backlog_holders: Vec<TcpStream> = Vec::new();
+            let mut queue_full = false;
+            for _ in 0..16 {
+                let probe_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+                assert!(probe_fd >= 0);
+                let mut probe_guard = OwnedFdGuard(Some(probe_fd));
+                let fl = unsafe { libc::fcntl(probe_fd, libc::F_GETFL) };
+                assert!(fl >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(probe_fd, libc::F_SETFL, fl | libc::O_NONBLOCK) },
+                    0
+                );
+                let mut target: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                target.sin_family = libc::AF_INET as libc::sa_family_t;
+                target.sin_port = blackhole_port.to_be();
+                target.sin_addr = libc::in_addr {
+                    s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+                };
+                let rc = unsafe {
+                    libc::connect(
+                        probe_fd,
+                        (&target as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                };
+                if rc < 0 {
+                    let mut pfd = libc::pollfd {
+                        fd: probe_fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if ready == 0 {
+                        // Confirmed: listen backlog is full and new connects block in EINPROGRESS!
+                        queue_full = true;
+                        break;
+                    }
+                }
+                backlog_holders.push(unsafe { TcpStream::from_raw_fd(probe_guard.take()) });
+            }
+            assert!(
+                queue_full,
+                "expected listen(1) loopback socket backlog to block further TCP connects"
+            );
+
+            // 1C. Blocked TCP connect obeys `https_connect` timeout -> 504 Gateway Timeout promptly.
+            TEST_TCP_CONNECT_IN_PROGRESS.store(false, Ordering::Release);
+            let tcp_timeout_bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+                ApiEndpoint {
+                    scheme: "https".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: blackhole_port,
+                },
+                uuid.to_string(),
+                secret.to_string(),
+                WindowBridgeTimeouts {
+                    https_connect: Duration::from_millis(350),
+                    https_header: Duration::from_secs(5),
+                    https_idle: Duration::from_secs(5),
+                },
+            )
+            .expect("start TCP connect timeout bridge");
+            let t_tcp = Instant::now();
+            let tcp_resp = http
+                .get(format!("{}/v2/sessions", tcp_timeout_bridge.base_url()))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    tcp_timeout_bridge
+                        .session_bootstrap()
+                        .to_bearer_header_value(),
+                )
+                .send()
+                .expect("blocked TCP connect should return 504");
+            assert_eq!(tcp_resp.status().as_u16(), 504);
+            assert!(
+                TEST_TCP_CONNECT_IN_PROGRESS.load(Ordering::Acquire),
+                "TCP connect should have entered real kernel EINPROGRESS/poll loop"
+            );
+            assert!(
+                t_tcp.elapsed() < Duration::from_secs(2),
+                "blocked TCP connect 504 took too long: {:?}",
+                t_tcp.elapsed()
+            );
+            drop(tcp_timeout_bridge);
+
+            // 1D. Bridge Drop cancels a worker blocked in TCP connect in < 1s (with 15s connect timeout).
+            TEST_TCP_CONNECT_IN_PROGRESS.store(false, Ordering::Release);
+            let tcp_drop_bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+                ApiEndpoint {
+                    scheme: "https".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: blackhole_port,
+                },
+                uuid.to_string(),
+                secret.to_string(),
+                WindowBridgeTimeouts {
+                    https_connect: Duration::from_secs(15),
+                    https_header: Duration::from_secs(15),
+                    https_idle: Duration::from_secs(15),
+                },
+            )
+            .expect("start TCP drop-cancel bridge");
+            let tcp_drop_url = format!("{}/v2/sessions", tcp_drop_bridge.base_url());
+            let tcp_drop_bearer = tcp_drop_bridge.session_bootstrap().to_bearer_header_value();
+            let tcp_client = thread::spawn(move || {
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let _ = client
+                    .get(tcp_drop_url)
+                    .header(reqwest::header::AUTHORIZATION, tcp_drop_bearer)
+                    .send();
+            });
+            let wait_tcp = Instant::now() + Duration::from_secs(3);
+            while !TEST_TCP_CONNECT_IN_PROGRESS.load(Ordering::Acquire) && Instant::now() < wait_tcp
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                TEST_TCP_CONNECT_IN_PROGRESS.load(Ordering::Acquire),
+                "worker should have entered blocked TCP connect before drop"
+            );
+            let drop_tcp_start = Instant::now();
+            drop(tcp_drop_bridge);
+            assert!(
+                drop_tcp_start.elapsed() < Duration::from_secs(1),
+                "dropping bridge during blocked TCP connect must finish in < 1s, took {:?}",
+                drop_tcp_start.elapsed()
+            );
+            tcp_client.join().unwrap();
+            drop(backlog_holders);
+        }
+    }
+
+    #[test]
+    fn https_bridge_allows_steady_upload_exceeding_header_timeout_while_enforcing_post_upload_header_timeout() {
+        let _lock = TEST_TLS_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let uuid = "dededede-dede-4ede-8ede-dededededede";
+        let secret = "p1-6-steady-upload-secret";
+
+        let tls_material = generate_test_tls_material();
+        let _cert_reset = ResetTestCert;
+        *TEST_HTTPS_ROOT_CERT_PEM.write().unwrap() = Some(tls_material.ca_cert_pem);
+
+        let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind steady upload TLS server");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rcvbuf: libc::c_int = 4096;
+            unsafe {
+                let _ = libc::setsockopt(
+                    tls_listener.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&rcvbuf as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        tls_listener.set_nonblocking(true).unwrap();
+
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let srv_stop_bg = Arc::clone(&srv_stop);
+        let server_tls_config = Arc::clone(&tls_material.server_tls_config);
+        let measured_upload_ms = Arc::new(AtomicUsize::new(0));
+        let measured_upload_ms_srv = Arc::clone(&measured_upload_ms);
+
+        let server = thread::spawn(move || {
+            while !srv_stop_bg.load(Ordering::Acquire) {
+                match tls_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let cfg = Arc::clone(&server_tls_config);
+                        let stop_conn = Arc::clone(&srv_stop_bg);
+                        let upload_ms = Arc::clone(&measured_upload_ms_srv);
+                        thread::spawn(move || {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::io::AsRawFd;
+                                let rcvbuf: libc::c_int = 4096;
+                                unsafe {
+                                    let _ = libc::setsockopt(
+                                        stream.as_raw_fd(),
+                                        libc::SOL_SOCKET,
+                                        libc::SO_RCVBUF,
+                                        (&rcvbuf as *const libc::c_int).cast::<libc::c_void>(),
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    );
+                                }
+                            }
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                            let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                                return;
+                            };
+                            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 16 * 1024];
+                            let header_end = loop {
+                                match tls.read(&mut buf) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&buf[..n]);
+                                        if let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break pos + 4;
+                                        }
+                                    }
+                                }
+                            };
+                            let req_head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                            let first = req_head.lines().next().unwrap_or_default();
+                            let content_len = req_head
+                                .lines()
+                                .skip(1)
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+
+                            let upload_start = Instant::now();
+                            let mut hasher = Sha256::new();
+                            let initial_body = &raw[header_end..];
+                            let mut received = initial_body.len().min(content_len);
+                            hasher.update(&initial_body[..received]);
+
+                            // Pace reading the first ~85% of a large upload so TCP flow control
+                            // forces the bridge's Phase 2 upload to span > https_header (250ms)
+                            // while making steady progress well within https_idle (800ms), then
+                            // drain the tail immediately so Phase 3 header wait receives 200 OK.
+                            let pace_threshold = (content_len * 85) / 100;
+                            let mut paced_since_sleep = 0usize;
+                            while received < content_len {
+                                let want = (content_len - received).min(buf.len());
+                                match tls.read(&mut buf[..want]) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        hasher.update(&buf[..n]);
+                                        received += n;
+                                        if first.starts_with("POST /v2/steady-upload ")
+                                            && received < pace_threshold
+                                        {
+                                            paced_since_sleep += n;
+                                            if paced_since_sleep >= 64 * 1024 {
+                                                paced_since_sleep = 0;
+                                                thread::sleep(Duration::from_millis(12));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let elapsed_ms = upload_start.elapsed().as_millis() as usize;
+
+                            if first.starts_with("POST /v2/steady-upload ") {
+                                upload_ms.store(elapsed_ms, Ordering::Release);
+                                let digest_hex: String = hasher
+                                    .finalize()
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                let body = serde_json::json!({
+                                    "bytes": received,
+                                    "sha256": digest_hex,
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = tls.write_all(resp.as_bytes());
+                                let _ = tls.flush();
+                            } else if first.starts_with("POST /v2/upload-then-stall-headers ") {
+                                // Upload succeeded; now stall before response headers -> Phase 3 must 504!
+                                let wait_until = Instant::now() + Duration::from_secs(4);
+                                while !stop_conn.load(Ordering::Acquire)
+                                    && Instant::now() < wait_until
+                                {
+                                    thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: tls_port,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            WindowBridgeTimeouts {
+                https_connect: Duration::from_secs(2),
+                https_header: Duration::from_millis(250),
+                https_idle: Duration::from_millis(800),
+            },
+        )
+        .expect("start steady upload bridge");
+        let api_bearer = bridge.session_bootstrap().to_bearer_header_value();
+
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        // 1. Steady 4 MiB upload whose write phase exceeds `https_header` (250ms) MUST succeed!
+        let payload_len = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let expected_sha: String = Sha256::digest(&payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let upload_resp = http
+            .post(format!("{}/v2/steady-upload", bridge.base_url()))
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(payload)
+            .send()
+            .expect("steady upload exceeding https_header timeout must succeed");
+        assert_eq!(upload_resp.status().as_u16(), 200);
+        let doc: serde_json::Value = upload_resp.json().expect("JSON upload receipt");
+        assert_eq!(doc["bytes"].as_u64(), Some(payload_len as u64));
+        assert_eq!(doc["sha256"].as_str(), Some(expected_sha.as_str()));
+        let actual_upload_ms = measured_upload_ms.load(Ordering::Acquire);
+        assert!(
+            actual_upload_ms > 300,
+            "expected steady upload write phase to exceed 250ms https_header timeout (got {actual_upload_ms}ms)"
+        );
+
+        // 2. Post-upload stall before response headers MUST still trigger Phase 3 `504 Gateway Timeout`!
+        let t_stall = Instant::now();
+        let stall_resp = http
+            .post(format!(
+                "{}/v2/upload-then-stall-headers",
+                bridge.base_url()
+            ))
+            .header(reqwest::header::AUTHORIZATION, &api_bearer)
+            .body(vec![0x5Au8; 16 * 1024])
+            .send()
+            .expect("post-upload stalled headers should return 504");
+        assert_eq!(stall_resp.status().as_u16(), 504);
+        assert!(
+            t_stall.elapsed() < Duration::from_secs(2),
+            "post-upload 504 took too long: {:?}",
+            t_stall.elapsed()
+        );
+
+        drop(bridge);
+        srv_stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_ws_upgrade_preserves_fragmented_101_headers_across_slice_timeout() {
+        let uuid = "efefefef-efef-4fef-8fef-efefefefefef";
+        let secret = "p2-2-fragmented-ws-secret";
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fragmented WS upstream");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_nodelay(true);
+                            let mut reader = BufReader::new(&mut stream);
+                            while let Some(req) = read_http_req_on_socket(&mut reader) {
+                                let first = req.lines().next().unwrap_or_default();
+                                if first.starts_with("GET /healthz ") {
+                                    let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if first.starts_with("GET /v2/sessions/s1/events/ws ")
+                                    && req.to_ascii_lowercase().contains("upgrade: websocket")
+                                {
+                                    // Split BOTH the status line AND a header line across >150ms delays
+                                    // (strictly exceeding the 100ms BRIDGE_STOP_POLL_SLICE read timeout).
+                                    let tail = format!(
+                                        "socket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: frag-ok\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
+                                    );
+                                    let segments: &[&[u8]] = &[
+                                        b"HTTP/1.1 101 Switching ",
+                                        b"Protocols\r\nUpgrade: web",
+                                        tail.as_bytes(),
+                                    ];
+                                    for (idx, seg) in segments.iter().enumerate() {
+                                        if reader.get_mut().write_all(seg).is_err()
+                                            || reader.get_mut().flush().is_err()
+                                        {
+                                            return;
+                                        }
+                                        if idx + 1 < segments.len() {
+                                            thread::sleep(Duration::from_millis(160));
+                                        }
+                                    }
+                                    let mut ping = [0u8; 4];
+                                    if reader.read_exact(&mut ping).is_ok() && &ping == b"ping" {
+                                        let _ = reader.get_mut().write_all(b"pong");
+                                        let _ = reader.get_mut().flush();
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bridge = LocalAuthorizedWindowBridge::start(
+            ApiEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+        )
+        .expect("start fragmented WS bridge");
+        let ws_auth = bridge.session_bootstrap().to_ws_auth_subprotocol();
+
+        let mut ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ws.write_all(
+            format!(
+                "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, {ws_auth}\r\n\r\n",
+                bridge.port(),
+                bridge.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut ws_reader = BufReader::new(ws);
+        let mut ws_head = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(ws_reader.read_line(&mut line).unwrap() > 0);
+            ws_head.push_str(&line);
+            if ws_head.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            ws_head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "fragmented 101 status line must be preserved intact: {ws_head}"
+        );
+        assert!(ws_head.contains("Upgrade: websocket\r\n"), "{ws_head}");
+        assert!(ws_head.contains("Sec-WebSocket-Accept: frag-ok\r\n"), "{ws_head}");
+
+        ws_reader.get_mut().write_all(b"ping").unwrap();
+        ws_reader.get_mut().flush().unwrap();
+        let mut pong = [0u8; 4];
+        ws_reader.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+
+        // Also confirm oversized partial lines without `\n` across timeouts fail closed.
+        struct OversizedDribbleReader {
+            emitted: usize,
+            yield_timeout_next: bool,
+        }
+        impl Read for OversizedDribbleReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.yield_timeout_next {
+                    self.yield_timeout_next = false;
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "slice timeout"));
+                }
+                self.yield_timeout_next = true;
+                let n = out.len().min(4096);
+                out[..n].fill(b'A');
+                self.emitted += n;
+                Ok(n)
+            }
+        }
+        let mut dribble = BufReader::new(OversizedDribbleReader {
+            emitted: 0,
+            yield_timeout_next: false,
+        });
+        let never_stop = AtomicBool::new(false);
+        assert!(matches!(
+            read_ws_upgrade_response_headers_cancellable(
+                &mut dribble,
+                Instant::now() + Duration::from_secs(5),
+                &never_stop,
+            ),
+            Err(WsUpgradeHeaderReadError::HeadersTooLarge)
+        ));
+
+        drop(bridge);
         stop.store(true, Ordering::Release);
         server.join().unwrap();
     }

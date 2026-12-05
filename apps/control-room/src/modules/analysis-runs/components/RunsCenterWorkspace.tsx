@@ -17,9 +17,9 @@ import { KernelContext } from "@/kernel/KernelContext";
 import {
   ANALYZE_MODULE_REGISTRY,
   analysisContextStore,
-  analysisSourceAdapterRegistry,
   deriveCapabilitiesFromDatasets,
   derivedDatasetRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   useAnalysisContextSelector,
@@ -56,8 +56,27 @@ export function RunsCenterWorkspace({
   onOpenSource,
 }: RunsCenterWorkspaceProps) {
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
+
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeActiveSessionId
+          ? kernelApi.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, client),
+    [client, kernelApi],
+  );
+  const apiScopeSignature = `${kernelApi?.getBaseUrl?.() ?? ""}|${activeSessionId ?? ""}|${client ? "custom-client" : "kernel-api"}`;
 
   const derivedVersion = useSyncExternalStore(
     useCallback((cb) => derivedDatasetRegistry.subscribe(cb), []),
@@ -95,10 +114,10 @@ export function RunsCenterWorkspace({
         .map((d) => `${d.id}@${d.createdAtIso}`)
         .join(",");
       const rev = src.kind === "folder-batch" ? `rev=${src.discoveryRevision}` : "";
-      map.set(src.id, `${src.id}|${rev}|${derivedIds}`);
+      map.set(src.id, `${src.id}|${rev}|${derivedIds}|${apiScopeSignature}`);
     }
     return map;
-  }, [derivedVersion, targets]);
+  }, [apiScopeSignature, derivedVersion, targets]);
 
   const targetsKey = useMemo(
     () => targets.map((src) => sourceSignatures.get(src.id) ?? src.id).join("||"),
@@ -136,7 +155,7 @@ export function RunsCenterWorkspace({
             list = cached.datasets;
           } else {
             try {
-              list = await analysisSourceAdapterRegistry.listDatasets(
+              list = await adapterRegistry.listDatasets(
                 source,
                 controller.signal,
               );
@@ -167,7 +186,7 @@ export function RunsCenterWorkspace({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, sourceSignatures, targets, targetsKey]);
+  }, [activeSource, adapterRegistry, sourceSignatures, targets, targetsKey]);
 
   const coreModules = useMemo(
     () =>
@@ -207,12 +226,14 @@ export function RunsCenterWorkspace({
         await onOpenSource(input);
       } else {
         await openAnalyzeForSource(input, {
+          adapterRegistry,
           analysisContext: store,
+          api: kernel?.api,
           layout: kernel?.layout,
         });
       }
     },
-    [activeSource, kernel?.layout, onOpenSource, store],
+    [activeSource, adapterRegistry, kernel?.api, kernel?.layout, onOpenSource, store],
   );
 
   const recentFolders = useMemo(() => {

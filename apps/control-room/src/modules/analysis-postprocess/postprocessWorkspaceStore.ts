@@ -35,6 +35,7 @@ import {
   createTrajectoryPostprocessingClient,
   generateTrajectoryPythonScript,
   inferTrajectoryFormat,
+  type ControlRoomApiTargetLike,
   type TrajectoryFileSummary,
   type TrajectoryFolderScanResponse,
   type TrajectoryInspectResponse,
@@ -360,6 +361,7 @@ export class PostprocessWorkspaceController {
   private state: PostprocessWorkspaceState;
   private readonly listeners = new Set<WorkspaceListener>();
   private readonly deps: PostprocessWorkspaceDeps;
+  private runtimeApi: ControlRoomApiTargetLike | null = null;
   private activeBatchAbortController: AbortController | null = null;
   private batchRevision = 0;
   private singleRunRevision = 0;
@@ -398,6 +400,16 @@ export class PostprocessWorkspaceController {
     });
   }
 
+  setRuntimeApi(api: ControlRoomApiTargetLike | null): void {
+    this.runtimeApi = api;
+  }
+
+  clearRuntimeApiIf(api: ControlRoomApiTargetLike): void {
+    if (this.runtimeApi === api) {
+      this.runtimeApi = null;
+    }
+  }
+
   private getContextStore(): AnalysisContextStore {
     return this.deps.analysisContext ?? analysisContextStore;
   }
@@ -408,7 +420,16 @@ export class PostprocessWorkspaceController {
 
   private getClient(): TrajectoryPostprocessingClient {
     if (this.deps.client) return this.deps.client;
+    const activeSource = this.getContextStore().get().activeSource;
+    const activeStudySessionId =
+      activeSource?.kind === "active-study" &&
+      activeSource.sessionId.trim().length > 0 &&
+      activeSource.sessionId.trim() !== "current"
+        ? activeSource.sessionId.trim()
+        : undefined;
     return createTrajectoryPostprocessingClient({
+      ...(this.runtimeApi ? { api: this.runtimeApi } : {}),
+      ...(activeStudySessionId ? { sessionId: activeStudySessionId } : {}),
       sessionless: !this.isLiveSession(),
       fallbackToLocal: false,
       ...this.deps.clientOptions,
@@ -416,7 +437,10 @@ export class PostprocessWorkspaceController {
   }
 
   private isLiveSession(): boolean {
-    return this.deps.hasLiveSession ? this.deps.hasLiveSession() : false;
+    if (this.deps.hasLiveSession) {
+      return this.deps.hasLiveSession();
+    }
+    return this.getContextStore().get().activeSource?.kind === "active-study";
   }
 
   private getPersistenceAdapter(
@@ -1341,6 +1365,7 @@ export class PostprocessWorkspaceController {
     }
     return openAnalyzeForSource(input, {
       analysisContext: store,
+      ...(this.runtimeApi ? { api: this.runtimeApi } : {}),
       ...this.deps.openAnalyzeDeps,
       ...options?.openAnalyzeDeps,
     });

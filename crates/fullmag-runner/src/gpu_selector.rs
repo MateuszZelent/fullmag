@@ -657,6 +657,7 @@ mod tests {
             owner_id: "session-A".into(),
             owner_label: "MTJ Study".into(),
             api_instance_id: None,
+            owner_generation: None,
             host_pid: None,
             boot_id: None,
             pid_namespace_id: None,

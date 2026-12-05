@@ -4054,7 +4054,12 @@ pub async fn sync_authoring_script(
     let request_context = crate::capture_current_live_request_context(&state).await?;
     let _transition = state.current_live_session_transition.lock().await;
     crate::validate_current_live_request_context(&state, &request_context).await?;
-    let response = crate::script::sync_current_live_script_with_request(&state, req).await?;
+    let response = crate::script::sync_current_live_script_with_request_under_transition_lock(
+        &state,
+        req,
+        &_transition,
+    )
+    .await?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     let current = state.current_live_state.read().await;
     let snapshot = current.as_ref().ok_or_else(|| ApiError::not_found("no active local live workspace"))?;

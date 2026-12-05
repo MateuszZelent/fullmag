@@ -4250,7 +4250,7 @@ pub(crate) async fn import_session_commit_with_context(
                     "GPU reservation release during session import failed; exact reservation IDs durably queued"
                 );
             }
-            crate::SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+            crate::SessionGpuReleaseOutcome::FailedNotDurable { error, .. } => {
                 return Err(error);
             }
         }
@@ -4285,7 +4285,7 @@ pub(crate) async fn import_session_commit_with_context(
                         "GPU reservation release during same-ID session re-import failed; exact reservation IDs durably queued"
                     );
                 }
-                crate::SessionGpuReleaseOutcome::FailedNotDurable { error } => {
+                crate::SessionGpuReleaseOutcome::FailedNotDurable { error, .. } => {
                     return Err(error);
                 }
             }

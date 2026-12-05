@@ -12,8 +12,9 @@ use fullmag_ir::{
 };
 use fullmag_runner::{
     gpu_reservations::{
-        normalize_gpu_uuid, GpuReservationError, GpuReservationOwnerKind, GpuReservationRecord,
-        GpuReservationRequest, DEFAULT_SESSION_RESERVATION_TTL_MS,
+        normalize_gpu_uuid, GpuReservationError, GpuReservationHandoffOutcome,
+        GpuReservationOwnerKind, GpuReservationRecord, GpuReservationRequest, OwnerReleaseScope,
+        PendingReservationTarget, ReleaseByOwnerAttemptError, DEFAULT_SESSION_RESERVATION_TTL_MS,
     },
     gpu_selector::{select_gpu, GpuSelectionRequest},
 };
@@ -309,7 +310,8 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
     session_name: &str,
     req: &SessionGpuReservationRequest,
     replacing_session_id: Option<&str>,
-) -> Result<(GpuReservationRecord, String), ApiError> {
+    owner_generation: Option<String>,
+) -> Result<(GpuReservationHandoffOutcome, String), ApiError> {
     let (selector, selection_request, owner_label) =
         build_validated_selection_request(session_id, session_name, req, replacing_session_id)?;
 
@@ -325,13 +327,14 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
             owner_id: session_id.to_string(),
             owner_label: owner_label.clone(),
             api_instance_id: Some(state.request_scope_instance_id.clone()),
+            owner_generation: owner_generation.clone(),
             ttl_ms: Some(req.ttl_ms.unwrap_or(DEFAULT_SESSION_RESERVATION_TTL_MS)),
             replace_owner_reservations: true,
         };
         let registry = state.gpu_reservations.clone();
         let replaced_owner = replacing_session_id.map(str::to_string);
         let acquired = tokio::task::spawn_blocking(move || {
-            registry.reserve_with_owner_handoff(
+            registry.reserve_with_owner_handoff_detailed(
                 acquire_req,
                 replaced_owner
                     .as_deref()
@@ -342,7 +345,7 @@ pub(crate) async fn acquire_session_gpu_reservation_with_handoff(
         .map_err(|err| ApiError::internal(format!("GPU reservation task failed: {err}")))?;
 
         match acquired {
-            Ok(record) => return Ok((record, decision.selection_reason)),
+            Ok(outcome) => return Ok((outcome, decision.selection_reason)),
             Err(GpuReservationError::Conflict { .. })
                 if attempt < 2
                     && matches!(
@@ -394,41 +397,71 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
     let owner_id = session_id.to_string();
     let intent_for_task = intent.clone();
     let task_result = tokio::task::spawn_blocking(
-        move || -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
+        move || -> Result<Vec<GpuReservationRecord>, ReleaseByOwnerAttemptError> {
             match intent_for_task {
                 PendingGpuReservationReconcile::ReleaseSuperseded {
                     release_reservation_id,
                     keep_reservation_id,
                 } => {
-                    registry.release(&release_reservation_id, Some(&owner_id))?;
-                    let remaining = registry
-                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
-                    for rec in &remaining {
-                        if rec.reservation_id != keep_reservation_id {
-                            registry.release(&rec.reservation_id, Some(&owner_id))?;
-                        }
-                    }
+                    registry.release_by_owner_capturing_targets(
+                        GpuReservationOwnerKind::Session,
+                        &owner_id,
+                        Some(&keep_reservation_id),
+                        OwnerReleaseScope::default(),
+                    )?;
                     let verified = registry
-                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
+                        .map_err(|error| ReleaseByOwnerAttemptError {
+                            error,
+                            captured_targets: Vec::new(),
+                            targets_captured: false,
+                        })?;
                     if verified
                         .iter()
                         .any(|r| r.reservation_id != keep_reservation_id)
                     {
-                        return Err(GpuReservationError::Storage(format!(
-                            "session '{owner_id}' still holds unexpected GPU lease(s) after releasing '{release_reservation_id}'"
-                        )));
+                        let remaining_targets = verified
+                            .iter()
+                            .filter(|r| r.reservation_id != keep_reservation_id)
+                            .map(PendingReservationTarget::from_record)
+                            .collect();
+                        return Err(ReleaseByOwnerAttemptError {
+                            error: GpuReservationError::Storage(format!(
+                                "session '{owner_id}' still holds unexpected GPU lease(s) after releasing '{release_reservation_id}'"
+                            )),
+                            captured_targets: remaining_targets,
+                            targets_captured: true,
+                        });
                     }
                     Ok(verified)
                 }
                 PendingGpuReservationReconcile::ReleaseAllForSession => {
-                    registry.release_by_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                    registry.release_by_owner_capturing_targets(
+                        GpuReservationOwnerKind::Session,
+                        &owner_id,
+                        None,
+                        OwnerReleaseScope::default(),
+                    )?;
                     let verified = registry
-                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)?;
+                        .list_active_for_owner(GpuReservationOwnerKind::Session, &owner_id)
+                        .map_err(|error| ReleaseByOwnerAttemptError {
+                            error,
+                            captured_targets: Vec::new(),
+                            targets_captured: false,
+                        })?;
                     if !verified.is_empty() {
-                        return Err(GpuReservationError::Storage(format!(
-                            "session '{owner_id}' still holds {} active GPU reservation(s) after release",
-                            verified.len()
-                        )));
+                        let remaining_targets = verified
+                            .iter()
+                            .map(PendingReservationTarget::from_record)
+                            .collect();
+                        return Err(ReleaseByOwnerAttemptError {
+                            error: GpuReservationError::Storage(format!(
+                                "session '{owner_id}' still holds {} active GPU reservation(s) after release",
+                                verified.len()
+                            )),
+                            captured_targets: remaining_targets,
+                            targets_captured: true,
+                        });
                     }
                     Ok(verified)
                 }
@@ -439,7 +472,7 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
 
     let final_active = match task_result {
         Ok(Ok(verified)) => verified,
-        Ok(Err(err)) => {
+        Ok(Err(attempt_err)) => {
             let keep_id = match &intent {
                 PendingGpuReservationReconcile::ReleaseSuperseded {
                     keep_reservation_id,
@@ -447,26 +480,19 @@ async fn reconcile_pending_gpu_reservation_under_transition_lock(
                 } => Some(keep_reservation_id.clone()),
                 PendingGpuReservationReconcile::ReleaseAllForSession => None,
             };
-            let _ = state.gpu_reservations.mark_owner_release_pending(
-                GpuReservationOwnerKind::Session,
-                session_id,
-                keep_id,
-            );
-            return Err(ApiError::internal(err.to_string()));
+            if attempt_err.targets_captured && !attempt_err.captured_targets.is_empty() {
+                // Only mark exact targets captured inside the FIRST locked release
+                // transaction — never re-scan `owner_id` on failure.
+                let _ = state.gpu_reservations.mark_targets_release_pending(
+                    GpuReservationOwnerKind::Session,
+                    session_id,
+                    attempt_err.captured_targets,
+                    keep_id,
+                );
+            }
+            return Err(ApiError::internal(attempt_err.error.to_string()));
         }
         Err(join_err) => {
-            let keep_id = match &intent {
-                PendingGpuReservationReconcile::ReleaseSuperseded {
-                    keep_reservation_id,
-                    ..
-                } => Some(keep_reservation_id.clone()),
-                PendingGpuReservationReconcile::ReleaseAllForSession => None,
-            };
-            let _ = state.gpu_reservations.mark_owner_release_pending(
-                GpuReservationOwnerKind::Session,
-                session_id,
-                keep_id,
-            );
             return Err(ApiError::internal(format!(
                 "GPU reservation reconciliation task failed: {join_err}"
             )));
@@ -715,6 +741,10 @@ pub async fn put_session_gpu_reservation(
             owner_id: session_id.clone(),
             owner_label: owner_label.clone(),
             api_instance_id: Some(state.request_scope_instance_id.clone()),
+            owner_generation: Some(format!(
+                "{}:{expected_epoch}",
+                state.request_scope_instance_id
+            )),
             ttl_ms: Some(req.ttl_ms.unwrap_or(DEFAULT_SESSION_RESERVATION_TTL_MS)),
             // Keep any previous lease alive until the scene commit succeeds so no
             // other session can steal the previous GPU before rollback completes.
@@ -754,9 +784,14 @@ pub async fn put_session_gpu_reservation(
 
         let previous_record = previous_records
             .iter()
-            .find(|r| r.reservation_id != record.reservation_id)
-            .cloned()
-            .or_else(|| previous_records.first().cloned());
+            .find(|r| r.gpu_uuid == record.gpu_uuid)
+            .or_else(|| {
+                previous_records
+                    .iter()
+                    .find(|r| r.reservation_id != record.reservation_id)
+            })
+            .or_else(|| previous_records.first())
+            .cloned();
 
         // Sync the authored SceneDocument study.compute_resources.gpu while still
         // holding `session_transition` and keeping `previous_record` leased.
@@ -821,10 +856,26 @@ pub async fn put_session_gpu_reservation(
                     let rollback_registry = state.gpu_reservations.clone();
                     let rollback_owner = session_id.clone();
                     let rollback_res_id = record.reservation_id.clone();
+                    let rollback_gpu_uuid = record.gpu_uuid.clone();
                     let previous_for_rollback = previous_record.clone();
                     let rollback_result = tokio::task::spawn_blocking(move || match previous_for_rollback {
+                        Some(prev)
+                            if prev.reservation_id != rollback_res_id
+                                && prev.gpu_uuid == rollback_gpu_uuid =>
+                        {
+                            // Same GPU was replaced with a freshly minted reservation_id
+                            // (e.g. different `api_instance_id` or `owner_generation`), so
+                            // `prev` was already removed from the ledger; atomically remove
+                            // the newly minted lease AND restore exact `prev` in one lock!
+                            rollback_registry.rollback_owner_handoff(
+                                &rollback_res_id,
+                                &rollback_owner,
+                                vec![prev],
+                            )
+                        }
                         Some(prev) if prev.reservation_id != rollback_res_id => {
-                            // Old lease was never dropped; release ONLY the newly acquired GPU.
+                            // Different GPU: old lease stayed alive (`replace_owner_reservations: false`);
+                            // release ONLY the newly acquired GPU.
                             rollback_registry
                                 .release(&rollback_res_id, Some(&rollback_owner))
                                 .map(|_| ())
@@ -845,11 +896,14 @@ pub async fn put_session_gpu_reservation(
                     };
                     if rollback_failed {
                         match previous_record {
-                            Some(prev) if prev.reservation_id != record.reservation_id => {
-                                let _ = state.gpu_reservations.mark_reservations_release_pending(
+                            Some(prev)
+                                if prev.reservation_id != record.reservation_id
+                                    && prev.gpu_uuid != record.gpu_uuid =>
+                            {
+                                let _ = state.gpu_reservations.mark_targets_release_pending(
                                     GpuReservationOwnerKind::Session,
                                     &session_id,
-                                    vec![record.reservation_id.clone()],
+                                    vec![PendingReservationTarget::from_record(&record)],
                                     Some(prev.reservation_id.clone()),
                                 );
                                 *state.pending_gpu_reservation_reconcile.write().await = Some(
@@ -860,10 +914,10 @@ pub async fn put_session_gpu_reservation(
                                 );
                             }
                             None => {
-                                let _ = state.gpu_reservations.mark_reservations_release_pending(
+                                let _ = state.gpu_reservations.mark_targets_release_pending(
                                     GpuReservationOwnerKind::Session,
                                     &session_id,
-                                    vec![record.reservation_id.clone()],
+                                    vec![PendingReservationTarget::from_record(&record)],
                                     None,
                                 );
                                 *state.pending_gpu_reservation_reconcile.write().await =

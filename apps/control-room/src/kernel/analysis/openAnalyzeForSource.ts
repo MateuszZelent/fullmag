@@ -5,6 +5,8 @@ import type {
 } from "@/kernel/commands/commandTypes";
 import type { LayoutController } from "@/kernel/layout/LayoutController";
 
+import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
 import {
   analysisContextStore,
   type AnalysisContextStore,
@@ -18,7 +20,7 @@ import type {
   OpenAnalyzeForSourceInput,
 } from "./analysisContextTypes";
 import {
-  analysisSourceAdapterRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   type AnalysisSourceAdapterRegistry,
 } from "./analysisSourceAdapters";
 
@@ -203,6 +205,7 @@ export interface OpenAnalyzeForSourceLayoutLike {
 }
 
 export interface OpenAnalyzeForSourceDeps {
+  readonly api?: ControlRoomApiTargetLike;
   readonly analysisContext?: AnalysisContextStore;
   readonly adapterRegistry?: AnalysisSourceAdapterRegistry;
   readonly layout?: OpenAnalyzeForSourceLayoutLike;
@@ -248,7 +251,8 @@ export async function openAnalyzeForSource(
   deps: OpenAnalyzeForSourceDeps = {},
 ): Promise<OpenAnalyzeForSourceOutcome> {
   const store = deps.analysisContext ?? analysisContextStore;
-  const adapters = deps.adapterRegistry ?? analysisSourceAdapterRegistry;
+  const adapters =
+    deps.adapterRegistry ?? getAnalysisSourceAdapterRegistryForApi(deps.api);
 
   let moduleId: AnalyzeModuleId;
   if (input.moduleId) {
@@ -319,8 +323,10 @@ export function createOpenAnalyzeForSourceCommand(
         };
       }
       const layout = deps.layout ?? context.layout;
+      const api = deps.api ?? context.api;
       const outcome = await openAnalyzeForSource(parsed, {
         ...deps,
+        ...(api ? { api } : {}),
         ...(layout ? { layout } : {}),
       });
       return {

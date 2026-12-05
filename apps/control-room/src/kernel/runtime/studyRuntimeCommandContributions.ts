@@ -3743,7 +3743,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
           id: "active-study:current",
-          sessionId: "current",
+          sessionId: context.api?.getActiveSessionId?.() ?? "current",
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
@@ -3756,7 +3756,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           ...(moduleId ? { moduleId } : {}),
           ...(focus ? { focus } : {}),
         },
-        { layout: context.layout },
+        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
       );
       return {
         status: "completed",
@@ -3783,7 +3783,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
           id: "active-study:current",
-          sessionId: "current",
+          sessionId: context.api?.getActiveSessionId?.() ?? "current",
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3801,7 +3801,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { layout: context.layout },
+        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
@@ -3835,7 +3835,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
           id: "active-study:current",
-          sessionId: "current",
+          sessionId: context.api?.getActiveSessionId?.() ?? "current",
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3852,7 +3852,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { layout: context.layout },
+        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
@@ -3897,7 +3897,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
           id: "active-study:current",
-          sessionId: "current",
+          sessionId: context.api?.getActiveSessionId?.() ?? "current",
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
@@ -3915,7 +3915,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           splitMode:
             currentState.splitMode === "solo" ? "split-2d" : currentState.splitMode,
         },
-        { layout: context.layout },
+        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
       );
       return {
         status: "completed",
@@ -3943,7 +3943,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
           id: "active-study:current",
-          sessionId: "current",
+          sessionId: context.api?.getActiveSessionId?.() ?? "current",
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
@@ -3964,7 +3964,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           rightToolId: modalTarget ? "overlap" : "compare",
           ...(focus ? { focus } : {}),
         },
-        { layout: context.layout },
+        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
       );
       return {
         status: "completed",
@@ -4024,7 +4024,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             rightToolId: "export",
             ...(focus ? { focus } : {}),
           },
-          { layout: context.layout },
+          { ...(context.api ? { api: context.api } : {}), layout: context.layout },
         );
       }
       return {

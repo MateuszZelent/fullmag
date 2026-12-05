@@ -16,9 +16,9 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
-  analysisSourceAdapterRegistry,
   createAnalysisPersistenceAdapter,
   derivedDatasetRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   resolvePersistenceScopeForSource,
@@ -42,6 +42,11 @@ import {
 } from "../runsAnalysisModel";
 
 function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
+  const kernel = useContext(KernelContext);
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
+    [kernel?.api],
+  );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const [summaryState, setSummaryState] = useState<{
     readonly sourceId: string;
@@ -62,8 +67,8 @@ function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
     let cancelled = false;
     const controller = new AbortController();
     void Promise.all([
-      analysisSourceAdapterRegistry.inspectCapabilities(activeSource, controller.signal),
-      analysisSourceAdapterRegistry.listDatasets(activeSource, controller.signal),
+      adapterRegistry.inspectCapabilities(activeSource, controller.signal),
+      adapterRegistry.listDatasets(activeSource, controller.signal),
     ])
       .then(([caps, list]) => {
         if (!cancelled) {
@@ -87,7 +92,7 @@ function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, adapterRegistry]);
 
   const capabilityRows = useMemo(
     () => summarizeCapabilitiesFlags(capabilities),
@@ -396,6 +401,7 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
                           },
                           {
                             analysisContext: analysisContextStore,
+                            api: kernel?.api,
                             layout: kernel?.layout,
                           },
                         )
@@ -424,6 +430,11 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
+  const kernel = useContext(KernelContext);
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
+    [kernel?.api],
+  );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
   const [datasetsState, setDatasetsState] = useState<{
@@ -442,7 +453,7 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
     }
     let cancelled = false;
     const controller = new AbortController();
-    void analysisSourceAdapterRegistry
+    void adapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((list) => {
         if (!cancelled) setDatasetsState({ sourceId: activeSource.id, items: list });
@@ -454,7 +465,7 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, adapterRegistry]);
 
   const derivedDatasets = useMemo(
     () => (activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : []),

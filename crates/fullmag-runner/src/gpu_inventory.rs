@@ -544,6 +544,7 @@ mod tests {
                 owner_id: "session-retired-inventory".into(),
                 owner_label: "Retired".into(),
                 api_instance_id: Some("inst-1".into()),
+                owner_generation: None,
                 ttl_ms: Some(60_000),
                 replace_owner_reservations: false,
             })

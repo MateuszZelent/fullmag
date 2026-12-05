@@ -1,8 +1,9 @@
 "use client";
 
 import { SlidersHorizontal } from "lucide-react";
-import { useEffect, type JSX } from "react";
+import { useContext, useEffect, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
   useAnalysisContextSelector,
@@ -36,6 +37,7 @@ export interface PostprocessCenterWorkspaceProps extends AnalyzeModuleWorkspaceP
 export function PostprocessCenterWorkspace({
   controller = postprocessWorkspaceController,
 }: PostprocessCenterWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const focusRoiBox = useAnalysisContextSelector((s) => s.focus?.roiBox ?? null);
 
@@ -44,6 +46,8 @@ export function PostprocessCenterWorkspace({
   }, [activeSource, controller, focusRoiBox]);
 
   useEffect(() => {
+    const boundApi = kernel?.api ?? null;
+    controller.setRuntimeApi(boundApi);
     const abortController = new AbortController();
     if (activeSource?.kind === "standalone-file") {
       void controller.inspectTrajectoryPath(
@@ -70,8 +74,11 @@ export function PostprocessCenterWorkspace({
     }
     return () => {
       abortController.abort();
+      if (boundApi !== null) {
+        controller.clearRuntimeApiIf(boundApi);
+      }
     };
-  }, [activeSource, controller]);
+  }, [activeSource, controller, kernel?.api]);
 
   const isFolderBatch = activeSource?.kind === "folder-batch";
 
@@ -109,7 +116,10 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
       postprocessWorkspaceController.get().spec.path.trim().length > 0
         ? null
         : "Select a .zarr or .h5 trajectory first.",
-    run: async () => {
+    run: async (context) => {
+      if (context.api) {
+        postprocessWorkspaceController.setRuntimeApi(context.api);
+      }
       const outcome = await postprocessWorkspaceController.runSinglePipeline();
       return outcome
         ? {
@@ -138,7 +148,10 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
       analysisContextStore.get().activeSource?.kind === "folder-batch"
         ? null
         : "Open or scan a trajectory folder batch first.",
-    run: async () => {
+    run: async (context) => {
+      if (context.api) {
+        postprocessWorkspaceController.setRuntimeApi(context.api);
+      }
       const outcome = await postprocessWorkspaceController.runBatchRecipe();
       return outcome
         ? {
@@ -204,7 +217,13 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
       const outcome = await postprocessWorkspaceController.openInTargetModule(
         "analysis.dispersion",
         {
-          openAnalyzeDeps: context.layout ? { layout: context.layout } : undefined,
+          openAnalyzeDeps:
+            context.api || context.layout
+              ? {
+                  ...(context.api ? { api: context.api } : {}),
+                  ...(context.layout ? { layout: context.layout } : {}),
+                }
+              : undefined,
         },
       );
       return outcome
@@ -239,7 +258,13 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
       const outcome = await postprocessWorkspaceController.openInTargetModule(
         "analysis.resonance",
         {
-          openAnalyzeDeps: context.layout ? { layout: context.layout } : undefined,
+          openAnalyzeDeps:
+            context.api || context.layout
+              ? {
+                  ...(context.api ? { api: context.api } : {}),
+                  ...(context.layout ? { layout: context.layout } : {}),
+                }
+              : undefined,
         },
       );
       return outcome

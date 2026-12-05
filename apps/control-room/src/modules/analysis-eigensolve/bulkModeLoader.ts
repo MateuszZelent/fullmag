@@ -81,6 +81,7 @@ export interface BoundedModeLruLoaderOptions {
 
 export interface BulkModeLoadCallOptions {
   readonly signal?: AbortSignal;
+  readonly clientOptions?: TrajectoryPostprocessingClientOptions;
   readonly onProgress?: (progress: BulkModeLoadProgress) => void;
 }
 
@@ -145,15 +146,15 @@ export class BoundedModeLruLoader {
   private maxBytes: number;
   private usedBytes = 0;
   private readonly entries = new Map<string, LruEntry>();
-  private readonly fetcher: ModeVectorFetcher;
+  private readonly customFetcher: ModeVectorFetcher | null;
+  private readonly defaultClientOptions: TrajectoryPostprocessingClientOptions | undefined;
   private readonly listeners = new Set<LoaderListener>();
 
   constructor(options: BoundedModeLruLoaderOptions = {}) {
     this.maxModes = Math.max(1, Math.floor(options.maxModes ?? DEFAULT_BULK_MODE_MAX_MODES));
     this.maxBytes = Math.max(1024, Math.floor(options.maxBytes ?? DEFAULT_BULK_MODE_MAX_BYTES));
-    this.fetcher =
-      options.fetcher ??
-      ((req, sig) => defaultRunScopedVectorFetcher(req, sig, options.clientOptions));
+    this.customFetcher = options.fetcher ?? null;
+    this.defaultClientOptions = options.clientOptions;
   }
 
   subscribe(listener: LoaderListener): () => void {
@@ -293,7 +294,13 @@ export class BoundedModeLruLoader {
       }
 
       try {
-        const fetched = await this.fetcher(req, options.signal);
+        const fetched = this.customFetcher
+          ? await this.customFetcher(req, options.signal)
+          : await defaultRunScopedVectorFetcher(
+              req,
+              options.signal,
+              options.clientOptions ?? this.defaultClientOptions,
+            );
         if (options.signal?.aborted) {
           cancelled = true;
           break;

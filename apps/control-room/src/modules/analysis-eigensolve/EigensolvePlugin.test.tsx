@@ -1,11 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
+  analysisContextStore,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import type { KernelApi } from "@/kernel/types";
 import { DEFAULT_PERMALLOY_PARAMS } from "@/shared/domain/analysis/magnonicsPhysics";
 import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics";
+import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
 import {
   createBoundedModeLruLoader,
   estimateModeVectorBytes,
@@ -433,5 +441,132 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(manifestModes[0]!.frequencyGHz).toBeCloseTo(9.8, 5);
     expect(manifestModes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.098, 6);
     expect(manifestModes[0]!.alphaEff).toBeCloseTo(0.01, 5);
+  });
+
+  it("routes EigensolveCenterWorkspace native eigenmode fetches through workspace kernel.api instead of the default local backend", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+    const globalFetchSpy = vi.fn(() => {
+      throw new Error("Default local backend fetch must NOT be called in remote Eigensolve workspace");
+    });
+    vi.stubGlobal("fetch", globalFetchSpy);
+
+    const observed: Array<{ url: string; auth: string | null }> = [];
+    const remoteApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      authToken: "remote-eigen-token",
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      sessionId: "B",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        observed.push({
+          url,
+          auth: new Headers(init?.headers).get("authorization"),
+        });
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "1",
+              run_id: "eig-remote",
+              items: [
+                {
+                  dataset_id: "modal-eigen-stage-0",
+                  product_kind: "modal_eigen",
+                  title: "Remote Eigenmode Spectrum",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            schema_version: "1",
+            run_id: "eig-remote",
+            dataset_id: "modal-eigen-stage-0",
+            dataset_revision: "rev-1",
+            limit: 200,
+            total_count: 1,
+            items: [
+              {
+                item_id: "sample-0000/mode-0000",
+                item_kind: "eigen_mode",
+                sample_id: "sample-0000",
+                display_index: 0,
+                frequency_hz: 11.2e9,
+                frequency_imag_hz: 0.056e9,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    analysisContextStore.setActiveSource({
+      kind: "active-study",
+      id: "active-study:B:eig-remote",
+      sessionId: "B",
+      runId: "eig-remote",
+      status: "ready",
+      label: "Remote Eigen Study",
+      discretization: "fem",
+    });
+
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={{ api: remoteApi } as unknown as KernelApi}>
+            <CenterWorkspace
+              moduleId="analysis.eigensolve"
+              splitMode="split-2d"
+              viewSurface="analyze-2d"
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      for (let i = 0; i < 15; i++) {
+        if (observed.length >= 2) break;
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+      }
+
+      expect(globalFetchSpy).not.toHaveBeenCalled();
+      expect(observed.map((entry) => entry.url)).toEqual([
+        "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets",
+        "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets/modal-eigen-stage-0/items?limit=200",
+      ]);
+      expect(observed.map((entry) => entry.auth)).toEqual([
+        "Bearer remote-eigen-token",
+        "Bearer remote-eigen-token",
+      ]);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisContextStore.reset();
+      vi.unstubAllGlobals();
+      dom.restore();
+    }
   });
 });

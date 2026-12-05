@@ -1526,6 +1526,7 @@ export class ControlRoomApi {
   private readonly binaryDecodeScheduler: BinaryDecodeScheduler;
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetchImpl: boolean;
   private readonly getDiagnosticSessionScope: () => string | null;
   private readonly retiredSessionScopeKeys = new Set<string>();
   private readonly retiredReplacedSessions: Array<{
@@ -4760,6 +4761,7 @@ export class ControlRoomApi {
     this.expectedApiInstance = expectedApiInstance;
     this.binaryDecodeScheduler = binaryDecodeScheduler;
     this.requestDiagnostics = diagnostics ?? null;
+    this.hasCustomFetchImpl = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? resolveDefaultFetch();
     this.getDiagnosticSessionScope = getDiagnosticSessionScope;
     this.maxGetRetries = maxGetRetries;
@@ -4879,6 +4881,14 @@ export class ControlRoomApi {
 
   getCredentialsMode(): RequestCredentials | undefined {
     return this.credentialsMode;
+  }
+
+  /**
+   * Returns the caller-supplied custom `fetchImpl` if one was injected into
+   * this `ControlRoomApi` instance (or `undefined` when using the global `fetch`).
+   */
+  getFetchImpl(): FetchLike | undefined {
+    return this.hasCustomFetchImpl ? this.fetchImpl : undefined;
   }
 
   getExpectedApiInstance(): string | null {

@@ -256,6 +256,7 @@ export function DirectoryBrowserDialog({
         } else if (kernel?.commands) {
           await openAnalyzeForSource(openInput, {
             analysisContext: kernel.analysisContext,
+            api: kernel.api,
             layout: kernel.layout,
           });
         } else {

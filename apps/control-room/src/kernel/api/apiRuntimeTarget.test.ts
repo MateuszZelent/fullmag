@@ -8,6 +8,7 @@ import {
   resolveControlRoomApiBase,
   resolveControlRoomWebSocketUrl,
   resolveLocalWindowBridgeCapability,
+  sameControlRoomApiBaseUrl,
   setBridgedDesktopOrigin,
   subscribeBridgedDesktopOrigin,
 } from "./apiRuntimeTarget";
@@ -316,5 +317,38 @@ describe("control-room API runtime target", () => {
         Reflect.deleteProperty(globalThis, "window");
       }
     }
+  });
+
+  it("compares full normalized deployment base URLs including reverse-proxy path prefixes", () => {
+    expect(
+      sameControlRoomApiBaseUrl(
+        "https://proxy.example/team-a",
+        "https://proxy.example/team-a/",
+      ),
+    ).toBe(true);
+    expect(
+      sameControlRoomApiBaseUrl(
+        "https://PROXY.EXAMPLE:443/team-a/v2/",
+        "https://proxy.example/team-a",
+      ),
+    ).toBe(true);
+    expect(
+      sameControlRoomApiBaseUrl(
+        "https://proxy.example/team-a",
+        "https://proxy.example/team-b",
+      ),
+    ).toBe(false);
+    expect(
+      sameControlRoomApiBaseUrl(
+        "https://proxy.example/team-a",
+        "https://proxy.example/team-a-2",
+      ),
+    ).toBe(false);
+    expect(
+      sameControlRoomApiBaseUrl(
+        "https://proxy.example/team-a",
+        "https://proxy.example",
+      ),
+    ).toBe(false);
   });
 });

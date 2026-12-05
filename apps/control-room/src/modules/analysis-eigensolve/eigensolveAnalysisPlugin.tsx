@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Atom } from "lucide-react";
+
+import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   derivedDatasetRegistry,
@@ -26,6 +28,7 @@ import {
 } from "./eigensolveStore";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const [rev, setRev] = useState(0);
@@ -71,7 +74,16 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       },
     });
 
-    void loadNativeEigenModesForSource(activeSource, {}, controller.signal)
+    void loadNativeEigenModesForSource(
+      activeSource,
+      {
+        clientOptions: {
+          ...(kernel?.api ? { api: kernel.api } : {}),
+          sessionless: true,
+        },
+      },
+      controller.signal,
+    )
       .then((loaded) => {
         if (!alive || controller.signal.aborted) return;
         eigensolveModuleStore.patchState({
@@ -101,7 +113,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       alive = false;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, kernel?.api]);
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);

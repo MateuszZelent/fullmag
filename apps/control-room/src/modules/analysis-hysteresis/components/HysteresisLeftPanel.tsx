@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Camera, Magnet, Search } from "lucide-react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
-  analysisSourceAdapterRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   useAnalysisContextSelector,
   type AnalysisContextStore,
   type AnalyzeModulePanelProps,
@@ -47,6 +48,11 @@ export function HysteresisLeftPanel({
   store = analysisContextStore,
   viewStore: explicitViewStore,
 }: HysteresisLeftPanelProps) {
+  const kernel = useContext(KernelContext);
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
+    [kernel?.api],
+  );
   const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const focus = useAnalysisContextSelector((s) => s.focus, { store });
@@ -78,7 +84,7 @@ export function HysteresisLeftPanel({
     }
     let cancelled = false;
     const controller = new AbortController();
-    void analysisSourceAdapterRegistry
+    void adapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((datasets) => {
         if (cancelled) return;
@@ -102,7 +108,7 @@ export function HysteresisLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, focus?.stageId, viewStore]);
+  }, [activeSource, adapterRegistry, focus?.stageId, viewStore]);
 
   const preferredStageId = useMemo(
     () => resolvePreferredStageIdForSource(settings, activeSource),

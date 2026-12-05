@@ -14,8 +14,8 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
-  analysisSourceAdapterRegistry,
   derivedDatasetRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   useAnalysisContextSelector,
@@ -75,6 +75,10 @@ export function RunsSweepsLeftPanel({
   onOpenSource,
 }: RunsSweepsLeftPanelProps) {
   const kernel = useContext(KernelContext);
+  const adapterRegistry = useMemo(
+    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api, client),
+    [client, kernel?.api],
+  );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
 
@@ -176,7 +180,7 @@ export function RunsSweepsLeftPanel({
     }
     let cancelled = false;
     const controller = new AbortController();
-    void analysisSourceAdapterRegistry
+    void adapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((list) => {
         if (!cancelled) setActiveDatasetsState({ sourceId: activeSource.id, items: list });
@@ -188,7 +192,7 @@ export function RunsSweepsLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, adapterRegistry]);
 
   const allEntries = useMemo(() => {
     const combined: RunShelfEntry[] = [];
@@ -244,12 +248,14 @@ export function RunsSweepsLeftPanel({
         await onOpenSource(input);
       } else {
         await openAnalyzeForSource(input, {
+          adapterRegistry,
           analysisContext: store,
+          api: kernel?.api,
           layout: kernel?.layout,
         });
       }
     },
-    [kernel?.layout, onOpenSource, store],
+    [adapterRegistry, kernel?.api, kernel?.layout, onOpenSource, store],
   );
 
   const togglePinCompare = useCallback(

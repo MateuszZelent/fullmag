@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Activity } from "lucide-react";
+
+import { KernelContext } from "@/kernel/KernelContext";
 
 import {
   analysisContextStore,
@@ -28,6 +30,7 @@ import {
 import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 
 function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
@@ -68,7 +71,8 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     const controller = new AbortController();
     let alive = true;
 
-    void fetchRunScopedDatasets(runId, query, { sessionless: true }, { signal: controller.signal })
+    const clientTarget = { ...(kernel?.api ? { api: kernel.api } : {}), sessionless: true };
+    void fetchRunScopedDatasets(runId, query, clientTarget, { signal: controller.signal })
       .then(async (catalog) => {
         if (!alive || controller.signal.aborted) return;
         const eigenDs = (catalog?.items ?? []).find(
@@ -84,7 +88,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
           runId,
           eigenDs.dataset_id,
           { ...query, limit: 200 },
-          { sessionless: true },
+          clientTarget,
           { signal: controller.signal },
         );
         if (!alive || controller.signal.aborted) return;
@@ -100,7 +104,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       alive = false;
       controller.abort();
     };
-  }, [activeSource]);
+  }, [activeSource, kernel?.api]);
 
   const material = useResonanceSelector((s) => s.material);
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);

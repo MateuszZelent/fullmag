@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { LayoutController } from "@/kernel/layout/LayoutController";
@@ -10,7 +11,10 @@ import type {
   AnalyzeModuleManifest,
   AnalyzeModulePlugin,
 } from "./analysisContextTypes";
-import { createAnalysisSourceAdapterRegistry } from "./analysisSourceAdapters";
+import {
+  createAnalysisSourceAdapterRegistry,
+  getAnalysisSourceAdapterRegistryForApi,
+} from "./analysisSourceAdapters";
 import { createAnalyzeModuleRegistry } from "./analyzeModuleRegistry";
 import {
   ANALYZE_VIEWPORT_MODULE_ID,
@@ -216,6 +220,75 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
       label: "Run A",
     });
     expect(activeA.map((d) => d.provenance?.path)).toEqual(["/project/run-A/traj.zarr"]);
+
+    // API-scoped registry routes active-study listDatasets through the workspace ControlRoomApi's
+    // remote baseUrl, prefix, Bearer auth, and session B (never /sessions/current/).
+    const observedUrls: string[] = [];
+    const observedAuth: Array<string | null> = [];
+    const remoteApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      authToken: "remote-adapter-tok",
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      sessionId: "B",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        observedUrls.push(url);
+        observedAuth.push(new Headers(init?.headers).get("authorization"));
+        if (url.endsWith("/trajectories/list")) {
+          return new Response(
+            JSON.stringify({
+              trajectories: [
+                {
+                  path: "/project/run-B/m_t.zarr",
+                  name: "m_t.zarr",
+                  format: "zarr_v3",
+                  size_bytes: 512,
+                  source: "session",
+                  run_id: "run-B",
+                  session_id: "B",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [],
+            revision: "1",
+            run_id: "run-B",
+            schema_version: "1",
+            status: "ready",
+            total_count: 0,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const apiRegistry = getAnalysisSourceAdapterRegistryForApi(remoteApi);
+    expect(getAnalysisSourceAdapterRegistryForApi(remoteApi)).toBe(apiRegistry);
+    const activeB = await apiRegistry.listDatasets({
+      kind: "active-study",
+      id: "active-study:B:run-B",
+      sessionId: "B",
+      runId: "run-B",
+      status: "ready",
+      label: "Run B",
+    });
+    expect(activeB.map((d) => d.provenance?.path)).toEqual(["/project/run-B/m_t.zarr"]);
+    expect(observedUrls).toEqual([
+      "https://proxy.example/team/backend/v2/analysis/runs/run-B/datasets",
+      "https://proxy.example/team/backend/v2/sessions/B/analysis/postprocessing/trajectories/list",
+    ]);
+    expect(observedAuth).toEqual(["Bearer remote-adapter-tok", "Bearer remote-adapter-tok"]);
   });
 
   it("pre-seeds 7 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {

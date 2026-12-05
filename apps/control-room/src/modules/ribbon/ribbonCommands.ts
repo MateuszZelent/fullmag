@@ -763,7 +763,8 @@ function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
   const record = asRecord(rawStatus);
   const status = (record?.data ?? rawStatus) as Partial<LiveStatusResource> | null | undefined;
   const runId = status?.run?.run_id ?? "current";
-  const sessionId = status?.session?.session_id ?? "current";
+  const sessionId =
+    status?.session?.session_id ?? context.api?.getActiveSessionId?.() ?? "current";
   const discretizationRaw = status?.domain?.discretization?.toLowerCase();
   const discretization =
     discretizationRaw === "fdm" || discretizationRaw === "fem"
@@ -802,7 +803,7 @@ async function openRibbonAnalyzeTarget(
       ...(options.splitMode ? { splitMode: options.splitMode } : {}),
       ...(options.viewSurface ? { viewSurface: options.viewSurface } : {}),
     },
-    { layout: context.layout },
+    { ...(context.api ? { api: context.api } : {}), layout: context.layout },
   );
   return {
     status: "completed",

@@ -541,6 +541,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
     }
     void openAnalyzeForSource(input, {
       analysisContext: kernel.analysisContext,
+      api: kernel.api,
       layout: kernel.layout,
     });
   }

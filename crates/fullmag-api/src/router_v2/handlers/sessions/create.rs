@@ -66,20 +66,34 @@ pub async fn create(
 
     let make_current: bool;
     let replaced_old_id: Option<String>;
-    let acquired_reservation: Option<fullmag_runner::gpu_reservations::GpuReservationRecord>;
+    let acquired_handoff: Option<fullmag_runner::gpu_reservations::GpuReservationHandoffOutcome>;
     let new_epoch: u64;
+    let scene_resource: SceneResource;
 
     if request.create_new_slot {
         new_epoch = state.allocate_live_session_epoch()?;
-        acquired_reservation = acquire_session_reservation_for_create(
+        let new_owner_generation = format!("{}:{new_epoch}", state.request_scope_instance_id);
+        acquired_handoff = acquire_session_reservation_for_create(
             &state,
             &session_id,
             name,
             validated_gpu_ir.as_ref(),
             &mut scene_document,
             None,
+            Some(new_owner_generation),
         )
         .await?;
+        scene_resource = match SceneResource::from_scene_document(scene_document.clone()) {
+            Ok(scene) => scene,
+            Err(error) => {
+                if let Some(handoff) = acquired_handoff {
+                    rollback_acquired_handoff(&state, &session_id, handoff).await;
+                }
+                return Err(ApiError::internal(format!(
+                    "failed to serialize empty authoring scene: {error}"
+                )));
+            }
+        };
         make_current = state.current_session_id().is_none();
         replaced_old_id = None;
     } else if request.replace_current {
@@ -138,43 +152,72 @@ pub async fn create(
             // handoff so no fallible step remains between handoff and commit.
             let retired_epoch = state.allocate_live_session_epoch()?;
             new_epoch = state.allocate_live_session_epoch()?;
+            let new_owner_generation = format!("{}:{new_epoch}", state.request_scope_instance_id);
             // Atomically hand off any prior GPU reservation held by `old_id`
             // ONLY if the replacement reservation succeeds; on failure, `old_id`'s
             // exact GPU reservation record and session state remain untouched.
-            acquired_reservation = acquire_session_reservation_for_create(
+            acquired_handoff = acquire_session_reservation_for_create(
                 &state,
                 &session_id,
                 name,
                 validated_gpu_ir.as_ref(),
                 &mut scene_document,
                 Some(&old_id),
+                Some(new_owner_generation),
             )
             .await?;
+
+            // Complete ALL fallible post-handoff steps BEFORE detaching/clearing `old_ctx`.
+            // If ANY step fails after a GPU-to-GPU handoff, atomically roll back the
+            // handoff (`rollback_owner_handoff`) so `old_id` stays alive with its EXACT
+            // prior GPU reservation(s) and `session_id` holds zero leases.
+            let post_handoff_result: Result<SceneResource, ApiError> = (|| {
+                #[cfg(test)]
+                if state
+                    .fail_next_replace_after_handoff_for_test
+                    .swap(false, Ordering::AcqRel)
+                {
+                    return Err(ApiError::internal(
+                        "injected post-handoff replacement failure",
+                    ));
+                }
+                SceneResource::from_scene_document(scene_document.clone()).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to serialize empty authoring scene: {error}"
+                    ))
+                })
+            })();
+            scene_resource = match post_handoff_result {
+                Ok(scene) => scene,
+                Err(error) => {
+                    if let Some(handoff) = acquired_handoff {
+                        rollback_acquired_handoff(&state, &session_id, handoff).await;
+                    }
+                    return Err(error);
+                }
+            };
+
             let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
                 || state.current_session_id().is_none();
             let old_state = state.with_live_session(old_ctx.clone());
-            // Confirm old session's GPU reservation is either released or durably
-            // queued with exact reservation IDs BEFORE detaching/clearing `old_ctx`.
-            match release_or_persist_session_gpu_reservations(&old_state, &old_id).await {
-                SessionGpuReleaseOutcome::Released => {}
-                SessionGpuReleaseOutcome::DurablyQueued { error } => {
-                    tracing::warn!(
-                        session_id = %old_id,
-                        error = %error.message,
-                        "GPU reservation release during session replacement failed; exact reservation IDs durably queued"
-                    );
-                }
-                SessionGpuReleaseOutcome::FailedNotDurable { error } => {
-                    if let Some(ref acquired) = acquired_reservation {
-                        let rollback_reg = state.gpu_reservations.clone();
-                        let rollback_id = acquired.reservation_id.clone();
-                        let rollback_owner = session_id.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rollback_reg.release(&rollback_id, Some(&rollback_owner))
-                        })
-                        .await;
+            // When `acquired_handoff` is `Some`, `reserve_with_owner_handoff_detailed`
+            // ALREADY atomically removed ALL of `old_id`'s reservations in one locked
+            // transaction — skip the redundant second `release_by_owner` call!
+            // Only release `old_id`'s leases here when replacing with a CPU/OnCompute
+            // session (`acquired_handoff.is_none()`).
+            if acquired_handoff.is_none() {
+                match release_or_persist_session_gpu_reservations(&old_state, &old_id).await {
+                    SessionGpuReleaseOutcome::Released => {}
+                    SessionGpuReleaseOutcome::DurablyQueued { error } => {
+                        tracing::warn!(
+                            session_id = %old_id,
+                            error = %error.message,
+                            "GPU reservation release during session replacement failed; exact reservation IDs durably queued"
+                        );
                     }
-                    return Err(error);
+                    SessionGpuReleaseOutcome::FailedNotDurable { error, .. } => {
+                        return Err(error);
+                    }
                 }
             }
             clear_current_live_session_non_gpu_resources(&old_state).await;
@@ -206,15 +249,28 @@ pub async fn create(
                 ));
             }
             new_epoch = state.allocate_live_session_epoch()?;
-            acquired_reservation = acquire_session_reservation_for_create(
+            let new_owner_generation = format!("{}:{new_epoch}", state.request_scope_instance_id);
+            acquired_handoff = acquire_session_reservation_for_create(
                 &state,
                 &session_id,
                 name,
                 validated_gpu_ir.as_ref(),
                 &mut scene_document,
                 None,
+                Some(new_owner_generation),
             )
             .await?;
+            scene_resource = match SceneResource::from_scene_document(scene_document.clone()) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    if let Some(handoff) = acquired_handoff {
+                        rollback_acquired_handoff(&state, &session_id, handoff).await;
+                    }
+                    return Err(ApiError::internal(format!(
+                        "failed to serialize empty authoring scene: {error}"
+                    )));
+                }
+            };
             replaced_old_id = None;
             make_current = state.current_session_id().is_none();
         }
@@ -235,20 +291,34 @@ pub async fn create(
             ));
         }
         new_epoch = state.allocate_live_session_epoch()?;
-        acquired_reservation = acquire_session_reservation_for_create(
+        let new_owner_generation = format!("{}:{new_epoch}", state.request_scope_instance_id);
+        acquired_handoff = acquire_session_reservation_for_create(
             &state,
             &session_id,
             name,
             validated_gpu_ir.as_ref(),
             &mut scene_document,
             None,
+            Some(new_owner_generation),
         )
         .await?;
+        scene_resource = match SceneResource::from_scene_document(scene_document.clone()) {
+            Ok(scene) => scene,
+            Err(error) => {
+                if let Some(handoff) = acquired_handoff {
+                    rollback_acquired_handoff(&state, &session_id, handoff).await;
+                }
+                return Err(ApiError::internal(format!(
+                    "failed to serialize empty authoring scene: {error}"
+                )));
+            }
+        };
         replaced_old_id = None;
         make_current = true;
     }
 
-    let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document.clone());
+    let acquired_reservation = acquired_handoff.map(|handoff| handoff.record);
+    let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document);
 
     {
         let mut current = new_ctx.current_live_state.write().await;
@@ -282,11 +352,7 @@ pub async fn create(
     )
     .await?;
 
-    let scene = SceneResource::from_scene_document(scene_document).map_err(|error| {
-        ApiError::internal(format!(
-            "failed to serialize empty authoring scene: {error}"
-        ))
-    })?;
+    let scene = scene_resource;
     Ok((
         StatusCode::CREATED,
         Json(CreateSessionResponse {
@@ -397,7 +463,7 @@ pub async fn delete_session(
     // exact target `reservation_ids` BEFORE removing the session from
     // `live_sessions` or clearing `current_live_state`.
     let gpu_outcome = release_or_persist_session_gpu_reservations(&target_state, &session_id).await;
-    if let SessionGpuReleaseOutcome::FailedNotDurable { error } = gpu_outcome {
+    if let SessionGpuReleaseOutcome::FailedNotDurable { error, .. } = gpu_outcome {
         return Err(error);
     }
     let retired_epoch = state.allocate_live_session_epoch()?;
@@ -437,6 +503,77 @@ fn validated_execution(
     })
 }
 
+async fn rollback_acquired_handoff(
+    state: &AppState,
+    session_id: &str,
+    handoff: fullmag_runner::gpu_reservations::GpuReservationHandoffOutcome,
+) {
+    let target =
+        fullmag_runner::gpu_reservations::PendingReservationTarget::from_record(&handoff.record);
+    let rollback_reg = state.gpu_reservations.clone();
+    let rollback_id = handoff.record.reservation_id.clone();
+    let rollback_owner = session_id.to_string();
+    let replaced_records = handoff.replaced_records;
+    let outcome = tokio::task::spawn_blocking(move || {
+        rollback_reg.rollback_owner_handoff(&rollback_id, &rollback_owner, replaced_records)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(fullmag_runner::gpu_reservations::GpuReservationError::Conflict {
+            gpu_uuid,
+            held_by,
+        })) => {
+            // `rollback_owner_handoff` already committed removal of `handoff.record`;
+            // only restoration of a prior GPU conflicted with another owner.
+            tracing::warn!(
+                session_id = %session_id,
+                gpu_uuid = %gpu_uuid,
+                held_by_owner = %held_by.owner_id,
+                "new replacement GPU lease rolled back, but prior GPU was already claimed by another owner"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                session_id = %session_id,
+                reservation_id = %target.reservation_id,
+                error = %err,
+                "failed to roll back newly acquired GPU reservation; marking exact lease pending release"
+            );
+            let reg = state.gpu_reservations.clone();
+            let owner = session_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                reg.mark_targets_release_pending(
+                    fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                    &owner,
+                    vec![target],
+                    None,
+                )
+            })
+            .await;
+        }
+        Err(join_err) => {
+            tracing::error!(
+                session_id = %session_id,
+                reservation_id = %target.reservation_id,
+                error = %join_err,
+                "GPU reservation rollback task failed; marking exact lease pending release"
+            );
+            let reg = state.gpu_reservations.clone();
+            let owner = session_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                reg.mark_targets_release_pending(
+                    fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                    &owner,
+                    vec![target],
+                    None,
+                )
+            })
+            .await;
+        }
+    }
+}
+
 async fn acquire_session_reservation_for_create(
     state: &Arc<AppState>,
     session_id: &str,
@@ -444,7 +581,8 @@ async fn acquire_session_reservation_for_create(
     validated_gpu_ir: Option<&fullmag_ir::GpuResourcesIR>,
     scene_document: &mut SceneDocument,
     replacing_session_id: Option<&str>,
-) -> Result<Option<fullmag_runner::gpu_reservations::GpuReservationRecord>, ApiError> {
+    owner_generation: Option<String>,
+) -> Result<Option<fullmag_runner::gpu_reservations::GpuReservationHandoffOutcome>, ApiError> {
     let Some(gpu_ir) = validated_gpu_ir.filter(|gpu| {
         gpu.allocation_mode == fullmag_ir::GpuAllocationModeIR::SessionReserved
     }) else {
@@ -459,13 +597,14 @@ async fn acquire_session_reservation_for_create(
         ttl_ms: None,
         label: Some(format!("Session '{name}'")),
     };
-    let (record, _reason) =
+    let (outcome, _reason) =
         crate::router_v2::handlers::sessions::gpu_reservation::acquire_session_gpu_reservation_with_handoff(
             state,
             session_id,
             name,
             &reserve_req,
             replacing_session_id,
+            owner_generation,
         )
         .await?;
 
@@ -477,11 +616,11 @@ async fn acquire_session_reservation_for_create(
                 && gpu.device_uuids.is_empty()
             {
                 gpu.selector = fullmag_ir::GpuSelectorIR::Required;
-                gpu.device_uuids = vec![record.gpu_uuid.clone()];
+                gpu.device_uuids = vec![outcome.record.gpu_uuid.clone()];
             }
         }
     }
-    Ok(Some(record))
+    Ok(Some(outcome))
 }
 
 pub(crate) fn create_empty_scene_document(

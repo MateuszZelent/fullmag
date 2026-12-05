@@ -407,6 +407,16 @@ pub(crate) struct AppState {
     /// exercise concurrent reservation contention and commit failure rollback.
     #[cfg(test)]
     pub before_scene_commit_hook: Arc<Mutex<Option<BeforeSceneCommitHook>>>,
+    /// Test-only fault injector forcing a failure immediately after a GPU-to-GPU
+    /// session replacement handoff completes, verifying atomic `rollback_owner_handoff`.
+    #[cfg(test)]
+    pub fail_next_replace_after_handoff_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only hook invoked inside `GET /model/script` right between rendering
+    /// a stale generated canonical script and acquiring the CAS commit write lock,
+    /// allowing deterministic interleaving with concurrent `POST /model/script/save`.
+    #[cfg(test)]
+    pub before_generated_script_refresh_commit_hook:
+        Arc<Mutex<Option<BeforeGeneratedScriptRefreshCommitHook>>>,
     /// Active `LiveSessionContext` bound to this `AppState` handle (dereferenced by handlers).
     pub bound_session: Arc<LiveSessionContext>,
 }
@@ -801,6 +811,13 @@ pub(crate) struct BeforeSceneCommitHook {
     pub entered: Arc<tokio::sync::Notify>,
     pub resume: Arc<tokio::sync::Notify>,
     pub fail_with_message: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct BeforeGeneratedScriptRefreshCommitHook {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone)]

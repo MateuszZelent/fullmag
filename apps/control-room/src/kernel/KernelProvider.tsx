@@ -292,6 +292,7 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   commands.register(
     createOpenAnalyzeForSourceCommand({
       analysisContext: analysisContextStore,
+      api,
       layout,
     }),
   );

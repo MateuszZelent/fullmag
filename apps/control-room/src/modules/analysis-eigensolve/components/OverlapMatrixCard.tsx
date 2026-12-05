@@ -1,7 +1,8 @@
 "use client";
 
-import { useRef, type JSX } from "react";
+import { useContext, useRef, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -34,6 +35,7 @@ export function OverlapMatrixCard({
   bundle,
   loader = eigensolveBulkModeLoader,
 }: OverlapMatrixCardProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const abortRef = useRef<AbortController | null>(null);
   const progress = useEigensolveSelector((s) => s.bulkLoadProgress);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
@@ -53,6 +55,7 @@ export function OverlapMatrixCard({
 
     const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes);
     void loader.loadModes(requests, {
+      ...(kernel?.api ? { clientOptions: { api: kernel.api, sessionless: true } } : {}),
       signal: controller.signal,
       onProgress: (p) => {
         eigensolveModuleStore.patchState({ bulkLoadProgress: p });
