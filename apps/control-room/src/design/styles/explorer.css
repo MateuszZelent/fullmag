@@ -956,7 +956,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--fm-space-1);
-  padding-top: var(--fm-space-0-5, 2px);
+  padding-top: 2px;
 }
 
 .fm-explorer-errors__filters {

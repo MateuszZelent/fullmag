@@ -1,6 +1,6 @@
 "use client";
 
-import { Timer } from "lucide-react";
+import { History, Timer } from "lucide-react";
 
 import type {
   GpuTelemetryResource,
@@ -12,6 +12,8 @@ import type {
 } from "@/kernel/resources/useActiveLaneCapabilities";
 import { DEFAULT_GPU_SELECTION_DRAFT } from "@/shared/compute/gpuSelectionModel";
 
+import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
+import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
   normalizeDemagRealizationForLane,
@@ -698,4 +700,26 @@ export function buildStudyDefaultSolverSection(): InspectorSectionSpec<StudyExec
             },
           ],
         };
+}
+
+export function buildStudyExecutionRunsBatchesSection(): InspectorSectionSpec<StudyExecutionDraft> {
+  return {
+    id: "execution-runs-batches",
+    title: "Execution Runs & Parameter Batches",
+    icon: History,
+    modeTabId: "hardware",
+    defaultOpen: false,
+    rows: [
+      {
+        type: "custom" as const,
+        wide: true,
+        render: () => (
+          <div className="grid gap-3">
+            <ProjectRunsSection />
+            <ProjectBatchesSection />
+          </div>
+        ),
+      },
+    ],
+  };
 }

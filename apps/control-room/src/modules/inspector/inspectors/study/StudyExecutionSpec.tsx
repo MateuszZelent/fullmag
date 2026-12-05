@@ -3,7 +3,6 @@
 import {
   Cpu,
   Gauge,
-  History,
   Magnet,
   Sliders,
 } from "lucide-react";
@@ -42,8 +41,6 @@ import { GpuTargetPicker } from "@/shared/compute/GpuTargetPicker";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../template";
-import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
-import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import type {
   StudyExecutionProfileAssignment,
 } from "../../panels/StudyExecutionProfileModel";
@@ -80,6 +77,7 @@ import {
   applyStudyExecutionDraftToGlobal,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
+  buildStudyExecutionRunsBatchesSection,
   createFallbackStudyExecutionBaseline,
 } from "./StudyExecutionModelAndSolver";
 export function StudyExecutionInspectorPanel({
@@ -897,27 +895,7 @@ function StudyExecutionInspectorPanelView({
         },
         buildStudyDefaultSolverSection(),
         ...(canSubscribeResources && !testSnapshot
-          ? [
-              {
-                id: "execution-runs-batches",
-                title: "Execution Runs & Parameter Batches",
-                icon: History,
-                modeTabId: "hardware",
-                defaultOpen: false,
-                rows: [
-                  {
-                    type: "custom" as const,
-                    wide: true,
-                    render: () => (
-                      <div className="grid gap-3">
-                        <ProjectRunsSection />
-                        <ProjectBatchesSection />
-                      </div>
-                    ),
-                  },
-                ],
-              },
-            ]
+          ? [buildStudyExecutionRunsBatchesSection()]
           : []),
       ],
       commitBar: {
