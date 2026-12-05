@@ -31036,8 +31036,12 @@ async fn compact_session_export_restores_stl_after_removing_the_original_upload(
         snapshot.scene_document = Some(
             serde_json::from_value(serde_json::json!({
                 "version": "scene.v2", "revision": 3,
+                "materials": [{
+                    "id": "material:permalloy", "name": "Permalloy",
+                    "properties": {"Ms": 800000.0, "Aex": 13e-12, "alpha": 0.02},
+                }],
                 "objects": [{
-                    "id": "body", "name": "Body", "material_ref": "",
+                    "id": "body", "name": "Body", "material_ref": "material:permalloy",
                     "geometry": {
                         "geometry_kind": "ImportedGeometry",
                         "geometry_params": {"format": "stl", "source": source, "scale": 1e-9},
