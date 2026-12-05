@@ -1036,3 +1036,57 @@ export function hasOutOfPlaneShapeNormalComponent(
   if (!normRes.ok) return false;
   return Math.abs(normRes.unit[2]) > SHAPE_NORMAL_ZERO_TOL;
 }
+
+/* ── v2.2 Finite-Strain Green–Lagrange Elasticity Helpers ── */
+
+export type ElasticKinematicsKind = "small_strain" | "green_lagrange";
+export type FiniteStrainConstitutiveModelKind = "saint_venant_kirchhoff" | "neo_hookean";
+
+export const ELASTIC_KINEMATICS_LABELS: Record<ElasticKinematicsKind, string> = {
+  small_strain: "Small strain (linear)",
+  green_lagrange: "Green–Lagrange (finite strain)",
+};
+
+export const FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS: Record<
+  FiniteStrainConstitutiveModelKind,
+  string
+> = {
+  saint_venant_kirchhoff: "Saint Venant–Kirchhoff (SVK)",
+  neo_hookean: "Compressible Neo-Hookean (isotropic)",
+};
+
+export const FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE =
+  "Green–Lagrange finite-strain elasticity uses Total-Lagrangian FP64 quasistatic/elastodynamic solvers and is incompatible with linear Eigenmodes or FrequencyResponse stages.";
+
+export function normalizeElasticKinematics(value: unknown): ElasticKinematicsKind {
+  return value === "green_lagrange" ? "green_lagrange" : "small_strain";
+}
+
+export function normalizeFiniteStrainConstitutiveModel(
+  value: unknown,
+): FiniteStrainConstitutiveModelKind {
+  if (value === "neo_hookean") return "neo_hookean";
+  return "saint_venant_kirchhoff";
+}
+
+/**
+ * Live fail-closed compatibility validation matching
+ * `crates/fullmag-ir/src/validation.rs::validate_v22_mechanics_extensions`:
+ * - `constitutive_model === "neo_hookean"` requires `kinematics === "green_lagrange"`
+ * - `constitutive_model === "neo_hookean"` requires `isotropic` elastic stiffness symmetry.
+ */
+export function validateFiniteStrainElasticityCompatibility(
+  kinematics: ElasticKinematicsKind,
+  constitutiveModel: FiniteStrainConstitutiveModelKind,
+  elasticSymmetry: string,
+): string | null {
+  if (constitutiveModel === "neo_hookean") {
+    if (kinematics !== "green_lagrange") {
+      return "Neo-Hookean hyperelasticity requires Green–Lagrange finite-strain kinematics (kinematics='green_lagrange').";
+    }
+    if (elasticSymmetry !== "isotropic") {
+      return "Compressible Neo-Hookean hyperelasticity requires isotropic elastic stiffness symmetry.";
+    }
+  }
+  return null;
+}

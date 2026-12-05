@@ -130,6 +130,12 @@ enum MechFieldSnapshotId : uint32_t {
     kMechFieldOmegaLatDot = FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, /* 11: cell-avg 0.5*curl(v) [rad/s], 3/cell */
     kMechFieldSigmaEdh = FULLMAG_FDM_MECH_FIELD_SIGMA_EDH,        /* 12: cell-avg sigma_EdH [yz,xz,xy] [Pa], 3/cell */
     kMechFieldPressure = FULLMAG_FDM_MECH_FIELD_PRESSURE,         /* 13: mixed u-p cell pressure p_c [Pa], 1/cell */
+    kMechFieldGlStrain = FULLMAG_FDM_MECH_FIELD_GL_STRAIN,        /* 14: GL engineering Voigt [E11,E22,E33,2E23,2E13,2E12], 6/cell */
+    kMechFieldPk2Stress = FULLMAG_FDM_MECH_FIELD_PK2_STRESS,      /* 15: PK2 Voigt [S11,S22,S33,S23,S13,S12], 6/cell */
+    kMechFieldPk1Stress = FULLMAG_FDM_MECH_FIELD_PK1_STRESS,      /* 16: PK1 3x3 row-major, 9/cell */
+    kMechFieldPhiE = FULLMAG_FDM_MECH_FIELD_PHI_E,                /* 17: cell-center electric potential phi_e [V], 1/cell */
+    kMechFieldEField = FULLMAG_FDM_MECH_FIELD_E_FIELD,            /* 18: cell-center E = -grad(phi_e) [V/m], 3/cell */
+    kMechFieldDField = FULLMAG_FDM_MECH_FIELD_D_FIELD,            /* 19: cell-center D = e:eps + eps^S E [C/m^2], 3/cell */
 };
 
 /* ── Device material table entry (1-based indexed; 0 = air/void) ── */
@@ -409,10 +415,13 @@ struct DeviceRbmNullspace {
 struct FdmElasticCudssSolver {
     bool initialized = false;
     bool is_mixed_up = false;
+    bool is_piezo_coupled = false;
     uint32_t n_dof = 0;       /* displacement DOF count N_u */
     uint32_t n_p_dof = 0;     /* pressure cell DOF count N_p (active cells when is_mixed_up) */
-    uint32_t n_tot_dof = 0;   /* N_u (SPD) or N_u + N_p (mixed u-p) */
+    uint32_t n_phi_dof = 0;   /* piezoelectric DOF count N_phi (when is_piezo_coupled) */
+    uint32_t n_tot_dof = 0;   /* N_u (SPD) or N_u + N_p (mixed u-p) or N_u + N_phi (piezo saddle) */
     double alpha_p = 1.0;     /* pressure scaling mu_ref / h_ref */
+    double alpha_phi = 1.0;   /* piezo potential scaling sqrt(mu_ref / eps_ref) */
     uint64_t nnz_lower = 0;
     uint64_t estimated_vram_bytes = 0;
     cudssHandle_t handle = nullptr;
@@ -580,6 +589,293 @@ struct FdmImplicitHhtWorkspace {
     double *d_p_stress_shift = nullptr;
     double *d_p_reduce = nullptr;
     double *d_f0_x = nullptr, *d_f0_y = nullptr, *d_f0_z = nullptr;
+};
+
+/* ── Track B2 (v2.2) Schoenberg Linear-Slip Interfaces & Green-Lagrange Finite-Strain GPU State ── */
+struct DeviceSchoenbergInterface {
+    uint32_t material_id_a;
+    uint32_t material_id_b;
+    uint32_t axis;
+    uint8_t has_offdiag_k;
+    uint8_t has_offdiag_d;
+    uint16_t pad0;
+    double k_lab[3][3];
+    double d_lab[3][3];
+};
+
+struct DeviceSchoenbergFaceSplit {
+    uint32_t face_idx;
+    uint32_t iface_idx;
+    int32_t c_minus;
+    int32_t c_plus;
+    uint8_t axis;
+    uint8_t tan_axes[2];
+    uint8_t pad0;
+    uint8_t tan_slip_counts[2];
+    uint16_t pad1;
+    uint32_t tan_slip_edges[2][4];
+    double area;
+    double k_nn;
+    double d_nn;
+    double mass_minus;
+    double mass_plus;
+    double rayleigh_minus;
+    double rayleigh_plus;
+    double abl_minus;
+    double abl_plus;
+};
+
+struct DeviceSchoenbergEdgeSlip {
+    uint32_t edge_idx;
+    uint32_t iface_idx;
+    uint8_t family;
+    uint8_t normal_is_q;
+    uint8_t slip_comp;
+    uint8_t pad0;
+    double area_e;
+    double h_axis;
+    double k_slip;
+    double d_slip;
+};
+
+struct DeviceV22State {
+    bool has_v22 = false;
+    bool has_schoenberg = false;
+    bool has_green_lagrange = false;
+    bool has_offdiag_interface = false;
+    bool has_viscous_interface = false;
+    uint32_t kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
+    uint32_t newton_max_iterations = 25u;
+    uint32_t load_steps = 1u;
+    double newton_rtol = 1.0e-10;
+    double newton_atol = 1.0e-12;
+    double dt_mech_v22_s = 0.0;
+
+    /* Packed vector offsets for unified GPU Newton-PCG / HHT / Verlet operators */
+    uint32_t n_interfaces = 0u;
+    uint32_t n_split = 0u;
+    uint32_t n_slip = 0u;
+    uint64_t off_ux = 0u;
+    uint64_t off_uy = 0u;
+    uint64_t off_uz = 0u;
+    uint64_t off_usp = 0u;
+    uint64_t off_g = 0u;
+    uint64_t off_w = 0u;
+    uint64_t n_pack = 0u;
+
+    /* Host topology copies */
+    std::vector<uint32_t> h_mat_kinematics;
+    std::vector<uint32_t> h_mat_constitutive;
+    std::vector<DeviceSchoenbergInterface> h_interfaces;
+    std::vector<DeviceSchoenbergFaceSplit> h_split_faces;
+    std::vector<DeviceSchoenbergEdgeSlip> h_slip_edges;
+
+    /* Device topology & material v2.2 metadata (setup-allocated via ws_alloc) */
+    uint32_t *d_mat_kinematics = nullptr;
+    uint32_t *d_mat_constitutive = nullptr;
+    DeviceSchoenbergInterface *d_interfaces = nullptr;
+    DeviceSchoenbergFaceSplit *d_split_faces = nullptr;
+    DeviceSchoenbergEdgeSlip *d_slip_edges = nullptr;
+    uint32_t *d_face_to_split[3]{};
+    uint32_t *d_edge_to_slip[3]{};
+    uint8_t *d_face_free_mask = nullptr; /* n_fx + n_fy + n_fz: 1 if active && !is_dirichlet */
+
+    /* Primary & rollback/predictor v2.2 state arrays (setup-allocated) */
+    double *d_u_split_plus = nullptr;
+    double *d_v_split_plus = nullptr;
+    double *d_a_split_plus = nullptr;
+    double *d_u_split_plus_pre = nullptr;
+    double *d_v_split_plus_pre = nullptr;
+    double *d_a_split_plus_pre = nullptr;
+    double *d_u_split_plus_pred = nullptr;
+    double *d_v_split_plus_pred = nullptr;
+    double *d_a_split_plus_pred = nullptr;
+
+    double *d_edge_slip_w = nullptr;
+    double *d_edge_slip_w_dot = nullptr;
+    double *d_edge_slip_w_pre = nullptr;
+    double *d_edge_slip_w_dot_pre = nullptr;
+    double *d_edge_slip_w_pred = nullptr;
+    double *d_edge_slip_w_dot_pred = nullptr;
+
+    double *d_gl_ghost_g = nullptr;
+    double *d_gl_ghost_g_dot = nullptr;
+    double *d_gl_ghost_g_pre = nullptr;
+    double *d_gl_ghost_g_dot_pre = nullptr;
+    double *d_gl_ghost_g_pred = nullptr;
+    double *d_gl_ghost_g_dot_pred = nullptr;
+    bool ghost_seeded = false;
+    bool ghost_seeded_pre = false;
+    bool ghost_seeded_pred = false;
+    bool hht_initialized = false;
+    bool hht_initialized_pre = false;
+    bool hht_initialized_pred = false;
+
+    /* Per-cell nonlinear kinematics & tangent cache (setup-allocated) */
+    double *d_cell_f_mat = nullptr;      /* 9 * n_cells */
+    double *d_cell_s_tot_mat = nullptr;  /* 9 * n_cells */
+    double *d_cell_d_mat = nullptr;      /* 36 * n_cells */
+    double *d_cell_h_mat = nullptr;      /* 9 * n_cells */
+    double *d_cell_pk1_mat = nullptr;    /* 9 * n_cells */
+    double *d_cell_e_voigt = nullptr;    /* 6 * n_cells (engineering Voigt) */
+    double *d_cell_s_el_voigt = nullptr; /* 6 * n_cells (elastic PK2 Voigt) */
+    double *d_cell_psi = nullptr;        /* n_cells */
+    double *d_cell_rot_stress = nullptr; /* 3 * n_cells */
+    double *d_cell_omega_v22 = nullptr;  /* 3 * n_cells */
+
+    /* Per-edge gradient & force scratch (setup-allocated) */
+    double *d_edge_g1[3]{};
+    double *d_edge_g2[3]{};
+    double *d_edge_g1_dot[3]{};
+    double *d_edge_g2_dot[3]{};
+    double *d_edge_g1_force[3]{};
+    double *d_edge_g2_force[3]{};
+
+    /* Packed solver scratch vectors (length n_pack, ALL setup-allocated -> 0 step allocs!) */
+    double *d_pack_u = nullptr;
+    double *d_pack_v = nullptr;
+    double *d_pack_u_trial = nullptr;
+    double *d_pack_v_trial = nullptr;
+    double *d_pack_res = nullptr;
+    double *d_pack_rhs = nullptr;
+    double *d_pack_du = nullptr;
+    double *d_pack_r = nullptr;
+    double *d_pack_z = nullptr;
+    double *d_pack_p = nullptr;
+    double *d_pack_ap = nullptr;
+    double *d_pack_diag_inv = nullptr;
+    double *d_pack_u_n = nullptr;
+    double *d_pack_v_n = nullptr;
+    double *d_pack_a_n = nullptr;
+    double *d_pack_f0 = nullptr;
+    double *d_pack_a_curr = nullptr;
+    double *d_pack_a_pre = nullptr;
+    double *d_pack_a_pred = nullptr;
+    double *d_pack_tmp_dof = nullptr; /* n_dof for RBM projection */
+
+    /* Reduction scalars & fail-closed flags (setup-allocated) */
+    double *d_scalars = nullptr; /* 16 doubles */
+    int *d_inversion_flag = nullptr;
+
+    /* Host-cached v2.2 telemetry */
+    uint32_t last_newton_iterations = 0u;
+    uint32_t total_newton_iterations = 0u;
+    double last_newton_rel_residual = 0.0;
+    double last_interface_energy_j = 0.0;
+    double min_deformation_jacobian = 1.0;
+    double max_green_lagrange_strain = 0.0;
+};
+
+/* ── Track B1: Device Coupled Piezoelectricity & IDT Electrodes Workspace (`piezo_gpu.cu`) ── */
+struct DevicePiezoMaterial {
+    uint32_t active;
+    uint32_t pad0;
+    double e_voigt[18];
+    double eps_s[3][3];
+    double free_charge_density;
+};
+
+struct DevicePiezoCellData {
+    uint64_t cell_idx;
+    uint32_t phi_dof;
+    uint16_t mat_id;
+    uint8_t k_count;
+    uint8_t oc_count;
+    uint8_t slot_kind[6];
+    uint8_t k_slots[6];
+    uint8_t oc_slots[6];
+    uint8_t pad0[6];
+    int32_t slot_bc_idx[6];
+    int32_t slot_d0[6];
+    int32_t slot_d1[6];
+    double slot_bc_weight[6];
+    double slot_w0[6];
+    double slot_w1[6];
+    double slot_dir_scale[6];
+    double e6[6][6];
+    double e_tilde[6][6];
+    double p_tilde[6][6];
+    double c_oc[6][6];
+    double oc_from_k[6][6];
+    double oc_from_eps[6][6];
+};
+
+struct DevicePiezoWorkspace {
+    bool active = false;
+    bool has_any_shear_coupling = false;
+    bool use_cudss = false;
+    uint32_t n_pcell = 0;
+    uint32_t n_float = 0;
+    uint32_t n_dof = 0;
+    uint32_t bc_count = 0;
+    uint32_t gauss_solver_policy = FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO;
+    double gauss_rel_tol = 1.0e-12;
+    double gauss_abs_tol = 1.0e-15;
+    uint64_t nnz_full = 0;
+    uint64_t nnz_lower = 0;
+
+    /* Host copies retained for coupled quasistatic cuDSS saddle-point assembly */
+    std::vector<DevicePiezoMaterial> h_materials;
+    std::vector<DevicePiezoCellData> h_cells;
+    std::vector<uint8_t> h_is_gauge_pinned;
+    std::vector<int32_t> h_full_row_ptr;
+    std::vector<int32_t> h_full_col_idx;
+    std::vector<double> h_full_vals;
+
+    /* Device setup-resident tables (allocated via context_gpu_workspace_cuda_malloc!) */
+    DevicePiezoMaterial *d_materials = nullptr;
+    fullmag_fdm_electric_bc_desc_v1 *d_bcs = nullptr;
+    double *d_env_times = nullptr;
+    double *d_env_values = nullptr;
+    double *d_floating_charges = nullptr;
+    DevicePiezoCellData *d_cells = nullptr;
+    uint8_t *d_is_gauge_pinned = nullptr;
+
+    /* Device CSR of K_{phi,phi} (full for SpMV/residual/PCG; lower for cuDSS SPD) */
+    int32_t *d_full_row_ptr = nullptr;
+    int32_t *d_full_col_idx = nullptr;
+    double *d_full_vals = nullptr;
+    double *d_diag_inv = nullptr;
+
+    /* Pre-factorized cuDSS SPD solver for K_{phi,phi} */
+    int32_t *d_low_row_ptr = nullptr;
+    int32_t *d_low_col_idx = nullptr;
+    double *d_low_vals = nullptr;
+    cudssHandle_t cudss_handle = nullptr;
+    cudssConfig_t cudss_config = nullptr;
+    cudssData_t cudss_data = nullptr;
+    cudssMatrix_t cudss_mat_a = nullptr;
+    cudssMatrix_t cudss_vec_b = nullptr;
+    cudssMatrix_t cudss_vec_x = nullptr;
+    cudaEvent_t ev_pre = nullptr;
+    cudaEvent_t ev_post = nullptr;
+
+    /* Pre-allocated zero-step-allocation hot-loop & observable buffers */
+    double *d_bc_voltages = nullptr;       /* max(bc_count, 1) */
+    double *d_rhs_phi = nullptr;           /* n_dof */
+    double *d_phi_dofs = nullptr;          /* n_dof */
+    double *d_phi_dofs_pre = nullptr;      /* n_dof rollback */
+    double *d_phi_dofs_pred = nullptr;     /* n_dof predictor */
+    double *d_pcg_r = nullptr;             /* n_dof */
+    double *d_pcg_z = nullptr;             /* n_dof */
+    double *d_pcg_p = nullptr;             /* n_dof */
+    double *d_pcg_ap = nullptr;            /* n_dof */
+    double *d_cell_phi_e = nullptr;        /* n_cells */
+    double *d_cell_e_field = nullptr;      /* 3 * n_cells */
+    double *d_cell_d_field = nullptr;      /* 3 * n_cells */
+    double *d_cell_sigma_piezo = nullptr;  /* 6 * n_cells */
+    double *d_cell_sigma_prev = nullptr;   /* 6 * n_cells (saddle matvec scratch) */
+    double *d_pcell_e_elec = nullptr;      /* n_pcell */
+    double *d_pcell_e_coup = nullptr;      /* n_pcell */
+    double *d_piezo_reduce = nullptr;      /* 8 doubles: [e_elec, e_coup, max_phi, res2, rhs2, max_dg, max_g, tmp] */
+    double *d_ghost_prev = nullptr;        /* max(n_ghost, 1) */
+
+    /* Host-cached scalar observables (refreshed by elasto_get_piezo_scalars / elasto_get_scalars) */
+    double last_e_elec_j = 0.0;
+    double last_e_coup_j = 0.0;
+    double last_h_piezo_j = 0.0;
+    double last_gauss_residual_norm = 0.0;
+    double last_max_abs_phi_e_v = 0.0;
 };
 
 /* ── Master GPU Elastodynamics Workspace owned by Context ── */
@@ -795,6 +1091,8 @@ struct ElastodynamicsDeviceWorkspace {
     FdmSpectralZThomasPcgSolver spectral_pcg{};
     FdmImexZWorkspace imex_z{};
     FdmImplicitHhtWorkspace hht{};
+    DeviceV22State v22{};
+    DevicePiezoWorkspace piezo{};
 
     /* Reduction scratch & latest scalar observables (host-cached) */
     double *d_energy_reduce = nullptr; /* 8 doubles: [e_el, e_kin, e_mel, max_u, max_eps, eta_u, res_num, res_den] */
@@ -942,6 +1240,51 @@ bool elasto_bind_workspace(
 bool elasto_set_v21_physics_c(
     Context &ctx,
     const fullmag_fdm_elastodynamics_v21_physics_desc_v1 &desc);
+bool elasto_set_v22_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_v22_desc_v1 &desc);
+bool elasto_get_v22_telemetry_c(
+    const Context &ctx,
+    fullmag_fdm_elastodynamics_v22_telemetry_v1 &out_telemetry);
+void elasto_v22_free(Context &ctx);
+bool elasto_v22_solve_quasistatic_gpu(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    cudaStream_t stream);
+bool elasto_v22_verlet_substep_gpu(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+bool elasto_v22_hht_substep_gpu(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+bool elasto_v22_eval_h_mel_and_energies_gpu(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream);
+bool elasto_v22_reconstruct_and_copy_field_f64(
+    Context &ctx,
+    uint32_t field_id,
+    double *host_out,
+    uint64_t host_len,
+    cudaStream_t stream);
+bool elasto_v22_snapshot_copy_async(
+    Context &ctx,
+    int dir, /* 0=primary->pre, 1=pre->primary, 2=primary->pred, 3=pred->primary */
+    cudaStream_t stream);
+bool elasto_v22_run_gpu_probe(
+    const char *case_name,
+    std::string &out_json,
+    std::string &err_out);
 void elasto_free_workspace(Context &ctx);
 bool elasto_push_magnetization_to_mech(
     Context &ctx,
@@ -1028,7 +1371,8 @@ bool elasto_evaluate_forces_fp64(
     cudaStream_t stream,
     ElasticStiffnessModeId stiff_mode = kStiffFull,
     const double *d_cell_p_shift = nullptr,
-    const double *d_dm_dt_override = nullptr);
+    const double *d_dm_dt_override = nullptr,
+    bool freeze_zero_phi = false);
 bool elasto_solve_boundary_ghost_shear_fp64(
     Context &ctx,
     const double *d_m_mech,
@@ -1038,7 +1382,8 @@ bool elasto_solve_boundary_ghost_shear_fp64(
     cudaStream_t stream,
     ElasticStiffnessModeId stiff_mode = kStiffFull,
     const double *d_cell_sigma_edh = nullptr,
-    const double *d_cell_p_shift = nullptr);
+    const double *d_cell_p_shift = nullptr,
+    const double *d_extra_cell_stress = nullptr);
 bool elasto_solve_boundary_ghost_closure_ex(
     Context &ctx,
     const double *ux,
@@ -1061,7 +1406,8 @@ bool elasto_solve_boundary_ghost_closure_ex(
     cudaStream_t stream,
     ElasticStiffnessModeId stiff_mode = kStiffFull,
     const double *d_cell_sigma_edh = nullptr,
-    const double *d_cell_p_shift = nullptr);
+    const double *d_cell_p_shift = nullptr,
+    const double *d_extra_cell_stress = nullptr);
 bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream);
 bool elasto_eval_pure_viscous_forces_fp64(
     Context &ctx,
@@ -1246,6 +1592,48 @@ bool elasto_spectral_pcg_solve(
     double time_s,
     cudaStream_t stream);
 
+/* 9. piezo_gpu.cu (Track B1: Coupled 2D/3D Piezoelectricity & IDT Electrodes) */
+bool elasto_set_piezo_v1(
+    Context &ctx,
+    const fullmag_fdm_piezo_desc_v1 &desc);
+void elasto_free_piezo(Context &ctx);
+bool elasto_piezo_solve_for_strain_fp64(
+    Context &ctx,
+    const double *d_cell_eps_voigt,
+    double time_s,
+    bool homogeneous,
+    cudaStream_t stream);
+bool elasto_piezo_eval_given_phi_fp64(
+    Context &ctx,
+    const double *d_cell_eps_voigt,
+    const double *d_phi_dofs_in,
+    double phi_scale,
+    double time_s,
+    bool homogeneous,
+    double *d_out_sigma_piezo,
+    double *d_out_gauss_res_scaled,
+    double gauss_out_scale,
+    cudaStream_t stream);
+bool elasto_piezo_check_ghost_diff_fp64(
+    Context &ctx,
+    const double *d_cur,
+    const double *d_prev,
+    uint32_t n_ghost,
+    double &out_max_diff,
+    double &out_max_val,
+    cudaStream_t stream);
+bool elasto_piezo_check_vec_diff_fp64(
+    Context &ctx,
+    const double *d_cur,
+    const double *d_prev,
+    uint64_t n_len,
+    double &out_max_diff,
+    double &out_max_val,
+    cudaStream_t stream);
+bool elasto_get_piezo_scalars(
+    Context &ctx,
+    fullmag_fdm_piezo_scalars_v1 &out_scalars);
+
 /* Unified quasistatic dispatcher (direct cuDSS / GeometricMG / SpectralZThomasPCG) */
 bool elasto_solve_quasistatic(
     Context &ctx,
@@ -1266,14 +1654,17 @@ bool elasto_apply_stiffness_matvec_ex(
     double linear_viscous_ratio,
     cudaStream_t stream,
     bool with_rotation = true,
-    ElasticStiffnessModeId stiff_mode = kStiffFull);
+    ElasticStiffnessModeId stiff_mode = kStiffFull,
+    const double *d_extra_cell_stress = nullptr,
+    bool skip_internal_piezo = false);
 bool elasto_assemble_quasistatic_rhs(
     Context &ctx,
     const double *d_m_mech,
     double time_s,
     double *d_rhs_dof,
     cudaStream_t stream,
-    ElasticStiffnessModeId stiff_mode = kStiffFull);
+    ElasticStiffnessModeId stiff_mode = kStiffFull,
+    bool freeze_zero_phi = false);
 bool elasto_scatter_dof_to_padded_u(
     Context &ctx,
     const double *d_x_dof,

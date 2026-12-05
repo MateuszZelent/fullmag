@@ -108,6 +108,12 @@ pub enum QuantityId {
     OmegaLatDot,
     /// Antisymmetric Einstein-de Haas / Barnett stress [sigma_EdH_23, sigma_EdH_13, sigma_EdH_12] (Pa).
     SigmaEdh,
+    /// Quasi-electrostatic piezoelectric scalar potential phi_e (V).
+    PhiE,
+    /// Quasi-electrostatic piezoelectric electric field E = -grad(phi_e) [Ex, Ey, Ez] (V/m).
+    EField,
+    /// Piezoelectric electric displacement field D = e:eps + eps^S E [Dx, Dy, Dz] (C/m^2).
+    DField,
     /// Dimensionless phonon participation index chi_ph in [0, 1] per coupled eigenmode.
     ModeHybridizationIndex,
     /// Two-terminal / differential MTJ stack resistance.
@@ -209,6 +215,9 @@ impl QuantityId {
             Self::Pressure => "pressure",
             Self::OmegaLatDot => "omega_lat_dot",
             Self::SigmaEdh => "sigma_edh",
+            Self::PhiE => "phi_e",
+            Self::EField => "e_field",
+            Self::DField => "d_field",
             Self::ModeHybridizationIndex => "mode_hybridization_index",
             Self::MtjResistance => "mtj_resistance",
             Self::MtjConductance => "mtj_conductance",
@@ -296,6 +305,9 @@ impl QuantityId {
         Self::Pressure,
         Self::OmegaLatDot,
         Self::SigmaEdh,
+        Self::PhiE,
+        Self::EField,
+        Self::DField,
         Self::ModeHybridizationIndex,
         Self::MtjResistance,
         Self::MtjConductance,
@@ -407,6 +419,9 @@ pub fn normalize_quantity_id(requested: &str) -> Result<QuantityId, QuantityIdEr
         "pressure" => Ok(QuantityId::Pressure),
         "omega_lat_dot" => Ok(QuantityId::OmegaLatDot),
         "sigma_edh" => Ok(QuantityId::SigmaEdh),
+        "phi_e" | "piezo_phi" => Ok(QuantityId::PhiE),
+        "e_field" | "E_field" => Ok(QuantityId::EField),
+        "d_field" | "D_field" => Ok(QuantityId::DField),
         "mode_hybridization_index" => Ok(QuantityId::ModeHybridizationIndex),
         "mtj_resistance" => Ok(QuantityId::MtjResistance),
         "mtj_conductance" => Ok(QuantityId::MtjConductance),

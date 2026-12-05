@@ -90,7 +90,7 @@ async fn load_current_surface(
     object_id: &str,
 ) -> Result<(CurrentLiveRequestContext, LoadedSurface), ApiError> {
     let context = crate::capture_current_live_read_context(state).await?;
-    let (scene, script_path) = {
+    let (scene, script_path, imported_read_only) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -102,6 +102,7 @@ async fn load_current_surface(
                 .clone()
                 .ok_or_else(|| ApiError::not_found("no materialized authoring scene"))?,
             snapshot.session.script_path.clone(),
+            snapshot.runtime_status.code == "imported_read_only",
         )
     };
     let object = scene
@@ -133,11 +134,31 @@ async fn load_current_surface(
     } else {
         base.join(source)
     };
-    let roots = vec![
+    let mut roots = vec![
         state.repo_root.clone(),
         state.current_workspace_root.clone(),
         PathBuf::from("/user-data"),
     ];
+    // Imported workspaces are rooted at a private, preflighted archive. Scope
+    // this extra root to that archive's project directory and a pinned source.
+    let imports = crate::session_persistence::session_store_root(state).join("imports");
+    if imported_read_only {
+        let archived_source = object.geometry.source_asset.as_ref()
+            .and_then(|pin| pin.archive_path.strip_prefix("project/"));
+        let private_project = base.strip_prefix(&imports).ok()
+            .filter(|path| path.file_name().and_then(|leaf| leaf.to_str()) == Some("project"))
+            .and_then(FsPath::parent)
+            .and_then(FsPath::to_str)
+            .filter(|id| fullmag_session::repository_path::validate_store_id(id).is_ok())
+            .map(|id| format!("{id}/project"));
+        if let (Some(archive_path), Some(project_path)) = (archived_source, private_project) {
+            if source == base.join(archive_path)
+                && fullmag_session::repository_path::checked_path(&imports, &project_path).is_ok()
+            {
+                roots.push(base);
+            }
+        }
+    }
     let object_id = object_id.to_string();
     let loaded = tokio::task::spawn_blocking(move || {
         read_surface(

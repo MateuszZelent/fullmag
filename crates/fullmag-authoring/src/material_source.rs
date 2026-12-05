@@ -648,6 +648,8 @@ impl SceneMaterialSourceProperties {
             damping,
             absorbing_boundary: None,
             thermal_bath_enabled: false,
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
         })
     }
 
@@ -2815,6 +2817,8 @@ mod tests {
                 damping: fullmag_ir::MechanicalDampingIR::None,
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m1".into(),
@@ -2831,6 +2835,8 @@ mod tests {
                 },
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m2".into(),
@@ -2849,6 +2855,8 @@ mod tests {
                 },
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m3".into(),
@@ -2869,6 +2877,8 @@ mod tests {
                 },
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m4".into(),
@@ -2889,6 +2899,8 @@ mod tests {
                 },
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m5".into(),
@@ -2909,6 +2921,8 @@ mod tests {
                 damping: fullmag_ir::MechanicalDampingIR::None,
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
             fullmag_ir::ObjectElasticityModuleIR {
                 id: "m6".into(),
@@ -2924,6 +2938,8 @@ mod tests {
                 },
                 absorbing_boundary: None,
                 thermal_bath_enabled: false,
+                kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
             },
         ];
 

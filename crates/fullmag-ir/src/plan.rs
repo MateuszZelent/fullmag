@@ -1177,6 +1177,34 @@ pub enum FdmMechanicalSolverKindIR {
     ExplicitOnly,
 }
 
+/// Lab-frame resolved piezoelectric constitutive tensors lowered by `fullmag-plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedPiezoelectricMaterialPlanIR {
+    /// Lab-frame 3x6 piezoelectric stress tensor `e^lab = R * e^cryst * M_sigma(R)^T` [C/m^2].
+    pub e_voigt_lab_c_per_m2: [[f64; 6]; 3],
+    /// Lab-frame symmetric SPD clamped permittivity `eps^{S,lab} = R * eps^{S,cryst} * R^T` [F/m],
+    /// row-major upper triangle `[eps_11, eps_12, eps_13, eps_22, eps_23, eps_33]`.
+    pub epsilon_s_lab_upper_f_per_m: [f64; 6],
+    /// Minimum eigenvalue of `eps^{S,lab}` [F/m] (certified strictly `> 0`).
+    pub epsilon_s_min_eigenvalue_f_per_m: f64,
+    /// Prescribed free volume charge density `rho_free` [C/m^3].
+    #[serde(default)]
+    pub free_charge_density_c_per_m3: f64,
+}
+
+/// Resolved electrostatic / piezoelectric boundary condition bound to object/material identity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedElectricBoundaryPlanIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<u16>,
+    pub surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrode_index: Option<u32>,
+    pub bc: crate::ElectricBoundaryConditionIR,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedElasticMaterialPlanIR {
     pub material_id: u16,
@@ -1235,6 +1263,51 @@ pub struct ResolvedElasticMaterialPlanIR {
     /// Whether Barnett / Einstein-de Haas gyromagnetic coupling is enabled.
     #[serde(default)]
     pub include_barnett_gyromagnetic: bool,
+    /// Resolved continuum strain kinematics (`small_strain` or finite-strain `green_lagrange`).
+    #[serde(default, skip_serializing_if = "crate::ElasticKinematicsIR::is_small_strain")]
+    pub kinematics: crate::ElasticKinematicsIR,
+    /// Resolved finite-strain constitutive model (`saint_venant_kirchhoff` or `neo_hookean`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::FiniteStrainConstitutiveModelIR::is_default_svk"
+    )]
+    pub constitutive_model: crate::FiniteStrainConstitutiveModelIR,
+    /// Resolved lab-frame piezoelectric constitutive tensors (when piezoelectricity is attached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piezoelectric: Option<ResolvedPiezoelectricMaterialPlanIR>,
+}
+
+/// Planner-resolved compliant Schoenberg linear-slip mechanical interface between two elastic bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedMechanicalInterfacePlanIR {
+    pub id: String,
+    pub object_a: String,
+    pub object_b: String,
+    /// Resolved 1-based elastic material IDs matching `materials_voigt_lab`.
+    pub material_id_a: u16,
+    pub material_id_b: u16,
+    /// Unit interface normal `n` pointing from `object_a` to `object_b` (lab frame).
+    pub normal_lab: [f64; 3],
+    /// Orthonormal right-handed tangent vectors `(t1, t2)` with `t1 x t2 = n`.
+    pub tangent1_lab: [f64; 3],
+    pub tangent2_lab: [f64; 3],
+    /// Principal interface stiffnesses `[K_n, K_t1, K_t2]` > 0 [N/m^3 = Pa/m].
+    pub k_principal_pa_per_m: [f64; 3],
+    /// Principal passive viscous damping `[D_n, D_t1, D_t2]` >= 0 [Pa*s/m].
+    pub d_principal_pa_s_per_m: [f64; 3],
+    /// Pre-assembled symmetric SPD 3x3 lab-frame stiffness `K_if` [N/m^3],
+    /// upper triangle `[Kxx, Kxy, Kxz, Kyy, Kyz, Kzz]`.
+    pub k_lab_upper6_pa_per_m: [f64; 6],
+    /// Pre-assembled symmetric PSD 3x3 lab-frame damping `D_if` [Pa*s/m],
+    /// upper triangle `[Dxx, Dxy, Dxz, Dyy, Dyz, Dzz]`.
+    pub d_lab_upper6_pa_s_per_m: [f64; 6],
+    /// For FDM: resolved axis-aligned interface normal axis (`0=x, 1=y, 2=z`),
+    /// `None` for general curved FEM interfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdm_axis: Option<u8>,
+    /// Number of active grid cell-face or mesh facet pairs across this interface.
+    #[serde(default)]
+    pub contact_face_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1325,6 +1398,28 @@ pub struct FdmElastodynamicsPlanIR {
     /// saddle-point formulation is active.
     #[serde(default)]
     pub use_mixed_up_incompressible: bool,
+    /// Resolved compliant Schoenberg linear-slip acoustic interfaces on `mech_grid`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<ResolvedMechanicalInterfacePlanIR>,
+    /// Effective stage continuum kinematics (`green_lagrange` if any body or stage policy uses finite strain).
+    #[serde(default, skip_serializing_if = "crate::ElasticKinematicsIR::is_small_strain")]
+    pub kinematics: crate::ElasticKinematicsIR,
+    /// Resolved Newton-Raphson solver configuration when `kinematics == GreenLagrange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear_solver: Option<crate::NonlinearMechanicsSolverConfigIR>,
+    /// Whether coupled piezoelectricity (quasi-electrostatic Gauss law) is active on `Omega_piezo`.
+    #[serde(default)]
+    pub has_piezoelectricity: bool,
+    /// Resolved electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ResolvedElectricBoundaryPlanIR>,
+    /// Number of distinct floating equipotential electrode groups.
+    #[serde(default)]
+    pub floating_electrode_count: u32,
+    /// Number of connected piezoelectric components lacking any Dirichlet voltage pin
+    /// (requiring 1 reference-node / zero-mean potential gauge per component at `k = 0`).
+    #[serde(default)]
+    pub unpinned_piezo_component_count: u32,
 }
 
 /// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
@@ -2158,6 +2253,30 @@ pub struct FemMechanicalPlanIR {
     /// Whether LBB-stable Taylor-Hood `[H1(P2)]^3 x H1(P1^cont)` mixed `u-p` formulation is active.
     #[serde(default)]
     pub use_taylor_hood_p2_p1: bool,
+    /// Resolved compliant Schoenberg linear-slip interfaces on shared interior mesh facets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<ResolvedMechanicalInterfacePlanIR>,
+    /// Effective stage continuum kinematics (`green_lagrange` if any body or stage policy uses finite strain).
+    #[serde(default, skip_serializing_if = "crate::ElasticKinematicsIR::is_small_strain")]
+    pub kinematics: crate::ElasticKinematicsIR,
+    /// Resolved Newton-Raphson solver configuration when `kinematics == GreenLagrange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear_solver: Option<crate::NonlinearMechanicsSolverConfigIR>,
+    /// Whether coupled piezoelectricity (quasi-electrostatic Gauss law) is active on `Omega_piezo`.
+    #[serde(default)]
+    pub has_piezoelectricity: bool,
+    /// Resolved electrostatic / piezoelectric boundary conditions and IDT voltage drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<ResolvedElectricBoundaryPlanIR>,
+    /// Number of distinct floating equipotential electrode groups.
+    #[serde(default)]
+    pub floating_electrode_count: u32,
+    /// Number of connected piezoelectric components lacking any Dirichlet voltage pin.
+    #[serde(default)]
+    pub unpinned_piezo_component_count: u32,
+    /// H1 finite-element polynomial order for electric scalar potential `phi_e` (`1` or `2`).
+    #[serde(default = "default_displacement_order")]
+    pub potential_order: u32,
 }
 
 fn default_displacement_order() -> u32 {

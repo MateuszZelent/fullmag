@@ -1606,8 +1606,11 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
     for collection in (
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
+        "mechanical_interfaces",
     ):
         if collection in builder:
             value = builder[collection]
@@ -2191,8 +2194,11 @@ def build_builder_from_scene_document(
         "antenna_spectrum_requests",
         "elasticity_modules",
         "magnetoelastic_modules",
+        "piezoelectric_modules",
+        "electric_bcs",
         "acoustic_drives",
         "mechanical_bcs",
+        "mechanical_interfaces",
     ):
         if collection in scene:
             value = scene[collection]
@@ -2502,6 +2508,31 @@ def builder_overrides_from_scene_document(
                     else {}
                 ),
                 **(
+                    {"kinematics": stage.get("kinematics")}
+                    if stage.get("kinematics") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_max_iterations": int(stage["newton_max_iterations"])}
+                    if stage.get("newton_max_iterations") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_rtol": _number_or_none(stage.get("newton_rtol"))}
+                    if stage.get("newton_rtol") is not None
+                    else {}
+                ),
+                **(
+                    {"newton_atol": _number_or_none(stage.get("newton_atol"))}
+                    if stage.get("newton_atol") is not None
+                    else {}
+                ),
+                **(
+                    {"load_steps": int(stage["load_steps"])}
+                    if stage.get("load_steps") is not None
+                    else {}
+                ),
+                **(
                     {"eigen_include_mechanics": bool(stage.get("eigen_include_mechanics"))}
                     if "eigen_include_mechanics" in stage
                     else {}
@@ -2604,8 +2635,11 @@ def builder_overrides_from_scene_document(
     _copy_present_collection(builder, overrides, "antenna_spectrum_requests")
     _copy_present_collection(builder, overrides, "elasticity_modules")
     _copy_present_collection(builder, overrides, "magnetoelastic_modules")
+    _copy_present_collection(builder, overrides, "piezoelectric_modules")
+    _copy_present_collection(builder, overrides, "electric_bcs")
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
+    _copy_present_collection(builder, overrides, "mechanical_interfaces")
     if "fdm" in builder:
         fdm = copy.deepcopy(builder.get("fdm"))
         if isinstance(fdm, dict):

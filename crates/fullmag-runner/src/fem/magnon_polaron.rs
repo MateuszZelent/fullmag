@@ -409,6 +409,10 @@ fn apply_independent_sector_damping_policies(
         for mat in &mut mech_effective.materials_voigt_lab {
             mat.damping = fullmag_ir::MechanicalDampingIR::None;
         }
+        for iface in &mut mech_effective.mechanical_interfaces {
+            iface.d_principal_pa_s_per_m = [0.0; 3];
+            iface.d_lab_upper6_pa_s_per_m = [0.0; 6];
+        }
     }
     (include_mag_damping || include_mech_damping, mech_effective)
 }
@@ -500,11 +504,21 @@ fn validate_coupled_spectral_feature_support(
     bulk_dmi: Option<f64>,
     mech: &FemMechanicalPlanIR,
 ) -> Result<(), RunError> {
-    if mech.use_taylor_hood_p2_p1 {
+    if mech.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange {
         return Err(RunError {
             message: format!(
-                "fem_coupled_spectral_taylor_hood_unsupported: Coupled FEM magnon-polaron {context} \
-                 does not support mixed Taylor-Hood P2/P1 mechanics (magnon-polaron pencil is P1-only)"
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: Coupled FEM \
+                 magnon-polaron {context} does not support finite-strain Green-Lagrange kinematics \
+                 without a linearized nonlinear equilibrium tangent stiffness"
+            ),
+        });
+    }
+    if mech.has_piezoelectricity && mech.potential_order != 1 {
+        return Err(RunError {
+            message: format!(
+                "fem_coupled_spectral_piezo_potential_order_unsupported: Coupled FEM magnon-polaron {context} \
+                 currently supports P1 electric potential (potential_order=1) only; requested potential_order={}",
+                mech.potential_order
             ),
         });
     }
@@ -1028,12 +1042,13 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             "coupled_magnon_polaron_mkl_pardiso_mtype13"
         };
 
+        let write_phi_e_complex = mech.has_piezoelectricity && resp.phi_e_complex.is_some();
         let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
         let response_dir = output_dir.join("response");
         let points_dir = response_dir.join("frequency_points");
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
-            if write_u_complex || write_strain || write_stress || !plan.is_elastic_only() {
+            if write_u_complex || write_strain || write_stress || write_phi_e_complex || !plan.is_elastic_only() {
                 crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
             }
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
@@ -1182,6 +1197,69 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                     "unit": "m",
                     "representation": "periodic_bloch_envelope",
                 });
+            }
+            if let Some(phi_e_all) = resp
+                .phi_e_complex
+                .as_ref()
+                .filter(|_| mech.has_piezoelectricity)
+            {
+                let group_path = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let array_path = format!("{group_path}/phi_e_complex");
+                let shape = [n_parent, 2];
+                let stride = 2 * n_parent;
+                let values = phi_e_all
+                    .get(fi * stride..(fi + 1) * stride)
+                    .ok_or_else(|| RunError {
+                        message: format!(
+                            "Missing native FEM piezoelectric potential at frequency index {fi}"
+                        ),
+                    })?;
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(RunError {
+                        message: format!(
+                            "Non-finite FEM piezoelectric potential at frequency index {fi}"
+                        ),
+                    });
+                }
+                let max_abs_phi_e_v = values
+                    .chunks_exact(2)
+                    .map(|p| (p[0] * p[0] + p[1] * p[1]).sqrt())
+                    .fold(0.0_f64, f64::max);
+                let attrs = serde_json::json!({
+                    "schema_version": 1,
+                    "quantity_id": "phi_e",
+                    "unit": "V",
+                    "location": "parent_mesh_node",
+                    "axes": ["parent_mesh_node", "complex"],
+                    "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope",
+                    "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "time_convention": "exp_plus_i_omega_t",
+                    "mesh_name": plan.mesh_name,
+                    "frequency_hz": freq_hz,
+                    "k_rad_per_m": k_vecs[0],
+                    "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group_path), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(
+                        &output_dir.join(&array_path),
+                        &shape,
+                        values,
+                        Some(&attrs),
+                    )?;
+                }
+                pt_json["phi_e_complex"] = serde_json::json!({
+                    "zarr_array_path": array_path,
+                    "shape": shape,
+                    "unit": "V",
+                    "quantity_id": "phi_e",
+                    "complex_order": ["real", "imag"],
+                    "location": "parent_mesh_node",
+                    "representation": "periodic_bloch_envelope",
+                });
+                pt_json["max_abs_phi_e_v"] = serde_json::json!(max_abs_phi_e_v);
             }
             for (name, quantity, unit, field) in [
                 ("strain_complex", "eps", "1", resp.strain_complex.as_ref()),
@@ -1343,6 +1421,32 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 demag_operator_kind: plan
                     .enable_demag
                     .then(|| "coupled_magnon_polaron_dynamic_poisson".to_string()),
+                piezoelectric_telemetry: mech.has_piezoelectricity.then(|| {
+                    let max_abs_phi_e_v = resp
+                        .phi_e_complex
+                        .as_ref()
+                        .map(|vals| {
+                            vals.chunks_exact(2)
+                                .map(|p| (p[0] * p[0] + p[1] * p[1]).sqrt())
+                                .fold(0.0_f64, f64::max)
+                        })
+                        .unwrap_or(0.0);
+                    let max_res = resp
+                        .max_block_residual
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, f64::max);
+                    crate::types::PiezoelectricExecutionTelemetry {
+                        piezo_active: true,
+                        potential_order: mech.potential_order,
+                        potential_dofs: n_parent as u64,
+                        floating_electrode_dofs: mech.floating_electrode_count as u64,
+                        e_elec_j: 0.0,
+                        h_piezo_j: 0.0,
+                        gauss_residual_norm: max_res,
+                        max_abs_phi_e_v,
+                    }
+                }),
                 ..ExecutionProvenance::default()
             },
         })
@@ -1711,6 +1815,32 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 demag_operator_kind: plan
                     .enable_demag
                     .then(|| "coupled_magnon_polaron_dynamic_poisson".to_string()),
+                piezoelectric_telemetry: mech.has_piezoelectricity.then(|| {
+                    let max_abs_phi_e_v = resp
+                        .phi_e_complex
+                        .as_ref()
+                        .map(|vals| {
+                            vals.chunks_exact(2)
+                                .map(|p| (p[0] * p[0] + p[1] * p[1]).sqrt())
+                                .fold(0.0_f64, f64::max)
+                        })
+                        .unwrap_or(0.0);
+                    let max_res = resp
+                        .max_block_residual
+                        .iter()
+                        .copied()
+                        .fold(0.0_f64, f64::max);
+                    crate::types::PiezoelectricExecutionTelemetry {
+                        piezo_active: true,
+                        potential_order: mech.potential_order,
+                        potential_dofs: n_parent as u64,
+                        floating_electrode_dofs: mech.floating_electrode_count as u64,
+                        e_elec_j: 0.0,
+                        h_piezo_j: 0.0,
+                        gauss_residual_norm: max_res,
+                        max_abs_phi_e_v,
+                    }
+                }),
                 ..ExecutionProvenance::default()
             },
         })

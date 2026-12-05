@@ -1246,6 +1246,11 @@ fn execute_pure_elastic_fdm_gpu(
         });
     }
     super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+    if elasto.has_piezoelectricity && plan.precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "piezoelectric_requires_fp64_double: CUDA FDM piezoelectricity strictly requires double (FP64) precision".to_string(),
+        });
+    }
     if plan.precision == fullmag_ir::ExecutionPrecision::Single
         && elasto.mode != fullmag_ir::FdmMechanicalModeIR::VerletSubcycled
     {
@@ -1316,14 +1321,28 @@ fn execute_pure_elastic_fdm_gpu(
                                    wall_ns: u64|
      -> Result<StepStats, RunError> {
         let (e_el, e_kin_el, _e_mel, res_norm, _max_u, _max_eps) = backend.get_mech_scalars()?;
+        let (e_elec, h_piezo, gauss_residual_norm, e_total) = if elasto.has_piezoelectricity {
+            let pz = backend.get_piezo_scalars()?;
+            (
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.h_piezo_j + e_kin_el,
+            )
+        } else {
+            (0.0, 0.0, 0.0, e_el + e_kin_el)
+        };
         Ok(StepStats {
             step,
             time,
             dt,
             e_el,
             e_kin_el,
-            e_total: e_el + e_kin_el,
+            e_elec,
+            h_piezo,
+            e_total,
             elastic_residual_norm: res_norm,
+            gauss_residual_norm,
             wall_time_ns: wall_ns,
             ..StepStats::default()
         })
@@ -1451,6 +1470,17 @@ fn execute_pure_elastic_fdm_gpu(
         )?;
     }
 
+    if elasto.has_piezoelectricity {
+        let pz = backend.get_piezo_scalars()?;
+        provenance.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
     receipt_lifecycle.finalize_after_outcome(
         &backend,
         &mut provenance,
@@ -2966,6 +2996,17 @@ fn execute_cuda_fdm_impl(
             .last_step_effective_field_evaluation_count,
         last_step_energy_reduction_count: endpoint.last_step_energy_reduction_count,
     });
+    if let Some(elasto) = plan.elastodynamics.as_ref().filter(|e| e.has_piezoelectricity) {
+        let pz = backend.get_piezo_scalars()?;
+        provenance.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
     receipt_lifecycle.finalize_after_outcome(
         &backend,
         &mut provenance,

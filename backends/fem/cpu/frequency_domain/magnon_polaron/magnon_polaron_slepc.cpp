@@ -245,7 +245,8 @@ CpuUnionImpedanceCsr build_cpu_union_impedance_csr(const CoupledMagnonPolaronPen
     CpuUnionImpedanceCsr out;
     const int n = pencil.n_aug();
     const int off_phi = pencil.n_q;
-    const int off_u = pencil.n_q + pencil.n_phi;
+    const int off_p = pencil.n_q + pencil.n_phi;
+    const int off_u = pencil.n_q + pencil.n_phi + pencil.n_p;
     out.n = n;
 
     struct Triplet {
@@ -257,10 +258,13 @@ CpuUnionImpedanceCsr build_cpu_union_impedance_csr(const CoupledMagnonPolaronPen
     };
     std::vector<Triplet> entries;
     entries.reserve(static_cast<size_t>(
-        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() + pencil.A_qphi_s.nnz() +
-        pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() + pencil.A_qu_s.nnz() +
-        pencil.A_uq_s.nnz() + pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() +
-        pencil.M_uu_s.nnz() + n));
+        pencil.A_qq_s.nnz() + pencil.B_qq_s.nnz() +
+        pencil.D_qu_barnett_s.nnz() + pencil.D_uq_barnett_s.nnz() +
+        pencil.A_qphi_s.nnz() + pencil.A_phiq_s.nnz() + pencil.P_phi_s.nnz() +
+        pencil.A_uphi_s.nnz() + pencil.A_phiu_s.nnz() +
+        pencil.B_pu_s.nnz() + pencil.B_up_s.nnz() + pencil.C_pp_s.nnz() +
+        pencil.A_qu_s.nnz() + pencil.A_uq_s.nnz() +
+        pencil.K_uu_s.nnz() + pencil.D_uu_s.nnz() + pencil.M_uu_s.nnz() + n));
 
     for (int i = 0; i < n; ++i) {
         entries.push_back({i, i, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}});
@@ -285,16 +289,24 @@ CpuUnionImpedanceCsr build_cpu_union_impedance_csr(const CoupledMagnonPolaronPen
         }
     };
 
-    // Row 1 (q): (A_qq_s - sigma_tilde * B_qq_s) q + A_qphi_s phi + A_qu_s u
+    // Row 1 (q): (A_qq_s - sigma_tilde * B_qq_s) q + A_qphi_s phi + (A_qu_s + sigma_tilde * D_qu_barnett_s) u
     push_mat(pencil.A_qq_s, 0, 0, 0, +1.0);
     push_mat(pencil.B_qq_s, 0, 0, 1, -1.0);
     push_mat(pencil.A_qphi_s, 0, off_phi, 0, +1.0);
     push_mat(pencil.A_qu_s, 0, off_u, 0, +1.0);
-    // Row 2 (phi): A_phiq_s q + P_phi_s phi
+    push_mat(pencil.D_qu_barnett_s, 0, off_u, 1, +1.0);
+    // Row 2a (phi = [phi_demag, phi_e]): A_phiq_s q + P_phi_s phi + A_phiu_s u
     push_mat(pencil.A_phiq_s, off_phi, 0, 0, +1.0);
     push_mat(pencil.P_phi_s, off_phi, off_phi, 0, +1.0);
-    // Row 3 (u): A_uq_s q + (K_uu_s + sigma_tilde * D_uu_s + sigma_tilde^2 * M_uu_s) u
+    push_mat(pencil.A_phiu_s, off_phi, off_u, 0, +1.0);
+    // Row 2b (p): C_pp_s p + B_pu_s u
+    push_mat(pencil.C_pp_s, off_p, off_p, 0, +1.0);
+    push_mat(pencil.B_pu_s, off_p, off_u, 0, +1.0);
+    // Row 3 (u): (A_uq_s + sigma_tilde * D_uq_barnett_s) q + A_uphi_s phi + B_up_s p + (K_uu_s + sigma_tilde * D_uu_s + sigma_tilde^2 * M_uu_s) u
     push_mat(pencil.A_uq_s, off_u, 0, 0, +1.0);
+    push_mat(pencil.D_uq_barnett_s, off_u, 0, 1, +1.0);
+    push_mat(pencil.A_uphi_s, off_u, off_phi, 0, +1.0);
+    push_mat(pencil.B_up_s, off_u, off_p, 0, +1.0);
     push_mat(pencil.K_uu_s, off_u, off_u, 0, +1.0);
     push_mat(pencil.D_uu_s, off_u, off_u, 1, +1.0);
     push_mat(pencil.M_uu_s, off_u, off_u, 2, +1.0);
@@ -558,15 +570,15 @@ PetscErrorCode schur_shift_invert_pc_apply(PC pc, Vec x, Vec y) {
 
     const auto &p = *ctx->pencil;
     const int n_q = p.n_q;
-    const int n_phi = p.n_phi;
+    const int n_alg = p.n_alg();
     const int n_u = p.n_u;
     const int n_aug = p.n_aug();
     const int n_full = p.n_full();
-    const int off_u = n_q + n_phi;
+    const int off_u = n_q + n_alg;
     const int off_v = n_aug;
 
-    // 1. Form Schur-reduced 3-block complex RHS: b3 = [r_q, r_phi, r_u - sigma0 * r_v]
-    for (int i = 0; i < n_q + n_phi; ++i) {
+    // 1. Form Schur-reduced 3-block complex RHS: b3 = [r_q, r_phi, r_p, r_u - sigma0 * r_v]
+    for (int i = 0; i < n_q + n_alg; ++i) {
         ctx->rhs_z3_interleaved[static_cast<size_t>(2 * i + 0)] = static_cast<double>(px[i]);
         ctx->rhs_z3_interleaved[static_cast<size_t>(2 * i + 1)] = static_cast<double>(px[n_full + i]);
     }
@@ -2250,7 +2262,8 @@ bool solve_magnon_polaron_slepc_single_window(
 
     const double resid_accept = (modal_residual_tol > 0.0) ? modal_residual_tol : 1.0e-8;
     const int off_phi = pencil.n_q;
-    const int off_u = pencil.n_q + pencil.n_phi;
+    const int off_p = pencil.n_q + pencil.n_phi;
+    const int off_u = pencil.n_q + pencil.n_phi + pencil.n_p;
     const int off_v = pencil.n_aug();
 
     auto consider_candidate = [&](Complex omega_tilde, const std::vector<Complex> &z_cand) {
@@ -2262,12 +2275,13 @@ bool solve_magnon_polaron_slepc_single_window(
         if (omega_phys.real() <= 0.0) return;
 
         std::vector<Complex> qt(z_cand.begin(), z_cand.begin() + pencil.n_q);
-        std::vector<Complex> pt(z_cand.begin() + off_phi, z_cand.begin() + off_u);
+        std::vector<Complex> phit(z_cand.begin() + off_phi, z_cand.begin() + off_p);
+        std::vector<Complex> pt(z_cand.begin() + off_p, z_cand.begin() + off_u);
         std::vector<Complex> ut(z_cand.begin() + off_u, z_cand.begin() + off_v);
         std::vector<Complex> vt(z_cand.begin() + off_v, z_cand.end());
 
         UnscaledModeCertification cert =
-            unscale_and_certify_mode(pencil, omega_phys, qt, pt, ut, &vt);
+            unscale_and_certify_mode(pencil, omega_phys, qt, phit, ut, &vt, pencil.n_p > 0 ? &pt : nullptr);
         if (!std::isfinite(cert.max_block_residual) || cert.max_block_residual > resid_accept) {
             return;
         }
@@ -2472,7 +2486,7 @@ bool solve_magnon_polaron_slepc(
         }
         out_result.static_hessian_null_dim = null_dim;
         out_result.base_inertia_matches_kernel =
-            (out_result.min_inertia.nu_neg_herm == static_cast<int64_t>(pencil.n_phi + null_dim));
+            (out_result.min_inertia.nu_neg_herm == static_cast<int64_t>(pencil.n_alg() + null_dim));
 
         const int64_t total_modes = out_result.max_inertia.nu_neg_herm - out_result.min_inertia.nu_neg_herm;
         if (total_modes < 0) {
@@ -2511,11 +2525,14 @@ bool solve_magnon_polaron_slepc(
             pending.pop_back();
             const int64_t count = w.nu_hi - w.nu_lo;
             if (count <= 0) continue;
-            if (count <= max_per_win || (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
+            if ((count <= max_per_win && (count <= 1 || w.w_hi <= 2.5 * w.w_lo)) ||
+                (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
                 leaves.push_back(w);
                 continue;
             }
-            const double w_mid = 0.5 * (w.w_lo + w.w_hi);
+            const double w_mid = (w.w_lo > 0.0 && w.w_hi > 2.5 * w.w_lo)
+                ? std::sqrt(w.w_lo * w.w_hi)
+                : 0.5 * (w.w_lo + w.w_hi);
             SylvesterInertiaResult mid_in{};
             if (!compute_lossless_sylvester_inertia_mumps(
                     pencil, w_mid,
@@ -2532,25 +2549,34 @@ bool solve_magnon_polaron_slepc(
         std::sort(leaves.begin(), leaves.end(), [](const SliceWindow &a, const SliceWindow &b) {
             return a.w_lo < b.w_lo;
         });
-        out_result.window_count = static_cast<int>(leaves.size());
 
-        // Solve each non-empty leaf window via SLEPc EPS_GNHEP until exact Sylvester count is matched!
+        // Solve each non-empty leaf window via SLEPc EPS_GNHEP, adaptively bisecting via
+        // Sylvester inertia if a leaf window fails to recover all expected modes.
         std::vector<UnscaledModeCertification> collected;
-        for (const auto &leaf : leaves) {
+        std::vector<SliceWindow> work_queue(leaves.rbegin(), leaves.rend());
+        int adaptive_splits = 0;
+        const int max_adaptive_splits = std::max(32, 4 * static_cast<int>(total_modes) + 16);
+        int solved_leaves = 0;
+        while (!work_queue.empty()) {
+            const SliceWindow leaf = work_queue.back();
+            work_queue.pop_back();
             const int expected = static_cast<int>(leaf.nu_hi - leaf.nu_lo);
+            if (expected <= 0) continue;
             std::vector<UnscaledModeCertification> win_modes;
 
-            const std::array<double, 3> shifts{{
+            const std::array<double, 5> shifts{{
                 0.5 * (leaf.w_lo + leaf.w_hi),
                 leaf.w_lo + 0.25 * (leaf.w_hi - leaf.w_lo),
                 leaf.w_lo + 0.75 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.10 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.90 * (leaf.w_hi - leaf.w_lo),
             }};
-            for (int s_idx = 0; s_idx < 3 && static_cast<int>(win_modes.size()) < expected; ++s_idx) {
+            for (int s_idx = 0; s_idx < 5 && static_cast<int>(win_modes.size()) < expected; ++s_idx) {
                 std::vector<UnscaledModeCertification> cand;
                 if (!solve_magnon_polaron_slepc_single_window(
                         pencil,
                         shifts[static_cast<size_t>(s_idx)],
-                        expected + 4,
+                        expected + (s_idx >= 3 ? 10 : 4),
                         opts.modal_residual_tol,
                         opts.slepc_tol,
                         opts.max_slepc_iterations,
@@ -2566,12 +2592,37 @@ bool solve_magnon_polaron_slepc(
                     }
                 }
             }
+            if (static_cast<int>(win_modes.size()) < expected &&
+                adaptive_splits < max_adaptive_splits &&
+                (leaf.w_hi - leaf.w_lo) > 1.0e-6 * leaf.w_hi) {
+                ++adaptive_splits;
+                const double w_mid = (leaf.w_lo > 0.0 && leaf.w_hi > 2.0 * leaf.w_lo)
+                    ? std::sqrt(leaf.w_lo * leaf.w_hi)
+                    : 0.5 * (leaf.w_lo + leaf.w_hi);
+                SylvesterInertiaResult mid_in{};
+                if (!compute_lossless_sylvester_inertia_mumps(
+                        pencil, w_mid,
+#if defined(MFEM_USE_MPI)
+                        comm,
+#endif
+                        mid_in, error)) {
+                    return false;
+                }
+                if (mid_in.evaluated_omega_rad_s > leaf.w_lo &&
+                    mid_in.evaluated_omega_rad_s < leaf.w_hi) {
+                    work_queue.push_back({mid_in.evaluated_omega_rad_s, leaf.w_hi, mid_in.nu_neg_herm, leaf.nu_hi});
+                    work_queue.push_back({leaf.w_lo, mid_in.evaluated_omega_rad_s, leaf.nu_lo, mid_in.nu_neg_herm});
+                    continue;
+                }
+            }
+            ++solved_leaves;
             for (auto &m : win_modes) {
                 if (!is_duplicate_mode(collected, m, pencil.scales)) {
                     collected.push_back(std::move(m));
                 }
             }
         }
+        out_result.window_count = std::max(1, solved_leaves);
 
         std::sort(collected.begin(), collected.end(), [](const auto &a, const auto &b) {
             return a.frequency_hz < b.frequency_hz;
@@ -2631,7 +2682,8 @@ bool solve_magnon_polaron_driven_cpu(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error, double *out_susceptibility)
+    std::string &error, double *out_susceptibility,
+    const std::vector<Complex> *f_phi_drive_opt)
 {
     error.clear();
     out_result = {};
@@ -2660,7 +2712,7 @@ bool solve_magnon_polaron_driven_cpu(
 
     const int n_aug = pencil.n_aug();
     const int columns = out_susceptibility ? 4 : 1;
-    auto rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
+    auto rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr, f_phi_drive_opt);
     const CpuUnionImpedanceCsr ucsr = build_cpu_union_impedance_csr(pencil);
     const size_t nnz = ucsr.ja.size();
     std::vector<Complex> solution(static_cast<size_t>(n_aug));
@@ -2710,7 +2762,7 @@ bool solve_magnon_polaron_driven_cpu(
                 }
                 if (!certify_driven_column(pencil, omega, solution.data(), column, f_q_drive, f_u_drive,
                                            residual_tol, out_susceptibility ? out_susceptibility + 22 * fi : nullptr,
-                                           pt_res, error)) {
+                                           pt_res, error, f_phi_drive_opt)) {
                     return false;
                 }
             }
@@ -2784,7 +2836,7 @@ bool solve_magnon_polaron_driven_cpu(
             }
             if (!certify_driven_column(pencil, omega, solution.data(), column, f_q_drive, f_u_drive,
                                        residual_tol, out_susceptibility ? out_susceptibility + 22 * fi : nullptr,
-                                       pt_res, error)) {
+                                       pt_res, error, f_phi_drive_opt)) {
                 return false;
             }
         }
@@ -2862,7 +2914,8 @@ bool solve_magnon_polaron_dense_reference(
     }
 
     const int off_phi = pencil.n_q;
-    const int off_u = pencil.n_q + pencil.n_phi;
+    const int off_p = pencil.n_q + pencil.n_phi;
+    const int off_u = pencil.n_q + pencil.n_phi + pencil.n_p;
     const int off_v = pencil.n_aug();
 
     for (int k = 0; k < n; ++k) {
@@ -2874,11 +2927,12 @@ bool solve_magnon_polaron_dense_reference(
 
         const Complex *col = &vr[static_cast<size_t>(k) * n];
         std::vector<Complex> qt(col, col + pencil.n_q);
-        std::vector<Complex> pt(col + off_phi, col + off_u);
+        std::vector<Complex> phit(col + off_phi, col + off_p);
+        std::vector<Complex> pt(col + off_p, col + off_u);
         std::vector<Complex> ut(col + off_u, col + off_v);
         std::vector<Complex> vt(col + off_v, col + n);
         UnscaledModeCertification cert =
-            unscale_and_certify_mode(pencil, omega_phys, qt, pt, ut, &vt);
+            unscale_and_certify_mode(pencil, omega_phys, qt, phit, ut, &vt, pencil.n_p > 0 ? &pt : nullptr);
         if (cert.max_block_residual <= 1.0e-6) {
             out_modes.push_back(std::move(cert));
         }
@@ -2898,7 +2952,8 @@ bool solve_magnon_polaron_dense_reference(
 static bool write_harmonic_element_tensors(
     const HarmonicElementOperators &operators, const MechanicalSubMeshSpace &space,
     const std::vector<ElasticRegionMaterial> &materials, const UnscaledDrivenResponsePoint &point,
-    bool damping, double *strain, double *stress, std::string &error)
+    bool damping, double *strain, double *stress, std::string &error,
+    int n_phi_demag = 0, int n_phi_e = 0)
 {
     const size_t count = space.mech_elem_to_parent.size();
     const size_t parent_count = space.n_parent_elements;
@@ -2909,9 +2964,31 @@ static bool write_harmonic_element_tensors(
         error = "inconsistent native harmonic element or reduced DOF map";
         return false;
     }
-    std::vector<Complex> eps, sigma_mag;
+    std::vector<Complex> eps, sigma_mag, p_elem, sigma_piezo;
     operators.strain_u.spmv(point.u, eps);
-    if (stress) operators.magnetic_stress_q.spmv(point.q, sigma_mag);
+    if (stress) {
+        operators.magnetic_stress_q.spmv(point.q, sigma_mag);
+        if (n_phi_e > 0 &&
+            operators.piezo_stress_phi_e.n_rows == static_cast<int>(6 * count) &&
+            operators.piezo_stress_phi_e.n_cols == n_phi_e) {
+            if (static_cast<size_t>(n_phi_demag + n_phi_e) > point.phi.size()) {
+                error = "inconsistent native harmonic piezoelectric potential vector size";
+                return false;
+            }
+            std::vector<Complex> phi_e_vec(
+                point.phi.begin() + static_cast<ptrdiff_t>(n_phi_demag),
+                point.phi.begin() + static_cast<ptrdiff_t>(n_phi_demag + n_phi_e));
+            operators.piezo_stress_phi_e.spmv(phi_e_vec, sigma_piezo);
+        }
+    }
+    const bool use_th_stress = stress && !operators.pressure_p.empty() && !point.p.empty() &&
+                               operators.pressure_p.n_rows == static_cast<int>(count) &&
+                               operators.pressure_p.n_cols == static_cast<int>(point.p.size());
+    if (use_th_stress) {
+        operators.pressure_p.spmv(point.p, p_elem);
+    }
+    const bool has_piezo_stress_free = (stress && sigma_piezo.size() == 6 * count);
+    const bool has_piezo_stress_dir = (stress && operators.piezo_stress_dirichlet.size() == 6 * count);
     if (strain) std::fill_n(strain, 12 * parent_count, 0.0);
     if (stress) std::fill_n(stress, 12 * parent_count, 0.0);
     for (size_t e = 0; e < count; ++e) {
@@ -2932,10 +3009,16 @@ static bool write_harmonic_element_tensors(
             }
             if (stress) {
                 const auto &mat = materials[operators.material_index[e]];
+                const Mat6 &c_mat = use_th_stress ? mat.c_red_lab : mat.c_lab;
                 Complex value = sigma_mag[6 * e + p];
+                if (has_piezo_stress_free) value += sigma_piezo[6 * e + p];
+                if (has_piezo_stress_dir) value += operators.piezo_stress_dirichlet[6 * e + p];
                 for (size_t j = 0; j < 6; ++j) {
-                    const double eta = (mat.has_kelvin_voigt ? mat.eta_lab[p][j] : 0.0) + mat.rayleigh_beta_s * mat.c_lab[p][j];
-                    value += Complex(mat.c_lab[p][j], damping ? point.omega_rad_s * eta : 0.0) * eps[6 * e + j];
+                    const double eta = (mat.has_kelvin_voigt ? mat.eta_lab[p][j] : 0.0) + mat.rayleigh_beta_s * c_mat[p][j];
+                    value += Complex(c_mat[p][j], damping ? point.omega_rad_s * eta : 0.0) * eps[6 * e + j];
+                }
+                if (use_th_stress && p < 3) {
+                    value -= p_elem[e];
                 }
                 if (!store(stress, value)) {
                     error = "nonfinite FEM harmonic stress at parent element " + std::to_string(pe);
@@ -2966,7 +3049,11 @@ bool execute_coupled_magnon_polaron_api(
     double *out_strain, double *out_stress, uint64_t tensor_capacity,
     std::string &error, int32_t *out_max_cudss_pivots,
     uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility,
-    const fullmag_fem_mechanics_v21_ext_v1 *v21)
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_capacity)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -2997,6 +3084,47 @@ bool execute_coupled_magnon_polaron_api(
         return false;
     }
 
+    std::vector<SchoenbergInterfaceSpec> schoenberg_specs;
+    bool use_taylor_hood_spectral = false;
+    if (v22 != nullptr) {
+        if (v22->abi_version != FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION ||
+            v22->struct_size != sizeof(fullmag_fem_mechanics_v22_ext_v1)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron_v22_v1: v22 mechanics extension ABI version/size mismatch";
+            return false;
+        }
+        if (v22->kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE) {
+            error = "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain "
+                    "green_lagrange kinematics is unsupported in coupled FEM frequency-domain spectral solver";
+            return false;
+        }
+        if (v22->region_kinematics_count > 0u && v22->region_kinematics == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron_v22_v1: region_kinematics pointer is null with non-zero count";
+            return false;
+        }
+        if (v22->region_kinematics != nullptr) {
+            for (uint64_t ri = 0; ri < v22->region_kinematics_count; ++ri) {
+                if (v22->region_kinematics[ri].kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE) {
+                    error = "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain "
+                            "green_lagrange region kinematics is unsupported in coupled FEM spectral solver";
+                    return false;
+                }
+            }
+        }
+        if (v22->interface_count > 0u && v22->interfaces == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron_v22_v1: interfaces pointer is null with non-zero count";
+            return false;
+        }
+        schoenberg_specs.reserve(static_cast<size_t>(v22->interface_count));
+        for (uint64_t ii = 0; ii < v22->interface_count; ++ii) {
+            SchoenbergInterfaceSpec spec{};
+            if (!parse_schoenberg_interface_abi(v22->interfaces[ii], spec, error)) {
+                return false;
+            }
+            schoenberg_specs.push_back(spec);
+        }
+        use_taylor_hood_spectral = (v22->enable_taylor_hood_spectral != 0u);
+    }
+
     if (v21 != nullptr) {
         if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
             v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
@@ -3008,9 +3136,55 @@ bool execute_coupled_magnon_polaron_api(
             return false;
         }
         if (v21->use_taylor_hood_p2_p1 != 0u) {
-            error = "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 is unsupported in coupled FEM frequency-domain spectral solver";
+            if (v22 != nullptr) {
+                use_taylor_hood_spectral = true;
+            } else {
+                error = "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 requires v22 spectral entrypoint";
+                return false;
+            }
+        }
+    }
+
+    if (piezo != nullptr) {
+        if (piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+            piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: piezoelectric extension ABI version/size mismatch";
             return false;
         }
+        if (piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: piezo region_piezo pointer is null with non-zero count";
+            return false;
+        }
+        if (piezo->electric_bc_count > 0u && piezo->electric_bcs == nullptr) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: piezo electric_bcs pointer is null with non-zero count";
+            return false;
+        }
+        if (piezo->env_table_len > 0u && (piezo->env_times_s == nullptr || piezo->env_values == nullptr)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: piezo env table pointer is null with non-zero count";
+            return false;
+        }
+        if (piezo->potential_order != 1u) {
+            error = "fem_coupled_spectral_piezo_potential_order_unsupported: coupled FEM frequency-domain "
+                    "spectral piezoelectricity currently supports P1 potential_order=1 only (got " +
+                    std::to_string(piezo->potential_order) + ")";
+            return false;
+        }
+    }
+
+    if (out_phi_e_re_im != nullptr) {
+        const uint64_t slots = (desc.freq_count > 0u)
+            ? static_cast<uint64_t>(desc.freq_count)
+            : static_cast<uint64_t>(std::max<uint32_t>(1u, desc.k_point_count)) *
+              static_cast<uint64_t>(std::max<uint32_t>(1u, desc.requested_mode_count));
+        if (!ctx.mesh.n_nodes || !slots ||
+            ctx.mesh.n_nodes > phi_e_capacity / (2ull * slots) ||
+            ctx.mesh.n_nodes > std::numeric_limits<size_t>::max() / sizeof(double) / (2ull * slots)) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: out_phi_e_re_im requires 2*n_nodes doubles per frequency/mode slot";
+            return false;
+        }
+    } else if (phi_e_capacity != 0u) {
+        error = "fullmag_fem_solve_coupled_magnon_polaron: phi_e_capacity is non-zero while out_phi_e_re_im is null";
+        return false;
     }
 
     const bool tensor_fields = out_strain || out_stress;
@@ -3028,11 +3202,13 @@ bool execute_coupled_magnon_polaron_api(
                 "assemble_waveguide_2p5d_template / fem-magnon-polaron-probe)";
         return false;
     }
-    if (mech_desc.displacement_order != 1u || ctx.base_plan.fe_order != 1u) {
-        error = "fullmag_fem_solve_coupled_magnon_polaron: coupled FEM magnon-polaron spectral assembly "
-                "currently supports first-order (P1) displacement/magnetization elements only "
+    if (ctx.base_plan.fe_order != 1u ||
+        (!use_taylor_hood_spectral && mech_desc.displacement_order != 1u) ||
+        (use_taylor_hood_spectral && mech_desc.displacement_order != 2u)) {
+        error = "fullmag_fem_solve_coupled_magnon_polaron: unsupported FE order combination "
                 "(got displacement_order=" + std::to_string(mech_desc.displacement_order) +
-                ", mesh fe_order=" + std::to_string(ctx.base_plan.fe_order) + ")";
+                ", mesh fe_order=" + std::to_string(ctx.base_plan.fe_order) +
+                ", taylor_hood_spectral=" + std::to_string(use_taylor_hood_spectral ? 1 : 0) + ")";
         return false;
     }
     if (ctx.dmi.interfacial_enabled || ctx.dmi.bulk_enabled || ctx.dmi.rotated_interfacial_enabled) {
@@ -3141,10 +3317,11 @@ bool execute_coupled_magnon_polaron_api(
         }
     }
 
-    // 2. Build MechanicalSubMeshSpace and resolve mechanical boundary conditions (P1 only, checked above)
-    const int disp_order = 1;
+    // 2. Build MechanicalSubMeshSpace (with optional Schoenberg interface splitting) and resolve BCs
+    const int disp_order = use_taylor_hood_spectral ? 2 : 1;
     MechanicalSubMeshSpace mech_space;
-    if (!mech_space.build_from_parent(ctx.mesh, mech_markers, fm_markers, disp_order, error)) {
+    if (!mech_space.build_from_parent(
+            ctx.mesh, mech_markers, fm_markers, disp_order, error, schoenberg_specs)) {
         return false;
     }
 
@@ -3212,6 +3389,7 @@ bool execute_coupled_magnon_polaron_api(
 
     // Common magnetic assembly parameters from Context
     MagnonPolaron3DAssemblyOptions base_opts{};
+    base_opts.use_taylor_hood_p2_p1 = use_taylor_hood_spectral;
     base_opts.gamma0_m_a_s = (ctx.material_fields.material.gyromagnetic_ratio > 0.0)
         ? ctx.material_fields.material.gyromagnetic_ratio
         : 2.211e5;
@@ -3290,6 +3468,7 @@ bool execute_coupled_magnon_polaron_api(
     }
     base_opts.nodal_aex = ctx.exchange.enabled ? ctx.material_fields.A_field : std::vector<double>{};
     base_opts.nodal_alpha = include_damping ? ctx.material_fields.alpha_field : std::vector<double>{};
+    base_opts.piezo_ext = piezo;
 
     const double resid_tol = (desc.modal_residual_tol > 0.0) ? desc.modal_residual_tol : 1.0e-8;
 
@@ -3342,10 +3521,10 @@ bool execute_coupled_magnon_polaron_api(
                               mech_desc.acoustic_drives + mech_desc.acoustic_drive_count);
         }
 
-        std::vector<Complex> f_q_drive, f_u_drive;
+        std::vector<Complex> f_q_drive, f_u_drive, f_phi_drive;
         if (!assemble_coupled_driven_rhs_3d(
                 mech_space, pencil, h_rf_a_m, drives_vec,
-                f_q_drive, f_u_drive, error)) {
+                f_q_drive, f_u_drive, error, &f_phi_drive)) {
             return false;
         }
 
@@ -3357,7 +3536,7 @@ bool execute_coupled_magnon_polaron_api(
         if (use_gpu) {
 #if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
             if (!gpu::solve_magnon_polaron_driven_gpu_cudss(
-                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility)) {
+                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility, &f_phi_drive)) {
                 return false;
             }
 #else
@@ -3366,7 +3545,7 @@ bool execute_coupled_magnon_polaron_api(
 #endif
         } else {
             if (!solve_magnon_polaron_driven_cpu(
-                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility)) {
+                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility, &f_phi_drive)) {
                 return false;
             }
         }
@@ -3383,20 +3562,25 @@ bool execute_coupled_magnon_polaron_api(
             if (tensor_fields) {
                 const size_t offset = fi * 12 * static_cast<size_t>(mech_space.n_parent_elements);
                 if (!write_harmonic_element_tensors(element_fields, mech_space, materials, pt, include_damping,
-                        out_strain ? out_strain + offset : nullptr, out_stress ? out_stress + offset : nullptr, error)) return false;
+                        out_strain ? out_strain + offset : nullptr, out_stress ? out_stress + offset : nullptr, error,
+                        pencil.n_phi_demag, pencil.n_phi_e)) return false;
             }
             if (out.out_omega_re_rad_s != nullptr) out.out_omega_re_rad_s[fi] = pt.omega_rad_s;
             if (out.out_omega_im_rad_s != nullptr) out.out_omega_im_rad_s[fi] = 0.0;
             if (out.out_max_block_residual != nullptr) out.out_max_block_residual[fi] = pt.max_block_residual;
             if (out_absorbed_power_w != nullptr) out_absorbed_power_w[fi] = pt.absorbed_power_w;
 
-            // Compute displacement amplitude & mean complex displacement across mech vertices
+            // Compute displacement amplitude & mean complex displacement across mech vertices (P1 projection for P2)
             double max_u = 0.0;
             std::array<Complex, 3> mean_u{{{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
-            for (size_t mv = 0; mv < n_mech && 3u * mv + 2u < pt.u_full.size(); ++mv) {
-                const Complex ux = pt.u_full[3u * mv + 0u];
-                const Complex uy = pt.u_full[3u * mv + 1u];
-                const Complex uz = pt.u_full[3u * mv + 2u];
+            for (size_t mv = 0; mv < n_mech; ++mv) {
+                const int sd = (mv < pencil.u_vertex_to_scalar_dof.size() && pencil.u_vertex_to_scalar_dof[mv] >= 0)
+                    ? pencil.u_vertex_to_scalar_dof[mv]
+                    : static_cast<int>(mv);
+                if (3u * static_cast<size_t>(sd) + 2u >= pt.u_full.size()) continue;
+                const Complex ux = pt.u_full[3u * static_cast<size_t>(sd) + 0u];
+                const Complex uy = pt.u_full[3u * static_cast<size_t>(sd) + 1u];
+                const Complex uz = pt.u_full[3u * static_cast<size_t>(sd) + 2u];
                 mean_u[0] += ux;
                 mean_u[1] += uy;
                 mean_u[2] += uz;
@@ -3429,12 +3613,40 @@ bool execute_coupled_magnon_polaron_api(
                     dst[2u * (2u * pv + 1u) + 1u] = q2.imag();
                 }
                 double *dst_u = dst + 4u * n_parent;
-                for (size_t mv = 0; mv < n_mech && 3u * mv + 2u < pt.u_full.size(); ++mv) {
+                for (size_t mv = 0; mv < n_mech; ++mv) {
+                    const int sd = (mv < pencil.u_vertex_to_scalar_dof.size() && pencil.u_vertex_to_scalar_dof[mv] >= 0)
+                        ? pencil.u_vertex_to_scalar_dof[mv]
+                        : static_cast<int>(mv);
+                    if (3u * static_cast<size_t>(sd) + 2u >= pt.u_full.size()) continue;
                     const size_t pv = static_cast<size_t>(mech_space.mech_vertex_to_parent[mv]);
                     if (pv >= n_parent) continue;
                     for (size_t c = 0; c < 3u; ++c) {
-                        dst_u[2u * (3u * pv + c) + 0u] = pt.u_full[3u * mv + c].real();
-                        dst_u[2u * (3u * pv + c) + 1u] = pt.u_full[3u * mv + c].imag();
+                        dst_u[2u * (3u * pv + c) + 0u] = pt.u_full[3u * static_cast<size_t>(sd) + c].real();
+                        dst_u[2u * (3u * pv + c) + 1u] = pt.u_full[3u * static_cast<size_t>(sd) + c].imag();
+                    }
+                }
+            }
+            if (out_phi_e_re_im != nullptr) {
+                double *dst_phi = out_phi_e_re_im + fi * (2u * n_parent);
+                std::fill(dst_phi, dst_phi + 2u * n_parent, 0.0);
+                if (pencil.has_piezo) {
+                    for (size_t mv = 0; mv < n_mech; ++mv) {
+                        const size_t pv = static_cast<size_t>(mech_space.mech_vertex_to_parent[mv]);
+                        if (pv >= n_parent) continue;
+                        Complex val{0.0, 0.0};
+                        const int pf = (mv < pencil.mech_vertex_to_piezo_free.size())
+                            ? pencil.mech_vertex_to_piezo_free[mv]
+                            : -1;
+                        if (pf >= 0) {
+                            const size_t gidx = static_cast<size_t>(pencil.n_phi_demag + pf);
+                            if (gidx < pt.phi.size()) {
+                                val = pt.phi[gidx];
+                            }
+                        } else if (mv < pencil.mech_vertex_phi_e_dirichlet.size()) {
+                            val = pencil.mech_vertex_phi_e_dirichlet[mv];
+                        }
+                        dst_phi[2u * pv + 0u] = val.real();
+                        dst_phi[2u * pv + 1u] = val.imag();
                     }
                 }
             }
@@ -3557,12 +3769,36 @@ bool execute_coupled_magnon_polaron_api(
                     }
                     double *dst_u = dst + 4u * n_parent;
                     for (size_t mv = 0; mv < n_mech; ++mv) {
+                        const int sd = (mv < pencil.u_vertex_to_scalar_dof.size() && pencil.u_vertex_to_scalar_dof[mv] >= 0)
+                            ? pencil.u_vertex_to_scalar_dof[mv]
+                            : static_cast<int>(mv);
                         const size_t pv = mech_space.mech_vertex_to_parent[mv];
                         for (size_t component = 0; component < 3; ++component) {
-                            const Complex u = pencil.displacement_envelope_at(m.u, 3 * mv + component);
+                            const Complex u = pencil.displacement_envelope_at(
+                                m.u, 3u * static_cast<size_t>(sd) + component);
                             const size_t offset = 2 * (3 * pv + component);
                             dst_u[offset] = u.real();
                             dst_u[offset + 1] = u.imag();
+                        }
+                    }
+                }
+                if (out_phi_e_re_im != nullptr) {
+                    double *dst_phi = out_phi_e_re_im + flat * (2u * n_parent);
+                    std::fill(dst_phi, dst_phi + 2u * n_parent, 0.0);
+                    if (pencil.has_piezo) {
+                        for (size_t mv = 0; mv < n_mech; ++mv) {
+                            const size_t pv = static_cast<size_t>(mech_space.mech_vertex_to_parent[mv]);
+                            if (pv >= n_parent) continue;
+                            const int pf = (mv < pencil.mech_vertex_to_piezo_free.size())
+                                ? pencil.mech_vertex_to_piezo_free[mv]
+                                : -1;
+                            if (pf >= 0) {
+                                const size_t gidx = static_cast<size_t>(pencil.n_phi_demag + pf);
+                                if (gidx < m.phi.size()) {
+                                    dst_phi[2u * pv + 0u] = m.phi[gidx].real();
+                                    dst_phi[2u * pv + 1u] = m.phi[gidx].imag();
+                                }
+                            }
                         }
                     }
                 }
@@ -3572,6 +3808,10 @@ bool execute_coupled_magnon_polaron_api(
                 if (out.out_omega_im_rad_s != nullptr) out.out_omega_im_rad_s[flat] = 0.0;
                 if (out.out_hybridization_chi_ph != nullptr) out.out_hybridization_chi_ph[flat] = 0.0;
                 if (out.out_max_block_residual != nullptr) out.out_max_block_residual[flat] = 0.0;
+                if (out_phi_e_re_im != nullptr) {
+                    double *dst_phi = out_phi_e_re_im + flat * (2u * n_parent);
+                    std::fill(dst_phi, dst_phi + 2u * n_parent, 0.0);
+                }
             }
         }
     }

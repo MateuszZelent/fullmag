@@ -4289,7 +4289,11 @@
             "e_el",
             "e_mel",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
+            "elastic_residual_norm",
+            "gauss_residual_norm",
             "max_dm_dt",
             "max_h_eff",
             "max_h_demag",
@@ -9982,6 +9986,24 @@
           "required": false
         },
         {
+          "annotation": "ElasticKinematics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for ElasticMaterial (ElasticKinematics | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "FiniteStrainConstitutiveModel | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Constitutive model parameter for ElasticMaterial (FiniteStrainConstitutiveModel | None).",
+          "name": "constitutive_model",
+          "required": false
+        },
+        {
           "annotation": "Elasticity | None",
           "control": "expression",
           "default_repr": "None",
@@ -10213,6 +10235,27 @@
           "meaning": "Absorbing boundary parameter for Elasticity (SpatialAbsorbingLayer | None).",
           "name": "absorbing_boundary",
           "required": false
+        },
+        {
+          "annotation": "ElasticKinematics",
+          "control": "expression",
+          "default": "small_strain",
+          "default_repr": "'small_strain'",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for Elasticity (ElasticKinematics).",
+          "name": "kinematics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "FiniteStrainConstitutiveModel",
+          "control": "expression",
+          "default": "saint_venant_kirchhoff",
+          "default_repr": "'saint_venant_kirchhoff'",
+          "kind": "keyword_only",
+          "meaning": "Constitutive model parameter for Elasticity (FiniteStrainConstitutiveModel).",
+          "name": "constitutive_model",
+          "required": false
         }
       ],
       "summary": "Multi-domain linear elasticity specification attached to an FM or solid object.",
@@ -10243,6 +10286,216 @@
         }
       ],
       "summary": "Full elastodynamics mode — coupled m-u-v system.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.ElectricBoundary": {
+      "aliases": [
+        "ElectricBoundary"
+      ],
+      "domain": "mechanics",
+      "id": "fm.ElectricBoundary",
+      "name": "ElectricBoundary",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Kind parameter for ElectricBoundary (str).",
+          "name": "kind",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Surface parameter for ElectricBoundary (str).",
+          "name": "surface",
+          "required": true
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Voltage v parameter for ElectricBoundary (float | None).",
+          "name": "voltage_v",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Voltage parameter for ElectricBoundary (V).",
+          "name": "voltage",
+          "required": false,
+          "unit": "V"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phi e parameter for ElectricBoundary (float | None).",
+          "name": "phi_e",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Voltage phasor v parameter for ElectricBoundary (Sequence[float] | None).",
+          "name": "voltage_phasor_v",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Electrode id parameter for ElectricBoundary (str | None).",
+          "name": "electrode_id",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Total charge c parameter for ElectricBoundary (float | None).",
+          "name": "total_charge_c",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Drive id parameter for ElectricBoundary (str | None).",
+          "name": "drive_id",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Center m parameter for ElectricBoundary (m).",
+          "name": "center_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unit or unnormalized 3D direction vector.",
+          "name": "direction",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Pitch m parameter for ElectricBoundary (m).",
+          "name": "pitch_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Finger pairs parameter for ElectricBoundary (int | None).",
+          "name": "finger_pairs",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Metallization ratio parameter for ElectricBoundary (float | None).",
+          "name": "metallization_ratio",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Aperture m parameter for ElectricBoundary (m).",
+          "name": "aperture_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Voltage amplitude v parameter for ElectricBoundary (float | None).",
+          "name": "voltage_amplitude_v",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Frequency hz parameter for ElectricBoundary (Hz).",
+          "name": "frequency_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phase rad parameter for ElectricBoundary (rad).",
+          "name": "phase_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Bipolar parameter for ElectricBoundary (bool | None).",
+          "name": "bipolar",
+          "required": false
+        },
+        {
+          "annotation": "TimeEnvelope | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Envelope parameter for ElectricBoundary (TimeEnvelope | None).",
+          "name": "envelope",
+          "required": false
+        }
+      ],
+      "summary": "Quasi-electrostatic / piezoelectric boundary condition on ``dOmega_piezo``.",
       "surface": [
         "study",
         "flat",
@@ -16452,6 +16705,24 @@
           "required": false
         },
         {
+          "annotation": "ElasticKinematics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for MagnetoelasticMaterial (ElasticKinematics | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "FiniteStrainConstitutiveModel | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Constitutive model parameter for MagnetoelasticMaterial (FiniteStrainConstitutiveModel | None).",
+          "name": "constitutive_model",
+          "required": false
+        },
+        {
           "annotation": "MagnetoelasticKind | None",
           "control": "expression",
           "default_repr": "None",
@@ -19119,7 +19390,7 @@
           "validation": "typed geometry object"
         },
         {
-          "annotation": "ElasticMaterial | None",
+          "annotation": "ElasticMaterial | PiezoelectricMaterial | None",
           "control": "material_ref",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -19283,6 +19554,47 @@
         }
       ],
       "summary": "Magnetoelastic coupling module bound to a ferromagnetic object in a Problem.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.ObjectPiezoelectricModule": {
+      "aliases": [
+        "ObjectPiezoelectricModule"
+      ],
+      "domain": "mechanics",
+      "id": "fm.ObjectPiezoelectricModule",
+      "name": "ObjectPiezoelectricModule",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Id parameter for ObjectPiezoelectricModule (str).",
+          "name": "id",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": true
+        },
+        {
+          "annotation": "Piezoelectricity",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Piezoelectricity parameter for ObjectPiezoelectricModule (Piezoelectricity).",
+          "name": "piezoelectricity",
+          "required": true
+        }
+      ],
+      "summary": "Object-scoped piezoelectric module entry for low-level Problem authoring.",
       "surface": [
         "study",
         "flat",
@@ -20772,6 +21084,111 @@
         "build_fn"
       ]
     },
+    "fm.PiezoelectricMaterial": {
+      "aliases": [
+        "PiezoelectricMaterial"
+      ],
+      "domain": "mechanics",
+      "id": "fm.PiezoelectricMaterial",
+      "name": "PiezoelectricMaterial",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "annotation": "Elasticity",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Elasticity parameter for PiezoelectricMaterial (Elasticity).",
+          "name": "elasticity",
+          "required": true,
+          "unit": "1"
+        },
+        {
+          "annotation": "Piezoelectricity",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Piezoelectricity parameter for PiezoelectricMaterial (Piezoelectricity).",
+          "name": "piezoelectricity",
+          "required": true
+        }
+      ],
+      "summary": "Immutable coupled piezoelectric solid material composing ``Elasticity`` and ``Piezoelectricity``.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.Piezoelectricity": {
+      "aliases": [
+        "Piezoelectricity"
+      ],
+      "domain": "mechanics",
+      "id": "fm.Piezoelectricity",
+      "name": "Piezoelectricity",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "E voigt parameter for Piezoelectricity (Sequence[Sequence[float]]).",
+          "name": "e_voigt",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[Sequence[float]] | Sequence[float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Epsilon s parameter for Piezoelectricity (s).",
+          "name": "epsilon_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "Sequence[Sequence[float]] | Sequence[float] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Epsilon r parameter for Piezoelectricity (Sequence[Sequence[float]] | Sequence[float] | None).",
+          "name": "epsilon_r",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Free charge density parameter for Piezoelectricity (float).",
+          "name": "free_charge_density",
+          "required": false
+        },
+        {
+          "annotation": "CrystalOrientation | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Crystal axes parameter for Piezoelectricity (CrystalOrientation | None).",
+          "name": "crystal_axes",
+          "required": false
+        }
+      ],
+      "summary": "Coupled linear piezoelectric constitutive specification (exact SI, IEEE Std 176-1987).",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.PlanarExtent": {
       "aliases": [
         "PlanarExtent"
@@ -21885,6 +22302,18 @@
           "validation": "mechanical boundary conditions"
         },
         {
+          "annotation": "Sequence[SchoenbergInterface]",
+          "control": "expression",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)",
+          "name": "mechanical_interfaces",
+          "problem_ir": "mechanical_interfaces",
+          "required": false,
+          "validation": "compliant Schoenberg linear-slip acoustic interfaces between distinct elastic objects (unique IDs and object pairs)"
+        },
+        {
           "annotation": "Sequence[MechanicalLoad]",
           "control": "expression",
           "default": [],
@@ -21921,16 +22350,40 @@
           "validation": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)"
         },
         {
+          "annotation": "Sequence[ObjectPiezoelectricModule]",
+          "control": "expression",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)",
+          "name": "piezoelectric_modules",
+          "problem_ir": "piezoelectric_modules",
+          "required": false,
+          "validation": "object-scoped linear piezoelectric modules (validates finite e_{kI}, SPD epsilon^S, requires owner elasticity)"
+        },
+        {
+          "annotation": "Sequence[ElectricBoundary]",
+          "control": "expression",
+          "default": [],
+          "default_repr": "()",
+          "kind": "positional_or_keyword",
+          "meaning": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives",
+          "name": "electric_bcs",
+          "problem_ir": "electric_bcs",
+          "required": false,
+          "validation": "quasi-electrostatic / piezoelectric boundary conditions and IDT voltage drives"
+        },
+        {
           "annotation": "Sequence[NonMagneticSolid]",
           "control": "expression",
           "default": [],
           "default_repr": "()",
           "kind": "positional_or_keyword",
-          "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+          "meaning": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule",
           "name": "solids",
           "problem_ir": "physics_objects",
           "required": false,
-          "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule"
+          "validation": "non-magnetic elastic/piezoelectric solid domains with optional ElasticMaterial or PiezoelectricMaterial auto-deriving ObjectElasticityModule and ObjectPiezoelectricModule"
         },
         {
           "annotation": "Sequence[AcousticDrive]",
@@ -22966,6 +23419,60 @@
           "meaning": "Linear solver selection for mechanical elasticity system.",
           "name": "mechanical_solver",
           "required": false
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Kinematics parameter for Relaxation (Literal['small_strain', 'green_lagrange'] | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Newton max iterations parameter for Relaxation (int | None).",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Newton rtol parameter for Relaxation (float | None).",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Newton atol parameter for Relaxation (N).",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Load steps parameter for Relaxation (int | None).",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Energy minimization study that drives the system toward a (meta)stable",
@@ -24093,6 +24600,137 @@
         }
       ],
       "summary": "Construct a Fullmag SaveSpectrum model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.SchoenbergInterface": {
+      "aliases": [
+        "SchoenbergInterface"
+      ],
+      "domain": "mechanics",
+      "id": "fm.SchoenbergInterface",
+      "name": "SchoenbergInterface",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "positional_or_keyword",
+          "meaning": "Id parameter for SchoenbergInterface (str).",
+          "name": "id",
+          "required": true
+        },
+        {
+          "annotation": "object",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Object a parameter for SchoenbergInterface (object).",
+          "name": "object_a",
+          "required": true
+        },
+        {
+          "annotation": "object",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Object b parameter for SchoenbergInterface (object).",
+          "name": "object_b",
+          "required": true
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "kind": "keyword_only",
+          "meaning": "K n parameter for SchoenbergInterface (float).",
+          "name": "k_n",
+          "required": true
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "K t parameter for SchoenbergInterface (float | None).",
+          "name": "k_t",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "K t1 parameter for SchoenbergInterface (float | None).",
+          "name": "k_t1",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "K t2 parameter for SchoenbergInterface (float | None).",
+          "name": "k_t2",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "D n parameter for SchoenbergInterface (float).",
+          "name": "d_n",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "D t parameter for SchoenbergInterface (float | None).",
+          "name": "d_t",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "D t1 parameter for SchoenbergInterface (float | None).",
+          "name": "d_t1",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "D t2 parameter for SchoenbergInterface (float | None).",
+          "name": "d_t2",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Surface or interface normal vector (nx, ny, nz).",
+          "name": "normal",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Tangent axis parameter for SchoenbergInterface (Sequence[float] | None).",
+          "name": "tangent_axis",
+          "required": false
+        }
+      ],
+      "summary": "Compliant Schoenberg linear-slip acoustic interface between two elastic bodies.",
       "surface": [
         "study",
         "flat",
@@ -26965,7 +27603,11 @@
             "e_el",
             "e_mel",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
+            "elastic_residual_norm",
+            "gauss_residual_norm",
             "max_dm_dt",
             "max_h_eff",
             "max_h_demag",
@@ -27576,6 +28218,70 @@
           "required": false,
           "unit": "s",
           "validation": "strictly positive finite time step when provided"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "stage override selecting small-strain or Total-Lagrangian Green-Lagrange finite strain",
+          "name": "kinematics",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.kinematics`",
+          "required": false,
+          "validation": "validated elastic kinematics override when provided"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "maximum Newton-Raphson iterations per load step for finite-strain quasistatics",
+          "name": "newton_max_iterations",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive integer when provided"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "relative Newton-Raphson residual convergence tolerance",
+          "name": "newton_rtol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_rtol`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive finite tolerance when provided"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "absolute Newton-Raphson residual convergence floor",
+          "name": "newton_atol",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_atol`",
+          "required": false,
+          "unit": "N",
+          "validation": "non-negative finite tolerance when provided"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "number of incremental continuation load steps for finite-strain quasistatics",
+          "name": "load_steps",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.load_steps`",
+          "required": false,
+          "unit": "1",
+          "validation": "strictly positive integer when provided"
         }
       ],
       "summary": "Construct a Fullmag TimeEvolution model object.",
@@ -28903,6 +29609,29 @@
         }
       ],
       "summary": "Configure FEM adaptive mesh policy metadata for the runtime/orchestrator.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.add_mechanical_interface": {
+      "aliases": [
+        "add_mechanical_interface"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.add_mechanical_interface",
+      "name": "add_mechanical_interface",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "SchoenbergInterface",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Interface parameter for fm.add_mechanical_interface (SchoenbergInterface).",
+          "name": "interface",
+          "required": true
+        }
+      ],
+      "summary": "Register a compliant Schoenberg linear-slip interface on the active study world.",
       "surface": [
         "flat"
       ]
@@ -34380,6 +35109,120 @@
         "flat"
       ]
     },
+    "fm.piezo_constitutive": {
+      "aliases": [
+        "piezo_constitutive"
+      ],
+      "domain": "mechanics",
+      "id": "fm.piezo_constitutive",
+      "name": "piezo_constitutive",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "C voigt 6x6 parameter for piezo_constitutive (Sequence[Sequence[float]]).",
+          "name": "c_voigt_6x6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "E voigt 3x6 parameter for piezo_constitutive (Sequence[Sequence[float]]).",
+          "name": "e_voigt_3x6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[Sequence[float]] | Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Epsilon s 3x3 parameter for piezo_constitutive (Sequence[Sequence[float]] | Sequence[float]).",
+          "name": "epsilon_s_3x3",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Strain voigt 6 parameter for piezo_constitutive (Sequence[float]).",
+          "name": "strain_voigt_6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "E field 3 parameter for piezo_constitutive (Sequence[float]).",
+          "name": "e_field_3",
+          "required": true
+        }
+      ],
+      "summary": "Evaluate exact SI piezoelectric constitutive relations (T_V, D) from engineering strain and E-field.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.piezo_enthalpy_density": {
+      "aliases": [
+        "piezo_enthalpy_density"
+      ],
+      "domain": "mechanics",
+      "id": "fm.piezo_enthalpy_density",
+      "name": "piezo_enthalpy_density",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "C voigt 6x6 parameter for piezo_enthalpy_density (Sequence[Sequence[float]]).",
+          "name": "c_voigt_6x6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "E voigt 3x6 parameter for piezo_enthalpy_density (Sequence[Sequence[float]]).",
+          "name": "e_voigt_3x6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[Sequence[float]] | Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Epsilon s 3x3 parameter for piezo_enthalpy_density (Sequence[Sequence[float]] | Sequence[float]).",
+          "name": "epsilon_s_3x3",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Strain voigt 6 parameter for piezo_enthalpy_density (Sequence[float]).",
+          "name": "strain_voigt_6",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "E field 3 parameter for piezo_enthalpy_density (Sequence[float]).",
+          "name": "e_field_3",
+          "required": true
+        }
+      ],
+      "summary": "Evaluate exact SI electric enthalpy density H(eps, E) [J/m^3].",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.recommend_gpu": {
       "aliases": [
         "recommend_gpu"
@@ -34898,6 +35741,60 @@
           "meaning": "Linear solver selection for mechanical elasticity system.",
           "name": "mechanical_solver",
           "required": false
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for fm.relax_stage (Literal['small_strain', 'green_lagrange'] | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton max iterations parameter for fm.relax_stage (int | None).",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton rtol parameter for fm.relax_stage (float | None).",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton atol parameter for fm.relax_stage (N).",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Load steps parameter for fm.relax_stage (int | None).",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Configure or invoke fullmag.relax_stage in the Fullmag Python DSL.",
@@ -35091,6 +35988,73 @@
         "build_fn"
       ]
     },
+    "fm.rotate_permittivity_3x3": {
+      "aliases": [
+        "rotate_permittivity_3x3"
+      ],
+      "domain": "mechanics",
+      "id": "fm.rotate_permittivity_3x3",
+      "name": "rotate_permittivity_3x3",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[Sequence[float]] | Sequence[float]",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Epsilon s parameter for rotate_permittivity_3x3 (s).",
+          "name": "epsilon_s",
+          "required": true,
+          "unit": "s"
+        },
+        {
+          "annotation": "CrystalOrientation | Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Rotation parameter for rotate_permittivity_3x3 (CrystalOrientation | Sequence[Sequence[float]]).",
+          "name": "rotation",
+          "required": true
+        }
+      ],
+      "summary": "Rotate symmetric SPD 3x3 clamped permittivity to lab frame: eps^{S,lab} = R * eps^{S,cryst} * R^T.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.rotate_piezo_e_3x6": {
+      "aliases": [
+        "rotate_piezo_e_3x6"
+      ],
+      "domain": "mechanics",
+      "id": "fm.rotate_piezo_e_3x6",
+      "name": "rotate_piezo_e_3x6",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "E voigt parameter for rotate_piezo_e_3x6 (Sequence[Sequence[float]]).",
+          "name": "e_voigt",
+          "required": true
+        },
+        {
+          "annotation": "CrystalOrientation | Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Rotation parameter for rotate_piezo_e_3x6 (CrystalOrientation | Sequence[Sequence[float]]).",
+          "name": "rotation",
+          "required": true
+        }
+      ],
+      "summary": "Rotate 3x6 piezoelectric stress tensor to lab frame: e^{lab}_{kij} = R_{kr} R_{ip} R_{jq} e^{cryst}_{rpq}.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.run": {
       "aliases": [
         "run"
@@ -35206,6 +36170,60 @@
           "name": "mechanical_dt",
           "required": false,
           "unit": "s"
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for fm.run_stage (Literal['small_strain', 'green_lagrange'] | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton max iterations parameter for fm.run_stage (int | None).",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton rtol parameter for fm.run_stage (float | None).",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton atol parameter for fm.run_stage (N).",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Load steps parameter for fm.run_stage (int | None).",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Configure or invoke fullmag.run_stage in the Fullmag Python DSL.",
@@ -37683,7 +38701,11 @@
             "e_el",
             "e_mel",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
+            "elastic_residual_norm",
+            "gauss_residual_norm",
             "max_dm_dt",
             "max_h_eff",
             "max_h_demag",
@@ -40484,6 +41506,30 @@
         "build_fn"
       ]
     },
+    "study.add_electric_bc": {
+      "aliases": [
+        "StudyBuilder.add_electric_bc"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.add_electric_bc",
+      "name": "add_electric_bc",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "ElectricBoundary",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Bc parameter for study.add_electric_bc (ElectricBoundary).",
+          "name": "bc",
+          "required": true
+        }
+      ],
+      "summary": "Append a pre-built ElectricBoundary (e.g., electrode, grounded, open_circuit, IDT voltage).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.add_mechanical_bc": {
       "aliases": [
         "StudyBuilder.add_mechanical_bc"
@@ -40503,6 +41549,30 @@
         }
       ],
       "summary": "Append a pre-built MechanicalBoundaryCondition (e.g., periodic or unscoped).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.add_mechanical_interface": {
+      "aliases": [
+        "StudyBuilder.add_mechanical_interface"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.add_mechanical_interface",
+      "name": "add_mechanical_interface",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "SchoenbergInterface",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Interface parameter for study.add_mechanical_interface (SchoenbergInterface).",
+          "name": "interface",
+          "required": true
+        }
+      ],
+      "summary": "Append a compliant SchoenbergInterface between two elastic bodies.",
       "surface": [
         "study",
         "build_fn"
@@ -47048,6 +48118,60 @@
           "meaning": "Linear solver selection for mechanical elasticity system.",
           "name": "mechanical_solver",
           "required": false
+        },
+        {
+          "annotation": "Literal['small_strain', 'green_lagrange'] | None",
+          "choices": [
+            "small_strain",
+            "green_lagrange"
+          ],
+          "choices_ref": "SUPPORTED_ELASTIC_KINEMATICS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Kinematics parameter for study.stages.add_relax (Literal['small_strain', 'green_lagrange'] | None).",
+          "name": "kinematics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton max iterations parameter for study.stages.add_relax (int | None).",
+          "name": "newton_max_iterations",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton rtol parameter for study.stages.add_relax (float | None).",
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton atol parameter for study.stages.add_relax (N).",
+          "name": "newton_atol",
+          "required": false,
+          "unit": "N"
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Load steps parameter for study.stages.add_relax (int | None).",
+          "name": "load_steps",
+          "required": false,
+          "unit": "1"
         }
       ],
       "summary": "Build the problem and run a relaxation study.",
@@ -47643,7 +48767,11 @@
             "e_el",
             "e_mel",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
+            "elastic_residual_norm",
+            "gauss_residual_norm",
             "max_dm_dt",
             "max_h_eff",
             "max_h_demag",
@@ -47902,7 +49030,11 @@
             "e_el",
             "e_mel",
             "e_kin_el",
+            "e_elec",
+            "h_piezo",
             "e_total",
+            "elastic_residual_norm",
+            "gauss_residual_norm",
             "max_dm_dt",
             "max_h_eff",
             "max_h_demag",
@@ -48500,7 +49632,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1888",
+      "description": "Enum choices from fullmag/model/problem.py:1892",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -48556,7 +49688,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2082",
+      "description": "Enum choices from fullmag/model/problem.py:2086",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -48586,7 +49718,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1882",
+      "description": "Enum choices from fullmag/model/problem.py:1886",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -48600,7 +49732,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1895",
+      "description": "Enum choices from fullmag/model/problem.py:1899",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -48612,7 +49744,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:248",
+      "description": "Promoted choices from fullmag/world.py:253",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -48628,7 +49760,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1900",
+      "description": "Enum choices from fullmag/model/problem.py:1904",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -48656,7 +49788,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:245",
+      "description": "Promoted choices from fullmag/world.py:250",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -48734,7 +49866,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:424",
+      "description": "Promoted choices from fullmag/model/study.py:471",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -48748,7 +49880,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:423",
+      "description": "Promoted choices from fullmag/model/study.py:470",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -48887,6 +50019,18 @@
         "nearest"
       ]
     },
+    "SUPPORTED_ELASTIC_KINEMATICS": {
+      "description": "Promoted choices from fullmag/model/study.py:68",
+      "id": "SUPPORTED_ELASTIC_KINEMATICS",
+      "labels": {
+        "green_lagrange": "Green Lagrange",
+        "small_strain": "Small Strain"
+      },
+      "values": [
+        "small_strain",
+        "green_lagrange"
+      ]
+    },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
       "description": "Promoted choices from fullmag/model/study.py:54",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
@@ -48902,7 +50046,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:315",
+      "description": "Promoted choices from fullmag/model/study.py:356",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -48918,7 +50062,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:130",
+      "description": "Promoted choices from fullmag/model/study.py:171",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -48932,7 +50076,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:177",
+      "description": "Promoted choices from fullmag/model/study.py:218",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -48950,7 +50094,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:165",
+      "description": "Promoted choices from fullmag/model/study.py:206",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -48976,7 +50120,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:333",
+      "description": "Promoted choices from fullmag/model/study.py:374",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -48992,7 +50136,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:326",
+      "description": "Promoted choices from fullmag/model/study.py:367",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -49010,7 +50154,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:321",
+      "description": "Promoted choices from fullmag/model/study.py:362",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -49024,7 +50168,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:339",
+      "description": "Promoted choices from fullmag/model/study.py:380",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -49038,7 +50182,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:344",
+      "description": "Promoted choices from fullmag/model/study.py:385",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -49104,7 +50248,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:127",
+      "description": "Promoted choices from fullmag/model/study.py:168",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -49200,7 +50344,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:161",
+      "description": "Promoted choices from fullmag/model/study.py:202",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -49212,7 +50356,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:137",
+      "description": "Promoted choices from fullmag/model/study.py:178",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -49238,7 +50382,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:148",
+      "description": "Promoted choices from fullmag/model/study.py:189",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -49268,7 +50412,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:131",
+      "description": "Promoted choices from fullmag/model/study.py:172",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -49284,7 +50428,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:152",
+      "description": "Promoted choices from fullmag/model/study.py:193",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -49304,7 +50448,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:160",
+      "description": "Promoted choices from fullmag/model/study.py:201",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -49316,7 +50460,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:126",
+      "description": "Promoted choices from fullmag/model/study.py:167",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -49334,7 +50478,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:369",
+      "description": "Promoted choices from fullmag/model/study.py:410",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -49343,12 +50487,16 @@
         "e_dmi": "E DMI",
         "e_drive": "E Drive",
         "e_el": "E El",
+        "e_elec": "E Elec",
         "e_ex": "E Ex",
         "e_ext": "E Ext",
         "e_kin_el": "E Kin El",
         "e_mel": "E Mel",
         "e_rotated_dmi": "E Rotated DMI",
         "e_total": "E Total",
+        "elastic_residual_norm": "Elastic Residual Norm",
+        "gauss_residual_norm": "Gauss Residual Norm",
+        "h_piezo": "H Piezo",
         "max_dm_dt": "Max Dm Dt",
         "max_h_demag": "Max H Demag",
         "max_h_eff": "Max H Eff",
@@ -49395,7 +50543,11 @@
         "e_el",
         "e_mel",
         "e_kin_el",
+        "e_elec",
+        "h_piezo",
         "e_total",
+        "elastic_residual_norm",
+        "gauss_residual_norm",
         "max_dm_dt",
         "max_h_eff",
         "max_h_demag",
@@ -49430,7 +50582,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:236",
+      "description": "Promoted choices from fullmag/world.py:241",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -49452,7 +50604,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:247",
+      "description": "Promoted choices from fullmag/world.py:252",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -49472,7 +50624,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:246",
+      "description": "Promoted choices from fullmag/world.py:251",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -49488,7 +50640,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:235",
+      "description": "Promoted choices from fullmag/world.py:240",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -49793,6 +50945,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "bdca1048618e9a94c2c4317c82f6fe9291c3b390e61c04d684c65487b7e8a963",
+  "schema_sha256": "f83a708940a7f9daa2a14e58575981a01138d151b09ea8d6565b817b8187fc8e",
   "schema_version": "dsl_schema.v1"
 }

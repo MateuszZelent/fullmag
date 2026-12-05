@@ -154,6 +154,25 @@ export function buildMaterialHeaderFacts(
         tone: "info",
       });
     }
+    if (draft.elasticKinematics === "green_lagrange") {
+      facts.push({
+        id: "finite-strain",
+        label: "Kinematics",
+        value:
+          draft.finiteStrainConstitutiveModel === "neo_hookean"
+            ? "Green–Lagrange · Neo-Hookean"
+            : "Green–Lagrange · SVK",
+        tone: "info",
+      });
+    }
+    if (draft.piezoelectricEnabled) {
+      facts.push({
+        id: "piezoelectric",
+        label: "Piezoelectric",
+        value: "IEEE 176 (FP64)",
+        tone: "info",
+      });
+    }
     return facts;
   }
 
@@ -194,6 +213,30 @@ export function buildMaterialHeaderFacts(
             id: "taylor-hood",
             label: "Mixed u–p",
             value: `Taylor-Hood P2/P1 (ν_eff = ${nuEffMag!.toFixed(4)})`,
+            tone: "info" as const,
+          },
+        ]
+      : []),
+    ...((draft.elasticityEnabled || draft.magnetoelasticEnabled) &&
+    draft.elasticKinematics === "green_lagrange"
+      ? [
+          {
+            id: "finite-strain",
+            label: "Kinematics",
+            value:
+              draft.finiteStrainConstitutiveModel === "neo_hookean"
+                ? "Green–Lagrange · Neo-Hookean"
+                : "Green–Lagrange · SVK",
+            tone: "info" as const,
+          },
+        ]
+      : []),
+    ...((draft.elasticityEnabled || draft.magnetoelasticEnabled) && draft.piezoelectricEnabled
+      ? [
+          {
+            id: "piezoelectric",
+            label: "Piezoelectric",
+            value: "IEEE 176 (FP64)",
             tone: "info" as const,
           },
         ]

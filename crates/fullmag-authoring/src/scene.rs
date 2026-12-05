@@ -63,9 +63,15 @@ pub struct SceneDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default)]
     pub study: SceneStudyState,
     #[serde(default)]
@@ -105,8 +111,11 @@ impl Default for SceneDocument {
             antenna_spectrum_requests: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),

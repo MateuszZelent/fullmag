@@ -13219,6 +13219,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14143,6 +14144,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -15064,6 +15066,9 @@ mod tests {
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+                    piezoelectric: None,
                 },
                 fullmag_ir::ResolvedElasticMaterialPlanIR {
                     material_id: 2,
@@ -15092,6 +15097,9 @@ mod tests {
                     anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
                     delta_kc1_ms_j_m3: 0.0,
                     thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
+                    piezoelectric: None,
                 },
             ],
             acoustic_drives: Vec::new(),
@@ -15108,6 +15116,14 @@ mod tests {
             thermal_temperature_k: 0.0,
             thermal_rng_seed: 0,
             absorbing_boundaries: Vec::new(),
+            mechanical_interfaces: Vec::new(),
+            kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+            nonlinear_solver: None,
+            has_piezoelectricity: false,
+            electric_bcs: Vec::new(),
+            floating_electrode_count: 0,
+            unpinned_piezo_component_count: 0,
+            potential_order: 1,
         };
 
         let plan = ExecutionPlanIR {

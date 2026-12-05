@@ -31,6 +31,9 @@ struct Evaluation {
     e_kin_el: f64,
     e_mel: f64,
     elastic_res: f64,
+    e_elec: f64,
+    h_piezo: f64,
+    gauss_res: f64,
 }
 fn evaluate(
     backend: &RefCell<NativeFdmBackend>,
@@ -40,12 +43,24 @@ fn evaluate(
     packed: &mut [[f64; 20]],
 ) -> Result<Evaluation, RunError> {
     backend.borrow_mut().multilayer_bb_op(0, 0.0, packed)?;
-    let (e_el, e_kin_el, e_mel, elastic_res) = if backend.borrow().has_elastodynamics() {
-        let (el, kin, mel, res, _, _) = backend.borrow().get_mech_scalars()?;
-        (el, kin, mel, res)
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    };
+    let (e_el, e_kin_el, e_mel, elastic_res, e_elec, h_piezo, gauss_res, piezo_active) =
+        if backend.borrow().has_elastodynamics() {
+            let b = backend.borrow();
+            let (el, kin, mel, res, _, _) = b.get_mech_scalars()?;
+            let pz = b.get_piezo_scalars()?;
+            (
+                el,
+                kin,
+                mel,
+                res,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.piezo_active != 0,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false)
+        };
     let mut state = template.clone();
     state.exchange_energy = 0.0;
     state.demag_energy = 0.0;
@@ -106,7 +121,7 @@ fn evaluate(
         + state.anisotropy_energy
         + state.dmi_energy
         + e_mel
-        + e_el;
+        + if piezo_active { h_piezo } else { e_el };
     state.max_torque_all_Apm = state.max_torque_Apm;
     Ok(Evaluation {
         state,
@@ -115,6 +130,9 @@ fn evaluate(
         e_kin_el,
         e_mel,
         elastic_res,
+        e_elec,
+        h_piezo,
+        gauss_res,
     })
 }
 /// Every trial-side error crosses the accepted-state restoration seam.
@@ -162,7 +180,10 @@ fn stats(
     s.e_el = eval.e_el;
     s.e_kin_el = eval.e_kin_el;
     s.e_mel = eval.e_mel;
+    s.e_elec = eval.e_elec;
+    s.h_piezo = eval.h_piezo;
     s.elastic_residual_norm = eval.elastic_res;
+    s.gauss_residual_norm = eval.gauss_res;
     s.pseudo_time_s = None;
     s.relaxation_line_search_wall_time_ns = evaluate_ns;
     s.relaxation_retraction_wall_time_ns = retract_ns;

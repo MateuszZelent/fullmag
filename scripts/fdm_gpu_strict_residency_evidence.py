@@ -14,7 +14,7 @@ from pathlib import Path
 SCHEMA_VERSION = "fdm_gpu_execution_receipt_evidence.v2"
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
-KNOWN_OPERATOR_MASK = (1 << 23) - 1
+KNOWN_OPERATOR_MASK = (1 << 24) - 1
 TRANSFER_KEYS = {
     "setup_full_vector_h2d_count",
     "setup_full_vector_h2d_bytes",

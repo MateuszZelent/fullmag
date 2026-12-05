@@ -12,10 +12,20 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import {
   defaultVoigt21FromSymmetry,
   type Matrix3x3,
+  normalizeElasticKinematics,
+  normalizeFiniteStrainConstitutiveModel,
   resolveMaterialClass,
   resolveMaterialMechanicalDamping,
   VOIGT21_DIAGONAL_INDICES,
 } from "@/shared/domain/material/materialLibrary";
+import {
+  defaultPermittivityUpper6,
+  defaultPiezoelectricEVoigt,
+  findScenePiezoelectricModule,
+  parseCrystalRotationSo3,
+  parsePermittivityUpper6,
+  parsePiezoEVoigt3x6,
+} from "@/shared/domain/physics/piezoelectricPresets";
 import {
   isElasticSolidRole,
   isMagneticRole,
@@ -54,13 +64,16 @@ import {
   validateBornCubicStability,
   validateDraftBornStability,
   validateDraftCrystalOrientation,
+  validateDraftFiniteStrainCompatibility,
   validateDraftMechanicalDamping,
+  validateDraftPiezoelectricModule,
   validateDraftShapeNormal,
   youngsAndPoissonFromLame,
 } from "./materialMechanicsHelpers";
 import {
   buildCanonicalElasticityModuleIR,
   buildCanonicalMagnetoelasticModuleIR,
+  buildCanonicalPiezoelectricModuleIR,
   buildConstitutiveMergePatch,
 } from "./materialMechanicsIrBuilders";
 import {
@@ -71,6 +84,7 @@ import {
 export {
   buildCanonicalElasticityModuleIR,
   buildCanonicalMagnetoelasticModuleIR,
+  buildCanonicalPiezoelectricModuleIR,
   buildConstitutiveMergePatch,
   type BuiltInReferenceMaterial,
   computeEffectiveC11Pa,
@@ -87,7 +101,9 @@ export {
   validateBornCubicStability,
   validateDraftBornStability,
   validateDraftCrystalOrientation,
+  validateDraftFiniteStrainCompatibility,
   validateDraftMechanicalDamping,
+  validateDraftPiezoelectricModule,
   validateDraftShapeNormal,
 };
 
@@ -617,6 +633,23 @@ export function buildBaselineMaterialDraft(
     }
   }
 
+  const canonicalPiezoModule = findScenePiezoelectricModule(scene, objectId);
+  const elasticKinematics = normalizeElasticKinematics(canonicalElModule?.kinematics);
+  const finiteStrainConstitutiveModel = normalizeFiniteStrainConstitutiveModel(
+    canonicalElModule?.constitutive_model,
+  );
+  const piezoelectricEnabled = Boolean(canonicalPiezoModule);
+  const piezoEVoigtCPerM2 =
+    parsePiezoEVoigt3x6(canonicalPiezoModule?.e_voigt_c_per_m2) ??
+    defaultPiezoelectricEVoigt();
+  const piezoEpsilonSUpperFPerM =
+    parsePermittivityUpper6(canonicalPiezoModule?.epsilon_s_upper_f_per_m) ??
+    defaultPermittivityUpper6();
+  const piezoFreeChargeDensityCPerM3 =
+    finiteNumberOrNull(canonicalPiezoModule?.free_charge_density_c_per_m3) ?? 0;
+  const piezoCrystalRotationSo3 =
+    parseCrystalRotationSo3(canonicalPiezoModule?.crystal_rotation_so3) ?? null;
+
   const magnetoelasticEnabled = isMagneticBody
     ? Boolean(canonicalMelModule) ||
       (typeof matMagneto?.enabled === "boolean"
@@ -782,6 +815,13 @@ export function buildBaselineMaterialDraft(
     kelvinVoigtPaS,
     rayleighAlphaR,
     rayleighBetaR,
+    elasticKinematics,
+    finiteStrainConstitutiveModel,
+    piezoelectricEnabled,
+    piezoEVoigtCPerM2,
+    piezoEpsilonSUpperFPerM,
+    piezoFreeChargeDensityCPerM3,
+    piezoCrystalRotationSo3,
     magnetoelasticEnabled,
     magnetoelasticKind,
     lambdaS,

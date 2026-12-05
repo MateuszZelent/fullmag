@@ -105,6 +105,9 @@ pub(crate) fn is_mechanics_field_snapshot(name: &str) -> bool {
             | "pressure"
             | "omega_lat_dot"
             | "sigma_edh"
+            | "phi_e"
+            | "e_field"
+            | "d_field"
     )
 }
 

@@ -1,5 +1,15 @@
 import { isTransportConductorRole } from "@/shared/domain/physics/objectMagneticModel";
 import {
+  ELECTRIC_BC_SHORT_LABELS,
+  electricBcDisplayLabel,
+  parseElectricBc,
+} from "@/shared/domain/physics/electricBcAuthoring";
+import {
+  MECHANICAL_INTERFACE_SHORT_LABELS,
+  mechanicalInterfaceDisplayLabel,
+  parseMechanicalInterface,
+} from "@/shared/domain/physics/mechanicalInterfaceAuthoring";
+import {
   ACOUSTIC_DRIVE_SHORT_LABELS,
   formatMechanicalBcLabel,
   MECHANICAL_BC_SHORT_LABELS,
@@ -34,9 +44,11 @@ import type {
   ExplorerNodeStatus,
   ModelTreeAcousticDriveSnapshot,
   ModelTreeCouplingSnapshot,
+  ModelTreeElectricBcSnapshot,
   ModelTreeFieldDriveSnapshot,
   ModelTreeMaterialSnapshot,
   ModelTreeMechanicalBcSnapshot,
+  ModelTreeMechanicalInterfaceSnapshot,
   ModelTreeHysteresisSettleStepSnapshot,
   ModelTreeMaterialFieldSnapshot,
   ModelTreeObjectSnapshot,
@@ -153,6 +165,8 @@ export function modelTreeSnapshotFromScene(
     fieldDrives: fieldDriveSnapshots(scene?.field_drives),
     mechanicalBcs: mechanicalBcSnapshots(scene?.mechanical_bcs),
     acousticDrives: acousticDriveSnapshots(scene?.acoustic_drives),
+    electricBcs: electricBcSnapshots(scene?.electric_bcs),
+    mechanicalInterfaces: mechanicalInterfaceSnapshots(scene?.mechanical_interfaces),
     materials,
     objects,
     physicsInteractions: scenePhysicsInteractions(objects),
@@ -195,6 +209,43 @@ function acousticDriveSnapshots(value: unknown): ModelTreeAcousticDriveSnapshot[
       label: parsed.drive_id,
       objectId: parsed.object_id,
       badge: ACOUSTIC_DRIVE_SHORT_LABELS[parsed.kind],
+    });
+  }
+  return items;
+}
+
+function electricBcSnapshots(value: unknown): ModelTreeElectricBcSnapshot[] {
+  if (!Array.isArray(value)) return [];
+  const items: ModelTreeElectricBcSnapshot[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const parsed = parseElectricBc(value[index]);
+    if (!parsed) continue;
+    items.push({
+      index,
+      kind: parsed.kind,
+      label: electricBcDisplayLabel(parsed, index),
+      ...(parsed.kind === "idt_voltage_drive" && parsed.object_id
+        ? { objectId: parsed.object_id }
+        : {}),
+      badge: ELECTRIC_BC_SHORT_LABELS[parsed.kind],
+    });
+  }
+  return items;
+}
+
+function mechanicalInterfaceSnapshots(value: unknown): ModelTreeMechanicalInterfaceSnapshot[] {
+  if (!Array.isArray(value)) return [];
+  const items: ModelTreeMechanicalInterfaceSnapshot[] = [];
+  for (const candidate of value) {
+    const parsed = parseMechanicalInterface(candidate);
+    if (!parsed || !parsed.id) continue;
+    items.push({
+      id: parsed.id,
+      kind: parsed.kind,
+      label: mechanicalInterfaceDisplayLabel(parsed),
+      objectA: parsed.object_a,
+      objectB: parsed.object_b,
+      badge: MECHANICAL_INTERFACE_SHORT_LABELS[parsed.kind],
     });
   }
   return items;

@@ -2761,17 +2761,40 @@ impl NativeFdmBackend {
 
     fn set_coupled_energy_stats(&self, stats: &mut StepStats) -> Result<(), RunError> {
         let (e_el, e_kin_el, e_mel, residual, _, _) = self.get_mech_scalars()?;
+        let piezo = self.get_piezo_scalars()?;
         stats.e_el = e_el;
         stats.e_kin_el = e_kin_el;
         stats.e_mel = e_mel;
         stats.elastic_residual_norm = residual;
+        let mech_pot = if piezo.piezo_active != 0 {
+            stats.e_elec = piezo.e_elec_j;
+            stats.h_piezo = piezo.h_piezo_j;
+            stats.gauss_residual_norm = piezo.gauss_residual_norm;
+            piezo.h_piezo_j
+        } else {
+            e_el
+        };
         stats.e_total = stats.e_ex + stats.e_demag + stats.e_ext + stats.e_ani
-            + stats.e_dmi + e_mel + e_el + e_kin_el;
+            + stats.e_dmi + e_mel + mech_pot + e_kin_el;
         Ok(())
     }
 
     pub(crate) fn has_elastodynamics(&self) -> bool {
         self.has_elastodynamics
+    }
+
+    pub(crate) fn get_piezo_scalars(&self) -> Result<ffi::fullmag_fdm_piezo_scalars_v1, RunError> {
+        let mut scalars = ffi::fullmag_fdm_piezo_scalars_v1::default();
+        if !self.has_elastodynamics {
+            return Ok(scalars);
+        }
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_get_piezo_scalars_v1(self.handle, &mut scalars)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_get_piezo_scalars_v1 failed"));
+        }
+        Ok(scalars)
     }
 
     pub(crate) fn get_mech_scalars(&self) -> Result<(f64, f64, f64, f64, f64, f64), RunError> {

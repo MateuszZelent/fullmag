@@ -2877,55 +2877,72 @@ fn read_bounded_generated_source(path: &Path) -> Result<Vec<u8>, ApiError> {
 
 async fn collect_project_documents(
     state: &AppState,
+    snapshot: &SessionStateResponse,
     ui_state: Option<&serde_json::Value>,
     script: Vec<u8>,
-) -> HashMap<String, Vec<u8>> {
+    profile: SaveProfile,
+) -> Result<HashMap<String, Vec<u8>>, ApiError> {
     let mut docs = HashMap::new();
-    let guard = state.current_live_state.read().await;
-    if let Some(snapshot) = guard.as_ref() {
-        // Scene document
-        if let Some(scene) = &snapshot.scene_document {
-            if let Ok(data) = serde_json::to_vec_pretty(scene) {
-                docs.insert("scene_document.json".into(), data);
+    let mut persisted = PersistedCurrentLiveSnapshot::from(snapshot);
+    if profile == SaveProfile::Compact {
+        // The live inventory mixes uploaded files with generated results. In
+        // a compact archive, retain the authored STL closure as project assets.
+        persisted.artifacts.clear();
+        if let Some(scene) = persisted.scene_document.as_mut() {
+            let workspace = &state.current_workspace_root;
+            let base = crate::imported_geometry_sources::script_asset_root(
+                &snapshot.session.script_path,
+                workspace,
+            );
+            let roots = [
+                state.repo_root.clone(),
+                workspace.clone(),
+                PathBuf::from("/user-data"),
+            ];
+            for asset in crate::imported_geometry_sources::capture_and_bundle_stl_sources(
+                scene, &base, &roots,
+            )? {
+                docs.insert(asset.path().to_string(), asset.bytes().to_vec());
             }
-        }
-        // Script builder (stored in builder_adapter)
-        if let Some(sb) = &snapshot.builder_adapter {
-            if let Ok(data) = serde_json::to_vec_pretty(sb) {
-                docs.insert("script_builder.json".into(), data);
-            }
-        }
-        // UI state (panel layout, analyze selection, workspace tabs).
-        if let Some(value) = ui_state {
-            if let Ok(data) = serde_json::to_vec_pretty(value) {
-                docs.insert("ui_state.json".into(), data);
-            }
-        } else {
-            docs.insert("ui_state.json".into(), b"{}".to_vec());
-        }
-        // Full workspace/session snapshot used for exact workspace restore.
-        let presentation = state.current_display_presentation.read().await.clone();
-        let workspace_selection = state.current_workspace_selection.read().await.clone();
-        let workspace_ribbon = state.current_workspace_ribbon.read().await.clone();
-        let workspace_layout = state.current_workspace_layout.read().await.clone();
-        let persisted = PersistedCurrentLiveSnapshot::from(snapshot);
-        let persisted = PersistedCurrentLiveSnapshot {
-            display_presentation_schema_version: Some(DISPLAY_PRESENTATION_SCHEMA_VERSION),
-            display_presentation: persisted_display_presentation(&presentation)
-                .expect("display presentation must serialize"),
-            workspace_selection,
-            workspace_ribbon,
-            workspace_layout,
-            ..persisted
-        };
-        if let Ok(data) = serde_json::to_vec_pretty(&persisted) {
-            docs.insert("current_live_snapshot.json".into(), data);
         }
     }
 
-    docs.insert("main.py".into(), script);
+    let serialize_error = |error| ApiError::internal(format!("serializing project: {error}"));
+    if let Some(scene) = &persisted.scene_document {
+        docs.insert(
+            "scene_document.json".into(),
+            serde_json::to_vec_pretty(scene).map_err(serialize_error)?,
+        );
+    }
+    if let Some(builder) = &persisted.builder_adapter {
+        docs.insert(
+            "script_builder.json".into(),
+            serde_json::to_vec_pretty(builder).map_err(serialize_error)?,
+        );
+    }
+    let ui_state = ui_state
+        .map(serde_json::to_vec_pretty)
+        .transpose()
+        .map_err(serialize_error)?;
+    docs.insert(
+        "ui_state.json".into(),
+        ui_state.unwrap_or_else(|| b"{}".to_vec()),
+    );
 
-    docs
+    let presentation = state.current_display_presentation.read().await;
+    persisted.display_presentation_schema_version = Some(DISPLAY_PRESENTATION_SCHEMA_VERSION);
+    persisted.display_presentation =
+        persisted_display_presentation(&presentation).map_err(serialize_error)?;
+    drop(presentation);
+    persisted.workspace_selection = state.current_workspace_selection.read().await.clone();
+    persisted.workspace_ribbon = state.current_workspace_ribbon.read().await.clone();
+    persisted.workspace_layout = state.current_workspace_layout.read().await.clone();
+    docs.insert(
+        "current_live_snapshot.json".into(),
+        serde_json::to_vec_pretty(&persisted).map_err(serialize_error)?,
+    );
+    docs.insert("main.py".into(), script);
+    Ok(docs)
 }
 
 fn read_captured_export_script(store: &SessionStore, source: &serde_json::Value) -> Result<Vec<u8>, ApiError> {
@@ -3350,8 +3367,11 @@ pub(crate) async fn export_session_with_context(
         };
         Some((run_manifest, crate::session::current_artifact_dir(&snapshot)))
     };
-    let docs = if req.accepted_run.is_some() { historical_project_documents(&snapshot, script)? }
-        else { collect_project_documents(&state, req.ui_state.as_ref(), script).await };
+    let docs = if req.accepted_run.is_some() {
+        historical_project_documents(&snapshot, script)?
+    } else {
+        collect_project_documents(&state, &snapshot, req.ui_state.as_ref(), script, req.profile).await?
+    };
 
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
@@ -3969,6 +3989,19 @@ pub(crate) async fn import_session_commit_with_context(
     );
     let published_root = session_store_root(&state).join("imports").join(&import_id);
     persisted.session.script_path = published_root.join("project/main.py").display().to_string();
+    if let Some(scene) = persisted.scene_document.as_mut() {
+        for object in &mut scene.objects {
+            let geometry = &mut object.geometry;
+            if let Some(reference) = &geometry.source_asset {
+                // Preflight verified this portable reference against its archive member.
+                if geometry.geometry_params["source"].as_str() == Some(reference.archive_path.as_str())
+                    && preflight.contains_document(&reference.archive_path)
+                {
+                    geometry.geometry_params["source"] = serde_json::json!(published_root.join(&reference.archive_path));
+                }
+            }
+        }
+    }
     let restored_artifact_dir = published_root
         .join("runs")
         .join(&persisted.session.run_id)

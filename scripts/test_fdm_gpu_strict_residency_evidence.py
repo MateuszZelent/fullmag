@@ -164,8 +164,8 @@ class EvidencePublicationTests(unittest.TestCase):
                 self.assertEqual(final.read_bytes(), before)
                 self.assertTrue(candidate.exists())
 
-    def test_publish_accepts_23_bit_elastodynamics_masks_and_rejects_bit_23(self) -> None:
-        all_23_bits = (1 << 23) - 1
+    def test_publish_accepts_24_bit_piezo_elastodynamics_masks_and_rejects_bit_24(self) -> None:
+        all_24_bits = (1 << 24) - 1
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             final = root / "execution-receipt.v2.json"
@@ -173,16 +173,16 @@ class EvidencePublicationTests(unittest.TestCase):
             self.run_script("init", "--final", final, "--candidate", candidate)
             doc = {
                 **self.complete_candidate(),
-                "required_operator_mask": all_23_bits,
-                "resolved_device_operator_mask": all_23_bits,
-                "executed_device_operator_mask": all_23_bits,
+                "required_operator_mask": all_24_bits,
+                "resolved_device_operator_mask": all_24_bits,
+                "executed_device_operator_mask": all_24_bits,
             }
             candidate.write_text(json.dumps(doc), encoding="utf-8")
             self.run_script("publish", "--final", final, "--candidate", candidate)
             payload = json.loads(final.read_text(encoding="utf-8"))
-            self.assertEqual(payload["required_operator_mask"], all_23_bits)
+            self.assertEqual(payload["required_operator_mask"], all_24_bits)
 
-        unknown_bit_23 = 1 << 23
+        unknown_bit_24 = 1 << 24
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             final = root / "execution-receipt.v2.json"
@@ -191,9 +191,9 @@ class EvidencePublicationTests(unittest.TestCase):
             before = final.read_bytes()
             doc = {
                 **self.complete_candidate(),
-                "required_operator_mask": unknown_bit_23,
-                "resolved_device_operator_mask": unknown_bit_23,
-                "executed_device_operator_mask": unknown_bit_23,
+                "required_operator_mask": unknown_bit_24,
+                "resolved_device_operator_mask": unknown_bit_24,
+                "executed_device_operator_mask": unknown_bit_24,
             }
             candidate.write_text(json.dumps(doc), encoding="utf-8")
             result = subprocess.run(

@@ -643,10 +643,19 @@ pub struct SceneResource {
     pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(additional_properties, nullable)]
     pub study: Option<BTreeMap<String, Value>>,

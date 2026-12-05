@@ -716,6 +716,9 @@ bool elasto_hht_substep_fp64(
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || dt_sub <= 0.0) return true;
+    if (ws->v22.has_v22) {
+        return elasto_v22_hht_substep_gpu(ctx, d_m_start, d_m_end, t_start, dt_sub, stream);
+    }
     auto &hht = ws->hht;
     if (!hht.initialized) {
         ctx.last_error = "fdm_gpu_cuda.implicit_hht: workspace not initialized during setup";

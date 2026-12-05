@@ -1167,12 +1167,13 @@ def _drop_degenerate_tetrahedra(
         has_non_gmsh_domain = bool(
             mesh.per_domain_quality
             and any(
-                report.quality_source != "gmsh"
+                getattr(report, "quality_source", None) != "gmsh"
                 for report in mesh.per_domain_quality.values()
             )
         )
         if has_non_gmsh_domain or (
-            mesh.quality is not None and mesh.quality.quality_source != "gmsh"
+            mesh.quality is not None
+            and getattr(mesh.quality, "quality_source", None) != "gmsh"
         ):
             raise MeshQualityUnavailableError(
                 context=context,

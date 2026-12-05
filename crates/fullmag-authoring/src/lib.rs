@@ -39,7 +39,7 @@ pub use execution_input::{
 };
 pub use geometry::*;
 pub use geometry_features::*;
-pub use imported_surface::{parse_stl_surface, ImportedTriangleSurface};
+pub use imported_surface::{parse_stl_surface, ImportedTriangleSurface, MAX_STL_FILE_BYTES};
 pub use material_requirements::*;
 pub use material_source::*;
 pub use physics_graph::*;

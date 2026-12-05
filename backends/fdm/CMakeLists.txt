@@ -17,6 +17,8 @@ set(FDM_SOURCES
     cpu/elastodynamics/staggered_operators_avx512.cpp
     cpu/elastodynamics/imex_z_thomas_avx512.cpp
     cpu/elastodynamics/cpu_hpc_workspace.cpp
+    cpu/elastodynamics/v22_mechanics_cpu.cpp
+    cpu/elastodynamics/piezo_cpu.cpp
     cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
     cpu/elastodynamics/mpi_halo_exchange.cpp
     cpu/elastodynamics/floquet_dispersion_1d.cpp
@@ -88,7 +90,9 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/elastodynamics/implicit_hht_gpu.cu
         gpu/cuda/elastodynamics/absorbers_drives_fdt.cu
         gpu/cuda/elastodynamics/elastic_cudss_solver.cu
+        gpu/cuda/elastodynamics/piezo_gpu.cu
         gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu
+        gpu/cuda/elastodynamics/v22_mechanics_gpu.cu
         gpu/cuda/elastodynamics/floquet_dispersion_1d.cu
     )
 else()
@@ -275,6 +279,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         cpu/elastodynamics/staggered_operators_avx512.cpp
         cpu/elastodynamics/imex_z_thomas_avx512.cpp
         cpu/elastodynamics/cpu_hpc_workspace.cpp
+        cpu/elastodynamics/v22_mechanics_cpu.cpp
+        cpu/elastodynamics/piezo_cpu.cpp
         cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
         cpu/elastodynamics/mpi_halo_exchange.cpp
         cpu/elastodynamics/floquet_dispersion_1d.cpp

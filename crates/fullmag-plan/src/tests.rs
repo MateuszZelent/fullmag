@@ -4657,6 +4657,8 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
                     stiffness: StiffnessTensorIR::Cubic { c11_pa: 2e11, c12_pa: 1.2e11, c44_pa: 8e10 },
                     damping: MechanicalDampingIR::None, crystal_rotation_so3: None,
                     absorbing_boundary: None, thermal_bath_enabled: false,
+                    kinematics: fullmag_ir::ElasticKinematicsIR::SmallStrain,
+                    constitutive_model: fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff,
                 });
                 problem.magnetoelastic_modules.push(ObjectMagnetoelasticModuleIR {
                     id: "film:mel".into(), object_id: "strip".into(), law: problem.magnetostriction_laws.remove(0),

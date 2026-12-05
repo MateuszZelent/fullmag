@@ -67,6 +67,7 @@ from fullmag.model.mechanics import (
     AcousticDrive,
     ElasticBody,
     ElasticMaterial,
+    ElectricBoundary,
     EquilibriumMechanicalState,
     HarmonicSurfaceTraction,
     IdtSurfaceTraction,
@@ -75,7 +76,10 @@ from fullmag.model.mechanics import (
     MechanicalLoad,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
+    ObjectPiezoelectricModule,
     PicosecondLaserStrain,
+    PiezoelectricMaterial,
+    SchoenbergInterface,
 )
 from fullmag.model.physics_scope import build_physics_graph
 from fullmag.model.parameters import ParameterLibrary
@@ -2965,14 +2969,18 @@ class Problem:
     elastic_bodies: Sequence[ElasticBody] = ()
     magnetostriction_laws: Sequence[MagnetostrictionLaw] = ()
     mechanical_bcs: Sequence[MechanicalBoundaryCondition] = ()
+    mechanical_interfaces: Sequence[SchoenbergInterface] = ()
     mechanical_loads: Sequence[MechanicalLoad] = ()
     elasticity_modules: Sequence[ObjectElasticityModule] = ()
     magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
+    piezoelectric_modules: Sequence[ObjectPiezoelectricModule] = ()
+    electric_bcs: Sequence[ElectricBoundary] = ()
     solids: Sequence[NonMagneticSolid] = ()
     acoustic_drives: Sequence[AcousticDrive] = ()
     equilibrium_mechanical_state: EquilibriumMechanicalState | None = None
     _derived_elasticity_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     _derived_magnetoelastic_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+    _derived_piezoelectric_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     _merged_solid_geom_names: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     selections: Sequence[SelectionDefinition] = ()
     magnetization_constraints: Sequence[FrozenSpins] = ()
@@ -3042,11 +3050,21 @@ class Problem:
                         f"duplicate magnetoelastic_modules object_id {module.object_id!r}"
                     )
                 existing_mel_by_oid[module.object_id] = module
+        existing_piezo_by_oid: dict[str, ObjectPiezoelectricModule] = {}
+        for module in self.piezoelectric_modules:
+            if isinstance(module, ObjectPiezoelectricModule):
+                if module.object_id in existing_piezo_by_oid:
+                    raise ValueError(
+                        f"duplicate piezoelectric_modules object_id {module.object_id!r}"
+                    )
+                existing_piezo_by_oid[module.object_id] = module
 
         derived_el_list = list(self.elasticity_modules)
         derived_mel_list = list(self.magnetoelastic_modules)
+        derived_piezo_list = list(self.piezoelectric_modules)
         derived_el_oids: set[str] = set()
         derived_mel_oids: set[str] = set()
+        derived_piezo_oids: set[str] = set()
 
         for solid_item in self.solids:
             if solid_item.material is None:
@@ -3064,15 +3082,40 @@ class Problem:
                     and existing_el_by_oid[oid].to_ir() == auto_el.to_ir()
                 ):
                     derived_el_oids.add(oid)
-                    continue
-                raise ValueError(
-                    f"Duplicate elasticity definition for solid object_id {oid!r}: "
-                    "NonMagneticSolid already defines material; remove the explicit "
-                    "ObjectElasticityModule or omit NonMagneticSolid.material."
+                else:
+                    raise ValueError(
+                        f"Duplicate elasticity definition for solid object_id {oid!r}: "
+                        "NonMagneticSolid already defines material; remove the explicit "
+                        "ObjectElasticityModule or omit NonMagneticSolid.material."
+                    )
+            else:
+                existing_el_by_oid[oid] = auto_el
+                derived_el_list.append(auto_el)
+                derived_el_oids.add(oid)
+
+            if isinstance(solid_item.material, PiezoelectricMaterial):
+                auto_piezo = ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=solid_item.material.to_piezoelectricity(),
                 )
-            existing_el_by_oid[oid] = auto_el
-            derived_el_list.append(auto_el)
-            derived_el_oids.add(oid)
+                object.__setattr__(auto_piezo, "_auto_derived_from_material", True)
+                if oid in existing_piezo_by_oid:
+                    if (
+                        existing_piezo_by_oid[oid]._auto_derived_from_material
+                        and existing_piezo_by_oid[oid].to_ir() == auto_piezo.to_ir()
+                    ):
+                        derived_piezo_oids.add(oid)
+                    else:
+                        raise ValueError(
+                            f"Duplicate piezoelectric definition for solid object_id {oid!r}: "
+                            "NonMagneticSolid already defines PiezoelectricMaterial; remove the explicit "
+                            "ObjectPiezoelectricModule or omit NonMagneticSolid.material."
+                        )
+                else:
+                    existing_piezo_by_oid[oid] = auto_piezo
+                    derived_piezo_list.append(auto_piezo)
+                    derived_piezo_oids.add(oid)
 
         for magnet in self.magnets:
             mel_mat = getattr(magnet, "_magnetoelastic_material", None)
@@ -3129,8 +3172,10 @@ class Problem:
 
         object.__setattr__(self, "elasticity_modules", tuple(derived_el_list))
         object.__setattr__(self, "magnetoelastic_modules", tuple(derived_mel_list))
+        object.__setattr__(self, "piezoelectric_modules", tuple(derived_piezo_list))
         object.__setattr__(self, "_derived_elasticity_oids", frozenset(derived_el_oids))
         object.__setattr__(self, "_derived_magnetoelastic_oids", frozenset(derived_mel_oids))
+        object.__setattr__(self, "_derived_piezoelectric_oids", frozenset(derived_piezo_oids))
 
         roles = {
             require_non_empty(str(name), "auxiliary_geometry_roles.name"): require_non_empty(
@@ -3205,6 +3250,8 @@ class Problem:
                 raise ValueError("FieldOnly cannot contain magnetic state, energy or LLG drives")
             if self.spin_torque is not None or self.spin_torques or self.spin_transports or self.magnetization_constraints:
                 raise ValueError("FieldOnly cannot contain magnetic torque, spin transport or constraints")
+            if self.piezoelectric_modules or self.electric_bcs:
+                raise ValueError("FieldOnly cannot contain piezoelectric modules or electric boundary conditions")
         if elastic_only:
             if not self.auxiliary_geometries:
                 raise ValueError("elastic_only requires explicitly authored NonMagneticSolid geometry")
@@ -3298,15 +3345,23 @@ class Problem:
                 "omega_rot",
                 "pressure",
                 "omega_lat_dot",
+                "phi_e",
+                "e_field",
+                "d_field",
             }
             _ELASTIC_ONLY_SCALARS = {
                 "E_el",
                 "E_kin_el",
+                "E_elec",
+                "H_piezo",
                 "E_total",
                 "e_el",
                 "e_kin_el",
+                "e_elec",
+                "h_piezo",
                 "e_total",
                 "elastic_residual_norm",
+                "gauss_residual_norm",
                 "time",
                 "t",
                 "step",
@@ -3315,6 +3370,7 @@ class Problem:
             }
             _ELASTIC_ONLY_RESPONSE_OBS = {
                 "u_complex",
+                "phi_e_complex",
                 "strain_complex",
                 "stress_complex",
                 "absorbed_power_density",
@@ -3322,7 +3378,7 @@ class Problem:
                 "response_phase",
                 "mode_hybridization_index",
             }
-            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma"}
+            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma", "phi_e"}
             for out in getattr(self.study, "outputs", ()):
                 if isinstance(out, SaveField):
                     if out.field not in _ELASTIC_ONLY_FIELDS:
@@ -3546,6 +3602,48 @@ class Problem:
                     f"magnetoelastic module {module.id!r} targets non-magnetic object {module.object_id!r}; "
                     "magnetoelastic coupling requires a ferromagnetic object"
                 )
+        elasticity_object_ids = {module.object_id for module in self.elasticity_modules}
+        if any(not isinstance(module, ObjectPiezoelectricModule) for module in self.piezoelectric_modules):
+            raise TypeError(
+                "Problem.piezoelectric_modules must contain ObjectPiezoelectricModule objects"
+            )
+        ensure_unique_names(
+            (module.id for module in self.piezoelectric_modules),
+            "piezoelectric_modules ids",
+        )
+        ensure_unique_names(
+            (module.object_id for module in self.piezoelectric_modules),
+            "piezoelectric_modules object_ids",
+        )
+        for module in self.piezoelectric_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"piezoelectric module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+            if module.object_id not in elasticity_object_ids:
+                raise ValueError(
+                    f"piezoelectric_requires_object_elasticity: piezoelectric module {module.id!r} "
+                    f"targets object_id {module.object_id!r} which has no Elasticity module"
+                )
+        if any(not isinstance(bc, ElectricBoundary) for bc in self.electric_bcs):
+            raise TypeError("Problem.electric_bcs must contain ElectricBoundary objects")
+        if self.electric_bcs and not self.piezoelectric_modules:
+            raise ValueError(
+                "electric_bc_requires_piezoelectric_module: electric_bcs requires at least one piezoelectric module"
+            )
+        ensure_unique_names(
+            (bc.electrode_id for bc in self.electric_bcs if bc.electrode_id is not None),
+            "electric_bcs electrode_ids",
+        )
+        ensure_unique_names(
+            (bc.drive_id for bc in self.electric_bcs if bc.drive_id is not None),
+            "electric_bcs drive_ids",
+        )
+        for bc in self.electric_bcs:
+            if bc.object_id is not None and bc.object_id not in known_object_ids:
+                raise ValueError(
+                    f"electric boundary {bc.drive_id or bc.kind!r} references unknown object_id {bc.object_id!r}"
+                )
         if any(
             not isinstance(drive, (IdtSurfaceTraction, PicosecondLaserStrain, HarmonicSurfaceTraction))
             for drive in self.acoustic_drives
@@ -3557,6 +3655,32 @@ class Problem:
                 raise ValueError(
                     f"acoustic drive {drive.drive_id!r} references unknown object_id {drive.object_id!r}"
                 )
+        if any(not isinstance(iface, SchoenbergInterface) for iface in self.mechanical_interfaces):
+            raise TypeError(
+                "Problem.mechanical_interfaces must contain SchoenbergInterface objects"
+            )
+        ensure_unique_names(
+            (iface.id for iface in self.mechanical_interfaces),
+            "mechanical_interfaces ids",
+        )
+        elasticity_object_ids = {module.object_id for module in self.elasticity_modules}
+        seen_interface_pairs: set[tuple[str, str]] = set()
+        for iface in self.mechanical_interfaces:
+            for endpoint_name, oid in (("object_a", iface.object_a), ("object_b", iface.object_b)):
+                if oid not in known_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references unknown object_id {oid!r}"
+                    )
+                if elasticity_object_ids and oid not in elasticity_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references object {oid!r} without an elasticity module"
+                    )
+            pair = (iface.object_a, iface.object_b) if iface.object_a <= iface.object_b else (iface.object_b, iface.object_a)
+            if pair in seen_interface_pairs:
+                raise ValueError(
+                    f"duplicate mechanical_interface pair ({pair[0]!r}, {pair[1]!r}) for interface {iface.id!r}"
+                )
+            seen_interface_pairs.add(pair)
         if self.equilibrium_mechanical_state is not None and not isinstance(
             self.equilibrium_mechanical_state, EquilibriumMechanicalState
         ):
@@ -3889,13 +4013,34 @@ class Problem:
                 mech_policy["mechanical_scheme"] = self.study.mechanical_scheme
             if self.study.mechanical_solver != "auto":
                 mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
             if mech_policy:
                 runtime_metadata["mechanical_policy"] = mech_policy
         elif isinstance(self.study, Relaxation):
+            mech_policy = {}
             if self.study.mechanical_solver != "auto":
-                runtime_metadata["mechanical_policy"] = {
-                    "mechanical_solver": self.study.mechanical_solver,
-                }
+                mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
+            if mech_policy:
+                runtime_metadata["mechanical_policy"] = mech_policy
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)
         if effective_study_pipeline is None:
             effective_study_pipeline = _normalize_study_pipeline_value(
@@ -4070,6 +4215,8 @@ class Problem:
             module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
             for module in self.magnetoelastic_modules
         ]
+        piezoelectric_modules_ir = [module.to_ir() for module in self.piezoelectric_modules]
+        electric_bcs_ir = [bc.to_ir() for bc in self.electric_bcs]
         acoustic_drives_ir = [drive.to_ir() for drive in self.acoustic_drives]
 
         default_mtj_barrier_id = (
@@ -4207,6 +4354,11 @@ class Problem:
             "elastic_bodies": [eb.to_ir() for eb in self.elastic_bodies],
             "magnetostriction_laws": [ml.to_ir() for ml in self.magnetostriction_laws],
             "mechanical_bcs": [bc.to_ir() for bc in self.mechanical_bcs],
+            **(
+                {"mechanical_interfaces": [iface.to_ir() for iface in self.mechanical_interfaces]}
+                if self.mechanical_interfaces
+                else {}
+            ),
             "mechanical_loads": [ml.to_ir() for ml in self.mechanical_loads],
             **({"elasticity_modules": elasticity_modules_ir} if elasticity_modules_ir else {}),
             **(
@@ -4214,6 +4366,12 @@ class Problem:
                 if magnetoelastic_modules_ir
                 else {}
             ),
+            **(
+                {"piezoelectric_modules": piezoelectric_modules_ir}
+                if piezoelectric_modules_ir
+                else {}
+            ),
+            **({"electric_bcs": electric_bcs_ir} if electric_bcs_ir else {}),
             **({"acoustic_drives": acoustic_drives_ir} if acoustic_drives_ir else {}),
             **(
                 {"equilibrium_mechanical_state": self.equilibrium_mechanical_state.to_ir()}

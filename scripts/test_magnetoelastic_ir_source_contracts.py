@@ -20,6 +20,9 @@ NEW_QUANTITY_VARIANTS = (
     ("Pressure", "pressure"),
     ("OmegaLatDot", "omega_lat_dot"),
     ("SigmaEdh", "sigma_edh"),
+    ("PhiE", "phi_e"),
+    ("EField", "e_field"),
+    ("DField", "d_field"),
 )
 
 VOIGT_6_PROJECTION_VARIANTS = (
@@ -62,7 +65,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         dataset_rs = read_text("crates/fullmag-api/src/schemas/materialized_dataset.rs")
         runner_q_rs = read_text("crates/fullmag-runner/src/quantities.rs")
 
-        self.assertIn("const CATALOG: [QuantitySpec; 80] = [", catalog_rs)
+        self.assertIn("const CATALOG: [QuantitySpec; 83] = [", catalog_rs)
         for variant, wire_name in NEW_QUANTITY_VARIANTS:
             self.assertRegex(id_rs, rf"\b{variant}\b", f"id.rs missing variant {variant}")
             self.assertIn(f'"{wire_name}"', id_rs, f"id.rs missing wire name {wire_name}")
@@ -158,6 +161,11 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             "PicosecondLaserStrain",
             "HarmonicSurfaceTraction",
             "pub struct EquilibriumMechanicalStateIR",
+            "pub struct ObjectPiezoelectricModuleIR",
+            "pub enum ElectricBoundaryConditionIR",
+            "DirichletPotential",
+            "FloatingElectrode",
+            "IdtVoltageDrive",
         ):
             self.assertIn(symbol, mech_rs, f"mechanics.rs missing {symbol}")
 
@@ -174,6 +182,8 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         for field in (
             "elasticity_modules",
             "magnetoelastic_modules",
+            "piezoelectric_modules",
+            "electric_bcs",
             "acoustic_drives",
             "equilibrium_mechanical_state",
         ):
@@ -186,6 +196,8 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         for field in (
             "elasticity_modules",
             "magnetoelastic_modules",
+            "piezoelectric_modules",
+            "electric_bcs",
             "acoustic_drives",
             "equilibrium_mechanical_state",
         ):
@@ -203,11 +215,13 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             self.assertIn(field_literal, study_v04_rs, f"validate_v04_study_wire missing allowed field {field_literal}")
 
         # SceneDocument and PhysicsGraphIR
-        for field in ("elasticity_modules", "magnetoelastic_modules", "acoustic_drives"):
+        for field in ("elasticity_modules", "magnetoelastic_modules", "piezoelectric_modules", "electric_bcs", "acoustic_drives"):
             self.assertIn(field, scene_rs, f"SceneDocument missing {field}")
         self.assertIn('"solid" => PhysicsObjectTypeIR::Solid', graph_rs)
         self.assertIn("elasticity_to_magnetoelastic", graph_rs)
         self.assertIn("magnetoelastic_requires_object_elasticity", graph_rs)
+        self.assertIn("elasticity_to_piezoelectric", graph_rs)
+        self.assertIn("piezoelectric_requires_object_elasticity", graph_rs)
 
     def test_d_explicit_three_way_quantity_domain_branching_in_api_handlers_and_session(self) -> None:
         session_rs = read_text("crates/fullmag-api/src/session.rs")
@@ -294,8 +308,11 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
 
         # Shared canonical helper exported from fullmag-ir and called in v0.3, v0.4, and authoring
         self.assertIn("pub fn validate_v2_mechanics_components<'a>(", ir_val)
+        self.assertIn("pub fn validate_v2_piezoelectric_components<'a>(", ir_val)
         self.assertIn("validate_v2_mechanics_components", ir_lib)
+        self.assertIn("validate_v2_piezoelectric_components", ir_lib)
         self.assertIn("validate_v2_mechanics_components(", auth_val)
+        self.assertIn("validate_v2_piezoelectric_components(", auth_val)
         self.assertNotIn("1e-9", auth_val.split("fn validate_scene_mechanics")[1].split("fn validate_dmi_scope_exclusivity")[0])
 
         # Exact 1e-12 SO(3) tolerance in shared validation

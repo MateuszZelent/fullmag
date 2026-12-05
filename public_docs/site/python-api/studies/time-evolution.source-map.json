@@ -143,6 +143,56 @@
         "meaning": "optional explicit elastodynamics sub-step",
         "backend_support": "capability-gated by target and lane",
         "problem_ir": "`study.mechanics.mechanical_dt`"
+      },
+      {
+        "python": "TimeEvolution.kinematics",
+        "type": "`Literal[\"small_strain\", \"green_lagrange\"] | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "validated elastic kinematics override when provided",
+        "meaning": "stage override selecting small-strain or Total-Lagrangian Green-Lagrange finite strain",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.kinematics`"
+      },
+      {
+        "python": "TimeEvolution.newton_max_iterations",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "strictly positive integer when provided",
+        "meaning": "maximum Newton-Raphson iterations per load step for finite-strain quasistatics",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations`"
+      },
+      {
+        "python": "TimeEvolution.newton_rtol",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "strictly positive finite tolerance when provided",
+        "meaning": "relative Newton-Raphson residual convergence tolerance",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_rtol`"
+      },
+      {
+        "python": "TimeEvolution.newton_atol",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "N",
+        "validation": "non-negative finite tolerance when provided",
+        "meaning": "absolute Newton-Raphson residual convergence floor",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.newton_atol`"
+      },
+      {
+        "python": "TimeEvolution.load_steps",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "strictly positive integer when provided",
+        "meaning": "number of incremental continuation load steps for finite-strain quasistatics",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.load_steps`"
       }
     ]
   }

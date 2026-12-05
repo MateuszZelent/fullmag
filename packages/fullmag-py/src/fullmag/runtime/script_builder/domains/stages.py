@@ -1329,6 +1329,25 @@ def _render_stages(
                     call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
             if relax_mech_solver != "auto":
                 call_parts.append(f"mechanical_solver={_py_repr(relax_mech_solver)}")
+            relax_kin = _override_string(stage_override, "kinematics", study.kinematics) or study.kinematics
+            if relax_kin is not None:
+                call_parts.append(f"kinematics={_py_repr(relax_kin)}")
+            relax_nmax = stage_override.get("newton_max_iterations")
+            if relax_nmax is None:
+                relax_nmax = study.newton_max_iterations
+            if relax_nmax is not None:
+                call_parts.append(f"newton_max_iterations={int(relax_nmax)}")
+            relax_nrtol = _override_number(stage_override, "newton_rtol", study.newton_rtol)
+            if relax_nrtol is not None:
+                call_parts.append(f"newton_rtol={_py_float_roundtrip(relax_nrtol)}")
+            relax_natol = _override_number(stage_override, "newton_atol", study.newton_atol)
+            if relax_natol is not None:
+                call_parts.append(f"newton_atol={_py_float_roundtrip(relax_natol)}")
+            relax_lsteps = stage_override.get("load_steps")
+            if relax_lsteps is None:
+                relax_lsteps = study.load_steps
+            if relax_lsteps is not None:
+                call_parts.append(f"load_steps={int(relax_lsteps)}")
             if is_study_surface:
                 if stage_level_constraints or isinstance(stage_override.get("constraints"), list):
                     from fullmag.runtime.script_builder.render import render_expression
@@ -1417,6 +1436,25 @@ def _render_stages(
                 run_parts.append(f"mechanical_solver={_py_repr(run_mech_solver)}")
             if run_mech_dt is not None:
                 run_parts.append(f"mechanical_dt={_py_float_roundtrip(run_mech_dt)}")
+            run_kin = _override_string(stage_override, "kinematics", study.kinematics) or study.kinematics
+            if run_kin is not None:
+                run_parts.append(f"kinematics={_py_repr(run_kin)}")
+            run_nmax = stage_override.get("newton_max_iterations")
+            if run_nmax is None:
+                run_nmax = study.newton_max_iterations
+            if run_nmax is not None:
+                run_parts.append(f"newton_max_iterations={int(run_nmax)}")
+            run_nrtol = _override_number(stage_override, "newton_rtol", study.newton_rtol)
+            if run_nrtol is not None:
+                run_parts.append(f"newton_rtol={_py_float_roundtrip(run_nrtol)}")
+            run_natol = _override_number(stage_override, "newton_atol", study.newton_atol)
+            if run_natol is not None:
+                run_parts.append(f"newton_atol={_py_float_roundtrip(run_natol)}")
+            run_lsteps = stage_override.get("load_steps")
+            if run_lsteps is None:
+                run_lsteps = study.load_steps
+            if run_lsteps is not None:
+                run_parts.append(f"load_steps={int(run_lsteps)}")
             if stage_level_constraints or isinstance(stage_override.get("constraints"), list):
                 from fullmag.runtime.script_builder.render import render_expression
 
@@ -2010,6 +2048,7 @@ def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) ->
         ],
         "acoustic_drives": [drive.to_ir() for drive in problem.acoustic_drives],
         "mechanical_bcs": [bc.to_ir() for bc in problem.mechanical_bcs],
+        "mechanical_interfaces": [iface.to_ir() for iface in problem.mechanical_interfaces],
         "excitation_analysis": problem.excitation_analysis.to_ir()
         if problem.excitation_analysis is not None
         else None,
@@ -3176,6 +3215,22 @@ def emit_stages(
             if r_mech_solver and r_mech_solver != "auto" and is_study:
                 r_kwargs.append(("mechanical_solver", r_mech_solver))
             if is_study:
+                r_kin = _text_value(stage.get("kinematics"))
+                if r_kin:
+                    r_kwargs.append(("kinematics", r_kin))
+                r_nmax = _positive_int(stage.get("newton_max_iterations"))
+                if r_nmax is not None:
+                    r_kwargs.append(("newton_max_iterations", r_nmax))
+                r_nrtol = _number_or_none(stage.get("newton_rtol"))
+                if r_nrtol is not None:
+                    r_kwargs.append(("newton_rtol", r_nrtol))
+                r_natol = _number_or_none(stage.get("newton_atol"))
+                if r_natol is not None:
+                    r_kwargs.append(("newton_atol", r_natol))
+                r_lsteps = _positive_int(stage.get("load_steps"))
+                if r_lsteps is not None:
+                    r_kwargs.append(("load_steps", r_lsteps))
+            if is_study:
                 r_constraints = _stage_constraints_for(
                     stage,
                     stage_id=stage_id,
@@ -3248,6 +3303,21 @@ def emit_stages(
             mech_dt = _number_or_none(stage.get("mechanical_dt"))
             if mech_dt is not None:
                 run_kwargs.append(("mechanical_dt", mech_dt))
+            run_kin = _text_value(stage.get("kinematics"))
+            if run_kin:
+                run_kwargs.append(("kinematics", run_kin))
+            run_nmax = _positive_int(stage.get("newton_max_iterations"))
+            if run_nmax is not None:
+                run_kwargs.append(("newton_max_iterations", run_nmax))
+            run_nrtol = _number_or_none(stage.get("newton_rtol"))
+            if run_nrtol is not None:
+                run_kwargs.append(("newton_rtol", run_nrtol))
+            run_natol = _number_or_none(stage.get("newton_atol"))
+            if run_natol is not None:
+                run_kwargs.append(("newton_atol", run_natol))
+            run_lsteps = _positive_int(stage.get("load_steps"))
+            if run_lsteps is not None:
+                run_kwargs.append(("load_steps", run_lsteps))
             run_constraints = _stage_constraints_for(
                 stage,
                 stage_id=stage_id,
@@ -3556,6 +3626,21 @@ def _scene_relax_stage_kwargs(
     relax_mech_solver = _text_value(stage.get("mechanical_solver"))
     if relax_mech_solver and relax_mech_solver != "auto":
         kwargs["mechanical_solver"] = relax_mech_solver
+    relax_kin = _text_value(stage.get("kinematics"))
+    if relax_kin:
+        kwargs["kinematics"] = relax_kin
+    relax_nmax = _positive_int(stage.get("newton_max_iterations"))
+    if relax_nmax is not None:
+        kwargs["newton_max_iterations"] = relax_nmax
+    relax_nrtol = _finite_number(stage.get("newton_rtol"))
+    if relax_nrtol is not None:
+        kwargs["newton_rtol"] = relax_nrtol
+    relax_natol = _finite_number(stage.get("newton_atol"))
+    if relax_natol is not None:
+        kwargs["newton_atol"] = relax_natol
+    relax_lsteps = _positive_int(stage.get("load_steps"))
+    if relax_lsteps is not None:
+        kwargs["load_steps"] = relax_lsteps
     return kwargs
 
 
@@ -3613,7 +3698,8 @@ def _render_scene_stage_bootstrap(
                 "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
                 "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
                 "gamma", "g", "autosave", "table_autosave", "mechanics",
-                "elastic_rtol", "mechanical_solver",
+                "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )
         kwargs = _scene_relax_stage_kwargs(stage, solver=solver)
@@ -3635,6 +3721,7 @@ def _render_scene_stage_bootstrap(
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
+                "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )
         until_seconds = _finite_number(stage.get("until_seconds"))
@@ -3660,6 +3747,21 @@ def _render_scene_stage_bootstrap(
         run_mech_dt = _finite_number(stage.get("mechanical_dt"))
         if run_mech_dt is not None:
             kwargs["mechanical_dt"] = run_mech_dt
+        run_kin = _text_value(stage.get("kinematics"))
+        if run_kin:
+            kwargs["kinematics"] = run_kin
+        run_nmax = _positive_int(stage.get("newton_max_iterations"))
+        if run_nmax is not None:
+            kwargs["newton_max_iterations"] = run_nmax
+        run_nrtol = _finite_number(stage.get("newton_rtol"))
+        if run_nrtol is not None:
+            kwargs["newton_rtol"] = run_nrtol
+        run_natol = _finite_number(stage.get("newton_atol"))
+        if run_natol is not None:
+            kwargs["newton_atol"] = run_natol
+        run_lsteps = _positive_int(stage.get("load_steps"))
+        if run_lsteps is not None:
+            kwargs["load_steps"] = run_lsteps
         run_call = f"study.stages.add_run({_python_keyword_args(kwargs)})"
         run_call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
         return [
@@ -3677,7 +3779,8 @@ def _render_scene_stage_bootstrap(
                 "max_steps", "max_relaxation_time_s", "integrator", "fixed_timestep",
                 "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err",
                 "demag_interval_s", "gamma", "g", "autosave", "table_autosave",
-                "mechanics", "elastic_rtol", "mechanical_solver",
+                "mechanics", "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )
         kwargs = _scene_relax_stage_kwargs(stage, solver=solver)

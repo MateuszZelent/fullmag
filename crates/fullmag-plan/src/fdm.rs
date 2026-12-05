@@ -2656,7 +2656,11 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        crate::validate::MechanicalOutputMode::Bidirectional,
+        if !problem.piezoelectric_modules.is_empty() {
+            crate::validate::MechanicalOutputMode::BidirectionalPiezoelectric
+        } else {
+            crate::validate::MechanicalOutputMode::Bidirectional
+        },
         false,
         false,
         false,
@@ -6513,7 +6517,10 @@ fn build_base_fdm_for_coupled_spectral(
     if !is_elastic_only {
         proxy.elasticity_modules.clear();
         proxy.magnetoelastic_modules.clear();
+        proxy.piezoelectric_modules.clear();
+        proxy.electric_bcs.clear();
         proxy.acoustic_drives.clear();
+        proxy.mechanical_interfaces.clear();
     }
     proxy.physics_graph = None;
 
@@ -6612,6 +6619,14 @@ pub(crate) fn plan_fdm_eigen(
     };
 
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    if crate::mechanics::problem_uses_green_lagrange(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain green_lagrange kinematics is unsupported in linear spectral Eigenmodes without a certified equilibrium tangent linearization"
+                    .to_string(),
+            ],
+        });
+    }
     let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
     let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
         equilibrium_mechanics.as_ref(),
@@ -6701,6 +6716,14 @@ pub(crate) fn plan_fdm_frequency_response(
     };
 
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    if crate::mechanics::problem_uses_green_lagrange(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_spectral_unsupported_without_equilibrium_tangent: finite-strain green_lagrange kinematics is unsupported in linear spectral FrequencyResponse without a certified equilibrium tangent linearization"
+                    .to_string(),
+            ],
+        });
+    }
     let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
         equilibrium_mechanics.as_ref(),
         problem.equilibrium_mechanical_state.as_ref(),

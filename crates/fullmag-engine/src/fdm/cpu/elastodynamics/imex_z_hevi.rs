@@ -418,7 +418,13 @@ impl VerticalImexOperators {
                         let Some(mat) = grid.cell_material(c) else {
                             continue;
                         };
-                        let w_k = grid.vc * inv_dz2 * mat.alpha_z * mat.c_lab[2][2];
+                        let mut c33_eff = mat.c_lab[2][2];
+                        if let Some(pz) = &mat.piezoelectric {
+                            if pz.eps_s[2][2] > 0.0 {
+                                c33_eff += (pz.e_voigt[2][2] * pz.e_voigt[2][2]) / pz.eps_s[2][2];
+                            }
+                        }
+                        let w_k = grid.vc * inv_dz2 * mat.alpha_z * c33_eff;
                         let w_c = grid.vc * inv_dz2 * mat.alpha_kv_z * mat.eta_lab[2][2];
                         let z0 = iz;
                         let z1 = if per_z { (iz + 1) % grid.nz } else { iz + 1 };

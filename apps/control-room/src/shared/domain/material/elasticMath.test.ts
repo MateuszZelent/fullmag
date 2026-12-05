@@ -16,6 +16,8 @@ import {
   isNearIncompressiblePoisson,
   NEAR_INCOMPRESSIBLE_POISSON_THRESHOLD,
   normalizeCatalogElasticSymmetry,
+  normalizeElasticKinematics,
+  normalizeFiniteStrainConstitutiveModel,
   normalizeShapeNormal,
   orthonormalizeRotationSo3,
   packVoigt6x6To21,
@@ -23,6 +25,7 @@ import {
   SO3_TOLERANCE,
   toIrStiffnessSymmetry,
   unpackVoigt21To6x6,
+  validateFiniteStrainElasticityCompatibility,
   validateShapeNormal,
   validateVoigt21Psd,
   VOIGT21_DIAGONAL_INDICES,
@@ -349,5 +352,37 @@ describe("elasticMath — Voigt-6/21, Cholesky Born SPD, SO(3), Jacobi PSD, fQ &
     expect(hasOutOfPlaneShapeNormalComponent([0, 0, 1])).toBe(true);
     expect(hasOutOfPlaneShapeNormalComponent([1, 0, 0])).toBe(false);
     expect(hasOutOfPlaneShapeNormalComponent([1, 1, 0])).toBe(false);
+  });
+
+  it("normalizes and validates v2.2 finite-strain Green-Lagrange kinematics and Neo-Hookean compatibility", () => {
+    expect(normalizeElasticKinematics(undefined)).toBe("small_strain");
+    expect(normalizeElasticKinematics("green_lagrange")).toBe("green_lagrange");
+    expect(normalizeFiniteStrainConstitutiveModel(undefined)).toBe("saint_venant_kirchhoff");
+    expect(normalizeFiniteStrainConstitutiveModel("neo_hookean")).toBe("neo_hookean");
+
+    expect(
+      validateFiniteStrainElasticityCompatibility("small_strain", "saint_venant_kirchhoff", "cubic"),
+    ).toBeNull();
+    expect(
+      validateFiniteStrainElasticityCompatibility(
+        "green_lagrange",
+        "saint_venant_kirchhoff",
+        "anisotropic",
+      ),
+    ).toBeNull();
+    expect(
+      validateFiniteStrainElasticityCompatibility("green_lagrange", "neo_hookean", "isotropic"),
+    ).toBeNull();
+
+    // Fail-closed: Neo-Hookean requires green_lagrange AND isotropic symmetry
+    expect(
+      validateFiniteStrainElasticityCompatibility("small_strain", "neo_hookean", "isotropic"),
+    ).toMatch(/green–lagrange/i);
+    expect(
+      validateFiniteStrainElasticityCompatibility("green_lagrange", "neo_hookean", "cubic"),
+    ).toMatch(/isotropic/i);
+    expect(
+      validateFiniteStrainElasticityCompatibility("green_lagrange", "neo_hookean", "trigonal_3m"),
+    ).toMatch(/isotropic/i);
   });
 });

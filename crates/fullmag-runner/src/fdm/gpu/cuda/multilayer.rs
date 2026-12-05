@@ -2270,12 +2270,24 @@ fn execute_native_device_resident_cuda_multilayer(
         )?;
     }
 
-    artifacts.replace_provenance_synchronously(device_resident_multilayer_provenance(
+    let mut final_prov = device_resident_multilayer_provenance(
         plan,
         device_info,
         stage_telemetry,
         transfer_counters,
-    )?)?;
+    )?;
+    if let Some(elasto) = plan.elastodynamics.as_ref().filter(|e| e.has_piezoelectricity) {
+        let pz = backend.get_piezo_scalars()?;
+        final_prov.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
+    artifacts.replace_provenance_synchronously(final_prov)?;
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     let status = if paused {
         RunStatus::Paused
@@ -2922,9 +2934,19 @@ fn snapshot_native_multilayer_observables(
         values.insert("max_h_demag".to_string(), max_h_demag);
     }
     let max_torque_apm = max_torque_residual_apm_from_field(&magnetization, &effective_field);
-    let mech_energy = if plan.elastodynamics.is_some() {
+    let mech_energy = if let Some(elasto) = plan.elastodynamics.as_ref() {
         let (e_el, e_kin_el, e_mel, _, _, _) = backend.get_mech_scalars()?;
-        e_el + e_kin_el + e_mel
+        let mech_pot = if elasto.has_piezoelectricity {
+            let pz = backend.get_piezo_scalars()?;
+            if pz.piezo_active != 0 {
+                pz.h_piezo_j
+            } else {
+                e_el
+            }
+        } else {
+            e_el
+        };
+        mech_pot + e_kin_el + e_mel
     } else {
         0.0
     };
