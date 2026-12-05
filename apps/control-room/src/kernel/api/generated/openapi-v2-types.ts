@@ -16665,6 +16665,9 @@ export interface components {
             mechanical_bcs?: {
                 [key: string]: unknown;
             }[];
+            mechanical_interfaces?: {
+                [key: string]: unknown;
+            }[];
             monitors?: {
                 [key: string]: unknown;
             } | null;
