@@ -424,19 +424,27 @@ export function resolveCompatibleEnvironment(
     isEnvironmentCompatible(env, mode, requestedProfile),
   );
   if (compatible.length === 0) return null;
+
+  // If the scenario declares a target_key owned by a specific registered environment
+  // (e.g. `fullmag-control-room` -> `env-fullmag-ui`), never route it to an unrelated target.
+  const exactTargetPool = targetKey
+    ? compatible.filter((env) => env.target_key === targetKey)
+    : [];
+  const pool = exactTargetPool.length > 0 ? exactTargetPool : compatible;
+
   if (preferredEnvId) {
-    const preferred = compatible.find((env) => env.environment_id === preferredEnvId);
+    const preferred = pool.find((env) => env.environment_id === preferredEnvId);
     if (preferred) return preferred;
   }
   return (
-    compatible.find(
+    pool.find(
       (env) =>
         env.status === "online" &&
         ((targetKey && env.target_key === targetKey) ||
           (requestedProfile && env.default_profile === requestedProfile)),
     ) ??
-    compatible.find((env) => env.status === "online") ??
-    compatible[0] ??
+    pool.find((env) => env.status === "online") ??
+    pool[0] ??
     null
   );
 }

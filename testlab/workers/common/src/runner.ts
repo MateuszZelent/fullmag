@@ -269,10 +269,17 @@ export class WorkerRunnerLoop {
       }
     };
 
+    // Allow up to 20 minutes extra when provisioning/building a Fullmag checkout container,
+    // while keeping strict assignment.timeout_s for ordinary non-provisioning attempts.
+    const needsProvisionBudget =
+      Boolean(assignment.target_checkout) ||
+      assignment.environment.capabilities.includes("fullmag-checkout-provision");
+    const effectiveTimeoutMs =
+      (assignment.timeout_s + (needsProvisionBudget ? 1200 : 0)) * 1000;
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
       abortController.abort(new Error("ATTEMPT_TIMED_OUT"));
-    }, assignment.timeout_s * 1000);
+    }, effectiveTimeoutMs);
     timeoutTimer.unref();
 
     const hbTimer = setInterval(() => {

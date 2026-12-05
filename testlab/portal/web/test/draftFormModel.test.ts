@@ -320,4 +320,51 @@ describe("draftFormModel", () => {
       "env-solver-gpu",
     );
   });
+
+  it("switches from neutral UI environment to target-matching Fullmag environment when scenario target_key matches", () => {
+    const neutralUiEnv: EnvironmentRecord = {
+      environment_id: "env-app-ui",
+      name: "Aplikacja UI + Solver (neutralna)",
+      kind: "app_ui",
+      supported_modes: ["ui"],
+      capabilities: ["playwright", "chromium"],
+      target_key: "application-ui",
+      default_profile: "ui-chromium-default",
+      target_url: "http://target-app.internal:8080",
+      hardware_profile: { cpu_cores: 4, ram_gib: 8, gpu_available: false, gpu_label: null },
+      status: "online",
+      created_at: "2026-12-04T00:00:00.000Z",
+      updated_at: "2026-12-04T00:00:00.000Z",
+    };
+    const fullmagUiEnv: EnvironmentRecord = {
+      ...neutralUiEnv,
+      environment_id: "env-fullmag-ui",
+      name: "Fullmag Control Room (UI)",
+      capabilities: ["playwright", "chromium", "fullmag-checkout-provision"],
+      target_key: "fullmag-control-room",
+      default_profile: "fullmag-chromium",
+      target_url: null,
+    };
+
+    assert.equal(
+      resolveCompatibleEnvironment(
+        [neutralUiEnv, fullmagUiEnv],
+        "ui",
+        "fullmag-chromium",
+        "env-app-ui",
+        "fullmag-control-room",
+      )?.environment_id,
+      "env-fullmag-ui",
+    );
+    assert.equal(
+      resolveCompatibleEnvironment(
+        [neutralUiEnv, fullmagUiEnv],
+        "ui",
+        "ui-chromium-default",
+        "env-fullmag-ui",
+        "application-ui",
+      )?.environment_id,
+      "env-app-ui",
+    );
+  });
 });

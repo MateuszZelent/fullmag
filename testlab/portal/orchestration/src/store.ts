@@ -1563,6 +1563,24 @@ export class TestLabStore {
             ],
           );
         }
+        const registeredTargetOwner = envs.find(
+          (e) =>
+            e.supported_modes.includes(version.mode) &&
+            e.target_key === version.target &&
+            envSatisfiesCapabilities(e),
+        );
+        if (registeredTargetOwner && resolvedEnv.target_key !== version.target) {
+          throw new ValidationError(
+            `Scenariusz '${scenario.scenario_id}' wymaga celu '${version.target}' (środowisko '${registeredTargetOwner.environment_id}'), nie '${resolvedEnv.environment_id}' (cel '${resolvedEnv.target_key}').`,
+            [
+              {
+                field: "environment_id",
+                code: "ENVIRONMENT_TARGET_MISMATCH",
+                message: `Wybierz środowisko '${registeredTargetOwner.environment_id}' dla celu '${version.target}'.`,
+              },
+            ],
+          );
+        }
       } else {
         const compatible = envs.filter(envSatisfiesCapabilities);
         resolvedEnv =

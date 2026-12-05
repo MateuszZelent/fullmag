@@ -65,6 +65,8 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
           goal: "Verify live SSE stages, logs, and live Chromium screencast frames.",
           mode: "ui",
           ui_scope: "interface_only",
+          target: "fullmag-control-room",
+          profile: "fullmag-chromium",
           entrypoint_source: "import { test } from '@testlab/playwright'; test('ui-live-pipeline-check', async () => {});",
           steps: [{ step_id: "s1", action: "Open view and verify main panel." }],
           assertions: [
@@ -447,6 +449,71 @@ describe("Live Pipeline Stages, SSE Streaming, Live Frames & Stage 4 (Suites/Pip
       } finally {
         restoredStore.close();
       }
+    } finally {
+      await portal.close();
+    }
+  });
+
+  it("rejects enqueueing a fullmag-control-room scenario onto the neutral env-app-ui environment", async () => {
+    const portal = await createTestPortal();
+    try {
+      const createRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "fullmag-target-mismatch-check",
+          title: "Fullmag target guard",
+          goal: "Ensure API blocks routing Fullmag UI scenarios to neutral target-app.",
+          mode: "ui",
+          ui_scope: "interface_only",
+          target: "fullmag-control-room",
+          profile: "fullmag-chromium",
+          steps: [{ step_id: "s1", action: "Open Control Room workspace shell." }],
+          assertions: [
+            {
+              assertion_id: "a1",
+              step_id: "s1",
+              kind: "ui.visible",
+              locator: { role: "main" },
+              expected: true,
+            },
+          ],
+          entrypoint_source: `import { test } from "@testlab/playwright"; test("ok", async () => {});`,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+
+      const mismatchRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "fullmag-target-mismatch-check",
+          environment_id: "env-app-ui",
+          requested_profile: "fullmag-chromium",
+        }),
+      });
+      assert.equal(mismatchRes.status, 400);
+      const body = (await mismatchRes.json()) as {
+        issues?: Array<{ code: string; field: string }>;
+      };
+      assert.equal(body.issues?.[0]?.code, "ENVIRONMENT_TARGET_MISMATCH");
+
+      // Auto-resolution without explicit environment_id selects env-fullmag-ui cleanly
+      const autoRes = await fetch(`${portal.baseUrl}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "fullmag-target-mismatch-check",
+          requested_profile: "fullmag-chromium",
+          target_checkout: "master",
+        }),
+      });
+      assert.equal(autoRes.status, 202);
+      const autoBody = (await autoRes.json()) as {
+        run: { environment_id: string; target_checkout: string | null };
+      };
+      assert.equal(autoBody.run.environment_id, "env-fullmag-ui");
+      assert.equal(autoBody.run.target_checkout, "master");
     } finally {
       await portal.close();
     }

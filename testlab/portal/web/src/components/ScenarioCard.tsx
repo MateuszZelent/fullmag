@@ -189,10 +189,10 @@ export function ScenarioCard(props: ScenarioCardProps) {
               <>
                 <select
                   className="tl-select tl-input--mono"
-                  style={{ width: 170, height: 32, fontSize: 12 }}
+                  style={{ width: 215, height: 32, fontSize: 12 }}
                   aria-label="Wybierz checkout Fullmag"
                   data-testid="card-checkout-select"
-                  value={props.selectedCheckout ?? "master"}
+                  value={props.selectedCheckout || "master"}
                   onChange={(e) => props.onSelectCheckout?.(e.target.value)}
                 >
                   {(props.checkouts && props.checkouts.length > 0
@@ -200,7 +200,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                     : [{ checkout_id: "master", label: "master", running: false, healthy: false }]
                   ).map((c) => (
                     <option key={c.checkout_id} value={c.checkout_id}>
-                      {c.label} {c.healthy ? "(online)" : "(build)"}
+                      {c.label} {c.healthy ? "(online)" : "(zbuduje)"}
                     </option>
                   ))}
                 </select>

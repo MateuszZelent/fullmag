@@ -163,7 +163,7 @@ export function App() {
   const [provisionerAvailable, setProvisionerAvailable] = useState(false);
   const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
   const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
-  const [selectedCheckout, setSelectedCheckout] = useState<string>("master");
+  const [selectedCheckout, setSelectedCheckout] = useState<string>("");
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
   // Selection & filter state
@@ -317,7 +317,13 @@ export function App() {
       setSchedules(scheduleData);
       setProvisionerAvailable(provData.available);
       setProvisionerReason("reason" in provData ? provData.reason : undefined);
-      setCheckouts(provData.checkouts ?? []);
+      const discoveredCheckouts = provData.checkouts ?? [];
+      setCheckouts(discoveredCheckouts);
+      setSelectedCheckout((prev) => {
+        if (prev && discoveredCheckouts.some((c) => c.checkout_id === prev)) return prev;
+        const healthyFirst = discoveredCheckouts.find((c) => c.healthy);
+        return healthyFirst?.checkout_id ?? discoveredCheckouts[0]?.checkout_id ?? "master";
+      });
 
       setSelectedEnvId((prev) =>
         resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
@@ -464,9 +470,8 @@ export function App() {
         if (centerTab !== "card" && centerTab !== "draft" && centerTab !== "yaml") {
           setCenterTab("card");
         }
-        // Keep environment selector aligned with selected primary mode.
-        const envForMode = environments.find((e) => e.supported_modes.includes(section));
-        if (envForMode) setSelectedEnvId(envForMode.environment_id);
+        // Keep environment selector aligned with selected primary mode without clobbering a compatible env.
+        setSelectedEnvId((prev) => resolvePreferredEnvironmentId(environments, section, prev));
       }
     },
     [centerTab, environments, layout.leftOpen, leftSection, selectLeftSection],
@@ -949,6 +954,21 @@ export function App() {
     ? (selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
       selectedScenario.latest_version)
     : null;
+
+  // Automatically align selected environment with the currently viewed scenario's target_key & profile.
+  useEffect(() => {
+    if (!selectedVersionObj || environments.length === 0) return;
+    const matched = resolveCompatibleEnvironment(
+      environments,
+      selectedVersionObj.mode,
+      selectedVersionObj.profile,
+      selectedEnvId,
+      selectedVersionObj.target,
+    );
+    if (matched && matched.environment_id !== selectedEnvId) {
+      setSelectedEnvId(matched.environment_id);
+    }
+  }, [environments, selectedEnvId, selectedVersionObj]);
 
   return (
     <div className="fm-workspace-frame" data-workspace-surface="live">
