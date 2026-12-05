@@ -163,11 +163,18 @@ bool build_context_from_plan(
     context_populate_device_info(ctx);
     if (!ctx.mesh.scalar_potential_tie_pairs.empty() && ctx.demag.enabled &&
         (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
-         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) &&
-        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON) {
-        error =
-            "touching_split_interface scalar-potential tie demag on FEM GPU requires gpu_demag_mode=DEVICE_HYPRE_POISSON; fallback=none";
-        return false;
+         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE)) {
+#if FULLMAG_HAS_MFEM_STACK
+        const bool has_device_hypre_poisson =
+            ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
+#else
+        const bool has_device_hypre_poisson = false;
+#endif
+        if (!has_device_hypre_poisson) {
+            error =
+                "touching_split_interface scalar-potential tie demag on FEM GPU requires gpu_demag_mode=DEVICE_HYPRE_POISSON; fallback=none";
+            return false;
+        }
     }
 
     initialize_magnetoelastic_plan_fields(ctx, plan);
@@ -208,11 +215,18 @@ bool build_context_from_plan(
     context_populate_device_info(ctx);
     if (!ctx.mesh.scalar_potential_tie_pairs.empty() && ctx.demag.enabled &&
         (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
-         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) &&
-        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON) {
-        error =
-            "touching_split_interface scalar-potential tie demag on FEM GPU requires gpu_demag_mode=DEVICE_HYPRE_POISSON; fallback=none";
-        return false;
+         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE)) {
+#if FULLMAG_HAS_MFEM_STACK
+        const bool has_device_hypre_poisson =
+            ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
+#else
+        const bool has_device_hypre_poisson = false;
+#endif
+        if (!has_device_hypre_poisson) {
+            error =
+                "touching_split_interface scalar-potential tie demag on FEM GPU requires gpu_demag_mode=DEVICE_HYPRE_POISSON; fallback=none";
+            return false;
+        }
     }
 #else
     if (!project_regional_field_drive_bases(ctx, error)) {

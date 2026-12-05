@@ -117,6 +117,11 @@ bool validate_split_interface_demag_tie_contract(
     if (!has_split_pair) {
         return true;
     }
+#if !FULLMAG_HAS_MFEM_STACK
+    error =
+        "touching_split_interface with magnetostatic demag requires FULLMAG_HAS_MFEM_STACK=1";
+    return false;
+#else
     if (gpu_lane_requested(ctx) &&
         (ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
          !ctx.poisson_demag.gpu_workspace_ready)) {
@@ -137,6 +142,7 @@ bool validate_split_interface_demag_tie_contract(
             "reduction initialized via fullmag_fem_backend_create_v6_with_mtj_ties_v1";
         return false;
     }
+#endif
     if (cert->tie_pair_count == 0u || cert->tie_pairs == nullptr) {
         error = "touching_split_interface certificate is missing scalar_potential_tie_pairs";
         return false;

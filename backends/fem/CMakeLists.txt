@@ -52,6 +52,7 @@ set(FEM_SOURCES
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp
     cpu/mfem/transport/tunnel_barrier_robin_c_api.cpp
+    cpu/mfem/transport/tunnel_barrier_robin.cpp
     cpu/mfem/transport/mtj_circuit_bridge.cpp
     ${FULLMAG_BACKENDS_ROOT}/fdm/core/circuit_network.cpp
     cpu/mfem/workflows/antenna_field_solve/frozen_surface_rt0.cpp
@@ -310,7 +311,6 @@ if(FULLMAG_USE_MFEM_STACK)
         cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp
         cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
-        cpu/mfem/transport/tunnel_barrier_robin.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
         cpu/mfem/workflows/antenna_field_solve/charge_trace_workspace.cpp
         cpu/mfem/workflows/antenna_field_solve/charge_current_response.cpp
