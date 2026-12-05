@@ -341,11 +341,11 @@ jobs:
           cargo test -p fullmag-api --bin fullmag-api accepted_fms_persistence_tests
           cargo test -p fullmag-api --bin fullmag-api context_bound_export_rejects_session_identity_before_script_read
 
-      - name: Run fail-closed compact workspace import regression
+      - name: Run compact workspace archive regressions
         if: ${{ !cancelled() && steps.install-rust.outcome == 'success' && steps.install-python-runtime.outcome == 'success' }}
         env:
           RUST_MIN_STACK: 8388608
-        run: cargo test -p fullmag-api --bin fullmag-api compact_session_import_missing_declared_artifact_preserves_active_workspace
+        run: cargo test -p fullmag-api --bin fullmag-api compact_session_
 
       - name: Run runner retention preview cancellation contracts
         env:

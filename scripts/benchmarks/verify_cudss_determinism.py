@@ -48,11 +48,21 @@ _TRANSIENT_JSON_KEYS = frozenset(
         "elapsed_ms",
         "elapsed_ns",
         "timestamp",
+        "timestamp_utc",
         "started_at",
+        "started_at_utc",
         "finished_at",
+        "finished_at_utc",
         "output_dir",
         "run_dir",
         "run_id",
+        "artifact_dir",
+        "workspace_dir",
+        "session_id",
+        "reservation_id",
+        "selection_reason",
+        "pid",
+        "hostname",
         "host_wall_time_ns",
         "setup_wall_time_ns",
         "solver_apply_wall_time_ns",
@@ -60,6 +70,26 @@ _TRANSIENT_JSON_KEYS = frozenset(
         "factorization_ms",
     }
 )
+
+_TRANSIENT_CSV_COLUMNS = frozenset(
+    {
+        "wall_time_s",
+        "wall_time_ms",
+        "wall_time_ns",
+        "elapsed_s",
+        "elapsed_ms",
+        "elapsed_ns",
+        "timestamp",
+        "timestamp_utc",
+        "host_rss_mb",
+        "gpu_mem_mb",
+    }
+)
+
+
+def _is_non_physics_telemetry(rel_posix: str) -> bool:
+    parts = Path(rel_posix).parts
+    return bool(parts) and parts[0] == "performance"
 
 
 def _strip_transient(obj: Any) -> Any:
@@ -123,14 +153,27 @@ def _compare_table_files(path_a: Path, path_b: Path, label: str, mismatches: lis
         mismatches.append(f"{label}: row count {len(rows_a)} != {len(rows_b)}")
         return False, math.inf
 
+    header = rows_a[0] if rows_a and rows_b and rows_a[0] == rows_b[0] else []
+    ignored_cols = {
+        idx
+        for idx, col in enumerate(header)
+        if col.strip() in _TRANSIENT_CSV_COLUMNS
+        or col.strip().endswith("_wall_time_ns")
+        or col.strip().endswith("_wall_time_ms")
+    }
+
     max_diff = 0.0
+    any_mismatch = False
     for r_idx, (ra, rb) in enumerate(zip(rows_a, rows_b)):
         if len(ra) != len(rb):
             mismatches.append(f"{label}[row {r_idx}]: col count {len(ra)} != {len(rb)}")
             return False, math.inf
         for c_idx, (ca, cb) in enumerate(zip(ra, rb)):
+            if r_idx > 0 and c_idx in ignored_cols:
+                continue
             if ca == cb:
                 continue
+            any_mismatch = True
             try:
                 fa, fb = float(ca), float(cb)
             except ValueError:
@@ -139,7 +182,7 @@ def _compare_table_files(path_a: Path, path_b: Path, label: str, mismatches: lis
             diff = abs(fa - fb)
             max_diff = max(max_diff, diff)
             mismatches.append(f"{label}[{r_idx},{c_idx}]: {ca} != {cb} (diff={diff:.3e})")
-    return False, max_diff
+    return (not any_mismatch), max_diff
 
 
 def _sha256(path: Path) -> str:
@@ -175,9 +218,13 @@ def compare_run_outputs(
     files_b: dict[str, Path] = {}
     for pattern in candidate_patterns:
         for p in sorted(dir_a.rglob(pattern)):
-            files_a[str(p.relative_to(dir_a))] = p
+            rel = p.relative_to(dir_a).as_posix()
+            if not _is_non_physics_telemetry(rel):
+                files_a[rel] = p
         for p in sorted(dir_b.rglob(pattern)):
-            files_b[str(p.relative_to(dir_b))] = p
+            rel = p.relative_to(dir_b).as_posix()
+            if not _is_non_physics_telemetry(rel):
+                files_b[rel] = p
 
     all_rel = sorted(set(files_a) | set(files_b))
     for rel in all_rel:
@@ -192,15 +239,21 @@ def compare_run_outputs(
         hashes_b[rel] = _sha256(pb)
         if hashes_a[rel] == hashes_b[rel]:
             continue
-        bitwise = False
         if pa.suffix == ".json":
             ja = _strip_transient(json.loads(pa.read_text(encoding="utf-8")))
             jb = _strip_transient(json.loads(pb.read_text(encoding="utf-8")))
-            max_diff = max(max_diff, _numeric_max_diff(ja, jb, rel, mismatches))
+            before = len(mismatches)
+            diff = _numeric_max_diff(ja, jb, rel, mismatches)
+            if diff > 0.0 or len(mismatches) > before:
+                bitwise = False
+                max_diff = max(max_diff, diff)
         elif pa.suffix in {".csv", ".tsv", ".txt"}:
-            _eq, diff = _compare_table_files(pa, pb, rel, mismatches)
-            max_diff = max(max_diff, diff)
+            eq, diff = _compare_table_files(pa, pb, rel, mismatches)
+            if not eq:
+                bitwise = False
+                max_diff = max(max_diff, diff)
         else:
+            bitwise = False
             mismatches.append(f"{rel}: binary digest mismatch {hashes_a[rel]} != {hashes_b[rel]}")
             max_diff = math.inf
 
@@ -277,6 +330,14 @@ def _run_once(
     return parsed, proc.stderr
 
 
+def _resolve_artifact_dir(stdout_json: dict[str, Any] | None, fallback: Path) -> Path:
+    if isinstance(stdout_json, dict):
+        raw = stdout_json.get("artifact_dir")
+        if isinstance(raw, str) and raw.strip():
+            return Path(raw)
+    return fallback
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fullmag-bin", default="fullmag-bin")
@@ -307,14 +368,18 @@ def main(argv: list[str] | None = None) -> int:
         run_a, run_b = root / "run_a", root / "run_b"
         json_a, err_a = _run_once(args.fullmag_bin, args.script, run_a, env)
         json_b, err_b = _run_once(args.fullmag_bin, args.script, run_b, env)
-        comp = compare_run_outputs(run_a, run_b, stdout_json_a=json_a, stdout_json_b=json_b)
+        dir_a = _resolve_artifact_dir(json_a, run_a)
+        dir_b = _resolve_artifact_dir(json_b, run_b)
+        comp = compare_run_outputs(dir_a, dir_b, stdout_json_a=json_a, stdout_json_b=json_b)
     else:
         with tempfile.TemporaryDirectory(prefix="fullmag-cudss-det-") as tmp:
             root = Path(tmp)
             run_a, run_b = root / "run_a", root / "run_b"
             json_a, err_a = _run_once(args.fullmag_bin, args.script, run_a, env)
             json_b, err_b = _run_once(args.fullmag_bin, args.script, run_b, env)
-            comp = compare_run_outputs(run_a, run_b, stdout_json_a=json_a, stdout_json_b=json_b)
+            dir_a = _resolve_artifact_dir(json_a, run_a)
+            dir_b = _resolve_artifact_dir(json_b, run_b)
+            comp = compare_run_outputs(dir_a, dir_b, stdout_json_a=json_a, stdout_json_b=json_b)
 
     report = {
         "steps": args.steps,

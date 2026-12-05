@@ -1,7 +1,7 @@
 # Macierz kwalifikacji `frozen_spins.v1`
 
 - Status: `RUNTIME_CONFIRMED / RELEASE QUALIFICATION INCOMPLETE`
-- Ostatnia aktualizacja: 2026-08-31
+- Ostatnia aktualizacja: 2026-12-05
 - Kontrakt: `docs/physics/0996-frozen-spins-constraint.md`
 - Normatywny zakres: `docs/validation/frozen-spins-v1-scope.yaml`
 - Zasada: obecność źródła, wykonanie i kwalifikacja produkcyjna są odrębnymi osiami
@@ -40,6 +40,8 @@ runtime nie są immutable receiptami i dlatego nie podnoszą żadnego lane do
 Aktualizacja 2026-08-31: po propagacji `source_state_revision` przez IR/API/CLI/planner ponowne pełne E2E zakończyły się `PASS`: FEM `frozen-spins-browser-77ee3ce1-9b78-4616-9afd-c35678936f07` oraz FDM `frozen-spins-browser-2a185f77-03c7-4116-ab14-0728fceae6e7`. Fail-closed agregat `preview-solver-parity/frozen-spins-preview-solver-parity-v1.json` potwierdza dla obu lane dokładny schema, solver-owned certificate, dodatnie i zgodne source-state revisions, mask/reference/topology identity i counts, standardowy scalar carrier, właściwy render path, `rendered` ACK oraz zdrowy WebGL 703×478. Zalicza `FS-P15-PREVIEW-SOLVER-PARITY`, ale pozostaje `UNQUALIFIED` bez clean-tree source identity.
 
 Aktualizacja 2026-08-31 — managed FDM CUDA: przebieg `4193247f-4b90-46fc-9ee9-33660acc572c` zakończył wszystkie bramy receptury jako `PASS` (`gate_result=PASS`, `implementation_status=RUNTIME_CONFIRMED`). Receipt zawiera GPU identity (NVIDIA GeForce RTX 4080 SUPER, compute capability 8.9), FP64/FP32, pięć integratorów, checkpoint, hot-rebuild, CPU↔CUDA parity (`max_abs_component_diff=1.1102230246251565e-16`, `max_normalized_error=2.220446049250313e-11`) oraz `source_snapshot_dirty=false`. `qualification_status` pozostaje `UNQUALIFIED`, ponieważ receipt pochodzi z izolowanego snapshotu i nie zamyka globalnej macierzy P15/P16.
+
+Aktualizacja 2026-12-05 — Track C2 clean-tree RTX 4080 SUPER re-weryfikacja (`2e2c150e8` / `67bbb7cba`, single-OpenMP `libgomp.so.1` 3/3 PASS): na czystym drzewie po zmergowaniu v2.2 (`G12`/`G13`, PR #661–#662) i Issue #584 (PR #660) ponownie zaliczono wszystkie natywne pakiety `frozen_spins.v1` — walidację scope (`28` required, `1` out-of-scope) i authoringu, `fdm-cpu` scientific (`14/14 PASS`, `fdm-cpu-scientific-v1.json`), `fdm-multilayer` + stanowy ABM3 (`30/30 PASS`, `fdm-multilayer-v1.json`), `cross-discretization` runtime (`6/6` planów FDM↔FEM `PASS`, `cross-discretization-runtime-evidence-v1.json`), `fdm-cuda` single-grid (ABI, capability, 3/3 boundary rejections, CPU↔CUDA parity `max_abs_component_diff=1.1102230246251565e-16`, `max_normalized_error=2.2204460492503128e-11`, interactive CUDA hot-rebuild `PASS`) oraz `fem-gpu` capability i interactive FEM GPU hot-rebuild (`PASS`). `qualification_status` pozostaje uczciwie `UNQUALIFIED` do czasu domknięcia ujednoliconego czystego receiptu P15/P16 obejmującego również live browser WebGL (`FS-P15-BROWSER-QUANTITY`, `FS-P15-PREVIEW-SOLVER-PARITY`) i wydajnościowy benchmark `FS-P15-MILLION-SITES`.
 
 Żadna komórka nie może zostać podniesiona przez samą zmianę tego dokumentu.
 Awans wymaga wpisu: pełny commit SHA, dokładna komenda, wynik, urządzenie/runtime

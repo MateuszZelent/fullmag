@@ -1516,7 +1516,13 @@ def _discover_receipts(root: Path) -> list[Path]:
         return []
     candidates = []
     for path in root.rglob("*.json"):
+        rel_parts = path.relative_to(root).parts
         name = path.name.lower()
+        if "runs" in rel_parts:
+            document = _load_json(path)
+            if document is not None and document.get("schema_version") == RECEIPT_SCHEMA:
+                candidates.append(path)
+            continue
         if name == "receipt.json" or "receipt" in name:
             candidates.append(path)
             continue
