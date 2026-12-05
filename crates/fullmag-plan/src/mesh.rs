@@ -2742,6 +2742,55 @@ fn mixed_v3_scalar_field_value(
     field.values.get(name).and_then(Value::as_f64)
 }
 
+fn problem_has_tier2_spin_transport(problem: &ProblemIR) -> bool {
+    problem.spin_transport_modules.iter().any(|module| {
+        module.solver.operator_version
+            == crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+    })
+}
+
+fn is_tier2_nonmagnetic_v3_region(
+    problem: &ProblemIR,
+    certificate: &fullmag_ir::MixedLayerTopologyCertificateV3IR,
+    object_id: &str,
+) -> bool {
+    if !problem_has_tier2_spin_transport(problem) {
+        return false;
+    }
+    let has_zero_ms = certificate
+        .body_material_fields
+        .iter()
+        .find(|field| field.object_id == object_id)
+        .and_then(|field| mixed_v3_scalar_field_value(field, "Ms"))
+        == Some(0.0);
+    if !has_zero_ms {
+        return false;
+    }
+    let in_spin_domain = problem.spin_transport_modules.iter().any(|module| {
+        module
+            .domain
+            .iter()
+            .any(|region| region.object_id == object_id)
+    });
+    let in_charge_domain = problem.current_modules.iter().any(|module| {
+        matches!(
+            module,
+            fullmag_ir::CurrentModuleIR::CurrentTransport {
+                definition: Some(def),
+                ..
+            } if def.domain.iter().any(|region| region.object_id == object_id)
+        )
+    });
+    in_spin_domain || in_charge_domain
+}
+
+fn mixed_v3_tier2_nonmagnetic_field_is_valid(field: &fullmag_ir::BodyMaterialFieldV3IR) -> bool {
+    mixed_v3_scalar_field_value(field, "Ms") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "Aex") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "alpha") == Some(0.0)
+        && mixed_v3_scalar_field_value(field, "Ku1") == Some(0.0)
+}
+
 fn mixed_v3_body_material_matches_problem(
     problem: &ProblemIR,
     region: &fullmag_ir::MagneticRegionV3IR,
@@ -2884,10 +2933,16 @@ fn mixed_p1_v3_scope_failed_predicates(
         failed.push("fem_order_not_p1");
     }
     let body_count = certificate.magnetic_regions.len();
-    if body_count == 0 {
+    let nm_tier2_count = certificate
+        .magnetic_regions
+        .iter()
+        .filter(|region| is_tier2_nonmagnetic_v3_region(problem, certificate, &region.object_id))
+        .count();
+    let magnetic_body_count = body_count.saturating_sub(nm_tier2_count);
+    if magnetic_body_count == 0 {
         failed.push("v3_requires_at_least_one_magnetic_region");
     }
-    if problem.magnets.len() != body_count {
+    if problem.magnets.len() != magnetic_body_count {
         failed.push("magnet_count_differs_from_v3_certificate");
     }
     let mag_region_count = problem
@@ -2900,7 +2955,7 @@ fn mixed_p1_v3_scope_failed_predicates(
         .iter()
         .filter(|r| !problem.magnets.iter().any(|m| m.region == r.name))
         .all(|r| {
-            certificate.spacer_regions.iter().any(|s| {
+            let is_spacer = certificate.spacer_regions.iter().any(|s| {
                 s.spacer_id == r.name
                     || s.spacer_id == r.geometry
                     || problem
@@ -2916,9 +2971,16 @@ fn mixed_p1_v3_scope_failed_predicates(
                                         == Some(s.spacer_id.as_str())
                             })
                         })
-            })
+            });
+            let is_tier2_nm = is_tier2_nonmagnetic_v3_region(problem, certificate, &r.geometry)
+                || is_tier2_nonmagnetic_v3_region(problem, certificate, &r.name)
+                || problem.physics_objects.iter().any(|obj| {
+                    obj.geometry_id == r.geometry
+                        && is_tier2_nonmagnetic_v3_region(problem, certificate, &obj.object_id)
+                });
+            is_spacer || is_tier2_nm
         });
-    if mag_region_count != body_count || !nonmag_regions_match {
+    if mag_region_count != magnetic_body_count || !nonmag_regions_match {
         failed.push("region_count_differs_from_v3_certificate");
     }
     for region in &certificate.magnetic_regions {
@@ -2926,8 +2988,14 @@ fn mixed_p1_v3_scope_failed_predicates(
             .body_material_fields
             .iter()
             .find(|field| field.object_id == region.object_id);
-        if field.is_none_or(|field| !mixed_v3_body_material_matches_problem(problem, region, field))
-        {
+        let matches = if is_tier2_nonmagnetic_v3_region(problem, certificate, &region.object_id) {
+            field.is_some_and(mixed_v3_tier2_nonmagnetic_field_is_valid)
+        } else {
+            field.is_some_and(|field| {
+                mixed_v3_body_material_matches_problem(problem, region, field)
+            })
+        };
+        if !matches {
             failed.push("v3_body_material_field_differs_from_problem");
             break;
         }

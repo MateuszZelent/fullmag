@@ -22,12 +22,13 @@ pub(crate) const FEM_STAGE_OERSTED_CALLBACK_POLICY: &str = "fem_stage_oersted_ca
 
 pub(crate) fn plan_requests_stage_oersted_callback(plan: &FemPlanIR) -> bool {
     plan.spin_transport_plans.iter().any(|transport| {
-        transport.fem_cpu_double.as_ref().is_some_and(|descriptor| {
-            matches!(
-                descriptor.stage_coupling.as_str(),
-                FEM_STAGE_OERSTED_CALLBACK_POLICY | FEM_STAGE_TRANSPORT_OERSTED_CALLBACK_POLICY
-            )
-        })
+        transport.fem_tier2_broken_h1.is_none()
+            && transport.fem_cpu_double.as_ref().is_some_and(|descriptor| {
+                matches!(
+                    descriptor.stage_coupling.as_str(),
+                    FEM_STAGE_OERSTED_CALLBACK_POLICY | FEM_STAGE_TRANSPORT_OERSTED_CALLBACK_POLICY
+                )
+            })
     })
 }
 

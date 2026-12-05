@@ -439,70 +439,85 @@ fn magnetic_markers_from_mesh_parts(plan: &FemPlanIR) -> BTreeSet<u32> {
 }
 
 pub(crate) fn non_magnetic_solid_element_markers(plan: &FemPlanIR) -> BTreeSet<u32> {
-    let Some(mech) = plan.mechanics.as_ref() else {
-        return BTreeSet::new();
-    };
-    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
-        return BTreeSet::new();
-    }
-    let distinct_nonzero: Vec<u32> = plan
-        .mesh
-        .element_markers
-        .iter()
-        .copied()
-        .filter(|m| *m != 0)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
-        for part in &plan.mesh_parts {
-            let matches = part.object_id.as_deref() == Some(object_id)
-                || part.id == object_id
-                || part.geometry_id.as_deref() == Some(geometry_name);
-            if !matches {
-                continue;
-            }
-            match &part.element_selector {
-                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
-                    if let Some(&m) = markers.iter().find(|&&m| m != 0) {
-                        return m;
-                    }
-                }
-                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
-                    let s = *start as usize;
-                    let e = s
-                        .saturating_add(*count as usize)
-                        .min(plan.mesh.element_markers.len());
-                    if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
-                        return m;
-                    }
-                }
-                fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
-                | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
-            }
-        }
-        if distinct_nonzero.len() == 1 {
-            return distinct_nonzero[0];
-        }
-        if fallback != 0 {
-            fallback
-        } else {
-            distinct_nonzero.first().copied().unwrap_or(1)
-        }
-    };
     let mut fm_markers = BTreeSet::new();
     let mut nm_markers = BTreeSet::new();
-    for mat in &mech.materials_voigt_lab {
-        let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
-        if mat.is_ferromagnet {
-            fm_markers.insert(mk);
-        } else if mk != 0 {
-            nm_markers.insert(mk);
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if !plan.is_elastic_only() && !mech.materials_voigt_lab.is_empty() {
+            let distinct_nonzero: Vec<u32> = plan
+                .mesh
+                .element_markers
+                .iter()
+                .copied()
+                .filter(|m| *m != 0)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
+                for part in &plan.mesh_parts {
+                    let matches = part.object_id.as_deref() == Some(object_id)
+                        || part.id == object_id
+                        || part.geometry_id.as_deref() == Some(geometry_name);
+                    if !matches {
+                        continue;
+                    }
+                    match &part.element_selector {
+                        fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                            if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                                return m;
+                            }
+                        }
+                        fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                            let s = *start as usize;
+                            let e = s
+                                .saturating_add(*count as usize)
+                                .min(plan.mesh.element_markers.len());
+                            if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                                return m;
+                            }
+                        }
+                        fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                        | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+                    }
+                }
+                if distinct_nonzero.len() == 1 {
+                    return distinct_nonzero[0];
+                }
+                if fallback != 0 {
+                    fallback
+                } else {
+                    distinct_nonzero.first().copied().unwrap_or(1)
+                }
+            };
+            for mat in &mech.materials_voigt_lab {
+                let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
+                if mat.is_ferromagnet {
+                    fm_markers.insert(mk);
+                } else if mk != 0 {
+                    nm_markers.insert(mk);
+                }
+            }
+        }
+    }
+    for resolved in &plan.spin_transport_plans {
+        if let Some(tier2) = resolved.fem_tier2_broken_h1.as_ref() {
+            if tier2.element_materials.len() == plan.mesh.element_markers.len() {
+                for (elem_idx, mat) in tier2.element_materials.iter().enumerate() {
+                    let marker = plan.mesh.element_markers[elem_idx];
+                    if marker == 0 {
+                        continue;
+                    }
+                    if mat.is_magnetic {
+                        fm_markers.insert(marker);
+                    } else {
+                        nm_markers.insert(marker);
+                    }
+                }
+            }
         }
     }
     nm_markers
         .into_iter()
-        .filter(|m| !fm_markers.contains(m))
+        .filter(|m| *m != 0 && !fm_markers.contains(m))
         .collect()
 }
 
@@ -1920,7 +1935,11 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
             fem_crossover_decision: None,
         });
     }
-    if !plan.spin_transport_plans.is_empty() {
+    if plan
+        .spin_transport_plans
+        .iter()
+        .any(|p| p.fem_tier2_broken_h1.is_none())
+    {
         if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
             return Err(RunError {
                 message: "FEM steady spin transport is qualified only for CPU-double; an explicit GPU execution request cannot fall back before provenance".to_string(),
@@ -2955,15 +2974,45 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     {
         None
     } else {
-        if engine != FemEngine::CpuNative {
-            return Err(RunError {
-                message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
-            });
+        let has_tier2_spin_transport =
+            crate::native_fem::plan_has_tier2_spin_transport(&normalized_plan);
+        let has_conforming_spin_transport = normalized_plan
+            .spin_transport_plans
+            .iter()
+            .any(|p| p.fem_tier2_broken_h1.is_none());
+        if has_tier2_spin_transport {
+            for resolved in &normalized_plan.spin_transport_plans {
+                if resolved.fem_tier2_broken_h1.is_some() {
+                    if resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu
+                        && engine != FemEngine::NativeGpu
+                    {
+                        return Err(RunError {
+                            message: "FEM Tier-2 spin transport resolved GPU, but runtime selected CPU; refusing silent fallback".to_string(),
+                        });
+                    }
+                    if resolved.resolved_device == fullmag_ir::ExecutionDevice::Cpu
+                        && engine != FemEngine::CpuNative
+                    {
+                        return Err(RunError {
+                            message: "FEM Tier-2 spin transport resolved CPU, but runtime selected GPU; refusing device mismatch".to_string(),
+                        });
+                    }
+                }
+            }
         }
-        let charge =
-            crate::native_fem::execute_native_fem_charge_transport_plans(&normalized_plan)?;
-        let spin = crate::native_fem::execute_native_fem_steady_transport_plans(&normalized_plan)?;
-        merge_native_fem_transport_bundles(charge, spin)?
+        if has_conforming_spin_transport || !normalized_plan.charge_transport_plans.is_empty() {
+            if engine != FemEngine::CpuNative {
+                return Err(RunError {
+                    message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
+                });
+            }
+            let charge =
+                crate::native_fem::execute_native_fem_charge_transport_plans(&normalized_plan)?;
+            let spin = crate::native_fem::execute_native_fem_steady_transport_plans(&normalized_plan)?;
+            merge_native_fem_transport_bundles(charge, spin)?
+        } else {
+            None
+        }
     };
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if let Some(field) = transport_bundle

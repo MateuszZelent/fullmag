@@ -16,6 +16,7 @@
 #include "gpu/cuda/integrators/rk/rk_zhang_li_torque.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/transport/interface_stt_gpu.hpp"
+#include "gpu/cuda/transport/tier2_spin_transport_gpu.hpp"
 
 #include <string>
 
@@ -47,6 +48,9 @@ bool gpu_rk_add_direct_torques(
         }
     }
     if (!gpu_rk_add_interface_stt_torque(ctx, m, rhs, stream, n, reason)) {
+        return false;
+    }
+    if (!gpu_rk_add_tier2_spin_transport_torque(ctx, m, rhs, stream, n, reason)) {
         return false;
     }
     return true;

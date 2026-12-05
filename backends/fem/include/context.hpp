@@ -22,6 +22,7 @@
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
 #include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
+#include "cpu/mfem/transport/tier2_spin_transport.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/thermal_brown_sampler.hpp"
@@ -100,6 +101,7 @@ struct Context {
     OerstedRuntimeState oersted{};
     TransportStageRuntimeState stage_transport{};
     TunnelTransportRuntimeState tunnel_transport{};
+    Tier2SpinTransportRuntimeState tier2_spin_transport{};
 
     ThermalBrownRuntimeState thermal_brown{};
 

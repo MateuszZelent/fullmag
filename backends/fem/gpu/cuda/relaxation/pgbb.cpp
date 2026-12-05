@@ -69,6 +69,7 @@ bool gpu_relax_pgbb_field_reuse_key(
         (ctx.interfacial_anisotropy.enabled &&
          ctx.interfacial_anisotropy.m_dependent_nonvariational) ||
         ctx.tunnel_transport.enabled ||
+        ctx.tier2_spin_transport.enabled ||
         gpu_mechanics_is_active(ctx)) {
         return false;
     }
@@ -930,6 +931,11 @@ int gpu_relax_projected_gradient_bb_step(
          ctx.tunnel_transport.vcma_bound)) {
         error =
             "GPU projected-gradient BB relaxation refuses non-variational MTJ tunnel transport terms";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ctx.tier2_spin_transport.enabled && ctx.tier2_spin_transport.apply_torque_in_rk) {
+        error =
+            "GPU projected-gradient BB relaxation refuses non-variational Tier-2 Valet-Fert spin torque";
         return FULLMAG_FEM_ERR_INVALID;
     }
 

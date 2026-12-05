@@ -3046,12 +3046,37 @@ fn geometry_to_object_id_map_with_solids<'a>(
     magnet_entries: &'a [crate::mesh::MagnetPlanningEntry],
 ) -> BTreeMap<&'a str, &'a str> {
     let mut map = geometry_to_object_id_map(magnet_entries);
-    if crate::mechanics::problem_has_v2_mechanics(problem) {
+    let has_tier2_spin_transport = problem.spin_transport_modules.iter().any(|module| {
+        module.solver.operator_version == crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+    });
+    if crate::mechanics::problem_has_v2_mechanics(problem) || has_tier2_spin_transport {
         for obj in &problem.physics_objects {
             map.entry(obj.geometry_id.as_str())
                 .or_insert(obj.object_id.as_str());
             map.entry(obj.name.as_str())
                 .or_insert(obj.object_id.as_str());
+            map.entry(obj.object_id.as_str())
+                .or_insert(obj.object_id.as_str());
+        }
+    }
+    if has_tier2_spin_transport {
+        for module in &problem.spin_transport_modules {
+            for region in &module.domain {
+                map.entry(region.object_id.as_str())
+                    .or_insert(region.object_id.as_str());
+            }
+        }
+        for current_module in &problem.current_modules {
+            if let fullmag_ir::CurrentModuleIR::CurrentTransport {
+                definition: Some(def),
+                ..
+            } = current_module
+            {
+                for region in &def.domain {
+                    map.entry(region.object_id.as_str())
+                        .or_insert(region.object_id.as_str());
+                }
+            }
         }
     }
     map
@@ -5606,8 +5631,12 @@ pub(crate) fn plan_fem(
             })
     });
 
+    let has_conforming_h1_spin_transport = problem.spin_transport_modules.iter().any(|module| {
+        module.solver.operator_version
+            != crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+    });
     if let Some(reason) = fem_spin_transport_ms_realization_error(
-        !problem.spin_transport_modules.is_empty(),
+        has_conforming_h1_spin_transport,
         &material,
         ms_element_field.as_deref(),
     ) {
@@ -5622,7 +5651,22 @@ pub(crate) fn plan_fem(
         &resolved_mesh_parts,
         false,
     )?;
-    let spin_transport_plans = crate::spin_transport::resolve_m1_fem_spin_transport(
+    let mut mtj_interfaces = crate::mtj::resolve_fem_mtj_interfaces(
+        problem,
+        &mesh,
+        mesh_build_report.as_ref(),
+        &object_segments,
+        &magnet_materials,
+    )?;
+    let cert_v3_ref = mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref());
+    let effective_ms_for_spin = ms_element_field.as_deref().or_else(|| {
+        mtj_interfaces
+            .as_ref()
+            .and_then(|mtj| mtj.ms_element_field.as_deref())
+    });
+    let spin_transport_plans = crate::spin_transport::resolve_m1_fem_spin_transport_with_cert(
         problem,
         &mesh,
         &object_segments,
@@ -5630,10 +5674,12 @@ pub(crate) fn plan_fem(
         &initial_magnetization,
         material.saturation_magnetisation,
         gyromagnetic_ratio,
+        cert_v3_ref,
+        effective_ms_for_spin,
     )?;
     if !spin_transport_plans.is_empty() && relaxation.is_some() {
         return Err(PlanError {
-            reasons: vec!["FEM M1 steady spin transport is not stage-coupled to relaxation; the plan fails closed before runtime provenance".to_string()],
+            reasons: vec!["FEM steady spin transport is not stage-coupled to relaxation; the plan fails closed before runtime provenance".to_string()],
         });
     }
     let frozen_spins = resolve_fem_frozen_spins(
@@ -5643,23 +5689,20 @@ pub(crate) fn plan_fem(
         &initial_magnetization,
         fem_hints.order,
     )?;
-    let mut mtj_interfaces = crate::mtj::resolve_fem_mtj_interfaces(
-        problem,
-        &mesh,
-        mesh_build_report.as_ref(),
-        &object_segments,
-        &magnet_materials,
-    )?;
-    if let Some(cert_v3) = mesh_build_report
-        .as_ref()
-        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
-    {
-        if let Some(tunnel_transport) =
-            crate::mtj::resolve_fem_mtj_tunnel_transport(problem, &mesh, cert_v3)?
-        {
-            mtj_interfaces
-                .get_or_insert_with(Default::default)
-                .tunnel_transport = Some(tunnel_transport);
+    let tier2_owns_tunnel = spin_transport_plans.iter().any(|plan| {
+        plan.fem_tier2_broken_h1
+            .as_ref()
+            .is_some_and(|tier2| tier2.tunnel_coupling.is_some())
+    });
+    if !tier2_owns_tunnel {
+        if let Some(cert_v3) = cert_v3_ref {
+            if let Some(tunnel_transport) =
+                crate::mtj::resolve_fem_mtj_tunnel_transport(problem, &mesh, cert_v3)?
+            {
+                mtj_interfaces
+                    .get_or_insert_with(Default::default)
+                    .tunnel_transport = Some(tunnel_transport);
+            }
         }
     }
     if let Some(mtj) = mtj_interfaces.as_mut() {

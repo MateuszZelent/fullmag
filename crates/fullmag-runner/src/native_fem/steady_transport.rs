@@ -2561,6 +2561,7 @@ mod tests {
                 oersted_source_bound: false,
                 conservative_current_view: None,
             }),
+            fem_tier2_broken_h1: None,
         }
     }
 
@@ -2762,6 +2763,7 @@ mod tests {
                 fdm_cpu_double_reciprocal: None,
                 fdm_cpu_double_transient: None,
                 fem_cpu_double: None,
+                fem_tier2_broken_h1: None,
             }],
             ..FdmPlanIR::default()
         }
@@ -2987,6 +2989,7 @@ mod tests {
                 fdm_cpu_double_reciprocal: Some(descriptor),
                 fdm_cpu_double_transient: None,
                 fem_cpu_double: None,
+                fem_tier2_broken_h1: None,
             }],
             ..FdmPlanIR::default()
         }

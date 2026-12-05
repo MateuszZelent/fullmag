@@ -3084,17 +3084,28 @@ fn validate_charge_transport_definition(
     let solver = &definition.solver;
     let supported_solver = if reciprocal {
         let supported_operator = match requested_backend {
-            crate::BackendTarget::Fem => {
-                solver.operator_version == "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
-            }
+            crate::BackendTarget::Fem => matches!(
+                solver.operator_version.as_str(),
+                "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
+                    | "fem_charge_spin_broken_h1_mortar.v1"
+            ),
             crate::BackendTarget::Auto => matches!(
                 solver.operator_version.as_str(),
                 "fdm_coupled_charge_spin_fv_block_gmres.v1"
                     | "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
+                    | "fem_charge_spin_broken_h1_mortar.v1"
             ),
             _ => solver.operator_version == "fdm_coupled_charge_spin_fv_block_gmres.v1",
         };
-        solver.engine == "block_gmres"
+        let supported_engine = if solver.operator_version == "fem_charge_spin_broken_h1_mortar.v1" {
+            matches!(
+                solver.engine.as_str(),
+                "auto" | "sparse" | "cudss" | "block_gmres"
+            )
+        } else {
+            solver.engine == "block_gmres"
+        };
+        supported_engine
             && supported_operator
             && solver.physical_residual_version == "transport_balance_integrated_l2.v1"
     } else {
@@ -4135,14 +4146,16 @@ pub(crate) fn validate_spin_transport_modules(problem: &ProblemIR, errors: &mut 
         }
         let supported_operator = if reciprocal {
             match module.requested_execution.discretization {
-                crate::BackendTarget::Fem => {
-                    module.solver.operator_version
-                        == "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
-                }
+                crate::BackendTarget::Fem => matches!(
+                    module.solver.operator_version.as_str(),
+                    "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
+                        | "fem_charge_spin_broken_h1_mortar.v1"
+                ),
                 crate::BackendTarget::Auto => matches!(
                     module.solver.operator_version.as_str(),
                     "fdm_coupled_charge_spin_fv_block_gmres.v1"
                         | "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
+                        | "fem_charge_spin_broken_h1_mortar.v1"
                 ),
                 _ => module.solver.operator_version == "fdm_coupled_charge_spin_fv_block_gmres.v1",
             }
@@ -4180,12 +4193,14 @@ pub(crate) fn validate_spin_transport_modules(problem: &ProblemIR, errors: &mut 
             ));
         }
         if reciprocal {
-            let bounded_fem_m2 = module.solver.operator_version
-                == "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
-                && matches!(
-                    module.requested_execution.discretization,
-                    crate::BackendTarget::Fem | crate::BackendTarget::Auto
-                );
+            let bounded_fem_m2 = matches!(
+                module.solver.operator_version.as_str(),
+                "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
+                    | "fem_charge_spin_broken_h1_mortar.v1"
+            ) && matches!(
+                module.requested_execution.discretization,
+                crate::BackendTarget::Fem | crate::BackendTarget::Auto
+            );
             match &module.solver.reciprocal_nonlinear {
                 None if bounded_fem_m2 => {}
                 Some(policy)

@@ -26,7 +26,8 @@ pub(crate) const FEM_STAGE_TRANSPORT_CALLBACK_POLICY: &str = "fem_stage_transpor
 
 pub(crate) fn plan_requests_stage_transport_callback(plan: &FemPlanIR) -> bool {
     plan.spin_transport_plans.iter().any(|transport| {
-        transport.resolved_coupling == TransportCouplingIR::Bidirectional
+        transport.fem_tier2_broken_h1.is_none()
+            && transport.resolved_coupling == TransportCouplingIR::Bidirectional
             && transport.fem_cpu_double.as_ref().is_some_and(|descriptor| {
                 matches!(
                     descriptor.stage_coupling.as_str(),

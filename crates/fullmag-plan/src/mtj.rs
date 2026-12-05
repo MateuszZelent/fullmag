@@ -507,7 +507,7 @@ fn implicit_hysteresis_4t_probe(
     }
 }
 
-fn resolve_v3_object_id<'a>(
+pub(crate) fn resolve_v3_object_id<'a>(
     problem: &ProblemIR,
     cert: &'a MixedLayerTopologyCertificateV3IR,
     target: &str,
@@ -551,12 +551,18 @@ fn is_explicit_interface_marker_selector(selector: &str) -> bool {
             | "right"
             | "front"
             | "back"
+            | "x+"
+            | "x-"
+            | "y+"
+            | "y-"
+            | "z+"
+            | "z-"
             | "axial_cap:top"
             | "axial_cap:bottom"
     )
 }
 
-fn resolve_v3_pair_interface<'a>(
+pub(crate) fn resolve_v3_pair_interface<'a>(
     cert: &'a MixedLayerTopologyCertificateV3IR,
     src_obj: &str,
     dst_obj: &str,
@@ -646,7 +652,7 @@ fn selector_target_object(selector: &SurfaceSelectorIR) -> Vec<&str> {
     }
 }
 
-fn normalize_tunnel_conductances(tb: &TunnelBarrierInterfaceIR) -> Option<(f64, f64)> {
+pub(crate) fn normalize_tunnel_conductances(tb: &TunnelBarrierInterfaceIR) -> Option<(f64, f64)> {
     if let (Some(ra_p), Some(tmr_0)) = (tb.ra_p, tb.tmr_0) {
         if ra_p.is_finite() && ra_p > 0.0 && tmr_0.is_finite() && tmr_0 >= 0.0 {
             let g_p = 1.0 / ra_p;
@@ -3082,15 +3088,30 @@ fn build_fem_mtj_dg0_material_fields(
     let mut ms_field = vec![0.0_f64; element_count];
     let mut a_field = vec![0.0_f64; element_count];
     if let Some(c) = cert {
+        let has_tier2_spin_transport = problem.spin_transport_modules.iter().any(|module| {
+            module.solver.operator_version
+                == crate::spin_transport::FEM_TIER2_BROKEN_H1_OPERATOR_VERSION
+        });
         let mut mat_by_marker = BTreeMap::<u32, &MaterialIR>::new();
         for region in &c.magnetic_regions {
-            let mat = lookup_material(&region.object_id).ok_or_else(|| {
-                format!(
-                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: cannot resolve material for v3 region '{}'",
-                    region.object_id
-                )
-            })?;
-            mat_by_marker.insert(region.body_marker, mat);
+            if let Some(mat) = lookup_material(&region.object_id) {
+                mat_by_marker.insert(region.body_marker, mat);
+                continue;
+            }
+            let is_tier2_nm = has_tier2_spin_transport
+                && c.body_material_fields
+                    .iter()
+                    .find(|field| field.object_id == region.object_id)
+                    .and_then(|field| field.values.get("Ms"))
+                    .and_then(|value| value.as_f64())
+                    == Some(0.0);
+            if is_tier2_nm {
+                continue;
+            }
+            return Err(format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: cannot resolve material for v3 region '{}'",
+                region.object_id
+            ));
         }
         for (ordinal, &marker) in mesh.element_markers.iter().enumerate() {
             if let Some(mat) = mat_by_marker.get(&marker) {

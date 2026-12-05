@@ -206,7 +206,11 @@ pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-pub use native_fem::{solve_fem_mtj_tunnel_transport_cpu, FemTunnelOracleResult};
+pub use native_fem::{
+    attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,
+    solve_fem_mtj_tunnel_transport_cpu, FemTier2FieldsSnapshot, FemTier2InterfaceObsSummary,
+    FemTier2SessionResult, FemTier2SpinStateSummary, FemTunnelOracleResult,
+};
 pub mod mechanical_equilibrium;
 mod observation;
 mod observation_runtime;

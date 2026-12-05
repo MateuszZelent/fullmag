@@ -1323,6 +1323,7 @@ bool pgbb_accepted_guard_inputs(
         !ctx.mesh.periodic_node_pairs.empty() || !ctx.mesh.periodic_reduced_node.empty() ||
         ctx.oersted.has_stage_callback || ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
         ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||
+        ctx.tier2_spin_transport.enabled ||
         ctx.stt.zhang_li_enabled ||
         ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
         (ctx.material_fields.runtime.has_value() &&

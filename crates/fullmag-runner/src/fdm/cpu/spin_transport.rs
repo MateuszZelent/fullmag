@@ -3819,6 +3819,7 @@ mod tests {
                 fdm_cpu_double_reciprocal: None,
                 fdm_cpu_double_transient: None,
                 fem_cpu_double: None,
+                fem_tier2_broken_h1: None,
             }],
             ..FdmPlanIR::default()
         }
