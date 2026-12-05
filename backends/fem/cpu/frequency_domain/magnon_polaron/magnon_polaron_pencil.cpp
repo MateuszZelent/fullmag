@@ -1267,7 +1267,12 @@ UnscaledModeCertification unscale_and_certify_mode(
         for (int i = 0; i < pencil.n_p; ++i) {
             rp[static_cast<size_t>(i)] = t_bpu[static_cast<size_t>(i)] - t_cpp[static_cast<size_t>(i)];
         }
-        const double active_p = l2_norm_complex(t_bpu) + l2_norm_complex(t_cpp);
+        // Frequency-independent physical scale ||B_pu||_rms * ||u|| prevents noise/noise blowup
+        // on exact divergence-free pure-shear modes (div(u) = 0, p = 0) such as SH1!
+        const double p_u_scale = (pencil.n_u > 0 && pencil.scales.u_ref_m > 0.0 && pencil.scales.p_ref_pa > 0.0)
+            ? (pencil.scales.e_scale_j / pencil.scales.p_ref_pa) * (l2_norm_complex(cert.u) / pencil.scales.u_ref_m)
+            : row_scale_p;
+        const double active_p = std::max(l2_norm_complex(t_bpu) + l2_norm_complex(t_cpp), p_u_scale);
         cert.eps_p = block_rel_residual(l2_norm_complex(rp), active_p, row_scale_p);
     }
 
@@ -1462,7 +1467,10 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
         for (int i = 0; i < pencil.n_p; ++i) {
             rp[static_cast<size_t>(i)] = t_bpu[static_cast<size_t>(i)] - t_cpp[static_cast<size_t>(i)];
         }
-        const double active_p = l2_norm_complex(t_bpu) + l2_norm_complex(t_cpp);
+        const double p_u_scale = (pencil.n_u > 0 && pencil.scales.u_ref_m > 0.0 && pencil.scales.p_ref_pa > 0.0)
+            ? (pencil.scales.e_scale_j / pencil.scales.p_ref_pa) * (l2_norm_complex(pt.u) / pencil.scales.u_ref_m)
+            : row_scale_p;
+        const double active_p = std::max(l2_norm_complex(t_bpu) + l2_norm_complex(t_cpp), p_u_scale);
         pt.eps_p = block_rel_residual(l2_norm_complex(rp), active_p, row_scale_p);
     }
 
@@ -2902,8 +2910,6 @@ bool assemble_coupled_magnon_polaron_3d(
 
             const mfem::FiniteElement *bfe_a = sub_u_scalar_fes.GetBE(sf.bdr_elem_a);
             const mfem::FiniteElement *bfe_b = sub_u_scalar_fes.GetBE(sf.bdr_elem_b);
-            mfem::ElementTransformation *btr_a = sub_u_scalar_fes.GetBdrElementTransformation(sf.bdr_elem_a);
-            mfem::ElementTransformation *btr_b = sub_u_scalar_fes.GetBdrElementTransformation(sf.bdr_elem_b);
             sub_u_scalar_fes.GetBdrElementDofs(sf.bdr_elem_a, bdofs_a);
             sub_u_scalar_fes.GetBdrElementDofs(sf.bdr_elem_b, bdofs_b);
             const int nda = bdofs_a.Size();
@@ -2922,16 +2928,19 @@ bool assemble_coupled_magnon_polaron_3d(
                     error = "assemble_coupled_magnon_polaron_3d: failed mapping Schoenberg interface ip";
                     return false;
                 }
+                // Fetch bdr transforms sequentially: MFEM reuses a single internal BdrTransformation buffer!
+                mfem::ElementTransformation *btr_a = sub_u_scalar_fes.GetBdrElementTransformation(sf.bdr_elem_a);
                 btr_a->SetIntPoint(&ip_a);
-                btr_b->SetIntPoint(&ip_b);
                 btr_a->Transform(ip_a, xa);
+                const double ws = ip_a.weight * btr_a->Weight();
+                mfem::ElementTransformation *btr_b = sub_u_scalar_fes.GetBdrElementTransformation(sf.bdr_elem_b);
+                btr_b->SetIntPoint(&ip_b);
                 btr_b->Transform(ip_b, xb);
                 const double dx = xa(0) - xb(0), dy = xa(1) - xb(1), dz = xa(2) - xb(2);
                 if (std::sqrt(dx * dx + dy * dy + dz * dz) > geom_tol) {
                     error = "assemble_coupled_magnon_polaron_3d: Schoenberg split facet physical mismatch";
                     return false;
                 }
-                const double ws = ip_a.weight * btr_a->Weight();
                 bfe_a->CalcShape(ip_a, shape_a);
                 bfe_b->CalcShape(ip_b, shape_b);
 

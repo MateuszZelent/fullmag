@@ -3078,12 +3078,12 @@ pub fn solve_v22_quasistatic(
     let max_newton = if is_nl {
         grid.v22.nonlinear_solver.newton_max_iterations.max(1) as usize
     } else {
-        2usize
+        6usize
     };
     let newton_rtol = if is_nl {
         grid.v22.nonlinear_solver.newton_rtol
     } else {
-        picard_tol.min(1.0e-12)
+        picard_tol.max(1.0e-12)
     };
     let area_min = if grid.layout == FdmMechanicalLayoutIR::PlaneStress2D {
         grid.cell_m[0] * grid.cell_m[1]

@@ -1472,8 +1472,6 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
             const auto &spec = mesh_space_->schoenberg_interfaces[sf.interface_index];
             const mfem::FiniteElement &bfe_a = *u_fespace_->GetBE(sf.bdr_elem_a);
             const mfem::FiniteElement &bfe_b = *u_fespace_->GetBE(sf.bdr_elem_b);
-            mfem::ElementTransformation &btr_a = *sub.GetBdrElementTransformation(sf.bdr_elem_a);
-            mfem::ElementTransformation &btr_b = *sub.GetBdrElementTransformation(sf.bdr_elem_b);
             get_bdr_element_interleaved_vdofs(*u_fespace_, sf.bdr_elem_a, bvdofs_a);
             get_bdr_element_interleaved_vdofs(*u_fespace_, sf.bdr_elem_b, bvdofs_b);
 
@@ -1505,9 +1503,13 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
                     error = "FemElasticOperators: failed mapping Schoenberg interface quadrature point";
                     return false;
                 }
+                // Fetch bdr transforms sequentially: MFEM reuses a single internal BdrTransformation buffer!
+                mfem::ElementTransformation &btr_a = *sub.GetBdrElementTransformation(sf.bdr_elem_a);
                 btr_a.SetIntPoint(&ip_a);
-                btr_b.SetIntPoint(&ip_b);
                 btr_a.Transform(ip_a, xa);
+                const double ws = ip_a.weight * btr_a.Weight();
+                mfem::ElementTransformation &btr_b = *sub.GetBdrElementTransformation(sf.bdr_elem_b);
+                btr_b.SetIntPoint(&ip_b);
                 btr_b.Transform(ip_b, xb);
                 const double dx = xa(0) - xb(0);
                 const double dy = xa(1) - xb(1);
@@ -1516,7 +1518,6 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
                     error = "FemElasticOperators: Schoenberg split facet quadrature point physical mismatch";
                     return false;
                 }
-                const double ws = ip_a.weight * btr_a.Weight();
                 bfe_a.CalcShape(ip_a, shape_a);
                 bfe_b.CalcShape(ip_b, shape_b);
 
