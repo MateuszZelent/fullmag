@@ -3,6 +3,7 @@
 #include "frequency_domain/modal_eigen_request.hpp"
 #include "frequency_domain/mesh_symmetry_certificate.hpp"
 #include "frequency_domain/tangent_frame.hpp"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include <cstdint>
 #include <array>
@@ -149,6 +150,14 @@ struct PoissonAirboxSharedDomainAssemblyRequest {
         PoissonAirboxPureNeumannGaugePolicy::mean_zero_augmented;
     double robin_beta = 0.0;
     mfem::Array<int> *robin_boundary_marker = nullptr;
+
+    // Optional per-element DG0 saturation magnetization [A/m] and MTJ extension
+    // metadata for discontinuous multilayer / tapered stack assemblies.
+    const double *dg0_ms_per_element_a_per_m = nullptr;
+    std::uint64_t dg0_element_count = 0;
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
+    std::uint32_t mtj_term_presence_mask = 0;
+    bool include_lumped_mass = false;
 };
 
 struct PoissonAirboxSharedDomainAssemblyResult {
@@ -201,6 +210,11 @@ struct PoissonAirboxSharedDomainAssemblyResult {
     // This is backend-owned C++ state and is intentionally outside every
     // public C ABI structure.
     std::string quadrature_provenance_json{};
+
+    bool non_hermitian = false;
+    bool include_dl_stt = false;
+    bool include_gilbert_damping = false;
+    std::uint32_t mtj_term_presence_mask = 0u;
 };
 
 /* Shared descriptor contract used by the public ABI boundary and the native
@@ -287,7 +301,8 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
     const FullmagFemModalExchangeMaterialView *exchange_material_view = nullptr,
     const TangentFrameNode *accepted_tangent_frames = nullptr,
     std::uint64_t accepted_tangent_frame_count = 0,
-    double accepted_max_transverse_field_a_per_m = -1.0) noexcept;
+    double accepted_max_transverse_field_a_per_m = -1.0,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr) noexcept;
 
 /* Import and assemble the versioned public shared-domain modal payload.  The
  * returned CSR buffers own their storage and remain valid until the result is
@@ -305,7 +320,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     std::uint64_t floquet_periodic_pair_count = 0,
     const std::array<double, 3> *floquet_k_rad_per_m = nullptr,
     FloquetAirboxDynamicDemagKResult *out_floquet_dynamic_demag_k = nullptr,
-    bool materialize_dense_floquet = true) noexcept;
+    bool materialize_dense_floquet = true,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr) noexcept;
 
 FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
     const PoissonAirboxSharedDomainAssemblyRequest &request,

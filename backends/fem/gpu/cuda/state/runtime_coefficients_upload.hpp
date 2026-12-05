@@ -69,4 +69,11 @@ bool gpu_runtime_coefficients_upload(
     TransferAudit &audit,
     std::string &error);
 
+bool gpu_mtj_runtime_coefficients_upload(
+    const double *ms_weighted_node_volumes,
+    uint64_t node_count,
+    double *device_ms_weighted_node_volumes,
+    TransferAudit &audit,
+    std::string &error);
+
 } // namespace fullmag::fem

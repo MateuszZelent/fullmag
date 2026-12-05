@@ -49105,7 +49105,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1735",
+      "description": "Enum choices from fullmag/model/problem.py:1891",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -49161,7 +49161,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1929",
+      "description": "Enum choices from fullmag/model/problem.py:2085",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -49191,7 +49191,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1729",
+      "description": "Enum choices from fullmag/model/problem.py:1885",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -49205,7 +49205,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1742",
+      "description": "Enum choices from fullmag/model/problem.py:1898",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -49217,7 +49217,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:251",
+      "description": "Promoted choices from fullmag/world.py:252",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -49233,7 +49233,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1747",
+      "description": "Enum choices from fullmag/model/problem.py:1903",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -49261,7 +49261,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:248",
+      "description": "Promoted choices from fullmag/world.py:249",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -49273,7 +49273,7 @@
       ]
     },
     "MESH_SIZE_CALIBRATIONS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:508",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:512",
       "id": "MESH_SIZE_CALIBRATIONS",
       "labels": {
         "general_physics": "General Physics",
@@ -49293,7 +49293,7 @@
       ]
     },
     "MESH_SIZE_PRESETS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:516",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:520",
       "id": "MESH_SIZE_PRESETS",
       "labels": {
         "coarse": "Coarse",
@@ -50043,7 +50043,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:239",
+      "description": "Promoted choices from fullmag/world.py:240",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -50065,7 +50065,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:250",
+      "description": "Promoted choices from fullmag/world.py:251",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -50085,7 +50085,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:249",
+      "description": "Promoted choices from fullmag/world.py:250",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -50101,7 +50101,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:238",
+      "description": "Promoted choices from fullmag/world.py:239",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -50406,6 +50406,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "a2e85c7d0b07eeaac05eb8391c21d4b15d3f94bd97e45ee1d7fd74e7811923a3",
+  "schema_sha256": "1d282dd695bfae5815b7a2885dd25ca7712d57533ee6af0442b0acf273b3d8ea",
   "schema_version": "dsl_schema.v1"
 }

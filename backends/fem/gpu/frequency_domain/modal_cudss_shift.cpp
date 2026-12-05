@@ -1,5 +1,6 @@
 #include "gpu/frequency_domain/modal_cudss_shift.hpp"
 
+#include "fullmag_fem_mtj_eigen.h"
 #include "gpu/frequency_domain/modal_augmented_pencil.hpp"
 #include "gpu/frequency_domain/modal_cudss_device_graph.hpp"
 
@@ -16,6 +17,48 @@
 #include <vector>
 
 namespace fullmag::fem::frequency_domain::gpu {
+
+namespace {
+
+bool is_pencil_hermitian(const OpenAirboxAugmentedPencil &pencil) noexcept
+{
+    const auto &csr = pencil.complex_csr;
+    const auto n = csr.row_count;
+    if (csr.row_offsets.size() != n + 1 || csr.column_indices.size() != csr.values.size()) {
+        return false;
+    }
+    double max_abs = 0.0;
+    for (const auto &v : csr.values) {
+        max_abs = std::max(max_abs, std::abs(v));
+    }
+    const double tolerance =
+        128.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, max_abs);
+    for (std::uint64_t row = 0; row < n; ++row) {
+        const auto begin = csr.row_offsets[row];
+        const auto end = csr.row_offsets[row + 1];
+        for (auto idx = begin; idx < end; ++idx) {
+            const auto col = csr.column_indices[idx];
+            if (col >= n) {
+                return false;
+            }
+            const auto c_begin = csr.column_indices.begin() + csr.row_offsets[col];
+            const auto c_end = csr.column_indices.begin() + csr.row_offsets[col + 1];
+            const auto found =
+                std::lower_bound(c_begin, c_end, static_cast<std::uint32_t>(row));
+            const std::complex<double> opposite =
+                (found != c_end && *found == static_cast<std::uint32_t>(row))
+                    ? csr.values[static_cast<std::size_t>(found - csr.column_indices.begin())]
+                    : std::complex<double>{};
+            const double diff = std::abs(csr.values[idx] - std::conj(opposite));
+            if (!std::isfinite(diff) || diff > tolerance) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 struct CudssModalShift::Impl {
     enum class WorkspacePhase { factorization, warm_solve, reused_solve };
@@ -53,6 +96,7 @@ struct CudssModalShift::Impl {
     std::size_t warm_solve_count = 0;
     std::size_t last_csr_upload_count = 0;
     std::size_t last_csr_upload_bytes = 0;
+    bool use_hermitian = true;
     bool solve_prepared = false;
     std::unique_ptr<CudssDeviceGraph> device_replay;
 
@@ -107,6 +151,7 @@ struct CudssModalShift::Impl {
         pattern_row_offsets.clear();
         pattern_columns.clear();
         negative_inertia = std::nullopt;
+        use_hermitian = true;
         return released;
     }
 
@@ -254,7 +299,8 @@ struct CudssModalShift::Impl {
 
     const char *setup_matrix_and_analyze(
         const OpenAirboxAugmentedPencil &pencil, int block_columns,
-        std::optional<std::size_t> device_budget_cap_bytes)
+        std::optional<std::size_t> device_budget_cap_bytes,
+        bool force_general)
     {
         const auto &csr = pencil.complex_csr;
         const auto dim = static_cast<std::int64_t>(csr.row_count);
@@ -280,9 +326,14 @@ struct CudssModalShift::Impl {
             csr.row_offsets.size() * sizeof(std::uint32_t) +
             csr.column_indices.size() * sizeof(std::uint32_t) +
             csr.values.size() * sizeof(double2);
+        use_hermitian = !force_general && is_pencil_hermitian(pencil);
+        const cudssMatrixType_t matrix_type =
+            use_hermitian ? CUDSS_MTYPE_HERMITIAN : CUDSS_MTYPE_GENERAL;
+        const cudssMatrixViewType_t matrix_view =
+            use_hermitian ? CUDSS_MVIEW_LOWER : CUDSS_MVIEW_FULL;
         if (cudssMatrixCreateCsr(&matrix, dim, dim, static_cast<std::int64_t>(csr.values.size()),
                 row_offsets, nullptr, columns, entries, CUDSS_R_32I, CUDSS_R_32I, CUDSS_C_64F,
-                CUDSS_MTYPE_HERMITIAN, CUDSS_MVIEW_LOWER, CUDSS_BASE_ZERO) != CUDSS_STATUS_SUCCESS ||
+                matrix_type, matrix_view, CUDSS_BASE_ZERO) != CUDSS_STATUS_SUCCESS ||
             cudssMatrixCreateDn(&rhs_descriptor, dim, block_columns, dim, rhs,
                 CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
             cudssMatrixCreateDn(&solution_descriptor, dim, block_columns, dim, solution,
@@ -322,14 +373,16 @@ struct CudssModalShift::Impl {
             written != sizeof(info) || info != 0) {
             return "cudss_factorization_info_failed";
         }
-        std::int32_t perturbed_pivots = 0;
-        std::array<std::int32_t, 2> inertia{};
-        if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &perturbed_pivots, sizeof(perturbed_pivots), &written)
-                == CUDSS_STATUS_SUCCESS && written == sizeof(perturbed_pivots) && perturbed_pivots == 0 &&
-            cudssDataGet(handle, data, CUDSS_DATA_INERTIA, inertia.data(), sizeof(inertia), &written)
-                == CUDSS_STATUS_SUCCESS && written == sizeof(inertia) && inertia[0] >= 0 && inertia[1] >= 0 &&
-            static_cast<std::int64_t>(inertia[0]) + inertia[1] == static_cast<std::int64_t>(dimension)) {
-            negative_inertia = inertia[1];
+        if (use_hermitian) {
+            std::int32_t perturbed_pivots = 0;
+            std::array<std::int32_t, 2> inertia{};
+            if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &perturbed_pivots, sizeof(perturbed_pivots), &written)
+                    == CUDSS_STATUS_SUCCESS && written == sizeof(perturbed_pivots) && perturbed_pivots == 0 &&
+                cudssDataGet(handle, data, CUDSS_DATA_INERTIA, inertia.data(), sizeof(inertia), &written)
+                    == CUDSS_STATUS_SUCCESS && written == sizeof(inertia) && inertia[0] >= 0 && inertia[1] >= 0 &&
+                static_cast<std::int64_t>(inertia[0]) + inertia[1] == static_cast<std::int64_t>(dimension)) {
+                negative_inertia = inertia[1];
+            }
         }
         if (!prepare_for_solve) {
             return nullptr;
@@ -350,7 +403,8 @@ struct CudssModalShift::Impl {
 
     const char *initialize(const OpenAirboxAugmentedPencil &pencil, int block_columns,
                            std::optional<std::size_t> device_budget_cap_bytes,
-                           bool prepare_for_solve)
+                           bool prepare_for_solve,
+                           bool force_general)
     {
         static_assert(sizeof(std::complex<double>) == sizeof(double2));
         static_assert(sizeof(std::uint32_t) == sizeof(std::int32_t));
@@ -374,7 +428,8 @@ struct CudssModalShift::Impl {
                 return "cudss_device_policy_failed";
             }
         }
-        if (const char *failure = setup_matrix_and_analyze(pencil, block_columns, device_budget_cap_bytes)) {
+        if (const char *failure = setup_matrix_and_analyze(
+                pencil, block_columns, device_budget_cap_bytes, force_general)) {
             return failure;
         }
         return factorize_and_maybe_warm_solve(prepare_for_solve);
@@ -382,7 +437,8 @@ struct CudssModalShift::Impl {
 
     const char *refactor(const OpenAirboxAugmentedPencil &pencil, int block_columns,
                          std::optional<std::size_t> device_budget_cap_bytes,
-                         bool prepare_for_solve)
+                         bool prepare_for_solve,
+                         bool force_general)
     {
         if (stream == nullptr || handle == nullptr || config == nullptr) {
             return "cudss_context_initialization_failed";
@@ -403,9 +459,11 @@ struct CudssModalShift::Impl {
         negative_inertia = std::nullopt;
 
         const auto &csr = pencil.complex_csr;
+        const bool next_hermitian = !force_general && is_pencil_hermitian(pencil);
         const bool same_pattern = data != nullptr && matrix != nullptr &&
             rhs_descriptor != nullptr && solution_descriptor != nullptr &&
             rhs != nullptr && solution != nullptr &&
+            next_hermitian == use_hermitian &&
             csr.row_count == dimension && csr.values.size() == nnz &&
             csr.row_offsets == pattern_row_offsets &&
             csr.column_indices == pattern_columns;
@@ -413,7 +471,8 @@ struct CudssModalShift::Impl {
             if (!release_matrix_and_data() || cudaStreamSynchronize(stream) != cudaSuccess) {
                 return "cudss_refactor_pattern_reset_failed";
             }
-            if (const char *failure = setup_matrix_and_analyze(pencil, block_columns, device_budget_cap_bytes)) {
+            if (const char *failure = setup_matrix_and_analyze(
+                    pencil, block_columns, device_budget_cap_bytes, force_general)) {
                 return failure;
             }
             return factorize_and_maybe_warm_solve(prepare_for_solve);
@@ -503,7 +562,7 @@ CudssModalShift::~CudssModalShift() = default;
 
 std::unique_ptr<CudssModalShift> CudssModalShift::create(
     const OpenAirboxAugmentedPencil &pencil, int block_columns, cudaStream_t stream, const char **failure,
-    std::optional<std::size_t> device_budget_cap_bytes, bool prepare_for_solve)
+    std::optional<std::size_t> device_budget_cap_bytes, bool prepare_for_solve, bool force_general)
 {
     if (failure == nullptr) {
         return nullptr;
@@ -514,7 +573,8 @@ std::unique_ptr<CudssModalShift> CudssModalShift::create(
     }
     auto factor = std::unique_ptr<CudssModalShift>(new CudssModalShift);
     factor->state_->stream = stream;
-    *failure = factor->state_->initialize(pencil, block_columns, device_budget_cap_bytes, prepare_for_solve);
+    *failure = factor->state_->initialize(
+        pencil, block_columns, device_budget_cap_bytes, prepare_for_solve, force_general);
     if (*failure != nullptr) {
         return nullptr;
     }
@@ -523,7 +583,7 @@ std::unique_ptr<CudssModalShift> CudssModalShift::create(
 
 bool CudssModalShift::refactor_for_shift(
     const OpenAirboxAugmentedPencil &pencil, int block_columns, const char **failure,
-    std::optional<std::size_t> device_budget_cap_bytes, bool prepare_for_solve)
+    std::optional<std::size_t> device_budget_cap_bytes, bool prepare_for_solve, bool force_general)
 {
     if (failure == nullptr) {
         return false;
@@ -533,8 +593,29 @@ bool CudssModalShift::refactor_for_shift(
         *failure = "cudss_invalid_device_factor_input";
         return false;
     }
-    *failure = state_->refactor(pencil, block_columns, device_budget_cap_bytes, prepare_for_solve);
+    *failure = state_->refactor(
+        pencil, block_columns, device_budget_cap_bytes, prepare_for_solve, force_general);
     return *failure == nullptr;
+}
+
+std::uint32_t CudssModalShift::cudss_matrix_type_code() const noexcept
+{
+    if (state_->matrix == nullptr) {
+        return FULLMAG_FEM_CUDSS_MTYPE_NONE;
+    }
+    return state_->use_hermitian
+        ? FULLMAG_FEM_CUDSS_MTYPE_HERMITIAN
+        : FULLMAG_FEM_CUDSS_MTYPE_GENERAL;
+}
+
+std::uint32_t CudssModalShift::cudss_matrix_view_code() const noexcept
+{
+    if (state_->matrix == nullptr) {
+        return FULLMAG_FEM_CUDSS_MVIEW_NONE;
+    }
+    return state_->use_hermitian
+        ? FULLMAG_FEM_CUDSS_MVIEW_LOWER
+        : FULLMAG_FEM_CUDSS_MVIEW_FULL;
 }
 
 double2 *CudssModalShift::rhs() noexcept { return state_->rhs; }

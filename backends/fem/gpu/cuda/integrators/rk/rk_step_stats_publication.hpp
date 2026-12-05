@@ -21,4 +21,10 @@ void gpu_rk_publish_final_step_stats(
     const std::array<double, kGpuFinalScalarSlots> &scalars,
     fullmag_fem_step_stats &stats);
 
+void gpu_rk_publish_final_step_stats_with_mtj(
+    Context &ctx,
+    const std::array<double, kGpuFinalScalarSlots> &scalars,
+    double mtj_variational_energy_j,
+    fullmag_fem_step_stats &stats);
+
 } // namespace fullmag::fem

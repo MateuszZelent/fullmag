@@ -331,16 +331,18 @@ fn region_coupling_is_executable_for_backend(
     resolved_backend: BackendTarget,
     has_multiple_magnets: bool,
 ) -> bool {
-    // FDM CPU and CUDA both resolve region rules through the shared
-    // per-connection exchange operator (note 0104), and multilayer FDM
-    // materializes MTJ interlayer exchange between distinct layer objects.
-    if resolved_backend != BackendTarget::Fdm
-        || coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime
-    {
+    // FDM CPU and CUDA resolve region exchange rules through the shared
+    // per-connection exchange operator (note 0104), and both multilayer FDM
+    // and Milestone 2.1 FEM (with mixed_layer_topology_certificate.v3)
+    // materialize MTJ interlayer exchange between distinct layer objects.
+    if coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime {
         return false;
     }
     match coupling.kind {
         CouplingKindIR::Exchange => {
+            if resolved_backend != BackendTarget::Fdm {
+                return false;
+            }
             if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
                 || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
             {
@@ -365,6 +367,9 @@ fn region_coupling_is_executable_for_backend(
             }
         }
         CouplingKindIR::InterlayerExchange => {
+            if !matches!(resolved_backend, BackendTarget::Fdm | BackendTarget::Fem) {
+                return false;
+            }
             if !has_multiple_magnets {
                 return false;
             }

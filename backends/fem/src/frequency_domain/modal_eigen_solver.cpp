@@ -1,6 +1,7 @@
 #include "frequency_domain/floquet_dynamic_demag_k.hpp"
 #include "frequency_domain/modal_eigen_solver.hpp"
 #include "frequency_domain/mode_kinematics.hpp"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include "cpu/frequency_domain/contour_interval_solver.hpp"
 #include "cpu/frequency_domain/mode_deduplication.hpp"
@@ -926,6 +927,8 @@ std::string format_poisson_airbox_modes_json(
             ",\"relative_residual\":" + format_double(mode.relative_residual) +
             ",\"slepc_reported_backward_error\":" +
             format_double(mode.slepc_reported_backward_error) +
+            ",\"slepc_reported_relative_error\":" +
+            format_double(mode.slepc_reported_relative_error) +
             ",\"full_residual_reconstruction_relative_error\":" +
             format_double(mode.full_residual_reconstruction_relative_error) +
             ",\"magnetic_block_backward_error\":" +
@@ -2799,10 +2802,17 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                 request.operator_request.operator_diagnostics_json);
         }
 #if FULLMAG_HAS_MFEM_STACK
+        const bool allow_mtj_surface_terms = request.mtj_extension != nullptr;
         const FrequencyDomainStatus assembly_status =
             assemble_poisson_airbox_shared_domain_payload(
                 *request.poisson_airbox_shared_domain_payload,
-                &shared_domain_assembly);
+                &shared_domain_assembly,
+                nullptr,
+                0u,
+                nullptr,
+                nullptr,
+                allow_mtj_surface_terms,
+                request.mtj_extension);
         if (assembly_status != FrequencyDomainStatus::ok) {
             return validation_error_result(
                 "modal_eigen",
@@ -2966,6 +2976,18 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                     ? payload.linearization_descriptor->operator_input_digest
                     : nullptr;
         }
+#if FULLMAG_HAS_MFEM_STACK
+        if (request.mtj_extension != nullptr) {
+            const bool mtj_non_hermitian = shared_domain_assembly.non_hermitian ||
+                ((request.mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN) != 0u);
+            problem.alpha_zero_required = !mtj_non_hermitian;
+            problem.require_cudss_general =
+                (request.mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL) != 0u;
+            if (mtj_non_hermitian && request.execution_target != ModalExecutionTarget::production_gpu) {
+                problem.solver_adapter = "k0_poisson_airbox_cpu_full_coupled_slepc";
+            }
+        }
+#endif
 
         if (request.poisson_airbox_shift_invert_action_enabled != 0) {
             if (request.poisson_airbox_shift_invert_action_device != 0 &&
@@ -3212,12 +3234,16 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
         const bool open_robin =
             request.execution_target == ModalExecutionTarget::production_gpu &&
-            std::strcmp(problem.demag_kind, "open_airbox_k0") == 0;
+            std::strcmp(problem.demag_kind, "open_airbox_k0") == 0 &&
+            problem.alpha_zero_required &&
+            !problem.require_cudss_general;
         const bool periodic_robin_eligible =
             request.execution_target == ModalExecutionTarget::production_gpu &&
             std::strcmp(problem.demag_kind, "periodic_airbox_k0") == 0 &&
             problem.production_shared_domain &&
             !problem.validation_only_adapter &&
+            problem.alpha_zero_required &&
+            !problem.require_cudss_general &&
             gpu::k0_airbox_augmented_pencil_eligible(problem, fullmag::fem::kMu0);
         if (open_robin) {
             gpu_adapter = kAugmentedRobinGpuAdapter;
@@ -3400,6 +3426,7 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             : "k0_poisson_airbox_cpu_full_coupled_slepc";
         const bool resolves_to_cpu_schur =
             !requested_gpu &&
+            problem.alpha_zero_required &&
             (std::strcmp(problem.assembly_kind, "mfem_weak_form_shared_domain") == 0 ||
              (std::strcmp(problem.solver_adapter, "k0_poisson_airbox_cpu_full_coupled_slepc") == 0 &&
               std::strcmp(problem.gauge_policy, "mean_zero_augmented") == 0));

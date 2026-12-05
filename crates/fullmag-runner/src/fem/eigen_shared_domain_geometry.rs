@@ -27,6 +27,14 @@ fn tetra_volume_abs(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
 pub(super) fn periodic_domain_pair_stats(
     mesh: &fullmag_ir::MeshIR,
 ) -> Result<PeriodicDomainPairStats, RunError> {
+    if mesh.periodic_node_pairs.is_empty() {
+        return Ok(PeriodicDomainPairStats {
+            magnetic_pair_count: 0,
+            airbox_pair_count: 0,
+            magnetic_pair_masses: Vec::new(),
+            airbox_pair_lengths_m: Vec::new(),
+        });
+    }
     let elements = mesh.require_tet4_elements().map_err(|error| RunError {
         message: format!("periodic eigen domain statistics are tet4-only: {error}"),
     })?;

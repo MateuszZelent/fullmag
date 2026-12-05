@@ -209,6 +209,7 @@ from fullmag.model.structure import (
 from fullmag.model.problem import (
     BackendTarget,
     build_geometry_assets_for_request,
+    compute_coaxial_spacer_metadata,
     DeviceTarget,
     DiscretizationHints,
     ExecutionMode,
@@ -10594,6 +10595,21 @@ def _build_explicit_mesh_assets(
     if _state._cell is not None:
         discretization_kwargs["fdm"] = FDM(cell=_state._cell)
     emit_progress("Building explicit FEM mesh asset")
+    alias_to_object_id: dict[str, str] = {}
+    for handle in _state._magnets:
+        canonical = handle._name if handle.object_id is None else handle.object_id
+        alias_to_object_id[canonical] = canonical
+        alias_to_object_id[handle._name] = canonical
+        alias_to_object_id[handle._resolved_geometry().geometry_name] = canonical
+    for aux_geom_name, aux_oid in _state._auxiliary_geometry_object_ids.items():
+        alias_to_object_id[aux_geom_name] = aux_oid
+        alias_to_object_id[aux_oid] = aux_oid
+    spacer_kinds_by_pair, vcma_interface_hints = compute_coaxial_spacer_metadata(
+        alias_to_object_id=alias_to_object_id,
+        tunnel_barriers=_state._tunnel_barriers,
+        couplings=_state._couplings.items(),
+        interfacial_anisotropies=_state._interfacial_anisotropies,
+    )
     assets = build_geometry_assets_for_request(
         requested_backend=BackendTarget.FEM,
         geometries=resolved_geometries,
@@ -10617,6 +10633,9 @@ def _build_explicit_mesh_assets(
             for handle in _state._magnets
             if handle.Ms is not None and handle.Aex is not None
         },
+        auxiliary_geometry_roles=dict(_state._auxiliary_geometry_roles),
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
         discretization=DiscretizationHints(**discretization_kwargs),
         study_universe=(
             _state._study_universe.to_ir()

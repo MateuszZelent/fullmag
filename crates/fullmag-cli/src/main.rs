@@ -2024,6 +2024,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         });
 
         let stage_asset = fullmag_runner::StageFemMeshAsset::build_from_backend_plan(&plan)

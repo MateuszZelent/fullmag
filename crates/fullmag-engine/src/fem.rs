@@ -1007,6 +1007,12 @@ pub struct MeshTopology {
 }
 
 impl MeshTopology {
+    /// Returns whether this topology was built from non-`Tet4`/non-`Tri3` mixed
+    /// cells where the legacy pure-`Tet4` operator matrices are intentionally unbuilt.
+    pub fn is_mixed_topology(&self) -> bool {
+        self.n_elements > 0 && self.elements.is_empty()
+    }
+
     pub fn static_periodic_dof_map(&self) -> Result<PeriodicDofMap> {
         PeriodicDofMap::from_periodic_pair_tuples_static(self.n_nodes, &self.periodic_node_pairs)
             .map_err(|error| EngineError::new(error.message))
@@ -1015,6 +1021,20 @@ impl MeshTopology {
     pub fn from_ir(mesh: &MeshIR) -> Result<Self> {
         fullmag_ir::validate_mesh_for_execution(mesh)
             .map_err(|errors| EngineError::new(errors.join("; ")))?;
+
+        let all_tet4 = mesh
+            .cells
+            .types
+            .iter()
+            .all(|cell_type| *cell_type == fullmag_ir::FemCellTypeIR::Tet4);
+        let all_tri3 = mesh
+            .facets
+            .types
+            .iter()
+            .all(|facet_type| *facet_type == fullmag_ir::FemFacetTypeIR::Tri3);
+        if !all_tet4 || !all_tri3 {
+            return Self::from_mixed_ir(mesh);
+        }
 
         let coords = mesh.nodes.clone();
         let elements = mesh.require_tet4_elements().map_err(|error| {
@@ -1155,6 +1175,208 @@ impl MeshTopology {
             boundary_mass_csr,
             demag_csr,
             magnetic_stiffness_csr,
+            n_nodes,
+            n_elements,
+        })
+    }
+
+    fn from_mixed_ir(mesh: &MeshIR) -> Result<Self> {
+        const TRI_DEG4_BARY: [[f64; 3]; 6] = [
+            [0.108103018168070227362, 0.445948490915964886319, 0.445948490915964886319],
+            [0.445948490915964886319, 0.108103018168070227362, 0.445948490915964886319],
+            [0.445948490915964886319, 0.445948490915964886319, 0.108103018168070227362],
+            [0.816847572980458513081, 0.091576213509770743459, 0.091576213509770743459],
+            [0.091576213509770743459, 0.816847572980458513081, 0.091576213509770743459],
+            [0.091576213509770743459, 0.091576213509770743459, 0.816847572980458513081],
+        ];
+        const TRI_DEG4_W: [f64; 6] = [
+            0.223381589678011465695,
+            0.223381589678011465695,
+            0.223381589678011465695,
+            0.109951743655321867638,
+            0.109951743655321867638,
+            0.109951743655321867638,
+        ];
+        const GL3_NODES: [f64; 3] = [
+            0.112701665379258311482073460021760,
+            0.5,
+            0.887298334620741688517926539978240,
+        ];
+        const GL3_W: [f64; 3] = [
+            0.277777777777777777777777777777778,
+            0.444444444444444444444444444444444,
+            0.277777777777777777777777777777778,
+        ];
+
+        let coords = mesh.nodes.clone();
+        let n_nodes = coords.len();
+        let n_elements = mesh.cells.types.len();
+        let magnetic_element_mask = magnetic_element_mask_from_markers(&mesh.element_markers);
+
+        let tet_vol = |i0: u32, i1: u32, i2: u32, i3: u32| -> Result<f64> {
+            let p0 = *coords.get(i0 as usize).ok_or_else(|| EngineError::new("node out of range"))?;
+            let p1 = *coords.get(i1 as usize).ok_or_else(|| EngineError::new("node out of range"))?;
+            let p2 = *coords.get(i2 as usize).ok_or_else(|| EngineError::new("node out of range"))?;
+            let p3 = *coords.get(i3 as usize).ok_or_else(|| EngineError::new("node out of range"))?;
+            let d1 = sub(p1, p0);
+            let d2 = sub(p2, p0);
+            let d3 = sub(p3, p0);
+            Ok(dot(d1, cross(d2, d3)).abs() / 6.0)
+        };
+
+        let mut element_volumes = Vec::with_capacity(n_elements);
+        let mut node_volumes = vec![0.0; n_nodes];
+        let mut magnetic_node_volumes = vec![0.0; n_nodes];
+        let mut magnetic_total_volume = 0.0;
+
+        for (element_index, &cell_type) in mesh.cells.types.iter().enumerate() {
+            let cell_nodes = mesh.cells.item_nodes(element_index).ok_or_else(|| {
+                EngineError::new(format!(
+                    "mixed MeshIR element {element_index} is missing connectivity slice"
+                ))
+            })?;
+            let mut local_weights = [0.0_f64; 8];
+            let arity = cell_nodes.len();
+            let vol = match cell_type {
+                fullmag_ir::FemCellTypeIR::Tet4 => {
+                    if arity != 4 {
+                        return Err(EngineError::new("mixed tet4 element must have 4 nodes"));
+                    }
+                    let v = tet_vol(cell_nodes[0], cell_nodes[1], cell_nodes[2], cell_nodes[3])?;
+                    for w in &mut local_weights[..4] {
+                        *w = v * 0.25;
+                    }
+                    v
+                }
+                fullmag_ir::FemCellTypeIR::Prism6 => {
+                    if arity != 6 {
+                        return Err(EngineError::new("mixed prism6 element must have 6 nodes"));
+                    }
+                    let mut verts = [[0.0; 3]; 6];
+                    for (a, &nid) in cell_nodes.iter().enumerate() {
+                        verts[a] = *coords.get(nid as usize).ok_or_else(|| {
+                            EngineError::new("mixed prism6 element references node out of range")
+                        })?;
+                    }
+                    let mut total_vol = 0.0;
+                    for (t, &lam) in TRI_DEG4_BARY.iter().enumerate() {
+                        let [l0, l1, l2] = lam;
+                        let wt = TRI_DEG4_W[t];
+                        for (z, &zeta) in GL3_NODES.iter().enumerate() {
+                            let omz = 1.0 - zeta;
+                            let n = [l0 * omz, l1 * omz, l2 * omz, l0 * zeta, l1 * zeta, l2 * zeta];
+                            let dn_xi = [-omz, omz, 0.0, -zeta, zeta, 0.0];
+                            let dn_eta = [-omz, 0.0, omz, -zeta, 0.0, zeta];
+                            let dn_zeta = [-l0, -l1, -l2, l0, l1, l2];
+                            let mut j_xi = [0.0; 3];
+                            let mut j_eta = [0.0; 3];
+                            let mut j_zeta = [0.0; 3];
+                            for a in 0..6 {
+                                for c in 0..3 {
+                                    j_xi[c] += dn_xi[a] * verts[a][c];
+                                    j_eta[c] += dn_eta[a] * verts[a][c];
+                                    j_zeta[c] += dn_zeta[a] * verts[a][c];
+                                }
+                            }
+                            let det_j = dot(j_xi, cross(j_eta, j_zeta)).abs();
+                            let wq = 0.5 * wt * GL3_W[z] * det_j;
+                            total_vol += wq;
+                            for a in 0..6 {
+                                local_weights[a] += wq * n[a];
+                            }
+                        }
+                    }
+                    total_vol
+                }
+                fullmag_ir::FemCellTypeIR::Pyramid5 => {
+                    if arity != 5 {
+                        return Err(EngineError::new("mixed pyramid5 element must have 5 nodes"));
+                    }
+                    let v = tet_vol(cell_nodes[0], cell_nodes[1], cell_nodes[2], cell_nodes[4])?
+                        + tet_vol(cell_nodes[0], cell_nodes[2], cell_nodes[3], cell_nodes[4])?;
+                    for w in &mut local_weights[..5] {
+                        *w = v / 5.0;
+                    }
+                    v
+                }
+                fullmag_ir::FemCellTypeIR::Hex8 => {
+                    if arity != 8 {
+                        return Err(EngineError::new("mixed hex8 element must have 8 nodes"));
+                    }
+                    let v = tet_vol(cell_nodes[0], cell_nodes[1], cell_nodes[3], cell_nodes[4])?
+                        + tet_vol(cell_nodes[1], cell_nodes[2], cell_nodes[3], cell_nodes[6])?
+                        + tet_vol(cell_nodes[1], cell_nodes[4], cell_nodes[5], cell_nodes[6])?
+                        + tet_vol(cell_nodes[3], cell_nodes[4], cell_nodes[6], cell_nodes[7])?
+                        + tet_vol(cell_nodes[1], cell_nodes[3], cell_nodes[4], cell_nodes[6])?;
+                    for w in &mut local_weights[..8] {
+                        *w = v / 8.0;
+                    }
+                    v
+                }
+            };
+            if !vol.is_finite() || vol <= ZERO_THRESHOLD {
+                return Err(EngineError::new(format!(
+                    "degenerate mixed element {element_index} encountered in MeshIR"
+                )));
+            }
+            for (local_idx, &node) in cell_nodes.iter().enumerate() {
+                let idx = node as usize;
+                node_volumes[idx] += local_weights[local_idx];
+                if magnetic_element_mask[element_index] {
+                    magnetic_node_volumes[idx] += local_weights[local_idx];
+                }
+            }
+            if magnetic_element_mask[element_index] {
+                magnetic_total_volume += vol;
+            }
+            element_volumes.push(vol);
+        }
+
+        let boundary_nodes = mesh
+            .facets
+            .nodes
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let total_volume: f64 = element_volumes.iter().sum();
+        let equivalent_radius = equivalent_radius(total_volume.max(ZERO_THRESHOLD));
+        let robin_beta = if boundary_nodes.is_empty() {
+            0.0
+        } else {
+            1.0 / equivalent_radius.max(ZERO_THRESHOLD)
+        };
+
+        Ok(Self {
+            coords,
+            elements: Vec::new(),
+            element_markers: mesh.element_markers.clone(),
+            magnetic_element_mask,
+            boundary_faces: Vec::new(),
+            boundary_nodes,
+            periodic_boundary_pairs: mesh
+                .periodic_boundary_pairs
+                .iter()
+                .map(|pair| (pair.pair_id.clone(), pair.translation))
+                .collect(),
+            periodic_node_pairs: mesh
+                .periodic_node_pairs
+                .iter()
+                .map(|pair| (pair.pair_id.clone(), pair.node_a, pair.node_b))
+                .collect(),
+            element_volumes,
+            node_volumes,
+            magnetic_node_volumes,
+            grad_phi: Vec::new(),
+            element_stiffness: Vec::new(),
+            stiffness_csr: CsrMatrix::new(n_nodes),
+            boundary_mass_csr: CsrMatrix::new(n_nodes),
+            demag_csr: CsrMatrix::new(n_nodes),
+            magnetic_stiffness_csr: CsrMatrix::new(n_nodes),
+            total_volume,
+            magnetic_total_volume,
+            robin_beta,
             n_nodes,
             n_elements,
         })
@@ -1735,7 +1957,7 @@ impl FemLlgProblem {
                 self.topology.n_nodes
             )));
         }
-        if !self.terms.demag {
+        if !self.terms.demag || self.topology.is_mixed_topology() {
             return Ok(vec![0.0; self.topology.n_nodes]);
         }
 
@@ -2918,6 +3140,9 @@ impl FemLlgProblem {
     }
 
     fn exchange_field_from_vectors(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
+        if self.topology.is_mixed_topology() {
+            return vec![[0.0, 0.0, 0.0]; self.topology.n_nodes];
+        }
         if let Some(dof_map) = &self.static_periodic_dof_map {
             return self.exchange_field_from_vectors_static_periodic(magnetization, dof_map);
         }
@@ -3072,6 +3297,9 @@ impl FemLlgProblem {
     }
 
     fn exchange_energy_from_vectors(&self, magnetization: &[Vector3]) -> f64 {
+        if self.topology.is_mixed_topology() {
+            return 0.0;
+        }
         let projected_magnetization;
         let magnetization = if let Some(dof_map) = &self.static_periodic_dof_map {
             projected_magnetization = {
@@ -3164,6 +3392,9 @@ impl FemLlgProblem {
         &self,
         magnetization: &[Vector3],
     ) -> Result<(Vec<Vector3>, f64)> {
+        if self.topology.is_mixed_topology() {
+            return Ok((vec![[0.0, 0.0, 0.0]; self.topology.n_nodes], 0.0));
+        }
         let result = if self.periodic_demag_reduced.is_some() {
             // PBC demag: use P^T A P reduced Poisson solve.
             self.periodic_robin_demag_observables_from_vectors(magnetization)?

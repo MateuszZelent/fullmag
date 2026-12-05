@@ -129,6 +129,8 @@ pub(crate) struct EquilibriumStaticPhysicsSignaturePreimageV1 {
     enable_exchange: bool,
     enable_demag: bool,
     external_field_a_per_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtj_interfaces_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -189,6 +191,35 @@ pub(crate) struct ModalIdentitySignaturesV1 {
     pub(crate) modal_dynamic_boundary_preimage_json: String,
 }
 
+fn mtj_static_physics_signature(
+    mtj: Option<&fullmag_ir::ResolvedFemMtjInterfacesIR>,
+) -> Result<Option<String>, RunError> {
+    let Some(mtj) = mtj else {
+        return Ok(None);
+    };
+    let has_content = !mtj.interlayer_couplings.is_empty()
+        || !mtj.exchange_bias_interfaces.is_empty()
+        || !mtj.interfacial_anisotropies.is_empty()
+        || mtj.ms_element_field.is_some()
+        || mtj.a_element_field.is_some();
+    if !has_content {
+        return Ok(None);
+    }
+    let mask = crate::fem::eigen_shared_domain::mtj_term_presence_mask(Some(mtj), false);
+    let (digest, _) = signature_digest_and_preimage(
+        "EquilibriumMtjStaticPhysicsSignature.v1",
+        &serde_json::json!({
+            "term_presence_mask": mask,
+            "ms_element_field": mtj.ms_element_field,
+            "a_element_field": mtj.a_element_field,
+            "interlayer_couplings": mtj.interlayer_couplings,
+            "exchange_bias_interfaces": mtj.exchange_bias_interfaces,
+            "interfacial_anisotropies": mtj.interfacial_anisotropies,
+        }),
+    )?;
+    Ok(Some(digest))
+}
+
 impl EquilibriumIdentitySignaturesV1 {
     pub(crate) fn from_relax_plan(plan: &FemPlanIR) -> Result<Self, RunError> {
         validate_supported_relax_source(plan)?;
@@ -199,6 +230,9 @@ impl EquilibriumIdentitySignaturesV1 {
                 enable_exchange: plan.enable_exchange,
                 enable_demag: plan.enable_demag,
                 external_field_a_per_m: plan.external_field,
+                mtj_interfaces_signature: mtj_static_physics_signature(
+                    plan.mtj_interfaces.as_ref(),
+                )?,
             },
             EquilibriumBoundarySignaturePreimageV1 {
                 schema_version: EQUILIBRIUM_BOUNDARY_PREIMAGE_V1.to_string(),
@@ -225,6 +259,9 @@ impl EquilibriumIdentitySignaturesV1 {
                 enable_exchange: plan.enable_exchange,
                 enable_demag: plan.enable_demag,
                 external_field_a_per_m: plan.external_field,
+                mtj_interfaces_signature: mtj_static_physics_signature(
+                    plan.mtj_interfaces.as_ref(),
+                )?,
             },
             EquilibriumBoundarySignaturePreimageV1 {
                 schema_version: EQUILIBRIUM_BOUNDARY_PREIMAGE_V1.to_string(),
@@ -299,10 +336,17 @@ impl ModalIdentitySignaturesV1 {
 
 pub(crate) fn validate_supported_relax_source(plan: &FemPlanIR) -> Result<(), RunError> {
     validate_supported_material(&plan.material, "source relaxation plan")?;
+    let has_mtj_or_v3 = plan.mtj_interfaces.is_some()
+        || plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some();
     if plan.anisotropy_axis_field.is_some()
-        || plan.ms_element_field.is_some()
-        || plan.a_element_field.is_some()
-        || !plan.region_materials.is_empty()
+        || ((plan.ms_element_field.is_some() || plan.a_element_field.is_some())
+            && plan.mtj_interfaces.is_none()
+            && plan.use_consistent_mass == Some(true))
+        || (!plan.region_materials.is_empty() && !has_mtj_or_v3)
         || plan.interfacial_dmi.is_some()
         || plan.bulk_dmi.is_some()
         || plan.dind_field.is_some()

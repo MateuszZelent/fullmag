@@ -1034,6 +1034,22 @@ const GAMMA_POINT_K_COMPONENT_ABS_TOLERANCE_RAD_PER_M: f64 = 1.0e-12;
 pub(crate) fn solve_native_modal_eigen(
     request: NativeModalEigenRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        return solve_native_modal_eigen_with_mtj_extension(request, None);
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        solve_native_modal_eigen_impl(request)
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[allow(dead_code)]
+pub(crate) fn solve_native_modal_eigen_with_mtj_extension(
+    request: NativeModalEigenRequest<'_>,
+    mtj_extension: Option<(&ffi::mtj_eigen::FullmagFemModalMtjExtensionV1, &str)>,
+) -> Result<NativeFrequencyDomainContractResult, String> {
     let nonzero_k_floquet_shared_domain_provider = matches!(
         request.execution_target,
         NativeModalExecutionTarget::ProductionCpu
@@ -1077,7 +1093,6 @@ pub(crate) fn solve_native_modal_eigen(
         request.tiny_validation_problem.is_some(),
         nonzero_k_floquet_shared_domain_provider,
     )?;
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     super::configure_managed_openmpi_environment();
     // The native GPU adapter owns a process-local PETSc/SLEPc context and
     // registers an atexit cleanup handler.  Do not finalize it after every
@@ -1085,7 +1100,7 @@ pub(crate) fn solve_native_modal_eigen(
     // a second request indistinguishable from a cold start.  The explicit FFI
     // finalizer remains available to controlled shutdowns and native contract
     // tests; normal runner requests must preserve context reuse/invalidation.
-    solve_native_modal_eigen_impl(request)
+    solve_native_modal_eigen_impl(request, mtj_extension)
 }
 
 #[cfg(test)]
@@ -1866,6 +1881,7 @@ fn scoped_modal_gpu_stage_sha256(
     manifest: &[u8; 32],
     request: &NativeModalEigenRequest<'_>,
     shared_domain: &NativeModalEigenSharedDomainProblem<'_>,
+    mtj_extension_digest: Option<&str>,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -1882,12 +1898,17 @@ fn scoped_modal_gpu_stage_sha256(
         digest.update((item.len() as u64).to_le_bytes());
         digest.update(item);
     }
+    if let Some(mtj_digest) = mtj_extension_digest {
+        digest.update((mtj_digest.as_bytes().len() as u64).to_le_bytes());
+        digest.update(mtj_digest.as_bytes());
+    }
     digest.finalize().into()
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn solve_native_modal_eigen_impl(
     request: NativeModalEigenRequest<'_>,
+    mtj_extension: Option<(&ffi::mtj_eigen::FullmagFemModalMtjExtensionV1, &str)>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
     let mesh_asset_id = CString::new(request.mesh_asset_id.as_bytes())
         .map_err(|_| "native FEM modal_eigen mesh_asset_id contains NUL".to_string())?;
@@ -2709,13 +2730,43 @@ fn solve_native_modal_eigen_impl(
                 manifest,
                 &request,
                 shared_domain,
+                mtj_extension.map(|(_, digest)| digest),
             ))
         });
         #[cfg(not(target_os = "linux"))]
         let session_identity: Option<[u8; 32]> = None;
-        let status = match (runtime_identity.as_ref(), session_identity.as_ref()) {
+        let status = match (mtj_extension, runtime_identity.as_ref(), session_identity.as_ref()) {
             #[cfg(target_os = "linux")]
-            (Ok(digest), Some(scope)) => unsafe {
+            (Some((ext_ptr, _)), Ok(digest), Some(scope)) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    digest.as_ptr(),
+                    scope.as_ptr(),
+                )
+            },
+            #[cfg(target_os = "linux")]
+            (Some((ext_ptr, _)), Ok(digest), None) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    digest.as_ptr(),
+                    std::ptr::null(),
+                )
+            },
+            (Some((ext_ptr, _)), _, _) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+                    &ffi_request,
+                    ext_ptr,
+                    &mut result_v20,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            #[cfg(target_os = "linux")]
+            (None, Ok(digest), Some(scope)) => unsafe {
                 ffi::fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                     &ffi_request,
                     &mut result_v20,
@@ -2724,14 +2775,16 @@ fn solve_native_modal_eigen_impl(
                 )
             },
             #[cfg(target_os = "linux")]
-            (Ok(digest), None) => unsafe {
+            (None, Ok(digest), None) => unsafe {
                 ffi::fullmag_fem_modal_eigen_solve_v20_with_runtime_identity(
                     &ffi_request,
                     &mut result_v20,
                     digest.as_ptr(),
                 )
             },
-            _ => unsafe { ffi::fullmag_fem_modal_eigen_solve_v20(&ffi_request, &mut result_v20) },
+            (None, _, _) => unsafe {
+                ffi::fullmag_fem_modal_eigen_solve_v20(&ffi_request, &mut result_v20)
+            },
         };
         if status != 0 {
             unsafe { ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20) };
@@ -2794,7 +2847,12 @@ fn solve_native_modal_eigen_impl(
     } else {
         (
             NativeFrequencyDomainContractFfiResult {
-                inner: unsafe { ffi::fullmag_fem_modal_eigen_solve(&ffi_request) },
+                inner: match mtj_extension {
+                    Some((ext_ptr, _)) => unsafe {
+                        ffi::fullmag_fem_modal_eigen_solve_with_mtj_extension(&ffi_request, ext_ptr)
+                    },
+                    None => unsafe { ffi::fullmag_fem_modal_eigen_solve(&ffi_request) },
+                },
             },
             None,
         )

@@ -28,18 +28,24 @@ double demag_poisson_energy_from_field(
     const std::vector<double> &h_demag_xyz,
     int energy_threads)
 {
-    if (ctx.material_fields.runtime &&
-        ctx.material_fields.runtime->has_elementwise_ms()) {
+    const bool has_dg0_ms = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms();
+    if (has_dg0_ms && ctx.exchange.mfem.use_consistent_mass) {
         return -0.5 * kMu0 *
             ctx.material_fields.runtime->ms_weighted_aos3_mass_bilinear(
                 m_xyz, h_demag_xyz);
     }
-    if (ctx.integration_weights.mfem_lumped_mass.empty()) {
+    std::vector<double> dg0_w_ms;
+    const bool dg0_lumped = has_dg0_ms && !ctx.exchange.mfem.use_consistent_mass;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+    } else if (ctx.integration_weights.mfem_lumped_mass.empty()) {
         return 0.0;
     }
 
     const size_t n = std::min(
-        {ctx.integration_weights.mfem_lumped_mass.size(), m_xyz.size() / 3u, h_demag_xyz.size() / 3u});
+        {dg0_lumped ? dg0_w_ms.size() : ctx.integration_weights.mfem_lumped_mass.size(),
+         m_xyz.size() / 3u, h_demag_xyz.size() / 3u});
     double demag_energy = 0.0;
 #ifdef _OPENMP
     energy_threads = std::max(1, energy_threads);
@@ -59,11 +65,14 @@ double demag_poisson_energy_from_field(
             m_xyz[base + 0] * h_demag_xyz[base + 0] +
             m_xyz[base + 1] * h_demag_xyz[base + 1] +
             m_xyz[base + 2] * h_demag_xyz[base + 2];
-        const double ms_i = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
-        demag_energy += -0.5 * kMu0 * ms_i * mdoth * ctx.integration_weights.mfem_lumped_mass[node];
+        const double moment_weight = dg0_lumped
+            ? dg0_w_ms[node]
+            : scalar_field_value(
+                  ctx.material_fields.Ms_field,
+                  node,
+                  ctx.material_fields.material.saturation_magnetisation) *
+                ctx.integration_weights.mfem_lumped_mass[node];
+        demag_energy += -0.5 * kMu0 * moment_weight * mdoth;
     }
     return demag_energy;
 }
@@ -108,8 +117,9 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
         return result;
     }
     const size_t nodes = field_size / 3u;
-    if (ctx.material_fields.runtime &&
-        ctx.material_fields.runtime->has_elementwise_ms()) {
+    const bool has_dg0_ms = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms();
+    if (has_dg0_ms && ctx.exchange.mfem.use_consistent_mass) {
         std::vector<double> dm(field_size);
         std::vector<double> hs(field_size);
         for (size_t i = 0; i < field_size; ++i) {
@@ -125,7 +135,17 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
             result.absolute_term_sum_joules;
         return result;
     }
-    if (ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
+    const bool dg0_lumped = has_dg0_ms && !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() < nodes) {
+            result.delta_joules = std::numeric_limits<double>::quiet_NaN();
+            result.absolute_term_sum_joules = std::numeric_limits<double>::quiet_NaN();
+            result.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+            return result;
+        }
+    } else if (ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
         result.delta_joules = std::numeric_limits<double>::quiet_NaN();
         result.absolute_term_sum_joules = std::numeric_limits<double>::quiet_NaN();
         result.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
@@ -135,12 +155,14 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
         if (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask[node] == 0u) {
             continue;
         }
-        const double ms = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
-        const double weight = -0.5 * kMu0 * ms *
-            ctx.integration_weights.mfem_lumped_mass[node];
+        const double moment_weight = dg0_lumped
+            ? dg0_w_ms[node]
+            : scalar_field_value(
+                  ctx.material_fields.Ms_field,
+                  node,
+                  ctx.material_fields.material.saturation_magnetisation) *
+                ctx.integration_weights.mfem_lumped_mass[node];
+        const double weight = -0.5 * kMu0 * moment_weight;
         const size_t base = 3u * node;
         for (size_t component = 0; component < 3u; ++component) {
             const double term = weight *

@@ -20,6 +20,7 @@ import numpy as np
 from fullmag._core import (
     certify_mixed_mesh_arrays,
     certify_mixed_mesh_arrays_v2,
+    certify_mixed_mesh_arrays_v3,
     preflight_mixed_mesh_arrays,
     validate_mesh_ir,
 )
@@ -29,6 +30,7 @@ from ._certification_receipt import (
     ARTIFACT_SCHEMA_V2,
     MIXED_CERTIFIER_ALGORITHM,
     MIXED_CERTIFIER_ALGORITHM_V2,
+    MIXED_CERTIFIER_ALGORITHM_V3,
     RECEIPT_SCHEMA_V1,
     RECEIPT_SCHEMA_V2,
     CertificationReceiptBindingsV1,
@@ -45,6 +47,7 @@ from ._gmsh_types import (
     MeshRealizationReport,
     MixedLayerTopologyCertificate,
     MixedLayerTopologyCertificateV2,
+    MixedLayerTopologyCertificateV3,
     MixedLayerTopologyCertificateLike,
     _mixed_layer_topology_certificate_from_serialized,
     _TRUSTED_NATIVE_PREFLIGHT_RECEIPT_CAPABILITY,
@@ -63,6 +66,13 @@ def _certify_mixed_mesh(
     require_native: bool,
 ) -> object | None:
     """Dispatch persistence through the certificate's schema-native bridge."""
+    if isinstance(certificate, MixedLayerTopologyCertificateV3):
+        return certify_mixed_mesh_arrays_v3(
+            mesh=mesh,
+            metadata=metadata,
+            certificate=certificate.to_dict(),
+            require_native=require_native,
+        )
     if isinstance(certificate, MixedLayerTopologyCertificateV2):
         return certify_mixed_mesh_arrays_v2(
             mesh=mesh,
@@ -401,7 +411,14 @@ def _attach_native_certificate_without_revalidation(
     """
     if mesh_without_certificate.mixed_layer_topology_certificate is not None:
         raise ValueError("native certificate attachment requires an unsigned mesh")
-    if not isinstance(certificate, (MixedLayerTopologyCertificate, MixedLayerTopologyCertificateV2)):
+    if not isinstance(
+        certificate,
+        (
+            MixedLayerTopologyCertificate,
+            MixedLayerTopologyCertificateV2,
+            MixedLayerTopologyCertificateV3,
+        ),
+    ):
         raise TypeError("native certificate attachment requires a mixed certificate")
     result = object.__new__(MeshData)
     for descriptor in fields(MeshData):
@@ -722,7 +739,9 @@ def _validate_v2_receipt(
             "certification receipt does not match artifact contents and bindings"
         )
     expected_algorithm = (
-        MIXED_CERTIFIER_ALGORITHM_V2
+        MIXED_CERTIFIER_ALGORITHM_V3
+        if isinstance(certificate, MixedLayerTopologyCertificateV3)
+        else MIXED_CERTIFIER_ALGORITHM_V2
         if isinstance(certificate, MixedLayerTopologyCertificateV2)
         else MIXED_CERTIFIER_ALGORITHM
     )
@@ -785,7 +804,10 @@ def save_mesh_artifact(
             )
         if native_certificate is not None:
             expected_payload = _certificate_payload_sha256(certificate)
-            if isinstance(certificate, MixedLayerTopologyCertificateV2):
+            if isinstance(
+                certificate,
+                (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+            ):
                 certificate_fingerprint = native_certificate.topology_fingerprint
                 certificate_version = native_certificate.topology_fingerprint_version
             else:
@@ -809,7 +831,8 @@ def save_mesh_artifact(
         mesh.validate_strict(require_positive_orientation=True)
     topology_fingerprint = mesh.topology_fingerprint_v3()
     if native_certificate is not None and not isinstance(
-        certificate, MixedLayerTopologyCertificateV2
+        certificate,
+        (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
     ):
         topology_fingerprint = native_certificate.topology_fingerprint_v3
     if not native_mixed_certificate_validated:
@@ -862,7 +885,10 @@ def save_mesh_artifact(
         if native is None:  # pragma: no cover - require_native contract
             raise RuntimeError("native mixed mesh certifier is required")
         expected_payload = _certificate_payload_sha256(certificate)
-        if isinstance(certificate, MixedLayerTopologyCertificateV2):
+        if isinstance(
+            certificate,
+            (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+        ):
             certificate_fingerprint = native.topology_fingerprint
             certificate_version = native.topology_fingerprint_version
         else:
@@ -1028,7 +1054,10 @@ def _audit_mesh_artifact_members(
         )
         topology_fingerprint = (
             unsigned.topology_fingerprint_v3()
-            if isinstance(certificate, MixedLayerTopologyCertificateV2)
+            if isinstance(
+                certificate,
+                (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+            )
             else native.topology_fingerprint_v3
             if native is not None
             else unsigned.topology_fingerprint_v3()
@@ -1041,7 +1070,10 @@ def _audit_mesh_artifact_members(
             topology_fingerprint_v3=topology_fingerprint,
         )
         if native is not None:
-            if isinstance(certificate, MixedLayerTopologyCertificateV2):
+            if isinstance(
+                certificate,
+                (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+            ):
                 certificate_fingerprint = native.topology_fingerprint
                 certificate_version = native.topology_fingerprint_version
             else:
@@ -1089,7 +1121,10 @@ def _audit_mesh_artifact_members(
                 require_native=require_native,
             )
             if native is not None:
-                if isinstance(certificate, MixedLayerTopologyCertificateV2):
+                if isinstance(
+                    certificate,
+                    (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+                ):
                     certificate_fingerprint = native.topology_fingerprint
                     certificate_version = native.topology_fingerprint_version
                     algorithm_id = native.algorithm_id
@@ -1104,7 +1139,9 @@ def _audit_mesh_artifact_members(
                     or native.certificate_payload_sha256
                     != _certificate_payload_sha256(certificate)
                     or algorithm_id != (
-                        MIXED_CERTIFIER_ALGORITHM_V2
+                        MIXED_CERTIFIER_ALGORITHM_V3
+                        if isinstance(certificate, MixedLayerTopologyCertificateV3)
+                        else MIXED_CERTIFIER_ALGORITHM_V2
                         if isinstance(certificate, MixedLayerTopologyCertificateV2)
                         else MIXED_CERTIFIER_ALGORITHM
                     )
@@ -1115,7 +1152,10 @@ def _audit_mesh_artifact_members(
                 native_backend = "rust_rayon"
                 topology_fingerprint = (
                     mesh.topology_fingerprint_v3()
-                    if isinstance(certificate, MixedLayerTopologyCertificateV2)
+                    if isinstance(
+                        certificate,
+                        (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+                    )
                     else native.topology_fingerprint_v3
                 )
                 try:
@@ -1232,7 +1272,10 @@ def _load_trusted_cached_mesh_artifact(
     )
     if certificate is None:
         raise MeshArtifactCorruptionError("v2 artifact is missing mixed certificate")
-    if isinstance(certificate, MixedLayerTopologyCertificateV2):
+    if isinstance(
+        certificate,
+        (MixedLayerTopologyCertificateV2, MixedLayerTopologyCertificateV3),
+    ):
         # The legacy native preflight receipt only proves the v1 topology
         # contract.  A v2 artifact must take the schema-native full audit;
         # never feed it through the v1 trusted shortcut.

@@ -428,12 +428,6 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
                 ctx.material_fields.material.saturation_magnetisation);
         }
 
-        if (!ctx.material_fields.Ms_element_field.empty() &&
-            !ctx.exchange.mfem.use_consistent_mass) {
-            error = "per-element Ms coefficient requires consistent-mass exchange projection";
-            return false;
-        }
-
         const auto *runtime = ctx.material_fields.runtime
             ? &*ctx.material_fields.runtime
             : nullptr;

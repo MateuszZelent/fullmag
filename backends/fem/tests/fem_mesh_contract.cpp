@@ -377,6 +377,22 @@ void native_physics_gate_accepts_only_qualified_explicit_cpu_or_cuda_mixed_p1_op
     check(fullmag::fem::validate_supported_physics_topology(ctx, cuda_dmi, error),
           error.c_str());
     ctx.dmi.rotated_interfacial_enabled = false;
+
+    {
+        auto dg0_plan = qualified_mixed_operator_plan(source);
+        std::vector<double> ms_elem(dg0_plan.mesh.cell_types_len, 8.0e5);
+        dg0_plan.ms_element_field = ms_elem.data();
+        dg0_plan.ms_element_field_len = ms_elem.size();
+        dg0_plan.use_consistent_mass = 0;
+        for (const char *device : {"cpu", "cuda"}) {
+            dg0_plan.mfem_device_string = device;
+            error.clear();
+            check(fullmag::fem::validate_supported_physics_topology(
+                      ctx, dg0_plan, error),
+                  error.c_str());
+        }
+    }
+
     struct Case {
         const char *name;
         void (*mutate)(fullmag_fem_plan_desc &, MeshBuffers &);
@@ -412,7 +428,9 @@ void native_physics_gate_accepts_only_qualified_explicit_cpu_or_cuda_mixed_p1_op
         {"thermal", [](fullmag_fem_plan_desc &value, MeshBuffers &) {
              value.temperature = 300.0;
          }},
-        {"DG0", [](fullmag_fem_plan_desc &value, MeshBuffers &buffers) {
+        {"DG0 GPU consistent mass", [](fullmag_fem_plan_desc &value, MeshBuffers &buffers) {
+             value.mfem_device_string = "cuda";
+             value.use_consistent_mass = 1;
              buffers.ms_element_field.assign(value.mesh.cell_types_len, 8.0e5);
              value.ms_element_field = buffers.ms_element_field.data();
              value.ms_element_field_len = buffers.ms_element_field.size();
@@ -645,9 +663,9 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     auto plan = qualified_mixed_operator_plan(source);
     plan.mesh = source.desc();
     std::string error;
-    check(
-        fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
-        error.c_str());
+    const bool legacy_tet_valid =
+        fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error);
+    check(legacy_tet_valid, error.c_str());
 
     source.cell_nodes.back() = 13u;  // the four base vertices are coplanar
     plan.mesh = source.desc();
@@ -720,6 +738,38 @@ void native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact() {
             touching_plan, &certificate, error),
         "mixed-body certificate must reject touching body bounds");
     check(error.find("separation proof unavailable") != std::string::npos, error.c_str());
+
+    const double zero_gap[] = {0.0};
+    const uint32_t split_state[] = {
+        FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE,
+    };
+    auto split_cert = certificate;
+    split_cert.pair_min_gap_m = zero_gap;
+    split_cert.pair_contact_state = split_state;
+
+    auto touching_no_demag = touching_plan;
+    touching_no_demag.enable_demag = 0;
+    error.clear();
+    check(
+        fullmag::fem::validate_mixed_body_certificate_v2(
+            touching_no_demag, &split_cert, error),
+        error.c_str());
+
+    error.clear();
+    check(
+        !fullmag::fem::validate_mixed_body_certificate_v2(
+            touching_plan, &split_cert, error),
+        "touching_split_interface v2 certificate must reject enable_demag = 1");
+    check(error.find("enable_demag == 0") != std::string::npos, error.c_str());
+
+    auto separated_no_demag = plan;
+    separated_no_demag.enable_demag = 0;
+    error.clear();
+    check(
+        !fullmag::fem::validate_mixed_body_certificate_v2(
+            separated_no_demag, &split_cert, error),
+        "touching_split_interface v2 certificate must reject separated bodies");
+    check(error.find("zero AABB gap") != std::string::npos, error.c_str());
 
     MeshBuffers bridged = source;
     bridged.cell_nodes[4u] = 0u;
@@ -836,6 +886,40 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
     check(error.find("fallback=none") != std::string::npos, error.c_str());
 
+    auto cuda_no_demag = cuda;
+    cuda_no_demag.enable_demag = 0;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(ctx, cuda_no_demag, error),
+          "pure prism P2 without MATERIAL_INTERFACE facets must reject enable_demag = 0");
+    check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    MeshBuffers mtj_prism = source;
+    for (size_t i = 0; i < mtj_prism.facet_types.size(); ++i) {
+        if (mtj_prism.facet_types[i] == FULLMAG_FEM_FACET_TRI3) {
+            mtj_prism.facet_roles[i] = FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE;
+        }
+    }
+    fullmag::fem::Context mtj_ctx;
+    error.clear();
+    check(fullmag::fem::initialize_mesh_plan_fields(mtj_ctx, mtj_prism.desc(), error), error.c_str());
+    auto mtj_no_demag = qualified_mixed_operator_plan(mtj_prism);
+    mtj_no_demag.enable_demag = 0;
+    for (const char *device : {"cpu", "cuda"}) {
+        mtj_no_demag.mfem_device_string = device;
+        error.clear();
+        check(fullmag::fem::validate_supported_physics_topology(mtj_ctx, mtj_no_demag, error),
+              error.c_str());
+    }
+    auto mtj_fem_bem = mtj_no_demag;
+    mtj_fem_bem.enable_demag = 1;
+    mtj_fem_bem.demag_realization = FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(mtj_ctx, mtj_fem_bem, error),
+          "MTJ pure prism FEM-BEM must fail closed");
+    check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
     MeshBuffers periodic_prism = source;
     periodic_prism.periodic_node_pairs = {0u, 1u};
     auto periodic_plan = qualified_mixed_operator_plan(periodic_prism);
@@ -859,6 +943,50 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     check(!fullmag::fem::validate_supported_physics_topology(
               missing_air_ctx, missing_air_plan, error),
           "pure prism shared domain without air markers must fail closed");
+    check(error.find("prism_shared_domain_magnetic_air_markers") !=
+              std::string::npos,
+          error.c_str());
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    auto missing_air_no_demag = missing_air_plan;
+    missing_air_no_demag.enable_demag = 0;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(
+              missing_air_ctx, missing_air_no_demag, error),
+          "pure prism single-body without air markers must fail closed even with enable_demag = 0");
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    MeshBuffers split_body_only = source;
+    split_body_only.cell_markers = {1u, 2u};
+    fullmag::fem::Context split_ctx;
+    error.clear();
+    check(fullmag::fem::initialize_mesh_plan_fields(
+              split_ctx, split_body_only.desc(), error),
+          error.c_str());
+    const double split_ms[2] = {1.1e6, 0.85e6};
+    const double split_a[2] = {15.0e-12, 12.0e-12};
+    auto split_plan = qualified_mixed_operator_plan(split_body_only);
+    split_plan.enable_demag = 0;
+    split_plan.enable_exchange = 1;
+    split_plan.use_consistent_mass = 0;
+    split_plan.ms_element_field = split_ms;
+    split_plan.ms_element_field_len = 2u;
+    split_plan.a_element_field = split_a;
+    split_plan.a_element_field_len = 2u;
+    for (const char *device : {"cpu", "cuda"}) {
+        split_plan.mfem_device_string = device;
+        error.clear();
+        check(fullmag::fem::validate_supported_physics_topology(
+                  split_ctx, split_plan, error),
+              error.c_str());
+    }
+
+    auto split_with_demag = split_plan;
+    split_with_demag.enable_demag = 1;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(
+              split_ctx, split_with_demag, error),
+          "pure prism split body-only with enable_demag = 1 must fail closed");
     check(error.find("prism_shared_domain_magnetic_air_markers") !=
               std::string::npos,
           error.c_str());

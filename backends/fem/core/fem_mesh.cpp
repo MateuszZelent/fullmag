@@ -9,6 +9,8 @@
 #include "core/fem_mesh.hpp"
 
 #include "context.hpp"
+#include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/interactions/interlayer_exchange.hpp"
 
 #include <algorithm>
 #include <array>
@@ -520,7 +522,8 @@ bool validate_mixed_body_certificate_v2(
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
     std::string &error,
     const std::unordered_set<uint32_t> *non_magnetic_solid_markers,
-    bool rotated_dmi)
+    bool rotated_dmi,
+    bool has_scalar_potential_ties)
 {
     error.clear();
     if (certificate == nullptr && is_elastic_only_plan(plan, rotated_dmi)) {
@@ -738,16 +741,6 @@ bool validate_mixed_body_certificate_v2(
             error = "mixed-body certificate pair indices must be unique canonical body combinations";
             return false;
         }
-        if (certificate->pair_contact_state[pair] !=
-            FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED) {
-            error = "mixed-body certificate contact_state is not separated";
-            return false;
-        }
-        const double certified_gap = certificate->pair_min_gap_m[pair];
-        if (!std::isfinite(certified_gap) || certified_gap <= 0.0) {
-            error = "mixed-body certificate min_gap_m must be finite and positive";
-            return false;
-        }
         double squared_box_gap = 0.0;
         for (size_t axis = 0u; axis < 3u; ++axis) {
             const double gap = body_max[body_a][axis] < body_min[body_b][axis]
@@ -758,6 +751,44 @@ bool validate_mixed_body_certificate_v2(
             squared_box_gap += gap * gap;
         }
         const double computed_gap = std::sqrt(squared_box_gap);
+        const uint32_t contact_state = certificate->pair_contact_state[pair];
+        const double certified_gap = certificate->pair_min_gap_m[pair];
+        if (contact_state == FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE) {
+            if (plan.enable_demag != 0) {
+                if (!has_scalar_potential_ties) {
+                    error =
+                        "mixed-body certificate touching_split_interface requires "
+                        "enable_demag == 0 without scalar-potential tie reduction";
+                    return false;
+                }
+                if (plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET &&
+                    plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN) {
+                    error =
+                        "touching_split_interface with Fredkin-Koehler FEM/BEM demag "
+                        "is unsupported; use Airbox Poisson";
+                    return false;
+                }
+            }
+            if (!std::isfinite(certified_gap) || certified_gap != 0.0) {
+                error = "mixed-body certificate touching_split_interface requires min_gap_m == 0";
+                return false;
+            }
+            if (!std::isfinite(computed_gap) || computed_gap > geometry_tolerance) {
+                error =
+                    "mixed-body certificate touching_split_interface does not match "
+                    "zero AABB gap";
+                return false;
+            }
+            continue;
+        }
+        if (contact_state != FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED) {
+            error = "mixed-body certificate contact_state is not separated";
+            return false;
+        }
+        if (!std::isfinite(certified_gap) || certified_gap <= 0.0) {
+            error = "mixed-body certificate min_gap_m must be finite and positive";
+            return false;
+        }
         if (!std::isfinite(computed_gap) || !(computed_gap > geometry_tolerance)) {
             error =
                 "mixed-body native AABB separation proof unavailable: body bounds "
@@ -778,18 +809,395 @@ bool validate_mixed_body_certificate_v2(
     return true;
 }
 
+bool validate_mixed_body_certificate_v3(
+    const fullmag_fem_mesh_desc &mesh_desc,
+    const fullmag_fem_mixed_body_certificate_v3 *certificate,
+    std::string &error)
+{
+    error.clear();
+    FemMeshRuntimeState mesh;
+    if (!import_mesh_descriptor(mesh_desc, mesh, error)) {
+        return false;
+    }
+    if (certificate == nullptr) {
+        error = "mixed-body ownership certificate v3 pointer is null";
+        return false;
+    }
+    if (!validate_mtj_abi_prefix_v1(
+            certificate->prefix,
+            FULLMAG_FEM_MIXED_BODY_CERTIFICATE_V3_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "mixed-body ownership certificate v3",
+            error)) {
+        return false;
+    }
+    if (certificate->body_count == 0u ||
+        certificate->body_count > static_cast<uint64_t>(mesh.n_elements)) {
+        error = "mixed-body ownership certificate v3 body_count is outside the mesh extent";
+        return false;
+    }
+    if (!std::isfinite(certificate->scaled_jacobian_p05) ||
+        certificate->scaled_jacobian_p05 < 0.1) {
+        error = "mixed-body ownership certificate v3 requires scaled_jacobian_p05 >= 0.1";
+        return false;
+    }
+    if (!validate_span(certificate->body_markers, certificate->body_count, "v3 body_markers", error) ||
+        !validate_span(certificate->body_material_basis, certificate->body_count, "v3 body_material_basis", error) ||
+        !validate_span(certificate->body_node_offsets, certificate->body_node_offsets_len, "v3 body_node_offsets", error) ||
+        !validate_span(certificate->body_node_indices, certificate->body_node_index_count, "v3 body_node_indices", error)) {
+        return false;
+    }
+    if (certificate->body_node_offsets_len != certificate->body_count + 1u) {
+        error = "v3 body_node_offsets length must equal body_count plus one";
+        return false;
+    }
+    if (certificate->body_node_offsets[0] != 0u ||
+        certificate->body_node_offsets[certificate->body_count] != certificate->body_node_index_count) {
+        error = "v3 body_node_offsets bounds do not match body_node_index_count";
+        return false;
+    }
+
+    const size_t body_count = static_cast<size_t>(certificate->body_count);
+    std::unordered_set<uint32_t> marker_seen;
+    std::vector<std::unordered_set<uint32_t>> body_realized_nodes(body_count);
+    std::vector<uint32_t> marker_to_body;
+    uint32_t max_marker = 0u;
+    for (size_t b = 0; b < body_count; ++b) {
+        const uint32_t m = certificate->body_markers[b];
+        if (m == 0u || !marker_seen.insert(m).second) {
+            error = "v3 body_markers must be non-zero and distinct";
+            return false;
+        }
+        const uint32_t basis = certificate->body_material_basis[b];
+        if (basis != FULLMAG_FEM_MIXED_BODY_V3_BASIS_BODY_OWNED_P1 &&
+            basis != FULLMAG_FEM_MIXED_BODY_V3_BASIS_ELEMENT_DG0) {
+            error = "v3 body_material_basis must be body_owned_p1 or element_dg0";
+            return false;
+        }
+        max_marker = std::max(max_marker, m);
+    }
+    marker_to_body.assign(static_cast<size_t>(max_marker) + 1u, UINT32_MAX);
+    for (size_t b = 0; b < body_count; ++b) {
+        marker_to_body[certificate->body_markers[b]] = static_cast<uint32_t>(b);
+    }
+
+    std::vector<bool> body_has_cell(body_count, false);
+    for (size_t cell = 0; cell < mesh.cell_types.size(); ++cell) {
+        const uint32_t marker = mesh.cell_markers.empty() ? 0u : mesh.cell_markers[cell];
+        const uint32_t ctype = mesh.cell_types[cell];
+        if (marker == 0u) {
+            if (ctype != FULLMAG_FEM_CELL_TET4 &&
+                ctype != FULLMAG_FEM_CELL_PYRAMID5 &&
+                ctype != FULLMAG_FEM_CELL_PRISM6) {
+                error = "v3 nonmagnetic mesh cell has unsupported family";
+                return false;
+            }
+            continue;
+        }
+        if (ctype != FULLMAG_FEM_CELL_TET4 && ctype != FULLMAG_FEM_CELL_PRISM6) {
+            error = "v3 magnetic cells must be tet4 or prism6";
+            return false;
+        }
+        if (marker > max_marker || marker_to_body[marker] == UINT32_MAX) {
+            error = "v3 mesh magnetic cell marker is missing from certificate body_markers";
+            return false;
+        }
+        const size_t body = marker_to_body[marker];
+        body_has_cell[body] = true;
+        const uint32_t start = mesh.cell_offsets[cell];
+        const uint32_t end = mesh.cell_offsets[cell + 1u];
+        for (uint32_t cursor = start; cursor < end; ++cursor) {
+            body_realized_nodes[body].insert(mesh.cell_nodes[cursor]);
+        }
+    }
+    for (size_t b = 0; b < body_count; ++b) {
+        if (!body_has_cell[b]) {
+            error = "v3 certified magnetic body has zero realized cells";
+            return false;
+        }
+        const uint64_t off0 = certificate->body_node_offsets[b];
+        const uint64_t off1 = certificate->body_node_offsets[b + 1u];
+        if (off1 < off0 || off1 > certificate->body_node_index_count) {
+            error = "v3 body_node_offsets is not monotonically non-decreasing";
+            return false;
+        }
+        std::vector<uint32_t> claimed(
+            certificate->body_node_indices + off0,
+            certificate->body_node_indices + off1);
+        std::vector<uint32_t> realized(
+            body_realized_nodes[b].begin(), body_realized_nodes[b].end());
+        std::sort(claimed.begin(), claimed.end());
+        std::sort(realized.begin(), realized.end());
+        if (claimed != realized) {
+            error = "v3 body_node_indices do not match realized magnetic cell node ownership";
+            return false;
+        }
+    }
+
+    // Validate spacers.
+    const size_t spacer_count = static_cast<size_t>(certificate->spacer_count);
+    if (spacer_count > 0u) {
+        if (!validate_span(certificate->spacer_kind, spacer_count, "v3 spacer_kind", error) ||
+            !validate_span(certificate->spacer_lower_body_index, spacer_count, "v3 spacer_lower", error) ||
+            !validate_span(certificate->spacer_upper_body_index, spacer_count, "v3 spacer_upper", error) ||
+            !validate_span(certificate->spacer_element_offsets, certificate->spacer_element_offsets_len, "v3 spacer_offsets", error) ||
+            !validate_span(certificate->spacer_element_indices, certificate->spacer_element_index_count, "v3 spacer_elements", error)) {
+            return false;
+        }
+        if (certificate->spacer_element_offsets_len != spacer_count + 1u ||
+            certificate->spacer_element_offsets[0] != 0u ||
+            certificate->spacer_element_offsets[spacer_count] != certificate->spacer_element_index_count) {
+            error = "v3 spacer_element_offsets bounds are invalid";
+            return false;
+        }
+        for (size_t s = 0; s < spacer_count; ++s) {
+            if (certificate->spacer_kind[s] < FULLMAG_FEM_SPACER_KIND_METALLIC_OHMIC ||
+                certificate->spacer_kind[s] > FULLMAG_FEM_SPACER_KIND_INSULATING ||
+                certificate->spacer_lower_body_index[s] >= body_count ||
+                certificate->spacer_upper_body_index[s] >= body_count ||
+                certificate->spacer_lower_body_index[s] == certificate->spacer_upper_body_index[s]) {
+                error = "v3 spacer metadata references invalid kind or bodies";
+                return false;
+            }
+            const uint64_t e0 = certificate->spacer_element_offsets[s];
+            const uint64_t e1 = certificate->spacer_element_offsets[s + 1u];
+            if (e1 <= e0 || e1 > certificate->spacer_element_index_count) {
+                error = "v3 spacer must own at least one prism6 element";
+                return false;
+            }
+            for (uint64_t idx = e0; idx < e1; ++idx) {
+                const uint32_t elem = certificate->spacer_element_indices[idx];
+                if (elem >= mesh.n_elements ||
+                    mesh.cell_types[elem] != FULLMAG_FEM_CELL_PRISM6 ||
+                    (!mesh.cell_markers.empty() && mesh.cell_markers[elem] != 0u)) {
+                    error = "v3 spacer element must be a nonmagnetic prism6 cell";
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Validate interface markers.
+    const size_t iface_count = static_cast<size_t>(certificate->interface_count);
+    if (iface_count > 0u && certificate->interfaces == nullptr) {
+        error = "v3 interfaces pointer is null for non-zero interface_count";
+        return false;
+    }
+    for (size_t idx = 0; idx < iface_count; ++idx) {
+        const auto &iface = certificate->interfaces[idx];
+        if (!validate_mtj_abi_prefix_v1(
+                iface.prefix,
+                FULLMAG_FEM_MIXED_BODY_INTERFACE_V3_DESC_MIN_SIZE_V1,
+                FULLMAG_MTJ_KNOWN_FEATURES_V1,
+                "v3 interface descriptor",
+                error)) {
+            return false;
+        }
+        if (iface.minus_body_index >= body_count || iface.facet_count == 0u ||
+            iface.minus_facet_marker == 0u) {
+            error = "v3 interface descriptor has invalid minus body or facet count";
+            return false;
+        }
+        const double nlen = std::sqrt(
+            iface.unit_normal[0] * iface.unit_normal[0] +
+            iface.unit_normal[1] * iface.unit_normal[1] +
+            iface.unit_normal[2] * iface.unit_normal[2]);
+        if (!std::isfinite(nlen) || std::abs(nlen - 1.0) > 1.0e-6) {
+            error = "v3 interface descriptor unit_normal is not normalized";
+            return false;
+        }
+        if (iface.minus_facet_nodes == nullptr ||
+            iface.minus_facet_nodes_len != iface.facet_count * 3u) {
+            error = "v3 interface minus_facet_nodes length mismatch";
+            return false;
+        }
+        const auto &minus_nodes = body_realized_nodes[iface.minus_body_index];
+        for (uint64_t k = 0; k < iface.minus_facet_nodes_len; ++k) {
+            if (minus_nodes.find(iface.minus_facet_nodes[k]) == minus_nodes.end()) {
+                error = "v3 interface minus_facet_nodes reference node outside minus body";
+                return false;
+            }
+        }
+        if (iface.pairing_kind == FULLMAG_FEM_INTERFACE_PAIRING_SINGLE_SIDED) {
+            if (iface.plus_body_index != UINT32_MAX || iface.plus_facet_nodes != nullptr) {
+                error = "v3 single_sided interface must not set plus body or facets";
+                return false;
+            }
+        } else if (iface.pairing_kind == FULLMAG_FEM_INTERFACE_PAIRING_CONFORMAL_SHARED) {
+            if (iface.plus_body_index >= body_count ||
+                iface.plus_body_index == iface.minus_body_index) {
+                error = "v3 conformal_shared interface requires distinct plus body";
+                return false;
+            }
+            const auto &plus_nodes = body_realized_nodes[iface.plus_body_index];
+            for (uint64_t k = 0; k < iface.minus_facet_nodes_len; ++k) {
+                if (plus_nodes.find(iface.minus_facet_nodes[k]) == plus_nodes.end()) {
+                    error = "v3 conformal_shared facet must lie on shared nodes of both bodies";
+                    return false;
+                }
+            }
+        } else if (iface.pairing_kind == FULLMAG_FEM_INTERFACE_PAIRING_MATCHED_FACET_PAIR ||
+                   iface.pairing_kind == FULLMAG_FEM_INTERFACE_PAIRING_SPLIT_COINCIDENT_PAIR) {
+            if (iface.plus_body_index >= body_count ||
+                iface.plus_body_index == iface.minus_body_index ||
+                iface.plus_facet_marker == 0u ||
+                iface.plus_facet_nodes == nullptr ||
+                iface.plus_facet_nodes_len != iface.facet_count * 3u) {
+                error = "v3 paired interface descriptor has invalid plus body or facets";
+                return false;
+            }
+            const auto &plus_nodes = body_realized_nodes[iface.plus_body_index];
+            for (uint64_t k = 0; k < iface.plus_facet_nodes_len; ++k) {
+                const uint32_t pn = iface.plus_facet_nodes[k];
+                if (plus_nodes.find(pn) == plus_nodes.end() ||
+                    minus_nodes.find(pn) != minus_nodes.end()) {
+                    error = "v3 paired interface plus_facet_nodes must belong strictly to plus body";
+                    return false;
+                }
+            }
+        } else {
+            error = "v3 interface descriptor has unsupported pairing_kind";
+            return false;
+        }
+    }
+
+    // Validate body separation pairs.
+    const uint64_t expected_pair_count =
+        (static_cast<uint64_t>(body_count) * static_cast<uint64_t>(body_count - 1u)) / 2u;
+    if (certificate->pair_count != expected_pair_count) {
+        error = "v3 body separation pair coverage is incomplete";
+        return false;
+    }
+    bool has_split_interface = false;
+    bool has_conformal_contact = false;
+    if (expected_pair_count > 0u) {
+        if (!validate_span(certificate->pair_body_a, expected_pair_count, "v3 pair_body_a", error) ||
+            !validate_span(certificate->pair_body_b, expected_pair_count, "v3 pair_body_b", error) ||
+            !validate_span(certificate->pair_min_gap_m, expected_pair_count, "v3 pair_min_gap_m", error) ||
+            !validate_span(certificate->pair_contact_state, expected_pair_count, "v3 pair_contact_state", error) ||
+            !validate_span(certificate->pair_shared_node_count, expected_pair_count, "v3 pair_shared_node_count", error) ||
+            !validate_span(certificate->pair_spacer_index, expected_pair_count, "v3 pair_spacer_index", error) ||
+            !validate_span(certificate->pair_interface_index, expected_pair_count, "v3 pair_interface_index", error)) {
+            return false;
+        }
+        std::set<std::pair<uint32_t, uint32_t>> seen_pairs;
+        for (size_t p = 0; p < expected_pair_count; ++p) {
+            const uint32_t a = certificate->pair_body_a[p];
+            const uint32_t b = certificate->pair_body_b[p];
+            if (a >= b || b >= body_count || !seen_pairs.emplace(a, b).second) {
+                error = "v3 body separation pairs must satisfy a < b < body_count without duplicates";
+                return false;
+            }
+            const double gap = certificate->pair_min_gap_m[p];
+            if (!std::isfinite(gap) || gap < 0.0) {
+                error = "v3 pair_min_gap_m must be finite and >= 0";
+                return false;
+            }
+            uint64_t actual_shared = 0u;
+            for (const uint32_t node : body_realized_nodes[a]) {
+                if (body_realized_nodes[b].find(node) != body_realized_nodes[b].end()) {
+                    ++actual_shared;
+                }
+            }
+            if (actual_shared != certificate->pair_shared_node_count[p]) {
+                error = "v3 pair_shared_node_count disagrees with realized body node intersection";
+                return false;
+            }
+            const uint32_t state = certificate->pair_contact_state[p];
+            const uint32_t spacer_idx = certificate->pair_spacer_index[p];
+            const uint32_t iface_idx = certificate->pair_interface_index[p];
+            if (state == FULLMAG_FEM_MIXED_BODY_V3_CONTACT_SEPARATED) {
+                if (actual_shared != 0u || gap <= 0.0 || spacer_idx != UINT32_MAX) {
+                    error = "v3 separated body pair requires positive gap, zero shared nodes, and no spacer";
+                    return false;
+                }
+            } else if (state == FULLMAG_FEM_MIXED_BODY_V3_CONTACT_SPACER_COUPLED) {
+                if (actual_shared != 0u || gap <= 0.0 ||
+                    spacer_idx >= spacer_count || iface_idx >= iface_count ||
+                    certificate->interfaces[iface_idx].pairing_kind !=
+                        FULLMAG_FEM_INTERFACE_PAIRING_MATCHED_FACET_PAIR) {
+                    error = "v3 spacer_coupled pair requires positive gap, zero shared nodes, valid spacer, and matched_facet_pair interface";
+                    return false;
+                }
+            } else if (state == FULLMAG_FEM_MIXED_BODY_V3_CONTACT_TOUCHING_CONFORMAL) {
+                has_conformal_contact = true;
+                if (actual_shared == 0u || gap > 1.0e-15 ||
+                    spacer_idx != UINT32_MAX || iface_idx >= iface_count ||
+                    certificate->interfaces[iface_idx].pairing_kind !=
+                        FULLMAG_FEM_INTERFACE_PAIRING_CONFORMAL_SHARED) {
+                    error = "v3 touching_conformal pair requires positive shared nodes, zero gap, and conformal_shared interface";
+                    return false;
+                }
+                if (certificate->body_material_basis[a] != FULLMAG_FEM_MIXED_BODY_V3_BASIS_ELEMENT_DG0 ||
+                    certificate->body_material_basis[b] != FULLMAG_FEM_MIXED_BODY_V3_BASIS_ELEMENT_DG0) {
+                    error = "v3 touching_conformal bodies require element_dg0 material basis";
+                    return false;
+                }
+            } else if (state == FULLMAG_FEM_MIXED_BODY_V3_CONTACT_TOUCHING_SPLIT_INTERFACE) {
+                has_split_interface = true;
+                if (actual_shared != 0u || gap > 1.0e-15 ||
+                    spacer_idx != UINT32_MAX || iface_idx >= iface_count ||
+                    certificate->interfaces[iface_idx].pairing_kind !=
+                        FULLMAG_FEM_INTERFACE_PAIRING_SPLIT_COINCIDENT_PAIR) {
+                    error = "v3 touching_split_interface pair requires zero shared nodes, zero gap, and split_coincident_pair interface";
+                    return false;
+                }
+            } else {
+                error = "v3 body separation pair contact_state is invalid or uncertified (overlap/bridged rejected fail-closed)";
+                return false;
+            }
+        }
+    }
+    (void)has_conformal_contact;
+
+    if (has_split_interface) {
+        if (certificate->tie_pair_count == 0u ||
+            certificate->tie_pairs == nullptr ||
+            certificate->tie_pairs_len != certificate->tie_pair_count * 2u) {
+            error = "v3 touching_split_interface requires non-empty scalar_potential_tie_pairs";
+            return false;
+        }
+        for (uint64_t t = 0; t < certificate->tie_pair_count; ++t) {
+            const uint32_t u = certificate->tie_pairs[2u * t + 0u];
+            const uint32_t v = certificate->tie_pairs[2u * t + 1u];
+            if (u >= mesh.n_nodes || v >= mesh.n_nodes || u == v) {
+                error = "v3 scalar_potential_tie_pairs references invalid or self-paired node";
+                return false;
+            }
+            const double dx = mesh.nodes_xyz[3u * u + 0u] - mesh.nodes_xyz[3u * v + 0u];
+            const double dy = mesh.nodes_xyz[3u * u + 1u] - mesh.nodes_xyz[3u * v + 1u];
+            const double dz = mesh.nodes_xyz[3u * u + 2u] - mesh.nodes_xyz[3u * v + 2u];
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) > 1.0e-12) {
+                error = "v3 scalar_potential_tie_pairs nodes are not coincident";
+                return false;
+            }
+        }
+    } else if (certificate->tie_pair_count != 0u) {
+        error = "v3 scalar_potential_tie_pairs must be empty without touching_split_interface";
+        return false;
+    }
+
+    return true;
+}
+
 bool initialize_mesh_plan_fields(
     Context &ctx,
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
     auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
+    auto saved_tie_pairs = std::move(ctx.mesh.scalar_potential_tie_pairs);
     if (!import_mesh_descriptor(mesh, ctx.mesh, error)) {
         ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
+        ctx.mesh.scalar_potential_tie_pairs = std::move(saved_tie_pairs);
         return false;
     }
     ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
+    ctx.mesh.scalar_potential_tie_pairs = std::move(saved_tie_pairs);
     if (!build_static_periodic_reduction(ctx, error)) {
+        return false;
+    }
+    if (!build_static_scalar_potential_tie_reduction(ctx, error)) {
         return false;
     }
 
@@ -909,11 +1317,17 @@ bool validate_supported_physics_topology(
     // workload before MFEM could assemble body-owned nodal coefficients.
     // Keep the air side deliberately narrow: tet4 and pyramid5 are the only
     // non-magnetic cells in the mixed-P1 contract.
+    const bool has_material_interface_facets = std::any_of(
+        ctx.mesh.facet_roles.begin(), ctx.mesh.facet_roles.end(),
+        [](uint32_t role) { return role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE; });
+    const bool allow_v3_prism6_spacer = has_material_interface_facets;
     const auto is_magnetic_cell_family = [](uint32_t type) {
         return type == FULLMAG_FEM_CELL_PRISM6 || type == FULLMAG_FEM_CELL_TET4;
     };
-    const auto is_air_cell_family = [](uint32_t type) {
-        return type == FULLMAG_FEM_CELL_TET4 || type == FULLMAG_FEM_CELL_PYRAMID5;
+    const auto is_air_cell_family = [allow_v3_prism6_spacer](uint32_t type) {
+        return type == FULLMAG_FEM_CELL_TET4 ||
+            type == FULLMAG_FEM_CELL_PYRAMID5 ||
+            (allow_v3_prism6_spacer && type == FULLMAG_FEM_CELL_PRISM6);
     };
     bool markers_match_scope =
         ctx.mesh.cell_markers.size() == ctx.mesh.cell_types.size();
@@ -923,14 +1337,29 @@ bool validate_supported_physics_topology(
             ? is_magnetic_cell_family(ctx.mesh.cell_types[i])
             : is_air_cell_family(ctx.mesh.cell_types[i]);
     }
+    bool pure_prism_has_magnetic_markers = false;
+    bool pure_prism_has_air_markers = false;
+    uint32_t first_nonzero_cell_marker = 0u;
+    bool has_distinct_magnetic_bodies = false;
+    if (ctx.mesh.cell_markers.size() == ctx.mesh.cell_types.size()) {
+        for (uint32_t marker : ctx.mesh.cell_markers) {
+            if (marker == 0u) {
+                pure_prism_has_air_markers = true;
+            } else {
+                pure_prism_has_magnetic_markers = true;
+                if (first_nonzero_cell_marker == 0u) {
+                    first_nonzero_cell_marker = marker;
+                } else if (marker != first_nonzero_cell_marker) {
+                    has_distinct_magnetic_bodies = true;
+                }
+            }
+        }
+    }
     const bool pure_prism_markers_cover_magnetic_and_air =
-        ctx.mesh.cell_markers.size() == ctx.mesh.cell_types.size() &&
-        std::any_of(
-            ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(),
-            [](uint32_t marker) { return marker != 0u; }) &&
-        std::any_of(
-            ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(),
-            [](uint32_t marker) { return marker == 0u; });
+        pure_prism_has_magnetic_markers && pure_prism_has_air_markers;
+    const bool pure_prism_mtj_split_body_only =
+        pure_prism_cell_family && has_distinct_magnetic_bodies &&
+        !pure_prism_has_air_markers && plan.enable_demag == 0;
     const bool exact_plan_topology =
         plan.mesh.cell_types_len == ctx.mesh.cell_types.size() &&
         plan.mesh.periodic_node_pairs_len == 0u &&
@@ -957,17 +1386,31 @@ bool validate_supported_physics_topology(
         valid_optional_nodal_field(plan.ms_field_len) &&
         valid_optional_nodal_field(plan.a_field_len) &&
         valid_optional_nodal_field(plan.alpha_field_len);
+    const bool certified_dg0_allowed =
+        (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
+        plan.enable_exchange != 0 &&
+        (plan.ms_element_field_len == 0u ||
+         !(mfem_device == "cuda" && plan.use_consistent_mass != 0));
+    const bool elementwise_fields_ok =
+        (plan.ms_element_field_len == 0u && plan.a_element_field_len == 0u) ||
+        certified_dg0_allowed;
     const bool no_other_extended_physics =
-        body_owned_nodal_material_fields && plan.ms_element_field_len == 0u &&
-        plan.a_element_field_len == 0u &&
+        body_owned_nodal_material_fields && elementwise_fields_ok &&
         plan.has_zhang_li_stt == 0 && plan.has_slonczewski_stt == 0 &&
         plan.has_oersted_cylinder == 0 && plan.oersted_field_len == 0u &&
         plan.temperature == 0.0 && plan.has_magnetoelastic == 0;
+    const bool mtj_body_only_no_demag =
+        pure_prism_cell_family &&
+        (has_material_interface_facets || pure_prism_mtj_split_body_only) &&
+        plan.enable_demag == 0;
+    const bool demag_scope_ok =
+        mtj_body_only_no_demag ||
+        (plan.enable_demag != 0 &&
+         (plan.demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN ||
+          plan.demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET));
     const bool common_scope = exact_plan_topology && explicit_cpu_or_cuda_device &&
         plan.fe_order == 1u && plan.precision == FULLMAG_FEM_PRECISION_DOUBLE &&
-        plan.enable_exchange != 0 && plan.enable_demag != 0 &&
-        (plan.demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN ||
-         plan.demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET) &&
+        plan.enable_exchange != 0 && demag_scope_ok &&
         dmi_supported && no_other_extended_physics;
     const bool qualified_mixed_p1 =
         exact_cell_families && exact_facet_families && markers_match_scope;
@@ -977,9 +1420,12 @@ bool validate_supported_physics_topology(
     // and unified CSR DMI; unrelated extended physics (Zhang-Li/Slonczewski
     // STT, Oersted, thermal, magnetoelastic, DG0 Ms, periodic, FEM-BEM)
     // remains fail-closed via common_scope.
+    const bool pure_prism_markers_ok =
+        pure_prism_markers_cover_magnetic_and_air ||
+        (mtj_body_only_no_demag && pure_prism_has_magnetic_markers);
     const bool qualified_pure_prism_p2 =
         pure_prism_cell_family && pure_prism_facet_families &&
-        pure_prism_markers_cover_magnetic_and_air &&
+        pure_prism_markers_ok &&
         explicit_cpu_or_cuda_device;
     const bool qualified = common_scope &&
         (qualified_mixed_p1 || qualified_pure_prism_p2);
@@ -993,7 +1439,7 @@ bool validate_supported_physics_topology(
                 failed_predicates += predicate;
             };
             if (!pure_prism_facet_families) add_failed("prism_tri3_quad4_facets");
-            if (!pure_prism_markers_cover_magnetic_and_air) {
+            if (!pure_prism_markers_ok) {
                 add_failed("prism_shared_domain_magnetic_air_markers");
             }
             if (!exact_plan_topology) add_failed("plan_topology_matches_import_no_periodic");
@@ -1001,9 +1447,7 @@ bool validate_supported_physics_topology(
             if (plan.fe_order != 1u) add_failed("p1_magnetization_state");
             if (plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) add_failed("double_precision");
             if (plan.enable_exchange == 0) add_failed("exchange");
-            if (plan.enable_demag == 0 ||
-                (plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
-                 plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET)) {
+            if (!demag_scope_ok) {
                 add_failed("poisson_robin_or_dirichlet");
             }
             if (!no_other_extended_physics) add_failed("unrelated_extended_physics_scope");
@@ -1030,9 +1474,7 @@ bool validate_supported_physics_topology(
         if (plan.fe_order != 1u) add_failed("p1");
         if (plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) add_failed("double_precision");
         if (plan.enable_exchange == 0) add_failed("exchange");
-        if (plan.enable_demag == 0 ||
-            (plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
-             plan.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET)) {
+        if (!demag_scope_ok) {
             add_failed("poisson_robin_or_dirichlet");
         }
         if (!no_other_extended_physics) add_failed("unrelated_extended_physics_scope");
@@ -1240,6 +1682,96 @@ bool build_static_periodic_reduction(Context &ctx, std::string &error) {
         ctx.mesh.n_nodes,
         ctx.mesh.periodic_reduced_node,
         ctx.mesh.periodic_representative_nodes);
+    return true;
+}
+
+bool build_static_scalar_potential_tie_reduction(Context &ctx, std::string &error) {
+    ctx.mesh.scalar_potential_tie_reduced_node.clear();
+    ctx.mesh.scalar_potential_tie_representative_nodes.clear();
+    ctx.mesh.scalar_potential_tie_reduced_node_count = 0;
+    ctx.mesh.scalar_potential_tie_revision = 0;
+    if (ctx.mesh.scalar_potential_tie_pairs.empty()) {
+        return true;
+    }
+    if (ctx.mesh.scalar_potential_tie_pairs.size() % 2u != 0u) {
+        error = "FEM scalar_potential_tie_pairs length must be even";
+        return false;
+    }
+    if (!ctx.mesh.periodic_node_pairs.empty()) {
+        error = "scalar_potential_tie_pairs cannot be combined with periodic_node_pairs in M2.2d-2";
+        return false;
+    }
+
+    std::vector<uint32_t> parent(static_cast<size_t>(ctx.mesh.n_nodes), 0u);
+    for (uint32_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+        parent[static_cast<size_t>(i)] = i;
+    }
+
+    auto find_root = [&](uint32_t node) {
+        uint32_t root = node;
+        while (parent[static_cast<size_t>(root)] != root) {
+            root = parent[static_cast<size_t>(root)];
+        }
+        while (parent[static_cast<size_t>(node)] != node) {
+            const uint32_t next = parent[static_cast<size_t>(node)];
+            parent[static_cast<size_t>(node)] = root;
+            node = next;
+        }
+        return root;
+    };
+
+    auto unite = [&](uint32_t a, uint32_t b) {
+        const uint32_t root_a = find_root(a);
+        const uint32_t root_b = find_root(b);
+        if (root_a == root_b) {
+            return;
+        }
+        const uint32_t representative = std::min(root_a, root_b);
+        const uint32_t dependent = std::max(root_a, root_b);
+        parent[static_cast<size_t>(dependent)] = representative;
+    };
+
+    const size_t n_pairs = ctx.mesh.scalar_potential_tie_pairs.size() / 2u;
+    for (size_t pair_index = 0; pair_index < n_pairs; ++pair_index) {
+        const uint32_t node_a = ctx.mesh.scalar_potential_tie_pairs[pair_index * 2u];
+        const uint32_t node_b = ctx.mesh.scalar_potential_tie_pairs[pair_index * 2u + 1u];
+        if (node_a >= ctx.mesh.n_nodes || node_b >= ctx.mesh.n_nodes || node_a == node_b) {
+            error = "FEM scalar_potential_tie_pairs references invalid or self-paired node";
+            return false;
+        }
+        const double dx =
+            ctx.mesh.nodes_xyz[3u * node_a + 0u] - ctx.mesh.nodes_xyz[3u * node_b + 0u];
+        const double dy =
+            ctx.mesh.nodes_xyz[3u * node_a + 1u] - ctx.mesh.nodes_xyz[3u * node_b + 1u];
+        const double dz =
+            ctx.mesh.nodes_xyz[3u * node_a + 2u] - ctx.mesh.nodes_xyz[3u * node_b + 2u];
+        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+            std::sqrt(dx * dx + dy * dy + dz * dz) > 1.0e-12) {
+            error = "FEM scalar_potential_tie_pairs nodes are not coincident";
+            return false;
+        }
+        unite(node_a, node_b);
+    }
+
+    const uint32_t unset_reduced = static_cast<uint32_t>(-1);
+    std::vector<uint32_t> root_to_reduced(static_cast<size_t>(ctx.mesh.n_nodes), unset_reduced);
+    ctx.mesh.scalar_potential_tie_reduced_node.assign(static_cast<size_t>(ctx.mesh.n_nodes), 0u);
+    for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
+        const uint32_t root = find_root(node);
+        uint32_t reduced = root_to_reduced[static_cast<size_t>(root)];
+        if (reduced == unset_reduced) {
+            reduced = static_cast<uint32_t>(ctx.mesh.scalar_potential_tie_representative_nodes.size());
+            root_to_reduced[static_cast<size_t>(root)] = reduced;
+            ctx.mesh.scalar_potential_tie_representative_nodes.push_back(root);
+        }
+        ctx.mesh.scalar_potential_tie_reduced_node[static_cast<size_t>(node)] = reduced;
+    }
+    ctx.mesh.scalar_potential_tie_reduced_node_count =
+        static_cast<uint32_t>(ctx.mesh.scalar_potential_tie_representative_nodes.size());
+    ctx.mesh.scalar_potential_tie_revision = periodic_map_revision(
+        ctx.mesh.n_nodes,
+        ctx.mesh.scalar_potential_tie_reduced_node,
+        ctx.mesh.scalar_potential_tie_representative_nodes);
     return true;
 }
 

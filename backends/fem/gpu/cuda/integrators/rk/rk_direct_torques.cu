@@ -15,6 +15,7 @@
 #include "gpu/cuda/integrators/rk/rk_sot_torque.hpp"
 #include "gpu/cuda/integrators/rk/rk_zhang_li_torque.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
+#include "gpu/cuda/transport/interface_stt_gpu.hpp"
 
 #include <string>
 
@@ -44,6 +45,9 @@ bool gpu_rk_add_direct_torques(
                 ctx, m, rhs, evaluation_time_s, stream, reason)) {
             return false;
         }
+    }
+    if (!gpu_rk_add_interface_stt_torque(ctx, m, rhs, stream, n, reason)) {
+        return false;
     }
     return true;
 }

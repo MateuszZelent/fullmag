@@ -2978,6 +2978,8 @@ pub struct FemSharedDomainBuildReportIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixed_layer_topology_certificate_v2: Option<MixedLayerTopologyCertificateV2IR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_layer_topology_certificate_v3: Option<crate::MixedLayerTopologyCertificateV3IR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pure_prism_topology_certificate: Option<PurePrismTopologyCertificateV1IR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixed_topology_provenance: Option<crate::FemMixedTopologyProvenanceIR>,
@@ -3052,9 +3054,22 @@ impl<'de> Deserialize<'de> for FemDomainMeshAssetIR {
             .map(serde_json::from_value)
             .transpose()
             .map_err(serde::de::Error::custom)?;
+        let mesh_level_certificate_v3 = mesh_level_certificate_value
+            .as_ref()
+            .filter(|value| {
+                value
+                    .get("schema_version")
+                    .and_then(Value::as_str)
+                    == Some("mixed_layer_topology_certificate.v3")
+            })
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
         if mesh_level_certificate_value.is_some()
             && mesh_level_certificate_v1.is_none()
             && mesh_level_certificate_v2.is_none()
+            && mesh_level_certificate_v3.is_none()
         {
             return Err(serde::de::Error::custom(
                 "mesh-level mixed certificate has an unsupported schema_version",
@@ -3105,6 +3120,22 @@ impl<'de> Deserialize<'de> for FemDomainMeshAssetIR {
                 }
                 Some(_) => {}
                 None => report.mixed_layer_topology_certificate_v2 = Some(mesh_certificate),
+            }
+        }
+        if let Some(mesh_certificate) = mesh_level_certificate_v3 {
+            let report = build_report.as_mut().ok_or_else(|| {
+                serde::de::Error::custom(
+                    "mesh-level mixed v3 certificate requires a shared-domain build report",
+                )
+            })?;
+            match report.mixed_layer_topology_certificate_v3.as_ref() {
+                Some(report_certificate) if report_certificate != &mesh_certificate => {
+                    return Err(serde::de::Error::custom(
+                        "mesh-level and build-report mixed v3 certificates conflict",
+                    ));
+                }
+                Some(_) => {}
+                None => report.mixed_layer_topology_certificate_v3 = Some(mesh_certificate),
             }
         }
         if let Some(mesh_certificate) = mesh_level_pure_prism {
@@ -3197,13 +3228,45 @@ impl FemDomainMeshAssetIR {
                 }
             }
         }
+        if let Some(certificate) = self
+            .build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+        {
+            match &self.mesh {
+                Some(mesh) => {
+                    if let Err(certificate_errors) =
+                        crate::mixed_certificate_v3::validate_mixed_layer_topology_certificate_v3_against_mesh(
+                            mesh,
+                            certificate,
+                        )
+                    {
+                        errors.extend(certificate_errors.into_iter().map(|error| {
+                            format!("fem_domain_mesh_asset.build_report.{error}")
+                        }));
+                    }
+                }
+                None => {
+                    if let Err(certificate_errors) = certificate.validate() {
+                        errors.extend(certificate_errors.into_iter().map(|error| {
+                            format!("fem_domain_mesh_asset.build_report.{error}")
+                        }));
+                    }
+                    errors.push(
+                        "fem_domain_mesh_asset mixed v3 certificate requires an inline mesh for complete proof binding"
+                            .to_string(),
+                    );
+                }
+            }
+        }
         if let Some(report) = self.build_report.as_ref() {
             let certificate_count = usize::from(report.mixed_layer_topology_certificate.is_some())
                 + usize::from(report.mixed_layer_topology_certificate_v2.is_some())
+                + usize::from(report.mixed_layer_topology_certificate_v3.is_some())
                 + usize::from(report.pure_prism_topology_certificate.is_some());
             if certificate_count > 1 {
                 errors.push(
-                    "fem_domain_mesh_asset.build_report cannot carry multiple topology certificates (v1, v2, and pure_prism are mutually exclusive)"
+                    "fem_domain_mesh_asset.build_report cannot carry multiple topology certificates (v1, v2, v3, and pure_prism are mutually exclusive)"
                         .to_string(),
                 );
             }
@@ -3245,31 +3308,37 @@ impl FemDomainMeshAssetIR {
                 match (
                     report.mixed_layer_topology_certificate.as_ref(),
                     report.mixed_layer_topology_certificate_v2.as_ref(),
+                    report.mixed_layer_topology_certificate_v3.as_ref(),
                     report.pure_prism_topology_certificate.as_ref(),
                 ) {
-                    (Some(_), Some(_), None) => {
+                    (Some(_), Some(_), None, None) => {
                         errors.push(
                             "fem_domain_mesh_asset mixed topology provenance cannot bind both v1 and v2 certificates"
                                 .to_string(),
                         );
                         None
                     }
-                    (Some(certificate), None, None) => Some((
+                    (Some(certificate), None, None, None) => Some((
                         certificate.topology_fingerprint.as_str(),
                         certificate.topology_fingerprint_version.as_str(),
                         crate::FemMeshTopologyFamilyIR::MixedP1,
                     )),
-                    (None, Some(certificate), None) => Some((
+                    (None, Some(certificate), None, None) => Some((
                         certificate.topology_fingerprint.as_str(),
                         certificate.topology_fingerprint_version.as_str(),
                         crate::FemMeshTopologyFamilyIR::MixedP1,
                     )),
-                    (None, None, Some(certificate)) => Some((
+                    (None, None, Some(certificate), None) => Some((
+                        certificate.topology_fingerprint.as_str(),
+                        certificate.topology_fingerprint_version.as_str(),
+                        crate::FemMeshTopologyFamilyIR::MixedP1,
+                    )),
+                    (None, None, None, Some(certificate)) => Some((
                         certificate.topology_fingerprint.as_str(),
                         certificate.topology_fingerprint_version.as_str(),
                         crate::FemMeshTopologyFamilyIR::PurePrismP2,
                     )),
-                    (None, None, None) => None,
+                    (None, None, None, None) => None,
                     _ => {
                         errors.push(
                             "fem_domain_mesh_asset mixed topology provenance cannot bind multiple certificates"

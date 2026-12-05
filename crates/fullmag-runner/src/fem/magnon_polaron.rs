@@ -719,6 +719,7 @@ fn build_fem_plan_from_frequency_response(
         gpu_device_index: None,
         mfem_device_string: Some(if use_gpu { "cuda" } else { "cpu" }.to_string()),
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 
@@ -805,6 +806,7 @@ fn build_fem_plan_from_eigen(
         gpu_device_index: None,
         mfem_device_string: Some(if use_gpu { "cuda" } else { "cpu" }.to_string()),
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 

@@ -11,16 +11,27 @@
 #include <stdint.h>
 
 #if defined(__cplusplus)
+#ifndef FULLMAG_MTJ_ALIGN8
 #define FULLMAG_MTJ_ALIGN8 alignas(8)
 #define FULLMAG_MTJ_ALIGN8_FIELD
+#endif
 #else
+#ifndef FULLMAG_MTJ_ALIGN8
 #define FULLMAG_MTJ_ALIGN8
 #define FULLMAG_MTJ_ALIGN8_FIELD _Alignas(8)
 #endif
+#endif
 
+#ifndef FULLMAG_MTJ_ABI_V1
 #define FULLMAG_MTJ_ABI_V1 UINT32_C(1)
+#endif
 #define FULLMAG_FDM_MTJ_ABI_V1 UINT32_C(1)
+#ifndef FULLMAG_MTJ_STRUCT_VERSION_V1
 #define FULLMAG_MTJ_STRUCT_VERSION_V1 UINT32_C(1)
+#endif
+#ifndef FULLMAG_MTJ_PREFIX_V1_MIN_SIZE
+#define FULLMAG_MTJ_PREFIX_V1_MIN_SIZE UINT32_C(32)
+#endif
 
 enum {
     FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY = 0,
@@ -33,6 +44,8 @@ enum {
     FULLMAG_MTJ_AF_MODEL_GRANULAR_THERMAL_AF = 2,
 };
 
+#ifndef FULLMAG_ABI_PREFIX_V1_DEFINED
+#define FULLMAG_ABI_PREFIX_V1_DEFINED
 typedef struct FULLMAG_MTJ_ALIGN8 fullmag_abi_prefix_v1 {
     FULLMAG_MTJ_ALIGN8_FIELD uint32_t abi_version;
     uint32_t struct_version;
@@ -54,6 +67,7 @@ typedef uint64_t fullmag_mtj_feature_bits_v1;
 #define FULLMAG_MTJ_FEAT_VORONOI_GRANULAR     (UINT64_C(1) << 8)
 #define FULLMAG_MTJ_FEAT_CHECKPOINT_V1        (UINT64_C(1) << 9)
 #define FULLMAG_MTJ_KNOWN_FEATURES_V1         ((UINT64_C(1) << 10) - UINT64_C(1))
+#endif
 
 typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_interlayer_exchange_desc_v1 {
     fullmag_abi_prefix_v1 prefix;

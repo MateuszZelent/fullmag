@@ -170,6 +170,7 @@ def _fem_resolved_mesh_policy_sha256(
         ARTIFACT_SCHEMA_V2,
         MIXED_CERTIFIER_ALGORITHM,
         MIXED_CERTIFIER_ALGORITHM_V2,
+        MIXED_CERTIFIER_ALGORITHM_V3,
         MIXED_REPAIR_ALGORITHM,
     )
     from fullmag.meshing._gmsh_types import MIXED_SHARED_GMSH_VERSION
@@ -191,7 +192,11 @@ def _fem_resolved_mesh_policy_sha256(
         "repair_method": "Relocate3D",
         "repair_iterations": 1,
         "certifier_algorithm_ids": sorted(
-            (MIXED_CERTIFIER_ALGORITHM, MIXED_CERTIFIER_ALGORITHM_V2)
+            (
+                MIXED_CERTIFIER_ALGORITHM,
+                MIXED_CERTIFIER_ALGORITHM_V2,
+                MIXED_CERTIFIER_ALGORITHM_V3,
+            )
         ),
         "artifact_schema": ARTIFACT_SCHEMA_V2,
         "topology_fingerprint_versions": ["v2", "v3"],
@@ -222,6 +227,7 @@ def _fem_cache_contract_identity(
         ARTIFACT_SCHEMA_V2,
         MIXED_CERTIFIER_ALGORITHM,
         MIXED_CERTIFIER_ALGORITHM_V2,
+        MIXED_CERTIFIER_ALGORITHM_V3,
         MIXED_REPAIR_ALGORITHM,
     )
     from fullmag.meshing._gmsh_types import MIXED_SHARED_GMSH_VERSION
@@ -236,7 +242,11 @@ def _fem_cache_contract_identity(
         "repair_method": "Relocate3D",
         "repair_iterations": 1,
         "certifier_algorithm_ids": sorted(
-            (MIXED_CERTIFIER_ALGORITHM, MIXED_CERTIFIER_ALGORITHM_V2)
+            (
+                MIXED_CERTIFIER_ALGORITHM,
+                MIXED_CERTIFIER_ALGORITHM_V2,
+                MIXED_CERTIFIER_ALGORITHM_V3,
+            )
         ),
         "artifact_schema": ARTIFACT_SCHEMA_V2,
         "topology_fingerprint_versions": ["v2", "v3"],
@@ -790,6 +800,88 @@ def _fem_mesh_cache_key(
     ).hexdigest()
 
 
+def _serialize_spacer_kinds_by_pair(
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None,
+) -> list[dict[str, object]]:
+    if not spacer_kinds_by_pair:
+        return []
+    items: list[tuple[tuple[str, str], str]] = []
+    for raw_pair, kind in spacer_kinds_by_pair.items():
+        a, b = str(raw_pair[0]), str(raw_pair[1])
+        canon_pair = (a, b) if a <= b else (b, a)
+        items.append((canon_pair, str(kind)))
+    items.sort(key=lambda item: item[0])
+    return [{"pair": [a, b], "spacer_kind": kind} for (a, b), kind in items]
+
+
+def compute_coaxial_spacer_metadata(
+    *,
+    alias_to_object_id: Mapping[str, str],
+    tunnel_barriers: Sequence[TunnelBarrierInterface],
+    couplings: Sequence[object],
+    interfacial_anisotropies: Sequence[InterfacialAnisotropy],
+) -> tuple[dict[tuple[str, str], str], list[dict[str, object]]]:
+    """Derive v3 coaxial spacer kinds and VCMA interface hints from explicit physics."""
+    from fullmag.model.mtj import resolve_mtj_object_id
+
+    def _resolve_oid(target: object, field_name: str) -> str:
+        raw = resolve_mtj_object_id(target, field_name)
+        return str(alias_to_object_id.get(raw, raw))
+
+    def _canon_pair(a: str, b: str) -> tuple[str, str]:
+        return (a, b) if a <= b else (b, a)
+
+    spacer_kinds_by_pair: dict[tuple[str, str], str] = {}
+    for tb in tunnel_barriers:
+        if not bool(getattr(tb, "enabled", True)):
+            continue
+        ref_oid = _resolve_oid(tb.reference_side, "reference_side")
+        free_oid = _resolve_oid(tb.free_side, "free_side")
+        spacer_kinds_by_pair[_canon_pair(ref_oid, free_oid)] = "tunnel_barrier"
+
+    for raw_coupling in couplings:
+        coupling = (
+            raw_coupling.to_coupling()
+            if callable(getattr(raw_coupling, "to_coupling", None))
+            else raw_coupling
+        )
+        if not bool(getattr(coupling, "enabled", True)):
+            continue
+        if getattr(coupling, "kind", None) != "interlayer_exchange":
+            continue
+        src_payload = getattr(getattr(coupling, "source", None), "payload", {})
+        dst_payload = getattr(getattr(coupling, "target", None), "payload", {})
+        raw_src = src_payload.get("object")
+        raw_dst = dst_payload.get("object")
+        if not isinstance(raw_src, str) or not isinstance(raw_dst, str):
+            continue
+        src_oid = str(alias_to_object_id.get(raw_src, raw_src))
+        dst_oid = str(alias_to_object_id.get(raw_dst, raw_dst))
+        pair = _canon_pair(src_oid, dst_oid)
+        if pair not in spacer_kinds_by_pair:
+            spacer_kinds_by_pair[pair] = "metallic_ohmic"
+
+    vcma_hints: list[dict[str, object]] = []
+    for ipma in interfacial_anisotropies:
+        if not bool(getattr(ipma, "enabled", True)):
+            continue
+        if (
+            float(getattr(ipma, "vcma_xi", 0.0) or 0.0) == 0.0
+            and getattr(ipma, "barrier_thickness", None) is None
+        ):
+            continue
+        raw_target = getattr(ipma, "_target_object_id", "") or resolve_mtj_object_id(
+            ipma.target, "target"
+        )
+        target_oid = str(alias_to_object_id.get(raw_target, raw_target))
+        normal = getattr(ipma, "_unit_normal", None) or getattr(
+            ipma, "normal", (0.0, 0.0, 1.0)
+        )
+        vcma_hints.append({"object_id": target_oid, "normal_z": float(normal[2])})
+    vcma_hints.sort(key=lambda item: (str(item["object_id"]), float(item["normal_z"])))
+    return spacer_kinds_by_pair, vcma_hints
+
+
 def _fem_shared_domain_cache_document(
     geometries: Sequence[object],
     hints: FEM,
@@ -799,6 +891,11 @@ def _fem_shared_domain_cache_document(
     per_object_recipes: Mapping[str, PerObjectMeshRecipe] | None,
     object_regions: Sequence[dict[str, object]] | None,
     cache_identity: Mapping[str, object] | None = None,
+    geometry_object_ids: Mapping[str, str] | None = None,
+    body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Return the persistent identity for a generated shared FEM domain.
 
@@ -821,6 +918,20 @@ def _fem_shared_domain_cache_document(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        "geometry_object_ids": {
+            str(name): str(oid)
+            for name, oid in sorted((geometry_object_ids or {}).items())
+        },
+        "body_material_fields": {
+            str(name): dict(values)
+            for name, values in sorted((body_material_fields or {}).items())
+        },
+        "auxiliary_geometry_roles": {
+            str(name): str(role)
+            for name, role in sorted((auxiliary_geometry_roles or {}).items())
+        },
+        "spacer_kinds_by_pair": _serialize_spacer_kinds_by_pair(spacer_kinds_by_pair),
+        "vcma_interface_hints": [dict(entry) for entry in (vcma_interface_hints or ())],
     }
     if cache_identity is not None:
         document["cache_identity"] = dict(cache_identity)
@@ -928,6 +1039,9 @@ def build_geometry_assets_for_request(
     object_regions: Sequence[dict[str, object]] | None = None,
     geometry_object_ids: Mapping[str, str] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
     asset_cache: dict[str, dict[str, Any] | None] | None = None,
     _copy_cached_assets: bool = True,
     _include_domain_mesh_ir: bool = True,
@@ -983,6 +1097,9 @@ def build_geometry_assets_for_request(
         object_regions=object_regions,
         geometry_object_ids=geometry_object_ids,
         body_material_fields=body_material_fields,
+        auxiliary_geometry_roles=auxiliary_geometry_roles,
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
         fdm_only=fdm_only,
     )
     if _frozen_source_meshes:
@@ -1354,6 +1471,9 @@ def build_geometry_assets_for_request(
                     getattr(_fullmag_core._native_core, "certify_mixed_mesh_arrays_v2", None)
                 )
                 and callable(
+                    getattr(_fullmag_core._native_core, "certify_mixed_mesh_arrays_v3", None)
+                )
+                and callable(
                     getattr(_fullmag_core._native_core, "preflight_mixed_mesh_arrays", None)
                 )
             )
@@ -1389,6 +1509,11 @@ def build_geometry_assets_for_request(
                     per_object_recipes=per_object_recipes,
                     object_regions=authored_regions,
                     cache_identity=cache_identity,
+                    geometry_object_ids=geometry_object_ids,
+                    body_material_fields=body_material_fields,
+                    auxiliary_geometry_roles=auxiliary_geometry_roles,
+                    spacer_kinds_by_pair=spacer_kinds_by_pair,
+                    vcma_interface_hints=vcma_interface_hints,
                 )
                 shared_cache_dir = fem_mesh_cache_dir / (
                     "shared_domains-v2" if v2_cache_enabled else "shared_domains"
@@ -1429,6 +1554,7 @@ def build_geometry_assets_for_request(
                                     (
                                         "fullmag.mixed-certificate.rust-rayon.v1",
                                         "fullmag.mixed-certificate-v2.rust-rayon.v1",
+                                        "fullmag.mixed-certificate-v3.rust-rayon.v1",
                                     )
                                 ),
                                 use_native_fingerprint=True,
@@ -1495,6 +1621,9 @@ def build_geometry_assets_for_request(
                         object_regions=authored_regions,
                         body_material_fields=body_material_fields,
                         geometry_object_ids=geometry_object_ids,
+                        auxiliary_geometry_roles=auxiliary_geometry_roles,
+                        spacer_kinds_by_pair=spacer_kinds_by_pair,
+                        vcma_interface_hints=vcma_interface_hints,
                     )
                 )
                 if shared_cache_path is not None:
@@ -1515,6 +1644,11 @@ def build_geometry_assets_for_request(
                     )
                     certification_bindings = None
                     native_certificate_result = None
+                    from fullmag.meshing._gmsh_types import (
+                        MixedLayerTopologyCertificateV2,
+                        MixedLayerTopologyCertificateV3,
+                    )
+
                     if (
                         v2_cache_enabled
                         and domain_mesh.mixed_layer_topology_certificate is not None
@@ -1523,11 +1657,13 @@ def build_geometry_assets_for_request(
                         from fullmag._core import (
                             certify_mixed_mesh_arrays,
                             certify_mixed_mesh_arrays_v2,
+                            certify_mixed_mesh_arrays_v3,
                         )
                         from fullmag.meshing._certification_receipt import (
                             CertificationReceiptBindingsV1,
                             MIXED_CERTIFIER_ALGORITHM,
                             MIXED_CERTIFIER_ALGORITHM_V2,
+                            MIXED_CERTIFIER_ALGORITHM_V3,
                             MIXED_REPAIR_ALGORITHM,
                         )
 
@@ -1536,9 +1672,16 @@ def build_geometry_assets_for_request(
                             raise RuntimeError(
                                 "trusted shared-domain cache requires a mixed certificate"
                             )
-                        from fullmag.meshing._gmsh_types import MixedLayerTopologyCertificateV2
 
-                        if isinstance(certificate, MixedLayerTopologyCertificateV2):
+                        if isinstance(certificate, MixedLayerTopologyCertificateV3):
+                            native_certificate_result = certify_mixed_mesh_arrays_v3(
+                                mesh=domain_mesh,
+                                metadata={"mesh_name": "study_domain"},
+                                certificate=certificate.to_dict(),
+                                require_native=True,
+                            )
+                            certifier_algorithm_id = MIXED_CERTIFIER_ALGORITHM_V3
+                        elif isinstance(certificate, MixedLayerTopologyCertificateV2):
                             native_certificate_result = certify_mixed_mesh_arrays_v2(
                                 mesh=domain_mesh,
                                 metadata={"mesh_name": "study_domain"},
@@ -1698,6 +1841,9 @@ def _geometry_asset_cache_key(
     fdm_only: bool,
     geometry_object_ids: Mapping[str, str] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> str:
     """Build a cache identity for the products actually realized.
 
@@ -1717,6 +1863,16 @@ def _geometry_asset_cache_key(
             str(name): dict(values)
             for name, values in (body_material_fields or {}).items()
         }
+        payload["auxiliary_geometry_roles"] = {
+            str(name): str(role)
+            for name, role in sorted((auxiliary_geometry_roles or {}).items())
+        }
+        payload["spacer_kinds_by_pair"] = _serialize_spacer_kinds_by_pair(
+            spacer_kinds_by_pair
+        )
+        payload["vcma_interface_hints"] = [
+            dict(entry) for entry in (vcma_interface_hints or ())
+        ]
         payload["mesh_workflow"] = mesh_workflow
         payload["per_object_recipes"] = {
             str(name): recipe.to_ir()
@@ -3945,6 +4101,7 @@ class Problem:
                     )
                 payload["owner_geometry_name"] = owner_geometry_name
                 object_region_mesh_specs.append(payload)
+            spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
             geometry_assets = build_geometry_assets_for_request(
                 requested_backend=runtime.backend_target,
                 geometries=geometries,
@@ -3956,6 +4113,9 @@ class Problem:
                 object_regions=object_region_mesh_specs,
                 geometry_object_ids=self._geometry_object_ids(),
                 body_material_fields=body_material_fields,
+                auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+                spacer_kinds_by_pair=spacer_kinds_by_pair,
+                vcma_interface_hints=vcma_interface_hints,
                 asset_cache=effective_asset_cache,
                 _copy_cached_assets=_copy_cached_geometry_assets,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
@@ -4439,6 +4599,25 @@ class Problem:
             },
         }
 
+    def _coaxial_spacer_metadata(
+        self,
+    ) -> tuple[dict[tuple[str, str], str], list[dict[str, object]]]:
+        alias_to_object_id: dict[str, str] = {}
+        for magnet in self.magnets:
+            canonical = magnet.name if magnet.object_id is None else magnet.object_id
+            alias_to_object_id[canonical] = canonical
+            alias_to_object_id[magnet.name] = canonical
+            alias_to_object_id[magnet.geometry.geometry_name] = canonical
+        for aux_geom_name, aux_oid in self.auxiliary_geometry_object_ids.items():
+            alias_to_object_id[aux_geom_name] = aux_oid
+            alias_to_object_id[aux_oid] = aux_oid
+        return compute_coaxial_spacer_metadata(
+            alias_to_object_id=alias_to_object_id,
+            tunnel_barriers=self.tunnel_barriers,
+            couplings=self.couplings,
+            interfacial_anisotropies=self.interfacial_anisotropies,
+        )
+
     def _build_geometry_assets(
         self,
         *,
@@ -4447,6 +4626,7 @@ class Problem:
         discretization: DiscretizationHints | None,
         asset_cache: dict[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any] | None:
+        spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
         return build_geometry_assets_for_request(
             requested_backend=requested_backend,
             geometries=geometries,
@@ -4469,6 +4649,9 @@ class Problem:
                 }
                 for magnet in self.magnets
             },
+            auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            vcma_interface_hints=vcma_interface_hints,
             mesh_workflow=(
                 self.runtime_metadata.get("mesh_workflow")
                 if isinstance(self.runtime_metadata.get("mesh_workflow"), dict)

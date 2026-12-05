@@ -799,6 +799,7 @@ typedef struct {
  */
 #define FULLMAG_FEM_MIXED_BODY_CERTIFICATE_V2_ABI_VERSION 2u
 #define FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED 1u
+#define FULLMAG_FEM_MIXED_BODY_CONTACT_TOUCHING_SPLIT_INTERFACE 2u
 typedef struct {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -5160,6 +5161,15 @@ FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_marke
     uint64_t non_magnetic_solid_marker_count
 );
 
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count
+);
+
 /*
  * Persistent steady-transport session ABI (v1).
  *
@@ -5497,5 +5507,8 @@ static_assert(offsetof(fullmag_fem_mechanics_piezo_telemetry_v1, max_abs_phi_e_v
 #ifdef __cplusplus
 }
 #endif
+
+#include "fullmag_fem_mtj_interfaces.h"
+#include "fullmag_fem_mtj_eigen.h"
 
 #endif

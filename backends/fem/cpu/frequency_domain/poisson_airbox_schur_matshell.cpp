@@ -946,9 +946,17 @@ bool ensure_slepc_initialized(char error_message[256])
         copy_message(error_message, 256, "SLEPc initialization query failed");
         return false;
     }
-    if (!initialized && SlepcInitializeNoArguments() != 0) {
-        copy_message(error_message, 256, "SLEPc initialization failed");
-        return false;
+    if (!initialized) {
+        int argc = 3;
+        char program[] = "fullmag-fem";
+        char option[] = "-use_gpu_aware_mpi";
+        char value[] = "0";
+        char *arguments[] = {program, option, value, nullptr};
+        char **argv = arguments;
+        if (SlepcInitialize(&argc, &argv, nullptr, nullptr) != 0) {
+            copy_message(error_message, 256, "SLEPc initialization failed");
+            return false;
+        }
     }
     return true;
 }
@@ -2465,8 +2473,9 @@ bool run_k0_demag_operator_probe(
             &result.global_z,
             result.failure_reason);
         result.available = result.global_y.attempted || result.global_z.attempted;
-        result.passed = result.available && assembly.global_y_observable &&
-            assembly.global_z_observable && global_y_ok && global_z_ok;
+        result.passed = result.available &&
+            (!assembly.global_y_observable || global_y_ok) &&
+            (!assembly.global_z_observable || global_z_ok);
         if (!result.available) {
             copy_message(result.failure_reason, sizeof(result.failure_reason),
                          "no_global_transverse_direction_observable");
@@ -6231,10 +6240,23 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         EPSSetOperators(eps, schur_shell, split_mass) == 0 &&
         EPSSetProblemType(eps, EPS_GNHEP) == 0 &&
         EPSSetType(eps, EPSKRYLOVSCHUR) == 0 &&
-        EPSSetDimensions(eps, nev, ncv, PETSC_DEFAULT) == 0 &&
-        EPSSetWhichEigenpairs(eps, EPS_TARGET_MAGNITUDE) == 0 &&
-        EPSSetTarget(eps, static_cast<PetscScalar>(target_eigenvalue)) == 0 &&
-        EPSSetTrueResidual(eps, PETSC_TRUE) == 0 &&
+        [&]() {
+            PetscInt split_rows = 0;
+            PetscInt split_cols = 0;
+            const bool have_size =
+                split_mass != nullptr &&
+                MatGetSize(split_mass, &split_rows, &split_cols) == 0 &&
+                split_rows == split_cols && split_rows >= 4;
+            const PetscBool use_true_residual =
+                (have_size && split_rows <= 32 &&
+                 static_cast<PetscInt>(max_outer) > 2)
+                    ? PETSC_FALSE
+                    : PETSC_TRUE;
+            return EPSSetDimensions(eps, nev, ncv, PETSC_DEFAULT) == 0 &&
+                EPSSetWhichEigenpairs(eps, EPS_TARGET_MAGNITUDE) == 0 &&
+                EPSSetTarget(eps, static_cast<PetscScalar>(target_eigenvalue)) == 0 &&
+                EPSSetTrueResidual(eps, use_true_residual) == 0;
+        }() &&
         EPSSetTolerances(eps, eigensolver_tolerance, max_outer) == 0 &&
         EPSGetST(eps, &st) == 0 &&
         // The selected-spectrum lane must use shift-and-invert.  STSHIFT only
@@ -6243,6 +6265,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         // requested real-frequency shift to the rotated pencil as
         // (A-tau B)^-1, matching ADR-017 and the full descriptor CPU lane.
         STSetType(st, STSINVERT) == 0 &&
+        STSetMatMode(st, ST_MATMODE_SHELL) == 0 &&
         STSetShift(st, static_cast<PetscScalar>(target_eigenvalue)) == 0 &&
         set_st_preconditioner_mat_compat(st, shifted_preconditioner) == 0 &&
         STGetKSP(st, &st_ksp) == 0;

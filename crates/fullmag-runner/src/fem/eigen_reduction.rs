@@ -481,6 +481,14 @@ fn magnetic_boundary_nodes(topology: &MeshTopology) -> std::collections::HashSet
     }
 
     // Shared-domain mesh: collect nodes that appear in non-magnetic elements.
+    if topology.is_mixed_topology() {
+        return (0..topology.n_nodes)
+            .filter(|&i| {
+                topology.magnetic_node_volumes[i] > 0.0
+                    && topology.node_volumes[i] > topology.magnetic_node_volumes[i]
+            })
+            .collect();
+    }
     let mut in_airbox_element: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (element_idx, element) in topology.elements.iter().enumerate() {
         if !topology.magnetic_element_mask[element_idx] {

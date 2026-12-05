@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fullmag_fem.h"
+#include "fullmag_fem_mtj_eigen.h"
 
 #include <array>
 #include <cstdint>
@@ -21,6 +22,17 @@ FULLMAG_FEM_API int fullmag_fem_modal_eigen_solve_v20_with_runtime_identity(
 /* Internal runner handoff for one explicitly owned native GPU stage. */
 FULLMAG_FEM_API int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
+    FullmagFemFrequencyDomainResultV20 *out_result,
+    const uint8_t *runtime_manifest_sha256,
+    const uint8_t *stage_session_sha256);
+
+FULLMAG_FEM_API FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_with_mtj_extension(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension);
+
+FULLMAG_FEM_API int fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension,
     FullmagFemFrequencyDomainResultV20 *out_result,
     const uint8_t *runtime_manifest_sha256,
     const uint8_t *stage_session_sha256);

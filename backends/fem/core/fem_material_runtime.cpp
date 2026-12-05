@@ -3,6 +3,7 @@
 #include "core/fem_material_runtime.hpp"
 
 #include "context.hpp"
+#include "fem_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -106,6 +107,142 @@ FemMaterialRuntimeAdapter::ms_weighted_aos3_average_reduction_for_element_set(
         aos3_nodal_values, std::move(element_ordinals));
 }
 
+std::vector<double> FemMaterialRuntimeAdapter::ms_weighted_nodal_mass() const {
+    return realization_.ms_weighted_nodal_mass();
+}
+
+namespace {
+
+bool build_mixed_realization_from_context(
+    const Context &ctx,
+    std::vector<MixedP1ElementMaterialTopology> &topology,
+    std::vector<std::size_t> &active,
+    std::string &error)
+{
+    if (ctx.mesh.cell_types.size() != static_cast<std::size_t>(ctx.mesh.n_elements) ||
+        ctx.mesh.cell_offsets.size() != static_cast<std::size_t>(ctx.mesh.n_elements) + 1u ||
+        ctx.mesh.cell_offsets.empty() || ctx.mesh.cell_offsets.front() != 0u ||
+        ctx.mesh.cell_offsets.back() != ctx.mesh.cell_nodes.size() ||
+        ctx.mesh.nodes_xyz.size() != static_cast<std::size_t>(ctx.mesh.n_nodes) * 3u ||
+        ctx.mesh.magnetic_element_mask.size() != static_cast<std::size_t>(ctx.mesh.n_elements)) {
+        error = "FEM material runtime requires imported ordered mesh topology and magnetic-element mask";
+        return false;
+    }
+
+    topology.clear();
+    active.clear();
+    topology.reserve(ctx.mesh.n_elements);
+    active.reserve(ctx.mesh.n_elements);
+    for (std::size_t element = 0; element < ctx.mesh.n_elements; ++element) {
+        const std::size_t base = ctx.mesh.cell_offsets[element];
+        const std::size_t arity = ctx.mesh.cell_offsets[element + 1u] - base;
+        const bool is_magnetic = ctx.mesh.magnetic_element_mask[element] != 0u;
+        const std::uint32_t cell_type = ctx.mesh.cell_types[element];
+        MixedElementKind kind = MixedElementKind::inactive_nonmagnetic;
+        if (cell_type == FULLMAG_FEM_CELL_TET4) {
+            if (arity != 4u) {
+                error = "FEM material runtime received tet4 cell with non-4 arity";
+                return false;
+            }
+            kind = MixedElementKind::tet4;
+        } else if (cell_type == FULLMAG_FEM_CELL_PRISM6) {
+            if (arity != 6u) {
+                error = "FEM material runtime received prism6 cell with non-6 arity";
+                return false;
+            }
+            kind = MixedElementKind::prism6;
+        } else if (is_magnetic) {
+            error = "FEM active magnetic elements must be tet4 or prism6";
+            return false;
+        }
+
+        std::array<std::uint64_t, 8> node_ids{};
+        if (arity == 0u || arity > 8u) {
+            error = "FEM material runtime encountered unsupported cell arity";
+            return false;
+        }
+        for (std::size_t a = 0; a < arity; ++a) {
+            node_ids[a] = ctx.mesh.cell_nodes[base + a];
+        }
+        MixedP1ElementMaterialTopology entry{};
+        if (!build_mixed_p1_element_topology(
+                kind,
+                node_ids.data(),
+                arity,
+                ctx.mesh.nodes_xyz.data(),
+                ctx.mesh.n_nodes,
+                entry)) {
+            error = "FEM element topology/quadrature build failed at element " +
+                    std::to_string(element);
+            return false;
+        }
+        topology.push_back(entry);
+        if (is_magnetic) {
+            active.push_back(element);
+        }
+    }
+    if (active.empty()) {
+        error = "FEM material runtime requires at least one magnetic element";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool compute_ms_weighted_nodal_mass(
+    const Context &ctx,
+    std::vector<double> &out_weights,
+    std::string &error)
+{
+    if (ctx.material_fields.runtime.has_value()) {
+        out_weights = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        return true;
+    }
+    if (!ctx.integration_weights.mfem_lumped_mass.empty() &&
+        ctx.integration_weights.mfem_lumped_mass.size() == ctx.mesh.n_nodes &&
+        ctx.material_fields.Ms_element_field.empty()) {
+        out_weights.assign(ctx.mesh.n_nodes, 0.0);
+        for (std::size_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+            if (!ctx.mesh.magnetic_node_mask.empty() &&
+                ctx.mesh.magnetic_node_mask[i] == 0u) {
+                continue;
+            }
+            const double ms = scalar_field_value(
+                ctx.material_fields.Ms_field,
+                i,
+                ctx.material_fields.material.saturation_magnetisation);
+            out_weights[i] = ms * ctx.integration_weights.mfem_lumped_mass[i];
+        }
+        return true;
+    }
+
+    try {
+        std::vector<MixedP1ElementMaterialTopology> topology;
+        std::vector<std::size_t> active;
+        if (!build_mixed_realization_from_context(ctx, topology, active, error)) {
+            return false;
+        }
+        P1TetrahedralMaterialRealization realization(
+            ctx.mesh.n_nodes,
+            std::move(topology),
+            std::move(active),
+            material_values(
+                ctx.material_fields.Ms_field,
+                ctx.material_fields.Ms_element_field,
+                ctx.material_fields.material.saturation_magnetisation),
+            material_values(
+                ctx.material_fields.A_field,
+                ctx.material_fields.A_element_field,
+                ctx.material_fields.material.exchange_stiffness));
+        out_weights = realization.ms_weighted_nodal_mass();
+        return true;
+    } catch (const std::exception &ex) {
+        error = std::string("compute_ms_weighted_nodal_mass failed: ") + ex.what();
+        return false;
+    }
+}
+
 bool initialize_material_runtime(Context &ctx, std::string &error) {
     if (ctx.material_fields.runtime.has_value()) {
         return true;
@@ -125,7 +262,7 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
         !ctx.material_fields.A_element_field.empty();
     if (!has_element_dg0) {
         // Uniform and nodal-P1 coefficients are realized directly as MFEM
-        // GridFunctionCoefficient objects.  The exact tetrahedral adapter is
+        // GridFunctionCoefficient objects.  The exact quadrature adapter is
         // reserved for sharp element-DG0 coefficients.
         return true;
     }
@@ -138,34 +275,44 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
         tetrahedral_csr =
             ctx.mesh.cell_offsets[element + 1u] - ctx.mesh.cell_offsets[element] == 4u;
     }
-    if (!tetrahedral_csr) {
-        std::string fields;
-        if (!ctx.material_fields.Ms_element_field.empty()) {
-            fields = "Ms_element_field";
-        }
-        if (!ctx.material_fields.A_element_field.empty()) {
-            fields += fields.empty() ? "A_element_field" : " and A_element_field";
-        }
-        error = "FEM element-DG0 material coefficients (" + fields +
-                ") are unsupported on non-tetrahedral topology; "
-                "mixed P1 requires uniform or nodal-P1 material fields";
-        return false;
-    }
 
     try {
-        std::vector<P1TetrahedronMaterialTopology> topology;
-        std::vector<std::size_t> active;
-        topology.reserve(ctx.mesh.n_elements);
-        active.reserve(ctx.mesh.n_elements);
-        for (std::size_t element = 0; element < ctx.mesh.n_elements; ++element) {
-            const std::size_t base = ctx.mesh.cell_offsets[element];
-            topology.push_back({{
-                ctx.mesh.cell_nodes[base + 0u], ctx.mesh.cell_nodes[base + 1u],
-                ctx.mesh.cell_nodes[base + 2u], ctx.mesh.cell_nodes[base + 3u]},
-                tetrahedron_volume(ctx.mesh, element)});
-            if (ctx.mesh.magnetic_element_mask[element] != 0u) {
-                active.push_back(element);
+        if (tetrahedral_csr) {
+            std::vector<P1TetrahedronMaterialTopology> topology;
+            std::vector<std::size_t> active;
+            topology.reserve(ctx.mesh.n_elements);
+            active.reserve(ctx.mesh.n_elements);
+            for (std::size_t element = 0; element < ctx.mesh.n_elements; ++element) {
+                const std::size_t base = ctx.mesh.cell_offsets[element];
+                topology.push_back({{
+                    ctx.mesh.cell_nodes[base + 0u], ctx.mesh.cell_nodes[base + 1u],
+                    ctx.mesh.cell_nodes[base + 2u], ctx.mesh.cell_nodes[base + 3u]},
+                    tetrahedron_volume(ctx.mesh, element)});
+                if (ctx.mesh.magnetic_element_mask[element] != 0u) {
+                    active.push_back(element);
+                }
             }
+            FemMaterialRuntimeAdapter adapter(P1TetrahedralMaterialRealization(
+                ctx.mesh.n_nodes,
+                std::move(topology),
+                std::move(active),
+                material_values(
+                    ctx.material_fields.Ms_field,
+                    ctx.material_fields.Ms_element_field,
+                    ctx.material_fields.material.saturation_magnetisation),
+                material_values(
+                    ctx.material_fields.A_field,
+                    ctx.material_fields.A_element_field,
+                    ctx.material_fields.material.exchange_stiffness)));
+            ctx.material_fields.runtime.emplace(std::move(adapter));
+            return true;
+        }
+
+        // Admitted prism6 and mixed tet4/prism6/pyramid5 DG0 realization.
+        std::vector<MixedP1ElementMaterialTopology> topology;
+        std::vector<std::size_t> active;
+        if (!build_mixed_realization_from_context(ctx, topology, active, error)) {
+            return false;
         }
         FemMaterialRuntimeAdapter adapter(P1TetrahedralMaterialRealization(
             ctx.mesh.n_nodes,
