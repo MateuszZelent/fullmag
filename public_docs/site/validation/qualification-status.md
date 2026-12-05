@@ -26,9 +26,19 @@ FullMag enforces a fail-closed qualification policy across all four execution la
   production matrix gate (`FM-RELAX-017`, covering 16 legal cells across
   `FDM/FEM × CPU/GPU × FP64/FP32 × algorithm` plus 4 explicit `not_applicable` TPI cells) remains
   `BLOCKED` pending clean-tree, source-bound, independent-oracle receipts across all 16 cells.
-  Targeted November 2026 A/B parity and performance verifications (PRs `#539`, `#558`, `#561`,
-  `#562`, `#564`, `#567`, `#577`, `#578`) qualify only their explicitly tested workloads and device
-  contracts as summarized below.
+  A **December 2026 clean-tree RTX 4080 SUPER audit** (`2e2c150e8`, single-OpenMP `libgomp.so.1`
+  3/3 PASS) resolved three harness defects in `scripts/run_relaxation_qualification_lane.py` and
+  `scripts/verify_relaxation_production_matrix.py` (39/39 unit tests PASS) and confirmed the
+  remaining canonical-workload blockers: (a) `examples/relaxation_qualification_case.py` passes
+  `8.0e5` to `study.b_ext(...)` in Tesla rather than `1.0053 T` ($\mu_0 \cdot 8\times 10^5\,\mathrm{A/m}$),
+  blocking `macrospin` convergence; (b) even at physical `1.0053 T`, the zero-field square
+  `40 × 40 × 10 nm` `exchange_demag` plate exhibits a near-flat $D_{4h}$ valley requiring
+  `7,790` steps (`nonlinear_cg`) to `> 8,000` steps (`llg_overdamped` / `projected_gradient_bb`)
+  at `tolA = 1e-2 A/m` vs `max_steps = 512`; and (c) `fdm_gpu_production` `FP32`
+  `projected_gradient_bb` hits its single-precision line-search floor (`1.90e2 A/m`).
+  Targeted November–December 2026 A/B parity, GPU rig, and performance verifications (PRs `#539`,
+  `#558`, `#561`, `#562`, `#564`, `#567`, `#577`, `#578`, `#660`) qualify only their explicitly
+  tested workloads and device contracts as summarized below.
 - **No silent fallback:** Unsupported heterogeneous CUDA payloads, unsupported adaptive/tableau
   combinations, over-budget forced `cuDSS` requests, and unavailable explicit GPU requests fail
   closed at capability or preflight checks rather than substituting CPU execution, Heun, another
@@ -57,12 +67,12 @@ verifications (RTX 4080 SUPER SM 8.9 and RTX 5050, `FP64` unless stated). See
 | Capability / workload | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Qualification boundary & Nov 2026 evidence |
 |---|---|---|---|---|---|
 | `llg_overdamped` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | Universal 16-cell `FM-RELAX-017` gate `BLOCKED` pending clean-tree receipts; see {doc}`../numerical-methods/relaxation/index` |
-| `projected_gradient_bb` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | **Nov 2026 A/B PASS:** PR #561 single-layer `native_cuda_pgbb` strict receipt (`0` hot-loop transfers, `5.84×–9.65×`); PR #578 GPU `bb_exchange_mass` default (`6.18×–10.52×` fewer steps, `2.82×–6.11×`, parity $\le 9\times 10^{-12}$); PR #577 `pure_prism_p2` film relaxation (`-0.43%` vs FDM). Universal `FM-RELAX-017` matrix still open |
+| `projected_gradient_bb` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | **Nov–Dec 2026 A/B & clean-tree PASS:** PR #561 single-layer `native_cuda_pgbb` strict receipt (`0` hot-loop transfers, `5.84×–9.65×`); PR #578 GPU `bb_exchange_mass` default (`6.18×–10.52×` fewer steps, `2.82×–6.11×`, parity $\le 9\times 10^{-12}$); PR #577 `pure_prism_p2` film relaxation (`-0.43%` vs FDM); **Dec 2026 clean-tree (`2e2c150e8`) NIST µMAG SP4 FEM coarse baseline (`mumax3_sp4_v1`, `138 301` Tet4, `193 298` Poisson rows)** passed `check_fem_sp4_relaxation.py` on CPU (`79` steps, `E = 6.2307e-19 J`) and GPU (`89` steps, `8.1 s`, `cuDSS` `321 ms`, `E = 6.2307e-19 J`). Universal `FM-RELAX-017` matrix remains `BLOCKED` |
 | `nonlinear_cg` relaxation | `reference_executable` | `development_executable` | `development_executable` | `development_executable` | Same `FM-RELAX-017` clean-tree release gate; FEM demag requires `rtol <= 1e-12` |
 | `tangent_plane_implicit` relaxation | `unsupported` | `unsupported` | `development_executable` (`extended` only) | `unsupported` | Fail-closed in `strict` mode and on GPU/FDM |
 | Single-grid LLG precision policies (`full_double` & `single_storage_fp64_reduction`) | `implemented` | `physics_validated` (exact workloads) | `implemented` | `implemented` | Source-bound CUDA single-grid receipt (Heun/RK4/RK23/DP45/ABM3 + Newell thin-film/periodic oracles) + **PR #561** D2Z/Z2D & R2C/C2R cuFFT A/B (`34` cases, FP64 rel. $\Delta E \le 2.63\times 10^{-14}$). FP32 PBC, boundary-correction, thermal, heterogeneous, and multilayer fail closed |
 | Fixed-step `abm3` (`time_integrator.abm3.fixed.v1`) | `reference_executable` | `unsupported` | `source_visible` | `unsupported` | Single-grid CPU FP64 with exact checkpoint/resume; adaptive ABM3 and GPU fail closed |
-| FEM GPU core demag (`Poisson` / `FEM-BEM` / `PBC`) & explicit RK FSAL/predictor | `unsupported` | `unsupported` | `production_executable` (reference oracles) | `production_executable` (Nov 2026 A/B PASS) | **PR #550 / #564:** `gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`), `19.1×–218.4×` open Poisson, `26.8×–35.5×` PBC 1D/2D, `34.6×` GPU FEM/BEM (`4.88e-14` vs CPU), fail-closed VRAM cap. **PR #578 Track 2:** short-range GPU kernels `1.80×` E2E RK4 (`< 2e-15` parity) |
+| FEM GPU core demag (`Poisson` / `FEM-BEM` / `PBC`) & explicit RK FSAL/predictor | `unsupported` | `unsupported` | `production_executable` (reference oracles) | `production_executable` (Nov–Dec 2026 A/B PASS) | **PR #550 / #564:** `gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`), `19.1×–218.4×` open Poisson, `26.8×–35.5×` PBC 1D/2D, `34.6×` GPU FEM/BEM (`4.88e-14` vs CPU), fail-closed VRAM cap. **PR #578 Track 2:** short-range GPU kernels `1.80×` E2E RK4 (`< 2e-15` parity). **PR #660 (Issue #584) + Dec 2026 clean-tree (`67bbb7cba`):** CUDA-Graph batched HYPRE PCG/AMG (`4.75×` speedup, `17.7×` / `-94.3%` PCIe RX reduction via NVML probe), deterministic 1-thread Gmsh, and `cuDSS 0.8` deterministic mode **100% bitwise identical** across 110 steps at `hmax = 4 nm` (`verify_cudss_determinism.py`: `passed = true`, `bitwise_identical = true`, `max_abs_diff = 0.0`, identical SHA-256 `scalars.csv` & `samples.csv`) |
 | FEM `pure_prism_p2` & unified CSR GPU DMI | `unsupported` | `unsupported` | `implemented` (CPU MFEM ref) | `implemented` (Nov 2026 A/B PASS) | **PR #577:** `pure_prism_p2` `L=2` Aharoni `-0.60%`, CPU/GPU RK4 $\le 10^{-10}$ & PGBB $\le 10^{-9}$; CSR DMI across 15 configs ($h_{\mathrm{rel}} \le 1.12\times 10^{-15}$, `780×–4,812×` vs CPU) |
 | FDM periodic demag (`fdm_periodic_demag_boundary_semantics`) | `reference_executable` | `production_executable` | `unsupported` | `unsupported` | Truncated-images realization on CPU/CUDA; periodic local exchange/DMI with `demag="open"` fails closed |
 | FDM multilayer fixed-step explicit RK | `reference_executable` | `implemented` | `unsupported` | `unsupported` | Bounded D-07 CUDA FP64 Heun slice has source/contract coverage; managed source-bound CUDA parity receipt pending |
@@ -132,12 +142,18 @@ explicit `CentralDifference` or SPD `HypreBoomerAMG` fail closed at planning or 
 ## Frozen-spins qualification
 
 `frozen_spins` constraints are implemented via the typed `FrozenSpins` contract in API and planner
-inputs and governed by the `frozen_spins.v1` qualification scope (`scope_revision: 1`,
+inputs and governed by the `frozen_spins.v1` qualification scope (`scope_revision: 2`,
 `product_version: frozen_spins.v1`). Across FDM CPU (single-grid and multilayer), FDM CUDA
 (FP64/FP32 single-grid), FEM CPU, FEM GPU, API v2, and Control Room WebGL preview/solver parity,
-implementation status is `RUNTIME_CONFIRMED` with passing isolated receipts, while release
-`qualification_status` remains `UNQUALIFIED` until a unified clean-tree release receipt closes the
-full matrix (CUDA multilayer v2 remains explicitly fail-closed).
+implementation status is `RUNTIME_CONFIRMED` with passing isolated receipts — re-verified clean-tree
+on **2026-12-05 (`2e2c150e8` / `67bbb7cba`, RTX 4080 SUPER)** across scope/authoring, `fdm-cpu`
+scientific (14/14 PASS), `fdm-multilayer` + ABM3 (30/30 PASS), `cross-discretization` runtime
+(6/6 plans PASS), `fdm-cuda` single-grid (`max_abs_component_diff = 1.110e-16`,
+`max_normalized_error = 2.220e-11`, capability/boundary/hot-rebuild PASS), and `fem-gpu`
+capability + hot-rebuild PASS — while release `qualification_status` truthfully remains
+`UNQUALIFIED` until a unified clean-tree P15/P16 release receipt closes the full matrix including
+live browser WebGL and million-site performance receipts (CUDA multilayer v2 remains explicitly
+fail-closed).
 
 Feature coverage is verified through dedicated commands (`just verify-frozen-spins-qualification`
 and lane companions) rather than by inference from relaxation or dynamics tables, covering:
@@ -238,8 +254,8 @@ qualification matrices:
 
 ## Not yet qualified
 
-- Universal 16-cell four-lane relaxation production matrix (`FM-RELAX-017` clean-tree release receipts).
-- Time-domain NIST µMAG SP4 reversal (`not_evaluated` / `unvalidated`) and FEM SP5 convergence sweep.
+- Universal 16-cell four-lane relaxation production matrix (`FM-RELAX-017` clean-tree release receipts; audited 2026-12-05 on `2e2c150e8`, remains `BLOCKED` on canonical workload `8.0e5` Tesla unit defect, zero-field square $D_{4h}$ `exchange_demag` convergence `> 512` steps, and FP32 PGBB floor).
+- Time-domain NIST µMAG SP4 reversal (`not_evaluated` / `unvalidated`; coarse baseline `projected_gradient_bb` FEM relaxation smoke passed clean-tree on CPU & GPU on 2026-12-05) and FEM SP5 convergence sweep.
 - COMSOL nonzero-$k$ spin-wave dispersion runtime execution and multi-$k$ GPU Floquet workflow qualification.
 - Full-matrix `box500` managed FEM GPU strict-residency rerun and automated cross-backend FDM $\leftrightarrow$ FEM differential suite.
 - Unified clean-tree release receipt for `frozen_spins.v1`.
