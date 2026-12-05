@@ -20,7 +20,8 @@ public:
         const OpenAirboxAugmentedPencil &pencil, int block_columns, cudaStream_t stream,
         const char **failure,
         std::optional<std::size_t> device_budget_cap_bytes = std::nullopt,
-        bool prepare_for_solve = true);
+        bool prepare_for_solve = true,
+        bool force_general = false);
     ~CudssModalShift();
 
     CudssModalShift(const CudssModalShift &) = delete;
@@ -34,7 +35,11 @@ public:
         const OpenAirboxAugmentedPencil &pencil, int block_columns,
         const char **failure,
         std::optional<std::size_t> device_budget_cap_bytes = std::nullopt,
-        bool prepare_for_solve = true);
+        bool prepare_for_solve = true,
+        bool force_general = false);
+
+    std::uint32_t cudss_matrix_type_code() const noexcept;
+    std::uint32_t cudss_matrix_view_code() const noexcept;
 
     double2 *rhs() noexcept;
     const double2 *solution() const noexcept;

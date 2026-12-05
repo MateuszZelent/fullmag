@@ -797,6 +797,7 @@ class SharedDomainBuildReport:
     realized_regions_count: int = 0
     mixed_layer_topology_certificate: dict[str, object] | None = None
     mixed_layer_topology_certificate_v2: dict[str, object] | None = None
+    mixed_layer_topology_certificate_v3: dict[str, object] | None = None
     pure_prism_topology_certificate: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -866,6 +867,11 @@ class SharedDomainBuildReport:
             "mixed_layer_topology_certificate_v2": (
                 dict(self.mixed_layer_topology_certificate_v2)
                 if self.mixed_layer_topology_certificate_v2 is not None
+                else None
+            ),
+            "mixed_layer_topology_certificate_v3": (
+                dict(self.mixed_layer_topology_certificate_v3)
+                if self.mixed_layer_topology_certificate_v3 is not None
                 else None
             ),
             "pure_prism_topology_certificate": (

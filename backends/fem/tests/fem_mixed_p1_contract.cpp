@@ -820,12 +820,12 @@ void mixed_nodal_ms_and_a_follow_validated_mfem_realization()
     fullmag::fem::context_destroy_mfem(ctx);
 }
 
-void mixed_element_dg0_material_rejects_without_tetrahedral_realization()
+void mixed_element_dg0_material_uses_mixed_realization()
 {
     for (bool use_ms : {false, true}) {
         fullmag::fem::Context ctx{};
         ctx.mesh = conforming_prism_pyramid_tet();
-        ctx.mesh.magnetic_element_mask = {1,0,0};
+        ctx.mesh.magnetic_element_mask = {1, 0, 0};
         initialize_uniform_material(ctx);
         if (use_ms) {
             ctx.material_fields.Ms_element_field = {8.0e5, 0.0, 0.0};
@@ -833,15 +833,16 @@ void mixed_element_dg0_material_rejects_without_tetrahedral_realization()
             ctx.material_fields.A_element_field = {13.0e-12, 0.0, 0.0};
         }
         std::string error;
-        check(!fullmag::fem::initialize_material_runtime(ctx, error),
-              "mixed element-DG0 material must fail before tetrahedral realization");
-        check(error.find("element-DG0") != std::string::npos &&
-                  error.find("non-tetrahedral") != std::string::npos &&
-                  error.find(use_ms ? "Ms_element_field" : "A_element_field") !=
-                      std::string::npos,
-              "mixed DG0 rejection must name coefficient location and topology restriction");
-        check(!ctx.material_fields.runtime.has_value(),
-              "rejected mixed DG0 material must not publish a truncated tetra runtime");
+        check(fullmag::fem::initialize_material_runtime(ctx, error), error.c_str());
+        check(ctx.material_fields.runtime.has_value(),
+              "mixed element-DG0 material must publish a mixed runtime realization");
+        check(ctx.material_fields.runtime->realization().has_mixed_topology(),
+              "mixed element-DG0 realization must record mixed topology");
+        if (use_ms) {
+            const auto weights = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+            check(weights.size() == ctx.mesh.n_nodes,
+                  "mixed element-DG0 Ms weighted nodal mass must match node count");
+        }
     }
 }
 
@@ -2181,6 +2182,11 @@ int main()
         mixed_p1_gpu_direct_minimizers_use_device_armijo_without_tet_geometry();
         return 0;
     }
+    const char *dg0_only = std::getenv("FULLMAG_MIXED_P1_DG0_ONLY");
+    if (dg0_only != nullptr && std::string(dg0_only) == "1") {
+        mixed_element_dg0_material_uses_mixed_realization();
+        return 0;
+    }
 
     single_element_families_preserve_geometry_dofs_vertices_and_attributes();
     zero_marker_uses_an_unoccupied_positive_air_attribute();
@@ -2207,7 +2213,7 @@ int main()
     distorted_prism_mass_weights_match_independent_mfem_oracle();
     mixed_core_measure_over_arity_is_not_published_as_runtime_node_volume();
     mixed_nodal_ms_and_a_follow_validated_mfem_realization();
-    mixed_element_dg0_material_rejects_without_tetrahedral_realization();
+    mixed_element_dg0_material_uses_mixed_realization();
     return 0;
 }
 

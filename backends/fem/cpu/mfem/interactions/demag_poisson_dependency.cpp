@@ -12,6 +12,7 @@
 #include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
+#include "cpu/mfem/interactions/demag_poisson_tie.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -166,6 +167,7 @@ std::uint64_t hash_material_membership(const Context &ctx)
     hash_scalar(state, ctx.material_fields.material.saturation_magnetisation);
     hash_vector(state, ctx.material_fields.Ms_field);
     hash_vector(state, ctx.material_fields.Ms_element_field);
+    hash_scalar(state, ctx.exchange.mfem.use_consistent_mass);
     if (ctx.material_fields.runtime && ctx.material_fields.runtime->has_elementwise_ms()) {
         for (size_t element = 0; element < ctx.mesh.n_elements; ++element) {
             hash_scalar(state, ctx.material_fields.runtime->realization().ms_a_per_m(element));
@@ -209,6 +211,16 @@ std::uint64_t hash_periodic_data(const Context &ctx)
         ctx.mesh.periodic_boundary_marker_set.end());
     std::sort(boundary_markers.begin(), boundary_markers.end());
     hash_vector(state, boundary_markers);
+    return state;
+}
+
+std::uint64_t hash_tie_data(const Context &ctx)
+{
+    std::uint64_t state = kFnvOffsetBasis;
+    hash_scalar(state, ctx.mesh.scalar_potential_tie_reduced_node_count);
+    hash_vector(state, ctx.mesh.scalar_potential_tie_pairs);
+    hash_vector(state, ctx.mesh.scalar_potential_tie_reduced_node);
+    hash_vector(state, ctx.mesh.scalar_potential_tie_representative_nodes);
     return state;
 }
 
@@ -261,6 +273,7 @@ PoissonOperatorDependencyKey make_poisson_operator_dependency_key_impl(
     key.material_membership_revision = hash_material_membership(ctx);
     key.boundary_revision = hash_boundary_data(ctx, mesh);
     key.periodic_revision = hash_periodic_data(ctx);
+    key.tie_revision = hash_tie_data(ctx);
     key.realization_revision = hash_realization_data(ctx);
     key.solver_policy_revision = hash_solver_policy(ctx);
     key.device_mode = use_device ? 1u : 0u;
@@ -321,6 +334,7 @@ bool demag_poisson_operator_dependencies_current(
     ctx.demag.cached_visual_xyz.clear();
     destroy_demag_poisson_hypre_workspace(ctx);
     destroy_demag_periodic_poisson_reduction(ctx);
+    destroy_demag_tie_poisson_reduction(ctx);
     error =
         "Poisson demag operator dependencies changed; setup must be rebuilt "
         "before apply";

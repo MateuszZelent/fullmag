@@ -16,7 +16,10 @@
 #include "cpu/mfem/interactions/demag_poisson_field.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
 #include "cpu/mfem/interactions/exchange.hpp"
+#include "cpu/mfem/interactions/exchange_bias.hpp"
 #include "cpu/mfem/interactions/exchange_runtime.hpp"
+#include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
+#include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -25,6 +28,7 @@
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/thermal_brown.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/phase_timings.hpp"
@@ -46,7 +50,11 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.oersted.has_explicit_field
         || ctx.oersted.has_stage_callback
         || ctx.stage_transport.has_stage_callback
+        || ctx.tunnel_transport.enabled
         || ctx.magnetoelastic.enabled
+        || ctx.interlayer_exchange.enabled
+        || ctx.exchange_bias.enabled
+        || ctx.interfacial_anisotropy.enabled
         || (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active)
 #if FULLMAG_HAS_CUDA_RUNTIME
         || gpu_mechanics_is_active(ctx)
@@ -218,6 +226,7 @@ bool compute_effective_fields_for_magnetization(
             return false;
         }
         add_materialized_oersted_field(ctx, h_eff_xyz);
+        add_tunnel_transport_oersted_field(ctx, h_eff_xyz);
 
         if (ctx.thermal_brown.temperature > 0.0) {
             refresh_thermal_brown_field(ctx);
@@ -233,6 +242,45 @@ bool compute_effective_fields_for_magnetization(
             add_magnetoelastic_field(ctx, h_eff_xyz);
         } else {
             ctx.magnetoelastic.energy_joules = 0.0;
+        }
+        const auto add_mtj_field = [&](const std::vector<double> &term_h) {
+            const size_t limit = std::min(h_eff_xyz.size(), term_h.size());
+            for (size_t i = 0; i < limit; ++i) {
+                h_eff_xyz[i] += term_h[i];
+            }
+        };
+        if (ctx.interlayer_exchange.enabled) {
+            double iec_energy = 0.0;
+            if (!compute_interlayer_exchange_field(
+                    ctx, m_xyz, ctx.interlayer_exchange.h_xyz, iec_energy, error)) {
+                return false;
+            }
+            add_mtj_field(ctx.interlayer_exchange.h_xyz);
+        } else {
+            ctx.interlayer_exchange.energy_joules = 0.0;
+            ctx.interlayer_exchange.max_field_apm = 0.0;
+        }
+        if (ctx.exchange_bias.enabled) {
+            double eb_energy = 0.0;
+            if (!compute_exchange_bias_field(
+                    ctx, m_xyz, ctx.exchange_bias.h_xyz, eb_energy, error)) {
+                return false;
+            }
+            add_mtj_field(ctx.exchange_bias.h_xyz);
+        } else {
+            ctx.exchange_bias.energy_joules = 0.0;
+            ctx.exchange_bias.max_field_apm = 0.0;
+        }
+        if (ctx.interfacial_anisotropy.enabled) {
+            double ipma_energy = 0.0;
+            if (!compute_interfacial_anisotropy_field(
+                    ctx, m_xyz, ctx.interfacial_anisotropy.h_xyz, ipma_energy, error)) {
+                return false;
+            }
+            add_mtj_field(ctx.interfacial_anisotropy.h_xyz);
+        } else {
+            ctx.interfacial_anisotropy.energy_joules = 0.0;
+            ctx.interfacial_anisotropy.max_field_apm = 0.0;
         }
         if (!project_static_periodic_aos_checked(ctx, h_eff_xyz, error)) {
             error = "effective-field periodic projection failed: " + error;

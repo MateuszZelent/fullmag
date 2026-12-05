@@ -424,6 +424,9 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         ),
         "acoustic_drives": copy.deepcopy(list(mechanics.get("acoustic_drives") or [])),
         "mechanical_bcs": copy.deepcopy(list(mechanics.get("mechanical_bcs") or [])),
+        "mechanical_interfaces": copy.deepcopy(
+            list(mechanics.get("mechanical_interfaces") or [])
+        ),
     }
     for key in ("execution_profile", "execution_layers", "compute_resources"):
         if key in intent and intent[key] is not None:
@@ -2511,6 +2514,21 @@ def _relax_stage_kwargs_direct(
     relax_mech_solver = _text(stage.get("mechanical_solver"))
     if relax_mech_solver and relax_mech_solver != "auto":
         kwargs["mechanical_solver"] = relax_mech_solver
+    relax_kin = _text(stage.get("kinematics"))
+    if relax_kin:
+        kwargs["kinematics"] = relax_kin
+    relax_nmax = _positive_int(stage.get("newton_max_iterations"))
+    if relax_nmax is not None:
+        kwargs["newton_max_iterations"] = relax_nmax
+    relax_nrtol = _finite_number(stage.get("newton_rtol"))
+    if relax_nrtol is not None:
+        kwargs["newton_rtol"] = relax_nrtol
+    relax_natol = _finite_number(stage.get("newton_atol"))
+    if relax_natol is not None:
+        kwargs["newton_atol"] = relax_natol
+    relax_lsteps = _positive_int(stage.get("load_steps"))
+    if relax_lsteps is not None:
+        kwargs["load_steps"] = relax_lsteps
     return kwargs
 
 
@@ -2891,7 +2909,9 @@ def _apply_stage(
                 "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
                 "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
                 "gamma", "g", "autosave", "table_autosave", "mechanics",
-                "elastic_rtol", "mechanical_solver", "constraints",
+                "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+                "constraints",
             },
         )
         kwargs = _relax_stage_kwargs_direct(stage, solver=solver)
@@ -2937,6 +2957,7 @@ def _apply_stage(
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
+                "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
                 "constraints",
             },
         )
@@ -3072,6 +3093,21 @@ def _apply_stage(
         run_mech_dt = _finite_number(stage.get("mechanical_dt"))
         if run_mech_dt is not None:
             run_kwargs["mechanical_dt"] = run_mech_dt
+        run_kin = _text(stage.get("kinematics"))
+        if run_kin:
+            run_kwargs["kinematics"] = run_kin
+        run_nmax = _positive_int(stage.get("newton_max_iterations"))
+        if run_nmax is not None:
+            run_kwargs["newton_max_iterations"] = run_nmax
+        run_nrtol = _finite_number(stage.get("newton_rtol"))
+        if run_nrtol is not None:
+            run_kwargs["newton_rtol"] = run_nrtol
+        run_natol = _finite_number(stage.get("newton_atol"))
+        if run_natol is not None:
+            run_kwargs["newton_atol"] = run_natol
+        run_lsteps = _positive_int(stage.get("load_steps"))
+        if run_lsteps is not None:
+            run_kwargs["load_steps"] = run_lsteps
         if stage_constraints:
             run_kwargs["constraints"] = list(stage_constraints)
         run_handle = study.stages.add_run(**run_kwargs)
@@ -3089,7 +3125,9 @@ def _apply_stage(
                 "max_steps", "max_relaxation_time_s", "integrator", "fixed_timestep",
                 "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err",
                 "demag_interval_s", "gamma", "g", "autosave", "table_autosave",
-                "mechanics", "elastic_rtol", "mechanical_solver", "constraints",
+                "mechanics", "elastic_rtol", "mechanical_solver", "kinematics",
+                "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+                "constraints",
             },
         )
         kwargs = _relax_stage_kwargs_direct(stage, solver=solver)
@@ -3617,6 +3655,7 @@ def materialize_loaded_problem(
         Elasticity,
         MagnetoelasticCoupling,
         MechanicalBoundaryCondition,
+        SchoenbergInterface,
         acoustic_drive_from_ir,
     )
     from fullmag.model.output_storage import OutputStorage
@@ -4235,6 +4274,9 @@ def materialize_loaded_problem(
         for bc in builder.get("mechanical_bcs") or []:
             if isinstance(bc, Mapping):
                 study.add_mechanical_bc(MechanicalBoundaryCondition.from_ir(bc))
+        for iface in builder.get("mechanical_interfaces") or []:
+            if isinstance(iface, Mapping):
+                study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
 
         # 7. Current modules, antenna port modes, spin transports, field drives, Oersted, spin torques, couplings, monitors
         for mod in builder.get("current_modules") or []:

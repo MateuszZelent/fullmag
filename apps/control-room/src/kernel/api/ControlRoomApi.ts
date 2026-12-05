@@ -1195,9 +1195,11 @@ function workspaceQueryParams(query: WorkspaceItemsQuery): Record<string, unknow
   return wire;
 }
 
+const FULLMAG_SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
+
 function sessionScopeHeaders(options: RequestOptions): Record<string, string> {
   return options.sessionScopeKey
-    ? { "x-fullmag-session-scope": options.sessionScopeKey }
+    ? { [FULLMAG_SESSION_SCOPE_HEADER]: options.sessionScopeKey }
     : {};
 }
 
@@ -1525,6 +1527,11 @@ export class ControlRoomApi {
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
   private readonly getDiagnosticSessionScope: () => string | null;
+  private readonly retiredSessionScopeKeys = new Set<string>();
+  private readonly retiredReplacedSessions: Array<{
+    readonly sessionId: string;
+    readonly requestScopeEpoch: number | null;
+  }> = [];
   private readonly maxGetRetries: number;
   private readonly retryDelayMs: number;
   private readonly requestIdFactory: () => string;
@@ -1562,12 +1569,50 @@ export class ControlRoomApi {
     },
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
-    create: (input: CreateSessionRequest, options?: RequestOptions) =>
-      this.postJson<CreateSessionResponse, CreateSessionRequest>(
+    create: async (input: CreateSessionRequest, options?: RequestOptions) => {
+      const explicitReplaceSessionId =
+        input.replace_current && typeof input.replace_session_id === "string"
+          ? input.replace_session_id.trim() || null
+          : null;
+      const explicitReplaceEpoch =
+        input.replace_current && typeof input.replace_session_epoch === "number"
+          ? input.replace_session_epoch
+          : null;
+      const diagnosticScopeBeforeCreate = input.replace_current
+        ? this.getDiagnosticSessionScope()
+        : null;
+      const previousSessionScopeKey =
+        input.replace_current && !explicitReplaceSessionId
+          ? diagnosticScopeBeforeCreate
+          : null;
+      const response = await this.postJson<CreateSessionResponse, CreateSessionRequest>(
         SESSIONS_PATH,
         input,
         options,
-      ),
+      );
+      if (explicitReplaceSessionId) {
+        if (explicitReplaceEpoch !== null) {
+          this.retiredReplacedSessions.push({
+            sessionId: explicitReplaceSessionId,
+            requestScopeEpoch: explicitReplaceEpoch,
+          });
+        } else if (response.session_id !== explicitReplaceSessionId) {
+          this.retiredReplacedSessions.push({
+            sessionId: explicitReplaceSessionId,
+            requestScopeEpoch: null,
+          });
+        } else if (
+          diagnosticScopeBeforeCreate &&
+          new URLSearchParams(diagnosticScopeBeforeCreate).get("session") ===
+            explicitReplaceSessionId
+        ) {
+          this.retiredSessionScopeKeys.add(diagnosticScopeBeforeCreate);
+        }
+      } else if (previousSessionScopeKey) {
+        this.retiredSessionScopeKeys.add(previousSessionScopeKey);
+      }
+      return response;
+    },
     delete: (sessionId: string, options?: RequestOptions) =>
       this.deleteJson<void>(SESSION_BY_ID_PATH, options, {
         path: { session_id: sessionId },
@@ -4775,6 +4820,38 @@ export class ControlRoomApi {
     return this.activeSessionGeneration;
   }
 
+  private isSessionScopeKeyRetired(requestedScopeKey: string): boolean {
+    if (this.retiredSessionScopeKeys.has(requestedScopeKey)) {
+      return true;
+    }
+    if (this.retiredReplacedSessions.length === 0) {
+      return false;
+    }
+    const params = new URLSearchParams(requestedScopeKey);
+    const sessionId = params.get("session")?.trim() ?? "";
+    if (!sessionId) {
+      return false;
+    }
+    const rawRequestScopeEpoch = params.get("request_scope_epoch")?.trim() ?? "";
+    let parsedEpoch: number | null = null;
+    if (rawRequestScopeEpoch) {
+      const colonIndex = rawRequestScopeEpoch.lastIndexOf(":");
+      const numericPart =
+        colonIndex >= 0
+          ? rawRequestScopeEpoch.slice(colonIndex + 1)
+          : rawRequestScopeEpoch;
+      if (/^\d+$/.test(numericPart)) {
+        parsedEpoch = Number(numericPart);
+      }
+    }
+    return this.retiredReplacedSessions.some(
+      (entry) =>
+        entry.sessionId === sessionId &&
+        (entry.requestScopeEpoch === null ||
+          entry.requestScopeEpoch === parsedEpoch),
+    );
+  }
+
   setActiveSessionId(sessionId: string | null): void {
     const normalized = sanitizeSessionIdOption(sessionId);
     if (this.activeSessionId === normalized) {
@@ -5885,16 +5962,26 @@ export class ControlRoomApi {
       headers.set("Authorization", `Bearer ${this.authToken}`);
     }
     const requestId = this.requestIdFactory();
-    const sessionScopeKey = headers.get("x-fullmag-session-scope") ?? this.getDiagnosticSessionScope();
+    const sessionScopeKey =
+      headers.get(FULLMAG_SESSION_SCOPE_HEADER) ?? this.getDiagnosticSessionScope();
     headers.set("x-request-id", requestId);
 
     const started = Date.now();
     const path = pathFromUrl(url);
     const maxAttempts = method === "GET" ? this.maxGetRetries + 1 : 1;
     let lastError: unknown = null;
+    let localAbortDetail: string | null = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
+        const requestedSessionScopeKey = headers.get(FULLMAG_SESSION_SCOPE_HEADER);
+        if (
+          requestedSessionScopeKey &&
+          this.isSessionScopeKeyRetired(requestedSessionScopeKey)
+        ) {
+          localAbortDetail = "session scope retired after current-session replacement";
+          throw new DOMException(localAbortDetail, "AbortError");
+        }
         if (this.apiInstanceMismatch) {
           throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, null, "API_INSTANCE_MISMATCH");
         }
@@ -6011,7 +6098,7 @@ export class ControlRoomApi {
       byteLength: null,
       channel: "http",
       contentType: null,
-      detail: null,
+      detail: localAbortDetail,
       direction: "rx",
       durationMs: Date.now() - started,
       etag: null,

@@ -308,9 +308,29 @@ impl DslSchema {
         if self.commands.is_empty() {
             return None;
         }
+        let is_chained = callee.trim().starts_with('.');
         let trimmed = callee.trim().trim_start_matches('.');
         if trimmed.is_empty() {
             return None;
+        }
+
+        // 0. Chained method calls (e.g. `.tableautosave(...)`, `.translate(...)`, `.autosave(...)`)
+        //    resolve against chained builder/geometry/texture/material owners BEFORE global `fm.*`.
+        if is_chained && !trimmed.contains('.') {
+            for owner in [
+                "RelaxStageBuilder",
+                "RunStageBuilder",
+                "Geometry",
+                "PresetTexture",
+                "PublishedMaterialVersion",
+                "GeometryMeshHandle",
+                "MagnetHandle",
+            ] {
+                let key = format!("{owner}.{trimmed}");
+                if let Some(spec) = self.commands.get(&key) {
+                    return Some(spec);
+                }
+            }
         }
 
         // 1. Exact key match (zero allocation).
@@ -389,8 +409,58 @@ impl DslSchema {
         }
 
         // 4. Dotted suffix match for arbitrary handle variables (e.g. `waveguide.mesh.size_field`
-        //    -> `GeometryMeshHandle.size_field` or `MagnetHandle.mesh`).
+        //    -> `GeometryMeshHandle.size_field`, `film.mesh(...)` -> `GeometryMeshHandle.configure`,
+        //    `study.airbox.visualization(...)` -> `study.airbox.visualization`).
         if let Some((before_leaf, leaf)) = trimmed.rsplit_once('.') {
+            // Sub-handle namespace routing (exact owner prefix match before generic fallbacks).
+            if (before_leaf.ends_with(".airbox") || before_leaf == "airbox")
+                && leaf == "visualization"
+            {
+                if let Some(spec) = self.commands.get("study.airbox.visualization") {
+                    return Some(spec);
+                }
+            }
+            for (sub_suffix, canonical_prefix) in [
+                ("monitors", "study.monitors."),
+                ("field_drives", "study.field_drives."),
+                ("terms", "study.terms."),
+                ("couplings", "study.couplings."),
+                ("acoustic_drives", "study.acoustic_drives."),
+                ("stages", "study.stages."),
+                ("universe", "study.universe."),
+                ("airbox", "study.airbox."),
+                ("add_simpleantenna", "study.add_simpleantenna."),
+                ("mechanical_bc", "MechanicalBoundaryHandle."),
+                ("alpha", "AlphaControl."),
+                ("m", "MagnetizationHandle."),
+            ] {
+                if before_leaf == sub_suffix
+                    || before_leaf
+                        .strip_suffix(sub_suffix)
+                        .is_some_and(|p| p.ends_with('.'))
+                {
+                    buf.clear();
+                    buf.push_str(canonical_prefix);
+                    buf.push_str(leaf);
+                    if let Some(spec) = self.commands.get(&buf) {
+                        return Some(spec);
+                    }
+                }
+            }
+
+            // `film.mesh(...)` / `body.mesh(...)` -> `GeometryMeshHandle.configure` (54 params)
+            // instead of falling through to `ObjectRegion.mesh` (4 params).
+            if leaf == "mesh" {
+                let is_region_like = before_leaf.contains(".regions")
+                    || before_leaf.starts_with("reg")
+                    || before_leaf.ends_with("_region");
+                if !is_region_like {
+                    if let Some(spec) = self.commands.get("GeometryMeshHandle.configure") {
+                        return Some(spec);
+                    }
+                }
+            }
+
             // Try matching `*.mesh.<method>` first when present.
             if before_leaf.ends_with(".mesh") || before_leaf == "mesh" {
                 buf.clear();
@@ -412,18 +482,23 @@ impl DslSchema {
                 }
             }
 
-            // Check known handle owners in priority order (reusing one buffer).
-            for owner in [
+            // Check known handle/study prefixes in priority order (reusing one buffer).
+            for prefix in [
                 "MagnetHandle",
+                "SolidHandle",
                 "GeometryMeshHandle",
-                "StudyStagesBuilder",
                 "RelaxStageBuilder",
                 "RunStageBuilder",
-                "StudyUniverseHandle",
-                "StudyBuilder",
+                "Geometry",
+                "PresetTexture",
+                "PublishedMaterialVersion",
+                "study",
+                "study.stages",
+                "study.universe",
+                "ObjectRegion",
             ] {
                 buf.clear();
-                buf.push_str(owner);
+                buf.push_str(prefix);
                 buf.push('.');
                 buf.push_str(leaf);
                 if let Some(spec) = self.commands.get(&buf) {
@@ -431,7 +506,8 @@ impl DslSchema {
                 }
             }
 
-            // Fallback: unique command with matching `spec.name == leaf`.
+            // Fallback: unique command with matching `spec.name == leaf` (skipping `fm.*` top-level
+            // constructors when called on an unrelated receiver unless uniquely owned).
             let mut matched: Option<&CommandSpec> = None;
             let mut count = 0usize;
             for spec in self.commands.values() {
@@ -448,6 +524,8 @@ impl DslSchema {
             }
         } else {
             // Bare call name (e.g. `Box(...)` imported via `from fullmag import Box`).
+            // Only match `fm.<trimmed>` or explicit top-level aliases — never arbitrary handle
+            // methods like `build()` -> `GeometryMeshHandle.build`.
             buf.clear();
             buf.push_str("fm.");
             buf.push_str(trimmed);
@@ -455,7 +533,7 @@ impl DslSchema {
                 return Some(spec);
             }
             for spec in self.commands.values() {
-                if spec.name == trimmed {
+                if spec.aliases.iter().any(|a| a == trimmed) {
                     return Some(spec);
                 }
             }
@@ -485,7 +563,13 @@ impl DslSchema {
         if let Some(spec) = self.attributes.get(attr_name) {
             return Some(spec);
         }
-        for owner in ["MagnetHandle", "ObjectRegionMaterialProxy", "StudyBuilder"] {
+        for owner in [
+            "MagnetHandle",
+            "SolidHandle",
+            "ObjectRegionMaterialProxy",
+            "ObjectRegion",
+            "StudyBuilder",
+        ] {
             buf.clear();
             buf.push_str(owner);
             buf.push('.');

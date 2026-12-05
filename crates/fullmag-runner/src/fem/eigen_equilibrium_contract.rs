@@ -262,8 +262,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.accepted_fields_json.as_slice(),
             &accepted_fields.schema_version,
             &accepted_fields.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+            crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             ),
         )?;
         validate_producer_payload_ref(
@@ -272,8 +273,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.certified_fields_json.as_slice(),
             &certified_fields.schema_version,
             &certified_fields.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             )
             .0,
         )?;
@@ -283,8 +285,9 @@ impl FemRelaxationProducerProvenance {
             exact_artifacts.recomputed_certificate_json.as_slice(),
             &recomputed_certificate.schema_version,
             &recomputed_certificate.content_sha256,
-            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+            crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
                 &source_plan.material,
+                source_plan.mtj_interfaces.as_ref(),
             )
             .1,
         )?;
@@ -293,6 +296,8 @@ impl FemRelaxationProducerProvenance {
                 != recomputed_certificate.schema_version.ends_with(".v1")
             || accepted_fields.schema_version.ends_with(".v2")
                 != recomputed_certificate.schema_version.ends_with(".v2")
+            || accepted_fields.schema_version.ends_with(".v3")
+                != recomputed_certificate.schema_version.ends_with(".v3")
             || crate::types::certified_equilibrium_fields_sha256(accepted_fields)
                 != accepted_fields.content_sha256
             || crate::types::certified_equilibrium_fields_sha256(certified_fields)
@@ -1451,6 +1456,13 @@ impl AcceptedFemRelaxStageHandoff {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
             });
         }
+        if self.certified_fields.h_mtj_a_per_m.is_some()
+            != crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref())
+        {
+            return Err(RunError {
+                message: "relax_stage_handoff_mtj_schema_material_mismatch".to_string(),
+            });
+        }
         let target_signatures =
             crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_eigen_plan(
                 plan,
@@ -1649,7 +1661,9 @@ impl AcceptedFemRelaxStageHandoff {
             "schema_version",
             "linearization_state",
         )?;
-        let (canonical_material, accepted_schema, artifact_material_signature) =
+        let has_mtj_surface =
+            crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+        let (canonical_material, mut accepted_schema, artifact_material_signature) =
             match (equilibrium_artifact_schema.as_str(), linearization_state_schema.as_str()) {
                 ("equilibrium_artifact.v7", "LinearizationState.v6") => (
                     false,
@@ -1676,7 +1690,12 @@ impl AcceptedFemRelaxStageHandoff {
                     })
                 }
             };
-        let expected_recomputed_schema = if canonical_material {
+        if has_mtj_surface {
+            accepted_schema = "CertifiedFemEquilibriumFields.v3";
+        }
+        let expected_recomputed_schema = if has_mtj_surface {
+            "RecomputedFemLinearizationCertificate.v3"
+        } else if canonical_material {
             "RecomputedFemLinearizationCertificate.v2"
         } else {
             "RecomputedFemLinearizationCertificate.v1"
@@ -1809,17 +1828,21 @@ impl AcceptedFemRelaxStageHandoff {
                 message: "linearization_identity_material_signature_mismatch".to_string(),
             });
         }
+        let fields_family = if accepted_schema.ends_with(".v3") {
+            "v3"
+        } else if accepted_schema.ends_with(".v2") {
+            "v2"
+        } else {
+            "v1"
+        };
         let accepted_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/accepted_fem_equilibrium_fields.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/accepted_fem_equilibrium_fields.{fields_family}.json"
         );
         let certified_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/certified_fem_equilibrium_fields.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/certified_fem_equilibrium_fields.{fields_family}.json"
         );
         let recomputed_path = format!(
-            "eigen/metadata/sample_{sample_index:04}/recomputed_fem_linearization_certificate.{}.json",
-            if accepted_schema.ends_with(".v2") { "v2" } else { "v1" }
+            "eigen/metadata/sample_{sample_index:04}/recomputed_fem_linearization_certificate.{fields_family}.json"
         );
         let mut identity = Self::linearization_identity_v2_preimage(
             sample_index,
@@ -2373,8 +2396,17 @@ pub(crate) fn validate_certified_equilibrium_fields(
 ) -> Result<(), RunError> {
     let valid_shape = expected_node_count > 0
         && match fields.schema_version.as_str() {
-            "CertifiedFemEquilibriumFields.v1" => fields.h_anisotropy_a_per_m.is_none(),
-            "CertifiedFemEquilibriumFields.v2" => fields.h_anisotropy_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count),
+            "CertifiedFemEquilibriumFields.v1" => {
+                fields.h_anisotropy_a_per_m.is_none() && fields.h_mtj_a_per_m.is_none()
+            }
+            "CertifiedFemEquilibriumFields.v2" => {
+                fields.h_anisotropy_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count)
+                    && fields.h_mtj_a_per_m.is_none()
+            }
+            "CertifiedFemEquilibriumFields.v3" => {
+                fields.h_anisotropy_a_per_m.as_ref().is_none_or(|view| view.len() == expected_node_count)
+                    && fields.h_mtj_a_per_m.as_ref().is_some_and(|view| view.len() == expected_node_count)
+            }
             _ => false,
         }
         && fields.h_ex_a_per_m.len() == expected_node_count
@@ -2393,7 +2425,8 @@ pub(crate) fn validate_certified_equilibrium_fields(
     .flat_map(|value| value.iter())
     .all(|value| value.is_finite())
         && fields.phi_a.iter().all(|value| value.is_finite())
-        && fields.h_anisotropy_a_per_m.iter().flatten().flatten().all(|value| value.is_finite());
+        && fields.h_anisotropy_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields.h_mtj_a_per_m.iter().flatten().flatten().all(|value| value.is_finite());
     let digest = crate::types::certified_equilibrium_fields_sha256(fields);
     if !valid_shape || !finite || fields.content_sha256 != digest {
         return Err(RunError {
@@ -2417,7 +2450,13 @@ pub(crate) fn validate_certified_equilibrium_fields(
                     .map_or(exchange_demag, |anisotropy| {
                         exchange_demag + anisotropy[node][component]
                     });
-                h_eff[component] == before_external + h_ext[component]
+                if let Some(h_mtj) = fields.h_mtj_a_per_m.as_ref() {
+                    let expected = before_external + h_ext[component] + h_mtj[node][component];
+                    let scale = h_eff[component].abs().max(expected.abs()).max(1.0);
+                    (expected - h_eff[component]).abs() <= 1.0e-12 * scale
+                } else {
+                    h_eff[component] == before_external + h_ext[component]
+                }
             })
         });
     if !decomposes_exactly {

@@ -161,8 +161,20 @@ bool apply_exchange_component_mass_projection(
     }
 
     const int ndofs = tmp.Size();
+    const bool dg0_lumped = ctx != nullptr &&
+        ctx->material_fields.runtime &&
+        ctx->material_fields.runtime->has_elementwise_ms() &&
+        !use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx->material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() != static_cast<size_t>(ndofs)) {
+            return false;
+        }
+    }
     if (ctx != nullptr && !ctx->mesh.periodic_reduced_node.empty()) {
-        if (ctx->integration_weights.mfem_lumped_mass.size() != static_cast<size_t>(ndofs)) {
+        if (!dg0_lumped &&
+            ctx->integration_weights.mfem_lumped_mass.size() != static_cast<size_t>(ndofs)) {
             return false;
         }
         if (ctx->exchange.mfem.use_consistent_mass) {
@@ -177,38 +189,57 @@ bool apply_exchange_component_mass_projection(
         }
         const uint32_t n_reduced = ctx->mesh.periodic_reduced_node_count;
         std::vector<double> reduced_tmp(static_cast<size_t>(n_reduced), 0.0);
-        std::vector<double> reduced_mass(static_cast<size_t>(n_reduced), 0.0);
         const double *tmp_host = audited_host_read(tmp);
-        for (int i = 0; i < ndofs; ++i) {
-            const uint32_t reduced =
-                ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
-            reduced_tmp[static_cast<size_t>(reduced)] += tmp_host[i];
-            reduced_mass[static_cast<size_t>(reduced)] +=
-                ctx->integration_weights.mfem_lumped_mass[static_cast<size_t>(i)];
-        }
+        if (dg0_lumped) {
+            std::vector<double> reduced_w_ms(static_cast<size_t>(n_reduced), 0.0);
+            for (int i = 0; i < ndofs; ++i) {
+                const uint32_t reduced =
+                    ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
+                reduced_tmp[static_cast<size_t>(reduced)] += tmp_host[i];
+                reduced_w_ms[static_cast<size_t>(reduced)] += dg0_w_ms[static_cast<size_t>(i)];
+            }
+            double *h_host = audited_host_write(h_component);
+            for (int i = 0; i < ndofs; ++i) {
+                const uint32_t reduced =
+                    ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
+                const double w_ms = reduced_w_ms[static_cast<size_t>(reduced)];
+                h_host[i] = w_ms <= 0.0
+                    ? 0.0
+                    : -(2.0 / kMu0) * reduced_tmp[static_cast<size_t>(reduced)] / w_ms;
+            }
+        } else {
+            std::vector<double> reduced_mass(static_cast<size_t>(n_reduced), 0.0);
+            for (int i = 0; i < ndofs; ++i) {
+                const uint32_t reduced =
+                    ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
+                reduced_tmp[static_cast<size_t>(reduced)] += tmp_host[i];
+                reduced_mass[static_cast<size_t>(reduced)] +=
+                    ctx->integration_weights.mfem_lumped_mass[static_cast<size_t>(i)];
+            }
 
-        std::vector<double> reduced_ms(
-            static_cast<size_t>(n_reduced),
-            ctx->material_fields.material.saturation_magnetisation);
-        for (uint32_t reduced = 0; reduced < n_reduced; ++reduced) {
-            const uint32_t representative =
-                ctx->mesh.periodic_representative_nodes[static_cast<size_t>(reduced)];
-            reduced_ms[static_cast<size_t>(reduced)] = scalar_field_value(
-                ctx->material_fields.Ms_field,
-                static_cast<size_t>(representative),
+            std::vector<double> reduced_ms(
+                static_cast<size_t>(n_reduced),
                 ctx->material_fields.material.saturation_magnetisation);
-        }
-        double *h_host = audited_host_write(h_component);
-        for (int i = 0; i < ndofs; ++i) {
-            const uint32_t reduced =
-                ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
-            const double mass = reduced_mass[static_cast<size_t>(reduced)];
-            const double Ms = reduced_ms[static_cast<size_t>(reduced)];
-            if (mass <= 0.0 || Ms <= 0.0) {
-                h_host[i] = 0.0;
-            } else {
-                h_host[i] = -(2.0 / (kMu0 * Ms)) *
-                    reduced_tmp[static_cast<size_t>(reduced)] / mass;
+            for (uint32_t reduced = 0; reduced < n_reduced; ++reduced) {
+                const uint32_t representative =
+                    ctx->mesh.periodic_representative_nodes[static_cast<size_t>(reduced)];
+                reduced_ms[static_cast<size_t>(reduced)] = scalar_field_value(
+                    ctx->material_fields.Ms_field,
+                    static_cast<size_t>(representative),
+                    ctx->material_fields.material.saturation_magnetisation);
+            }
+            double *h_host = audited_host_write(h_component);
+            for (int i = 0; i < ndofs; ++i) {
+                const uint32_t reduced =
+                    ctx->mesh.periodic_reduced_node[static_cast<size_t>(i)];
+                const double mass = reduced_mass[static_cast<size_t>(reduced)];
+                const double Ms = reduced_ms[static_cast<size_t>(reduced)];
+                if (mass <= 0.0 || Ms <= 0.0) {
+                    h_host[i] = 0.0;
+                } else {
+                    h_host[i] = -(2.0 / (kMu0 * Ms)) *
+                        reduced_tmp[static_cast<size_t>(reduced)] / mass;
+                }
             }
         }
         if (energy_out != nullptr) {
@@ -249,6 +280,15 @@ bool apply_exchange_component_mass_projection(
             ++ctx->exchange.mfem.consistent_mass_solver_applies;
         }
         h_component *= -(2.0 / kMu0);
+    } else if (dg0_lumped) {
+        const double *tmp_host = audited_host_read(tmp);
+        double *h_host = audited_host_write(h_component);
+        for (int i = 0; i < ndofs; ++i) {
+            const double w_ms = dg0_w_ms[static_cast<size_t>(i)];
+            h_host[i] = w_ms <= 0.0
+                ? 0.0
+                : -(2.0 / kMu0) * tmp_host[i] / w_ms;
+        }
     } else {
         const double *tmp_host = audited_host_read(tmp);
         const double *inv_mass_host = audited_host_read(inv_lumped_mass);

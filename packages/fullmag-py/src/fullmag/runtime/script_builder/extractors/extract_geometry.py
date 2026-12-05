@@ -155,12 +155,23 @@ def _script_api_surface(
     has_mechanics_dsl = (
         bool(problem.elasticity_modules)
         or bool(problem.magnetoelastic_modules)
+        or bool(problem.piezoelectric_modules)
+        or bool(problem.electric_bcs)
         or bool(problem.acoustic_drives)
         or bool(problem.mechanical_bcs)
+        or bool(problem.mechanical_interfaces)
         or any(role == "solid" for role in problem.auxiliary_geometry_roles.values())
         or any(
             isinstance(overrides.get(key), list) and len(overrides[key]) > 0  # type: ignore[arg-type]
-            for key in ("elasticity_modules", "magnetoelastic_modules", "acoustic_drives", "mechanical_bcs")
+            for key in (
+                "elasticity_modules",
+                "magnetoelastic_modules",
+                "piezoelectric_modules",
+                "electric_bcs",
+                "acoustic_drives",
+                "mechanical_bcs",
+                "mechanical_interfaces",
+            )
         )
         or (
             isinstance(overrides.get("geometries"), list)

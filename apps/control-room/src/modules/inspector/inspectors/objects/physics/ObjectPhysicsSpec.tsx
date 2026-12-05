@@ -570,7 +570,7 @@ function ObjectPhysicsMatrixInspectorPanel({
                           checked={row.present}
                           disabled={Boolean(presentReason)}
                           onChange={(event) => {
-                            if (!row.writable || row.kind === "magnetoelastic") {
+                            if (!row.writable) {
                               return;
                             }
                             const nextPresent = event.target.checked;
@@ -584,26 +584,25 @@ function ObjectPhysicsMatrixInspectorPanel({
                       </label>
                     );
 
-                    const switchControl =
-                      row.writable && row.kind !== "magnetoelastic" ? (
-                        <Switch
-                          aria-label={`Toggle ${row.label}`}
-                          checked={row.enabled}
-                          disabled={Boolean(toggleReason)}
-                          onCheckedChange={(checked) => {
-                            void patchObjectStackState(
-                              row.kind as BackendWritableObjectInteractionKind,
-                              row.label,
-                              {
-                                present: true,
-                                enabled: checked,
-                              },
-                            );
-                          }}
-                        />
-                      ) : (
-                        <Badge variant="secondary">Deferred</Badge>
-                      );
+                    const switchControl = row.writable ? (
+                      <Switch
+                        aria-label={`Toggle ${row.label}`}
+                        checked={row.enabled}
+                        disabled={Boolean(toggleReason)}
+                        onCheckedChange={(checked) => {
+                          void patchObjectStackState(
+                            row.kind as BackendWritableObjectInteractionKind,
+                            row.label,
+                            {
+                              present: true,
+                              enabled: checked,
+                            },
+                          );
+                        }}
+                      />
+                    ) : (
+                      <Badge variant="secondary">Unavailable</Badge>
+                    );
 
                     return (
                       <div

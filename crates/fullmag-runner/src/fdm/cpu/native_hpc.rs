@@ -47,7 +47,7 @@ mod native_impl {
     use std::ffi::{CStr, CString};
 
     use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
-        CompiledAcousticDrive, CompiledTimeEnvelope,
+        compile_time_envelope, CompiledAcousticDrive, CompiledTimeEnvelope,
     };
     use fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::CellMagneticAnisotropy;
     use fullmag_engine::{
@@ -59,9 +59,10 @@ mod native_impl {
     };
     use fullmag_fdm_sys as ffi;
     use fullmag_ir::{
-        parse_mechanical_surface_spec, AnisotropyReferenceIR, FdmMechanicalSolverKindIR,
-        MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
-        TimeEnvelopeExtrapolationIR, TimeEnvelopeIR, TimeEnvelopeInterpolationIR,
+        parse_mechanical_surface_spec, AnisotropyReferenceIR, ElectricBoundaryConditionIR,
+        FdmMechanicalSolverKindIR, MagnetostrictionLawIR, MechanicalBoundaryConditionIR,
+        MechanicalDampingIR, TimeEnvelopeExtrapolationIR, TimeEnvelopeIR,
+        TimeEnvelopeInterpolationIR,
     };
 
     const BC_KIND_LYSMER_KUHLEMEYER: u32 = 7;
@@ -113,11 +114,344 @@ mod native_impl {
         rel_force_balance_diff: f64,
     }
 
+    /// Owned backing storage for `fullmag_fdm_piezo_desc_v1` FFI marshaling (shared across
+    /// CPU Native HPC, CUDA GPU, and 3D Harmonic Balance spectral lanes).
+    pub(crate) struct PackedPiezoFfi {
+        materials: Vec<ffi::fullmag_fdm_piezo_material_v1>,
+        electric_bcs: Vec<ffi::fullmag_fdm_electric_bc_desc_v1>,
+        env_times_s: Vec<f64>,
+        env_values: Vec<f64>,
+        floating_electrode_count: u32,
+        gauss_solver_policy: u32,
+        gauss_rel_tol: f64,
+        gauss_abs_tol: f64,
+    }
+
+    impl PackedPiezoFfi {
+        pub(crate) fn as_ffi(&self) -> ffi::fullmag_fdm_piezo_desc_v1 {
+            ffi::fullmag_fdm_piezo_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_PIEZOELECTRIC_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_piezo_desc_v1>() as u32,
+                material_count: self.materials.len() as u32,
+                electric_bc_count: self.electric_bcs.len() as u32,
+                floating_electrode_count: self.floating_electrode_count,
+                gauss_solver_policy: self.gauss_solver_policy,
+                gauss_rel_tol: self.gauss_rel_tol,
+                gauss_abs_tol: self.gauss_abs_tol,
+                materials: if self.materials.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.materials.as_ptr()
+                },
+                electric_bcs: if self.electric_bcs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.electric_bcs.as_ptr()
+                },
+                env_times_s: if self.env_times_s.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.env_times_s.as_ptr()
+                },
+                env_values: if self.env_values.is_empty() {
+                    std::ptr::null()
+                } else {
+                    self.env_values.as_ptr()
+                },
+                env_table_len: self.env_times_s.len() as u64,
+            }
+        }
+    }
+
+    fn encode_piezo_envelope(
+        env_opt: Option<&TimeEnvelopeIR>,
+        tbl_t: &mut Vec<f64>,
+        tbl_v: &mut Vec<f64>,
+    ) -> Result<(u32, u32, u32, u32, [f64; 4]), RunError> {
+        let Some(env_ir) = env_opt else {
+            return Ok((0, 0, 0, 0, [0.0; 4]));
+        };
+        let compiled = compile_time_envelope(env_ir).map_err(|e| RunError {
+            message: format!("compiling piezoelectric electric BC time envelope failed: {e}"),
+        })?;
+        let mut kind = 0u32;
+        let mut table_offset = 0u32;
+        let mut table_count = 0u32;
+        let mut interp_extrap = 0u32;
+        let mut params = [0.0_f64; 4];
+        match compiled {
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Constant { value }) => {
+                kind = 1;
+                params[0] = value;
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Sinusoidal {
+                amplitude,
+                frequency_hz,
+                phase_rad,
+                offset,
+            }) => {
+                kind = 2;
+                params = [amplitude, frequency_hz, phase_rad, offset];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Pulse {
+                amplitude,
+                t_on_s,
+                t_off_s,
+            }) => {
+                kind = 3;
+                params = [amplitude, t_on_s, t_off_s, 0.0];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::PiecewiseLinear { points }) => {
+                kind = 4;
+                table_offset = tbl_t.len() as u32;
+                table_count = points.len() as u32;
+                for pt in points {
+                    tbl_t.push(pt.time_s);
+                    tbl_v.push(pt.value);
+                }
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Sinc {
+                amplitude,
+                center_s,
+                bandwidth_hz,
+                offset,
+            }) => {
+                kind = 5;
+                params = [amplitude, center_s, bandwidth_hz, offset];
+            }
+            CompiledTimeEnvelope::Inline(TimeEnvelopeIR::Tabulated { .. }) => {
+                kind = 0;
+            }
+            CompiledTimeEnvelope::Tabulated {
+                points,
+                interpolation,
+                extrapolation,
+            } => {
+                kind = 6;
+                let interp_mode: u32 = match interpolation {
+                    TimeEnvelopeInterpolationIR::Linear => 0,
+                    TimeEnvelopeInterpolationIR::Previous => 1,
+                };
+                let extrap_mode: u32 = match extrapolation {
+                    TimeEnvelopeExtrapolationIR::Zero => 0,
+                    TimeEnvelopeExtrapolationIR::Hold => 1,
+                    TimeEnvelopeExtrapolationIR::Error => 2,
+                };
+                interp_extrap = (extrap_mode << 16) | (interp_mode & 0xFFFF);
+                table_offset = tbl_t.len() as u32;
+                table_count = points.len() as u32;
+                for (t, v) in points {
+                    tbl_t.push(t);
+                    tbl_v.push(v);
+                }
+            }
+        }
+        Ok((kind, table_offset, table_count, interp_extrap, params))
+    }
+
+    pub(crate) fn pack_piezo_ffi_desc(
+        elasto: &FdmElastodynamicsPlanIR,
+    ) -> Result<PackedPiezoFfi, RunError> {
+        let mut materials = Vec::with_capacity(elasto.materials_voigt_lab.len());
+        for row in &elasto.materials_voigt_lab {
+            if let Some(pz) = row.piezoelectric.as_ref() {
+                let mut e_flat = [0.0_f64; 18];
+                for r in 0..3 {
+                    for c in 0..6 {
+                        e_flat[r * 6 + c] = pz.e_voigt_lab_c_per_m2[r][c];
+                    }
+                }
+                materials.push(ffi::fullmag_fdm_piezo_material_v1 {
+                    piezo_active: 1,
+                    reserved0: 0,
+                    e_voigt_lab_c_m2: e_flat,
+                    epsilon_s_lab_upper: pz.epsilon_s_lab_upper_f_per_m,
+                    free_charge_density_c_m3: pz.free_charge_density_c_per_m3,
+                });
+            } else {
+                materials.push(ffi::fullmag_fdm_piezo_material_v1 {
+                    piezo_active: 0,
+                    reserved0: 0,
+                    e_voigt_lab_c_m2: [0.0; 18],
+                    epsilon_s_lab_upper: [0.0; 6],
+                    free_charge_density_c_m3: 0.0,
+                });
+            }
+        }
+
+        let mut electric_bcs = Vec::with_capacity(elasto.electric_bcs.len());
+        let mut env_times_s = Vec::<f64>::new();
+        let mut env_values = Vec::<f64>::new();
+        let mut max_float_count = elasto.floating_electrode_count;
+
+        for bc_plan in &elasto.electric_bcs {
+            let (owner_opt, selector) =
+                parse_mechanical_surface_spec(&bc_plan.surface).map_err(|e| RunError {
+                    message: format!("invalid electric BC surface '{}': {e}", bc_plan.surface),
+                })?;
+            let mut face_mask = 0u32;
+            for (slot, &on) in selector.faces.iter().enumerate() {
+                if on {
+                    face_mask |= 1u32 << slot;
+                }
+            }
+            let mat_id_zero_based: u32 = if let Some(mid) = bc_plan.material_id {
+                if mid >= 1 {
+                    (mid - 1) as u32
+                } else {
+                    u32::MAX
+                }
+            } else if let Some(oid) = bc_plan.object_id.as_deref().or(owner_opt) {
+                elasto
+                    .materials_voigt_lab
+                    .iter()
+                    .find(|m| m.object_id == oid || m.geometry_name == oid)
+                    .map_or(u32::MAX, |m| m.material_id.saturating_sub(1) as u32)
+            } else {
+                u32::MAX
+            };
+
+            let mut desc = ffi::fullmag_fdm_electric_bc_desc_v1 {
+                kind: ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT,
+                face_mask,
+                material_id: mat_id_zero_based,
+                electrode_index: bc_plan.electrode_index.unwrap_or(0),
+                finger_pairs: 0,
+                bipolar: 0,
+                env_kind: 0,
+                env_table_offset: 0,
+                env_table_count: 0,
+                env_interp_extrap: 0,
+                voltage_v: 0.0,
+                voltage_phasor_re_im: [0.0, 0.0],
+                total_charge_c: 0.0,
+                center_m: [0.0; 3],
+                direction_unit: [1.0, 0.0, 0.0],
+                pitch_m: 0.0,
+                metallization_ratio: 0.5,
+                aperture_m: 0.0,
+                frequency_hz: 0.0,
+                phase_rad: 0.0,
+                env_params: [0.0; 4],
+            };
+
+            match &bc_plan.bc {
+                ElectricBoundaryConditionIR::OpenCircuit { .. } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_OPEN_CIRCUIT;
+                }
+                ElectricBoundaryConditionIR::Grounded { .. } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_GROUNDED;
+                }
+                ElectricBoundaryConditionIR::DirichletPotential {
+                    voltage_v,
+                    voltage_phasor_v,
+                    envelope,
+                    ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_DIRICHLET_POTENTIAL;
+                    desc.voltage_v = *voltage_v;
+                    desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([*voltage_v, 0.0]);
+                    let (ek, off, cnt, ie, params) = encode_piezo_envelope(
+                        envelope.as_ref(),
+                        &mut env_times_s,
+                        &mut env_values,
+                    )?;
+                    desc.env_kind = ek;
+                    desc.env_table_offset = off;
+                    desc.env_table_count = cnt;
+                    desc.env_interp_extrap = ie;
+                    desc.env_params = params;
+                }
+                ElectricBoundaryConditionIR::FloatingElectrode {
+                    total_charge_c, ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_FLOATING_ELECTRODE;
+                    desc.total_charge_c = *total_charge_c;
+                    max_float_count = max_float_count.max(desc.electrode_index.saturating_add(1));
+                }
+                ElectricBoundaryConditionIR::IdtVoltageDrive {
+                    center_m,
+                    direction,
+                    pitch_m,
+                    finger_pairs,
+                    metallization_ratio,
+                    aperture_m,
+                    voltage_amplitude_v,
+                    voltage_phasor_v,
+                    frequency_hz,
+                    phase_rad,
+                    bipolar,
+                    envelope,
+                    ..
+                } => {
+                    desc.kind = ffi::FULLMAG_FDM_ELECTRIC_BC_IDT_VOLTAGE;
+                    desc.center_m = *center_m;
+                    let dn = (direction[0] * direction[0]
+                        + direction[1] * direction[1]
+                        + direction[2] * direction[2])
+                        .sqrt();
+                    desc.direction_unit = if dn > 1.0e-30 {
+                        [direction[0] / dn, direction[1] / dn, direction[2] / dn]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    desc.pitch_m = *pitch_m;
+                    desc.finger_pairs = *finger_pairs;
+                    desc.metallization_ratio = *metallization_ratio;
+                    desc.aperture_m = *aperture_m;
+                    desc.voltage_v = *voltage_amplitude_v;
+                    desc.voltage_phasor_re_im = voltage_phasor_v.unwrap_or([
+                        voltage_amplitude_v * phase_rad.cos(),
+                        voltage_amplitude_v * phase_rad.sin(),
+                    ]);
+                    desc.frequency_hz = *frequency_hz;
+                    desc.phase_rad = *phase_rad;
+                    desc.bipolar = u32::from(*bipolar);
+                    let (ek, off, cnt, ie, params) = encode_piezo_envelope(
+                        envelope.as_ref(),
+                        &mut env_times_s,
+                        &mut env_values,
+                    )?;
+                    desc.env_kind = ek;
+                    desc.env_table_offset = off;
+                    desc.env_table_count = cnt;
+                    desc.env_interp_extrap = ie;
+                    desc.env_params = params;
+                }
+            }
+            electric_bcs.push(desc);
+        }
+
+        let gauss_solver_policy = match elasto.requested_linear_solver {
+            FdmMechanicalSolverKindIR::DirectCudssMkl => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_DIRECT,
+            FdmMechanicalSolverKindIR::GeometricMg
+            | FdmMechanicalSolverKindIR::SpectralZThomasPcg => {
+                ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_PCG
+            }
+            _ => ffi::FULLMAG_FDM_PIEZO_GAUSS_SOLVER_AUTO,
+        };
+        let gauss_rel_tol = elasto
+            .picard_tolerance
+            .map_or(1.0e-12, |t| t.clamp(1.0e-15, 1.0e-12));
+
+        Ok(PackedPiezoFfi {
+            materials,
+            electric_bcs,
+            env_times_s,
+            env_values,
+            floating_electrode_count: max_float_count,
+            gauss_solver_policy,
+            gauss_rel_tol,
+            gauss_abs_tol: 1.0e-15,
+        })
+    }
+
     pub(super) struct NativeCpuHpcHandle {
         raw: *mut ffi::fullmag_fdm_cpu_hpc_backend,
         n_cells: usize,
         dt_mech_s: f64,
         has_any_barnett: bool,
+        has_piezoelectricity: bool,
     }
 
     impl Drop for NativeCpuHpcHandle {
@@ -1049,6 +1383,7 @@ mod native_impl {
                     n_cells,
                     dt_mech_s: engine.effective_substep_dt(),
                     has_any_barnett,
+                    has_piezoelectricity: elasto.has_piezoelectricity,
                 };
                 let any_v21 = elasto.use_mixed_up_incompressible
                     || has_any_barnett
@@ -1128,6 +1463,110 @@ mod native_impl {
                         return Err(RunError {
                             message: format!(
                                 "fullmag_fdm_cpu_hpc_set_v21_physics_v1 failed with rc={rc_v21}"
+                            ),
+                        });
+                    }
+                }
+                let any_v22 = elasto.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+                    || !elasto.mechanical_interfaces.is_empty();
+                if any_v22 {
+                    let mat_kinematics: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        })
+                        .collect();
+                    let mat_constitutive: Vec<u32> = elasto
+                        .materials_voigt_lab
+                        .iter()
+                        .map(|row| match row.constitutive_model {
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::SaintVenantKirchhoff => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_SVK
+                            }
+                            fullmag_ir::FiniteStrainConstitutiveModelIR::NeoHookean => {
+                                ffi::FULLMAG_FDM_CONSTITUTIVE_NEO_HOOKEAN
+                            }
+                        })
+                        .collect();
+                    let iface_descs: Vec<ffi::fullmag_fdm_schoenberg_interface_v1> = elasto
+                        .mechanical_interfaces
+                        .iter()
+                        .map(|iface| ffi::fullmag_fdm_schoenberg_interface_v1 {
+                            material_id_a: u32::from(iface.material_id_a),
+                            material_id_b: u32::from(iface.material_id_b),
+                            axis: u32::from(iface.fdm_axis.unwrap_or(2)),
+                            reserved0: 0,
+                            normal_lab: iface.normal_lab,
+                            tangent1_lab: iface.tangent1_lab,
+                            tangent2_lab: iface.tangent2_lab,
+                            k_principal_pa_per_m: iface.k_principal_pa_per_m,
+                            d_principal_pa_s_per_m: iface.d_principal_pa_s_per_m,
+                            k_lab_upper6_pa_per_m: iface.k_lab_upper6_pa_per_m,
+                            d_lab_upper6_pa_s_per_m: iface.d_lab_upper6_pa_s_per_m,
+                        })
+                        .collect();
+                    let nl = elasto.nonlinear_solver.clone().unwrap_or_default();
+                    let v22_desc = ffi::fullmag_fdm_elastodynamics_v22_desc_v1 {
+                        abi_version: ffi::FULLMAG_FDM_ELASTODYNAMICS_V22_ABI_V1,
+                        struct_size: std::mem::size_of::<
+                            ffi::fullmag_fdm_elastodynamics_v22_desc_v1,
+                        >() as u32,
+                        kinematics: match elasto.kinematics {
+                            fullmag_ir::ElasticKinematicsIR::SmallStrain => {
+                                ffi::FULLMAG_FDM_KINEMATICS_SMALL_STRAIN
+                            }
+                            fullmag_ir::ElasticKinematicsIR::GreenLagrange => {
+                                ffi::FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE
+                            }
+                        },
+                        newton_max_iterations: nl.newton_max_iterations,
+                        load_steps: nl.load_steps,
+                        material_count: elasto.materials_voigt_lab.len() as u32,
+                        newton_rtol: nl.newton_rtol,
+                        newton_atol: nl.newton_atol,
+                        mat_kinematics: if mat_kinematics.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_kinematics.as_ptr()
+                        },
+                        mat_constitutive_model: if mat_constitutive.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            mat_constitutive.as_ptr()
+                        },
+                        interfaces: if iface_descs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            iface_descs.as_ptr()
+                        },
+                        interface_count: iface_descs.len() as u64,
+                    };
+                    let rc_v22 =
+                        unsafe { ffi::fullmag_fdm_cpu_hpc_set_v22_v1(handle.raw, &v22_desc) };
+                    if rc_v22 != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_v22_v1 failed with rc={rc_v22}"
+                            ),
+                        });
+                    }
+                }
+                if elasto.has_piezoelectricity {
+                    let packed = pack_piezo_ffi_desc(elasto)?;
+                    let piezo_desc = packed.as_ffi();
+                    let rc_pz = unsafe {
+                        ffi::fullmag_fdm_cpu_hpc_set_piezo_v1(handle.raw, &piezo_desc)
+                    };
+                    if rc_pz != ffi::FULLMAG_FDM_OK {
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_cpu_hpc_set_piezo_v1 failed with rc={rc_pz}"
                             ),
                         });
                     }
@@ -1364,6 +1803,18 @@ mod native_impl {
                     message: format!("fdm_cpu_native_hpc eval_h_mel_and_energies failed: rc={rc}"),
                 });
             }
+            let (e_elec, h_piezo, gauss_residual_norm, max_abs_phi_e_v) =
+                if self.has_piezoelectricity {
+                    let pz = self.get_piezo_scalars()?;
+                    (
+                        pz.e_elec_j,
+                        pz.h_piezo_j,
+                        pz.gauss_residual_norm,
+                        pz.max_abs_phi_e_v,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
             let h_vec = h_flat.chunks_exact(3).map(|h| [h[0], h[1], h[2]]).collect();
             Ok((
                 h_vec,
@@ -1372,8 +1823,25 @@ mod native_impl {
                     e_mel,
                     e_kin_el: e_kin,
                     elastic_residual_norm: res_norm,
+                    e_elec,
+                    h_piezo,
+                    gauss_residual_norm,
+                    max_abs_phi_e_v,
                 },
             ))
+        }
+
+        fn get_piezo_scalars(&self) -> Result<ffi::fullmag_fdm_piezo_scalars_v1, RunError> {
+            let mut scalars = ffi::fullmag_fdm_piezo_scalars_v1::default();
+            let rc = unsafe {
+                ffi::fullmag_fdm_cpu_hpc_get_piezo_scalars_v1(self.raw, &mut scalars)
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(RunError {
+                    message: format!("fullmag_fdm_cpu_hpc_get_piezo_scalars_v1 failed: rc={rc}"),
+                });
+            }
+            Ok(scalars)
         }
 
         fn snapshot_save(&mut self) -> Result<(), RunError> {
@@ -1436,6 +1904,12 @@ mod native_impl {
                 "omega_lat_dot" => (ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, 3usize, "xyz"),
                 "sigma_edh" => (ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH, 3usize, "yz,xz,xy"),
                 "pressure" => (ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE, 1usize, "scalar"),
+                "gl_strain" => (ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN, 6usize, "xx,yy,zz,2yz,2xz,2xy"),
+                "pk2_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK2_STRESS, 6usize, "xx,yy,zz,yz,xz,xy"),
+                "pk1_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK1_STRESS, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
+                "phi_e" => (ffi::FULLMAG_FDM_MECH_FIELD_PHI_E, 1usize, "scalar"),
+                "e_field" => (ffi::FULLMAG_FDM_MECH_FIELD_E_FIELD, 3usize, "xyz"),
+                "d_field" => (ffi::FULLMAG_FDM_MECH_FIELD_D_FIELD, 3usize, "xyz"),
                 other => {
                     return Err(RunError {
                         message: format!("unsupported mechanical field snapshot '{other}'"),
@@ -2538,8 +3012,18 @@ mod native_impl {
                 e_mel: mech.e_mel,
                 e_el: mech.e_el,
                 e_kin_el: mech.e_kin_el,
-                e_total: obs.total_energy_joules + mech.e_el + mech.e_mel + mech.e_kin_el,
+                e_elec: mech.e_elec,
+                h_piezo: mech.h_piezo,
+                e_total: obs.total_energy_joules
+                    + if elasto_plan.has_piezoelectricity {
+                        mech.h_piezo
+                    } else {
+                        mech.e_el
+                    }
+                    + mech.e_mel
+                    + mech.e_kin_el,
                 elastic_residual_norm: mech.elastic_residual_norm,
+                gauss_residual_norm: mech.gauss_residual_norm,
                 max_dm_dt,
                 max_rhs_norm_per_s: max_dm_dt,
                 max_rhs_all_norm_per_s: max_dm_dt,
@@ -2647,7 +3131,13 @@ mod native_impl {
                 mapping.map_aos_to_mech(&setup_engine.grid, m_ev, &mut m_mech);
                 hnd.solve_quasistatic(&m_mech, start_time)?;
                 let (obs, _, me) = eval_coupled(m_ev, start_time, ws_in, hnd)?;
-                let e_red = obs.total_energy_joules + me.e_el + me.e_mel;
+                let e_red = obs.total_energy_joules
+                    + if elasto_plan.has_piezoelectricity {
+                        me.h_piezo
+                    } else {
+                        me.e_el
+                    }
+                    + me.e_mel;
                 let heff = obs.effective_field.clone();
                 Ok((e_red, heff, obs, me))
             };
@@ -3364,7 +3854,7 @@ mod native_impl {
             );
         }
 
-        let provenance = build_hpc_provenance(
+        let mut provenance = build_hpc_provenance(
             &runtime_info,
             None,
             is_direct_min,
@@ -3372,6 +3862,21 @@ mod native_impl {
             plan.integrator,
             pure_damping_relax,
         );
+        if elasto_plan.has_piezoelectricity {
+            let pz = handle.get_piezo_scalars()?;
+            if let Some(piezo_tel) = super::super::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto_plan,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            ) {
+                provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+                let mut rec_prov = artifacts.provenance_snapshot();
+                rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+                artifacts.replace_provenance_synchronously(rec_prov)?;
+            }
+        }
         let (field_snapshots, field_snapshot_count, _recorded_prov) = artifacts.finish();
         let _ = last_dt;
         Ok(ExecutedRun {
@@ -3865,8 +4370,18 @@ mod native_impl {
             e_mel: mech0.e_mel,
             e_el: mech0.e_el,
             e_kin_el: mech0.e_kin_el,
-            e_total: e_mag0 + mech0.e_el + mech0.e_mel + mech0.e_kin_el,
+            e_elec: mech0.e_elec,
+            h_piezo: mech0.h_piezo,
+            e_total: e_mag0
+                + if elasto_plan.has_piezoelectricity {
+                    mech0.h_piezo
+                } else {
+                    mech0.e_el
+                }
+                + mech0.e_mel
+                + mech0.e_kin_el,
             elastic_residual_norm: mech0.elastic_residual_norm,
+            gauss_residual_norm: mech0.gauss_residual_norm,
             max_dm_dt: dm0,
             max_rhs_norm_per_s: dm0,
             max_rhs_all_norm_per_s: dm0,
@@ -4252,8 +4767,18 @@ mod native_impl {
                 e_mel: mech_n.e_mel,
                 e_el: mech_n.e_el,
                 e_kin_el: mech_n.e_kin_el,
-                e_total: e_mag + mech_n.e_el + mech_n.e_mel + mech_n.e_kin_el,
+                e_elec: mech_n.e_elec,
+                h_piezo: mech_n.h_piezo,
+                e_total: e_mag
+                    + if elasto_plan.has_piezoelectricity {
+                        mech_n.h_piezo
+                    } else {
+                        mech_n.e_el
+                    }
+                    + mech_n.e_mel
+                    + mech_n.e_kin_el,
                 elastic_residual_norm: mech_n.elastic_residual_norm,
+                gauss_residual_norm: mech_n.gauss_residual_norm,
                 max_dm_dt: dm_n,
                 max_rhs_norm_per_s: dm_n,
                 max_rhs_all_norm_per_s: dm_n,
@@ -4340,7 +4865,7 @@ mod native_impl {
             &mut artifacts,
         )?;
 
-        let provenance = build_hpc_provenance(
+        let mut provenance = build_hpc_provenance(
             &runtime_info,
             None,
             false,
@@ -4348,6 +4873,21 @@ mod native_impl {
             Some(plan.integrator),
             pure_damping_relax,
         );
+        if elasto_plan.has_piezoelectricity {
+            let pz = handle.get_piezo_scalars()?;
+            if let Some(piezo_tel) = super::super::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto_plan,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            ) {
+                provenance.piezoelectric_telemetry = Some(piezo_tel.clone());
+                let mut rec_prov = artifacts.provenance_snapshot();
+                rec_prov.piezoelectric_telemetry = Some(piezo_tel);
+                artifacts.replace_provenance_synchronously(rec_prov)?;
+            }
+        }
         let (field_snapshots, field_snapshot_count, _recorded_prov) = artifacts.finish();
         let _ = last_dt;
         let completion = resolve_stage_completion(
@@ -4432,6 +4972,9 @@ pub(crate) fn execute_native_hpc_fdm_multilayer<'a>(
         })
     }
 }
+
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+pub(crate) use native_impl::{pack_piezo_ffi_desc, PackedPiezoFfi};
 
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 pub(crate) fn with_elastodynamics_ffi_descs<R, F>(

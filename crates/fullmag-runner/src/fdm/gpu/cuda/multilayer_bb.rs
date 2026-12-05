@@ -510,12 +510,24 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         },
     );
 
-    artifacts.replace_provenance_synchronously(projected_gradient_bb_provenance(
+    let mut final_prov = projected_gradient_bb_provenance(
         plan,
         device_info,
         stage_telemetry,
         transfer_counters,
-    )?)?;
+    )?;
+    if let Some(elasto) = plan.elastodynamics.as_ref().filter(|e| e.has_piezoelectricity) {
+        let pz = backend.borrow().get_piezo_scalars()?;
+        final_prov.piezoelectric_telemetry =
+            crate::fdm::cpu::elastodynamics_driver::build_fdm_piezo_telemetry(
+                elasto,
+                pz.e_elec_j,
+                pz.h_piezo_j,
+                pz.gauss_residual_norm,
+                pz.max_abs_phi_e_v,
+            );
+    }
+    artifacts.replace_provenance_synchronously(final_prov)?;
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {

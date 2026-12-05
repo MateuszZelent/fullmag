@@ -7,7 +7,8 @@ import { useKernel } from "../KernelContext";
 import { useResource } from "./useResource";
 
 export const MATERIAL_LIBRARY_RESOURCE_KEY = WORKSPACE_MATERIAL_LIBRARY_PATH;
-const resolveMaterialLibraryRevision = (data: MaterialLibraryResource) => data.revision;
+const resolveMaterialLibraryRevision = (data: MaterialLibraryResource | undefined) =>
+  data?.revision ?? null;
 
 /** Catalog lifetime follows the API client, independently of project/session scope. */
 export function useMaterialLibraryResource({ enabled = true }: { enabled?: boolean } = {}) {

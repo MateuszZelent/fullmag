@@ -23,6 +23,7 @@
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
+#include "gpu/cuda/transport/tunnel_barrier_robin_gpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -150,6 +151,14 @@ bool gpu_rk_finalize_accepted_step(
             reason)) {
         gpu.rk.fsal_valid = false;
         return false;
+    }
+    if (ctx.tunnel_transport.enabled) {
+        if (!gpu_tunnel_transport_check_step_abort(ctx, stream, reason) ||
+            !gpu_tunnel_transport_commit_accepted_step(
+                ctx, ctx.state.current_time, active_dt, stream, reason)) {
+            gpu.rk.fsal_valid = false;
+            return false;
+        }
     }
     if (fsal_method && !endpoint_rhs_ready) {
         if (!gpu_rk_copy_component_device(

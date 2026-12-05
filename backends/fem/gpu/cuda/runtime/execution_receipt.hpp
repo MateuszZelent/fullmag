@@ -39,11 +39,12 @@ enum FemGpuOperatorMask : uint64_t {
     // The linear solve applied a sparse direct factorization: no Krylov
     // iteration and no preconditioner ran (docs/physics/0997).
     FEM_GPU_OPERATOR_DIRECT_SOLVE = UINT64_C(1) << 12,
-    // Coupled mechanics operators (append-only bits 13..16).
+    // Coupled mechanics & piezoelectric operators (append-only bits 13..17).
     FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION = UINT64_C(1) << 13,
     FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE = UINT64_C(1) << 14,
     FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG = UINT64_C(1) << 15,
     FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG = UINT64_C(1) << 16,
+    FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE = UINT64_C(1) << 17,
 };
 
 constexpr uint64_t FEM_GPU_OPERATOR_KNOWN_MASK =
@@ -63,7 +64,8 @@ constexpr uint64_t FEM_GPU_OPERATOR_KNOWN_MASK =
     FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
     FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
     FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG |
-    FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG;
+    FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG |
+    FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE;
 
 struct FemGpuExecutionSnapshot {
     bool accounting_valid = true;

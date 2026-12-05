@@ -2549,7 +2549,7 @@ def test_asset_mixed_route_rejects_unqualified_requests_before_generator(
     if case == "multiple":
         geometries.append(fm.Box(size=(1e-6, 1e-6, 0.2e-6), name="other"))
     elif case == "non_box":
-        geometries = [fm.Cylinder(radius=2e-6, height=0.2e-6, name="magnet")]
+        geometries = [fm.Sphere(radius=2e-6, name="magnet")]
     elif case == "object_regions":
         kwargs["object_regions"] = [{"enabled": False}]
     elif case == "per_object":

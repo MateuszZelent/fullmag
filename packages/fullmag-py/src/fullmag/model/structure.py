@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import warnings
 
 if TYPE_CHECKING:
-    from fullmag.model.mechanics import ElasticMaterial, MagnetoelasticMaterial
+    from fullmag.model.mechanics import ElasticMaterial, MagnetoelasticMaterial, PiezoelectricMaterial
 
 from fullmag._validation import as_vector3, require_non_empty, require_non_negative, require_positive, require_finite
 from fullmag.init import InitialMagnetization, SampledMagnetization
@@ -949,7 +949,7 @@ class NonMagneticSolid:
 
     name: str
     geometry: Geometry
-    material: ElasticMaterial | None = None
+    material: ElasticMaterial | PiezoelectricMaterial | None = None
     object_id: str | None = None
     mesh: PerObjectMeshRecipe | None = None
 
@@ -958,11 +958,11 @@ class NonMagneticSolid:
         if self.object_id is not None:
             object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
         if self.material is not None:
-            from fullmag.model.mechanics import ElasticMaterial
+            from fullmag.model.mechanics import ElasticMaterial, PiezoelectricMaterial
 
-            if not isinstance(self.material, ElasticMaterial):
+            if not isinstance(self.material, (ElasticMaterial, PiezoelectricMaterial)):
                 raise TypeError(
-                    "NonMagneticSolid.material must be an ElasticMaterial or None; "
+                    "NonMagneticSolid.material must be an ElasticMaterial, PiezoelectricMaterial, or None; "
                     f"got {type(self.material).__name__}"
                 )
 

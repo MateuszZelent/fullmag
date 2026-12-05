@@ -73,6 +73,11 @@ fm.TimeEvolution(
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     elastic_rtol: float = 1e-10,
     mechanical_dt: float | None = None,
+    kinematics: Literal["small_strain", "green_lagrange"] | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 )
 
 study.stages.add_run(
@@ -95,6 +100,11 @@ study.stages.add_run(
 | `TimeEvolution.mechanical_solver` | `Literal["auto", "direct", "iterative"]` | `"auto"` | $1$ | validated linear solver choice | linear solver policy for elastic subproblems | capability-gated by target and lane | stage mechanics policy |
 | `TimeEvolution.elastic_rtol` | `float` | `1e-10` | $1$ | strictly positive finite tolerance | Picard convergence tolerance for quasistatic elasticity | capability-gated by target and lane | `study.mechanics.picard_tolerance` |
 | `TimeEvolution.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | strictly positive finite time step when provided | optional explicit elastodynamics sub-step | capability-gated by target and lane | `study.mechanics.mechanical_dt` |
+| `TimeEvolution.kinematics` | `Literal["small_strain", "green_lagrange"] \| None` | `None` | $1$ | validated elastic kinematics override when provided | stage override selecting small-strain or Total-Lagrangian Green-Lagrange finite strain | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.kinematics` |
+| `TimeEvolution.newton_max_iterations` | `int \| None` | `None` | $1$ | strictly positive integer when provided | maximum Newton-Raphson iterations per load step for finite-strain quasistatics | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations` |
+| `TimeEvolution.newton_rtol` | `float \| None` | `None` | $1$ | strictly positive finite tolerance when provided | relative Newton-Raphson residual convergence tolerance | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.newton_rtol` |
+| `TimeEvolution.newton_atol` | `float \| None` | `None` | $\mathrm{N}$ | non-negative finite tolerance when provided | absolute Newton-Raphson residual convergence floor | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.newton_atol` |
+| `TimeEvolution.load_steps` | `int \| None` | `None` | $1$ | strictly positive integer when provided | number of incremental continuation load steps for finite-strain quasistatics | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.load_steps` |
 
 ### Executable Python example
 

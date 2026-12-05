@@ -460,6 +460,72 @@ void dg0_parity_membership_and_invalidation()
     check(output == std::array<double, 3>{7,8,9}, "failed DG0 reduction does not publish output");
     gpu_state_destroy(ctx.gpu_state.device);
 }
+void mixed_prism_dg0_parity_and_invalidation()
+{
+    using namespace fullmag::fem;
+    fullmag_fem_backend backend{};
+    const std::vector<double> nodes = {
+        0.0, 0.0, 0.0,   1.0, 0.0, 0.0,   0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,   1.0, 0.0, 1.0,   0.0, 1.0, 1.0,
+        0.0, 0.0, 2.0,   1.0, 0.0, 2.0,   0.0, 1.0, 2.0,
+    };
+    const std::vector<double> m = {
+        1,0,0, 0,1,0, 0,0,1,
+        1,0,0, 0,-1,0, 0,0,1,
+        -1,0,0, 0,1,0, 0,0,-1,
+    };
+    setup(backend, m, 3u);
+    auto &ctx = backend.context;
+    const std::array<std::array<std::uint64_t, 6>, 3> prisms{{
+        {0u, 1u, 2u, 3u, 4u, 5u},
+        {3u, 4u, 5u, 6u, 7u, 8u},
+        {0u, 1u, 2u, 6u, 7u, 8u},
+    }};
+    std::vector<MixedP1ElementMaterialTopology> topology(3u);
+    for (std::size_t e = 0; e < 3u; ++e) {
+        const auto kind = e < 2u ? MixedElementKind::prism6 : MixedElementKind::inactive_nonmagnetic;
+        check(build_mixed_p1_element_topology(kind, prisms[e].data(), 6u, nodes.data(), 9u, topology[e]),
+              "build mixed prism6 topology");
+    }
+    auto set_material = [&](double second_ms) {
+        ctx.material_fields.runtime.emplace(P1TetrahedralMaterialRealization(
+            9u, topology, {0u, 1u},
+            {MaterialCoefficientLocation::element_dg0, {8e5, second_ms, 0.0}},
+            {MaterialCoefficientLocation::uniform, {0.0}}));
+    };
+    set_material(4e5);
+    auto compare_oracle = [&](const std::vector<uint32_t> &selection, bool elements) {
+        const auto result = average(backend, selection, elements);
+        MsWeightedAos3AverageReduction oracle{};
+        if (elements) {
+            oracle = ctx.material_fields.runtime->ms_weighted_aos3_average_reduction_for_element_set(
+                m, std::vector<size_t>(selection.begin(), selection.end()));
+        } else {
+            std::vector<uint8_t> mask(9u, 0);
+            for (auto node : selection) { mask[node] = 1; }
+            oracle = ctx.material_fields.runtime->ms_weighted_aos3_average_reduction_for_node_set(m, mask);
+        }
+        for (int c = 0; c < 3; ++c) {
+            near(result[c], oracle.weighted_component_integrals[c] / oracle.denominator, 1e-14);
+        }
+    };
+    {
+        const auto setup_bytes = ctx.gpu_state.device.lifecycle.device_bytes;
+        TransferAuditScope hot_loop(ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+        compare_oracle({0, 1, 2, 3, 4, 5}, false);
+        check(ctx.gpu_state.device.lifecycle.device_bytes == setup_bytes,
+              "mixed prism6 cold hot-loop miss uses setup scratch without allocation");
+    }
+    compare_oracle({0, 1, 2, 3, 4, 5, 6, 7, 8}, false);
+    compare_oracle({0, 1, 2}, true); // includes inactive elem 2 -> excluded
+    compare_oracle({1, 0}, true);
+    const auto misses = ctx.gpu_state.device.reductions.object_average.cache_misses;
+    set_material(2e5);
+    compare_oracle({1, 0}, true);
+    check(ctx.gpu_state.device.reductions.object_average.cache_misses > misses,
+          "replaced mixed prism6 DG0 material invalidates cached ownership weights");
+    gpu_state_destroy(ctx.gpu_state.device);
+}
 } // namespace
 int main()
 {
@@ -467,6 +533,7 @@ int main()
     large_active_selectors_reuse_records();
     nodal_parity_cache_and_chunks();
     dg0_parity_membership_and_invalidation();
+    mixed_prism_dg0_parity_and_invalidation();
     dg0_large_node_selection_uses_prepared_byte_mask();
     dg0_element_set_larger_than_node_extent_uses_mask_and_rejects_shape_drift();
     std::puts("PASS: CUDA per-object magnetization averages");

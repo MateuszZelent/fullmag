@@ -14,6 +14,9 @@ import type { LiveStatusResource, SolverProfileResource } from "@/kernel/api/api
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useLayoutSelector } from "@/kernel/layout/useLayout";
 import {
+  ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
+  ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
+  ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
   SIMULATION_STAGES_EXECUTION_PATH,
@@ -158,7 +161,11 @@ import { ExplorerTreeView } from "./ExplorerTreeView";
 import { ResultContextSelector } from "./ResultContextSelector";
 import { StudyResultHistory } from "./StudyResultHistory";
 import { useAnalysisFieldOverlayResultContext } from "./useAnalysisFieldOverlayResultContext";
-import { type ExplorerModelRuntimeStatus, explorerModelRuntimeStatusEquals } from "./ExplorerModule.model";
+import {
+  type ExplorerModelRuntimeStatus,
+  explorerModelRuntimeStatusEquals,
+  publishedExplorerFrequencyResources,
+} from "./ExplorerModule.model";
 
 type TextureLoadNodeRequestedEvent =
   KernelEventMap["explorer:texture-load-node-requested"];
@@ -462,8 +469,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     modelTabActive &&
     ((sessionStatusData?.resources.artifacts_revision ?? 0) > 0 ||
       (sessionStatusData?.resources.artifact_revision ?? 0) > 0);
-  // Only fetch runtime result/artifact summaries on the Model tab when published
-  // artifacts actually exist; `stages_revision` bumps on pure model authoring edits.
+  // Artifact revisions also change when authoring imports geometry. For the
+  // Model tab, only fetch frequency-domain payloads listed in the catalog.
   const modelHasRuntimeResults = modelHasArtifacts;
   const frequencyDomainManifest = useFrequencyDomainManifestResource({
     enabled:
@@ -546,11 +553,15 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   const rebindDisabledReason = rebindCommand
     ? rebindCommand.disabledReason?.(overlayCommandContext) ?? null
     : "Analysis overlay rebind command is unavailable.";
+  const publishedModelFrequencyResources = useMemo(
+    () => publishedExplorerFrequencyResources(artifacts.data),
+    [artifacts.data],
+  );
   const frequencyDomainSpectrum = useFrequencyDomainEigenSpectrumResource({
     enabled:
       activeTab === "results" ||
-      modelHasRuntimeResults ||
-      modeVisualizationResourceActive,
+      modeVisualizationResourceActive ||
+      (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH)),
   });
   const analysisDefinitions = usePostprocessingDefinitionsResource({
     enabled: activeTab === "results",
@@ -564,13 +575,14 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     enabled: activeTab === "results",
   });
   const frequencyDomainDispersion = useFrequencyDomainEigenDispersionResource({
-    enabled: activeTab === "results" || modelHasRuntimeResults,
+    enabled: activeTab === "results" ||
+      (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH)),
   });
   const frequencyDomainResponseSweep = useFrequencyDomainResponseSweepResource({
     enabled:
       activeTab === "results" ||
-      modelHasRuntimeResults ||
-      modeVisualizationResourceActive,
+      modeVisualizationResourceActive ||
+      (modelHasArtifacts && publishedModelFrequencyResources.has(ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH)),
   });
   const runtimeSnapshot = useMemo(
     () => runtimeExplorerSnapshotFromResources({

@@ -451,7 +451,12 @@ export function hydratePhysicsModuleBaseline(input: {
           ? String(thermalNoiseRec.seed)
           : "",
     pbcAxes: pbcAxes.length > 0 ? pbcAxes : ["x"],
-    pbcDemag: pbcRec?.demag === "open" ? "open" : "truncated_images",
+    pbcDemag:
+      pbcRec?.demag === "open"
+        ? "open"
+        : pbcRec?.demag === "periodic_airbox_k0"
+          ? "periodic_airbox_k0"
+          : "truncated_images",
     pbcImagesX: pbcImageCounts[0] || 10,
     pbcImagesY: pbcImageCounts[1] || 10,
     pbcImagesZ: pbcImageCounts[2] || 10,

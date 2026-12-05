@@ -269,6 +269,136 @@ pub fn parse_canonical_fdm_periodic_axis(pair_id: &str) -> Result<usize, String>
     }
 }
 
+/// Continuum strain kinematics formulation for elasticity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ElasticKinematicsIR {
+    #[default]
+    SmallStrain,
+    GreenLagrange,
+}
+
+impl ElasticKinematicsIR {
+    pub fn is_small_strain(&self) -> bool {
+        matches!(self, Self::SmallStrain)
+    }
+}
+
+/// Finite-strain hyperelastic constitutive model (active when `kinematics == GreenLagrange`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FiniteStrainConstitutiveModelIR {
+    /// Saint Venant-Kirchhoff: `S = C : E`, `P = F S`, `Psi = 1/2 E : C : E` (full 21-constant C).
+    #[default]
+    SaintVenantKirchhoff,
+    /// Compressible Neo-Hookean (isotropic only):
+    /// `Psi = (mu/2)(tr(C) - 3) - mu ln(J) + (lambda/2)(ln J)^2`.
+    NeoHookean,
+}
+
+impl FiniteStrainConstitutiveModelIR {
+    pub fn is_default_svk(&self) -> bool {
+        matches!(self, Self::SaintVenantKirchhoff)
+    }
+}
+
+fn default_newton_max_iterations() -> u32 {
+    25
+}
+
+fn default_newton_rtol() -> f64 {
+    1.0e-10
+}
+
+fn default_newton_atol() -> f64 {
+    1.0e-12
+}
+
+fn default_load_steps() -> u32 {
+    1
+}
+
+/// Nonlinear Newton-Raphson solver parameters for finite-strain Total-Lagrangian elasticity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct NonlinearMechanicsSolverConfigIR {
+    #[serde(default = "default_newton_max_iterations")]
+    pub newton_max_iterations: u32,
+    #[serde(default = "default_newton_rtol")]
+    pub newton_rtol: f64,
+    #[serde(default = "default_newton_atol")]
+    pub newton_atol: f64,
+    #[serde(default = "default_load_steps")]
+    pub load_steps: u32,
+}
+
+impl Default for NonlinearMechanicsSolverConfigIR {
+    fn default() -> Self {
+        Self {
+            newton_max_iterations: default_newton_max_iterations(),
+            newton_rtol: default_newton_rtol(),
+            newton_atol: default_newton_atol(),
+            load_steps: default_load_steps(),
+        }
+    }
+}
+
+/// Compliant internal mechanical interface between two elastic domains (`object_a`, `object_b`).
+///
+/// Schoenberg linear-slip law on internal interface `Gamma_if` with unit normal `n` (`a -> b`):
+///   `[[sigma . n]] = 0`, `t = K_if [[u]] + D_if [[u_dot]]`,
+///   `K_if = K_n (n x n) + K_t1 (t1 x t1) + K_t2 (t2 x t2)` (SPD, `[N/m^3 = Pa/m]`),
+///   `D_if = D_n (n x n) + D_t1 (t1 x t1) + D_t2 (t2 x t2)` (PSD, `[Pa*s/m]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MechanicalInterfaceIR {
+    SchoenbergLinearSlip {
+        id: String,
+        object_a: String,
+        object_b: String,
+        /// Normal interface stiffness `K_n > 0` [N/m^3 = Pa/m].
+        k_n_pa_per_m: f64,
+        /// First tangential interface stiffness `K_t1 > 0` [N/m^3 = Pa/m].
+        k_t1_pa_per_m: f64,
+        /// Second tangential interface stiffness `K_t2 > 0` [N/m^3 = Pa/m].
+        k_t2_pa_per_m: f64,
+        /// Passive normal viscous interface damping `D_n >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_n_pa_s_per_m: f64,
+        /// Passive first tangential viscous interface damping `D_t1 >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_t1_pa_s_per_m: f64,
+        /// Passive second tangential viscous interface damping `D_t2 >= 0` [Pa*s/m].
+        #[serde(default)]
+        d_t2_pa_s_per_m: f64,
+        /// Optional explicit unit normal vector pointing from `object_a` to `object_b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f64; 3]>,
+        /// Optional reference vector defining local tangent axis `t1` (projected orthogonal to `n`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tangent_axis: Option<[f64; 3]>,
+    },
+}
+
+impl MechanicalInterfaceIR {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { id, .. } => id,
+        }
+    }
+
+    pub fn object_a(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { object_a, .. } => object_a,
+        }
+    }
+
+    pub fn object_b(&self) -> &str {
+        match self {
+            Self::SchoenbergLinearSlip { object_b, .. } => object_b,
+        }
+    }
+}
+
 /// Multi-domain elasticity module attached to an FM (`Ω_FM`) or NM (`Ω_NM`) object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObjectElasticityModuleIR {
@@ -284,6 +414,15 @@ pub struct ObjectElasticityModuleIR {
     pub absorbing_boundary: Option<crate::SpatialAbsorbingLayerIR>,
     #[serde(default)]
     pub thermal_bath_enabled: bool,
+    /// Strain kinematics (`small_strain` default, or finite-strain `green_lagrange`).
+    #[serde(default, skip_serializing_if = "ElasticKinematicsIR::is_small_strain")]
+    pub kinematics: ElasticKinematicsIR,
+    /// Hyperelastic constitutive law when `kinematics == GreenLagrange` (default SVK).
+    #[serde(
+        default,
+        skip_serializing_if = "FiniteStrainConstitutiveModelIR::is_default_svk"
+    )]
+    pub constitutive_model: FiniteStrainConstitutiveModelIR,
 }
 
 fn default_include_lattice_rotation() -> bool {
@@ -422,5 +561,99 @@ pub enum MechanicsIR {
     Elastodynamics {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mechanical_dt: Option<f64>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Piezoelectricity & Electric Boundary Conditions IR types (Track B1 / G12)
+// ---------------------------------------------------------------------------
+
+fn default_idt_bipolar() -> bool {
+    true
+}
+
+/// Coupled piezoelectric module attached to an elastic solid (`Ω_NM`) or
+/// magnetoelastic ferromagnet (`Ω_FM`) object alongside `ObjectElasticityModuleIR`.
+///
+/// Exact SI stress-charge constitutive law (IEEE Std 176-1987):
+///   `T_V = C^E_V * eps_V - e_V^T * E`
+///   `D   = e_V   * eps_V + eps^S * E`,   `E = -grad(phi_e)`,   `div(D) = rho_free`
+///
+/// Voigt order: `[11, 22, 33, 23, 13, 12]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectPiezoelectricModuleIR {
+    pub id: String,
+    pub object_id: String,
+    /// Crystal-frame piezoelectric stress tensor `e_{kI}` [C/m^2],
+    /// 3 rows (electric axes x, y, z) x 6 Voigt columns `[11, 22, 33, 23, 13, 12]`.
+    pub e_voigt_c_per_m2: [[f64; 6]; 3],
+    /// Crystal-frame symmetric SPD clamped-strain permittivity `epsilon^S` [F/m],
+    /// row-major upper triangle `[eps_11, eps_12, eps_13, eps_22, eps_23, eps_33]`.
+    pub epsilon_s_upper_f_per_m: [f64; 6],
+    /// Optional prescribed free volume charge density `rho_free` [C/m^3] (default 0.0).
+    #[serde(default)]
+    pub free_charge_density_c_per_m3: f64,
+    /// Optional explicit crystal-to-lab rotation `R in SO(3)`.
+    /// When `None`, inherits `crystal_rotation_so3` from the owner's `ObjectElasticityModuleIR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+}
+
+/// Quasi-electrostatic / piezoelectric boundary condition on `∂Ω_piezo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ElectricBoundaryConditionIR {
+    /// Prescribed Dirichlet electric potential `phi_e = voltage_v * envelope(t)` [V]
+    /// (or complex harmonic phasor `voltage_phasor_v = [Re, Im]` [V] in FrequencyResponse).
+    DirichletPotential {
+        surface: String,
+        voltage_v: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voltage_phasor_v: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<crate::TimeEnvelopeIR>,
+    },
+    /// Grounded short-circuit electrode: `phi_e = 0` [V] on `surface`.
+    Grounded {
+        surface: String,
+    },
+    /// Electrically open-circuit insulating boundary: `D · n = 0` on `surface`.
+    OpenCircuit {
+        surface: String,
+    },
+    /// Floating equipotential electrode: `phi_e = V_float` (unknown constant on `surface`)
+    /// subject to total free electrode charge constraint
+    /// `Q_0 = -∫_Γ (D · n_out) dS = ∫_Γ (D · n_in) dS = total_charge_c` [C].
+    FloatingElectrode {
+        electrode_id: String,
+        surface: String,
+        #[serde(default)]
+        total_charge_c: f64,
+    },
+    /// Interdigital transducer (IDT) alternating-finger voltage drive on `surface`.
+    ///
+    /// Periodic along unit `direction` with spatial wavelength `lambda_SAW = 2 * pitch_m`
+    /// and `finger_pairs` pairs of alternating fingers (`+V, -V` when `bipolar = true`;
+    /// `+V, 0` when `bipolar = false`).
+    IdtVoltageDrive {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        center_m: [f64; 3],
+        direction: [f64; 3],
+        pitch_m: f64,
+        finger_pairs: u32,
+        metallization_ratio: f64,
+        aperture_m: f64,
+        voltage_amplitude_v: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voltage_phasor_v: Option<[f64; 2]>,
+        frequency_hz: f64,
+        #[serde(default)]
+        phase_rad: f64,
+        #[serde(default = "default_idt_bipolar")]
+        bipolar: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<crate::TimeEnvelopeIR>,
     },
 }

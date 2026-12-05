@@ -44,6 +44,7 @@ from fullmag.meshing.quality import (
 from fullmag.meshing.fmmq import _canonical_json, build_fmmq_v2_spec, write_fmmq_v2
 from fullmag.meshing._gmsh_types import (
     MixedLayerTopologyCertificateV2,
+    MixedLayerTopologyCertificateV3,
     _build_mesh_statistics_report,
     _mesh_statistics_report_to_ir,
 )
@@ -79,15 +80,19 @@ _QUALITY_DATA_FLAG_GAMMA = 1 << 1
 _QUALITY_DATA_FLAG_VOLUME = 1 << 2
 
 
-def _mixed_certificate_wire_fields(mesh_data: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Keep legacy and schema-native v2 certificates on separate wire fields."""
+def _mixed_certificate_wire_fields(
+    mesh_data: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Keep v1, schema-native v2, and schema-native v3 certificates on separate wire fields."""
     certificate = getattr(mesh_data, "mixed_layer_topology_certificate", None)
     if certificate is None:
-        return None, None
+        return None, None, None
     payload = certificate.to_dict()
+    if isinstance(certificate, MixedLayerTopologyCertificateV3):
+        return None, None, payload
     if isinstance(certificate, MixedLayerTopologyCertificateV2):
-        return None, payload
-    return payload, None
+        return None, payload, None
+    return payload, None, None
 
 
 def _geometry_from_ir(entry: dict[str, Any]) -> Any:
@@ -103,6 +108,14 @@ def _geometry_from_ir(entry: dict[str, Any]) -> Any:
             entry["height"],
             name=entry.get("name", "cylinder"),
             axis=tuple(entry.get("axis", (0.0, 0.0, 1.0))),
+        )
+    if kind == "cone":
+        return Cone(
+            float(entry["radius_bottom"]),
+            float(entry["radius_top"]),
+            float(entry["height"]),
+            axis=tuple(entry.get("axis", (0.0, 0.0, 1.0))),
+            name=entry.get("name", "cone"),
         )
     if kind == "sin_waveguide":
         return SinWaveguide(
@@ -492,7 +505,7 @@ def _write_topology_artifact_if_needed(
     # reader-facing atomic publication point.
     artifact_stem = temporary_path.name.removeprefix(".").removesuffix(".json.tmp")
     artifact_path = target_dir / f"{artifact_stem}.json"
-    mixed_certificate_v1, mixed_certificate_v2 = _mixed_certificate_wire_fields(mesh_data)
+    mixed_certificate_v1, mixed_certificate_v2, mixed_certificate_v3 = _mixed_certificate_wire_fields(mesh_data)
     payload = {
         "schema_version": 2,
         "mesh_name": mesh_name,
@@ -514,6 +527,7 @@ def _write_topology_artifact_if_needed(
         "periodic_mesh_certificate": mesh_data.periodic_mesh_certificate,
         "mixed_layer_topology_certificate": mixed_certificate_v1,
         "mixed_layer_topology_certificate_v2": mixed_certificate_v2,
+        "mixed_layer_topology_certificate_v3": mixed_certificate_v3,
     }
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fp:
@@ -809,7 +823,7 @@ def _mesh_result_payload(
         adjacent_growth_report=growth_report,
     )
     inline_topology = topology_artifact is None
-    mixed_certificate_v1, mixed_certificate_v2 = _mixed_certificate_wire_fields(mesh)
+    mixed_certificate_v1, mixed_certificate_v2, mixed_certificate_v3 = _mixed_certificate_wire_fields(mesh)
     result: dict[str, Any] = {
         "mesh_name": mesh_name,
         "nodes": mesh.nodes.tolist() if inline_topology else [],
@@ -833,6 +847,9 @@ def _mesh_result_payload(
         ),
         "mixed_layer_topology_certificate_v2": (
             mixed_certificate_v2 if inline_topology else None
+        ),
+        "mixed_layer_topology_certificate_v3": (
+            mixed_certificate_v3 if inline_topology else None
         ),
         "generation_mode": generation_mode,
         "mesh_provenance": mesh_provenance,

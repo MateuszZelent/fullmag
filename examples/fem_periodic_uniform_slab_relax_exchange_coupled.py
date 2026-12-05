@@ -85,7 +85,7 @@ study.objects.mesh.defaults(
     narrow_regions=1,
 )
 study.build_domain_mesh()
-study.solver(dt=1e-13, g=2.115)
+study.solver(fix_dt=1e-13, g=2.115)
 
 study.stages.add_relax(
     algorithm="projected_gradient_bb",

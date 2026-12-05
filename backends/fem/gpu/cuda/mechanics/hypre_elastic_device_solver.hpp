@@ -153,6 +153,7 @@ public:
         std::string &error) const;
 
     double *fine_krot_values() noexcept { return fine_.d_Krot_val; }
+    double *fine_k_values() noexcept { return fine_.d_K_val; }
     int fine_nnz() const noexcept { return fine_.nnz; }
 #endif
 

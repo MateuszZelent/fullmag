@@ -15,6 +15,7 @@
 #include "gpu/cuda/integrators/rk/rk_exchange_energy_reductions.hpp"
 #include "gpu/cuda/integrators/rk/rk_external_energy_reductions.hpp"
 #include "gpu/cuda/integrators/rk/rk_magnetoelastic_energy_reductions.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include <string>
 
 namespace fullmag::fem {
@@ -47,6 +48,10 @@ bool gpu_rk_reduce_final_energy_terms(
     }
 
     if (!gpu_rk_reduce_final_magnetoelastic_energy_terms(ctx, stream, n, blocks, reason)) {
+        return false;
+    }
+
+    if (!gpu_mtj_reduce_energies(ctx, stream, n, reason)) {
         return false;
     }
 

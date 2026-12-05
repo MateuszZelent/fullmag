@@ -540,12 +540,14 @@ pub(super) fn execute_bias_field_sample_with_potential_publication(
         })?;
     let final_magnetization = relax_run.result.final_magnetization.clone();
     let accepted_fields_path =
-        crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+        crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
             &sample_plan.material,
+            sample_plan.mtj_interfaces.as_ref(),
         );
     let (fields_path, refresh_path) =
-        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &sample_plan.material,
+            sample_plan.mtj_interfaces.as_ref(),
         );
     let (accepted_fields, accepted_fields_json) =
         decode_bias_field_relaxation_artifact_with_bytes::<
@@ -741,6 +743,7 @@ fn bias_field_relax_plan(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR {
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: plan.mtj_interfaces.clone(),
     }
 }
 

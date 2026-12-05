@@ -18,7 +18,10 @@ import {
   buildAuthoredCpwGeometry,
   type AuthoredAntennaGeometry,
 } from "@/shared/domain/geometry/authoredMicrostripGeometry";
-import { computeSceneGeometryBoundsMeters } from "@/shared/domain/geometry/sceneGeometryBounds";
+import {
+  computeSceneGeometryBoundsMeters,
+  transformSceneGeometryBounds,
+} from "@/shared/domain/geometry/sceneGeometryBounds";
 import {
   pointInsideRegionShape,
   resolveTargetBoundsMeters,
@@ -630,32 +633,17 @@ function boundsFromGeometry(
     csgFallbackBounds?.size ??
     directPrimitiveSize ??
     [1, 1, 1];
-  const objectTranslation = asVec3(transform?.translation) ?? [0, 0, 0];
-  const geometryCenter = csgPreview?.kind === "cylinder-cylinder-difference"
+  const center = csgPreview?.kind === "cylinder-cylinder-difference"
     ? csgPreview.outerCenter
     : csgFallbackBounds?.center ?? [0, 0, 0];
-  const translation: [number, number, number] = [
-    objectTranslation[0] + geometryCenter[0],
-    objectTranslation[1] + geometryCenter[1],
-    objectTranslation[2] + geometryCenter[2],
-  ];
-  const half: [number, number, number] = [
-    size[0] / 2,
-    size[1] / 2,
-    size[2] / 2,
-  ];
-  return boundsFromMinMax(
-    [
-      translation[0] - half[0],
-      translation[1] - half[1],
-      translation[2] - half[2],
-    ],
-    [
-      translation[0] + half[0],
-      translation[1] + half[1],
-      translation[2] + half[2],
-    ],
-  );
+  const half: [number, number, number] = [size[0] / 2, size[1] / 2, size[2] / 2];
+  const bounds = transformSceneGeometryBounds({
+    center,
+    size,
+    min: [center[0] - half[0], center[1] - half[1], center[2] - half[2]],
+    max: [center[0] + half[0], center[1] + half[1], center[2] + half[2]],
+  }, transform);
+  return boundsFromMinMax(bounds.min, bounds.max);
 }
 
 function radiusSize(value: unknown): [number, number, number] | null {

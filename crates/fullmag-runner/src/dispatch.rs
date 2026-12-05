@@ -961,6 +961,39 @@ fn fem_plan_gpu_request_is_forced(requested_device: &str) -> bool {
     matches!(requested_device, "gpu" | "all_in_gpu")
 }
 
+fn fem_plan_is_mtj_coupled(plan: &FemPlanIR) -> bool {
+    plan.mtj_interfaces
+        .as_ref()
+        .is_some_and(|mtj| mtj.tunnel_transport.is_some())
+        || plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some_and(|cert| !cert.scalar_potential_tie_pairs.is_empty())
+}
+
+fn require_forced_mtj_fem_gpu_no_fallback(
+    plan: Option<&FemPlanIR>,
+    requested_device: &str,
+    resolved_engine: FemEngine,
+    fallback: Option<&ResolvedFallback>,
+) -> Result<(), RunError> {
+    if plan.is_some_and(fem_plan_is_mtj_coupled)
+        && fem_plan_gpu_request_is_forced(requested_device)
+        && resolved_engine != FemEngine::NativeGpu
+    {
+        return Err(RunError {
+            message: format!(
+                "mtj_forced_gpu_fallback_forbidden: forced GPU requested for FEM MTJ plan cannot fall back to CPU ({})",
+                fallback
+                    .map(|f| f.message.as_str())
+                    .unwrap_or("native FEM GPU unavailable")
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn fem_gpu_min_nodes_threshold() -> Option<usize> {
     match std::env::var("FULLMAG_FEM_GPU_MIN_NODES") {
         Ok(raw) => match raw.trim().parse::<usize>() {
@@ -1518,6 +1551,7 @@ fn resolve_fem_engine_with_registry(
         }
     }
 
+    require_forced_mtj_fem_gpu_no_fallback(plan, &requested_device, engine, fallback.as_ref())?;
     let fem_crossover_decision = reconcile_pinned_fem_crossover_decision(
         fem_crossover_decision,
         &resolved.device,
@@ -1900,12 +1934,19 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     }
     let fem_crossover_decision =
         (requested_device == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
-    apply_fem_gpu_plan_constraints(
+    let result = apply_fem_gpu_plan_constraints(
         plan,
         resolve_fem_engine_with_effective_request(problem, &requested_device)?,
         fem_plan_gpu_request_is_forced(&requested_device),
         fem_crossover_decision,
-    )
+    )?;
+    require_forced_mtj_fem_gpu_no_fallback(
+        Some(plan),
+        &requested_device,
+        result.engine,
+        result.fallback.as_ref(),
+    )?;
+    Ok(result)
 }
 
 pub(crate) fn snapshot_fdm_preview(
@@ -2675,6 +2716,7 @@ fn execute_pure_elastic_native_fem(
     };
     let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     let initial_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let initial_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     let mut provenance = ExecutionProvenance {
         execution_engine: if use_gpu {
             "fem_native_gpu".to_string()
@@ -2688,6 +2730,7 @@ fn execute_pure_elastic_native_fem(
         resolved_linear_solver: initial_resolved_solver,
         fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
         fem_mechanics_v21_telemetry: initial_v21_telemetry,
+        piezoelectric_telemetry: initial_piezo_telemetry,
         ..ExecutionProvenance::default()
     };
     let mut artifacts = match artifact_writer {
@@ -2720,7 +2763,7 @@ fn execute_pure_elastic_native_fem(
             ..StepStats::default()
         };
         backend.populate_mechanics_step_stats(&mut s)?;
-        s.e_total = s.e_el + s.e_kin_el;
+        s.e_total = s.e_el + s.e_kin_el + s.e_elec;
         Ok(s)
     };
 
@@ -2833,6 +2876,7 @@ fn execute_pure_elastic_native_fem(
 
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     let final_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+    let final_piezo_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     let mut provenance_changed = false;
     if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
         provenance.resolved_linear_solver = resolved_solver;
@@ -2840,6 +2884,10 @@ fn execute_pure_elastic_native_fem(
     }
     if final_v21_telemetry != provenance.fem_mechanics_v21_telemetry {
         provenance.fem_mechanics_v21_telemetry = final_v21_telemetry;
+        provenance_changed = true;
+    }
+    if final_piezo_telemetry != provenance.piezoelectric_telemetry {
+        provenance.piezoelectric_telemetry = final_piezo_telemetry;
         provenance_changed = true;
     }
     if provenance_changed {
@@ -4297,6 +4345,7 @@ fn execute_native_fem(
         provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
         provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
         provenance.fem_mechanics_v21_telemetry = backend.mechanics_v21_telemetry_provenance()?;
+        provenance.piezoelectric_telemetry = backend.mechanics_piezo_telemetry_provenance()?;
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
@@ -5511,6 +5560,7 @@ mod tests {
             mfem_device_string: None,
             dmi_interface_normal: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         }
     }
 
@@ -5606,6 +5656,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
             include_mechanics: false,
             mechanical_plan: None,
             equilibrium_mechanics: None,

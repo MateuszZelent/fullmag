@@ -54,7 +54,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error, double *out_susceptibility = nullptr);
+    std::string &error, double *out_susceptibility = nullptr,
+    const std::vector<Complex> *f_phi_drive_opt = nullptr);
 
 #endif // FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_CUDSS_ENABLED
 

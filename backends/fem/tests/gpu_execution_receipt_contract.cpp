@@ -268,6 +268,9 @@ void mechanics_linear_solve_bits_are_validated() {
     check(FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG ==
               FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
           "mechanics Krylov AMG bit must match public ABI");
+    check(FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE ==
+              FULLMAG_FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE,
+          "piezoelectric Gauss solve bit must match public ABI");
 
     const uint64_t base =
         FEM_GPU_OPERATOR_EXCHANGE |
@@ -280,6 +283,9 @@ void mechanics_linear_solve_bits_are_validated() {
                  FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
              FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
                  FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+             FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+                 FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+                 FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE,
          }) {
         FemGpuExecutionReceiptRuntimeState state{};
         const uint64_t required = base | valid_mech;
@@ -306,6 +312,7 @@ void mechanics_linear_solve_bits_are_validated() {
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE),
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG),
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG),
+             static_cast<uint64_t>(FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE),
          }) {
         FemGpuExecutionReceiptRuntimeState state{};
         const uint64_t required = base | invalid_mech;

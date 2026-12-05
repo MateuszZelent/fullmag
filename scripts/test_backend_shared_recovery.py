@@ -16,7 +16,10 @@ import test_docker_backend_dev as fixtures
 class SharedRecoveryTests(unittest.TestCase):
     def test_mismatched_ready_candidate_is_preserved_and_unsafe_candidates_are_refused(self):
         import backend_shared_recovery as recovery
-        for mutation in (None, "crash", "legacy", "namespace-symlink", "marker", "artifact", "symlink", "collision", "extra", "group", "rotation"):
+        for mutation in (
+            None, "crash", "legacy", "missing-binding", "legacy-missing-binding",
+            "namespace-symlink", "marker", "artifact", "symlink", "collision", "extra", "group", "rotation",
+        ):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 fixture = fixtures.BackendPackageTests()
@@ -39,8 +42,11 @@ class SharedRecoveryTests(unittest.TestCase):
                 receipt = fixture._receipt_for_manifest(records, manifest, toolchain)
                 identity = backend._shared_package_identity(manifest_path, toolchain, None)
                 receipt["source"]["runtime_source_digest"] = "b" * 64
-                receipt["shared_package"] = {"schema": shared.SCHEMA,
-                    "key": shared.key_for(identity), "inputs": identity}
+                if mutation in ("missing-binding", "legacy-missing-binding"):
+                    receipt["operation"] = "direct-compose-build"
+                else:
+                    receipt["shared_package"] = {"schema": shared.SCHEMA,
+                        "key": shared.key_for(identity), "inputs": identity}
                 backend._write_json(candidate / "backend-build-receipt.json", receipt, "mismatched receipt")
                 quarantine = control / backend.PACKAGE_QUARANTINE_DIRNAME
                 archive = quarantine / recovery.QUARANTINE_NAMESPACE
@@ -69,9 +75,14 @@ class SharedRecoveryTests(unittest.TestCase):
                     for p in candidate.rglob("*") if p.is_file() and not p.is_symlink()}
                 with patch.object(shared, "ROOT", store_root), patch.dict(os.environ, {
                         "FULLMAG_SHARED_BACKEND_STORE": str(store_root),
+                        "FULLMAG_PRIVATE_GROUP_STORAGE": "" if mutation == "legacy-missing-binding" else "group-volume-v1",
                         "FULLMAG_SHARED_BACKEND_GROUP": "foreign" if mutation == "group" else group}), \
                         patch.object(shared.Entry, "publish", side_effect=AssertionError("must not publish")):
-                    if mutation not in (None, "crash", "legacy"):
+                    if mutation == "legacy-missing-binding":
+                        recovery.recover_ready(backend, package, control, build)
+                        self.assertTrue(candidate.exists())
+                        continue
+                    if mutation not in (None, "crash", "legacy", "missing-binding"):
                         with self.assertRaises((backend.BackendBuildError, shared.StoreError)):
                             recovery.recover_ready(backend, package, control, build)
                         self.assertTrue(candidate.exists())

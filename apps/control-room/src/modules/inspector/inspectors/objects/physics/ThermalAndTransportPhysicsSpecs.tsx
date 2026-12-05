@@ -457,6 +457,7 @@ export function buildThermalElasticAndPbcRows(
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "periodic_bc",
       options: [
         { value: "truncated_images", label: "Truncated images" },
+        { value: "periodic_airbox_k0", label: "Periodic airbox k=0" },
         { value: "open", label: "Open (no demag)" },
       ],
       validate: (val: string, d: PhysicsModuleDraft) => {
@@ -467,7 +468,7 @@ export function buildThermalElasticAndPbcRows(
           studyRec?.demag_enabled !== false &&
           val === "open"
         ) {
-          return "Periodic axes with active demagnetization require 'Truncated images'.";
+          return "Periodic axes with active demagnetization require 'Truncated images' or 'Periodic airbox k=0'.";
         }
         return null;
       },

@@ -182,6 +182,10 @@ export default function StatusBarModule() {
     (status) => status.data?.runtime_bundle_version ?? null,
     { enabled: liveEnabled },
   );
+  const domainGenerationId = useSessionStatusSelector(
+    (status) => status.data?.domain.generation_id ?? null,
+    { enabled: liveEnabled },
+  );
   const meshRevision = useSessionStatusSelector(
     (status) => status.data?.resources.mesh_revision ?? null,
     { enabled: liveEnabled },
@@ -322,6 +326,7 @@ export default function StatusBarModule() {
   const mesh = buildStatusBarMeshModel({
     activeBuildStatus:
       typeof activeBuild?.status === "string" ? activeBuild.status : null,
+    domainGenerationId: mounted ? domainGenerationId : null,
     manifestSourceSceneRevision: femMeshActive
       ? meshManifest.data?.source_scene_revision
       : null,

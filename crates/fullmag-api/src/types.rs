@@ -3179,6 +3179,8 @@ mod tests {
             antenna_spectrum_requests: Vec::new(),
             elasticity_modules: Vec::new(),
             magnetoelastic_modules: Vec::new(),
+            piezoelectric_modules: Vec::new(),
+            electric_bcs: Vec::new(),
             excitation_analysis: None,
         }
     }

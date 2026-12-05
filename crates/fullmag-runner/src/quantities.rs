@@ -163,6 +163,10 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::Pressure
         | QuantityId::OmegaLatDot
         | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
+        QuantityId::PhiE | QuantityId::EField | QuantityId::DField => plan
+            .elastodynamics
+            .as_ref()
+            .is_some_and(|elasto| elasto.has_piezoelectricity),
         QuantityId::HTherm => plan
             .temperature
             .is_some_and(|temperature| temperature > 0.0),
@@ -276,6 +280,10 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::Pressure
         | QuantityId::OmegaLatDot
         | QuantityId::SigmaEdh => plan.elastodynamics.is_some(),
+        QuantityId::PhiE | QuantityId::EField | QuantityId::DField => plan
+            .elastodynamics
+            .as_ref()
+            .is_some_and(|elasto| elasto.has_piezoelectricity),
         QuantityId::HOe => plan
             .mtj_transport
             .as_ref()
@@ -448,6 +456,9 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::Pressure
         | QuantityId::OmegaLatDot
         | QuantityId::SigmaEdh
+        | QuantityId::PhiE
+        | QuantityId::EField
+        | QuantityId::DField
         | QuantityId::ModeHybridizationIndex
         | QuantityId::MtjResistance
         | QuantityId::MtjConductance
@@ -752,6 +763,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         }
     }
 

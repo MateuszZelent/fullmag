@@ -20,6 +20,32 @@ struct P1TetrahedronMaterialTopology {
     double volume_m3 = 0.0;
 };
 
+enum class MixedElementKind : std::uint8_t {
+    tet4 = 0,
+    prism6 = 1,
+    inactive_nonmagnetic = 2,
+};
+
+struct MixedP1ElementMaterialTopology {
+    MixedElementKind kind = MixedElementKind::tet4;
+    std::array<std::uint64_t, 8> node_ids{};
+    std::size_t arity = 4;
+    double volume_m3 = 0.0;
+    // Exact element nodal integrals ∫_e N_a dV [m^3] and element consistent
+    // mass matrix entries ∫_e N_a N_b dV [m^3] stored row-major (arity x arity).
+    // Supports straight and tapered frustum prism6 elements exactly.
+    std::array<double, 8> nodal_volumes_m3{};
+    std::array<double, 64> mass_matrix_m3{};
+};
+
+bool build_mixed_p1_element_topology(
+    MixedElementKind kind,
+    const std::uint64_t *node_ids,
+    std::size_t arity,
+    const double *nodes_xyz,
+    std::size_t node_count,
+    MixedP1ElementMaterialTopology &out_topology);
+
 enum class MaterialCoefficientLocation : std::uint8_t {
     uniform = 0,
     nodal_p1 = 1,
@@ -57,6 +83,13 @@ public:
     P1TetrahedralMaterialRealization(
         std::size_t node_count,
         std::vector<P1TetrahedronMaterialTopology> elements,
+        std::vector<std::size_t> active_element_ordinals,
+        MaterialCoefficientValues ms,
+        MaterialCoefficientValues a);
+
+    P1TetrahedralMaterialRealization(
+        std::size_t node_count,
+        std::vector<MixedP1ElementMaterialTopology> elements,
         std::vector<std::size_t> active_element_ordinals,
         MaterialCoefficientValues ms,
         MaterialCoefficientValues a);
@@ -110,6 +143,10 @@ public:
     // Versioned digest of topology, active scope, location tags, and values.
     std::uint64_t material_realization_hash() const noexcept;
 
+    bool has_mixed_topology() const noexcept;
+    const MixedP1ElementMaterialTopology &mixed_element_topology(std::size_t element_ordinal) const;
+    std::vector<double> ms_weighted_nodal_mass() const;
+
 private:
     MsWeightedAos3AverageReduction reduce_ms_weighted_aos3_average(
         const std::vector<double> &aos3_nodal_values,
@@ -118,6 +155,8 @@ private:
 
     std::size_t node_count_ = 0;
     std::vector<P1TetrahedronMaterialTopology> elements_;
+    std::vector<MixedP1ElementMaterialTopology> mixed_elements_;
+    bool is_mixed_ = false;
     std::vector<std::size_t> active_element_ordinals_;
     bool active_element_ordinals_sorted_ = true;
     MaterialCoefficientValues ms_;

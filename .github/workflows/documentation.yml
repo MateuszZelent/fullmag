@@ -46,6 +46,23 @@ jobs:
         with:
           path: public_docs/site/_build/html
 
+      - name: Wait for GitHub Pages artifact metadata visibility
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+              --jq '.artifacts[].name' 2>/dev/null | grep -Fxq "github-pages"; then
+              echo "GitHub Pages artifact metadata visible on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Waiting for github-pages artifact metadata (attempt ${attempt}/20)..."
+            sleep 3
+          done
+          echo "Proceeding after bounded wait for github-pages artifact metadata."
+
       - name: Deploy public documentation
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

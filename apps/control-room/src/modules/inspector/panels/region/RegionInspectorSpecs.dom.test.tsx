@@ -839,6 +839,7 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
       revision: 32,
       objects: [{ id: "film", role: "magnet", magnetization_ref: "mag:film:uniform" }],
       magnetization_assets: [{ id: "mag:film:uniform" }],
+      study: { exchange_enabled: true },
     } as unknown as ReturnType<typeof buildDefaultSceneData>;
     const kernel = {
       api: {

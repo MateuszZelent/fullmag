@@ -160,6 +160,16 @@ pub struct RunResult {
     pub completion: Option<StageCompletionIR>,
 }
 
+pub fn plan_has_mtj_surface_terms(
+    mtj: Option<&fullmag_ir::ResolvedFemMtjInterfacesIR>,
+) -> bool {
+    mtj.is_some_and(|interfaces| {
+        !interfaces.interlayer_couplings.is_empty()
+            || !interfaces.exchange_bias_interfaces.is_empty()
+            || !interfaces.interfacial_anisotropies.is_empty()
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CertifiedFemEquilibriumFields {
@@ -169,6 +179,8 @@ pub struct CertifiedFemEquilibriumFields {
     pub h_ext_a_per_m: Vec<[f64; 3]>,
     #[serde(default, deserialize_with = "deserialize_present_certificate_view", skip_serializing_if = "Option::is_none")]
     pub h_anisotropy_a_per_m: Option<Vec<[f64; 3]>>,
+    #[serde(default, deserialize_with = "deserialize_present_certificate_view", skip_serializing_if = "Option::is_none")]
+    pub h_mtj_a_per_m: Option<Vec<[f64; 3]>>,
     pub h_eff_a_per_m: Vec<[f64; 3]>,
     pub phi_a: Vec<f64>,
     pub content_sha256: String,
@@ -202,6 +214,20 @@ impl CertifiedFemEquilibriumFields {
         }
     }
 
+    /// Select exact producer/consumer paths for a planned FEM run, promoting to `.v3`
+    /// when MTJ interface surface terms are present.
+    pub fn artifact_paths_for_plan(
+        material: &fullmag_ir::MaterialIR,
+        mtj: Option<&fullmag_ir::ResolvedFemMtjInterfacesIR>,
+    ) -> (&'static str, &'static str) {
+        if plan_has_mtj_surface_terms(mtj) {
+            ("equilibrium/certified_fem_equilibrium_fields.v3.json",
+             "equilibrium/recomputed_fem_linearization_certificate.v3.json")
+        } else {
+            Self::artifact_paths_for_material(material)
+        }
+    }
+
     /// Select the independent accepted endpoint payload for the same schema
     /// family as the certified/recomputed field payload.
     ///
@@ -217,12 +243,25 @@ impl CertifiedFemEquilibriumFields {
         }
     }
 
+    /// Select the independent accepted endpoint payload for a planned FEM run.
+    pub fn accepted_artifact_path_for_plan(
+        material: &fullmag_ir::MaterialIR,
+        mtj: Option<&fullmag_ir::ResolvedFemMtjInterfacesIR>,
+    ) -> &'static str {
+        if plan_has_mtj_surface_terms(mtj) {
+            "equilibrium/accepted_fem_equilibrium_fields.v3.json"
+        } else {
+            Self::accepted_artifact_path_for_material(material)
+        }
+    }
+
     pub fn from_fields(
         h_ex_a_per_m: Vec<[f64; 3]>, h_demag_a_per_m: Vec<[f64; 3]>,
         h_ext_a_per_m: Vec<[f64; 3]>, h_eff_a_per_m: Vec<[f64; 3]>, phi_a: Vec<f64>,
     ) -> Result<Self, RunError> {
-        Self::from_optional_anisotropy_fields(h_ex_a_per_m, h_demag_a_per_m,
-            h_ext_a_per_m, None, h_eff_a_per_m, phi_a)
+        Self::from_fields_with_optional_anisotropy_and_mtj(
+            h_ex_a_per_m, h_demag_a_per_m, h_ext_a_per_m, None, None, h_eff_a_per_m, phi_a,
+        )
     }
 
     pub fn from_fields_with_anisotropy(
@@ -230,18 +269,30 @@ impl CertifiedFemEquilibriumFields {
         h_ext_a_per_m: Vec<[f64; 3]>, h_anisotropy_a_per_m: Vec<[f64; 3]>,
         h_eff_a_per_m: Vec<[f64; 3]>, phi_a: Vec<f64>,
     ) -> Result<Self, RunError> {
-        Self::from_optional_anisotropy_fields(h_ex_a_per_m, h_demag_a_per_m,
-            h_ext_a_per_m, Some(h_anisotropy_a_per_m), h_eff_a_per_m, phi_a)
+        Self::from_fields_with_optional_anisotropy_and_mtj(
+            h_ex_a_per_m,
+            h_demag_a_per_m,
+            h_ext_a_per_m,
+            Some(h_anisotropy_a_per_m),
+            None,
+            h_eff_a_per_m,
+            phi_a,
+        )
     }
 
-    fn from_optional_anisotropy_fields(
-        h_ex_a_per_m: Vec<[f64; 3]>, h_demag_a_per_m: Vec<[f64; 3]>,
-        h_ext_a_per_m: Vec<[f64; 3]>, h_anisotropy_a_per_m: Option<Vec<[f64; 3]>>,
-        h_eff_a_per_m: Vec<[f64; 3]>, phi_a: Vec<f64>,
+    pub fn from_fields_with_optional_anisotropy_and_mtj(
+        h_ex_a_per_m: Vec<[f64; 3]>,
+        h_demag_a_per_m: Vec<[f64; 3]>,
+        h_ext_a_per_m: Vec<[f64; 3]>,
+        h_anisotropy_a_per_m: Option<Vec<[f64; 3]>>,
+        h_mtj_a_per_m: Option<Vec<[f64; 3]>>,
+        h_eff_a_per_m: Vec<[f64; 3]>,
+        phi_a: Vec<f64>,
     ) -> Result<Self, RunError> {
         let node_count = h_eff_a_per_m.len();
         let mut views = vec![&h_ex_a_per_m, &h_demag_a_per_m, &h_ext_a_per_m, &h_eff_a_per_m];
         if let Some(anisotropy) = &h_anisotropy_a_per_m { views.push(anisotropy); }
+        if let Some(mtj) = &h_mtj_a_per_m { views.push(mtj); }
         if node_count == 0 || phi_a.len() != node_count
             || views.iter().any(|values| values.len() != node_count)
             || views.iter().flat_map(|values| values.iter()).flatten().any(|value| !value.is_finite())
@@ -249,11 +300,16 @@ impl CertifiedFemEquilibriumFields {
         {
             return Err(RunError { message: "certified FEM equilibrium fields are incomplete or non-finite".to_string() });
         }
+        let schema_version = if h_mtj_a_per_m.is_some() {
+            "CertifiedFemEquilibriumFields.v3"
+        } else if h_anisotropy_a_per_m.is_some() {
+            "CertifiedFemEquilibriumFields.v2"
+        } else {
+            "CertifiedFemEquilibriumFields.v1"
+        };
         let mut value = Self {
-            schema_version: if h_anisotropy_a_per_m.is_some() {
-                "CertifiedFemEquilibriumFields.v2"
-            } else { "CertifiedFemEquilibriumFields.v1" }.to_string(),
-            h_ex_a_per_m, h_demag_a_per_m, h_ext_a_per_m, h_anisotropy_a_per_m,
+            schema_version: schema_version.to_string(),
+            h_ex_a_per_m, h_demag_a_per_m, h_ext_a_per_m, h_anisotropy_a_per_m, h_mtj_a_per_m,
             h_eff_a_per_m, phi_a, content_sha256: String::new(),
         };
         value.content_sha256 = certified_equilibrium_fields_sha256(&value);
@@ -274,6 +330,10 @@ pub(crate) fn certified_equilibrium_fields_sha256(
         &fields.h_eff_a_per_m,
     ];
     if let Some(anisotropy) = &fields.h_anisotropy_a_per_m { views.insert(2, anisotropy); }
+    if let Some(mtj) = &fields.h_mtj_a_per_m {
+        let insert_idx = views.len() - 1;
+        views.insert(insert_idx, mtj);
+    }
     for vectors in views {
         hash.update((vectors.len() as u64).to_le_bytes());
         for vector in vectors {
@@ -308,6 +368,8 @@ pub struct RecomputedFemLinearizationCertificateV1 {
     pub max_h_ext_difference_a_per_m: f64,
     #[serde(default, deserialize_with = "deserialize_present_certificate_view", skip_serializing_if = "Option::is_none")]
     pub max_h_anisotropy_difference_a_per_m: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_present_certificate_view", skip_serializing_if = "Option::is_none")]
+    pub max_h_mtj_difference_a_per_m: Option<f64>,
     pub max_h_eff_difference_a_per_m: f64,
     pub max_phi_difference_a: f64,
     pub field_absolute_tolerance_a_per_m: f64,
@@ -716,9 +778,15 @@ pub struct StepStats {
     pub e_el: f64,
     #[serde(default, alias = "E_kin_el")]
     pub e_kin_el: f64,
+    #[serde(default, alias = "E_elec")]
+    pub e_elec: f64,
+    #[serde(default, alias = "H_piezo")]
+    pub h_piezo: f64,
     pub e_total: f64,
     #[serde(default)]
     pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub gauss_residual_norm: f64,
     #[serde(default)]
     pub mech_amg_coarse_relax_type: i32,
     #[serde(default)]
@@ -1144,8 +1212,11 @@ impl Default for StepStats {
             e_mel: 0.0,
             e_el: 0.0,
             e_kin_el: 0.0,
+            e_elec: 0.0,
+            h_piezo: 0.0,
             e_total: 0.0,
             elastic_residual_norm: 0.0,
+            gauss_residual_norm: 0.0,
             mech_amg_coarse_relax_type: 0,
             mech_max_pcg_iters: 0,
             mech_dt_refactor_count: 0,
@@ -1971,8 +2042,11 @@ impl StepStats {
             e_mel: self.e_mel,
             e_el: self.e_el,
             e_kin_el: self.e_kin_el,
+            e_elec: self.e_elec,
+            h_piezo: self.h_piezo,
             e_total: self.e_total,
             elastic_residual_norm: self.elastic_residual_norm,
+            gauss_residual_norm: self.gauss_residual_norm,
             max_dm_dt: self.max_dm_dt,
             max_h_eff: self.max_h_eff,
             max_h_demag: self.max_h_demag,
@@ -4823,6 +4897,18 @@ pub struct FemMechanicsV21Telemetry {
     pub max_pressure_residual_rel: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PiezoelectricExecutionTelemetry {
+    pub piezo_active: bool,
+    pub potential_order: u32,
+    pub potential_dofs: u64,
+    pub floating_electrode_dofs: u64,
+    pub e_elec_j: f64,
+    pub h_piezo_j: f64,
+    pub gauss_residual_norm: f64,
+    pub max_abs_phi_e_v: f64,
+}
+
 /// Included in artifact metadata for reproducibility.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionProvenance {
@@ -4882,6 +4968,10 @@ pub struct ExecutionProvenance {
     /// Barnett gyromagnetic coupling, Nanson shape-rotation activation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_mechanics_v21_telemetry: Option<FemMechanicsV21Telemetry>,
+    /// Native FDM/FEM coupled piezoelectricity telemetry (potential DOFs, electrostatic energy,
+    /// electric enthalpy, and Gauss residual norm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piezoelectric_telemetry: Option<PiezoelectricExecutionTelemetry>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.
@@ -5825,6 +5915,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         }
     }
 
@@ -5870,6 +5961,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
             include_mechanics: false,
             mechanical_plan: None,
             equilibrium_mechanics: None,

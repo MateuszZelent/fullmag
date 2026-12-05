@@ -42,7 +42,8 @@ RigidDisplacements lowest_rigid_displacements(const CoupledMagnonPolaronPencil &
     RigidDisplacements basis;
     std::vector<std::vector<double>> echelon;
     auto add = [&](std::vector<double> x) {
-        if (x.empty() || !in_kernel(p.K_uu_s, x) || !in_kernel(p.A_qu_s, x)) return;
+        if (x.empty() || !in_kernel(p.K_uu_s, x) || !in_kernel(p.A_qu_s, x) ||
+            !in_kernel(p.A_phiu_s, x) || (p.n_p > 0 && !in_kernel(p.B_pu_s, x))) return;
         auto y = x;
         for (size_t j = 0; j < echelon.size(); ++j) {
             const double scale = y[basis.pins[j]];
@@ -78,7 +79,8 @@ RigidDisplacements lowest_rigid_displacements(const CoupledMagnonPolaronPencil &
     // small reference pencils. Never construct a dense null basis on a large mesh.
     if (p.n_u <= 768) {
         std::vector<bool> nonzero(p.n_u);
-        for (const auto *a : {&p.K_uu_s, &p.A_qu_s}) {
+        for (const auto *a : {&p.K_uu_s, &p.A_qu_s, &p.A_phiu_s, &p.B_pu_s}) {
+            if (a->empty()) continue;
             for (size_t j = 0; j < a->values.size(); ++j)
                 if (a->values[j] != Complex{}) nonzero[a->col_indices[j]] = true;
         }
@@ -97,16 +99,17 @@ bool solve_complete_lowest(const CoupledMagnonPolaronPencil &p, const MagnonPola
                            const LowestDenseOps &ops, MagnonPolaronEigenResult &out, std::string &error)
 {
     using Matrix = std::vector<Complex>;
-    const int64_t total = int64_t{p.n_q} + p.n_phi + 2 * int64_t{p.n_u};
-    if (p.n_q < 0 || p.n_phi < 0 || p.n_u < 0 || total < 1 || total > 768) {
+    const int n_alg = p.n_alg();
+    const int64_t total = int64_t{p.n_q} + n_alg + 2 * int64_t{p.n_u};
+    if (p.n_q < 0 || p.n_phi < 0 || p.n_p < 0 || p.n_u < 0 || total < 1 || total > 768) {
         error = "Lowest cannot certify this pencil by sparse inertia; the complete " +
             std::string(ops.family) + " solver supports at most 768 descriptor DOFs (requested " +
             std::to_string(total) + ")";
         return false;
     }
-    const int n = static_cast<int>(total), d = n - p.n_phi, q = p.n_q;
+    const int n = static_cast<int>(total), d = n - n_alg, q = p.n_q;
     if (d == 0) { error = "Lowest pencil has no finite dynamic degrees of freedom"; return false; }
-    const auto full_index = [&](int k) { return k < q ? k : k + p.n_phi; };
+    const auto full_index = [&](int k) { return k < q ? k : k + n_alg; };
     // All dense arrays are column major. 768 bounds index products, cubic work
     // and each square complex array (at most 9 MiB), before vendor workspace.
     ComplexCsrMatrix L, iB;
@@ -116,8 +119,8 @@ bool solve_complete_lowest(const CoupledMagnonPolaronPencil &p, const MagnonPola
     for (int r = 0; r < n; ++r) {
         for (int j = L.row_offsets[r]; j < L.row_offsets[r + 1]; ++j) {
             const int c = L.col_indices[j];
-            if (c >= q && c < q + p.n_phi) F[r + c * n] = -L.values[j];
-            else X[r + (c < q ? c : c - p.n_phi) * n] = L.values[j];
+            if (c >= q && c < q + n_alg) F[r + c * n] = -L.values[j];
+            else X[r + (c < q ? c : c - n_alg) * n] = L.values[j];
             real_time_operator = real_time_operator && L.values[j].imag() == 0.0;
         }
         for (int j = iB.row_offsets[r]; j < iB.row_offsets[r + 1]; ++j) {
@@ -157,7 +160,7 @@ bool solve_complete_lowest(const CoupledMagnonPolaronPencil &p, const MagnonPola
                 value += iB.values[j] * X[iB.col_indices[j] + n * c];
             for (int j = L.row_offsets[r]; j < L.row_offsets[r + 1]; ++j) {
                 const int k = L.col_indices[j];
-                if (k >= q && k < q + p.n_phi) value -= L.values[j] * X[k + n * c];
+                if (k >= q && k < q + n_alg) value -= L.values[j] * X[k + n * c];
             }
             rhs[r + n * c] = value;
         }
@@ -291,9 +294,11 @@ bool solve_complete_lowest(const CoupledMagnonPolaronPencil &p, const MagnonPola
             for (int k = 0; k < z; ++k) y[r] += T[r + d * k] * cy[k] / lambda[j];
         }
         for (auto it = reflectors.rbegin(); it != reflectors.rend(); ++it) reflect(*it, y);
-        Matrix phi(p.n_phi);
+        Matrix phi(p.n_phi), p_tilde(p.n_p);
         for (int r = 0; r < p.n_phi; ++r)
             for (int c = 0; c < d; ++c) phi[r] += X[q + r + n * c] * y[c];
+        for (int r = 0; r < p.n_p; ++r)
+            for (int c = 0; c < d; ++c) p_tilde[r] += X[q + p.n_phi + r + n * c] * y[c];
         Matrix mag(y.begin(), y.begin() + q), u(y.begin() + q, y.begin() + q + p.n_u),
                v(y.begin() + q + p.n_u, y.end());
         double v_error = 0, v_scale = 0;
@@ -305,7 +310,9 @@ bool solve_complete_lowest(const CoupledMagnonPolaronPencil &p, const MagnonPola
         if (!(v_error <= opts.modal_residual_tol * opts.modal_residual_tol * v_scale)) {
             error = "Lowest eigenvector failed the descriptor velocity-displacement identity"; return false;
         }
-        auto mode = unscale_and_certify_mode(p, lambda[j] * p.scales.omega_ref_rad_s, mag, phi, u, &v);
+        auto mode = unscale_and_certify_mode(
+            p, lambda[j] * p.scales.omega_ref_rad_s, mag, phi, u, &v,
+            p.n_p > 0 ? &p_tilde : nullptr);
         if (!std::isfinite(mode.max_block_residual) || mode.max_block_residual > opts.modal_residual_tol) {
             error = "Lowest positive mode failed the original descriptor block residual";
             return false;
@@ -334,7 +341,8 @@ bool solve_magnon_polaron_lowest(
     auto h = p.build_scaled_static_hessian_3block();
     const auto rigid = lowest_rigid_displacements(p);
     const auto &pins = rigid.pins;
-    const int off_u = p.n_q + p.n_phi;
+    const int n_alg = p.n_alg();
+    const int off_u = p.n_q + n_alg;
 
     // Removing one independent displacement per known null direction is a
     // congruent restriction on the energetic complement. Pinning only changes
@@ -365,9 +373,9 @@ bool solve_magnon_polaron_lowest(
         error = static_error + ". " + error;
         return false;
     }
-    if (negative != p.n_phi) return solve_full(p, opts, out, error);
+    if (negative != n_alg) return solve_full(p, opts, out, error);
 
-    const int base = p.n_phi + static_cast<int>(pins.size());
+    const int base = n_alg + static_cast<int>(pins.size());
     const int max_positive = p.n_q / 2 + p.n_u - static_cast<int>(pins.size());
     if (opts.requested_mode_count > max_positive) {
         error = "Lowest requested more oscillatory modes than the certified conservative pencil contains";

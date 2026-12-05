@@ -193,6 +193,13 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
     signature = mix_signature(
         signature, double_signature(ctx.magnetoelastic.b2));
     signature = mix_signature(signature, ctx.material_fields.Ms_field.size());
+    for (double value : ctx.material_fields.Ms_element_field) {
+        signature = mix_signature(signature, double_signature(value));
+    }
+    for (double value : ctx.material_fields.A_element_field) {
+        signature = mix_signature(signature, double_signature(value));
+    }
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.exchange.mfem.use_consistent_mass));
     signature = mix_signature(signature, ctx.material_fields.A_field.size());
     signature = mix_signature(signature, ctx.material_fields.Ku_field.size());
     signature = mix_signature(signature, ctx.material_fields.Ku2_field.size());

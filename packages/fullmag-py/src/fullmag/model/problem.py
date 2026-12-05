@@ -67,6 +67,7 @@ from fullmag.model.mechanics import (
     AcousticDrive,
     ElasticBody,
     ElasticMaterial,
+    ElectricBoundary,
     EquilibriumMechanicalState,
     HarmonicSurfaceTraction,
     IdtSurfaceTraction,
@@ -75,7 +76,10 @@ from fullmag.model.mechanics import (
     MechanicalLoad,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
+    ObjectPiezoelectricModule,
     PicosecondLaserStrain,
+    PiezoelectricMaterial,
+    SchoenbergInterface,
 )
 from fullmag.model.physics_scope import build_physics_graph
 from fullmag.model.parameters import ParameterLibrary
@@ -167,6 +171,7 @@ def _fem_resolved_mesh_policy_sha256(
         ARTIFACT_SCHEMA_V2,
         MIXED_CERTIFIER_ALGORITHM,
         MIXED_CERTIFIER_ALGORITHM_V2,
+        MIXED_CERTIFIER_ALGORITHM_V3,
         MIXED_REPAIR_ALGORITHM,
     )
     from fullmag.meshing._gmsh_types import MIXED_SHARED_GMSH_VERSION
@@ -188,7 +193,11 @@ def _fem_resolved_mesh_policy_sha256(
         "repair_method": "Relocate3D",
         "repair_iterations": 1,
         "certifier_algorithm_ids": sorted(
-            (MIXED_CERTIFIER_ALGORITHM, MIXED_CERTIFIER_ALGORITHM_V2)
+            (
+                MIXED_CERTIFIER_ALGORITHM,
+                MIXED_CERTIFIER_ALGORITHM_V2,
+                MIXED_CERTIFIER_ALGORITHM_V3,
+            )
         ),
         "artifact_schema": ARTIFACT_SCHEMA_V2,
         "topology_fingerprint_versions": ["v2", "v3"],
@@ -219,6 +228,7 @@ def _fem_cache_contract_identity(
         ARTIFACT_SCHEMA_V2,
         MIXED_CERTIFIER_ALGORITHM,
         MIXED_CERTIFIER_ALGORITHM_V2,
+        MIXED_CERTIFIER_ALGORITHM_V3,
         MIXED_REPAIR_ALGORITHM,
     )
     from fullmag.meshing._gmsh_types import MIXED_SHARED_GMSH_VERSION
@@ -233,7 +243,11 @@ def _fem_cache_contract_identity(
         "repair_method": "Relocate3D",
         "repair_iterations": 1,
         "certifier_algorithm_ids": sorted(
-            (MIXED_CERTIFIER_ALGORITHM, MIXED_CERTIFIER_ALGORITHM_V2)
+            (
+                MIXED_CERTIFIER_ALGORITHM,
+                MIXED_CERTIFIER_ALGORITHM_V2,
+                MIXED_CERTIFIER_ALGORITHM_V3,
+            )
         ),
         "artifact_schema": ARTIFACT_SCHEMA_V2,
         "topology_fingerprint_versions": ["v2", "v3"],
@@ -787,6 +801,88 @@ def _fem_mesh_cache_key(
     ).hexdigest()
 
 
+def _serialize_spacer_kinds_by_pair(
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None,
+) -> list[dict[str, object]]:
+    if not spacer_kinds_by_pair:
+        return []
+    items: list[tuple[tuple[str, str], str]] = []
+    for raw_pair, kind in spacer_kinds_by_pair.items():
+        a, b = str(raw_pair[0]), str(raw_pair[1])
+        canon_pair = (a, b) if a <= b else (b, a)
+        items.append((canon_pair, str(kind)))
+    items.sort(key=lambda item: item[0])
+    return [{"pair": [a, b], "spacer_kind": kind} for (a, b), kind in items]
+
+
+def compute_coaxial_spacer_metadata(
+    *,
+    alias_to_object_id: Mapping[str, str],
+    tunnel_barriers: Sequence[TunnelBarrierInterface],
+    couplings: Sequence[object],
+    interfacial_anisotropies: Sequence[InterfacialAnisotropy],
+) -> tuple[dict[tuple[str, str], str], list[dict[str, object]]]:
+    """Derive v3 coaxial spacer kinds and VCMA interface hints from explicit physics."""
+    from fullmag.model.mtj import resolve_mtj_object_id
+
+    def _resolve_oid(target: object, field_name: str) -> str:
+        raw = resolve_mtj_object_id(target, field_name)
+        return str(alias_to_object_id.get(raw, raw))
+
+    def _canon_pair(a: str, b: str) -> tuple[str, str]:
+        return (a, b) if a <= b else (b, a)
+
+    spacer_kinds_by_pair: dict[tuple[str, str], str] = {}
+    for tb in tunnel_barriers:
+        if not bool(getattr(tb, "enabled", True)):
+            continue
+        ref_oid = _resolve_oid(tb.reference_side, "reference_side")
+        free_oid = _resolve_oid(tb.free_side, "free_side")
+        spacer_kinds_by_pair[_canon_pair(ref_oid, free_oid)] = "tunnel_barrier"
+
+    for raw_coupling in couplings:
+        coupling = (
+            raw_coupling.to_coupling()
+            if callable(getattr(raw_coupling, "to_coupling", None))
+            else raw_coupling
+        )
+        if not bool(getattr(coupling, "enabled", True)):
+            continue
+        if getattr(coupling, "kind", None) != "interlayer_exchange":
+            continue
+        src_payload = getattr(getattr(coupling, "source", None), "payload", {})
+        dst_payload = getattr(getattr(coupling, "target", None), "payload", {})
+        raw_src = src_payload.get("object")
+        raw_dst = dst_payload.get("object")
+        if not isinstance(raw_src, str) or not isinstance(raw_dst, str):
+            continue
+        src_oid = str(alias_to_object_id.get(raw_src, raw_src))
+        dst_oid = str(alias_to_object_id.get(raw_dst, raw_dst))
+        pair = _canon_pair(src_oid, dst_oid)
+        if pair not in spacer_kinds_by_pair:
+            spacer_kinds_by_pair[pair] = "metallic_ohmic"
+
+    vcma_hints: list[dict[str, object]] = []
+    for ipma in interfacial_anisotropies:
+        if not bool(getattr(ipma, "enabled", True)):
+            continue
+        if (
+            float(getattr(ipma, "vcma_xi", 0.0) or 0.0) == 0.0
+            and getattr(ipma, "barrier_thickness", None) is None
+        ):
+            continue
+        raw_target = getattr(ipma, "_target_object_id", "") or resolve_mtj_object_id(
+            ipma.target, "target"
+        )
+        target_oid = str(alias_to_object_id.get(raw_target, raw_target))
+        normal = getattr(ipma, "_unit_normal", None) or getattr(
+            ipma, "normal", (0.0, 0.0, 1.0)
+        )
+        vcma_hints.append({"object_id": target_oid, "normal_z": float(normal[2])})
+    vcma_hints.sort(key=lambda item: (str(item["object_id"]), float(item["normal_z"])))
+    return spacer_kinds_by_pair, vcma_hints
+
+
 def _fem_shared_domain_cache_document(
     geometries: Sequence[object],
     hints: FEM,
@@ -796,6 +892,11 @@ def _fem_shared_domain_cache_document(
     per_object_recipes: Mapping[str, PerObjectMeshRecipe] | None,
     object_regions: Sequence[dict[str, object]] | None,
     cache_identity: Mapping[str, object] | None = None,
+    geometry_object_ids: Mapping[str, str] | None = None,
+    body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Return the persistent identity for a generated shared FEM domain.
 
@@ -818,6 +919,20 @@ def _fem_shared_domain_cache_document(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        "geometry_object_ids": {
+            str(name): str(oid)
+            for name, oid in sorted((geometry_object_ids or {}).items())
+        },
+        "body_material_fields": {
+            str(name): dict(values)
+            for name, values in sorted((body_material_fields or {}).items())
+        },
+        "auxiliary_geometry_roles": {
+            str(name): str(role)
+            for name, role in sorted((auxiliary_geometry_roles or {}).items())
+        },
+        "spacer_kinds_by_pair": _serialize_spacer_kinds_by_pair(spacer_kinds_by_pair),
+        "vcma_interface_hints": [dict(entry) for entry in (vcma_interface_hints or ())],
     }
     if cache_identity is not None:
         document["cache_identity"] = dict(cache_identity)
@@ -925,6 +1040,9 @@ def build_geometry_assets_for_request(
     object_regions: Sequence[dict[str, object]] | None = None,
     geometry_object_ids: Mapping[str, str] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
     asset_cache: dict[str, dict[str, Any] | None] | None = None,
     _copy_cached_assets: bool = True,
     _include_domain_mesh_ir: bool = True,
@@ -980,6 +1098,9 @@ def build_geometry_assets_for_request(
         object_regions=object_regions,
         geometry_object_ids=geometry_object_ids,
         body_material_fields=body_material_fields,
+        auxiliary_geometry_roles=auxiliary_geometry_roles,
+        spacer_kinds_by_pair=spacer_kinds_by_pair,
+        vcma_interface_hints=vcma_interface_hints,
         fdm_only=fdm_only,
     )
     if _frozen_source_meshes:
@@ -1351,6 +1472,9 @@ def build_geometry_assets_for_request(
                     getattr(_fullmag_core._native_core, "certify_mixed_mesh_arrays_v2", None)
                 )
                 and callable(
+                    getattr(_fullmag_core._native_core, "certify_mixed_mesh_arrays_v3", None)
+                )
+                and callable(
                     getattr(_fullmag_core._native_core, "preflight_mixed_mesh_arrays", None)
                 )
             )
@@ -1386,6 +1510,11 @@ def build_geometry_assets_for_request(
                     per_object_recipes=per_object_recipes,
                     object_regions=authored_regions,
                     cache_identity=cache_identity,
+                    geometry_object_ids=geometry_object_ids,
+                    body_material_fields=body_material_fields,
+                    auxiliary_geometry_roles=auxiliary_geometry_roles,
+                    spacer_kinds_by_pair=spacer_kinds_by_pair,
+                    vcma_interface_hints=vcma_interface_hints,
                 )
                 shared_cache_dir = fem_mesh_cache_dir / (
                     "shared_domains-v2" if v2_cache_enabled else "shared_domains"
@@ -1426,6 +1555,7 @@ def build_geometry_assets_for_request(
                                     (
                                         "fullmag.mixed-certificate.rust-rayon.v1",
                                         "fullmag.mixed-certificate-v2.rust-rayon.v1",
+                                        "fullmag.mixed-certificate-v3.rust-rayon.v1",
                                     )
                                 ),
                                 use_native_fingerprint=True,
@@ -1492,6 +1622,9 @@ def build_geometry_assets_for_request(
                         object_regions=authored_regions,
                         body_material_fields=body_material_fields,
                         geometry_object_ids=geometry_object_ids,
+                        auxiliary_geometry_roles=auxiliary_geometry_roles,
+                        spacer_kinds_by_pair=spacer_kinds_by_pair,
+                        vcma_interface_hints=vcma_interface_hints,
                     )
                 )
                 if shared_cache_path is not None:
@@ -1512,6 +1645,11 @@ def build_geometry_assets_for_request(
                     )
                     certification_bindings = None
                     native_certificate_result = None
+                    from fullmag.meshing._gmsh_types import (
+                        MixedLayerTopologyCertificateV2,
+                        MixedLayerTopologyCertificateV3,
+                    )
+
                     if (
                         v2_cache_enabled
                         and domain_mesh.mixed_layer_topology_certificate is not None
@@ -1520,11 +1658,13 @@ def build_geometry_assets_for_request(
                         from fullmag._core import (
                             certify_mixed_mesh_arrays,
                             certify_mixed_mesh_arrays_v2,
+                            certify_mixed_mesh_arrays_v3,
                         )
                         from fullmag.meshing._certification_receipt import (
                             CertificationReceiptBindingsV1,
                             MIXED_CERTIFIER_ALGORITHM,
                             MIXED_CERTIFIER_ALGORITHM_V2,
+                            MIXED_CERTIFIER_ALGORITHM_V3,
                             MIXED_REPAIR_ALGORITHM,
                         )
 
@@ -1533,9 +1673,16 @@ def build_geometry_assets_for_request(
                             raise RuntimeError(
                                 "trusted shared-domain cache requires a mixed certificate"
                             )
-                        from fullmag.meshing._gmsh_types import MixedLayerTopologyCertificateV2
 
-                        if isinstance(certificate, MixedLayerTopologyCertificateV2):
+                        if isinstance(certificate, MixedLayerTopologyCertificateV3):
+                            native_certificate_result = certify_mixed_mesh_arrays_v3(
+                                mesh=domain_mesh,
+                                metadata={"mesh_name": "study_domain"},
+                                certificate=certificate.to_dict(),
+                                require_native=True,
+                            )
+                            certifier_algorithm_id = MIXED_CERTIFIER_ALGORITHM_V3
+                        elif isinstance(certificate, MixedLayerTopologyCertificateV2):
                             native_certificate_result = certify_mixed_mesh_arrays_v2(
                                 mesh=domain_mesh,
                                 metadata={"mesh_name": "study_domain"},
@@ -1695,6 +1842,9 @@ def _geometry_asset_cache_key(
     fdm_only: bool,
     geometry_object_ids: Mapping[str, str] | None = None,
     body_material_fields: Mapping[str, Mapping[str, object]] | None = None,
+    auxiliary_geometry_roles: Mapping[str, str] | None = None,
+    spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
+    vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> str:
     """Build a cache identity for the products actually realized.
 
@@ -1714,6 +1864,16 @@ def _geometry_asset_cache_key(
             str(name): dict(values)
             for name, values in (body_material_fields or {}).items()
         }
+        payload["auxiliary_geometry_roles"] = {
+            str(name): str(role)
+            for name, role in sorted((auxiliary_geometry_roles or {}).items())
+        }
+        payload["spacer_kinds_by_pair"] = _serialize_spacer_kinds_by_pair(
+            spacer_kinds_by_pair
+        )
+        payload["vcma_interface_hints"] = [
+            dict(entry) for entry in (vcma_interface_hints or ())
+        ]
         payload["mesh_workflow"] = mesh_workflow
         payload["per_object_recipes"] = {
             str(name): recipe.to_ir()
@@ -2809,14 +2969,18 @@ class Problem:
     elastic_bodies: Sequence[ElasticBody] = ()
     magnetostriction_laws: Sequence[MagnetostrictionLaw] = ()
     mechanical_bcs: Sequence[MechanicalBoundaryCondition] = ()
+    mechanical_interfaces: Sequence[SchoenbergInterface] = ()
     mechanical_loads: Sequence[MechanicalLoad] = ()
     elasticity_modules: Sequence[ObjectElasticityModule] = ()
     magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
+    piezoelectric_modules: Sequence[ObjectPiezoelectricModule] = ()
+    electric_bcs: Sequence[ElectricBoundary] = ()
     solids: Sequence[NonMagneticSolid] = ()
     acoustic_drives: Sequence[AcousticDrive] = ()
     equilibrium_mechanical_state: EquilibriumMechanicalState | None = None
     _derived_elasticity_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     _derived_magnetoelastic_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+    _derived_piezoelectric_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     _merged_solid_geom_names: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     selections: Sequence[SelectionDefinition] = ()
     magnetization_constraints: Sequence[FrozenSpins] = ()
@@ -2886,11 +3050,21 @@ class Problem:
                         f"duplicate magnetoelastic_modules object_id {module.object_id!r}"
                     )
                 existing_mel_by_oid[module.object_id] = module
+        existing_piezo_by_oid: dict[str, ObjectPiezoelectricModule] = {}
+        for module in self.piezoelectric_modules:
+            if isinstance(module, ObjectPiezoelectricModule):
+                if module.object_id in existing_piezo_by_oid:
+                    raise ValueError(
+                        f"duplicate piezoelectric_modules object_id {module.object_id!r}"
+                    )
+                existing_piezo_by_oid[module.object_id] = module
 
         derived_el_list = list(self.elasticity_modules)
         derived_mel_list = list(self.magnetoelastic_modules)
+        derived_piezo_list = list(self.piezoelectric_modules)
         derived_el_oids: set[str] = set()
         derived_mel_oids: set[str] = set()
+        derived_piezo_oids: set[str] = set()
 
         for solid_item in self.solids:
             if solid_item.material is None:
@@ -2908,15 +3082,40 @@ class Problem:
                     and existing_el_by_oid[oid].to_ir() == auto_el.to_ir()
                 ):
                     derived_el_oids.add(oid)
-                    continue
-                raise ValueError(
-                    f"Duplicate elasticity definition for solid object_id {oid!r}: "
-                    "NonMagneticSolid already defines material; remove the explicit "
-                    "ObjectElasticityModule or omit NonMagneticSolid.material."
+                else:
+                    raise ValueError(
+                        f"Duplicate elasticity definition for solid object_id {oid!r}: "
+                        "NonMagneticSolid already defines material; remove the explicit "
+                        "ObjectElasticityModule or omit NonMagneticSolid.material."
+                    )
+            else:
+                existing_el_by_oid[oid] = auto_el
+                derived_el_list.append(auto_el)
+                derived_el_oids.add(oid)
+
+            if isinstance(solid_item.material, PiezoelectricMaterial):
+                auto_piezo = ObjectPiezoelectricModule(
+                    id=f"{oid}:piezoelectric",
+                    object_id=oid,
+                    piezoelectricity=solid_item.material.to_piezoelectricity(),
                 )
-            existing_el_by_oid[oid] = auto_el
-            derived_el_list.append(auto_el)
-            derived_el_oids.add(oid)
+                object.__setattr__(auto_piezo, "_auto_derived_from_material", True)
+                if oid in existing_piezo_by_oid:
+                    if (
+                        existing_piezo_by_oid[oid]._auto_derived_from_material
+                        and existing_piezo_by_oid[oid].to_ir() == auto_piezo.to_ir()
+                    ):
+                        derived_piezo_oids.add(oid)
+                    else:
+                        raise ValueError(
+                            f"Duplicate piezoelectric definition for solid object_id {oid!r}: "
+                            "NonMagneticSolid already defines PiezoelectricMaterial; remove the explicit "
+                            "ObjectPiezoelectricModule or omit NonMagneticSolid.material."
+                        )
+                else:
+                    existing_piezo_by_oid[oid] = auto_piezo
+                    derived_piezo_list.append(auto_piezo)
+                    derived_piezo_oids.add(oid)
 
         for magnet in self.magnets:
             mel_mat = getattr(magnet, "_magnetoelastic_material", None)
@@ -2973,8 +3172,10 @@ class Problem:
 
         object.__setattr__(self, "elasticity_modules", tuple(derived_el_list))
         object.__setattr__(self, "magnetoelastic_modules", tuple(derived_mel_list))
+        object.__setattr__(self, "piezoelectric_modules", tuple(derived_piezo_list))
         object.__setattr__(self, "_derived_elasticity_oids", frozenset(derived_el_oids))
         object.__setattr__(self, "_derived_magnetoelastic_oids", frozenset(derived_mel_oids))
+        object.__setattr__(self, "_derived_piezoelectric_oids", frozenset(derived_piezo_oids))
 
         roles = {
             require_non_empty(str(name), "auxiliary_geometry_roles.name"): require_non_empty(
@@ -3049,6 +3250,8 @@ class Problem:
                 raise ValueError("FieldOnly cannot contain magnetic state, energy or LLG drives")
             if self.spin_torque is not None or self.spin_torques or self.spin_transports or self.magnetization_constraints:
                 raise ValueError("FieldOnly cannot contain magnetic torque, spin transport or constraints")
+            if self.piezoelectric_modules or self.electric_bcs:
+                raise ValueError("FieldOnly cannot contain piezoelectric modules or electric boundary conditions")
         if elastic_only:
             if not self.auxiliary_geometries:
                 raise ValueError("elastic_only requires explicitly authored NonMagneticSolid geometry")
@@ -3142,15 +3345,23 @@ class Problem:
                 "omega_rot",
                 "pressure",
                 "omega_lat_dot",
+                "phi_e",
+                "e_field",
+                "d_field",
             }
             _ELASTIC_ONLY_SCALARS = {
                 "E_el",
                 "E_kin_el",
+                "E_elec",
+                "H_piezo",
                 "E_total",
                 "e_el",
                 "e_kin_el",
+                "e_elec",
+                "h_piezo",
                 "e_total",
                 "elastic_residual_norm",
+                "gauss_residual_norm",
                 "time",
                 "t",
                 "step",
@@ -3159,6 +3370,7 @@ class Problem:
             }
             _ELASTIC_ONLY_RESPONSE_OBS = {
                 "u_complex",
+                "phi_e_complex",
                 "strain_complex",
                 "stress_complex",
                 "absorbed_power_density",
@@ -3166,7 +3378,7 @@ class Problem:
                 "response_phase",
                 "mode_hybridization_index",
             }
-            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma"}
+            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma", "phi_e"}
             for out in getattr(self.study, "outputs", ()):
                 if isinstance(out, SaveField):
                     if out.field not in _ELASTIC_ONLY_FIELDS:
@@ -3390,6 +3602,48 @@ class Problem:
                     f"magnetoelastic module {module.id!r} targets non-magnetic object {module.object_id!r}; "
                     "magnetoelastic coupling requires a ferromagnetic object"
                 )
+        elasticity_object_ids = {module.object_id for module in self.elasticity_modules}
+        if any(not isinstance(module, ObjectPiezoelectricModule) for module in self.piezoelectric_modules):
+            raise TypeError(
+                "Problem.piezoelectric_modules must contain ObjectPiezoelectricModule objects"
+            )
+        ensure_unique_names(
+            (module.id for module in self.piezoelectric_modules),
+            "piezoelectric_modules ids",
+        )
+        ensure_unique_names(
+            (module.object_id for module in self.piezoelectric_modules),
+            "piezoelectric_modules object_ids",
+        )
+        for module in self.piezoelectric_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"piezoelectric module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+            if module.object_id not in elasticity_object_ids:
+                raise ValueError(
+                    f"piezoelectric_requires_object_elasticity: piezoelectric module {module.id!r} "
+                    f"targets object_id {module.object_id!r} which has no Elasticity module"
+                )
+        if any(not isinstance(bc, ElectricBoundary) for bc in self.electric_bcs):
+            raise TypeError("Problem.electric_bcs must contain ElectricBoundary objects")
+        if self.electric_bcs and not self.piezoelectric_modules:
+            raise ValueError(
+                "electric_bc_requires_piezoelectric_module: electric_bcs requires at least one piezoelectric module"
+            )
+        ensure_unique_names(
+            (bc.electrode_id for bc in self.electric_bcs if bc.electrode_id is not None),
+            "electric_bcs electrode_ids",
+        )
+        ensure_unique_names(
+            (bc.drive_id for bc in self.electric_bcs if bc.drive_id is not None),
+            "electric_bcs drive_ids",
+        )
+        for bc in self.electric_bcs:
+            if bc.object_id is not None and bc.object_id not in known_object_ids:
+                raise ValueError(
+                    f"electric boundary {bc.drive_id or bc.kind!r} references unknown object_id {bc.object_id!r}"
+                )
         if any(
             not isinstance(drive, (IdtSurfaceTraction, PicosecondLaserStrain, HarmonicSurfaceTraction))
             for drive in self.acoustic_drives
@@ -3401,6 +3655,32 @@ class Problem:
                 raise ValueError(
                     f"acoustic drive {drive.drive_id!r} references unknown object_id {drive.object_id!r}"
                 )
+        if any(not isinstance(iface, SchoenbergInterface) for iface in self.mechanical_interfaces):
+            raise TypeError(
+                "Problem.mechanical_interfaces must contain SchoenbergInterface objects"
+            )
+        ensure_unique_names(
+            (iface.id for iface in self.mechanical_interfaces),
+            "mechanical_interfaces ids",
+        )
+        elasticity_object_ids = {module.object_id for module in self.elasticity_modules}
+        seen_interface_pairs: set[tuple[str, str]] = set()
+        for iface in self.mechanical_interfaces:
+            for endpoint_name, oid in (("object_a", iface.object_a), ("object_b", iface.object_b)):
+                if oid not in known_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references unknown object_id {oid!r}"
+                    )
+                if elasticity_object_ids and oid not in elasticity_object_ids:
+                    raise ValueError(
+                        f"mechanical_interface {iface.id!r} {endpoint_name} references object {oid!r} without an elasticity module"
+                    )
+            pair = (iface.object_a, iface.object_b) if iface.object_a <= iface.object_b else (iface.object_b, iface.object_a)
+            if pair in seen_interface_pairs:
+                raise ValueError(
+                    f"duplicate mechanical_interface pair ({pair[0]!r}, {pair[1]!r}) for interface {iface.id!r}"
+                )
+            seen_interface_pairs.add(pair)
         if self.equilibrium_mechanical_state is not None and not isinstance(
             self.equilibrium_mechanical_state, EquilibriumMechanicalState
         ):
@@ -3733,13 +4013,34 @@ class Problem:
                 mech_policy["mechanical_scheme"] = self.study.mechanical_scheme
             if self.study.mechanical_solver != "auto":
                 mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
             if mech_policy:
                 runtime_metadata["mechanical_policy"] = mech_policy
         elif isinstance(self.study, Relaxation):
+            mech_policy = {}
             if self.study.mechanical_solver != "auto":
-                runtime_metadata["mechanical_policy"] = {
-                    "mechanical_solver": self.study.mechanical_solver,
-                }
+                mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if self.study.kinematics is not None:
+                mech_policy["kinematics"] = self.study.kinematics
+            if self.study.newton_max_iterations is not None:
+                mech_policy["newton_max_iterations"] = self.study.newton_max_iterations
+            if self.study.newton_rtol is not None:
+                mech_policy["newton_rtol"] = self.study.newton_rtol
+            if self.study.newton_atol is not None:
+                mech_policy["newton_atol"] = self.study.newton_atol
+            if self.study.load_steps is not None:
+                mech_policy["load_steps"] = self.study.load_steps
+            if mech_policy:
+                runtime_metadata["mechanical_policy"] = mech_policy
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)
         if effective_study_pipeline is None:
             effective_study_pipeline = _normalize_study_pipeline_value(
@@ -3849,6 +4150,7 @@ class Problem:
                     )
                 payload["owner_geometry_name"] = owner_geometry_name
                 object_region_mesh_specs.append(payload)
+            spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
             geometry_assets = build_geometry_assets_for_request(
                 requested_backend=runtime.backend_target,
                 geometries=geometries,
@@ -3860,6 +4162,9 @@ class Problem:
                 object_regions=object_region_mesh_specs,
                 geometry_object_ids=self._geometry_object_ids(),
                 body_material_fields=body_material_fields,
+                auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+                spacer_kinds_by_pair=spacer_kinds_by_pair,
+                vcma_interface_hints=vcma_interface_hints,
                 asset_cache=effective_asset_cache,
                 _copy_cached_assets=_copy_cached_geometry_assets,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
@@ -3910,6 +4215,8 @@ class Problem:
             module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
             for module in self.magnetoelastic_modules
         ]
+        piezoelectric_modules_ir = [module.to_ir() for module in self.piezoelectric_modules]
+        electric_bcs_ir = [bc.to_ir() for bc in self.electric_bcs]
         acoustic_drives_ir = [drive.to_ir() for drive in self.acoustic_drives]
 
         default_mtj_barrier_id = (
@@ -4047,6 +4354,11 @@ class Problem:
             "elastic_bodies": [eb.to_ir() for eb in self.elastic_bodies],
             "magnetostriction_laws": [ml.to_ir() for ml in self.magnetostriction_laws],
             "mechanical_bcs": [bc.to_ir() for bc in self.mechanical_bcs],
+            **(
+                {"mechanical_interfaces": [iface.to_ir() for iface in self.mechanical_interfaces]}
+                if self.mechanical_interfaces
+                else {}
+            ),
             "mechanical_loads": [ml.to_ir() for ml in self.mechanical_loads],
             **({"elasticity_modules": elasticity_modules_ir} if elasticity_modules_ir else {}),
             **(
@@ -4054,6 +4366,12 @@ class Problem:
                 if magnetoelastic_modules_ir
                 else {}
             ),
+            **(
+                {"piezoelectric_modules": piezoelectric_modules_ir}
+                if piezoelectric_modules_ir
+                else {}
+            ),
+            **({"electric_bcs": electric_bcs_ir} if electric_bcs_ir else {}),
             **({"acoustic_drives": acoustic_drives_ir} if acoustic_drives_ir else {}),
             **(
                 {"equilibrium_mechanical_state": self.equilibrium_mechanical_state.to_ir()}
@@ -4335,6 +4653,25 @@ class Problem:
             },
         }
 
+    def _coaxial_spacer_metadata(
+        self,
+    ) -> tuple[dict[tuple[str, str], str], list[dict[str, object]]]:
+        alias_to_object_id: dict[str, str] = {}
+        for magnet in self.magnets:
+            canonical = magnet.name if magnet.object_id is None else magnet.object_id
+            alias_to_object_id[canonical] = canonical
+            alias_to_object_id[magnet.name] = canonical
+            alias_to_object_id[magnet.geometry.geometry_name] = canonical
+        for aux_geom_name, aux_oid in self.auxiliary_geometry_object_ids.items():
+            alias_to_object_id[aux_geom_name] = aux_oid
+            alias_to_object_id[aux_oid] = aux_oid
+        return compute_coaxial_spacer_metadata(
+            alias_to_object_id=alias_to_object_id,
+            tunnel_barriers=self.tunnel_barriers,
+            couplings=self.couplings,
+            interfacial_anisotropies=self.interfacial_anisotropies,
+        )
+
     def _build_geometry_assets(
         self,
         *,
@@ -4343,6 +4680,7 @@ class Problem:
         discretization: DiscretizationHints | None,
         asset_cache: dict[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any] | None:
+        spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
         return build_geometry_assets_for_request(
             requested_backend=requested_backend,
             geometries=geometries,
@@ -4365,6 +4703,9 @@ class Problem:
                 }
                 for magnet in self.magnets
             },
+            auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            vcma_interface_hints=vcma_interface_hints,
             mesh_workflow=(
                 self.runtime_metadata.get("mesh_workflow")
                 if isinstance(self.runtime_metadata.get("mesh_workflow"), dict)

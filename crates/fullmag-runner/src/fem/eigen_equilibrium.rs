@@ -247,6 +247,13 @@ fn materialized_equilibrium_cache_key(
     } else {
         return None;
     }
+    if let Ok(mtj_json) = serde_json::to_vec(&plan.mtj_interfaces) {
+        digest.update(b"mtj_interfaces:");
+        digest.update(&mtj_json);
+        digest.update(b"\0");
+    } else {
+        return None;
+    }
 
     // 3. Equilibrium source (including live file content digest for artifacts).
     match &plan.equilibrium {
@@ -283,6 +290,12 @@ fn materialized_equilibrium_cache_key(
             if let Some(h_ani) = &handoff.certified_fields.h_anisotropy_a_per_m {
                 digest.update([1u8]);
                 update_digest_vec3_slice(&mut digest, h_ani);
+            } else {
+                digest.update([0u8]);
+            }
+            if let Some(h_mtj) = &handoff.certified_fields.h_mtj_a_per_m {
+                digest.update([1u8]);
+                update_digest_vec3_slice(&mut digest, h_mtj);
             } else {
                 digest.update([0u8]);
             }
@@ -539,14 +552,17 @@ pub(super) fn bind_stage_continuation_artifacts(
             [
                 "accepted_fem_equilibrium_fields.v1.json",
                 "accepted_fem_equilibrium_fields.v2.json",
+                "accepted_fem_equilibrium_fields.v3.json",
             ],
             [
                 "certified_fem_equilibrium_fields.v1.json",
                 "certified_fem_equilibrium_fields.v2.json",
+                "certified_fem_equilibrium_fields.v3.json",
             ],
             [
                 "recomputed_fem_linearization_certificate.v1.json",
                 "recomputed_fem_linearization_certificate.v2.json",
+                "recomputed_fem_linearization_certificate.v3.json",
             ],
         ]
         .into_iter()
@@ -667,6 +683,7 @@ fn materialize_equilibrium_uncached(
     let topology = MeshTopology::from_ir(&plan.mesh).map_err(|error| RunError {
         message: format!("MeshTopology: {}", error),
     })?;
+    let is_mixed_topology = topology.is_mixed_topology();
     let magnetic_node_volumes = topology.magnetic_node_volumes.clone();
     validate_tangent_frame_transport_support(plan, &topology, &equilibrium_guess)?;
     let material = MaterialParameters::new(
@@ -801,12 +818,18 @@ fn materialize_equilibrium_uncached(
                 }
                 Ok(())
             };
-        require_recomputed_match(
-            "h_ex0",
-            &handoff.certified_fields.h_ex_a_per_m,
-            &observables.exchange_field,
-            exchange_field_handoff_tolerance,
-        )?;
+        let matches_rust_reference_local_terms = !is_mixed_topology
+            && plan.material.ms_field.is_none()
+            && plan.material.a_field.is_none()
+            && plan.mtj_interfaces.is_none();
+        if matches_rust_reference_local_terms {
+            require_recomputed_match(
+                "h_ex0",
+                &handoff.certified_fields.h_ex_a_per_m,
+                &observables.exchange_field,
+                exchange_field_handoff_tolerance,
+            )?;
+        }
         let uniaxial = constant_uniaxial_descriptor(&plan.material)?;
         if handoff.certified_fields.h_anisotropy_a_per_m.is_some() != uniaxial.is_some() {
             return Err(RunError {
@@ -867,7 +890,8 @@ fn materialize_equilibrium_uncached(
         // The open-airbox K0 lane is bound the same way: its native shared-domain
         // operator is assembled from the certified fields, and the Rust reference
         // uses a different Robin airbox realization.
-        if plan.mesh.periodic_node_pairs.is_empty()
+        if matches_rust_reference_local_terms
+            && plan.mesh.periodic_node_pairs.is_empty()
             && !super::eigen_policy::open_airbox_k0_modal_requested(plan)
         {
             require_recomputed_match(

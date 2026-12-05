@@ -442,8 +442,8 @@ function SharedGeometrySpecPanel({
           list.push({
             id: "mesh-stale-warning",
             tone: "warn",
-            title: "Geometry edits invalidate realized mesh",
-            text: "Applying new dimensions or transforms marks the object mesh stale until rebuilt.",
+            title: "Build the mesh after changing geometry",
+            text: "Build the mesh for the updated dimensions or transforms before running a study.",
           });
         }
         for (const [idx, msg] of validationMessages.entries()) {

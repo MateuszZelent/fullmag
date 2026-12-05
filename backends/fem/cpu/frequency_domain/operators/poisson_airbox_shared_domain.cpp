@@ -1,6 +1,7 @@
 #include "cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp"
 #include "cpu/frequency_domain/floquet_airbox_operator.hpp"
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
+#include "cpu/frequency_domain/mfem_linearized_operator.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
 
@@ -703,11 +704,7 @@ FrequencyDomainStatus validate_linearization_descriptor_common(
     char error_message[256]) noexcept
 {
     const std::uint32_t known_terms =
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
-        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
+        FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_KNOWN_TERMS;
     const auto nonempty = [](const char *value) {
         return value != nullptr && value[0] != '\0';
     };
@@ -1024,6 +1021,22 @@ bool validate_materials(
         if (!finite_positive(node_ms(request, node))) {
             error = "shared-domain saturation magnetization contains a non-positive value";
             return false;
+        }
+    }
+    if (request.dg0_ms_per_element_a_per_m != nullptr) {
+        if (request.dg0_element_count != request.magnetic_element_count) {
+            error = "shared-domain DG0 Ms element count does not match mesh element count";
+            return false;
+        }
+        for (std::uint64_t elem = 0u; elem < request.dg0_element_count; ++elem) {
+            const double val = request.dg0_ms_per_element_a_per_m[elem];
+            if (!std::isfinite(val) || val < 0.0 ||
+                (request.magnetic_element_mask != nullptr &&
+                 request.magnetic_element_mask[elem] != 0u &&
+                 !(val > 0.0))) {
+                error = "shared-domain DG0 Ms field contains invalid or non-positive active element";
+                return false;
+            }
         }
     }
     return true;
@@ -1528,7 +1541,9 @@ bool recompute_shared_domain_static_demag_p1(
     double robin_beta,
     mfem::Array<int> &boundary_marker,
     std::vector<double> &h_demag_xyz,
-    std::string &error)
+    std::string &error,
+    const double *dg0_ms_per_element = nullptr,
+    std::uint64_t dg0_ms_element_count = 0u)
 {
     mfem::Mesh *mesh = scalar_space.GetMesh();
     const int node_count = scalar_space.GetVSize();
@@ -1537,7 +1552,9 @@ bool recompute_shared_domain_static_demag_p1(
         scalar_reduced_node_count > static_cast<std::uint64_t>(node_count) ||
         magnetic_element_mask.size() != static_cast<std::size_t>(mesh->GetNE()) ||
         (!saturation_magnetization.empty() &&
-         saturation_magnetization.size() != static_cast<std::size_t>(node_count))) {
+         saturation_magnetization.size() != static_cast<std::size_t>(node_count)) ||
+        (dg0_ms_per_element != nullptr &&
+         dg0_ms_element_count != static_cast<std::uint64_t>(mesh->GetNE()))) {
         error = "consistent static demag requires one mesh, m0 and scalar classes";
         return false;
     }
@@ -1591,6 +1608,13 @@ bool recompute_shared_domain_static_demag_p1(
         if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
             continue;
         }
+        const double elem_dg0_ms = dg0_ms_per_element != nullptr
+            ? dg0_ms_per_element[static_cast<std::size_t>(element)]
+            : 0.0;
+        if (dg0_ms_per_element != nullptr && !finite_positive(elem_dg0_ms)) {
+            error = "consistent static demag DG0 Ms must be positive on magnetic elements";
+            return false;
+        }
         scalar_space.GetElementDofs(element, dofs);
         const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
@@ -1603,13 +1627,19 @@ bool recompute_shared_domain_static_demag_p1(
             finite_element->CalcShape(point, shape);
             finite_element->CalcPhysDShape(*transformation, dshape);
             const double weight = transformation->Weight() * point.weight;
+            double ms_q = elem_dg0_ms;
+            if (dg0_ms_per_element == nullptr) {
+                ms_q = 0.0;
+                for (int local = 0; local < dofs.Size(); ++local) {
+                    ms_q += shape[local] * ms_at(node_of(dofs[local]));
+                }
+            }
             double magnetization[3] = {0.0, 0.0, 0.0};
             for (int local = 0; local < dofs.Size(); ++local) {
                 const int node = node_of(dofs[local]);
-                const double ms = ms_at(node);
                 for (int axis = 0; axis < 3; ++axis) {
                     magnetization[axis] +=
-                        shape[local] * ms * m0_xyz[3 * static_cast<std::size_t>(node) + axis];
+                        shape[local] * ms_q * m0_xyz[3 * static_cast<std::size_t>(node) + axis];
                 }
             }
             for (int local = 0; local < dofs.Size(); ++local) {
@@ -1665,6 +1695,9 @@ bool recompute_shared_domain_static_demag_p1(
         if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
             continue;
         }
+        const double elem_dg0_ms = dg0_ms_per_element != nullptr
+            ? dg0_ms_per_element[static_cast<std::size_t>(element)]
+            : 0.0;
         scalar_space.GetElementDofs(element, dofs);
         const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
@@ -1686,12 +1719,14 @@ bool recompute_shared_domain_static_demag_p1(
                 }
             }
             for (int local = 0; local < dofs.Size(); ++local) {
-                const std::size_t node = static_cast<std::size_t>(node_of(dofs[local]));
+                const int node_idx = node_of(dofs[local]);
+                const std::size_t node = static_cast<std::size_t>(node_idx);
+                const double ms_w = dg0_ms_per_element != nullptr ? elem_dg0_ms : ms_at(node_idx);
                 for (int axis = 0; axis < 3; ++axis) {
                     field_accumulator[3u * node + static_cast<std::size_t>(axis)] -=
-                        shape[local] * gradient[axis] * weight;
+                        ms_w * shape[local] * gradient[axis] * weight;
                 }
-                mass_accumulator[node] += shape[local] * weight;
+                mass_accumulator[node] += ms_w * shape[local] * weight;
             }
         }
     }
@@ -2239,6 +2274,629 @@ FrequencyDomainStatus validate_modal_shared_domain_payload_contract(
     return FrequencyDomainStatus::validation_error;
 }
 
+namespace {
+
+constexpr double kDunavant6Coords[6][3] = {
+    {0.816847572980459, 0.091576213509771, 0.091576213509771},
+    {0.091576213509771, 0.816847572980459, 0.091576213509771},
+    {0.091576213509771, 0.091576213509771, 0.816847572980459},
+    {0.108103018168070, 0.445948490915965, 0.445948490915965},
+    {0.445948490915965, 0.108103018168070, 0.445948490915965},
+    {0.445948490915965, 0.445948490915965, 0.108103018168070},
+};
+constexpr double kDunavant6Weights[6] = {
+    0.109951743655322,
+    0.109951743655322,
+    0.109951743655322,
+    0.223381589678011,
+    0.223381589678011,
+    0.223381589678011,
+};
+
+inline void cross3(const double a[3], const double b[3], double out[3]) noexcept
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+inline bool normalize3(const double v[3], double out[3]) noexcept
+{
+    const double norm = std::sqrt(dot3(v, v));
+    if (!std::isfinite(norm) || !(norm > 1.0e-12)) {
+        return false;
+    }
+    out[0] = v[0] / norm;
+    out[1] = v[1] / norm;
+    out[2] = v[2] / norm;
+    return true;
+}
+
+bool compute_tri3_area(
+    mfem::Mesh &mesh,
+    const std::uint32_t nodes[3],
+    double coords[3][3],
+    double *out_area_m2,
+    std::string &error)
+{
+    const std::uint64_t nv = static_cast<std::uint64_t>(mesh.GetNV());
+    for (int a = 0; a < 3; ++a) {
+        if (nodes[a] >= nv) {
+            error = "MTJ surface facet node index out of mesh range";
+            return false;
+        }
+        const double *vx = mesh.GetVertex(static_cast<int>(nodes[a]));
+        if (vx == nullptr) {
+            error = "MTJ surface facet missing vertex coordinates";
+            return false;
+        }
+        coords[a][0] = vx[0];
+        coords[a][1] = vx[1];
+        coords[a][2] = vx[2];
+    }
+    const double ab[3] = {
+        coords[1][0] - coords[0][0],
+        coords[1][1] - coords[0][1],
+        coords[1][2] - coords[0][2],
+    };
+    const double ac[3] = {
+        coords[2][0] - coords[0][0],
+        coords[2][1] - coords[0][1],
+        coords[2][2] - coords[0][2],
+    };
+    double c[3]{};
+    cross3(ab, ac, c);
+    const double area = 0.5 * std::sqrt(dot3(c, c));
+    if (!std::isfinite(area) || !(area > 0.0)) {
+        error = "MTJ surface tri3 facet has zero or non-finite area";
+        return false;
+    }
+    *out_area_m2 = area;
+    return true;
+}
+
+bool match_tri3_pair_nodes(
+    mfem::Mesh &mesh,
+    const std::uint32_t minus_nodes[3],
+    const std::uint32_t plus_nodes[3],
+    double supplied_area_m2,
+    std::uint32_t paired_plus_nodes[3],
+    double *out_effective_area_m2,
+    std::string &error)
+{
+    double x_minus[3][3]{};
+    double x_plus[3][3]{};
+    double area_minus = 0.0;
+    double area_plus = 0.0;
+    if (!compute_tri3_area(mesh, minus_nodes, x_minus, &area_minus, error) ||
+        !compute_tri3_area(mesh, plus_nodes, x_plus, &area_plus, error)) {
+        return false;
+    }
+    const double area_mean = 0.5 * (area_minus + area_plus);
+    const double area_diff = std::abs(area_minus - area_plus);
+    if (area_diff > 0.1 * std::max(area_minus, area_plus)) {
+        error = "MTJ surface facet pair areas diverge beyond 10% tolerance";
+        return false;
+    }
+    double effective_area = area_mean;
+    if (supplied_area_m2 > 0.0) {
+        if (std::abs(supplied_area_m2 - area_mean) >
+            0.1 * std::max(supplied_area_m2, area_mean)) {
+            error = "MTJ surface facet pair supplied area diverges from geometric tri3 area";
+            return false;
+        }
+        effective_area = supplied_area_m2;
+    }
+    static constexpr int kPerms[6][3] = {
+        {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+    };
+    int best_perm = 0;
+    double best_dist2 = std::numeric_limits<double>::infinity();
+    for (int p = 0; p < 6; ++p) {
+        double dist2 = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            const int b = kPerms[p][a];
+            const double dx = x_minus[a][0] - x_plus[b][0];
+            const double dy = x_minus[a][1] - x_plus[b][1];
+            const double dz = x_minus[a][2] - x_plus[b][2];
+            dist2 += dx * dx + dy * dy + dz * dz;
+        }
+        if (dist2 < best_dist2) {
+            best_dist2 = dist2;
+            best_perm = p;
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        paired_plus_nodes[a] = plus_nodes[kPerms[best_perm][a]];
+    }
+    *out_effective_area_m2 = effective_area;
+    return true;
+}
+
+inline void load_node_basis(
+    const FullmagFemModalLinearizationDescriptor &descriptor,
+    const TangentFrameNode *accepted_tangent_frames,
+    std::uint32_t node,
+    double m0[3],
+    double e_basis[2][3]) noexcept
+{
+    if (accepted_tangent_frames != nullptr) {
+        for (int axis = 0; axis < 3; ++axis) {
+            m0[axis] = accepted_tangent_frames[node].m[axis];
+            e_basis[0][axis] = accepted_tangent_frames[node].e1[axis];
+            e_basis[1][axis] = accepted_tangent_frames[node].e2[axis];
+        }
+        return;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        m0[axis] = descriptor.equilibrium_m0_xyz[3u * node + axis];
+        e_basis[0][axis] = descriptor.tangent_frame_xyz[6u * node + axis];
+        e_basis[1][axis] = descriptor.tangent_frame_xyz[6u * node + 3u + axis];
+    }
+}
+
+bool interpolate_tri3_m0_raw(
+    const FullmagFemModalLinearizationDescriptor &descriptor,
+    const TangentFrameNode *accepted_tangent_frames,
+    const std::uint32_t nodes[3],
+    const double shape[3],
+    double m0_raw[3],
+    std::string &error)
+{
+    m0_raw[0] = 0.0;
+    m0_raw[1] = 0.0;
+    m0_raw[2] = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        double m_a[3]{};
+        double e_dummy[2][3]{};
+        load_node_basis(descriptor, accepted_tangent_frames, nodes[a], m_a, e_dummy);
+        m0_raw[0] += shape[a] * m_a[0];
+        m0_raw[1] += shape[a] * m_a[1];
+        m0_raw[2] += shape[a] * m_a[2];
+    }
+    if (!std::isfinite(m0_raw[0]) || !std::isfinite(m0_raw[1]) || !std::isfinite(m0_raw[2])) {
+        error = "MTJ surface equilibrium interpolation produced non-finite value";
+        return false;
+    }
+    return true;
+}
+
+template <typename AddFn>
+bool assemble_mtj_surface_hessians(
+    const FullmagFemModalLinearizationDescriptor &descriptor,
+    const FullmagFemModalMtjExtensionV1 &ext,
+    mfem::Mesh &mesh,
+    const TangentFrameNode *accepted_tangent_frames,
+    AddFn &&add_entry,
+    std::string &error)
+{
+    const std::uint32_t mask = descriptor.term_presence_mask;
+    const bool has_mtj_surface_terms =
+        (mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u;
+    const bool use_lumped_mass = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
+    if (has_mtj_surface_terms && !use_lumped_mass) {
+        error = "MTJ surface Hessian linearization requires FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS";
+        return false;
+    }
+
+    // 1. RKKY IEC (J1, J2) over matched tri3 facet pairs via 6-pt Dunavant rule (degree 4).
+    if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
+        for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+            const auto &pair = ext.rkky_facet_pairs[i];
+            if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+                continue;
+            }
+            std::uint32_t plus_paired[3]{};
+            double area = 0.0;
+            if (!match_tri3_pair_nodes(
+                    mesh, pair.minus_nodes, pair.plus_nodes, pair.area_m2,
+                    plus_paired, &area, error)) {
+                return false;
+            }
+            for (int p = 0; p < 6; ++p) {
+                const double *shape = kDunavant6Coords[p];
+                const double w_p = area * kDunavant6Weights[p];
+                double m10[3]{};
+                double m20[3]{};
+                if (!interpolate_tri3_m0_raw(
+                        descriptor, accepted_tangent_frames, pair.minus_nodes, shape, m10, error) ||
+                    !interpolate_tri3_m0_raw(
+                        descriptor, accepted_tangent_frames, plus_paired, shape, m20, error)) {
+                    return false;
+                }
+                const double c0 = dot3(m10, m20);
+                const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
+                const double j2 = pair.j2_j_per_m2;
+                for (int a = 0; a < 3; ++a) {
+                    const std::uint32_t n1_r = pair.minus_nodes[a];
+                    const std::uint32_t n2_r = plus_paired[a];
+                    double m10_a[3]{};
+                    double m20_a[3]{};
+                    double e1_r[2][3]{};
+                    double e2_r[2][3]{};
+                    load_node_basis(descriptor, accepted_tangent_frames, n1_r, m10_a, e1_r);
+                    load_node_basis(descriptor, accepted_tangent_frames, n2_r, m20_a, e2_r);
+                    const double diag1 = w_p * shape[a] * j_eff * dot3(m10_a, m20);
+                    const double diag2 = w_p * shape[a] * j_eff * dot3(m20_a, m10);
+                    for (int r = 0; r < 2; ++r) {
+                        add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                  2u * static_cast<std::uint64_t>(n1_r) + r, diag1);
+                        add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                  2u * static_cast<std::uint64_t>(n2_r) + r, diag2);
+                    }
+                    for (int b = 0; b < 3; ++b) {
+                        const std::uint32_t n1_c = pair.minus_nodes[b];
+                        const std::uint32_t n2_c = plus_paired[b];
+                        double m_dummy[3]{};
+                        double e1_c[2][3]{};
+                        double e2_c[2][3]{};
+                        load_node_basis(descriptor, accepted_tangent_frames, n1_c, m_dummy, e1_c);
+                        load_node_basis(descriptor, accepted_tangent_frames, n2_c, m_dummy, e2_c);
+                        const double wab = w_p * shape[a] * shape[b];
+                        for (int r = 0; r < 2; ++r) {
+                            const double e1r_dot_m20 = dot3(e1_r[r], m20);
+                            const double e2r_dot_m10 = dot3(e2_r[r], m10);
+                            for (int c = 0; c < 2; ++c) {
+                                const double e1c_dot_m20 = dot3(e1_c[c], m20);
+                                const double e2c_dot_m10 = dot3(e2_c[c], m10);
+                                const double a11 = -wab * 2.0 * j2 * e1r_dot_m20 * e1c_dot_m20;
+                                const double a22 = -wab * 2.0 * j2 * e2r_dot_m10 * e2c_dot_m10;
+                                const double a12 = wab * (-j_eff * dot3(e1_r[r], e2_c[c]) -
+                                    2.0 * j2 * e1r_dot_m20 * e2c_dot_m10);
+                                const double a21 = wab * (-j_eff * dot3(e2_r[r], e1_c[c]) -
+                                    2.0 * j2 * e2r_dot_m10 * e1c_dot_m20);
+                                add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                          2u * static_cast<std::uint64_t>(n1_c) + c, a11);
+                                add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                          2u * static_cast<std::uint64_t>(n2_c) + c, a22);
+                                add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                          2u * static_cast<std::uint64_t>(n2_c) + c, a12);
+                                add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                          2u * static_cast<std::uint64_t>(n1_c) + c, a21);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Exchange Bias (J_eb, K_rot, u_eb) on single-sided tri3 facets.
+    if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS) != 0u) {
+        for (std::uint64_t i = 0u; i < ext.exchange_bias_facet_count; ++i) {
+            const auto &facet = ext.exchange_bias_facets[i];
+            if (facet.j_eb_j_per_m2 == 0.0 && facet.k_rot_j_per_m2 == 0.0) {
+                continue;
+            }
+            double coords[3][3]{};
+            double area = 0.0;
+            if (!compute_tri3_area(mesh, facet.nodes, coords, &area, error)) {
+                return false;
+            }
+            if (facet.area_m2 > 0.0) {
+                if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                    error = "MTJ EB tri3 supplied area diverges from geometric tri3 area";
+                    return false;
+                }
+                area = facet.area_m2;
+            }
+            double u_eb[3]{};
+            if (!normalize3(facet.u_eb_xyz, u_eb)) {
+                error = "MTJ EB direction vector is zero or non-finite";
+                return false;
+            }
+            for (int p = 0; p < 6; ++p) {
+                const double *shape = kDunavant6Coords[p];
+                const double w_p = area * kDunavant6Weights[p];
+                double m0[3]{};
+                if (!interpolate_tri3_m0_raw(
+                        descriptor, accepted_tangent_frames, facet.nodes, shape, m0, error)) {
+                    return false;
+                }
+                const double mu = dot3(m0, u_eb);
+                const double coeff_iso =
+                    facet.j_eb_j_per_m2 * mu + 2.0 * facet.k_rot_j_per_m2 * mu * mu;
+                for (int a = 0; a < 3; ++a) {
+                    const std::uint32_t nr = facet.nodes[a];
+                    double m0_a[3]{};
+                    double er[2][3]{};
+                    load_node_basis(descriptor, accepted_tangent_frames, nr, m0_a, er);
+                    const double mu_node = dot3(m0_a, u_eb);
+                    const double diag = w_p * shape[a] *
+                        (facet.j_eb_j_per_m2 + 2.0 * facet.k_rot_j_per_m2 * mu) * mu_node;
+                    for (int r = 0; r < 2; ++r) {
+                        add_entry(2u * static_cast<std::uint64_t>(nr) + r,
+                                  2u * static_cast<std::uint64_t>(nr) + r, diag);
+                    }
+                    for (int b = 0; b < 3; ++b) {
+                        const std::uint32_t nc = facet.nodes[b];
+                        double m_dummy[3]{};
+                        double ec[2][3]{};
+                        load_node_basis(descriptor, accepted_tangent_frames, nc, m_dummy, ec);
+                        const double wab = w_p * shape[a] * shape[b];
+                        for (int r = 0; r < 2; ++r) {
+                            const double er_u = dot3(er[r], u_eb);
+                            for (int c = 0; c < 2; ++c) {
+                                const double ec_u = dot3(ec[c], u_eb);
+                                const double val = -wab * 2.0 * facet.k_rot_j_per_m2 * er_u * ec_u;
+                                add_entry(2u * static_cast<std::uint64_t>(nr) + r,
+                                          2u * static_cast<std::uint64_t>(nc) + c, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Interfacial PMA + linear VCMA: Ks_eff = Ks0 + xi_vcma * delta_phi0 / t_barrier.
+    if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY) != 0u) {
+        for (std::uint64_t i = 0u; i < ext.ipma_vcma_facet_count; ++i) {
+            const auto &facet = ext.ipma_vcma_facets[i];
+            const double vcma_shift = (facet.xi_vcma_j_per_v_m != 0.0 && facet.delta_phi0_v != 0.0)
+                ? (facet.xi_vcma_j_per_v_m * facet.delta_phi0_v / facet.t_barrier_m)
+                : 0.0;
+            const double ks_eff = facet.ks0_j_per_m2 + vcma_shift;
+            if (ks_eff == 0.0) {
+                continue;
+            }
+            double coords[3][3]{};
+            double area = 0.0;
+            if (!compute_tri3_area(mesh, facet.nodes, coords, &area, error)) {
+                return false;
+            }
+            if (facet.area_m2 > 0.0) {
+                if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                    error = "MTJ iPMA/VCMA tri3 supplied area diverges from geometric tri3 area";
+                    return false;
+                }
+                area = facet.area_m2;
+            }
+            double n_hat[3]{};
+            if (!normalize3(facet.n_hat_xyz, n_hat)) {
+                error = "MTJ iPMA/VCMA normal vector is zero or non-finite";
+                return false;
+            }
+            for (int p = 0; p < 6; ++p) {
+                const double *shape = kDunavant6Coords[p];
+                const double w_p = area * kDunavant6Weights[p];
+                double m0[3]{};
+                if (!interpolate_tri3_m0_raw(
+                        descriptor, accepted_tangent_frames, facet.nodes, shape, m0, error)) {
+                    return false;
+                }
+                const double mn = dot3(m0, n_hat);
+                for (int a = 0; a < 3; ++a) {
+                    const std::uint32_t nr = facet.nodes[a];
+                    double m0_a[3]{};
+                    double er[2][3]{};
+                    load_node_basis(descriptor, accepted_tangent_frames, nr, m0_a, er);
+                    const double diag = w_p * shape[a] * 2.0 * ks_eff * mn * dot3(m0_a, n_hat);
+                    for (int r = 0; r < 2; ++r) {
+                        add_entry(2u * static_cast<std::uint64_t>(nr) + r,
+                                  2u * static_cast<std::uint64_t>(nr) + r, diag);
+                    }
+                    for (int b = 0; b < 3; ++b) {
+                        const std::uint32_t nc = facet.nodes[b];
+                        double m_dummy[3]{};
+                        double ec[2][3]{};
+                        load_node_basis(descriptor, accepted_tangent_frames, nc, m_dummy, ec);
+                        const double wab = w_p * shape[a] * shape[b];
+                        for (int r = 0; r < 2; ++r) {
+                            const double er_n = dot3(er[r], n_hat);
+                            for (int c = 0; c < 2; ++c) {
+                                const double ec_n = dot3(ec[c], n_hat);
+                                const double val = -wab * 2.0 * ks_eff * er_n * ec_n;
+                                add_entry(2u * static_cast<std::uint64_t>(nr) + r,
+                                          2u * static_cast<std::uint64_t>(nc) + c, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Linearized interfacial FL-STT & DL-STT on barrier tri3 facets.
+    if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT) != 0u) {
+        const bool fl_enabled = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_FL_STT) != 0u;
+        const bool dl_enabled = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_DL_STT) != 0u;
+        for (std::uint64_t i = 0u; i < ext.stt_facet_pair_count; ++i) {
+            const auto &facet = ext.stt_facet_pairs[i];
+            const double tau_fl = fl_enabled ? facet.tau_fl_j_per_m2 : 0.0;
+            const double dtau_fl = fl_enabled ? facet.dtau_fl_dc0_j_per_m2 : 0.0;
+            const double tau_dl = dl_enabled ? facet.tau_dl_j_per_m2 : 0.0;
+            const double dtau_dl = dl_enabled ? facet.dtau_dl_dc0_j_per_m2 : 0.0;
+            if (tau_fl == 0.0 && dtau_fl == 0.0 && tau_dl == 0.0 && dtau_dl == 0.0) {
+                continue;
+            }
+            const bool fl_act = facet.fl_active != 0u;
+            const bool rl_act = facet.rl_active != 0u;
+            const bool fl_recv = facet.fl_receives_torque != 0u;
+            const bool rl_recv = facet.rl_receives_torque != 0u;
+            std::uint32_t rl_paired[3]{};
+            double area = 0.0;
+            if (fl_act && rl_act) {
+                if (!match_tri3_pair_nodes(
+                        mesh, facet.fl_nodes, facet.rl_nodes, facet.area_m2,
+                        rl_paired, &area, error)) {
+                    return false;
+                }
+            } else {
+                const std::uint32_t *active_nodes = fl_act ? facet.fl_nodes : facet.rl_nodes;
+                double coords[3][3]{};
+                if (!compute_tri3_area(mesh, active_nodes, coords, &area, error)) {
+                    return false;
+                }
+                if (facet.area_m2 > 0.0) {
+                    if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                        error = "MTJ STT single-sided facet area diverges from geometric tri3 area";
+                        return false;
+                    }
+                    area = facet.area_m2;
+                }
+            }
+            for (int p = 0; p < 6; ++p) {
+                const double *shape = kDunavant6Coords[p];
+                const double w_p = area * kDunavant6Weights[p];
+                double m10[3]{};
+                double m20[3]{};
+                if (fl_act) {
+                    if (!interpolate_tri3_m0_raw(
+                            descriptor, accepted_tangent_frames, facet.fl_nodes, shape, m10, error)) {
+                        return false;
+                    }
+                } else {
+                    if (!normalize3(facet.fl_equilibrium_m0_xyz, m10)) {
+                        error = "MTJ STT fixed free-layer polarization is zero or non-finite";
+                        return false;
+                    }
+                }
+                if (rl_act) {
+                    const std::uint32_t *rl_nodes_use = fl_act ? rl_paired : facet.rl_nodes;
+                    if (!interpolate_tri3_m0_raw(
+                            descriptor, accepted_tangent_frames, rl_nodes_use, shape, m20, error)) {
+                        return false;
+                    }
+                } else {
+                    if (!normalize3(facet.rl_equilibrium_m0_xyz, m20)) {
+                        error = "MTJ STT fixed reference polarization is zero or non-finite";
+                        return false;
+                    }
+                }
+                const double c0 = dot3(m10, m20);
+                // g10 = m10 x (m10 x m20) = c0 * m10 - m20
+                const double g10[3] = {
+                    c0 * m10[0] - m20[0],
+                    c0 * m10[1] - m20[1],
+                    c0 * m10[2] - m20[2],
+                };
+                double m1_x_m2[3]{};
+                cross3(m10, m20, m1_x_m2);
+                double m2_x_m1[3]{};
+                cross3(m20, m10, m2_x_m1);
+                double m1_x_g10[3]{};
+                cross3(m10, g10, m1_x_g10);
+                // g20 = m20 x (m20 x m10) = c0 * m20 - m10
+                const double g20[3] = {
+                    c0 * m20[0] - m10[0],
+                    c0 * m20[1] - m10[1],
+                    c0 * m20[2] - m10[2],
+                };
+                double m2_x_g20[3]{};
+                cross3(m20, g20, m2_x_g20);
+                for (int a = 0; a < 3; ++a) {
+                    double m10_a[3]{};
+                    double m20_a[3]{};
+                    double e1_r[2][3]{};
+                    double e2_r[2][3]{};
+                    const std::uint32_t n1_r = fl_act ? facet.fl_nodes[a] : 0u;
+                    const std::uint32_t n2_r = rl_act ? (fl_act ? rl_paired[a] : facet.rl_nodes[a]) : 0u;
+                    if (fl_act) {
+                        load_node_basis(descriptor, accepted_tangent_frames, n1_r, m10_a, e1_r);
+                    }
+                    if (rl_act) {
+                        load_node_basis(descriptor, accepted_tangent_frames, n2_r, m20_a, e2_r);
+                    }
+                    if (fl_recv && (tau_fl != 0.0 || tau_dl != 0.0)) {
+                        const double diag_fl =
+                            -w_p * shape[a] * tau_fl * dot3(m10_a, m20) -
+                            w_p * shape[a] * tau_dl * dot3(m10_a, m1_x_m2);
+                        for (int r = 0; r < 2; ++r) {
+                            add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                      2u * static_cast<std::uint64_t>(n1_r) + r, diag_fl);
+                        }
+                    }
+                    if (rl_recv && (tau_fl != 0.0 || tau_dl != 0.0)) {
+                        const double diag_rl =
+                            -w_p * shape[a] * tau_fl * dot3(m20_a, m10) +
+                            w_p * shape[a] * tau_dl * dot3(m20_a, m2_x_m1);
+                        for (int r = 0; r < 2; ++r) {
+                            add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                      2u * static_cast<std::uint64_t>(n2_r) + r, diag_rl);
+                        }
+                    }
+                    for (int b = 0; b < 3; ++b) {
+                        double m_dummy[3]{};
+                        double e1_c[2][3]{};
+                        double e2_c[2][3]{};
+                        const std::uint32_t n1_c = fl_act ? facet.fl_nodes[b] : 0u;
+                        const std::uint32_t n2_c = rl_act ? (fl_act ? rl_paired[b] : facet.rl_nodes[b]) : 0u;
+                        if (fl_act) {
+                            load_node_basis(descriptor, accepted_tangent_frames, n1_c, m_dummy, e1_c);
+                        }
+                        if (rl_act) {
+                            load_node_basis(descriptor, accepted_tangent_frames, n2_c, m_dummy, e2_c);
+                        }
+                        const double wab = w_p * shape[a] * shape[b];
+                        for (int r = 0; r < 2; ++r) {
+                            for (int c = 0; c < 2; ++c) {
+                                if (fl_recv) {
+                                    double e1c_x_m20[3]{};
+                                    cross3(e1_c[c], m20, e1c_x_m20);
+                                    const double e1r_m20 = dot3(e1_r[r], m20);
+                                    const double e1c_m20 = dot3(e1_c[c], m20);
+                                    const double fl_diag = wab * dtau_fl * e1r_m20 * e1c_m20;
+                                    const double dl_diag = wab * (
+                                        tau_dl * dot3(e1_r[r], e1c_x_m20) -
+                                        dtau_dl * dot3(e1_r[r], m1_x_g10) * e1c_m20);
+                                    add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                              2u * static_cast<std::uint64_t>(n1_c) + c,
+                                              fl_diag + dl_diag);
+                                    if (rl_act) {
+                                        double m1_x_e2c[3]{};
+                                        cross3(m10, e2_c[c], m1_x_e2c);
+                                        const double e2c_m10 = dot3(e2_c[c], m10);
+                                        const double fl_12 = wab * (
+                                            tau_fl * dot3(e1_r[r], e2_c[c]) +
+                                            dtau_fl * e1r_m20 * e2c_m10);
+                                        const double dl_12 = wab * (
+                                            tau_dl * dot3(e1_r[r], m1_x_e2c) -
+                                            dtau_dl * dot3(e1_r[r], m1_x_g10) * e2c_m10);
+                                        add_entry(2u * static_cast<std::uint64_t>(n1_r) + r,
+                                                  2u * static_cast<std::uint64_t>(n2_c) + c,
+                                                  fl_12 + dl_12);
+                                    }
+                                }
+                                if (rl_recv) {
+                                    double e2c_x_m10[3]{};
+                                    cross3(e2_c[c], m10, e2c_x_m10);
+                                    const double e2r_m10 = dot3(e2_r[r], m10);
+                                    const double e2c_m10 = dot3(e2_c[c], m10);
+                                    const double fl_22 = wab * dtau_fl * e2r_m10 * e2c_m10;
+                                    const double dl_22 = wab * (
+                                        -tau_dl * dot3(e2_r[r], e2c_x_m10) +
+                                        dtau_dl * dot3(e2_r[r], m2_x_g20) * e2c_m10);
+                                    add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                              2u * static_cast<std::uint64_t>(n2_c) + c,
+                                              fl_22 + dl_22);
+                                    if (fl_act) {
+                                        double m2_x_e1c[3]{};
+                                        cross3(m20, e1_c[c], m2_x_e1c);
+                                        const double e1c_m20 = dot3(e1_c[c], m20);
+                                        const double fl_21 = wab * (
+                                            tau_fl * dot3(e2_r[r], e1_c[c]) +
+                                            dtau_fl * e2r_m10 * e1c_m20);
+                                        const double dl_21 = wab * (
+                                            -tau_dl * dot3(e2_r[r], m2_x_e1c) +
+                                            dtau_dl * dot3(e2_r[r], m2_x_g20) * e1c_m20);
+                                        add_entry(2u * static_cast<std::uint64_t>(n2_r) + r,
+                                                  2u * static_cast<std::uint64_t>(n1_c) + c,
+                                                  fl_21 + dl_21);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 FrequencyDomainStatus assemble_native_magnetic_a_qq(
     const FullmagFemModalLinearizationDescriptor &descriptor,
     mfem::FiniteElementSpace *scalar_space,
@@ -2249,7 +2907,8 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
     const FullmagFemModalExchangeMaterialView *exchange_material_view,
     const TangentFrameNode *accepted_tangent_frames,
     std::uint64_t accepted_tangent_frame_count,
-    double accepted_max_transverse_field_a_per_m) noexcept
+    double accepted_max_transverse_field_a_per_m,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension) noexcept
 {
     if (out_a_qq != nullptr) {
         *out_a_qq = PoissonAirboxSharedDomainCsrMatrix{};
@@ -2277,11 +2936,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
             return FrequencyDomainStatus::validation_error;
         }
         const std::uint32_t known_terms =
-            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
-            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
-            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
-            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
-            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
+            FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_KNOWN_TERMS;
         if (descriptor.abi_version !=
                 FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_V1_ABI_VERSION ||
             descriptor.struct_size < sizeof(FullmagFemModalLinearizationDescriptor) ||
@@ -2304,6 +2959,31 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                        "native magnetic A_qq producer does not yet certify DMI weak forms");
             return FrequencyDomainStatus::unavailable;
         }
+        if (mtj_extension != nullptr) {
+            char mtj_error[256]{};
+            const FrequencyDomainStatus mtj_status =
+                fullmag::fem::frequency_domain::validate_modal_mtj_extension_v1(
+                    *mtj_extension,
+                    descriptor.term_presence_mask,
+                    node_count,
+                    magnetic_element_count,
+                    mtj_error);
+            if (mtj_status != FrequencyDomainStatus::ok) {
+                copy_error(error_message, mtj_error);
+                return mtj_status;
+            }
+        } else if ((descriptor.term_presence_mask &
+                    FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u) {
+            copy_error(error_message,
+                       "native magnetic A_qq MTJ surface term requires FullmagFemModalMtjExtensionV1");
+            return FrequencyDomainStatus::validation_error;
+        }
+        const double *dg0_ms = (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr)
+            ? mtj_extension->dg0_materials->ms_per_element_a_per_m
+            : nullptr;
+        const double *dg0_a_ex = (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr)
+            ? mtj_extension->dg0_materials->a_ex_per_element_j_per_m
+            : nullptr;
         const bool has_uniaxial =
             (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY) != 0u;
         double unit_anisotropy_axis[3] = {0.0, 0.0, 0.0};
@@ -2342,9 +3022,10 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
         const bool has_exchange_material_view = exchange_material_view != nullptr;
         if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE) != 0u &&
             !has_exchange_material_view &&
+            dg0_a_ex == nullptr &&
             (descriptor.exchange_edges == nullptr || descriptor.exchange_edge_count == 0u)) {
             copy_error(error_message,
-                       "native magnetic A_qq exchange term requires exchange edges");
+                       "native magnetic A_qq exchange term requires exchange edges or DG0 A_ex");
             return FrequencyDomainStatus::validation_error;
         }
         if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE) != 0u &&
@@ -2523,15 +3204,16 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
              */
             const double exchange_stiffness = has_exchange_material_view
                 ? exchange_material_view->exchange_stiffness_j_per_m
-                : descriptor.exchange_edges[0].stiffness;
-            if (!finite_positive(exchange_stiffness)) {
+                : (descriptor.exchange_edge_count > 0u ? descriptor.exchange_edges[0].stiffness : 0.0);
+            if (dg0_a_ex == nullptr && !finite_positive(exchange_stiffness)) {
                 copy_error(error_message,
                            "native magnetic A_qq exchange material stiffness must be positive");
                 return FrequencyDomainStatus::validation_error;
             }
             std::set<std::pair<std::uint64_t, std::uint64_t>> seen_edges;
             for (std::uint64_t edge_index = 0;
-                 !has_exchange_material_view && edge_index < descriptor.exchange_edge_count;
+                 !has_exchange_material_view && dg0_a_ex == nullptr &&
+                 edge_index < descriptor.exchange_edge_count;
                  ++edge_index) {
                 const auto &edge = descriptor.exchange_edges[edge_index];
                 if (!finite_positive(edge.stiffness) ||
@@ -2564,6 +3246,14 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
             for (int element = 0; element < exchange_mesh->GetNE(); ++element) {
                 if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
                     continue;
+                }
+                const double elem_exchange_stiffness = dg0_a_ex != nullptr
+                    ? dg0_a_ex[static_cast<std::size_t>(element)]
+                    : exchange_stiffness;
+                if (!finite_positive(elem_exchange_stiffness)) {
+                    copy_error(error_message,
+                               "native magnetic A_qq DG0 A_ex must be positive on magnetic elements");
+                    return FrequencyDomainStatus::validation_error;
                 }
                 mfem::Array<int> dofs;
                 scalar_space->GetElementDofs(element, dofs);
@@ -2632,7 +3322,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                             const double *row_tangent[2] = {row_frame.e1, row_frame.e2};
                             const double *column_tangent[2] = {column_frame.e1, column_frame.e2};
                             const double coefficient =
-                                row_sign * column_sign * 2.0 * exchange_stiffness *
+                                row_sign * column_sign * 2.0 * elem_exchange_stiffness *
                                 gradient_dot * weight;
                             for (std::uint32_t row_component = 0; row_component < 2u;
                                  ++row_component) {
@@ -2652,21 +3342,410 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
             }
         }
 
-        if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD) != 0u || has_uniaxial) {
+        const bool has_stt_terms =
+            mtj_extension != nullptr &&
+            (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT) != 0u;
+        const bool needs_field_or_ani =
+            (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD) != 0u ||
+            has_uniaxial;
+        const std::uint32_t static_surface_mask =
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS |
+            FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY;
+        const bool has_static_surface_terms =
+            mtj_extension != nullptr &&
+            (descriptor.term_presence_mask & static_surface_mask) != 0u;
+        const bool has_mtj_surface_terms =
+            mtj_extension != nullptr &&
+            (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u;
+        const bool use_lumped_mass =
+            mtj_extension != nullptr &&
+            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
+        if (has_mtj_surface_terms && !use_lumped_mass) {
+            copy_error(error_message,
+                       "native magnetic A_qq MTJ surface terms require FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS");
+            return FrequencyDomainStatus::validation_error;
+        }
+        std::vector<double> ms_node_weight(static_cast<std::size_t>(node_count), 0.0);
+        if (needs_field_or_ani || has_mtj_surface_terms) {
+            for (int element = 0; element < mesh->GetNE(); ++element) {
+                if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
+                    continue;
+                }
+                const double elem_dg0_ms = dg0_ms != nullptr
+                    ? dg0_ms[static_cast<std::size_t>(element)]
+                    : 0.0;
+                if (dg0_ms != nullptr && !finite_positive(elem_dg0_ms)) {
+                    copy_error(error_message,
+                               "native magnetic A_qq DG0 Ms must be positive on magnetic elements");
+                    return FrequencyDomainStatus::validation_error;
+                }
+                mfem::Array<int> dofs;
+                scalar_space->GetElementDofs(element, dofs);
+                const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
+                mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
+                const mfem::IntegrationRule &rule =
+                    frequency_domain_p1_quadrature(*finite_element);
+                mfem::Vector shape(dofs.Size());
+                for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
+                    const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
+                    transformation->SetIntPoint(&point);
+                    finite_element->CalcShape(point, shape);
+                    const double weight = transformation->Weight() * point.weight;
+                    if (!finite_positive(weight)) {
+                        copy_error(error_message,
+                                   "native magnetic A_qq field quadrature has non-positive weight");
+                        return FrequencyDomainStatus::operator_error;
+                    }
+                    for (int local = 0; local < dofs.Size(); ++local) {
+                        const std::uint64_t node = static_cast<std::uint64_t>(
+                            dofs[local] >= 0 ? dofs[local] : -1 - dofs[local]);
+                        const double ms_w = dg0_ms != nullptr ? elem_dg0_ms : node_ms(node);
+                        if (!finite_positive(ms_w)) {
+                            copy_error(error_message,
+                                       "native magnetic A_qq nodal Ms must be positive");
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        ms_node_weight[static_cast<std::size_t>(node)] +=
+                            shape[local] * ms_w * weight;
+                    }
+                }
+            }
+        }
+
+        std::vector<double> h_stt0_xyz;
+        if (has_stt_terms) {
+            h_stt0_xyz.assign(3u * static_cast<std::size_t>(node_count), 0.0);
+            std::vector<double> f_stt0_xyz(3u * static_cast<std::size_t>(node_count), 0.0);
+            const bool fl_enabled =
+                (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_FL_STT) != 0u;
+            const bool dl_enabled =
+                (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_DL_STT) != 0u;
+            std::string stt_error;
+            for (std::uint64_t i = 0u; i < mtj_extension->stt_facet_pair_count; ++i) {
+                const auto &facet = mtj_extension->stt_facet_pairs[i];
+                const double tau_fl = fl_enabled ? facet.tau_fl_j_per_m2 : 0.0;
+                const double tau_dl = dl_enabled ? facet.tau_dl_j_per_m2 : 0.0;
+                if (tau_fl == 0.0 && tau_dl == 0.0) {
+                    continue;
+                }
+                const bool fl_act = facet.fl_active != 0u;
+                const bool rl_act = facet.rl_active != 0u;
+                const bool fl_recv = facet.fl_receives_torque != 0u;
+                const bool rl_recv = facet.rl_receives_torque != 0u;
+                if ((fl_act && [&]() {
+                        for (int a = 0; a < 3; ++a) {
+                            if (facet.fl_nodes[a] >= node_count) return true;
+                        }
+                        return false;
+                    }()) ||
+                    (rl_act && [&]() {
+                        for (int a = 0; a < 3; ++a) {
+                            if (facet.rl_nodes[a] >= node_count) return true;
+                        }
+                        return false;
+                    }())) {
+                    copy_error(error_message,
+                               "MTJ STT surface facet node is out of range for equilibrium check");
+                    return FrequencyDomainStatus::validation_error;
+                }
+                std::uint32_t rl_paired[3]{};
+                double area = 0.0;
+                if (fl_act && rl_act) {
+                    if (!match_tri3_pair_nodes(
+                            *mesh, facet.fl_nodes, facet.rl_nodes, facet.area_m2,
+                            rl_paired, &area, stt_error)) {
+                        copy_error(error_message, stt_error.c_str());
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                } else {
+                    const std::uint32_t *active_nodes = fl_act ? facet.fl_nodes : facet.rl_nodes;
+                    double coords[3][3]{};
+                    if (!compute_tri3_area(*mesh, active_nodes, coords, &area, stt_error)) {
+                        copy_error(error_message, stt_error.c_str());
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    if (facet.area_m2 > 0.0) {
+                        if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                            copy_error(error_message,
+                                       "MTJ STT single-sided facet area diverges from geometric tri3 area");
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        area = facet.area_m2;
+                    }
+                }
+                const std::uint32_t *rl_nodes_use = fl_act ? rl_paired : facet.rl_nodes;
+                for (int p = 0; p < 6; ++p) {
+                    const double *shape = kDunavant6Coords[p];
+                    const double w_p = area * kDunavant6Weights[p];
+                    double m10[3]{};
+                    double m20[3]{};
+                    if (fl_act) {
+                        if (!interpolate_tri3_m0_raw(
+                                descriptor, tangent_frames, facet.fl_nodes, shape, m10, stt_error)) {
+                            copy_error(error_message, stt_error.c_str());
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                    } else if (!normalize3(facet.fl_equilibrium_m0_xyz, m10)) {
+                        copy_error(error_message,
+                                   "MTJ STT fixed free-layer polarization is zero or non-finite");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    if (rl_act) {
+                        if (!interpolate_tri3_m0_raw(
+                                descriptor, tangent_frames, rl_nodes_use, shape, m20, stt_error)) {
+                            copy_error(error_message, stt_error.c_str());
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                    } else if (!normalize3(facet.rl_equilibrium_m0_xyz, m20)) {
+                        copy_error(error_message,
+                                   "MTJ STT fixed reference polarization is zero or non-finite");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    double m1_x_m2[3]{};
+                    cross3(m10, m20, m1_x_m2);
+                    double m2_x_m1[3]{};
+                    cross3(m20, m10, m2_x_m1);
+                    if (fl_recv) {
+                        for (int a = 0; a < 3; ++a) {
+                            const std::uint64_t node = static_cast<std::uint64_t>(facet.fl_nodes[a]);
+                            for (int axis = 0; axis < 3; ++axis) {
+                                f_stt0_xyz[3u * node + static_cast<std::size_t>(axis)] +=
+                                    w_p * shape[a] * (-tau_fl * m20[axis] - tau_dl * m1_x_m2[axis]);
+                            }
+                        }
+                    }
+                    if (rl_recv) {
+                        for (int a = 0; a < 3; ++a) {
+                            const std::uint64_t node = static_cast<std::uint64_t>(rl_nodes_use[a]);
+                            for (int axis = 0; axis < 3; ++axis) {
+                                f_stt0_xyz[3u * node + static_cast<std::size_t>(axis)] +=
+                                    w_p * shape[a] * (-tau_fl * m10[axis] + tau_dl * m2_x_m1[axis]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (std::uint64_t node = 0u; node < node_count; ++node) {
+                if (magnetic_node_mask[static_cast<std::size_t>(node)] == 0u) {
+                    continue;
+                }
+                const double w_ms = ms_node_weight[static_cast<std::size_t>(node)];
+                if (!(w_ms > 0.0)) {
+                    continue;
+                }
+                for (int axis = 0; axis < 3; ++axis) {
+                    h_stt0_xyz[3u * node + static_cast<std::size_t>(axis)] =
+                        f_stt0_xyz[3u * node + static_cast<std::size_t>(axis)] / (mu0 * w_ms);
+                }
+            }
+        }
+
+        const bool add_static_surface_to_h_total0 =
+            has_static_surface_terms &&
+            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_H_EFF0_EXCLUDES_SURFACE) != 0u;
+        std::vector<double> h_surf0_xyz;
+        if (add_static_surface_to_h_total0) {
+            std::vector<double> f_surf0_xyz(static_cast<std::size_t>(3u * node_count), 0.0);
+            std::string surf_err;
+            const auto &ext = *mtj_extension;
+            const auto valid_surface_tri = [&](const std::uint32_t nodes[3]) -> bool {
+                for (int k = 0; k < 3; ++k) {
+                    if (nodes[k] >= node_count ||
+                        magnetic_node_mask[static_cast<std::size_t>(nodes[k])] == 0u) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
+                for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+                    const auto &pair = ext.rkky_facet_pairs[i];
+                    if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+                        continue;
+                    }
+                    if (!valid_surface_tri(pair.minus_nodes) ||
+                        !valid_surface_tri(pair.plus_nodes)) {
+                        copy_error(error_message,
+                                   "MTJ RKKY surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    std::uint32_t plus_paired[3]{};
+                    double area = 0.0;
+                    if (!match_tri3_pair_nodes(
+                            *mesh, pair.minus_nodes, pair.plus_nodes, pair.area_m2,
+                            plus_paired, &area, surf_err)) {
+                        copy_error(error_message, surf_err.c_str());
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    for (int p = 0; p < 6; ++p) {
+                        const double *shape = kDunavant6Coords[p];
+                        const double w_p = area * kDunavant6Weights[p];
+                        double m10[3]{};
+                        double m20[3]{};
+                        if (!interpolate_tri3_m0_raw(
+                                descriptor, accepted_tangent_frames, pair.minus_nodes, shape, m10, surf_err) ||
+                            !interpolate_tri3_m0_raw(
+                                descriptor, accepted_tangent_frames, plus_paired, shape, m20, surf_err)) {
+                            copy_error(error_message, surf_err.c_str());
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        const double c0 = dot3(m10, m20);
+                        const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
+                        for (int a = 0; a < 3; ++a) {
+                            const double coeff = w_p * shape[a] * j_eff;
+                            for (int axis = 0; axis < 3; ++axis) {
+                                f_surf0_xyz[3u * pair.minus_nodes[a] + static_cast<std::size_t>(axis)] +=
+                                    coeff * m20[axis];
+                                f_surf0_xyz[3u * plus_paired[a] + static_cast<std::size_t>(axis)] +=
+                                    coeff * m10[axis];
+                            }
+                        }
+                    }
+                }
+            }
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS) != 0u) {
+                for (std::uint64_t i = 0u; i < ext.exchange_bias_facet_count; ++i) {
+                    const auto &facet = ext.exchange_bias_facets[i];
+                    if (facet.j_eb_j_per_m2 == 0.0 && facet.k_rot_j_per_m2 == 0.0) {
+                        continue;
+                    }
+                    if (!valid_surface_tri(facet.nodes)) {
+                        copy_error(error_message,
+                                   "MTJ exchange bias surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    double coords[3][3]{};
+                    double area = 0.0;
+                    if (!compute_tri3_area(*mesh, facet.nodes, coords, &area, surf_err)) {
+                        copy_error(error_message, surf_err.c_str());
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    if (facet.area_m2 > 0.0) {
+                        if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                            copy_error(error_message, "MTJ EB tri3 supplied area diverges from geometric tri3 area");
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        area = facet.area_m2;
+                    }
+                    double u_eb[3]{};
+                    if (!normalize3(facet.u_eb_xyz, u_eb)) {
+                        copy_error(error_message, "MTJ EB direction vector is zero or non-finite");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    for (int p = 0; p < 6; ++p) {
+                        const double *shape = kDunavant6Coords[p];
+                        const double w_p = area * kDunavant6Weights[p];
+                        double m0[3]{};
+                        if (!interpolate_tri3_m0_raw(
+                                descriptor, accepted_tangent_frames, facet.nodes, shape, m0, surf_err)) {
+                            copy_error(error_message, surf_err.c_str());
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        const double mu = dot3(m0, u_eb);
+                        const double j_eff = facet.j_eb_j_per_m2 + 2.0 * facet.k_rot_j_per_m2 * mu;
+                        for (int a = 0; a < 3; ++a) {
+                            const double coeff = w_p * shape[a] * j_eff;
+                            for (int axis = 0; axis < 3; ++axis) {
+                                f_surf0_xyz[3u * facet.nodes[a] + static_cast<std::size_t>(axis)] +=
+                                    coeff * u_eb[axis];
+                            }
+                        }
+                    }
+                }
+            }
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY) != 0u) {
+                for (std::uint64_t i = 0u; i < ext.ipma_vcma_facet_count; ++i) {
+                    const auto &facet = ext.ipma_vcma_facets[i];
+                    const double vcma_shift = (facet.xi_vcma_j_per_v_m != 0.0 && facet.delta_phi0_v != 0.0)
+                        ? (facet.xi_vcma_j_per_v_m * facet.delta_phi0_v / facet.t_barrier_m)
+                        : 0.0;
+                    const double ks_eff = facet.ks0_j_per_m2 + vcma_shift;
+                    if (ks_eff == 0.0) {
+                        continue;
+                    }
+                    if (!valid_surface_tri(facet.nodes)) {
+                        copy_error(error_message,
+                                   "MTJ iPMA/VCMA surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    double coords[3][3]{};
+                    double area = 0.0;
+                    if (!compute_tri3_area(*mesh, facet.nodes, coords, &area, surf_err)) {
+                        copy_error(error_message, surf_err.c_str());
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    if (facet.area_m2 > 0.0) {
+                        if (std::abs(facet.area_m2 - area) > 0.1 * std::max(facet.area_m2, area)) {
+                            copy_error(error_message, "MTJ iPMA/VCMA tri3 supplied area diverges from geometric tri3 area");
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        area = facet.area_m2;
+                    }
+                    double n_hat[3]{};
+                    if (!normalize3(facet.n_hat_xyz, n_hat)) {
+                        copy_error(error_message, "MTJ iPMA/VCMA normal vector is zero or non-finite");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                    for (int p = 0; p < 6; ++p) {
+                        const double *shape = kDunavant6Coords[p];
+                        const double w_p = area * kDunavant6Weights[p];
+                        double m0[3]{};
+                        if (!interpolate_tri3_m0_raw(
+                                descriptor, accepted_tangent_frames, facet.nodes, shape, m0, surf_err)) {
+                            copy_error(error_message, surf_err.c_str());
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        const double mn = dot3(m0, n_hat);
+                        for (int a = 0; a < 3; ++a) {
+                            const double coeff = w_p * shape[a] * 2.0 * ks_eff * mn;
+                            for (int axis = 0; axis < 3; ++axis) {
+                                f_surf0_xyz[3u * facet.nodes[a] + static_cast<std::size_t>(axis)] +=
+                                    coeff * n_hat[axis];
+                            }
+                        }
+                    }
+                }
+            }
+            h_surf0_xyz.assign(static_cast<std::size_t>(3u * node_count), 0.0);
+            for (std::uint64_t node = 0u; node < node_count; ++node) {
+                if (magnetic_node_mask[static_cast<std::size_t>(node)] == 0u) {
+                    continue;
+                }
+                const double w_ms = ms_node_weight[static_cast<std::size_t>(node)];
+                if (!finite_positive(w_ms)) {
+                    copy_error(error_message,
+                               "native magnetic A_qq MTJ static surface nodal Ms weight must be positive");
+                    return FrequencyDomainStatus::operator_error;
+                }
+                for (int axis = 0; axis < 3; ++axis) {
+                    h_surf0_xyz[3u * node + static_cast<std::size_t>(axis)] =
+                        f_surf0_xyz[3u * node + static_cast<std::size_t>(axis)] / (mu0 * w_ms);
+                }
+            }
+        }
+
+        if (needs_field_or_ani || has_mtj_surface_terms) {
             constexpr double kStaticFieldParallelRelativeTolerance = 1.0e-8;
             for (std::uint64_t node = 0u; node < node_count; ++node) {
                 if (magnetic_node_mask[static_cast<std::size_t>(node)] == 0u) {
                     continue;
                 }
                 const double *m0 = &descriptor.equilibrium_m0_xyz[3u * node];
-                const double *h_eff0 = &descriptor.effective_field_h_eff0_xyz[3u * node];
-                const double h_parallel = dot3(m0, h_eff0);
+                double h_total0[3]{};
+                for (int axis = 0; axis < 3; ++axis) {
+                    h_total0[axis] =
+                        descriptor.effective_field_h_eff0_xyz[3u * node + axis] +
+                        (add_static_surface_to_h_total0 ? h_surf0_xyz[3u * node + axis] : 0.0) +
+                        (has_stt_terms ? h_stt0_xyz[3u * node + axis] : 0.0);
+                }
+                const double h_parallel = dot3(m0, h_total0);
                 double h_transverse_squared = 0.0;
                 double h_eff0_squared = 0.0;
                 for (int axis = 0; axis < 3; ++axis) {
-                    const double transverse = h_eff0[axis] - h_parallel * m0[axis];
+                    const double transverse = h_total0[axis] - h_parallel * m0[axis];
                     h_transverse_squared += transverse * transverse;
-                    h_eff0_squared += h_eff0[axis] * h_eff0[axis];
+                    h_eff0_squared += h_total0[axis] * h_total0[axis];
                 }
                 const double tolerance = accepted_max_transverse_field_a_per_m >= 0.0
                     ? accepted_max_transverse_field_a_per_m
@@ -2678,84 +3757,204 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                     return FrequencyDomainStatus::unavailable;
                 }
             }
-            for (int element = 0; element < mesh->GetNE(); ++element) {
-                if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
-                    continue;
-                }
-                mfem::Array<int> dofs;
-                scalar_space->GetElementDofs(element, dofs);
-                const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
-                mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-                const mfem::IntegrationRule &rule =
-                    frequency_domain_p1_quadrature(*finite_element);
-                for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
-                    const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
-                    transformation->SetIntPoint(&point);
-                    mfem::Vector shape(dofs.Size());
-                    finite_element->CalcShape(point, shape);
-                    const double weight = transformation->Weight() * point.weight;
-                    if (!finite_positive(weight)) {
+        }
+
+        if (needs_field_or_ani) {
+            const double *h_vol0_xyz =
+                (mtj_extension != nullptr &&
+                 mtj_extension->volume_only_h_eff0_xyz != nullptr)
+                ? mtj_extension->volume_only_h_eff0_xyz
+                : descriptor.effective_field_h_eff0_xyz;
+            if (use_lumped_mass) {
+                for (std::uint64_t node = 0u; node < node_count; ++node) {
+                    if (magnetic_node_mask[static_cast<std::size_t>(node)] == 0u) {
+                        continue;
+                    }
+                    const double w_ms = ms_node_weight[static_cast<std::size_t>(node)];
+                    if (!finite_positive(w_ms)) {
                         copy_error(error_message,
-                                   "native magnetic A_qq field quadrature has non-positive weight");
+                                   "native magnetic A_qq lumped nodal Ms weight must be positive");
                         return FrequencyDomainStatus::operator_error;
                     }
-                    double m0[3] = {0.0, 0.0, 0.0};
-                    double h_eff0[3] = {0.0, 0.0, 0.0};
-                    double ms = 0.0;
-                    for (int local = 0; local < dofs.Size(); ++local) {
-                        const std::uint64_t node = static_cast<std::uint64_t>(
-                            dofs[local] >= 0 ? dofs[local] : -1 - dofs[local]);
-                        for (int axis = 0; axis < 3; ++axis) {
-                            m0[axis] += shape[local] *
-                                descriptor.equilibrium_m0_xyz[3u * node + axis];
-                            h_eff0[axis] += shape[local] *
-                                descriptor.effective_field_h_eff0_xyz[3u * node + axis];
+                    const TangentFrameNode &frame = tangent_frames[static_cast<std::size_t>(node)];
+                    const double *tangent[2] = {frame.e1, frame.e2};
+                    const double h_parallel = dot3(frame.m, &h_vol0_xyz[3u * node]);
+                    const double coefficient = mu0 * w_ms;
+                    for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
+                        for (std::uint32_t column_component = 0; column_component < 2u;
+                             ++column_component) {
+                            double entry = 0.0;
+                            if (row_component == column_component) {
+                                entry += coefficient * h_parallel;
+                            }
+                            if (has_uniaxial) {
+                                entry -= coefficient * anisotropy_field *
+                                    dot3(tangent[row_component], unit_anisotropy_axis) *
+                                    dot3(tangent[column_component], unit_anisotropy_axis);
+                            }
+                            assembled.add(
+                                2u * node + row_component,
+                                2u * node + column_component,
+                                entry);
                         }
-                        ms += shape[local] * node_ms(node);
                     }
-                    const double m_norm = std::sqrt(dot3(m0, m0));
-                    if (!finite_positive(m_norm) || !finite_positive(ms)) {
-                        copy_error(error_message,
-                                   "native magnetic A_qq field quadrature is non-finite");
-                        return FrequencyDomainStatus::operator_error;
+                }
+            } else {
+                for (int element = 0; element < mesh->GetNE(); ++element) {
+                    if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
+                        continue;
                     }
-                    for (int axis = 0; axis < 3; ++axis) {
-                        m0[axis] /= m_norm;
-                    }
-                    const double h_parallel = dot3(m0, h_eff0);
-                    for (int local_row = 0; local_row < dofs.Size(); ++local_row) {
-                        const std::uint64_t row_node = static_cast<std::uint64_t>(
-                            dofs[local_row] >= 0 ? dofs[local_row] : -1 - dofs[local_row]);
-                        const double row_sign = dofs[local_row] >= 0 ? 1.0 : -1.0;
-                        for (int local_column = 0; local_column < dofs.Size(); ++local_column) {
-                            const std::uint64_t column_node = static_cast<std::uint64_t>(
-                                dofs[local_column] >= 0 ? dofs[local_column] : -1 - dofs[local_column]);
-                            const double column_sign = dofs[local_column] >= 0 ? 1.0 : -1.0;
-                            const TangentFrameNode &row_frame =
-                                tangent_frames[static_cast<std::size_t>(row_node)];
-                            const TangentFrameNode &column_frame =
-                                tangent_frames[static_cast<std::size_t>(column_node)];
-                            const double *row_tangent[2] = {row_frame.e1, row_frame.e2};
-                            const double *column_tangent[2] = {column_frame.e1, column_frame.e2};
-                            const double coefficient = row_sign * column_sign * weight *
-                                shape[local_row] * shape[local_column] * mu0 * ms;
-                            for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
-                                for (std::uint32_t column_component = 0; column_component < 2u;
-                                     ++column_component) {
-                                    assembled.add(
-                                        2u * row_node + row_component,
-                                        2u * column_node + column_component,
-                                        coefficient *
-                                            (h_parallel * dot3(row_tangent[row_component],
-                                                               column_tangent[column_component]) -
-                                             anisotropy_field *
-                                                 dot3(row_tangent[row_component], unit_anisotropy_axis) *
-                                                 dot3(column_tangent[column_component], unit_anisotropy_axis)));
+                    mfem::Array<int> dofs;
+                    scalar_space->GetElementDofs(element, dofs);
+                    const mfem::FiniteElement *finite_element = scalar_space->GetFE(element);
+                    mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
+                    const mfem::IntegrationRule &rule =
+                        frequency_domain_p1_quadrature(*finite_element);
+                    for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
+                        const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
+                        transformation->SetIntPoint(&point);
+                        mfem::Vector shape(dofs.Size());
+                        finite_element->CalcShape(point, shape);
+                        const double weight = transformation->Weight() * point.weight;
+                        if (!finite_positive(weight)) {
+                            copy_error(error_message,
+                                       "native magnetic A_qq field quadrature has non-positive weight");
+                            return FrequencyDomainStatus::operator_error;
+                        }
+                        const double elem_dg0_ms = dg0_ms != nullptr
+                            ? dg0_ms[static_cast<std::size_t>(element)]
+                            : 0.0;
+                        if (dg0_ms != nullptr && !finite_positive(elem_dg0_ms)) {
+                            copy_error(error_message,
+                                       "native magnetic A_qq DG0 Ms must be positive on magnetic elements");
+                            return FrequencyDomainStatus::validation_error;
+                        }
+                        double m0[3] = {0.0, 0.0, 0.0};
+                        double h_eff0[3] = {0.0, 0.0, 0.0};
+                        double ms = dg0_ms != nullptr ? elem_dg0_ms : 0.0;
+                        for (int local = 0; local < dofs.Size(); ++local) {
+                            const std::uint64_t node = static_cast<std::uint64_t>(
+                                dofs[local] >= 0 ? dofs[local] : -1 - dofs[local]);
+                            for (int axis = 0; axis < 3; ++axis) {
+                                m0[axis] += shape[local] *
+                                    descriptor.equilibrium_m0_xyz[3u * node + axis];
+                                h_eff0[axis] += shape[local] *
+                                    h_vol0_xyz[3u * node + axis];
+                            }
+                            if (dg0_ms == nullptr) {
+                                ms += shape[local] * node_ms(node);
+                            }
+                        }
+                        const double m_norm = std::sqrt(dot3(m0, m0));
+                        if (!finite_positive(m_norm) || !finite_positive(ms)) {
+                            copy_error(error_message,
+                                       "native magnetic A_qq field quadrature is non-finite");
+                            return FrequencyDomainStatus::operator_error;
+                        }
+                        for (int axis = 0; axis < 3; ++axis) {
+                            m0[axis] /= m_norm;
+                        }
+                        const double h_parallel = dot3(m0, h_eff0);
+                        for (int local_row = 0; local_row < dofs.Size(); ++local_row) {
+                            const std::uint64_t row_node = static_cast<std::uint64_t>(
+                                dofs[local_row] >= 0 ? dofs[local_row] : -1 - dofs[local_row]);
+                            const double row_sign = dofs[local_row] >= 0 ? 1.0 : -1.0;
+                            for (int local_column = 0; local_column < dofs.Size(); ++local_column) {
+                                const std::uint64_t column_node = static_cast<std::uint64_t>(
+                                    dofs[local_column] >= 0 ? dofs[local_column] : -1 - dofs[local_column]);
+                                const double column_sign = dofs[local_column] >= 0 ? 1.0 : -1.0;
+                                const TangentFrameNode &row_frame =
+                                    tangent_frames[static_cast<std::size_t>(row_node)];
+                                const TangentFrameNode &column_frame =
+                                    tangent_frames[static_cast<std::size_t>(column_node)];
+                                const double *row_tangent[2] = {row_frame.e1, row_frame.e2};
+                                const double *column_tangent[2] = {column_frame.e1, column_frame.e2};
+                                const double coefficient = row_sign * column_sign * weight *
+                                    shape[local_row] * shape[local_column] * mu0 * ms;
+                                for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
+                                    for (std::uint32_t column_component = 0; column_component < 2u;
+                                         ++column_component) {
+                                        assembled.add(
+                                            2u * row_node + row_component,
+                                            2u * column_node + column_component,
+                                            coefficient *
+                                                (h_parallel * dot3(row_tangent[row_component],
+                                                                   column_tangent[column_component]) -
+                                                 anisotropy_field *
+                                                     dot3(row_tangent[row_component], unit_anisotropy_axis) *
+                                                     dot3(column_tangent[column_component], unit_anisotropy_axis)));
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if (mtj_extension != nullptr &&
+            (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u) {
+            const auto check_surface_nodes = [&](const std::uint32_t *nodes, std::uint32_t count) -> bool {
+                for (std::uint32_t idx = 0u; idx < count; ++idx) {
+                    if (nodes[idx] >= node_count ||
+                        magnetic_node_mask[static_cast<std::size_t>(nodes[idx])] == 0u) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
+                for (std::uint64_t i = 0u; i < mtj_extension->rkky_facet_pair_count; ++i) {
+                    const auto &p = mtj_extension->rkky_facet_pairs[i];
+                    if (!check_surface_nodes(p.minus_nodes, 3u) ||
+                        !check_surface_nodes(p.plus_nodes, 3u)) {
+                        copy_error(error_message,
+                                   "MTJ RKKY surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                }
+            }
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS) != 0u) {
+                for (std::uint64_t i = 0u; i < mtj_extension->exchange_bias_facet_count; ++i) {
+                    if (!check_surface_nodes(mtj_extension->exchange_bias_facets[i].nodes, 3u)) {
+                        copy_error(error_message,
+                                   "MTJ exchange bias surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                }
+            }
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY) != 0u) {
+                for (std::uint64_t i = 0u; i < mtj_extension->ipma_vcma_facet_count; ++i) {
+                    if (!check_surface_nodes(mtj_extension->ipma_vcma_facets[i].nodes, 3u)) {
+                        copy_error(error_message,
+                                   "MTJ iPMA/VCMA surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                }
+            }
+            if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT) != 0u) {
+                for (std::uint64_t i = 0u; i < mtj_extension->stt_facet_pair_count; ++i) {
+                    const auto &f = mtj_extension->stt_facet_pairs[i];
+                    if ((f.fl_active != 0u && !check_surface_nodes(f.fl_nodes, 3u)) ||
+                        (f.rl_active != 0u && !check_surface_nodes(f.rl_nodes, 3u))) {
+                        copy_error(error_message,
+                                   "MTJ STT active surface facet node is outside the magnetic domain");
+                        return FrequencyDomainStatus::validation_error;
+                    }
+                }
+            }
+            std::string mtj_surface_error;
+            if (!assemble_mtj_surface_hessians(
+                    descriptor,
+                    *mtj_extension,
+                    *mesh,
+                    tangent_frames,
+                    [&](std::uint64_t row, std::uint64_t col, double val) {
+                        assembled.add(row, col, val);
+                    },
+                    mtj_surface_error)) {
+                copy_error(error_message, mtj_surface_error.c_str());
+                return FrequencyDomainStatus::validation_error;
             }
         }
 
@@ -3088,10 +4287,25 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             positive_tangent_mass_full = std::make_unique<SparseAccumulator>(
                 full_q_count, full_q_count);
         }
+        std::vector<double> lumped_ms_node_weight;
+        std::vector<double> lumped_vol_node_weight;
+        if (request.include_lumped_mass) {
+            lumped_ms_node_weight.assign(static_cast<std::size_t>(node_count), 0.0);
+            lumped_vol_node_weight.assign(static_cast<std::size_t>(node_count), 0.0);
+        }
         mfem::Mesh *mesh = request.scalar_space->GetMesh();
         for (int element = 0; element < mesh->GetNE(); ++element) {
             if (request.magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
                 continue;
+            }
+            const double elem_dg0_ms = request.dg0_ms_per_element_a_per_m != nullptr
+                ? request.dg0_ms_per_element_a_per_m[static_cast<std::size_t>(element)]
+                : 0.0;
+            if (request.dg0_ms_per_element_a_per_m != nullptr && !finite_positive(elem_dg0_ms)) {
+                copy_error(out_result->error_message,
+                           "shared-domain DG0 Ms must be positive on magnetic elements");
+                out_result->status = FrequencyDomainStatus::validation_error;
+                return out_result->status;
             }
             mfem::Array<int> dofs;
             request.scalar_space->GetElementDofs(element, dofs);
@@ -3123,13 +4337,27 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     for (int axis = 0; axis < 3; ++axis) {
                         m0[axis] += shape[local] * request.tangent_frames[node].m[axis];
                     }
-                    ms += shape[local] * node_ms(request, node);
+                    const double local_ms = request.dg0_ms_per_element_a_per_m == nullptr
+                        ? node_ms(request, node)
+                        : elem_dg0_ms;
+                    if (request.dg0_ms_per_element_a_per_m == nullptr) {
+                        ms += shape[local] * local_ms;
+                    }
+                    if (request.include_lumped_mass) {
+                        lumped_ms_node_weight[static_cast<std::size_t>(node)] +=
+                            shape[local] * local_ms * weight;
+                        lumped_vol_node_weight[static_cast<std::size_t>(node)] +=
+                            shape[local] * weight;
+                    }
                     if (request.include_gilbert_damping) {
                         alpha += shape[local] * node_alpha(request, node);
                     }
                 }
+                if (request.dg0_ms_per_element_a_per_m != nullptr) {
+                    ms = elem_dg0_ms;
+                }
                 double gilbert_scale = 0.0;
-                if (request.include_gilbert_damping) {
+                if (request.include_gilbert_damping && !request.include_lumped_mass) {
                     if (!std::isfinite(alpha) || alpha < 0.0) {
                         throw std::overflow_error(
                             "shared-domain Gilbert alpha interpolation became non-finite");
@@ -3163,8 +4391,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 m0[2] /= m0_norm;
                 if (request.magnetic_phase_constraint == nullptr) {
                     PoissonAirboxK0DemagProbeAssembly &probe = out_result->k0_demag_probe;
-                    double delta_m_y[3] = {0.0, 0.0, 0.0};
-                    double delta_m_z[3] = {0.0, 0.0, 0.0};
+                    double ms_delta_m_y[3] = {0.0, 0.0, 0.0};
+                    double ms_delta_m_z[3] = {0.0, 0.0, 0.0};
                     for (int local = 0; local < dofs.Size(); ++local) {
                         const std::uint64_t node = static_cast<std::uint64_t>(
                             dofs[local] >= 0 ? dofs[local] : -1 - dofs[local]);
@@ -3173,6 +4401,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                         if (class_id == kInactiveMagneticClass) {
                             continue;
                         }
+                        const double local_ms = ms;
                         const std::size_t q_offset = static_cast<std::size_t>(2u * class_id);
                         const TangentFrameNode &frame = request.tangent_frames[node];
                         const double local_y[3] = {
@@ -3190,8 +4419,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                             frame.e1[2] * probe.q_global_z[q_offset] +
                                 frame.e2[2] * probe.q_global_z[q_offset + 1u]};
                         for (int axis = 0; axis < 3; ++axis) {
-                            delta_m_y[axis] += shape[local] * dof_sign * local_y[axis];
-                            delta_m_z[axis] += shape[local] * dof_sign * local_z[axis];
+                            ms_delta_m_y[axis] +=
+                                shape[local] * local_ms * dof_sign * local_y[axis];
+                            ms_delta_m_z[axis] +=
+                                shape[local] * local_ms * dof_sign * local_z[axis];
                         }
                         const std::uint32_t scalar_class =
                             request.scalar_reduced_node[node];
@@ -3200,23 +4431,23 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                         probe.h_functional_global_z[scalar_class] +=
                             -dof_sign * physical_dshape(local, 2) * weight;
                     }
-                    const double delta_y_norm_squared =
-                        delta_m_y[0] * delta_m_y[0] +
-                        delta_m_y[1] * delta_m_y[1] +
-                        delta_m_y[2] * delta_m_y[2];
-                    const double delta_z_norm_squared =
-                        delta_m_z[0] * delta_m_z[0] +
-                        delta_m_z[1] * delta_m_z[1] +
-                        delta_m_z[2] * delta_m_z[2];
+                    const double ms_delta_y_norm_squared =
+                        ms_delta_m_y[0] * ms_delta_m_y[0] +
+                        ms_delta_m_y[1] * ms_delta_m_y[1] +
+                        ms_delta_m_y[2] * ms_delta_m_y[2];
+                    const double ms_delta_z_norm_squared =
+                        ms_delta_m_z[0] * ms_delta_m_z[0] +
+                        ms_delta_m_z[1] * ms_delta_m_z[1] +
+                        ms_delta_m_z[2] * ms_delta_m_z[2];
                     probe.magnetic_volume_m3 += weight;
                     probe.magnetization_integral_global_y_a_per_m_m3 +=
-                        ms * delta_m_y[1] * weight;
+                        ms_delta_m_y[1] * weight;
                     probe.magnetization_integral_global_z_a_per_m_m3 +=
-                        ms * delta_m_z[2] * weight;
+                        ms_delta_m_z[2] * weight;
                     probe.magnetic_energy_scale_global_y_j +=
-                        request.mu0_T_m_A * ms * ms * delta_y_norm_squared * weight;
+                        request.mu0_T_m_A * ms_delta_y_norm_squared * weight;
                     probe.magnetic_energy_scale_global_z_j +=
-                        request.mu0_T_m_A * ms * ms * delta_z_norm_squared * weight;
+                        request.mu0_T_m_A * ms_delta_z_norm_squared * weight;
                 }
                 for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
                     const std::uint64_t test_node = static_cast<std::uint64_t>(
@@ -3226,6 +4457,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                         const std::uint64_t trial_node = static_cast<std::uint64_t>(
                             dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
                         const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
+                        const double trial_ms = ms;
                         double grad_test[3] = {
                             physical_dshape(local_test, 0),
                             physical_dshape(local_test, 1),
@@ -3239,7 +4471,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                                 trial_frame[1] * grad_test[1] +
                                 trial_frame[2] * grad_test[2];
                             const double source_entry =
-                                -test_sign * trial_sign * ms * shape[local_trial] *
+                                -test_sign * trial_sign * trial_ms * shape[local_trial] *
                                 source_projection * weight;
                             const std::uint64_t magnetic_dof = 2u * trial_node + component;
                             a_phiq_full.add(test_node, magnetic_dof, source_entry);
@@ -3249,83 +4481,142 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                             a_qphi_full.add(
                                 magnetic_dof, test_node, -request.mu0_T_m_A * source_entry);
                         }
-                        // Assemble all four tangent-component entries.  The
-                        // gyrotropic block is skew-symmetric only after the
-                        // complete component pair is included.
-                        for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
-                            for (std::uint32_t column_component = 0; column_component < 2u; ++column_component) {
-                                const double *row_frame = row_component == 0u
-                                    ? request.tangent_frames[test_node].e1
-                                    : request.tangent_frames[test_node].e2;
-                                const double *column_frame = column_component == 0u
-                                    ? request.tangent_frames[trial_node].e1
-                                    : request.tangent_frames[trial_node].e2;
-                                const double cross_value[3] = {
-                                    m0[1] * column_frame[2] - m0[2] * column_frame[1],
-                                    m0[2] * column_frame[0] - m0[0] * column_frame[2],
-                                    m0[0] * column_frame[1] - m0[1] * column_frame[0]};
-                                const double gyrotropic =
-                                    row_frame[0] * cross_value[0] +
-                                    row_frame[1] * cross_value[1] +
-                                    row_frame[2] * cross_value[2];
-                                b_qq_full.add(
-                                    2u * test_node + row_component,
-                                    2u * trial_node + column_component,
-                                    -test_sign * trial_sign * shape[local_test] *
-                                        shape[local_trial] *
-                                        (request.mu0_T_m_A * ms / request.gamma0_m_per_a_s) *
-                                        gyrotropic * weight);
-                                if (request.include_gilbert_damping) {
-                                    const double frame_dot =
-                                        row_frame[0] * column_frame[0] +
-                                        row_frame[1] * column_frame[1] +
-                                        row_frame[2] * column_frame[2];
-                                    const double damping_entry =
-                                        -test_sign * trial_sign *
-                                        shape[local_test] * shape[local_trial] *
-                                        gilbert_scale * frame_dot * weight;
-                                    if (!std::isfinite(damping_entry)) {
-                                        throw std::overflow_error(
-                                            "shared-domain Gilbert damping mass entry is non-finite");
-                                    }
-                                    b_qq_full.add(
-                                        2u * test_node + row_component,
-                                        2u * trial_node + column_component,
-                                        damping_entry);
-                                }
-                            }
-                        }
-                        if (positive_tangent_mass_full != nullptr) {
-                            // Lift the scalar consistent P1 mass by the
-                            // physical dot product of the two nodal tangent
-                            // bases. No material or gyromagnetic coefficient
-                            // belongs in this inner product.
-                            const double scalar_mass_weight =
-                                test_sign * trial_sign *
-                                shape[local_test] * shape[local_trial] * weight;
-                            for (std::uint32_t row_component = 0u; row_component < 2u;
-                                 ++row_component) {
-                                const double *row_frame = row_component == 0u
-                                    ? request.tangent_frames[test_node].e1
-                                    : request.tangent_frames[test_node].e2;
-                                for (std::uint32_t column_component = 0u;
-                                     column_component < 2u;
-                                     ++column_component) {
+                        if (!request.include_lumped_mass) {
+                            // Assemble all four tangent-component entries.  The
+                            // gyrotropic block is skew-symmetric only after the
+                            // complete component pair is included.
+                            for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
+                                for (std::uint32_t column_component = 0; column_component < 2u; ++column_component) {
+                                    const double *row_frame = row_component == 0u
+                                        ? request.tangent_frames[test_node].e1
+                                        : request.tangent_frames[test_node].e2;
                                     const double *column_frame = column_component == 0u
                                         ? request.tangent_frames[trial_node].e1
                                         : request.tangent_frames[trial_node].e2;
-                                    const double frame_dot =
-                                        row_frame[0] * column_frame[0] +
-                                        row_frame[1] * column_frame[1] +
-                                        row_frame[2] * column_frame[2];
-                                    positive_tangent_mass_full->add(
+                                    const double cross_value[3] = {
+                                        m0[1] * column_frame[2] - m0[2] * column_frame[1],
+                                        m0[2] * column_frame[0] - m0[0] * column_frame[2],
+                                        m0[0] * column_frame[1] - m0[1] * column_frame[0]};
+                                    const double gyrotropic =
+                                        row_frame[0] * cross_value[0] +
+                                        row_frame[1] * cross_value[1] +
+                                        row_frame[2] * cross_value[2];
+                                    b_qq_full.add(
                                         2u * test_node + row_component,
                                         2u * trial_node + column_component,
-                                        scalar_mass_weight * frame_dot);
+                                        -test_sign * trial_sign * shape[local_test] *
+                                            shape[local_trial] *
+                                            (request.mu0_T_m_A * ms / request.gamma0_m_per_a_s) *
+                                            gyrotropic * weight);
+                                    if (request.include_gilbert_damping) {
+                                        const double frame_dot =
+                                            row_frame[0] * column_frame[0] +
+                                            row_frame[1] * column_frame[1] +
+                                            row_frame[2] * column_frame[2];
+                                        const double damping_entry =
+                                            -test_sign * trial_sign *
+                                            shape[local_test] * shape[local_trial] *
+                                            gilbert_scale * frame_dot * weight;
+                                        if (!std::isfinite(damping_entry)) {
+                                            throw std::overflow_error(
+                                                "shared-domain Gilbert damping mass entry is non-finite");
+                                        }
+                                        b_qq_full.add(
+                                            2u * test_node + row_component,
+                                            2u * trial_node + column_component,
+                                            damping_entry);
+                                    }
+                                }
+                            }
+                            if (positive_tangent_mass_full != nullptr) {
+                                // Lift the scalar consistent P1 mass by the
+                                // physical dot product of the two nodal tangent
+                                // bases. No material or gyromagnetic coefficient
+                                // belongs in this inner product.
+                                const double scalar_mass_weight =
+                                    test_sign * trial_sign *
+                                    shape[local_test] * shape[local_trial] * weight;
+                                for (std::uint32_t row_component = 0u; row_component < 2u;
+                                     ++row_component) {
+                                    const double *row_frame = row_component == 0u
+                                        ? request.tangent_frames[test_node].e1
+                                        : request.tangent_frames[test_node].e2;
+                                    for (std::uint32_t column_component = 0u;
+                                         column_component < 2u;
+                                         ++column_component) {
+                                        const double *column_frame = column_component == 0u
+                                            ? request.tangent_frames[trial_node].e1
+                                            : request.tangent_frames[trial_node].e2;
+                                        const double frame_dot =
+                                            row_frame[0] * column_frame[0] +
+                                            row_frame[1] * column_frame[1] +
+                                            row_frame[2] * column_frame[2];
+                                        positive_tangent_mass_full->add(
+                                            2u * test_node + row_component,
+                                            2u * trial_node + column_component,
+                                            scalar_mass_weight * frame_dot);
+                                    }
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+        if (request.include_lumped_mass) {
+            for (std::uint64_t node = 0u; node < node_count; ++node) {
+                if (request.magnetic_reduced_node[node] == kInactiveMagneticClass) {
+                    continue;
+                }
+                const double w_ms = lumped_ms_node_weight[static_cast<std::size_t>(node)];
+                const double w_vol = lumped_vol_node_weight[static_cast<std::size_t>(node)];
+                if (!finite_positive(w_ms) || !finite_positive(w_vol)) {
+                    copy_error(out_result->error_message,
+                               "shared-domain lumped magnetic node weight must be positive");
+                    out_result->status = FrequencyDomainStatus::operator_error;
+                    return out_result->status;
+                }
+                double alpha_node = 0.0;
+                if (request.include_gilbert_damping) {
+                    alpha_node = node_alpha(request, node);
+                    if (!std::isfinite(alpha_node) || alpha_node < 0.0) {
+                        throw std::overflow_error(
+                            "shared-domain Gilbert alpha nodal value became non-finite");
+                    }
+                }
+                const long double scale_ld =
+                    static_cast<long double>(request.mu0_T_m_A) *
+                    static_cast<long double>(w_ms) /
+                    static_cast<long double>(request.gamma0_m_per_a_s);
+                if (!std::isfinite(scale_ld) ||
+                    scale_ld > static_cast<long double>(std::numeric_limits<double>::max())) {
+                    throw std::overflow_error(
+                        "shared-domain lumped gyrotropic mass coefficient overflowed");
+                }
+                const double gyro_scale = static_cast<double>(scale_ld);
+                const TangentFrameNode &frame = request.tangent_frames[node];
+                const double cross_e2[3] = {
+                    frame.m[1] * frame.e2[2] - frame.m[2] * frame.e2[1],
+                    frame.m[2] * frame.e2[0] - frame.m[0] * frame.e2[2],
+                    frame.m[0] * frame.e2[1] - frame.m[1] * frame.e2[0]};
+                const double gyrotropic_01 =
+                    frame.e1[0] * cross_e2[0] +
+                    frame.e1[1] * cross_e2[1] +
+                    frame.e1[2] * cross_e2[2];
+                b_qq_full.add(2u * node, 2u * node + 1u, -gyro_scale * gyrotropic_01);
+                b_qq_full.add(2u * node + 1u, 2u * node, +gyro_scale * gyrotropic_01);
+                if (request.include_gilbert_damping) {
+                    const double damp = -gyro_scale * alpha_node;
+                    if (!std::isfinite(damp)) {
+                        throw std::overflow_error(
+                            "shared-domain lumped Gilbert damping entry is non-finite");
+                    }
+                    b_qq_full.add(2u * node, 2u * node, damp);
+                    b_qq_full.add(2u * node + 1u, 2u * node + 1u, damp);
+                }
+                if (positive_tangent_mass_full != nullptr) {
+                    positive_tangent_mass_full->add(2u * node, 2u * node, w_vol);
+                    positive_tangent_mass_full->add(2u * node + 1u, 2u * node + 1u, w_vol);
                 }
             }
         }
@@ -3543,6 +4834,31 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 digest.add_double("uniform_alpha", request.uniform_alpha);
             }
         }
+        if (request.dg0_ms_per_element_a_per_m != nullptr) {
+            digest.add_u64("dg0_ms.count", request.dg0_element_count);
+            for (std::uint64_t elem = 0u; elem < request.dg0_element_count; ++elem) {
+                digest.add_double(
+                    "dg0_Ms[" + std::to_string(elem) + "]",
+                    request.dg0_ms_per_element_a_per_m[elem]);
+            }
+        }
+        if (request.mtj_extension != nullptr ||
+            (request.mtj_term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u) {
+            add_modal_mtj_extension_to_digest(
+                digest,
+                request.mtj_extension,
+                request.mtj_term_presence_mask);
+        }
+        out_result->include_gilbert_damping = request.include_gilbert_damping;
+        out_result->include_dl_stt = modal_mtj_extension_is_non_hermitian(
+            request.mtj_extension,
+            request.mtj_term_presence_mask,
+            false);
+        out_result->non_hermitian = modal_mtj_extension_is_non_hermitian(
+            request.mtj_extension,
+            request.mtj_term_presence_mask,
+            request.include_gilbert_damping);
+        out_result->mtj_term_presence_mask = request.mtj_term_presence_mask;
         add_digest_matrix(digest, "A_qq", out_result->a_qq);
         add_digest_matrix(digest, "A_qphi", out_result->a_qphi);
         add_digest_matrix(digest, "A_phiq", out_result->a_phiq);
@@ -3573,7 +4889,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     std::uint64_t floquet_periodic_pair_count,
     const std::array<double, 3> *floquet_k_rad_per_m,
     FloquetAirboxDynamicDemagKResult *out_floquet_dynamic_demag_k,
-    bool materialize_dense_floquet) noexcept
+    bool materialize_dense_floquet,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -3749,6 +5066,26 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 node_count,
                 descriptor_contract_error) != FrequencyDomainStatus::ok) {
             copy_error(out_result->error_message, descriptor_contract_error);
+            return out_result->status;
+        }
+        if (mtj_extension != nullptr) {
+            char mtj_error[256]{};
+            const FrequencyDomainStatus mtj_status =
+                fullmag::fem::frequency_domain::validate_modal_mtj_extension_v1(
+                    *mtj_extension,
+                    payload.linearization_descriptor->term_presence_mask,
+                    node_count,
+                    source.n_elements,
+                    mtj_error);
+            if (mtj_status != FrequencyDomainStatus::ok) {
+                copy_error(out_result->error_message, mtj_error);
+                out_result->status = mtj_status;
+                return out_result->status;
+            }
+        } else if ((payload.linearization_descriptor->term_presence_mask &
+                    FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u) {
+            copy_error(out_result->error_message,
+                       "shared-domain MTJ surface linearization terms require FullmagFemModalMtjExtensionV1");
             return out_result->status;
         }
         for (std::uint64_t index = 0u; index < 3u * node_count; ++index) {
@@ -3961,8 +5298,31 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             payload.linearization_descriptor->alpha_per_node_count;
         request.gamma0_m_per_a_s = payload.gamma0_m_per_a_s;
         request.mu0_T_m_A = fullmag::fem::kMu0;
+        request.dg0_ms_per_element_a_per_m =
+            (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr)
+            ? mtj_extension->dg0_materials->ms_per_element_a_per_m
+            : nullptr;
+        request.dg0_element_count =
+            (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr)
+            ? mtj_extension->dg0_materials->element_count
+            : 0u;
+        request.mtj_term_presence_mask =
+            payload.linearization_descriptor->term_presence_mask;
+        request.include_gilbert_damping =
+            mtj_extension != nullptr &&
+            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING) != 0u;
+        request.include_lumped_mass =
+            mtj_extension != nullptr &&
+            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
         const bool has_floquet_wavevector = floquet_k_rad_per_m != nullptr;
         const bool has_floquet_result = out_floquet_dynamic_demag_k != nullptr;
+        if (has_floquet_wavevector && mtj_extension != nullptr) {
+            copy_error(
+                out_result->error_message,
+                "Floquet shared-domain assembly does not support FullmagFemModalMtjExtensionV1");
+            out_result->status = FrequencyDomainStatus::unavailable;
+            return out_result->status;
+        }
         if ((!has_floquet_wavevector && has_floquet_result) ||
             (has_floquet_wavevector && materialize_dense_floquet && !has_floquet_result) ||
             (has_floquet_wavevector && !materialize_dense_floquet && has_floquet_result) ||
@@ -4023,7 +5383,13 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         // accepted equilibrium torque and all bound input digests are unchanged.
         FullmagFemModalLinearizationDescriptor consistent_descriptor =
             *payload.linearization_descriptor;
+        FullmagFemModalMtjExtensionV1 consistent_mtj_extension{};
+        bool has_consistent_mtj_extension = mtj_extension != nullptr;
+        if (has_consistent_mtj_extension) {
+            consistent_mtj_extension = *mtj_extension;
+        }
         std::vector<double> consistent_h_eff0_xyz;
+        std::vector<double> consistent_volume_h_eff0_xyz;
         if ((consistent_descriptor.term_presence_mask &
              FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD) != 0u &&
             payload.linearization_h_demag0_xyz != nullptr) {
@@ -4040,13 +5406,21 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     payload.robin_beta,
                     boundary_marker,
                     static_demag_p1,
-                    error)) {
+                    error,
+                    request.dg0_ms_per_element_a_per_m,
+                    request.dg0_element_count)) {
                 copy_error(out_result->error_message, error.c_str());
                 return out_result->status;
             }
             consistent_h_eff0_xyz.assign(
                 consistent_descriptor.effective_field_h_eff0_xyz,
                 consistent_descriptor.effective_field_h_eff0_xyz + 3u * node_count);
+            if (has_consistent_mtj_extension &&
+                mtj_extension->volume_only_h_eff0_xyz != nullptr) {
+                consistent_volume_h_eff0_xyz.assign(
+                    mtj_extension->volume_only_h_eff0_xyz,
+                    mtj_extension->volume_only_h_eff0_xyz + 3u * node_count);
+            }
             double max_parallel_shift = 0.0;
             long double parallel_shift_sum = 0.0L;
             std::uint64_t shifted_nodes = 0u;
@@ -4067,12 +5441,20 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 }
                 for (std::size_t axis = 0; axis < 3u; ++axis) {
                     consistent_h_eff0_xyz[3u * node + axis] += shift * m0[axis] / m_norm;
+                    if (!consistent_volume_h_eff0_xyz.empty()) {
+                        consistent_volume_h_eff0_xyz[3u * node + axis] +=
+                            shift * m0[axis] / m_norm;
+                    }
                 }
                 max_parallel_shift = std::max(max_parallel_shift, std::abs(shift));
                 parallel_shift_sum += shift;
                 ++shifted_nodes;
             }
             consistent_descriptor.effective_field_h_eff0_xyz = consistent_h_eff0_xyz.data();
+            if (!consistent_volume_h_eff0_xyz.empty()) {
+                consistent_mtj_extension.volume_only_h_eff0_xyz =
+                    consistent_volume_h_eff0_xyz.data();
+            }
             std::fprintf(
                 stderr,
                 "[fullmag-fem] k0 consistent static demag: boundary=%s nodes=%llu "
@@ -4084,6 +5466,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     : 0.0,
                 max_parallel_shift);
         }
+        const FullmagFemModalMtjExtensionV1 *effective_mtj_extension =
+            has_consistent_mtj_extension ? &consistent_mtj_extension : nullptr;
+        request.mtj_extension = effective_mtj_extension;
         PoissonAirboxSharedDomainCsrMatrix native_magnetic_a_qq{};
         CsrMatrixView magnetic_a_qq{};
         {
@@ -4105,7 +5490,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     payload.exchange_material_view,
                     tangent_frames.data(),
                     tangent_frames.size(),
-                    accepted_max_transverse_field_a_per_m);
+                    accepted_max_transverse_field_a_per_m,
+                    effective_mtj_extension);
             if (native_status != FrequencyDomainStatus::ok) {
                 copy_error(out_result->error_message, native_error);
                 out_result->status = native_status;

@@ -61,6 +61,184 @@ __device__ __forceinline__ void dev_mat3_t_vec(const double R[9], const double v
     out[2] = R[2] * v[0] + R[5] * v[1] + R[8] * v[2];
 }
 
+__device__ __forceinline__ void dev_atomic_min_double(double *addr, double val)
+{
+    unsigned long long *addr_ull = reinterpret_cast<unsigned long long *>(addr);
+    unsigned long long old = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        const double cur = __longlong_as_double(assumed);
+        if (!(val < cur)) return;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val));
+    } while (assumed != old);
+}
+
+__device__ __forceinline__ void dev_atomic_max_double(double *addr, double val)
+{
+    unsigned long long *addr_ull = reinterpret_cast<unsigned long long *>(addr);
+    unsigned long long old = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        const double cur = __longlong_as_double(assumed);
+        if (!(val > cur)) return;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val));
+    } while (assumed != old);
+}
+
+struct DevGreenLagrangeEval {
+    double F[3][3];
+    double J;
+    double E_voigt[6];
+    double E_ten[6];
+    double S_voigt[6];
+    double S_mat[3][3];
+    double P_row9[9];
+    double D_voigt[6][6];
+    double psi;
+    double max_abs_e;
+};
+
+__device__ __forceinline__ bool dev_eval_green_lagrange_point(
+    const double gu[3][3],
+    const DeviceMelMaterial &mat,
+    bool compute_tangent,
+    DevGreenLagrangeEval &out)
+{
+    for (int i = 0; i < 3; ++i) {
+        for (int J = 0; J < 3; ++J) {
+            const double h = gu[i][J];
+            if (!isfinite(h)) {
+                out.J = 0.0;
+                return false;
+            }
+            out.F[i][J] = ((i == J) ? 1.0 : 0.0) + h;
+        }
+    }
+    const double J =
+        out.F[0][0] * (out.F[1][1] * out.F[2][2] - out.F[1][2] * out.F[2][1]) -
+        out.F[0][1] * (out.F[1][0] * out.F[2][2] - out.F[1][2] * out.F[2][0]) +
+        out.F[0][2] * (out.F[1][0] * out.F[2][1] - out.F[1][1] * out.F[2][0]);
+    out.J = J;
+    if (!isfinite(J) || !(J > 0.0)) {
+        return false;
+    }
+
+    double E[3][3];
+    double max_e = 0.0;
+    for (int I = 0; I < 3; ++I) {
+        for (int K = I; K < 3; ++K) {
+            const double hth = gu[0][I] * gu[0][K] + gu[1][I] * gu[1][K] + gu[2][I] * gu[2][K];
+            const double eik = 0.5 * (gu[I][K] + gu[K][I] + hth);
+            E[I][K] = eik;
+            E[K][I] = eik;
+            const double ae = fabs(eik);
+            if (ae > max_e) max_e = ae;
+        }
+    }
+    out.max_abs_e = max_e;
+    out.E_ten[0] = E[0][0]; out.E_ten[1] = E[1][1]; out.E_ten[2] = E[2][2];
+    out.E_ten[3] = E[1][2]; out.E_ten[4] = E[0][2]; out.E_ten[5] = E[0][1];
+    out.E_voigt[0] = E[0][0]; out.E_voigt[1] = E[1][1]; out.E_voigt[2] = E[2][2];
+    out.E_voigt[3] = 2.0 * E[1][2]; out.E_voigt[4] = 2.0 * E[0][2]; out.E_voigt[5] = 2.0 * E[0][1];
+
+    if (mat.constitutive_model == FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN) {
+        double C[3][3];
+        for (int I = 0; I < 3; ++I) {
+            for (int K = 0; K < 3; ++K) {
+                C[I][K] = ((I == K) ? 1.0 : 0.0) + 2.0 * E[I][K];
+            }
+        }
+        const double tr_e = E[0][0] + E[1][1] + E[2][2];
+        const double cof2_e =
+            (E[0][0] * E[1][1] - E[0][1] * E[1][0]) +
+            (E[0][0] * E[2][2] - E[0][2] * E[2][0]) +
+            (E[1][1] * E[2][2] - E[1][2] * E[2][1]);
+        const double det_e =
+            E[0][0] * (E[1][1] * E[2][2] - E[1][2] * E[2][1]) -
+            E[0][1] * (E[1][0] * E[2][2] - E[1][2] * E[2][0]) +
+            E[0][2] * (E[1][0] * E[2][1] - E[1][1] * E[2][0]);
+        const double d_c = 2.0 * tr_e + 4.0 * cof2_e + 8.0 * det_e;
+        const double det_c = 1.0 + d_c;
+        if (!isfinite(det_c) || !(det_c > 0.0)) return false;
+        const double ln_j = 0.5 * log1p(d_c);
+        const double inv_det_c = 1.0 / det_c;
+
+        double Cinv[3][3];
+        Cinv[0][0] = (C[1][1] * C[2][2] - C[1][2] * C[2][1]) * inv_det_c;
+        Cinv[1][1] = (C[0][0] * C[2][2] - C[0][2] * C[2][0]) * inv_det_c;
+        Cinv[2][2] = (C[0][0] * C[1][1] - C[0][1] * C[1][0]) * inv_det_c;
+        Cinv[0][1] = Cinv[1][0] = (C[0][2] * C[2][1] - C[0][1] * C[2][2]) * inv_det_c;
+        Cinv[0][2] = Cinv[2][0] = (C[0][1] * C[1][2] - C[0][2] * C[1][1]) * inv_det_c;
+        Cinv[1][2] = Cinv[2][1] = (C[0][2] * C[1][0] - C[0][0] * C[1][2]) * inv_det_c;
+
+        const double mu = mat.mu_eff;
+        const double lam = mat.lambda_eff;
+        for (int I = 0; I < 3; ++I) {
+            for (int K = I; K < 3; ++K) {
+                const double cinv_e = Cinv[I][0] * E[0][K] + Cinv[I][1] * E[1][K] + Cinv[I][2] * E[2][K];
+                const double e_cinv = E[I][0] * Cinv[0][K] + E[I][1] * Cinv[1][K] + E[I][2] * Cinv[2][K];
+                const double sik = mu * (cinv_e + e_cinv) + lam * ln_j * Cinv[I][K];
+                out.S_mat[I][K] = sik;
+                out.S_mat[K][I] = sik;
+            }
+        }
+        out.S_voigt[0] = out.S_mat[0][0]; out.S_voigt[1] = out.S_mat[1][1]; out.S_voigt[2] = out.S_mat[2][2];
+        out.S_voigt[3] = out.S_mat[1][2]; out.S_voigt[4] = out.S_mat[0][2]; out.S_voigt[5] = out.S_mat[0][1];
+        out.psi = mu * (tr_e - ln_j) + 0.5 * lam * ln_j * ln_j;
+        if (out.psi < 0.0 && out.psi > -1.0e-12 * (mu + fabs(lam) + 1.0)) {
+            out.psi = 0.0;
+        }
+        if (compute_tangent) {
+            const int pI[6] = {0, 1, 2, 1, 0, 0};
+            const int pJ[6] = {0, 1, 2, 2, 2, 1};
+            const double coeff2 = mu - lam * ln_j;
+            for (int a = 0; a < 6; ++a) {
+                const int Ia = pI[a], Ja = pJ[a];
+                for (int b = a; b < 6; ++b) {
+                    const int Ib = pI[b], Jb = pJ[b];
+                    const double d_ab =
+                        lam * Cinv[Ia][Ja] * Cinv[Ib][Jb] +
+                        coeff2 * (Cinv[Ia][Ib] * Cinv[Ja][Jb] + Cinv[Ia][Jb] * Cinv[Ja][Ib]);
+                    out.D_voigt[a][b] = d_ab;
+                    out.D_voigt[b][a] = d_ab;
+                }
+            }
+        }
+    } else {
+        for (int a = 0; a < 6; ++a) out.S_voigt[a] = 0.0;
+        int upper = 0;
+        for (int a = 0; a < 6; ++a) {
+            for (int b = a; b < 6; ++b, ++upper) {
+                const double cab = mat.C21[upper];
+                out.S_voigt[a] += cab * out.E_voigt[b];
+                if (a != b) out.S_voigt[b] += cab * out.E_voigt[a];
+                if (compute_tangent) {
+                    out.D_voigt[a][b] = cab;
+                    out.D_voigt[b][a] = cab;
+                }
+            }
+        }
+        out.S_mat[0][0] = out.S_voigt[0]; out.S_mat[0][1] = out.S_voigt[5]; out.S_mat[0][2] = out.S_voigt[4];
+        out.S_mat[1][0] = out.S_voigt[5]; out.S_mat[1][1] = out.S_voigt[1]; out.S_mat[1][2] = out.S_voigt[3];
+        out.S_mat[2][0] = out.S_voigt[4]; out.S_mat[2][1] = out.S_voigt[3]; out.S_mat[2][2] = out.S_voigt[2];
+        double psi2 = 0.0;
+        for (int a = 0; a < 6; ++a) psi2 += out.E_voigt[a] * out.S_voigt[a];
+        out.psi = 0.5 * psi2;
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        for (int K = 0; K < 3; ++K) {
+            out.P_row9[3 * i + K] =
+                out.F[i][0] * out.S_mat[0][K] +
+                out.F[i][1] * out.S_mat[1][K] +
+                out.F[i][2] * out.S_mat[2][K];
+        }
+    }
+    return isfinite(out.psi);
+}
+
 __device__ __forceinline__ void dev_bond_m_sigma(const double r[9], double M[6][6])
 {
     for (int i = 0; i < 3; ++i) {
@@ -830,6 +1008,15 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     }
     double eps[6] = {gu[0][0], gu[1][1], gu[2][2],
         gu[1][2] + gu[2][1], gu[0][2] + gu[2][0], gu[0][1] + gu[1][0]};
+    const bool is_gl = (mat.kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE);
+    DevGreenLagrangeEval gl_eval{};
+    bool gl_ok = false;
+    if (is_gl) {
+        gl_ok = dev_eval_green_lagrange_point(gu, mat, false, gl_eval);
+        if (gl_ok) {
+            for (int c = 0; c < 6; ++c) eps[c] = gl_eval.E_voigt[c];
+        }
+    }
     const double theta[3] = {0.5 * (gu[2][1] - gu[1][2]), 0.5 * (gu[0][2] - gu[2][0]),
         0.5 * (gu[1][0] - gu[0][1])};
     const double omega_lat[3] = {
@@ -898,6 +1085,9 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     const double w = grid.d_q_weight[q];
     if (row_energy) row_energy[q] = w * energy;
     double e_el = 0.0;
+    double gl_strain_out[6] = {eps[0], eps[1], eps[2], 0.5 * eps[3], 0.5 * eps[4], 0.5 * eps[5]};
+    double pk2_out[6]{};
+    double pk1_out[9]{};
     if (project_material) {
         double rate[6] = {gv[0][0], gv[1][1], gv[2][2],
             gv[1][2] + gv[2][1], gv[0][2] + gv[2][0], gv[0][1] + gv[1][0]};
@@ -906,7 +1096,25 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             const double dv = (mean_div_v - (rate[0] + rate[1] + rate[2])) / 3.0;
             for (int axis = 0; axis < 3; ++axis) { eps[axis] += du; rate[axis] += dv; }
         }
-        if (mat.use_taylor_hood != 0u && d_p != nullptr) {
+        if (is_gl && gl_ok) {
+            if (mat.viscous_stress) {
+                int upper = 0;
+                for (int i = 0; i < 6; ++i) {
+                    for (int j = i; j < 6; ++j, ++upper) {
+                        const double eta = mat.eta21[upper];
+                        stress[i] += eta * rate[j];
+                        if (i != j) stress[j] += eta * rate[i];
+                    }
+                }
+            }
+            for (int i = 0; i < 6; ++i) {
+                stress[i] += gl_eval.S_voigt[i];
+                gl_strain_out[i] = gl_eval.E_ten[i];
+                pk2_out[i] = gl_eval.S_voigt[i];
+            }
+            for (int i = 0; i < 9; ++i) pk1_out[i] = gl_eval.P_row9[i];
+            e_el = gl_eval.psi;
+        } else if (mat.use_taylor_hood != 0u && d_p != nullptr) {
             const int v0p = grid.d_elem_vert_offsets[e];
             const double *psip = grid.d_m_shape + grid.d_q_shape_offsets[q];
             double p_q = 0.0;
@@ -930,7 +1138,11 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             for (int i = 0; i < 6; ++i) {
                 stress[i] += sig_red[i] - ((i < 3) ? p_q : 0.0);
                 e_el += 0.5 * eps[i] * sig_red[i];
+                pk2_out[i] = stress[i];
             }
+            pk1_out[0] = pk2_out[0]; pk1_out[1] = pk2_out[5]; pk1_out[2] = pk2_out[4];
+            pk1_out[3] = pk2_out[5]; pk1_out[4] = pk2_out[1]; pk1_out[5] = pk2_out[3];
+            pk1_out[6] = pk2_out[4]; pk1_out[7] = pk2_out[3]; pk1_out[8] = pk2_out[2];
             if (mat.lambda_split > 0.0) {
                 e_el += 0.5 * (p_q * p_q) / mat.lambda_split;
             }
@@ -952,7 +1164,11 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             for (int i = 0; i < 6; ++i) {
                 stress[i] += sig_el[i];
                 e_el += 0.5 * eps[i] * sig_el[i];
+                pk2_out[i] = stress[i];
             }
+            pk1_out[0] = pk2_out[0]; pk1_out[1] = pk2_out[5]; pk1_out[2] = pk2_out[4];
+            pk1_out[3] = pk2_out[5]; pk1_out[4] = pk2_out[1]; pk1_out[5] = pk2_out[3];
+            pk1_out[6] = pk2_out[4]; pk1_out[7] = pk2_out[3]; pk1_out[8] = pk2_out[2];
         }
     }
 
@@ -964,10 +1180,22 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             const size_t mv = grid.d_mech_vertices[a];
             const double scale = wa * grid.d_vertex_inv_volume[mv];
             for (int c = 0; c < 6; ++c) atomicAdd(maps.d_out_sigma6 + 6 * mv + c, scale * stress[c]);
-            if (project_material) atomicAdd(maps.d_out_eden_el + mv, scale * e_el);
+            if (project_material) {
+                atomicAdd(maps.d_out_eden_el + mv, scale * e_el);
+                if (maps.d_out_pk2_stress6 != nullptr) {
+                    for (int c = 0; c < 6; ++c) atomicAdd(maps.d_out_pk2_stress6 + 6 * mv + c, scale * pk2_out[c]);
+                }
+                if (maps.d_out_pk1_stress9 != nullptr) {
+                    for (int c = 0; c < 9; ++c) atomicAdd(maps.d_out_pk1_stress9 + 9 * mv + c, scale * pk1_out[c]);
+                }
+            }
             if (stiffness_row) continue;
-            for (int c = 0; c < 6; ++c)
+            for (int c = 0; c < 6; ++c) {
                 atomicAdd(maps.d_out_eps6 + 6 * mv + c, scale * (c < 3 ? eps[c] : 0.5 * eps[c]));
+                if (maps.d_out_gl_strain6 != nullptr) {
+                    atomicAdd(maps.d_out_gl_strain6 + 6 * mv + c, scale * gl_strain_out[c]);
+                }
+            }
             atomicAdd(maps.d_out_eden_mel + mv, scale * energy);
             atomicAdd(maps.d_out_eden_kin + mv, scale * 0.5 * mat.rho * dev_dot3(velocity, velocity));
             const double omega[3] = {-theta[0], theta[1], -theta[2]};
@@ -2644,12 +2872,636 @@ void launch_reconstruct_mechanical_fields_kernel(
     if (recon.d_out_sigma_edh3 != nullptr) {
         cudaMemsetAsync(recon.d_out_sigma_edh3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
     }
+    if (recon.d_out_gl_strain6 != nullptr) {
+        cudaMemsetAsync(recon.d_out_gl_strain6, 0, static_cast<size_t>(nv) * 6u * sizeof(double), stream);
+    }
+    if (recon.d_out_pk2_stress6 != nullptr) {
+        cudaMemsetAsync(recon.d_out_pk2_stress6, 0, static_cast<size_t>(nv) * 6u * sizeof(double), stream);
+    }
+    if (recon.d_out_pk1_stress9 != nullptr) {
+        cudaMemsetAsync(recon.d_out_pk1_stress9, 0, static_cast<size_t>(nv) * 9u * sizeof(double), stream);
+    }
 
     if (quadrature.n_rows == 0) return;
     const int blocks = 1 + (quadrature.n_rows - 1) / kBlockSize;
     quadrature_response_kernel<true><<<blocks, kBlockSize, 0, stream>>>(quadrature,
         d_mx, d_my, d_mz, d_u, d_v, nullptr, nullptr, nullptr, nullptr, recon,
         d_p_opt, d_dm_dt_x_opt, d_dm_dt_y_opt, d_dm_dt_z_opt, allow_barnett_edh);
+}
+
+namespace {
+
+__global__ void eval_green_lagrange_elem_kernel(
+    int n_elems,
+    const KrotScatterOffset *__restrict__ offsets,
+    MelQuadratureView grid,
+    const double *__restrict__ d_u,
+    const double *__restrict__ roller_Q9_opt,
+    bool assemble_tangent,
+    const int *__restrict__ elem_lower_csr_idx,
+    const int *__restrict__ elem_full_csr_idx,
+    double *__restrict__ d_r_int,
+    double *__restrict__ d_diag_out4,
+    double *__restrict__ d_lower_K,
+    double *__restrict__ d_full_K)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_elems) return;
+
+    const auto &mat = grid.d_materials[grid.d_elem_mat[e]];
+    const int d0 = grid.d_elem_dof_offsets[e];
+    const int nd = grid.d_elem_dof_offsets[e + 1] - d0;
+    const int *sdofs = grid.d_scalar_dofs + d0;
+    const int stride3 = 3 * nd;
+    const int q_beg = grid.d_elem_q_offsets[e];
+    const int q_end = grid.d_elem_coupling_end ? grid.d_elem_coupling_end[e] : grid.d_elem_q_offsets[e + 1];
+    const int *lower_map = (assemble_tangent && elem_lower_csr_idx) ? (elem_lower_csr_idx + offsets[e].lower) : nullptr;
+    const int *full_map = (assemble_tangent && elem_full_csr_idx) ? (elem_full_csr_idx + offsets[e].full) : nullptr;
+    const bool is_gl = (mat.kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE);
+
+    double elem_psi = 0.0;
+    double elem_min_j = 1.0e300;
+    double elem_max_e = 0.0;
+
+    for (int q = q_beg; q < q_end; ++q) {
+        const double *dsh = grid.d_grad_xyz + static_cast<size_t>(3) * grid.d_q_grad_offsets[q];
+        const double wJ = grid.d_q_weight[q];
+
+        double gu[3][3]{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        for (int a = 0; a < nd; ++a) {
+            const int base = 3 * sdofs[a];
+            const double ux = d_u[base + 0];
+            const double uy = d_u[base + 1];
+            const double uz = d_u[base + 2];
+            const double gx = dsh[3 * a + 0];
+            const double gy = dsh[3 * a + 1];
+            const double gz = dsh[3 * a + 2];
+            gu[0][0] += ux * gx; gu[0][1] += ux * gy; gu[0][2] += ux * gz;
+            gu[1][0] += uy * gx; gu[1][1] += uy * gy; gu[1][2] += uy * gz;
+            gu[2][0] += uz * gx; gu[2][1] += uz * gy; gu[2][2] += uz * gz;
+        }
+
+        DevGreenLagrangeEval gl{};
+        if (is_gl) {
+            if (!dev_eval_green_lagrange_point(gu, mat, assemble_tangent, gl)) {
+                dev_atomic_min_double(d_diag_out4 + 1, gl.J);
+                d_diag_out4[3] = 1.0;
+                return;
+            }
+            if (gl.J < elem_min_j) elem_min_j = gl.J;
+            if (gl.max_abs_e > elem_max_e) elem_max_e = gl.max_abs_e;
+        } else {
+            // Hybrid mesh linear small-strain element
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) gl.F[i][j] = (i == j) ? 1.0 : 0.0;
+            }
+            gl.J = 1.0;
+            gl.E_voigt[0] = gu[0][0]; gl.E_voigt[1] = gu[1][1]; gl.E_voigt[2] = gu[2][2];
+            gl.E_voigt[3] = gu[1][2] + gu[2][1];
+            gl.E_voigt[4] = gu[0][2] + gu[2][0];
+            gl.E_voigt[5] = gu[0][1] + gu[1][0];
+            for (int r = 0; r < 6; ++r) gl.S_voigt[r] = 0.0;
+            int upper = 0;
+            for (int r = 0; r < 6; ++r) {
+                for (int c = r; c < 6; ++c, ++upper) {
+                    const double crc = mat.C21[upper];
+                    gl.S_voigt[r] += crc * gl.E_voigt[c];
+                    if (r != c) gl.S_voigt[c] += crc * gl.E_voigt[r];
+                    if (assemble_tangent) {
+                        gl.D_voigt[r][c] = crc;
+                        gl.D_voigt[c][r] = crc;
+                    }
+                }
+            }
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) gl.S_mat[i][j] = 0.0; // No geometric stiffness for small strain
+            gl.P_row9[0] = gl.S_voigt[0]; gl.P_row9[1] = gl.S_voigt[5]; gl.P_row9[2] = gl.S_voigt[4];
+            gl.P_row9[3] = gl.S_voigt[5]; gl.P_row9[4] = gl.S_voigt[1]; gl.P_row9[5] = gl.S_voigt[3];
+            gl.P_row9[6] = gl.S_voigt[4]; gl.P_row9[7] = gl.S_voigt[3]; gl.P_row9[8] = gl.S_voigt[2];
+            double psi2 = 0.0;
+            for (int r = 0; r < 6; ++r) psi2 += gl.E_voigt[r] * gl.S_voigt[r];
+            gl.psi = 0.5 * psi2;
+            if (1.0 < elem_min_j) elem_min_j = 1.0;
+        }
+        elem_psi += wJ * gl.psi;
+
+        // Scatter internal force R_int[3*sdofs[a] + i] += wJ * sum_K P_{iK} * dN_a/dX_K
+        if (d_r_int != nullptr) {
+            for (int a = 0; a < nd; ++a) {
+                const int base = 3 * sdofs[a];
+                const double gx = dsh[3 * a + 0];
+                const double gy = dsh[3 * a + 1];
+                const double gz = dsh[3 * a + 2];
+                for (int i = 0; i < 3; ++i) {
+                    const double fi = wJ * (
+                        gl.P_row9[3 * i + 0] * gx +
+                        gl.P_row9[3 * i + 1] * gy +
+                        gl.P_row9[3 * i + 2] * gz);
+                    atomicAdd(d_r_int + base + i, fi);
+                }
+            }
+        }
+
+        if (assemble_tangent && (d_lower_K != nullptr || d_full_K != nullptr)) {
+            for (int a = 0; a < nd; ++a) {
+                const double *Qa = roller_Q9_opt ? (roller_Q9_opt + static_cast<size_t>(sdofs[a]) * 9) : nullptr;
+                const double gax = dsh[3 * a + 0];
+                const double gay = dsh[3 * a + 1];
+                const double gaz = dsh[3 * a + 2];
+
+                double BLa_lab[6][3];
+                for (int i = 0; i < 3; ++i) {
+                    BLa_lab[0][i] = gl.F[i][0] * gax;
+                    BLa_lab[1][i] = gl.F[i][1] * gay;
+                    BLa_lab[2][i] = gl.F[i][2] * gaz;
+                    BLa_lab[3][i] = gl.F[i][1] * gaz + gl.F[i][2] * gay;
+                    BLa_lab[4][i] = gl.F[i][0] * gaz + gl.F[i][2] * gax;
+                    BLa_lab[5][i] = gl.F[i][0] * gay + gl.F[i][1] * gax;
+                }
+                double BLa[6][3];
+                if (Qa != nullptr) {
+                    for (int r = 0; r < 6; ++r) {
+                        for (int ca = 0; ca < 3; ++ca) {
+                            BLa[r][ca] =
+                                BLa_lab[r][0] * Qa[ca * 3 + 0] +
+                                BLa_lab[r][1] * Qa[ca * 3 + 1] +
+                                BLa_lab[r][2] * Qa[ca * 3 + 2];
+                        }
+                    }
+                } else {
+                    for (int r = 0; r < 6; ++r)
+                        for (int ca = 0; ca < 3; ++ca) BLa[r][ca] = BLa_lab[r][ca];
+                }
+
+                double DBLa[6][3];
+                for (int r = 0; r < 6; ++r) {
+                    for (int ca = 0; ca < 3; ++ca) {
+                        double s = 0.0;
+                        for (int k = 0; k < 6; ++k) s += gl.D_voigt[r][k] * BLa[k][ca];
+                        DBLa[r][ca] = wJ * s;
+                    }
+                }
+                const double sga0 = wJ * (gl.S_mat[0][0] * gax + gl.S_mat[0][1] * gay + gl.S_mat[0][2] * gaz);
+                const double sga1 = wJ * (gl.S_mat[1][0] * gax + gl.S_mat[1][1] * gay + gl.S_mat[1][2] * gaz);
+                const double sga2 = wJ * (gl.S_mat[2][0] * gax + gl.S_mat[2][1] * gay + gl.S_mat[2][2] * gaz);
+
+                for (int b = 0; b < nd; ++b) {
+                    const double *Qb = roller_Q9_opt ? (roller_Q9_opt + static_cast<size_t>(sdofs[b]) * 9) : nullptr;
+                    const double gbx = dsh[3 * b + 0];
+                    const double gby = dsh[3 * b + 1];
+                    const double gbz = dsh[3 * b + 2];
+
+                    double BLb_lab[6][3];
+                    for (int i = 0; i < 3; ++i) {
+                        BLb_lab[0][i] = gl.F[i][0] * gbx;
+                        BLb_lab[1][i] = gl.F[i][1] * gby;
+                        BLb_lab[2][i] = gl.F[i][2] * gbz;
+                        BLb_lab[3][i] = gl.F[i][1] * gbz + gl.F[i][2] * gby;
+                        BLb_lab[4][i] = gl.F[i][0] * gbz + gl.F[i][2] * gbx;
+                        BLb_lab[5][i] = gl.F[i][0] * gby + gl.F[i][1] * gbx;
+                    }
+                    double BLb[6][3];
+                    if (Qb != nullptr) {
+                        for (int r = 0; r < 6; ++r) {
+                            for (int cb = 0; cb < 3; ++cb) {
+                                BLb[r][cb] =
+                                    BLb_lab[r][0] * Qb[cb * 3 + 0] +
+                                    BLb_lab[r][1] * Qb[cb * 3 + 1] +
+                                    BLb_lab[r][2] * Qb[cb * 3 + 2];
+                            }
+                        }
+                    } else {
+                        for (int r = 0; r < 6; ++r)
+                            for (int cb = 0; cb < 3; ++cb) BLb[r][cb] = BLb_lab[r][cb];
+                    }
+
+                    const double kg_ba = sga0 * gbx + sga1 * gby + sga2 * gbz;
+
+                    for (int ca = 0; ca < 3; ++ca) {
+                        for (int cb = 0; cb < 3; ++cb) {
+                            double val = 0.0;
+                            for (int r = 0; r < 6; ++r) val += BLb[r][cb] * DBLa[r][ca];
+                            if (is_gl) {
+                                double qba = (cb == ca) ? 1.0 : 0.0;
+                                if (Qa != nullptr && Qb != nullptr) {
+                                    qba = Qb[cb * 3 + 0] * Qa[ca * 3 + 0] +
+                                          Qb[cb * 3 + 1] * Qa[ca * 3 + 1] +
+                                          Qb[cb * 3 + 2] * Qa[ca * 3 + 2];
+                                } else if (Qb != nullptr) {
+                                    qba = Qb[cb * 3 + ca];
+                                } else if (Qa != nullptr) {
+                                    qba = Qa[ca * 3 + cb];
+                                }
+                                val += kg_ba * qba;
+                            }
+                            const int row = 3 * b + cb;
+                            const int col = 3 * a + ca;
+                            const bool global_lower = sdofs[b] > sdofs[a] || (sdofs[b] == sdofs[a] && cb >= ca);
+                            if (d_lower_K != nullptr && lower_map != nullptr && global_lower) {
+                                const int lidx = lower_map[krot_lower_pair(row, col)];
+                                if (lidx >= 0) atomicAdd(&d_lower_K[lidx], val);
+                            }
+                            if (d_full_K != nullptr && full_map != nullptr) {
+                                const int fidx = full_map[static_cast<size_t>(row) * stride3 + col];
+                                if (fidx >= 0) atomicAdd(&d_full_K[fidx], val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (d_diag_out4 != nullptr) {
+        atomicAdd(d_diag_out4 + 0, elem_psi);
+        if (elem_min_j < 1.0e299) dev_atomic_min_double(d_diag_out4 + 1, elem_min_j);
+        dev_atomic_max_double(d_diag_out4 + 2, elem_max_e);
+    }
+}
+
+__global__ void compute_dirichlet_increment_kernel(
+    int n_vdofs,
+    const uint8_t *__restrict__ d_dir_mask,
+    const double *__restrict__ d_u_dir,
+    double alpha,
+    const double *__restrict__ d_u_curr,
+    double *__restrict__ d_du_ess_out,
+    double *__restrict__ d_bc_err_max_out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_vdofs) return;
+    if (d_dir_mask[i] != 0u) {
+        const double diff = alpha * d_u_dir[i] - d_u_curr[i];
+        d_du_ess_out[i] = diff;
+        if (d_bc_err_max_out != nullptr) {
+            dev_atomic_max_double(d_bc_err_max_out, fabs(diff));
+        }
+    } else {
+        d_du_ess_out[i] = 0.0;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Track B1 Piezoelectric GPU Kernels (Dirichlet V(t), Combine, Field Recon)
+// ─────────────────────────────────────────────────────────────────────────────
+
+__device__ __forceinline__ double dev_eval_piezo_envelope(
+    const DevicePiezoElectricBcSpec &spec,
+    const double *tab_times,
+    const double *tab_values,
+    double t_s)
+{
+    switch (spec.env_kind) {
+        case 0u: return 1.0;
+        case 1u: return spec.env_params[0];
+        case 2u:
+            return spec.env_params[0] * sin(2.0 * kPi * spec.env_params[1] * t_s + spec.env_params[2]) +
+                   spec.env_params[3];
+        case 3u:
+            return (t_s >= spec.env_params[1] && t_s <= spec.env_params[2]) ? spec.env_params[0] : 0.0;
+        case 5u: {
+            const double x = 2.0 * spec.env_params[2] * (t_s - spec.env_params[1]);
+            const double s = (fabs(x) < 1.0e-12) ? 1.0 : (sin(kPi * x) / (kPi * x));
+            return spec.env_params[0] * s + spec.env_params[3];
+        }
+        case 4u:
+        case 6u: {
+            if (spec.tab_count <= 0 || tab_times == nullptr || tab_values == nullptr) return 0.0;
+            const double *ts = tab_times + spec.tab_offset;
+            const double *vs = tab_values + spec.tab_offset;
+            const int n = spec.tab_count;
+            if (t_s < ts[0]) return (spec.extrap_mode == 1u) ? vs[0] : 0.0;
+            if (t_s > ts[n - 1]) return (spec.extrap_mode == 1u) ? vs[n - 1] : 0.0;
+            if (t_s == ts[n - 1]) return vs[n - 1];
+            int lo = 0, hi = n - 1;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (ts[mid] <= t_s) lo = mid; else hi = mid;
+            }
+            if (spec.interp_mode == 1u) return vs[lo];
+            const double dt = ts[hi] - ts[lo];
+            const double a = (dt > 0.0) ? ((t_s - ts[lo]) / dt) : 0.0;
+            return (1.0 - a) * vs[lo] + a * vs[hi];
+        }
+        default:
+            return 1.0;
+    }
+}
+
+__global__ void evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *__restrict__ phi_ess_mask,
+    const int *__restrict__ phi_ess_bc_owner,
+    const double *__restrict__ phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *__restrict__ specs,
+    const double *__restrict__ tab_times,
+    const double *__restrict__ tab_values,
+    double t_s,
+    double *__restrict__ phi_dir_out)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_phi_cond) return;
+    if (phi_ess_mask[a] == 0u) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const int owner = phi_ess_bc_owner[a];
+    if (owner < 0 || owner >= n_elec_bcs || specs == nullptr) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const DevicePiezoElectricBcSpec &spec = specs[owner];
+    if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_GROUNDED ||
+        spec.kind == FULLMAG_FEM_ELECTRIC_BC_OPEN_CIRCUIT ||
+        spec.kind == FULLMAG_FEM_ELECTRIC_BC_FLOATING_ELECTRODE) {
+        phi_dir_out[a] = 0.0;
+        return;
+    }
+    const double env = dev_eval_piezo_envelope(spec, tab_times, tab_values, t_s);
+    double v = 0.0;
+    if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_DIRICHLET_POTENTIAL) {
+        if (spec.freq_hz != 0.0 || spec.phase_rad != 0.0) {
+            v = spec.voltage_v * env * cos(2.0 * kPi * spec.freq_hz * t_s + spec.phase_rad);
+        } else {
+            v = spec.voltage_v * env;
+        }
+    } else if (spec.kind == FULLMAG_FEM_ELECTRIC_BC_IDT_VOLTAGE) {
+        v = spec.voltage_v * env * cos(2.0 * kPi * spec.freq_hz * t_s + spec.phase_rad);
+    }
+    phi_dir_out[a] = v * phi_ess_weight[a];
+}
+
+__global__ void combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *__restrict__ phi_ess_mask,
+    double s_phi_scale,
+    const double *__restrict__ phi_tilde_free,
+    const double *__restrict__ phi_dir,
+    double *__restrict__ phi_out)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_phi_cond) return;
+    phi_out[a] = (phi_ess_mask[a] != 0u)
+        ? ((phi_dir != nullptr) ? phi_dir[a] : 0.0)
+        : (s_phi_scale * phi_tilde_free[a]);
+}
+
+__global__ void reconstruct_piezo_vertex_phi_kernel(
+    int n_mech_vertices,
+    const int *__restrict__ vertex_to_cond,
+    const double *__restrict__ phi_cond,
+    double *__restrict__ out_phi_e)
+{
+    const int mv = blockIdx.x * blockDim.x + threadIdx.x;
+    if (mv >= n_mech_vertices) return;
+    const int c = vertex_to_cond[mv];
+    out_phi_e[mv] = (c >= 0 && phi_cond != nullptr) ? phi_cond[c] : 0.0;
+}
+
+__global__ void reconstruct_piezo_quadrature_kernel(
+    int n_piezo_rows,
+    const DevicePiezoMaterial *__restrict__ materials,
+    const int *__restrict__ q_elem,
+    const int *__restrict__ elem_mat,
+    const int *__restrict__ elem_vert_offsets,
+    const int *__restrict__ elem_verts,
+    const int *__restrict__ elem_u_dof_offsets,
+    const int *__restrict__ elem_u_sdofs,
+    const int *__restrict__ elem_phi_dof_offsets,
+    const int *__restrict__ elem_phi_cond_dofs,
+    const int *__restrict__ q_shape_offsets,
+    const int *__restrict__ q_u_grad_offsets,
+    const int *__restrict__ q_phi_grad_offsets,
+    const double *__restrict__ q_vert_shape,
+    const double *__restrict__ q_u_grad,
+    const double *__restrict__ q_phi_grad,
+    const double *__restrict__ q_weight,
+    const double *__restrict__ vertex_inv_piezo_vol,
+    const double *__restrict__ vertex_inv_mech_vol,
+    const double *__restrict__ d_u,
+    const double *__restrict__ d_phi_cond,
+    double *__restrict__ out_e_field3,
+    double *__restrict__ out_d_field3,
+    double *__restrict__ out_sigma6_accum)
+{
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= n_piezo_rows) return;
+    const int pe = q_elem[q];
+    const DevicePiezoMaterial &pm = materials[elem_mat[pe]];
+    const double w = q_weight[q];
+
+    // 1. Evaluate grad(phi_e) and E = -grad(phi_e)
+    const int p0 = elem_phi_dof_offsets[pe];
+    const int p1 = elem_phi_dof_offsets[pe + 1];
+    const double *pgrad = q_phi_grad + static_cast<size_t>(3) * q_phi_grad_offsets[q];
+    double gphi[3] = {0.0, 0.0, 0.0};
+    for (int j = p0; j < p1; ++j) {
+        const int cd = elem_phi_cond_dofs[j];
+        if (cd < 0) continue;
+        const double pv = d_phi_cond[cd];
+        const double *g = pgrad + 3 * (j - p0);
+        gphi[0] += pv * g[0];
+        gphi[1] += pv * g[1];
+        gphi[2] += pv * g[2];
+    }
+    const double E_vec[3] = {-gphi[0], -gphi[1], -gphi[2]};
+
+    // 2. Evaluate engineering strain eps_voigt = [e11, e22, e33, 2*e23, 2*e13, 2*e12]
+    const int u0 = elem_u_dof_offsets[pe];
+    const int u1 = elem_u_dof_offsets[pe + 1];
+    const double *ugrad = q_u_grad + static_cast<size_t>(3) * q_u_grad_offsets[q];
+    double gu[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    for (int j = u0; j < u1; ++j) {
+        const int dof = 3 * elem_u_sdofs[j];
+        const double *g = ugrad + 3 * (j - u0);
+        for (int c = 0; c < 3; ++c) {
+            const double uc = d_u[dof + c];
+            gu[c][0] += uc * g[0];
+            gu[c][1] += uc * g[1];
+            gu[c][2] += uc * g[2];
+        }
+    }
+    const double eps_voigt[6] = {
+        gu[0][0], gu[1][1], gu[2][2],
+        gu[1][2] + gu[2][1],
+        gu[0][2] + gu[2][0],
+        gu[0][1] + gu[1][0],
+    };
+
+    // 3. Electric displacement D_i = e_{iM} eps_M + eps^S_{ij} E_j
+    double D_vec[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; ++i) {
+        double s = 0.0;
+        for (int m = 0; m < 6; ++m) s += pm.e_voigt[i * 6 + m] * eps_voigt[m];
+        for (int j = 0; j < 3; ++j) s += pm.eps_s[i * 3 + j] * E_vec[j];
+        D_vec[i] = s;
+    }
+
+    // 4. Piezoelectric stress contribution sigma_piezo_M = +e_{kM} grad_k(phi_e) = -e_{kM} E_k
+    double sig_piezo[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for (int m = 0; m < 6; ++m) {
+        sig_piezo[m] =
+            pm.e_voigt[0 * 6 + m] * gphi[0] +
+            pm.e_voigt[1 * 6 + m] * gphi[1] +
+            pm.e_voigt[2 * 6 + m] * gphi[2];
+    }
+
+    // 5. Volume-weighted nodal projection onto mechanical vertices
+    const int v0 = elem_vert_offsets[pe];
+    const int v1 = elem_vert_offsets[pe + 1];
+    const double *psi = q_vert_shape + q_shape_offsets[q];
+    for (int a = v0; a < v1; ++a) {
+        const double wa = w * psi[a - v0];
+        const size_t mv = static_cast<size_t>(elem_verts[a]);
+        const double inv_pv = vertex_inv_piezo_vol[mv];
+        if (inv_pv > 0.0) {
+            const double sp = wa * inv_pv;
+            if (out_e_field3 != nullptr) {
+                atomicAdd(out_e_field3 + 3 * mv + 0, sp * E_vec[0]);
+                atomicAdd(out_e_field3 + 3 * mv + 1, sp * E_vec[1]);
+                atomicAdd(out_e_field3 + 3 * mv + 2, sp * E_vec[2]);
+            }
+            if (out_d_field3 != nullptr) {
+                atomicAdd(out_d_field3 + 3 * mv + 0, sp * D_vec[0]);
+                atomicAdd(out_d_field3 + 3 * mv + 1, sp * D_vec[1]);
+                atomicAdd(out_d_field3 + 3 * mv + 2, sp * D_vec[2]);
+            }
+        }
+        if (out_sigma6_accum != nullptr) {
+            const double inv_mv = vertex_inv_mech_vol[mv];
+            if (inv_mv > 0.0) {
+                const double sm = wa * inv_mv;
+                for (int m = 0; m < 6; ++m) {
+                    atomicAdd(out_sigma6_accum + 6 * mv + m, sm * sig_piezo[m]);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void launch_eval_green_lagrange_residual_and_tangent_kernel(
+    const DeviceNonlinearTable &table,
+    const MelQuadratureView &quadrature,
+    const double *d_u,
+    const double *d_roller_Q9_opt,
+    bool assemble_tangent,
+    double *d_r_int_io,
+    double *d_diag_out4,
+    const int *d_elem_lower_idx,
+    double *d_lower_K_io,
+    const int *d_elem_full_idx,
+    double *d_full_K_io,
+    cudaStream_t stream)
+{
+    if (!table.enabled || table.n_elems <= 0) return;
+    const int blocks = (table.n_elems + kBlockSize - 1) / kBlockSize;
+    eval_green_lagrange_elem_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        table.n_elems, table.d_scatter_offsets, quadrature, d_u, d_roller_Q9_opt,
+        assemble_tangent, d_elem_lower_idx, d_elem_full_idx,
+        d_r_int_io, d_diag_out4, d_lower_K_io, d_full_K_io);
+}
+
+void launch_compute_dirichlet_increment_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_u_dir,
+    double alpha,
+    const double *d_u_curr,
+    double *d_du_ess_out,
+    double *d_bc_err_max_out,
+    cudaStream_t stream)
+{
+    if (n_vdofs <= 0) return;
+    const int blocks = (n_vdofs + kBlockSize - 1) / kBlockSize;
+    compute_dirichlet_increment_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        n_vdofs, d_dir_mask, d_u_dir, alpha, d_u_curr, d_du_ess_out, d_bc_err_max_out);
+}
+
+void launch_evaluate_piezo_dirichlet_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    const int *d_phi_ess_bc_owner,
+    const double *d_phi_ess_weight,
+    int n_elec_bcs,
+    const DevicePiezoElectricBcSpec *d_specs,
+    const double *d_tab_times,
+    const double *d_tab_values,
+    double t_s,
+    double *d_phi_dir_out,
+    cudaStream_t stream)
+{
+    if (n_phi_cond <= 0 || d_phi_dir_out == nullptr) return;
+    evaluate_piezo_dirichlet_kernel<<<(n_phi_cond + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_phi_cond, d_phi_ess_mask, d_phi_ess_bc_owner, d_phi_ess_weight,
+        n_elec_bcs, d_specs, d_tab_times, d_tab_values, t_s, d_phi_dir_out);
+}
+
+void launch_combine_piezo_potential_kernel(
+    int n_phi_cond,
+    const uint8_t *d_phi_ess_mask,
+    double s_phi_scale,
+    const double *d_phi_tilde_free,
+    const double *d_phi_dir,
+    double *d_phi_out,
+    cudaStream_t stream)
+{
+    if (n_phi_cond <= 0 || d_phi_out == nullptr) return;
+    combine_piezo_potential_kernel<<<(n_phi_cond + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_phi_cond, d_phi_ess_mask, s_phi_scale, d_phi_tilde_free, d_phi_dir, d_phi_out);
+}
+
+void launch_reconstruct_piezo_fields_kernel(
+    const DevicePiezoReconTable &table,
+    const double *d_u,
+    const double *d_phi_cond,
+    double *d_out_phi_e,
+    double *d_out_e_field3,
+    double *d_out_d_field3,
+    double *d_out_sigma6_accum,
+    cudaStream_t stream)
+{
+    const int nv = table.n_mech_vertices;
+    if (nv <= 0) return;
+    if (d_out_phi_e != nullptr) {
+        reconstruct_piezo_vertex_phi_kernel<<<(nv + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+            nv, table.d_vertex_to_cond, d_phi_cond, d_out_phi_e);
+    }
+    if (d_out_e_field3 != nullptr) {
+        cudaMemsetAsync(d_out_e_field3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
+    if (d_out_d_field3 != nullptr) {
+        cudaMemsetAsync(d_out_d_field3, 0, static_cast<size_t>(nv) * 3u * sizeof(double), stream);
+    }
+    if (table.n_piezo_rows <= 0 || d_u == nullptr || d_phi_cond == nullptr) return;
+    const int blocks = (table.n_piezo_rows + kBlockSize - 1) / kBlockSize;
+    reconstruct_piezo_quadrature_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        table.n_piezo_rows,
+        table.d_materials,
+        table.d_q_elem,
+        table.d_elem_mat,
+        table.d_elem_vert_offsets,
+        table.d_elem_verts,
+        table.d_elem_u_dof_offsets,
+        table.d_elem_u_sdofs,
+        table.d_elem_phi_dof_offsets,
+        table.d_elem_phi_cond_dofs,
+        table.d_q_shape_offsets,
+        table.d_q_u_grad_offsets,
+        table.d_q_phi_grad_offsets,
+        table.d_q_vert_shape,
+        table.d_q_u_grad,
+        table.d_q_phi_grad,
+        table.d_q_weight,
+        table.d_vertex_inv_piezo_vol,
+        table.d_vertex_inv_mech_vol,
+        d_u,
+        d_phi_cond,
+        d_out_e_field3,
+        d_out_d_field3,
+        d_out_sigma6_accum);
 }
 
 } // namespace fullmag::fem

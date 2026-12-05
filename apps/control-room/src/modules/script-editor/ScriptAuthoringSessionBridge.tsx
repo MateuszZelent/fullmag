@@ -25,6 +25,7 @@ import type { PendingForm } from "@/kernel/authoring/PendingFormRegistry";
 import { useKernel } from "@/kernel/KernelContext";
 import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
 import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import { isScriptCursorSelectionKind } from "@/kernel/selection/selectionTypes";
 import {
   sessionRequestScopeKey,
   sessionResourceIdentityFromStatus,
@@ -73,6 +74,7 @@ import {
   type ScriptEditorActionResult,
   type ScriptSaveActionInput,
 } from "./scriptEditorHostActions";
+import { buildScriptCursorSelection } from "./scriptCursorBridge";
 import {
   scriptEditorStore,
   useScriptEditorState,
@@ -488,6 +490,21 @@ export function ScriptAuthoringSessionBridge() {
           scriptEditorStore.setAnalysis(response.analysis, {
             bufferRevision: capturedRevision,
           });
+          // Sync authoritative CST CursorContext into SelectionController whenever
+          // the user is actively inspecting a script cursor target so the inspector
+          // never stays one-click behind `/analyze`.
+          const latestSnap = scriptEditorStore.getSnapshot();
+          const currentSel = kernel.selection?.get?.();
+          if (
+            currentSel &&
+            isScriptCursorSelectionKind(currentSel.kind) &&
+            latestSnap.cursorByteOffset === capturedCursor
+          ) {
+            kernel.selection.set(
+              buildScriptCursorSelection(latestSnap, capturedCursor),
+              "script-editor",
+            );
+          }
         })
         .catch(() => {
           // Aborted or transient failure; next edit re-analyzes cleanly.
@@ -498,7 +515,7 @@ export function ScriptAuthoringSessionBridge() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api]);
+  }, [hydrated, bufferSource, bufferRevision, cursorByteOffset, kernel.api, kernel.selection]);
 
   // 8. Auto-sync surgical `/patch` when SceneDocument advances in IN_SYNC
   //    (or right after an approved Disjoint-Span Rebase).

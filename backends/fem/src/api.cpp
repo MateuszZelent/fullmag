@@ -9,6 +9,7 @@
 
 #include "gpu/cuda/reductions/object_average.hpp"
 #include "fullmag_fem.h"
+#include "fullmag_fem_mtj_eigen.h"
 #include "fullmag_time_expression.h"
 
 #include "backend_handle.hpp"
@@ -3271,7 +3272,8 @@ void fullmag_fem_frequency_domain_solve_result_release(
 static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
     const FullmagFemModalEigenRequest *request,
     bool caller_supports_v20,
-    fullmag::fem::frequency_domain::ModalGpuExecutionAttestation *out_gpu_attestation
+    fullmag::fem::frequency_domain::ModalGpuExecutionAttestation *out_gpu_attestation,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr
 )
 {
     if (out_gpu_attestation != nullptr) {
@@ -3968,7 +3970,10 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
                 FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
-            if ((descriptor->term_presence_mask & ~kKnownTermMask) != 0u) {
+            const std::uint32_t allowed_term_mask =
+                kKnownTermMask |
+                (mtj_extension != nullptr ? FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS : 0u);
+            if ((descriptor->term_presence_mask & ~allowed_term_mask) != 0u) {
                 return validation_error(
                     "native FEM linearization descriptor has unknown term flags",
                     "linearization_descriptor_term_mask_invalid",
@@ -4209,6 +4214,27 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
                         : "linearization_descriptor_contract_invalid");
             }
 #endif
+            if (mtj_extension != nullptr) {
+                char mtj_err[256]{};
+                const std::uint64_t mesh_node_count =
+                    payload->mesh != nullptr ? (payload->mesh->nodes_xyz_len / 3u) : 0u;
+                const std::uint64_t mesh_element_count =
+                    payload->mesh != nullptr ? payload->mesh->cell_types_len : 0u;
+                if (fullmag_fem_modal_mtj_extension_v1_validate(
+                        mtj_extension,
+                        descriptor->term_presence_mask,
+                        mesh_node_count,
+                        mesh_element_count,
+                        mtj_err,
+                        sizeof(mtj_err)) != FULLMAG_FEM_OK) {
+                    return validation_error(
+                        mtj_err[0] != '\0' ? mtj_err : "invalid MTJ modal extension",
+                        "mtj_modal_extension_invalid",
+                        FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_INVALID,
+                        "",
+                        "mtj_modal_extension_invalid");
+                }
+            }
         }
         if (accepted_certificate_binding_status ==
             FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNSPECIFIED) {
@@ -4595,6 +4621,11 @@ static FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_impl(
         native_request.poisson_airbox_shared_domain_enabled = 1;
         native_request.poisson_airbox_shared_domain_payload =
             request->shared_domain_payload;
+        native_request.mtj_extension = mtj_extension;
+    } else if (mtj_extension != nullptr) {
+        return validation_error(
+            "MTJ modal extension requires a shared-domain payload",
+            "mtj_modal_extension_requires_shared_domain_payload");
     }
     if (native_request.execution_target == fd::ModalExecutionTarget::production_gpu &&
         !caller_supports_v20) {
@@ -4716,8 +4747,32 @@ FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve(
     return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr);
 }
 
+FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_with_mtj_extension(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension
+)
+{
+    return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr, mtj_extension);
+}
+
 int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
+    FullmagFemFrequencyDomainResultV20 *out_result,
+    const std::uint8_t *runtime_manifest_sha256,
+    const std::uint8_t *stage_session_sha256
+)
+{
+    return fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+        request,
+        nullptr,
+        out_result,
+        runtime_manifest_sha256,
+        stage_session_sha256);
+}
+
+int fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+    const FullmagFemModalEigenRequest *request,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension,
     FullmagFemFrequencyDomainResultV20 *out_result,
     const std::uint8_t *runtime_manifest_sha256,
     const std::uint8_t *stage_session_sha256
@@ -4753,7 +4808,7 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
         }
 #endif
         out_result->scientific_result_v18 =
-            fullmag_fem_modal_eigen_solve_impl(request, true, &gpu_snapshot);
+            fullmag_fem_modal_eigen_solve_impl(request, true, &gpu_snapshot, mtj_extension);
         native_result_initialized = true;
         if (runtime_manifest_sha256 != nullptr) {
             bool any_nonzero = false;
@@ -4962,6 +5017,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                 add_optional_text(terms_digest, "demag_term_digest", linearization.demag_term_digest);
                 add_optional_text(terms_digest, "operator_input_digest", linearization.operator_input_digest);
                 add_optional_text(terms_digest, "demag_provider_signature", linearization.demag_provider_signature);
+                if (mtj_extension != nullptr) {
+                    terms_digest.add_u64("mtj_flags", mtj_extension->mtj_flags);
+                    add_optional_text(terms_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
+                }
                 (void)digest_builder_to_bytes(
                     terms_digest,
                     gpu_snapshot.operator_terms_sha256.data());
@@ -4973,6 +5032,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                 physics_digest.add_u64("term_presence_mask", linearization.term_presence_mask);
                 add_optional_text(physics_digest, "operator_input_digest", linearization.operator_input_digest);
                 add_optional_text(physics_digest, "demag_provider_signature", linearization.demag_provider_signature);
+                if (mtj_extension != nullptr) {
+                    physics_digest.add_u64("mtj_flags", mtj_extension->mtj_flags);
+                    add_optional_text(physics_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
+                }
                 (void)digest_builder_to_bytes(
                     physics_digest,
                     gpu_snapshot.physics_sha256.data());
@@ -4999,6 +5062,10 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
                             "saturation_magnetisation_a_per_m",
                             payload.saturation_magnetisation_a_per_m[index]);
                     }
+                }
+                if (mtj_extension != nullptr && mtj_extension->dg0_materials != nullptr) {
+                    material_digest.add_u64("dg0_element_count", mtj_extension->dg0_materials->element_count);
+                    add_optional_text(material_digest, "mtj_extension_digest", mtj_extension->mtj_extension_digest);
                 }
                 (void)digest_builder_to_bytes(
                     material_digest,
@@ -5836,10 +5903,17 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     fullmag::fem::GpuDemagSolverStrategy gpu_demag_solver_strategy =
         fullmag::fem::GpuDemagSolverStrategy::Auto,
     const uint32_t *non_magnetic_solid_markers = nullptr,
-    uint64_t non_magnetic_solid_marker_count = 0u)
+    uint64_t non_magnetic_solid_marker_count = 0u,
+    const uint32_t *scalar_potential_tie_pairs = nullptr,
+    uint64_t scalar_potential_tie_pair_count = 0u)
 {
     if (plan == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 received null plan");
+        return nullptr;
+    }
+    if (scalar_potential_tie_pair_count > 0u && scalar_potential_tie_pairs == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null tie pairs with non-zero count");
         return nullptr;
     }
     if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V3_ABI_VERSION ||
@@ -5901,6 +5975,11 @@ static fullmag_fem_backend *create_versioned_plan_backend(
                     non_magnetic_solid_markers[i]);
             }
         }
+    }
+    if (scalar_potential_tie_pairs != nullptr && scalar_potential_tie_pair_count > 0u) {
+        handle->context.mesh.scalar_potential_tie_pairs.assign(
+            scalar_potential_tie_pairs,
+            scalar_potential_tie_pairs + (scalar_potential_tie_pair_count * 2u));
     }
 
     std::string error;
@@ -6089,6 +6168,69 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_markers_v1(
         strategy,
         non_magnetic_solid_markers,
         non_magnetic_solid_marker_count);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count)
+{
+    if (plan == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null plan");
+        return nullptr;
+    }
+    if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION ||
+        plan->struct_size != sizeof(fullmag_fem_plan_desc_v5) || plan->reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    switch (plan->gpu_demag_solver_strategy) {
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    default:
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received unsupported gpu_demag_solver_strategy");
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base;
+    if (base_v4.abi_version != FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION ||
+        base_v4.struct_size != sizeof(fullmag_fem_plan_desc_v4) || base_v4.reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 base v4 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    if (non_magnetic_solid_marker_count > 0u && non_magnetic_solid_markers == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null markers with non-zero count");
+        return nullptr;
+    }
+    if (scalar_potential_tie_pair_count > 0u && scalar_potential_tie_pairs == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6_with_mtj_ties_v1 received null tie pairs with non-zero count");
+        return nullptr;
+    }
+    return create_versioned_plan_backend(
+        &base_v4.base,
+        adaptive_config,
+        &base_v4.poisson_boundary_marker,
+        strategy,
+        non_magnetic_solid_markers,
+        non_magnetic_solid_marker_count,
+        scalar_potential_tie_pairs,
+        scalar_potential_tie_pair_count);
 }
 
 int fullmag_fem_get_regional_field_drive_abi_layout(
@@ -8577,71 +8719,7 @@ int fullmag_fem_backend_configure_mechanics_v21_v1(
     const fullmag_fem_mechanics_ext_v1 *ext,
     const fullmag_fem_mechanics_v21_ext_v1 *v21
 ) {
-    if (handle == nullptr) {
-        fullmag_fem_set_global_error(
-            "fullmag_fem_backend_configure_mechanics_v21_v1 received null handle");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (!validate_fem_mechanics_desc_v1(
-            handle, desc, "fullmag_fem_backend_configure_mechanics_v21_v1")) {
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (ext != nullptr) {
-        const size_t min_ext_size =
-            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
-        if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < min_ext_size ||
-            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_configure_mechanics_v21_v1 received unsupported ext abi_version or struct_size");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if ((ext->sponge_abl_count > 0 && ext->sponge_abls == nullptr) ||
-            (ext->drive_envelope_count > 0 && ext->drive_envelopes == nullptr) ||
-            (ext->load_count > 0 && ext->loads == nullptr)) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_configure_mechanics_v21_v1 received null ext array pointer with non-zero count");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-    }
-    if (v21 != nullptr) {
-        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
-            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_configure_mechanics_v21_v1 received unsupported v21 abi_version or struct_size");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_configure_mechanics_v21_v1 received null region_physics with non-zero count");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-    }
-    std::string error;
-    bool ok = false;
-#if FULLMAG_HAS_CUDA_RUNTIME
-    if (handle->context.gpu_state.device.lifecycle.allocated) {
-        ok = fullmag::fem::configure_gpu_mechanics_from_abi(handle->context, *desc, ext, error, v21);
-    } else
-#endif
-    {
-        ok = fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, ext, error, v21);
-    }
-    if (!ok) {
-        fullmag_fem_set_handle_error(handle, error);
-        if (error.find("pending_task11") != std::string::npos ||
-            error.find("pending_task12") != std::string::npos ||
-            error.find("MFEM stack") != std::string::npos) {
-            return FULLMAG_FEM_ERR_UNAVAILABLE;
-        }
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    handle->last_error.clear();
-    return FULLMAG_FEM_OK;
+    return fullmag_fem_backend_configure_mechanics_v22_v1(handle, desc, ext, v21, nullptr);
 }
 
 int fullmag_fem_backend_get_mechanics_v21_telemetry_v1(
@@ -8820,139 +8898,10 @@ int fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
     uint32_t *out_branch_ids, uint64_t branch_id_capacity, double *out_tracking_omega_ref_rad_s,
     double *out_strain, double *out_stress, uint64_t tensor_capacity
 ) {
-    if (desc == nullptr || out == nullptr) {
-        fullmag_fem_set_global_error(
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received null desc or out");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
-        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1)) {
-        fullmag_fem_set_global_error(
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received unsupported abi_version or struct_size");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (desc->backend_handle == nullptr) {
-        fullmag_fem_set_global_error(
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received null backend_handle");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (!validate_fem_mechanics_desc_v1(
-            desc->backend_handle,
-            desc->mechanics,
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1")) {
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if ((desc->k_point_count > 0 && desc->k_vectors_rad_per_m == nullptr) ||
-        (desc->freq_count > 0 && desc->frequencies_hz == nullptr)) {
-        fullmag_fem_set_handle_error(
-            desc->backend_handle,
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received null spectral array pointer with non-zero count");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (out->out_omega_re_rad_s == nullptr ||
-        out->out_omega_im_rad_s == nullptr ||
-        out->out_hybridization_chi_ph == nullptr ||
-        out->out_max_block_residual == nullptr) {
-        fullmag_fem_set_handle_error(
-            desc->backend_handle,
-            "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received null required output buffer");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    const uint64_t branch_slots = uint64_t{std::max(1u, desc->k_point_count)} * std::max(1u, desc->requested_mode_count);
-    if ((out_branch_ids && (desc->freq_count || branch_id_capacity < branch_slots ||
-            branch_slots > std::numeric_limits<size_t>::max() / sizeof(uint32_t))) ||
-        (!out_branch_ids && (branch_id_capacity || out_tracking_omega_ref_rad_s))) {
-        fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled magnon-polaron branch output buffer");
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    double *susceptibility = nullptr;
-    if (ext != nullptr) {
-        if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
-            (ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) &&
-             ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1))) {
-            fullmag_fem_set_handle_error(
-                desc->backend_handle,
-                "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received unsupported ext abi_version or struct_size");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (ext->struct_size == sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1)) {
-            const auto *fields = reinterpret_cast<const fullmag_fem_magnon_polaron_ext_susceptibility_v1 *>(ext);
-            susceptibility = fields->out_susceptibility;
-            if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
-                (susceptibility && (!desc->freq_count || fields->susceptibility_double_count < 22ull * desc->freq_count))) {
-                fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled susceptibility output buffer");
-                return FULLMAG_FEM_ERR_INVALID;
-            }
-        }
-    }
-    if (v21 != nullptr) {
-        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
-            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
-            fullmag_fem_set_handle_error(
-                desc->backend_handle,
-                "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received unsupported v21 abi_version or struct_size");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
-            fullmag_fem_set_handle_error(
-                desc->backend_handle,
-                "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 received null region_physics with non-zero count");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (v21->use_taylor_hood_p2_p1 != 0u) {
-            fullmag_fem_set_handle_error(
-                desc->backend_handle,
-                "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 is unsupported in coupled FEM frequency-domain spectral solver");
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-    }
-#if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
-    const bool use_gpu = (ext != nullptr)
-        ? (ext->use_gpu != 0u)
-        : fullmag::fem::mfem_device_requests_gpu(desc->backend_handle->context);
-    const bool include_damping = (ext != nullptr)
-        ? (ext->include_damping != 0u)
-        : (desc->freq_count > 0u);
-    const bool use_sylvester = (ext != nullptr) ? (ext->use_sylvester_inertia != 0u) : false;
-    const uint32_t periodic_mask = (ext != nullptr) ? ext->periodic_axis_mask : 0u;
-    const uint64_t u0_count = (ext != nullptr) ? ext->u0_value_count : 0u;
-    const double omega_min = (ext != nullptr) ? ext->omega_min_rad_s : 0.0;
-    const double omega_max = (ext != nullptr) ? ext->omega_max_rad_s : 0.0;
-    std::array<fullmag::fem::magnon_polaron::Complex, 3> h_rf{{
-        {ext != nullptr ? ext->h_rf_re_a_m[0] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[0] : 0.0},
-        {ext != nullptr ? ext->h_rf_re_a_m[1] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[1] : 0.0},
-        {ext != nullptr ? ext->h_rf_re_a_m[2] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[2] : 0.0},
-    }};
-    std::string error;
-    if (!fullmag::fem::magnon_polaron::execute_coupled_magnon_polaron_api(
-            desc->backend_handle->context,
-            *desc,
-            u0_count,
-            h_rf,
-            omega_min,
-            omega_max,
-            include_damping,
-            use_gpu,
-            use_sylvester,
-            periodic_mask,
-            *out,
-            ext != nullptr ? ext->out_absorbed_power_w : nullptr,
-            ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
-            ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
-            ext != nullptr ? ext->out_mode_count_found : nullptr,
-            out_strain, out_stress, tensor_capacity,
-            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s, susceptibility, v21)) {
-        fullmag_fem_set_handle_error(desc->backend_handle, error);
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    desc->backend_handle->last_error.clear();
-    return FULLMAG_FEM_OK;
-#else
-    fullmag_fem_set_handle_error(
-        desc->backend_handle,
-        "fullmag_fem_solve_coupled_magnon_polaron_v21_v1 requires MFEM + SLEPc build");
-    return FULLMAG_FEM_ERR_UNAVAILABLE;
-#endif
+    return fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+        desc, ext, v21, nullptr, out, out_max_cudss_pivots,
+        out_branch_ids, branch_id_capacity, out_tracking_omega_ref_rad_s,
+        out_strain, out_stress, tensor_capacity);
 }
 
 int fullmag_fem_backend_get_mechanics_energies_v1(
@@ -9338,6 +9287,663 @@ int fullmag_fem_backend_step_mech_only_v1(
         handle,
         "fullmag_fem_backend_step_mech_only_v1 requires active FEM mechanics runtime");
     return FULLMAG_FEM_ERR_INVALID;
+}
+
+/* ── Track B2 (v2.2) Append-Only FEM Mechanics C ABI Entrypoints
+ *    (Taylor-Hood P2/P1 spectral, Schoenberg linear-slip interfaces,
+ *     Green-Lagrange finite-strain nonlinear elasticity — CPU & GPU) ── */
+
+static bool validate_fem_mechanics_v22_ext_v1(
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    bool is_spectral,
+    std::string &error)
+{
+    if (v22 == nullptr) {
+        return true;
+    }
+    if (v22->abi_version != FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION ||
+        v22->struct_size != sizeof(fullmag_fem_mechanics_v22_ext_v1)) {
+        error = "unsupported fullmag_fem_mechanics_v22_ext_v1 abi_version or struct_size";
+        return false;
+    }
+    if (v22->kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
+        v22->enable_taylor_hood_spectral > 1u) {
+        error = "invalid fullmag_fem_mechanics_v22_ext_v1 kinematics or enable_taylor_hood_spectral";
+        return false;
+    }
+    if (v22->region_kinematics_count > 0u && v22->region_kinematics == nullptr) {
+        error = "fullmag_fem_mechanics_v22_ext_v1 received null region_kinematics with non-zero count";
+        return false;
+    }
+    bool any_gl = (v22->kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE);
+    for (uint64_t i = 0; i < v22->region_kinematics_count; ++i) {
+        const auto &rk = v22->region_kinematics[i];
+        if (rk.kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
+            rk.constitutive_model > FULLMAG_FEM_CONSTITUTIVE_NEO_HOOKEAN) {
+            error = "invalid fullmag_fem_region_v22_kinematics_v1 entry";
+            return false;
+        }
+        if (rk.kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE) {
+            any_gl = true;
+        }
+    }
+    if (any_gl) {
+        if (is_spectral) {
+            error = "green_lagrange_spectral_unsupported_without_equilibrium_tangent: "
+                    "coupled FEM frequency-domain spectral solver does not support Green-Lagrange finite-strain kinematics";
+            return false;
+        }
+        if (v22->newton_max_iterations == 0u || v22->load_steps == 0u ||
+            !std::isfinite(v22->newton_rtol) || !(v22->newton_rtol > 0.0) ||
+            !std::isfinite(v22->newton_atol) || v22->newton_atol < 0.0) {
+            error = "invalid fullmag_fem_mechanics_v22_ext_v1 Newton-Raphson parameters";
+            return false;
+        }
+    }
+    if (v22->interface_count > 0u && v22->interfaces == nullptr) {
+        error = "fullmag_fem_mechanics_v22_ext_v1 received null interfaces with non-zero count";
+        return false;
+    }
+    for (uint64_t i = 0; i < v22->interface_count; ++i) {
+        const auto &iface = v22->interfaces[i];
+        if (iface.cell_marker_a == 0u || iface.cell_marker_b == 0u ||
+            iface.cell_marker_a == iface.cell_marker_b) {
+            error = "invalid fullmag_fem_schoenberg_interface_v1 region markers";
+            return false;
+        }
+        double max_k_upper6 = 0.0;
+        for (int c = 0; c < 6; ++c) {
+            if (!std::isfinite(iface.k_lab_upper6_pa_per_m[c]) ||
+                !std::isfinite(iface.d_lab_upper6_pa_s_per_m[c])) {
+                error = "invalid fullmag_fem_schoenberg_interface_v1 lab upper6 tensor";
+                return false;
+            }
+            max_k_upper6 = std::max(max_k_upper6, std::abs(iface.k_lab_upper6_pa_per_m[c]));
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(iface.k_principal_pa_per_m[c]) ||
+                iface.k_principal_pa_per_m[c] < 0.0 ||
+                (max_k_upper6 == 0.0 && !(iface.k_principal_pa_per_m[c] > 0.0)) ||
+                !std::isfinite(iface.d_principal_pa_s_per_m[c]) ||
+                iface.d_principal_pa_s_per_m[c] < 0.0) {
+                error = "invalid fullmag_fem_schoenberg_interface_v1 stiffness/damping";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int fullmag_fem_backend_configure_mechanics_v22_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_configure_mechanics_v22_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            handle, desc, "fullmag_fem_backend_configure_mechanics_v22_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ext != nullptr) {
+        const size_t min_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
+            ext->struct_size < min_ext_size ||
+            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received unsupported ext abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if ((ext->sponge_abl_count > 0 && ext->sponge_abls == nullptr) ||
+            (ext->drive_envelope_count > 0 && ext->drive_envelopes == nullptr) ||
+            (ext->load_count > 0 && ext->loads == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    if (v21 != nullptr) {
+        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received unsupported v21 abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received null region_physics with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    std::string error;
+    if (!validate_fem_mechanics_v22_ext_v1(v22, /*is_spectral=*/false, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    bool ok = false;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (handle->context.gpu_state.device.lifecycle.allocated) {
+        ok = fullmag::fem::configure_gpu_mechanics_from_abi(
+            handle->context, *desc, ext, error, v21, v22, nullptr);
+    } else
+#endif
+    {
+        ok = fullmag::fem::configure_cpu_mechanics_from_abi(
+            handle->context, *desc, ext, error, v21, v22, nullptr);
+    }
+    if (!ok) {
+        fullmag_fem_set_handle_error(handle, error);
+        if (error.find("pending_task11") != std::string::npos ||
+            error.find("pending_task12") != std::string::npos ||
+            error.find("MFEM stack") != std::string::npos) {
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_get_mechanics_v22_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_v22_telemetry_v1 *out_telemetry
+) {
+    if (handle == nullptr || out_telemetry == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_v22_telemetry_v1 received null pointer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((out_telemetry->abi_version != 0u &&
+         out_telemetry->abi_version != FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION) ||
+        (out_telemetry->struct_size != 0u &&
+         out_telemetry->struct_size != sizeof(fullmag_fem_mechanics_v22_telemetry_v1))) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_mechanics_v22_telemetry_v1 received unsupported abi_version or struct_size");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_telemetry = {};
+    out_telemetry->abi_version = FULLMAG_FEM_MECHANICS_V22_TELEMETRY_ABI_VERSION;
+    out_telemetry->struct_size =
+        static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_v22_telemetry_v1));
+    out_telemetry->min_deformation_jacobian = 1.0;
+    std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::query_gpu_mechanics_v22_telemetry(
+                handle->context, *out_telemetry, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    if (!fullmag::fem::query_cpu_mechanics_v22_telemetry(
+            handle->context, *out_telemetry, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity
+) {
+    if (desc == nullptr || out == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received null desc or out");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received unsupported abi_version or struct_size");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->backend_handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received null backend_handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            desc->backend_handle,
+            desc->mechanics,
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((desc->k_point_count > 0 && desc->k_vectors_rad_per_m == nullptr) ||
+        (desc->freq_count > 0 && desc->frequencies_hz == nullptr)) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received null spectral array pointer with non-zero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out->out_omega_re_rad_s == nullptr ||
+        out->out_omega_im_rad_s == nullptr ||
+        out->out_hybridization_chi_ph == nullptr ||
+        out->out_max_block_residual == nullptr) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received null required output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const uint64_t branch_slots =
+        uint64_t{std::max(1u, desc->k_point_count)} * std::max(1u, desc->requested_mode_count);
+    if ((out_branch_ids && (desc->freq_count || branch_id_capacity < branch_slots ||
+            branch_slots > std::numeric_limits<size_t>::max() / sizeof(uint32_t))) ||
+        (!out_branch_ids && (branch_id_capacity || out_tracking_omega_ref_rad_s))) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle, "invalid coupled magnon-polaron branch output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    double *susceptibility = nullptr;
+    if (ext != nullptr) {
+        if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
+            (ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) &&
+             ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1))) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received unsupported ext abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size == sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1)) {
+            const auto *fields =
+                reinterpret_cast<const fullmag_fem_magnon_polaron_ext_susceptibility_v1 *>(ext);
+            susceptibility = fields->out_susceptibility;
+            if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
+                (susceptibility && (!desc->freq_count ||
+                                    fields->susceptibility_double_count < 22ull * desc->freq_count))) {
+                fullmag_fem_set_handle_error(
+                    desc->backend_handle, "invalid coupled susceptibility output buffer");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
+    }
+    if (v21 != nullptr) {
+        if (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+            v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1)) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received unsupported v21 abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (v21->region_physics_count > 0u && v21->region_physics == nullptr) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 received null region_physics with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    std::string error;
+    if (!validate_fem_mechanics_v22_ext_v1(v22, /*is_spectral=*/true, error)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (v21 != nullptr && v21->use_taylor_hood_p2_p1 != 0u &&
+        (v22 == nullptr || v22->enable_taylor_hood_spectral == 0u)) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fem_coupled_spectral_taylor_hood_unsupported: mixed Taylor-Hood P2/P1 requires v22 spectral entrypoint with enable_taylor_hood_spectral=1");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
+    const bool use_gpu = (ext != nullptr)
+        ? (ext->use_gpu != 0u)
+        : fullmag::fem::mfem_device_requests_gpu(desc->backend_handle->context);
+    const bool include_damping = (ext != nullptr)
+        ? (ext->include_damping != 0u)
+        : (desc->freq_count > 0u);
+    const bool use_sylvester = (ext != nullptr) ? (ext->use_sylvester_inertia != 0u) : false;
+    const uint32_t periodic_mask = (ext != nullptr) ? ext->periodic_axis_mask : 0u;
+    const uint64_t u0_count = (ext != nullptr) ? ext->u0_value_count : 0u;
+    const double omega_min = (ext != nullptr) ? ext->omega_min_rad_s : 0.0;
+    const double omega_max = (ext != nullptr) ? ext->omega_max_rad_s : 0.0;
+    std::array<fullmag::fem::magnon_polaron::Complex, 3> h_rf{{
+        {ext != nullptr ? ext->h_rf_re_a_m[0] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[0] : 0.0},
+        {ext != nullptr ? ext->h_rf_re_a_m[1] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[1] : 0.0},
+        {ext != nullptr ? ext->h_rf_re_a_m[2] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[2] : 0.0},
+    }};
+    if (!fullmag::fem::magnon_polaron::execute_coupled_magnon_polaron_api(
+            desc->backend_handle->context,
+            *desc,
+            u0_count,
+            h_rf,
+            omega_min,
+            omega_max,
+            include_damping,
+            use_gpu,
+            use_sylvester,
+            periodic_mask,
+            *out,
+            ext != nullptr ? ext->out_absorbed_power_w : nullptr,
+            ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
+            ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
+            ext != nullptr ? ext->out_mode_count_found : nullptr,
+            out_strain, out_stress, tensor_capacity,
+            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s,
+            susceptibility, v21, v22, nullptr, nullptr, 0u)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    desc->backend_handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+#else
+    (void)out_max_cudss_pivots;
+    (void)out_branch_ids;
+    (void)branch_id_capacity;
+    (void)out_tracking_omega_ref_rad_s;
+    (void)out_strain;
+    (void)out_stress;
+    (void)tensor_capacity;
+    fullmag_fem_set_handle_error(
+        desc->backend_handle,
+        "fullmag_fem_solve_coupled_magnon_polaron_v22_v1 requires MFEM + SLEPc build");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+/* ── Track B1 (Gate G12) Append-Only FEM Piezoelectricity & SAW-IDT C ABI Entrypoints ── */
+
+int fullmag_fem_backend_configure_mechanics_piezo_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            handle, desc, "fullmag_fem_backend_configure_mechanics_piezo_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (piezo == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 received null piezo extension");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ext != nullptr) {
+        const size_t min_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
+            ext->struct_size < min_ext_size ||
+            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_piezo_v1 received unsupported ext abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if ((ext->sponge_abl_count > 0 && ext->sponge_abls == nullptr) ||
+            (ext->drive_envelope_count > 0 && ext->drive_envelopes == nullptr) ||
+            (ext->load_count > 0 && ext->loads == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_piezo_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    if (piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+        piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) ||
+        (piezo->electric_bc_count > 0u && piezo->electric_bcs == nullptr) ||
+        (piezo->env_table_len > 0u &&
+         (piezo->env_times_s == nullptr || piezo->env_values == nullptr))) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_configure_mechanics_piezo_v1 null pointer with nonzero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    bool ok = false;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (handle->context.gpu_state.device.lifecycle.allocated) {
+        ok = fullmag::fem::configure_gpu_mechanics_from_abi(
+            handle->context, *desc, ext, error, nullptr, nullptr, piezo);
+    } else
+#endif
+    {
+        ok = fullmag::fem::configure_cpu_mechanics_from_abi(
+            handle->context, *desc, ext, error, nullptr, nullptr, piezo);
+    }
+    if (!ok) {
+        fullmag_fem_set_handle_error(handle, error);
+        if (error.find("pending_task11") != std::string::npos ||
+            error.find("pending_task12") != std::string::npos ||
+            error.find("MFEM stack") != std::string::npos) {
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_get_mechanics_piezo_telemetry_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_piezo_telemetry_v1 *out_telemetry
+) {
+    if (handle == nullptr || out_telemetry == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1 received null arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((out_telemetry->abi_version != 0u &&
+         out_telemetry->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION) ||
+        (out_telemetry->struct_size != 0u &&
+         out_telemetry->struct_size != sizeof(fullmag_fem_mechanics_piezo_telemetry_v1))) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_mechanics_piezo_telemetry_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_telemetry = {};
+    out_telemetry->abi_version = FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION;
+    out_telemetry->struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_piezo_telemetry_v1));
+    std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::query_gpu_mechanics_piezo_telemetry(
+                handle->context, *out_telemetry, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    if (!fullmag::fem::query_cpu_mechanics_piezo_telemetry(
+            handle->context, *out_telemetry, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_piezo_ext_v1 *piezo,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_phi_e_re_im,
+    uint64_t phi_e_capacity,
+    double *out_strain,
+    double *out_stress,
+    uint64_t tensor_capacity
+) {
+    if (desc == nullptr || piezo == nullptr || out == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 received null arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1) ||
+        piezo->abi_version != FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION ||
+        piezo->struct_size != sizeof(fullmag_fem_mechanics_piezo_ext_v1)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->backend_handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 missing backend handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            desc->backend_handle,
+            desc->mechanics,
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((desc->k_point_count > 0 && desc->k_vectors_rad_per_m == nullptr) ||
+        (desc->freq_count > 0 && desc->frequencies_hz == nullptr)) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 received null spectral array pointer with non-zero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out->out_omega_re_rad_s == nullptr ||
+        out->out_omega_im_rad_s == nullptr ||
+        out->out_hybridization_chi_ph == nullptr ||
+        out->out_max_block_residual == nullptr) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 received null required output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const uint64_t branch_slots =
+        uint64_t{std::max(1u, desc->k_point_count)} * std::max(1u, desc->requested_mode_count);
+    if ((out_branch_ids && (desc->freq_count || branch_id_capacity < branch_slots ||
+            branch_slots > std::numeric_limits<size_t>::max() / sizeof(uint32_t))) ||
+        (!out_branch_ids && (branch_id_capacity || out_tracking_omega_ref_rad_s))) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "invalid coupled magnon-polaron branch output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((piezo->region_piezo_count > 0u && piezo->region_piezo == nullptr) ||
+        (piezo->electric_bc_count > 0u && piezo->electric_bcs == nullptr) ||
+        (piezo->env_table_len > 0u &&
+         (piezo->env_times_s == nullptr || piezo->env_values == nullptr))) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 null pointer with nonzero count");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    double *susceptibility = nullptr;
+    if (ext != nullptr) {
+        if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
+            (ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) &&
+             ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1))) {
+            fullmag_fem_set_handle_error(
+                desc->backend_handle,
+                "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 received unsupported ext abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size == sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1)) {
+            const auto *fields =
+                reinterpret_cast<const fullmag_fem_magnon_polaron_ext_susceptibility_v1 *>(ext);
+            susceptibility = fields->out_susceptibility;
+            if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
+                (susceptibility &&
+                 (!desc->freq_count ||
+                  fields->susceptibility_double_count < 22ull * desc->freq_count))) {
+                fullmag_fem_set_handle_error(
+                    desc->backend_handle,
+                    "invalid coupled susceptibility output buffer");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
+    }
+#if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
+    const bool use_gpu = (ext != nullptr)
+        ? (ext->use_gpu != 0u)
+        : fullmag::fem::mfem_device_requests_gpu(desc->backend_handle->context);
+    const bool include_damping = (ext != nullptr)
+        ? (ext->include_damping != 0u)
+        : (desc->freq_count > 0u);
+    const bool use_sylvester = (ext != nullptr) ? (ext->use_sylvester_inertia != 0u) : false;
+    const uint32_t periodic_mask = (ext != nullptr) ? ext->periodic_axis_mask : 0u;
+    const uint64_t u0_count = (ext != nullptr) ? ext->u0_value_count : 0u;
+    const double omega_min = (ext != nullptr) ? ext->omega_min_rad_s : 0.0;
+    const double omega_max = (ext != nullptr) ? ext->omega_max_rad_s : 0.0;
+    std::array<fullmag::fem::magnon_polaron::Complex, 3> h_rf{{
+        {ext != nullptr ? ext->h_rf_re_a_m[0] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[0] : 0.0},
+        {ext != nullptr ? ext->h_rf_re_a_m[1] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[1] : 0.0},
+        {ext != nullptr ? ext->h_rf_re_a_m[2] : 0.0, ext != nullptr ? ext->h_rf_im_a_m[2] : 0.0},
+    }};
+    std::string error;
+    if (!fullmag::fem::magnon_polaron::execute_coupled_magnon_polaron_api(
+            desc->backend_handle->context,
+            *desc,
+            u0_count,
+            h_rf,
+            omega_min,
+            omega_max,
+            include_damping,
+            use_gpu,
+            use_sylvester,
+            periodic_mask,
+            *out,
+            ext != nullptr ? ext->out_absorbed_power_w : nullptr,
+            ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
+            ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
+            ext != nullptr ? ext->out_mode_count_found : nullptr,
+            out_strain, out_stress, tensor_capacity,
+            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s,
+            susceptibility, nullptr, nullptr, piezo, out_phi_e_re_im, phi_e_capacity)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    desc->backend_handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+#else
+    (void)out_max_cudss_pivots;
+    (void)out_branch_ids;
+    (void)branch_id_capacity;
+    (void)out_tracking_omega_ref_rad_s;
+    (void)out_phi_e_re_im;
+    (void)phi_e_capacity;
+    (void)out_strain;
+    (void)out_stress;
+    (void)tensor_capacity;
+    fullmag_fem_set_handle_error(
+        desc->backend_handle,
+        "fullmag_fem_solve_coupled_magnon_polaron_piezo_v1 requires MFEM + SLEPc build");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
 }
 
 } // extern "C"
