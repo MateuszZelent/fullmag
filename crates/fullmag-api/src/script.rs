@@ -818,11 +818,17 @@ fn verify_non_overridden_solver_preserved(
             .any(|key| solver_value_is_active_scalar(map.get(*key)))
     });
 
+    fn normalize_integrator(value: &str) -> &str {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            "auto"
+        } else {
+            trimmed
+        }
+    }
     if !solver_key_present("integrator")
-        && !before
-            .integrator
-            .trim()
-            .eq_ignore_ascii_case(after.integrator.trim())
+        && !normalize_integrator(&before.integrator)
+            .eq_ignore_ascii_case(normalize_integrator(&after.integrator))
     {
         return Err(ApiError::conflict_with_code(
             "sync_override_reverted_scene_field",
@@ -1123,13 +1129,48 @@ fn verify_non_overridden_scene_fields_preserved(
         }
     }
 
+    fn stage_f64_text(value: &fullmag_authoring::SceneStageF64) -> Option<String> {
+        match value {
+            fullmag_authoring::SceneStageF64::Number(v) => Some(v.to_string()),
+            fullmag_authoring::SceneStageF64::LegacyText(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+        }
+    }
+
+    let mut effective_before_solver = existing.study.solver.clone();
+    if effective_before_solver.integrator.trim().is_empty() {
+        if let Some(stage_integrator) = existing
+            .study
+            .stages
+            .iter()
+            .map(|stage| stage.integrator.trim())
+            .find(|value| !value.is_empty())
+        {
+            effective_before_solver.integrator = stage_integrator.to_string();
+        }
+    }
+    if effective_before_solver.fixed_timestep.trim().is_empty()
+        && effective_before_solver.adaptive_timestep.is_none()
+    {
+        if let Some(stage_fixed_dt) = existing
+            .study
+            .stages
+            .iter()
+            .find_map(|stage| stage_f64_text(&stage.fixed_timestep))
+        {
+            effective_before_solver.fixed_timestep = stage_fixed_dt;
+        }
+    }
+
     let has_relax_stage = existing
         .study
         .stages
         .iter()
         .any(|stage| stage.kind.eq_ignore_ascii_case("relax"));
     verify_non_overridden_solver_preserved(
-        &existing.study.solver,
+        &effective_before_solver,
         &lowered.study.solver,
         has_relax_stage,
         explicit_overrides,
