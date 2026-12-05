@@ -77,11 +77,30 @@ pub fn has_mtj_m1_2_fdm_transport(problem: &ProblemIR) -> bool {
         || problem.external_circuits.iter().any(|circ| circ.enabled)
 }
 
+/// True when `formulation` is supported on FEM (Formulation 2A or 2B).
+pub(crate) fn is_fem_supported_barrier_formulation(
+    formulation: TunnelBarrierFormulationIR,
+) -> bool {
+    matches!(
+        formulation,
+        TunnelBarrierFormulationIR::BrokenH1Robin
+            | TunnelBarrierFormulationIR::VolumetricEffectiveSigma
+    )
+}
+
 /// True when the problem enables a FEM broken-$H^1$ Robin tunnel barrier.
 pub fn has_fem_mtj_broken_h1_transport(problem: &ProblemIR) -> bool {
     problem.tunnel_barriers.iter().any(|tb| {
         tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
     })
+}
+
+/// True when the problem enables a supported FEM tunnel barrier transport formulation (2A or 2B).
+pub fn has_fem_mtj_tunnel_transport(problem: &ProblemIR) -> bool {
+    problem
+        .tunnel_barriers
+        .iter()
+        .any(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
 }
 
 /// True when the problem declares any MTJ extension, tunnel barrier, circuit, or sweep.
@@ -707,12 +726,10 @@ pub fn validate_mtj_problem_legality(
     let is_fem_m2_1_fp64 = resolved_backend == BackendTarget::Fem
         && problem.backend_policy.execution_precision == ExecutionPrecision::Double
         && cert_v3.is_some();
-    let enabled_fem_broken_h1_count = problem
+    let enabled_fem_tunnel_barrier_count = problem
         .tunnel_barriers
         .iter()
-        .filter(|tb| {
-            tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-        })
+        .filter(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
         .count();
 
     let enabled_barrier_ids: BTreeMap<&str, &TunnelBarrierInterfaceIR> = problem
@@ -761,28 +778,53 @@ pub fn validate_mtj_problem_legality(
         }
         if tb.enabled {
             if resolved_backend == BackendTarget::Fem
-                && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
+                && is_fem_supported_barrier_formulation(tb.barrier_formulation)
             {
-                let has_coupled_pair = cert_v3.is_some_and(|c| {
-                    c.interface_markers.iter().any(|m| {
-                        matches!(
-                            m.pairing_kind.as_str(),
-                            "split_coincident_pair" | "matched_facet_pair"
-                        )
-                    })
-                });
-                if enabled_fem_broken_h1_count > 1
+                let has_valid_pair = match tb.barrier_formulation {
+                    TunnelBarrierFormulationIR::BrokenH1Robin => cert_v3.is_some_and(|c| {
+                        c.interface_markers.iter().any(|m| {
+                            matches!(
+                                m.pairing_kind.as_str(),
+                                "split_coincident_pair" | "matched_facet_pair"
+                            )
+                        })
+                    }),
+                    TunnelBarrierFormulationIR::VolumetricEffectiveSigma => {
+                        cert_v3.is_some_and(|c| {
+                            c.interface_markers
+                                .iter()
+                                .any(|m| m.pairing_kind == "matched_facet_pair")
+                                && tb.barrier_thickness_m.is_some_and(|t_tb| {
+                                    t_tb.is_finite()
+                                        && t_tb > 0.0
+                                        && c.spacer_regions.iter().any(|sp| {
+                                            sp.spacer_kind == "tunnel_barrier"
+                                                && (sp.thickness_m - t_tb).abs()
+                                                    <= 1.0e-6 * t_tb.max(1.0e-12)
+                                        })
+                                })
+                        })
+                    }
+                };
+                if enabled_fem_tunnel_barrier_count > 1
                     || !is_fem_m2_1_fp64
                     || !is_fem_m22_coupled_study(&problem.study)
-                    || !has_coupled_pair
+                    || !has_valid_pair
                 {
-                    errors.push(format!(
-                        "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
-                        tb.id
-                    ));
+                    let msg = match tb.barrier_formulation {
+                        TunnelBarrierFormulationIR::BrokenH1Robin => format!(
+                            "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel_barriers[{idx}] ('{}') broken_h1_robin coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single split_coincident_pair or matched_facet_pair barrier and v3 certificate",
+                            tb.id
+                        ),
+                        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: tunnel_barriers[{idx}] ('{}') volumetric_effective_sigma coupled FEM execution requires FP64 TimeEvolution/Hysteresis/Sweep with a single matched_facet_pair tunnel_barrier spacer matching barrier_thickness_m in the v3 certificate",
+                            tb.id
+                        ),
+                    };
+                    errors.push(msg);
                     if forced_gpu {
                         errors.push(format!(
-                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM broken_h1_robin without an eligible FP64 coupled FEM plan",
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for FEM tunnel barrier without an eligible FP64 coupled FEM plan",
                         ));
                     }
                 } else {
@@ -1079,13 +1121,11 @@ pub fn validate_mtj_problem_legality(
             }
             if resolved_backend == BackendTarget::Fem {
                 let is_fem_fp64_coupled = is_fem_m2_1_fp64
-                    && enabled_fem_broken_h1_count == 1
+                    && enabled_fem_tunnel_barrier_count == 1
                     && is_fem_m22_coupled_study(&problem.study);
-                let has_broken_h1_target = enabled_barrier_ids
+                let has_supported_target = enabled_barrier_ids
                     .get(circ.tunnel_barrier_id.as_str())
-                    .is_some_and(|tb| {
-                        tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-                    });
+                    .is_some_and(|tb| is_fem_supported_barrier_formulation(tb.barrier_formulation));
                 if problem
                     .problem_meta
                     .runtime_metadata
@@ -1096,9 +1136,9 @@ pub fn validate_mtj_problem_legality(
                         circ.id
                     ));
                 }
-                if !is_fem_fp64_coupled || !has_broken_h1_target {
+                if !is_fem_fp64_coupled || !has_supported_target {
                     errors.push(format!(
-                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin barrier",
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: external_circuits[{idx}] ('{}') on FEM requires FP64 TimeEvolution/Hysteresis/Sweep with a single broken_h1_robin or volumetric_effective_sigma barrier",
                         circ.id
                     ));
                     if forced_gpu {
@@ -1482,13 +1522,12 @@ pub fn validate_mtj_problem_legality(
                     && is_fem_m22_coupled_study(&problem.study)
                     && !has_prescribed_voltage
                     && has_coupled_pair
-                    && bound_tb.is_some_and(|tb| {
-                        tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin
-                    })
+                    && bound_tb
+                        .is_some_and(|tb| is_fem_supported_barrier_formulation(tb.barrier_formulation))
                     && target_matches_barrier;
                 if !m21_static_vcma_ok && !m22c_dynamic_vcma_ok {
                     errors.push(format!(
-                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or FEM FP64 dynamic VCMA bound to a broken_h1_robin tunnel_barrier_id on the split/matched interface",
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM requires either M2.1 static prescribed voltage (no tunnel_barrier_id + runtime_metadata.mtj_prescribed_barrier_voltage_v) or FEM FP64 dynamic VCMA bound to a broken_h1_robin or volumetric_effective_sigma tunnel_barrier_id on the split/matched interface",
                         ipma.id
                     ));
                 }
@@ -3347,7 +3386,7 @@ pub fn resolve_fem_mtj_tunnel_transport(
     let active: Vec<&TunnelBarrierInterfaceIR> = problem
         .tunnel_barriers
         .iter()
-        .filter(|tb| tb.enabled && tb.barrier_formulation == TunnelBarrierFormulationIR::BrokenH1Robin)
+        .filter(|tb| tb.enabled && is_fem_supported_barrier_formulation(tb.barrier_formulation))
         .collect();
     if active.is_empty() {
         return Ok(None);
@@ -3355,7 +3394,7 @@ pub fn resolve_fem_mtj_tunnel_transport(
     if active.len() > 1 {
         return Err(PlanError {
             reasons: vec![format!(
-                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: Milestone 2.2a FEM broken_h1_robin oracle supports a single active tunnel barrier, found {}",
+                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: FEM tunnel transport supports a single active tunnel barrier, found {}",
                 active.len()
             )],
         });
@@ -3410,14 +3449,28 @@ pub fn resolve_fem_mtj_tunnel_transport(
         resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
             .map_err(|err| PlanError { reasons: vec![err] })?;
 
-    if !matches!(
-        marker.pairing_kind.as_str(),
-        "split_coincident_pair" | "matched_facet_pair"
-    ) {
+    let valid_pairing_kind = match tb.barrier_formulation {
+        TunnelBarrierFormulationIR::BrokenH1Robin => matches!(
+            marker.pairing_kind.as_str(),
+            "split_coincident_pair" | "matched_facet_pair"
+        ),
+        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => {
+            marker.pairing_kind == "matched_facet_pair"
+        }
+    };
+    if !valid_pairing_kind {
         return Err(PlanError {
             reasons: vec![format!(
-                "{ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' (requires split_coincident_pair or matched_facet_pair for broken-H1 Robin FEM)",
-                tb.id, marker.marker_name, marker.pairing_kind
+                "{}: tunnel barrier '{}' marker '{}' has pairing_kind '{}' which is invalid for {:?}",
+                if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+                    ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED
+                } else {
+                    ERR_MTJ_BROKEN_H1_UNIMPLEMENTED
+                },
+                tb.id,
+                marker.marker_name,
+                marker.pairing_kind,
+                tb.barrier_formulation
             )],
         });
     }
@@ -3607,6 +3660,184 @@ pub fn resolve_fem_mtj_tunnel_transport(
         }
     }
 
+    let (
+        barrier_spacer_id,
+        barrier_thickness_m,
+        barrier_element_indices,
+        barrier_element_facet_indices,
+    ) = if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+        let Some(tb_thickness) = tb.barrier_thickness_m.filter(|t| t.is_finite() && *t > 0.0) else {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_VOLUMETRIC_SIGMA_MISSING_THICKNESS}: tunnel barrier '{}' requires positive finite barrier_thickness_m for volumetric_effective_sigma",
+                    tb.id
+                )],
+            });
+        };
+        let matching_spacers: Vec<&fullmag_ir::SpacerRegionV3IR> = cert
+            .spacer_regions
+            .iter()
+            .filter(|sp| {
+                sp.spacer_kind == "tunnel_barrier"
+                    && sp.interface_marker_name == marker.marker_name
+                    && ((sp.lower_object_id == minus_obj && sp.upper_object_id == plus_obj)
+                        || (sp.lower_object_id == plus_obj && sp.upper_object_id == minus_obj))
+            })
+            .collect();
+        if matching_spacers.len() != 1 {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' requires exactly one tunnel_barrier SpacerRegionV3IR on '{}' (found {})",
+                    tb.id,
+                    marker.marker_name,
+                    matching_spacers.len()
+                )],
+            });
+        }
+        let spacer = matching_spacers[0];
+        if (spacer.thickness_m - tb_thickness).abs() > 1.0e-6 * tb_thickness.max(1.0e-12) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' barrier_thickness_m={tb_thickness:.6e} disagrees with spacer '{}' thickness_m={:.6e}",
+                    tb.id, spacer.spacer_id, spacer.thickness_m
+                )],
+            });
+        }
+
+        let mut facet_by_tri: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+        let mut facet_centroids_xy: Vec<([f64; 2], f64)> = Vec::with_capacity(minus_facet_nodes.len());
+        for (f_idx, (&tri_m, &tri_p)) in minus_facet_nodes
+            .iter()
+            .zip(plus_facet_nodes.iter())
+            .enumerate()
+        {
+            let f_u32 = f_idx as u32;
+            let mut sm = tri_m;
+            sm.sort_unstable();
+            facet_by_tri.insert(sm, f_u32);
+            let mut sp = tri_p;
+            sp.sort_unstable();
+            facet_by_tri.insert(sp, f_u32);
+
+            let mut cx = 0.0_f64;
+            let mut cy = 0.0_f64;
+            for &nid in &tri_m {
+                let pt = mesh.nodes[nid as usize];
+                cx += pt[0];
+                cy += pt[1];
+            }
+            let scale = facet_areas_m2[f_idx].max(1.0e-30).sqrt();
+            facet_centroids_xy.push(([cx / 3.0, cy / 3.0], scale));
+        }
+
+        let z_tol = 1.0e-6 * tb_thickness.max(1.0e-12);
+        let z_lo = spacer.z_bounds_m[0].min(spacer.z_bounds_m[1]) - z_tol;
+        let z_hi = spacer.z_bounds_m[0].max(spacer.z_bounds_m[1]) + z_tol;
+        let mut elem_indices = Vec::new();
+        let mut elem_facets = Vec::new();
+        let mut covered_facets = BTreeSet::new();
+
+        for (ord, &marker_val) in mesh.element_markers.iter().enumerate() {
+            if marker_val != 0 {
+                continue;
+            }
+            if mesh.cells.types.get(ord).copied() != Some(fullmag_ir::FemCellTypeIR::Prism6) {
+                continue;
+            }
+            let Some(cell_nodes) = mesh.cells.item_nodes(ord) else {
+                continue;
+            };
+            if cell_nodes.len() != 6 {
+                continue;
+            }
+            let in_z_band = cell_nodes.iter().all(|&nid| {
+                let z = mesh.nodes[nid as usize][2];
+                z >= z_lo && z <= z_hi
+            });
+            if !in_z_band {
+                continue;
+            }
+            if element_conductivity_spm[ord] != 0.0 {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: barrier prism element {ord} unexpectedly carries nonzero bulk electrode conductivity"
+                    )],
+                });
+            }
+
+            let mut sorted_by_z: Vec<(f64, u32)> = cell_nodes
+                .iter()
+                .map(|&nid| (mesh.nodes[nid as usize][2], nid))
+                .collect();
+            sorted_by_z.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut bot_tri = [sorted_by_z[0].1, sorted_by_z[1].1, sorted_by_z[2].1];
+            let mut top_tri = [sorted_by_z[3].1, sorted_by_z[4].1, sorted_by_z[5].1];
+            bot_tri.sort_unstable();
+            top_tri.sort_unstable();
+
+            let matched_facet = facet_by_tri
+                .get(&bot_tri)
+                .copied()
+                .or_else(|| facet_by_tri.get(&top_tri).copied())
+                .or_else(|| {
+                    let mut cx = 0.0_f64;
+                    let mut cy = 0.0_f64;
+                    for &nid in cell_nodes {
+                        let pt = mesh.nodes[nid as usize];
+                        cx += pt[0];
+                        cy += pt[1];
+                    }
+                    let cxy = [cx / 6.0, cy / 6.0];
+                    facet_centroids_xy
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(f_idx, &(f_xy, scale))| {
+                            let dx = cxy[0] - f_xy[0];
+                            let dy = cxy[1] - f_xy[1];
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            (dist <= 1.0e-5 * scale).then_some((f_idx as u32, dist))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(f_u32, _)| f_u32)
+                });
+            let Some(facet_idx) = matched_facet else {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: barrier prism element {ord} in spacer '{}' could not be mapped to a matched facet pair",
+                        spacer.spacer_id
+                    )],
+                });
+            };
+            covered_facets.insert(facet_idx);
+            elem_indices.push(ord as u32);
+            elem_facets.push(facet_idx);
+        }
+
+        if elem_indices.is_empty()
+            || elem_indices.len() != spacer.prism_element_count as usize
+            || covered_facets.len() != minus_facet_nodes.len()
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: volumetric_effective_sigma barrier '{}' mapped {} Prism6 elements across {}/{} facets (spacer expects {})",
+                    tb.id,
+                    elem_indices.len(),
+                    covered_facets.len(),
+                    minus_facet_nodes.len(),
+                    spacer.prism_element_count
+                )],
+            });
+        }
+        (
+            Some(spacer.spacer_id.clone()),
+            Some(tb_thickness),
+            elem_indices,
+            elem_facets,
+        )
+    } else {
+        (None, None, Vec::new(), Vec::new())
+    };
+
     let resolved_barrier = ResolvedFemTunnelBarrierIR {
         id: tb.id.clone(),
         marker_name: marker.marker_name.clone(),
@@ -3635,6 +3866,10 @@ pub fn resolve_fem_mtj_tunnel_transport(
         refresh_mode: tb.refresh_mode,
         refresh_epsilon_m: tb.refresh_epsilon_m,
         barrier_formulation: tb.barrier_formulation,
+        barrier_spacer_id,
+        barrier_thickness_m,
+        barrier_element_indices,
+        barrier_element_facet_indices,
         reaction_on_reference: tb.reaction_on_reference,
         interface_topology_digest: marker.interface_topology_digest.clone(),
     };
@@ -3724,17 +3959,32 @@ pub fn resolve_fem_mtj_tunnel_transport(
     };
 
     let requests_gpu = util::runtime_requests_cuda(problem);
-    let operator_version = "fem_charge_tunnel_broken_h1_robin.v1".to_string();
-    let engine = if requests_gpu {
-        "fem_charge_tunnel_robin_cudss_cuda_v1".to_string()
-    } else {
-        "fem_charge_tunnel_robin_hypre_cpu_v1".to_string()
+    let (operator_version, engine) = match tb.barrier_formulation {
+        TunnelBarrierFormulationIR::BrokenH1Robin => (
+            "fem_charge_tunnel_broken_h1_robin.v1".to_string(),
+            if requests_gpu {
+                "fem_charge_tunnel_robin_cudss_cuda_v1".to_string()
+            } else {
+                "fem_charge_tunnel_robin_hypre_cpu_v1".to_string()
+            },
+        ),
+        TunnelBarrierFormulationIR::VolumetricEffectiveSigma => (
+            "fem_charge_tunnel_volumetric_sigma.v1".to_string(),
+            if requests_gpu {
+                "fem_charge_tunnel_volumetric_cudss_cuda_v1".to_string()
+            } else {
+                "fem_charge_tunnel_volumetric_cpu_v1".to_string()
+            },
+        ),
     };
     let mut provenance_identifiers = vec![
         format!("operator:{operator_version}"),
         format!("engine:{engine}"),
         "formula:tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
     ];
+    if tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma {
+        provenance_identifiers.push("formula:mtj_tier2_fiorentini_volumetric_sigma.v1".to_string());
+    }
     if enable_interface_stt {
         provenance_identifiers.push("realization:slonczewski_interface_flux.v1".to_string());
     }
@@ -6555,6 +6805,161 @@ mod tests {
         assert_eq!(
             tr_hyst_gpu.external_circuit.as_ref().map(|c| c.id.as_str()),
             Some("__implicit_4t_probe__")
+        );
+    }
+
+    #[test]
+    fn fem_m3_1b_volumetric_effective_sigma_plans_on_matched_spacer_and_rejects_invalid() {
+        let t_b = 1.0e-9;
+        let mut base = fem_m21_v3_spacer_problem();
+        base.problem_meta
+            .runtime_metadata
+            .remove("mtj_prescribed_barrier_voltage_v");
+        base.interfacial_anisotropies.clear();
+        base.couplings.clear();
+        base.exchange_bias_interfaces.clear();
+        if let Some(ref mut assets) = base.geometry_assets {
+            if let Some(ref mut dom) = assets.fem_domain_mesh_asset {
+                if let Some(ref mut report) = dom.build_report {
+                    if let Some(ref mut cert) = report.mixed_layer_topology_certificate_v3 {
+                        cert.spacer_regions[0].spacer_kind = "tunnel_barrier".to_string();
+                        cert.certificate_digest =
+                            fullmag_ir::mixed_v3_certificate_digest(cert).unwrap();
+                    }
+                }
+            }
+        }
+        base.study = StudyIR::TimeEvolution {
+            dynamics: DynamicsIR::Llg {
+                gyromagnetic_ratio: 2.211e5,
+                integrator: "rk4".to_string(),
+                fixed_timestep: Some(5.0e-15),
+                adaptive_timestep: None,
+                field_refresh: None,
+                mechanics: None,
+            },
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: vec![OutputIR::Scalar {
+                    name: "E_total".to_string(),
+                    every_seconds: 5.0e-15,
+                }],
+            },
+            mechanics: None,
+        };
+        base.current_modules = vec![CurrentModuleIR::CurrentTransport {
+            name: "mtj_charge".to_string(),
+            model: CurrentTransportModelIR::PrescribedDensity,
+            current_density: Some([0.0, 0.0, 0.0]),
+            solve_region: None,
+            conductivity_s_per_m: Some(1.0e7),
+            coupling: TransportCouplingIR::default(),
+            time_envelope: None,
+            definition: None,
+        }];
+        base.tunnel_barriers = vec![TunnelBarrierInterfaceIR {
+            id: "mgo".to_string(),
+            schema_version: "mtj_tunnel_barrier.v1".to_string(),
+            formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
+            surface_selector: SurfaceSelectorIR::InterfaceMarker {
+                marker_name: "Gamma_Ru".to_string(),
+                minus_object_id: "pl".to_string(),
+                plus_object_id: "rl".to_string(),
+                normal: [0.0, 0.0, 1.0],
+            },
+            ra_p: Some(8.0e-12),
+            tmr_0: Some(1.5),
+            g_p: None,
+            g_ap: None,
+            v_half: Some(0.55),
+            bdr_c1_p: 0.0,
+            bdr_c2_p: 0.0,
+            bdr_c1_ap: 0.0,
+            bdr_c2_ap: 0.0,
+            torkance_dl_a1: 1.2e-4,
+            torkance_dl_a2: 0.0,
+            torkance_fl_b0: 0.0,
+            torkance_fl_b1: 2.5e-5,
+            torkance_fl_b2: 0.0,
+            v_breakdown: 1.2,
+            breakdown_policy: TunnelBreakdownPolicyIR::AbortStage,
+            refresh_mode: TunnelRefreshModeIR::PerRkStage,
+            refresh_epsilon_m: None,
+            barrier_formulation: TunnelBarrierFormulationIR::VolumetricEffectiveSigma,
+            barrier_thickness_m: Some(t_b),
+            reaction_on_reference: true,
+            enabled: true,
+        }];
+        base.problem_meta.runtime_metadata.insert(
+            "mtj_terminal_potentials_v".to_string(),
+            serde_json::json!({"minus_v": 0.0, "plus_v": 0.25}),
+        );
+
+        let planned_cpu = plan(&base).expect("FEM CPU VolumetricEffectiveSigma 2B should plan");
+        assert!(planned_cpu
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:operator:fem_charge_tunnel_volumetric_sigma.v1"));
+        assert!(planned_cpu
+            .provenance
+            .notes
+            .iter()
+            .any(|n| n == "mtj:formula:mtj_tier2_fiorentini_volumetric_sigma.v1"));
+        let fullmag_ir::BackendPlanIR::Fem(fem_cpu) = planned_cpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_cpu = fem_cpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(tr_cpu.operator_version, "fem_charge_tunnel_volumetric_sigma.v1");
+        assert_eq!(tr_cpu.engine, "fem_charge_tunnel_volumetric_cpu_v1");
+        let b_cpu = &tr_cpu.tunnel_barriers[0];
+        assert_eq!(b_cpu.barrier_spacer_id.as_deref(), Some("ru_spacer"));
+        assert_eq!(b_cpu.barrier_thickness_m, Some(t_b));
+        assert_eq!(b_cpu.barrier_element_indices, vec![2]);
+        assert_eq!(b_cpu.barrier_element_facet_indices, vec![0]);
+        assert_eq!(tr_cpu.element_conductivity_spm[2], 0.0);
+        assert_eq!(fem_cpu.mesh.element_markers[2], 0);
+
+        let mut gpu = base.clone();
+        gpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        let planned_gpu = plan(&gpu).expect("FEM GPU VolumetricEffectiveSigma 2B should plan");
+        let fullmag_ir::BackendPlanIR::Fem(fem_gpu) = planned_gpu.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let tr_gpu = fem_gpu.mtj_interfaces.unwrap().tunnel_transport.unwrap();
+        assert_eq!(tr_gpu.engine, "fem_charge_tunnel_volumetric_cudss_cuda_v1");
+
+        // Multilayer FDM must still reject VolumetricEffectiveSigma.
+        let mut fdm = mtj_m12_three_layer_problem();
+        fdm.tunnel_barriers[0].barrier_formulation =
+            TunnelBarrierFormulationIR::VolumetricEffectiveSigma;
+        fdm.tunnel_barriers[0].barrier_thickness_m = Some(t_b);
+        let err_fdm = plan(&fdm).expect_err("FDM must still reject VolumetricEffectiveSigma");
+        assert!(
+            err_fdm
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
+            "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
+            err_fdm.reasons
+        );
+
+        // Wrong spacer thickness or missing matched spacer must fail closed on FEM 2B.
+        let mut bad_thickness = base.clone();
+        bad_thickness.tunnel_barriers[0].barrier_thickness_m = Some(2.0 * t_b);
+        let err_thick = plan(&bad_thickness)
+            .expect_err("FEM VolumetricEffectiveSigma must reject spacer thickness mismatch");
+        assert!(
+            err_thick
+                .reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED)),
+            "expected {ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}, got {:?}",
+            err_thick.reasons
         );
     }
 }

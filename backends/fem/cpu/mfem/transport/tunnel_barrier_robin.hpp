@@ -109,13 +109,15 @@ bool solve_tunnel_barrier_robin_cpu(
     const FemMeshRuntimeState &mesh_state,
     TunnelBarrierRobinSolution &out,
     std::string &error,
-    int *error_code_out = nullptr);
+    int *error_code_out = nullptr,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric = nullptr);
 
 bool configure_tunnel_transport(
     Context &ctx,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
     std::string &error,
-    int *error_code_out = nullptr);
+    int *error_code_out = nullptr,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric = nullptr);
 
 bool configure_tunnel_circuit(
     Context &ctx,

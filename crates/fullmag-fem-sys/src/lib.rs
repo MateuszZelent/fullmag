@@ -37,6 +37,8 @@ pub const FULLMAG_MTJ_FEAT_MULTI_OERSTED_SUPER: u64 = 1 << 7;
 pub const FULLMAG_MTJ_FEAT_VORONOI_GRANULAR: u64 = 1 << 8;
 pub const FULLMAG_MTJ_FEAT_CHECKPOINT_V1: u64 = 1 << 9;
 pub const FULLMAG_MTJ_KNOWN_FEATURES_V1: u64 = (1 << 10) - 1;
+pub const FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B: u64 = 1 << 10;
+pub const FULLMAG_MTJ_KNOWN_FEATURES_V2: u64 = (1 << 11) - 1;
 
 impl FullmagAbiPrefixV1 {
     pub const fn new(struct_size: usize, required_features: u64) -> Self {

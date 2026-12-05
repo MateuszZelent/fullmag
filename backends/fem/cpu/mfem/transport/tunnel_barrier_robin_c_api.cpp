@@ -45,8 +45,11 @@ int fail_with(
 
 extern "C" {
 
-int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
+int solve_tunnel_robin_cpu_impl(
+    const char *fn_name,
+    uint64_t known_features,
     const fullmag_fem_tunnel_robin_problem_v1 *problem,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric,
     fullmag_fem_tunnel_robin_result_v1 *result,
     char *error,
     size_t error_len)
@@ -59,21 +62,21 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
             error,
             error_len,
             FULLMAG_FEM_ERR_INVALID,
-            "fullmag_fem_mtj_tunnel_robin_solve_cpu_v1 received null problem pointer");
+            std::string(fn_name) + " received null problem pointer");
     }
     if (result == nullptr) {
         return fail_with(
             error,
             error_len,
             FULLMAG_FEM_ERR_INVALID,
-            "fullmag_fem_mtj_tunnel_robin_solve_cpu_v1 received null result pointer");
+            std::string(fn_name) + " received null result pointer");
     }
 
     std::string msg;
     if (!fullmag::fem::validate_mtj_abi_prefix_v1(
             problem->prefix,
             FULLMAG_FEM_TUNNEL_ROBIN_PROBLEM_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            known_features,
             "fullmag_fem_tunnel_robin_problem_v1",
             msg)) {
         return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
@@ -81,7 +84,7 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     if (!fullmag::fem::validate_mtj_abi_prefix_v1(
             result->prefix,
             FULLMAG_FEM_TUNNEL_ROBIN_RESULT_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            known_features,
             "fullmag_fem_tunnel_robin_result_v1",
             msg)) {
         return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
@@ -96,10 +99,33 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     if (!fullmag::fem::validate_mtj_abi_prefix_v1(
             problem->barrier->prefix,
             FULLMAG_MTJ_TUNNEL_BARRIER_DESC_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            known_features,
             "fullmag_mtj_tunnel_barrier_desc_v1",
             msg)) {
         return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
+    }
+    if (problem->barrier->barrier_formulation == FULLMAG_MTJ_BARRIER_VOLUMETRIC_SIGMA) {
+        if (volumetric == nullptr) {
+            return fail_with(
+                error,
+                error_len,
+                FULLMAG_FEM_ERR_INVALID,
+                "barrier_formulation=volumetric_effective_sigma requires non-null volumetric descriptor via v2 ABI");
+        }
+        if (!fullmag::fem::validate_mtj_abi_prefix_v1(
+                volumetric->prefix,
+                FULLMAG_FEM_MTJ_VOLUMETRIC_BARRIER_DESC_V1_MIN_SIZE_V1,
+                known_features,
+                "fullmag_fem_mtj_volumetric_barrier_desc_v1",
+                msg)) {
+            return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
+        }
+    } else if (volumetric != nullptr) {
+        return fail_with(
+            error,
+            error_len,
+            FULLMAG_FEM_ERR_INVALID,
+            "volumetric descriptor must be null when barrier_formulation is broken_h1_robin");
     }
     if (problem->mesh == nullptr) {
         return fail_with(
@@ -124,7 +150,7 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     fullmag::fem::transport::TunnelBarrierRobinSolution sol;
     int err_code = FULLMAG_FEM_OK;
     if (!fullmag::fem::transport::solve_tunnel_barrier_robin_cpu(
-            *problem, mesh_state, sol, msg, &err_code)) {
+            *problem, mesh_state, sol, msg, &err_code, volumetric)) {
         return fail_with(
             error,
             error_len,
@@ -167,6 +193,39 @@ int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
     return FULLMAG_FEM_OK;
 }
 
+int fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
+    const fullmag_fem_tunnel_robin_problem_v1 *problem,
+    fullmag_fem_tunnel_robin_result_v1 *result,
+    char *error,
+    size_t error_len)
+{
+    return solve_tunnel_robin_cpu_impl(
+        "fullmag_fem_mtj_tunnel_robin_solve_cpu_v1",
+        FULLMAG_MTJ_KNOWN_FEATURES_V1,
+        problem,
+        nullptr,
+        result,
+        error,
+        error_len);
+}
+
+int fullmag_fem_mtj_tunnel_robin_solve_cpu_v2(
+    const fullmag_fem_tunnel_robin_problem_v1 *problem,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric,
+    fullmag_fem_tunnel_robin_result_v1 *result,
+    char *error,
+    size_t error_len)
+{
+    return solve_tunnel_robin_cpu_impl(
+        "fullmag_fem_mtj_tunnel_robin_solve_cpu_v2",
+        FULLMAG_MTJ_KNOWN_FEATURES_V2,
+        problem,
+        volumetric,
+        result,
+        error,
+        error_len);
+}
+
 int fullmag_fem_mtj_configure_tunnel_transport_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config)
@@ -180,8 +239,94 @@ int fullmag_fem_mtj_configure_tunnel_transport_v1(
     handle->last_error.clear();
 
     std::string msg;
+    if (config != nullptr &&
+        !fullmag::fem::validate_mtj_abi_prefix_v1(
+            config->prefix,
+            FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            "fullmag_fem_mtj_tunnel_transport_config_v1",
+            msg)) {
+        fullmag_fem_set_handle_error(handle, msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     int err_code = FULLMAG_FEM_OK;
-    if (!fullmag::fem::configure_tunnel_transport(handle->context, config, msg, &err_code)) {
+    if (!fullmag::fem::configure_tunnel_transport(handle->context, config, msg, &err_code, nullptr)) {
+        const int code = (err_code == FULLMAG_FEM_OK) ? FULLMAG_FEM_ERR_INVALID : err_code;
+        fullmag_fem_set_handle_error(handle, msg);
+        return code;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_configure_tunnel_transport_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
+    const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric)
+{
+    fullmag_fem_clear_global_error();
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_mtj_configure_tunnel_transport_v2 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+
+    std::string msg;
+    if (config != nullptr) {
+        if (!fullmag::fem::validate_mtj_abi_prefix_v1(
+                config->prefix,
+                FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_CONFIG_V1_MIN_SIZE_V1,
+                FULLMAG_MTJ_KNOWN_FEATURES_V2,
+                "fullmag_fem_mtj_tunnel_transport_config_v1",
+                msg)) {
+            fullmag_fem_set_handle_error(handle, msg);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (config->barrier == nullptr) {
+            fullmag_fem_set_handle_error(
+                handle, "fullmag_fem_mtj_tunnel_transport_config_v1.barrier is null");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (!fullmag::fem::validate_mtj_abi_prefix_v1(
+                config->barrier->prefix,
+                FULLMAG_MTJ_TUNNEL_BARRIER_DESC_V1_MIN_SIZE_V1,
+                FULLMAG_MTJ_KNOWN_FEATURES_V2,
+                "fullmag_mtj_tunnel_barrier_desc_v1",
+                msg)) {
+            fullmag_fem_set_handle_error(handle, msg);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (config->barrier->barrier_formulation == FULLMAG_MTJ_BARRIER_VOLUMETRIC_SIGMA) {
+            if (volumetric == nullptr) {
+                fullmag_fem_set_handle_error(
+                    handle,
+                    "barrier_formulation=volumetric_effective_sigma requires non-null volumetric descriptor");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            if (!fullmag::fem::validate_mtj_abi_prefix_v1(
+                    volumetric->prefix,
+                    FULLMAG_FEM_MTJ_VOLUMETRIC_BARRIER_DESC_V1_MIN_SIZE_V1,
+                    FULLMAG_MTJ_KNOWN_FEATURES_V2,
+                    "fullmag_fem_mtj_volumetric_barrier_desc_v1",
+                    msg)) {
+                fullmag_fem_set_handle_error(handle, msg);
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        } else if (volumetric != nullptr) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "volumetric descriptor must be null when barrier_formulation is broken_h1_robin");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    } else if (volumetric != nullptr) {
+        fullmag_fem_set_handle_error(
+            handle, "volumetric descriptor must be null when disabling tunnel transport");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    int err_code = FULLMAG_FEM_OK;
+    if (!fullmag::fem::configure_tunnel_transport(
+            handle->context, config, msg, &err_code, volumetric)) {
         const int code = (err_code == FULLMAG_FEM_OK) ? FULLMAG_FEM_ERR_INVALID : err_code;
         fullmag_fem_set_handle_error(handle, msg);
         return code;
@@ -210,7 +355,7 @@ int fullmag_fem_mtj_query_tunnel_transport_state_v1(
     if (!fullmag::fem::validate_mtj_abi_prefix_v1(
             out_state->prefix,
             FULLMAG_FEM_MTJ_TUNNEL_TRANSPORT_STATE_V1_MIN_SIZE_V1,
-            FULLMAG_MTJ_KNOWN_FEATURES_V1,
+            FULLMAG_MTJ_KNOWN_FEATURES_V2,
             "fullmag_fem_mtj_tunnel_transport_state_v1",
             msg)) {
         fullmag_fem_set_handle_error(handle, msg);

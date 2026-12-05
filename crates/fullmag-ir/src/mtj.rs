@@ -720,6 +720,14 @@ pub struct ResolvedFemTunnelBarrierIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_epsilon_m: Option<f64>,
     pub barrier_formulation: TunnelBarrierFormulationIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_spacer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_thickness_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barrier_element_indices: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barrier_element_facet_indices: Vec<u32>,
     pub reaction_on_reference: bool,
     pub interface_topology_digest: String,
 }

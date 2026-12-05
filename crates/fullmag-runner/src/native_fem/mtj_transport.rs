@@ -319,6 +319,40 @@ fn build_barrier_desc(
     }
 }
 
+fn build_volumetric_barrier_desc(
+    tb: &ResolvedFemTunnelBarrierIR,
+    features: u64,
+) -> Result<ffi::mtj_transport::fullmag_fem_mtj_volumetric_barrier_desc_v1, RunError> {
+    let thickness_m = tb
+        .barrier_thickness_m
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .ok_or_else(|| RunError {
+            message: "VolumetricEffectiveSigma (2B) requires positive finite barrier_thickness_m"
+                .to_string(),
+        })?;
+    if tb.barrier_element_indices.is_empty()
+        || tb.barrier_element_indices.len() != tb.barrier_element_facet_indices.len()
+    {
+        return Err(RunError {
+            message: "VolumetricEffectiveSigma (2B) requires matching non-empty barrier element and facet indices"
+                .to_string(),
+        });
+    }
+    Ok(
+        ffi::mtj_transport::fullmag_fem_mtj_volumetric_barrier_desc_v1 {
+            prefix: zeroed_abi_prefix(
+                std::mem::size_of::<ffi::mtj_transport::fullmag_fem_mtj_volumetric_barrier_desc_v1>(
+                ),
+                features,
+            ),
+            barrier_thickness_m: thickness_m,
+            barrier_element_count: tb.barrier_element_indices.len() as u64,
+            barrier_element_indices: tb.barrier_element_indices.as_ptr(),
+            barrier_element_facet_indices: tb.barrier_element_facet_indices.as_ptr(),
+        },
+    )
+}
+
 pub(super) fn plan_has_tunnel_transport(plan: &FemPlanIR) -> bool {
     plan.mtj_interfaces
         .as_ref()
@@ -368,6 +402,10 @@ pub(super) fn configure_from_plan(
     if transport.bind_vcma_voltage_view {
         features |= ffi::FULLMAG_MTJ_FEAT_IPMA_VCMA;
     }
+    let is_volumetric_2b = tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma;
+    if is_volumetric_2b {
+        features |= ffi::FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B;
+    }
 
     let has_circuit_or_oersted = transport.external_circuit.is_some() || transport.oersted.enabled;
     let barrier_desc = build_barrier_desc(tb, features);
@@ -401,11 +439,16 @@ pub(super) fn configure_from_plan(
         reserved0: 0,
     };
 
-    let rc = unsafe { ffi::mtj_transport::fullmag_fem_mtj_configure_tunnel_transport_v1(handle, &cfg) };
+    let rc = if is_volumetric_2b {
+        let vol_desc = build_volumetric_barrier_desc(tb, features)?;
+        unsafe { ffi::mtj_transport::fullmag_fem_mtj_configure_tunnel_transport_v2(handle, &cfg, &vol_desc) }
+    } else {
+        unsafe { ffi::mtj_transport::fullmag_fem_mtj_configure_tunnel_transport_v1(handle, &cfg) }
+    };
     if rc != ffi::FULLMAG_FEM_OK {
         return Err(handle_last_error(
             handle,
-            format!("fullmag_fem_mtj_configure_tunnel_transport_v1 failed with code {rc}"),
+            format!("fullmag_fem_mtj_configure_tunnel_transport failed with code {rc}"),
         ));
     }
 
@@ -752,12 +795,19 @@ pub fn solve_fem_mtj_tunnel_transport_cpu(
     let minus_facets_flat: Vec<u32> = tb.minus_facet_nodes.iter().flatten().copied().collect();
     let plus_facets_flat: Vec<u32> = tb.plus_facet_nodes.iter().flatten().copied().collect();
 
-    let barrier_desc = build_barrier_desc(tb, ffi::FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN);
+    let is_volumetric_2b = tb.barrier_formulation == TunnelBarrierFormulationIR::VolumetricEffectiveSigma;
+    let oracle_features = ffi::FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN
+        | if is_volumetric_2b {
+            ffi::FULLMAG_MTJ_FEAT_VOLUMETRIC_BARRIER_2B
+        } else {
+            0
+        };
+    let barrier_desc = build_barrier_desc(tb, oracle_features);
 
     let problem_desc = ffi::mtj_transport::fullmag_fem_tunnel_robin_problem_v1 {
         prefix: ffi::FullmagAbiPrefixV1::new(
             std::mem::size_of::<ffi::mtj_transport::fullmag_fem_tunnel_robin_problem_v1>(),
-            ffi::FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN,
+            oracle_features,
         ),
         mesh: &mesh_desc,
         element_sigma_spm: transport.element_conductivity_spm.as_ptr(),
@@ -784,7 +834,7 @@ pub fn solve_fem_mtj_tunnel_transport_cpu(
     let mut result_desc = ffi::mtj_transport::fullmag_fem_tunnel_robin_result_v1 {
         prefix: ffi::FullmagAbiPrefixV1::new(
             std::mem::size_of::<ffi::mtj_transport::fullmag_fem_tunnel_robin_result_v1>(),
-            ffi::FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN,
+            oracle_features,
         ),
         potential_out: potential_v.as_mut_ptr(),
         current_a: 0.0,
@@ -802,13 +852,26 @@ pub fn solve_fem_mtj_tunnel_transport_cpu(
     };
 
     let mut err_buf = vec![0 as std::os::raw::c_char; 512];
-    let rc = unsafe {
-        ffi::mtj_transport::fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
-            &problem_desc,
-            &mut result_desc,
-            err_buf.as_mut_ptr(),
-            err_buf.len(),
-        )
+    let rc = if is_volumetric_2b {
+        let vol_desc = build_volumetric_barrier_desc(tb, oracle_features)?;
+        unsafe {
+            ffi::mtj_transport::fullmag_fem_mtj_tunnel_robin_solve_cpu_v2(
+                &problem_desc,
+                &vol_desc,
+                &mut result_desc,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        }
+    } else {
+        unsafe {
+            ffi::mtj_transport::fullmag_fem_mtj_tunnel_robin_solve_cpu_v1(
+                &problem_desc,
+                &mut result_desc,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        }
     };
     if rc != ffi::FULLMAG_FEM_OK {
         let detail = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
@@ -817,7 +880,7 @@ pub fn solve_fem_mtj_tunnel_transport_cpu(
             .to_string();
         return Err(RunError {
             message: if detail.is_empty() {
-                format!("fullmag_fem_mtj_tunnel_robin_solve_cpu_v1 failed with code {rc}")
+                format!("fullmag_fem_mtj_tunnel_robin_solve_cpu failed with code {rc}")
             } else {
                 detail
             },

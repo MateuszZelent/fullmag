@@ -4917,7 +4917,7 @@ pub(crate) fn plan_fem(
 
     let has_fem_mtj_tunnel_transport = resolved_backend == BackendTarget::Fem
         && problem.tunnel_barriers.iter().any(|tb| {
-            tb.enabled && tb.barrier_formulation == fullmag_ir::TunnelBarrierFormulationIR::BrokenH1Robin
+            tb.enabled && crate::mtj::is_fem_supported_barrier_formulation(tb.barrier_formulation)
         });
     let has_fem_mtj_circuit_rf = has_fem_mtj_tunnel_transport
         && (matches!(problem.study, fullmag_ir::StudyIR::RfFrequencySweep { .. })
@@ -5077,7 +5077,7 @@ pub(crate) fn plan_fem(
     };
     let current_transports =
         resolve_current_transports(problem, CurrentTransportExecutableLane::Fem)?;
-    let spin_torque = if crate::mtj::has_fem_mtj_broken_h1_transport(problem)
+    let spin_torque = if crate::mtj::has_fem_mtj_tunnel_transport(problem)
         && crate::spin_torque::has_only_mtj_interface_cpp_spin_torque_modules(problem)?
     {
         LegacySpinTorqueFields::default()
