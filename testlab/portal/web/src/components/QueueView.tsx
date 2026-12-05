@@ -1,4 +1,4 @@
-import { GitBranch, RefreshCw, Square } from "lucide-react";
+import { GitBranch, RefreshCw, RotateCcw, Square } from "lucide-react";
 import { useState } from "react";
 
 import type { LabRunRecord, ScenarioMode, Verdict } from "@testlab/contracts";
@@ -10,6 +10,8 @@ export interface QueueViewProps {
   readonly selectedRunId: string | null;
   readonly onSelectRun: (runId: string) => void;
   readonly onCancelRun: (runId: string) => void;
+  readonly onRerunRun?: (run: LabRunRecord) => void;
+  readonly rerunBusy?: boolean;
   readonly onRunUpdated: (run: LabRunRecord) => void;
   readonly onRefresh: () => void;
 }
@@ -61,6 +63,8 @@ export function QueueView(props: QueueViewProps) {
           key={selectedRun.lab_run_id}
           run={selectedRun}
           onCancelRun={props.onCancelRun}
+          onRerun={props.onRerunRun}
+          rerunBusy={props.rerunBusy}
           onRunUpdated={props.onRunUpdated}
         />
       ) : null}
@@ -198,6 +202,21 @@ export function QueueView(props: QueueViewProps) {
                         >
                           <Square size={11} aria-hidden="true" />
                           <span>Anuluj</span>
+                        </button>
+                      ) : props.onRerunRun ? (
+                        <button
+                          type="button"
+                          className="fm-button fm-button--secondary"
+                          style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
+                          disabled={props.rerunBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onRerunRun?.(run);
+                          }}
+                          title="Uruchom ponownie ten test"
+                        >
+                          <RotateCcw size={11} aria-hidden="true" />
+                          <span>Ponów</span>
                         </button>
                       ) : (
                         "—"

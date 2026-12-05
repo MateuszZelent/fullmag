@@ -11,6 +11,7 @@ import {
   GitBranch,
   Loader2,
   MonitorPlay,
+  RotateCcw,
   ShieldCheck,
   SkipForward,
   Square,
@@ -35,6 +36,8 @@ import { testlabApi } from "../api/client";
 export interface RunPipelineViewProps {
   readonly run: LabRunRecord;
   readonly onCancelRun: (runId: string) => void;
+  readonly onRerun?: (run: LabRunRecord) => void;
+  readonly rerunBusy?: boolean;
   readonly onRunUpdated: (run: LabRunRecord) => void;
 }
 
@@ -516,6 +519,20 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               >
                 <Square size={12} aria-hidden="true" />
                 <span>Anuluj</span>
+              </button>
+            ) : null}
+            {!isActive && props.onRerun ? (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ paddingInline: 10, fontSize: 12 }}
+                disabled={props.rerunBusy}
+                onClick={() => props.onRerun?.(liveRun)}
+                data-testid="pipeline-rerun-button"
+                title="Uruchom ponownie tę wersję scenariusza na tym samym środowisku i checkoucie"
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{props.rerunBusy ? "Kolejkowanie..." : "Uruchom ponownie"}</span>
               </button>
             ) : null}
             {liveRun.status === "reconciling" ? (

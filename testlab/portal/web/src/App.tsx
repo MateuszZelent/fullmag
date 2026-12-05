@@ -601,7 +601,15 @@ export function App() {
   }, [draftState, editingScenarioId, refreshPortal, savingDraft, selectLeftSection]);
 
   const handleEnqueueRun = useCallback(
-    async (scenarioId: string, versionId?: string) => {
+    async (
+      scenarioId: string,
+      versionId?: string,
+      overrides?: {
+        readonly environmentId?: string;
+        readonly targetCheckout?: string | null;
+        readonly provisionMode?: "reuse_or_build" | "rebuild" | "none" | null;
+      },
+    ) => {
       if (queueingRun) return;
       setQueueingRun(true);
       setBannerNotice(null);
@@ -613,11 +621,12 @@ export function App() {
         const targetVer =
           (versionId ? detail.versions.find((v) => v.version_id === versionId) : null) ??
           detail.latest_version;
+        const preferredEnvId = overrides?.environmentId ?? selectedEnvId;
         const compatibleEnv = resolveCompatibleEnvironment(
           environments,
           targetVer.mode,
           targetVer.profile,
-          selectedEnvId,
+          preferredEnvId,
           targetVer.target,
         );
         if (!compatibleEnv) {
@@ -632,8 +641,12 @@ export function App() {
         }
 
         const usesFullmagProvision = compatibleEnv.capabilities.includes("fullmag-checkout-provision");
-        const effectiveCheckout = usesFullmagProvision ? selectedCheckout || "master" : null;
-        const effectiveProvisionMode = usesFullmagProvision ? provisionMode : null;
+        const preferredCheckout =
+          overrides?.targetCheckout !== undefined ? overrides.targetCheckout : selectedCheckout;
+        const effectiveCheckout = usesFullmagProvision ? preferredCheckout || "master" : null;
+        const effectiveProvisionMode = usesFullmagProvision
+          ? (overrides?.provisionMode ?? provisionMode)
+          : null;
 
         const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}`;
         if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
@@ -675,6 +688,16 @@ export function App() {
       }
     },
     [environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
+  );
+
+  const handleRerunRun = useCallback(
+    (run: LabRunRecord) =>
+      handleEnqueueRun(run.scenario_id, run.version_id, {
+        environmentId: run.environment_id,
+        targetCheckout: run.target_checkout,
+        provisionMode: run.provision_mode,
+      }),
+    [handleEnqueueRun],
   );
 
   const handleCancelRun = useCallback(
@@ -1313,6 +1336,8 @@ export function App() {
                                 selectedRunId={selectedRunId}
                                 onSelectRun={setSelectedRunId}
                                 onCancelRun={(id) => void handleCancelRun(id)}
+                                onRerunRun={(run) => void handleRerunRun(run)}
+                                rerunBusy={queueingRun}
                                 onRunUpdated={(updatedRun) =>
                                   setRuns((prev) =>
                                     prev.map((r) =>
