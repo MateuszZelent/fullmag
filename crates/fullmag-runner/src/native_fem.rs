@@ -11529,6 +11529,8 @@ impl PersistentNativeFemSession {
                 &mut energy_plateau,
                 &mut field_schedules,
                 last_preview_revision,
+                None,
+                None,
             )?;
             latest_stats = outcome.latest_stats;
             terminal_stats = None;

@@ -430,6 +430,8 @@ pub(crate) struct ArtifactPipelineSender {
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    #[cfg(feature = "fem-native")]
+    pub(crate) thermal_spectrum_request: Option<serde_json::Value>,
 }
 
 impl ArtifactPipelineSender {
@@ -794,6 +796,8 @@ pub(crate) struct ArtifactPipeline {
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    #[cfg(feature = "fem-native")]
+    pub(crate) thermal_spectrum_request: Option<serde_json::Value>,
 }
 
 impl ArtifactPipeline {
@@ -878,7 +882,8 @@ impl ArtifactPipeline {
             _ => None,
         };
         let field_storage = configured_field_artifact_storage()?;
-        Self::start_with_full_config(
+        #[allow(unused_mut)]
+        let mut pipeline = Self::start_with_full_config(
             output_dir,
             autosave_root,
             field_context,
@@ -889,7 +894,13 @@ impl ArtifactPipeline {
             field_storage,
             scalars_schema,
             vortex_tracker_params,
-        )
+        )?;
+        #[cfg(feature = "fem-native")]
+        {
+            pipeline.thermal_spectrum_request =
+                crate::spin_wave_sampling::requested_thermal_spectrum(problem).cloned();
+        }
+        Ok(pipeline)
     }
 
     #[cfg(test)]
@@ -1071,6 +1082,8 @@ impl ArtifactPipeline {
             accepted_step_table_every,
             scalars_schema,
             vortex_tracker_params,
+            #[cfg(feature = "fem-native")]
+            thermal_spectrum_request: None,
         })
     }
 
@@ -1091,6 +1104,8 @@ impl ArtifactPipeline {
             accepted_step_table_every: self.accepted_step_table_every,
             scalars_schema: self.scalars_schema,
             vortex_tracker_params: self.vortex_tracker_params.clone(),
+            #[cfg(feature = "fem-native")]
+            thermal_spectrum_request: self.thermal_spectrum_request.clone(),
         }
     }
 
@@ -3808,6 +3823,8 @@ mod tests {
             accepted_step_table_every: None,
             scalars_schema: ScalarsCsvSchema::default(),
             vortex_tracker_params: None,
+            #[cfg(feature = "fem-native")]
+            thermal_spectrum_request: None,
         }
     }
 

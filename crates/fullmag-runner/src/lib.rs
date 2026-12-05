@@ -4883,11 +4883,7 @@ fn run_planned_problem_with_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
@@ -5649,11 +5645,7 @@ fn run_planned_problem_with_callback_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
@@ -6538,11 +6530,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 

@@ -822,6 +822,7 @@ def _render_stages(
                         allowed = {
                             "schema_version", "analysis", "response_component",
                             "probe_count", "analysis_x_min_m", "analysis_x_max_m",
+                            "thermal_sample_period_s", "thermal_warmup_s",
                         }
                         if set(request) - allowed:
                             raise ValueError("unsupported finite-k request keys cannot be exported losslessly")
@@ -4340,6 +4341,7 @@ def _render_scene_stage_bootstrap(
                 allowed = {
                     "schema_version", "analysis", "response_component",
                     "probe_count", "analysis_x_min_m", "analysis_x_max_m",
+                    "thermal_sample_period_s", "thermal_warmup_s",
                 }
                 _reject_unrendered_scene_nested_fields(
                     request_map, context="fft_response_request", rendered_fields=allowed

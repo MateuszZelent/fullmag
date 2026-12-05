@@ -4160,7 +4160,7 @@ fn execute_native_fem(
             }
         }
     }
-    let time_events = crate::time_events::build_native_fem_stage_event_schedule(
+    let mut time_events = crate::time_events::build_native_fem_stage_event_schedule(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
         &plan.time_stage,
@@ -4168,6 +4168,10 @@ fn execute_native_fem(
         outputs,
         native_relaxation_step.is_none(),
     );
+    let mut thermal_spectrum = crate::spin_wave_sampling::ThermalSpectrumCapture::prepare(
+        artifact_writer.as_ref().and_then(|writer| writer.thermal_spectrum_request.as_ref()),
+        plan, engine, until_seconds, &mut time_events,
+    )?;
     let mut field_schedules = collect_field_schedules(outputs)?;
     for schedule in &mut field_schedules {
         schedule.next_time = plan.time_stage.start_time_s;
@@ -4551,6 +4555,7 @@ fn execute_native_fem(
             &mut field_schedules,
             last_preview_revision,
             vortex_during_run.as_ref(),
+            thermal_spectrum.as_mut(),
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4560,7 +4565,7 @@ fn execute_native_fem(
         preview_handoff = outcome.preview_handoff;
     }
 
-    crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
+    let mut executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
         plan,
@@ -4590,7 +4595,11 @@ fn execute_native_fem(
         },
         vortex_terminal.as_ref(),
         requests_vortex_during_run,
-    )
+    )?;
+    if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
+        executed.auxiliary_artifacts.push(capture.artifact()?);
+    }
+    Ok(executed)
 }
 
 /// Records the GPU demag linear-solver strategy, resolved realization, and

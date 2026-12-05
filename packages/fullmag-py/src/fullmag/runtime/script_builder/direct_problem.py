@@ -3606,6 +3606,7 @@ def _apply_stage(
                     rendered_fields={
                         "schema_version", "analysis", "response_component",
                         "probe_count", "analysis_x_min_m", "analysis_x_max_m",
+                        "thermal_sample_period_s", "thermal_warmup_s",
                     },
                 )
                 if req_map.get("schema_version", "spin_wave_response.request.v1") != "spin_wave_response.request.v1":
