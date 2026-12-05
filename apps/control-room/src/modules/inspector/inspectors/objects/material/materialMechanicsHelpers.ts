@@ -13,9 +13,11 @@ import {
   computeEffectiveVoigtPoissonRatio,
   normalizeElasticSymmetry as normalizeCatalogElasticSymmetry,
   validateElasticBornStability,
+  validateFiniteStrainElasticityCompatibility,
   validateMaterialMechanicalDamping,
   validateShapeNormal,
 } from "@/shared/domain/material/materialLibrary";
+import { validatePiezoelectricModuleDraft } from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { UnifiedObjectMaterialDraft } from "./materialDraftTypes";
 
@@ -177,6 +179,56 @@ export function validateDraftShapeNormal(
 ): string | null {
   if (!draft.isMagneticBody || !draft.magnetoelasticEnabled) return null;
   return validateShapeNormal(draft.shapeNormal, draft.includeShapeRotation);
+}
+
+export function validateDraftFiniteStrainCompatibility(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    | "isElasticSolidBody"
+    | "isMagneticBody"
+    | "elasticityEnabled"
+    | "magnetoelasticEnabled"
+    | "elasticSymmetry"
+    | "elasticKinematics"
+    | "finiteStrainConstitutiveModel"
+  >,
+): string | null {
+  const elasticityActive =
+    draft.isElasticSolidBody ||
+    (draft.isMagneticBody && (draft.elasticityEnabled || draft.magnetoelasticEnabled));
+  if (!elasticityActive) return null;
+  return validateFiniteStrainElasticityCompatibility(
+    draft.elasticKinematics,
+    draft.finiteStrainConstitutiveModel,
+    draft.elasticSymmetry,
+  );
+}
+
+export function validateDraftPiezoelectricModule(
+  draft: Pick<
+    UnifiedObjectMaterialDraft,
+    | "isElasticSolidBody"
+    | "isMagneticBody"
+    | "elasticityEnabled"
+    | "magnetoelasticEnabled"
+    | "piezoelectricEnabled"
+    | "piezoEVoigtCPerM2"
+    | "piezoEpsilonSUpperFPerM"
+    | "piezoFreeChargeDensityCPerM3"
+  >,
+): string | null {
+  if (!draft.piezoelectricEnabled) return null;
+  const elasticityActive =
+    draft.isElasticSolidBody ||
+    (draft.isMagneticBody && (draft.elasticityEnabled || draft.magnetoelasticEnabled));
+  if (!elasticityActive) {
+    return "Coupled piezoelectricity requires an active elasticity module on this object.";
+  }
+  return validatePiezoelectricModuleDraft({
+    eVoigtCPerM2: draft.piezoEVoigtCPerM2,
+    epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
+    freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,
+  });
 }
 
 export type DraftDampingSlice = Pick<UnifiedObjectMaterialDraft, "mechanicalDampingEta"> &

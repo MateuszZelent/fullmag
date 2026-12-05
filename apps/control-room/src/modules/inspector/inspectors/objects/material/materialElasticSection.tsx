@@ -3,9 +3,15 @@
 import { CopyPlus, Cpu } from "lucide-react";
 
 import {
+  ELASTIC_KINEMATICS_LABELS,
   ELASTIC_SYMMETRIES,
   ELASTIC_SYMMETRY_LABELS,
   ELASTIC_SYMMETRY_OPTION_LABELS,
+  FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS,
+  FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE,
+  type ElasticKinematicsKind,
+  type FiniteStrainConstitutiveModelKind,
+  type MaterialElasticSymmetry,
 } from "@/shared/domain/material/materialLibrary";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -15,6 +21,7 @@ import {
   ShapeNormalVectorEditor,
   Voigt21MatrixEditor,
 } from "@/shared/ui/material";
+import { PiezoelectricModuleCard } from "../physics/PiezoelectricModuleCard";
 
 import {
   CONDUCTIVITY_UNITS,
@@ -34,7 +41,9 @@ import {
   type UnifiedObjectMaterialDraft,
   validateDraftBornStability,
   validateDraftCrystalOrientation,
+  validateDraftFiniteStrainCompatibility,
   validateDraftMechanicalDamping,
+  validateDraftPiezoelectricModule,
   validateDraftShapeNormal,
 } from "./materialShared";
 
@@ -133,7 +142,11 @@ export function buildElasticAndMagnetoelasticSection(
         label: "Elastic symmetry",
         showWhen: hasActiveElasticity,
         validate: (v, d) =>
-          validateMagnetoelasticSymmetryCompatibility(v, d.magnetoelasticKind, d),
+          validateMagnetoelasticSymmetryCompatibility(v, d.magnetoelasticKind, d) ??
+          validateDraftFiniteStrainCompatibility({
+            ...d,
+            elasticSymmetry: v as MaterialElasticSymmetry,
+          }),
         options: ELASTIC_SYMMETRIES.map((sym) => ({
           value: sym,
           label: ELASTIC_SYMMETRY_OPTION_LABELS[sym],
@@ -396,6 +409,118 @@ export function buildElasticAndMagnetoelasticSection(
             onChange={(next) =>
               ctx.patchDraft(patchDraftFromMechanicalDamping(next, ctx.draft))
             }
+          />
+        ),
+      },
+      {
+        key: "elasticKinematics",
+        type: "select",
+        label: "Strain kinematics",
+        showWhen: hasActiveElasticity,
+        validate: (v, d) =>
+          validateDraftFiniteStrainCompatibility({
+            ...d,
+            elasticKinematics: v as ElasticKinematicsKind,
+          }),
+        options: [
+          { value: "small_strain", label: ELASTIC_KINEMATICS_LABELS.small_strain },
+          { value: "green_lagrange", label: ELASTIC_KINEMATICS_LABELS.green_lagrange },
+        ],
+      },
+      {
+        key: "finiteStrainConstitutiveModel",
+        type: "select",
+        label: "Hyperelastic constitutive law",
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticKinematics === "green_lagrange",
+        validate: (v, d) =>
+          validateDraftFiniteStrainCompatibility({
+            ...d,
+            finiteStrainConstitutiveModel: v as FiniteStrainConstitutiveModelKind,
+          }),
+        options: [
+          {
+            value: "saint_venant_kirchhoff",
+            label: FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS.saint_venant_kirchhoff,
+          },
+          {
+            value: "neo_hookean",
+            label: FINITE_STRAIN_CONSTITUTIVE_MODEL_LABELS.neo_hookean,
+          },
+        ],
+      },
+      {
+        type: "custom",
+        wide: true,
+        showWhen: (d) => hasActiveElasticity(d) && d.elasticKinematics === "green_lagrange",
+        render: () => (
+          <p
+            className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] px-2.5 py-1.5 text-xs text-[var(--fm-text-muted)]"
+            data-testid="material-finite-strain-note"
+          >
+            {FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE}
+          </p>
+        ),
+      },
+      {
+        key: "piezoelectricEnabled",
+        type: "switch",
+        label: "Enable coupled piezoelectricity",
+        structural: true,
+        showWhen: hasActiveElasticity,
+        validate: (v, d) =>
+          validateDraftPiezoelectricModule({ ...d, piezoelectricEnabled: v }),
+      },
+      {
+        key: "piezoEVoigtCPerM2",
+        type: "custom",
+        wide: true,
+        label: "Piezoelectric tensors & presets",
+        showWhen: (d) => hasActiveElasticity(d) && d.piezoelectricEnabled,
+        validate: (_v, d) => validateDraftPiezoelectricModule(d),
+        render: (ctx) => (
+          <PiezoelectricModuleCard
+            value={{
+              eVoigtCPerM2: ctx.draft.piezoEVoigtCPerM2,
+              epsilonSUpperFPerM: ctx.draft.piezoEpsilonSUpperFPerM,
+              freeChargeDensityCPerM3: ctx.draft.piezoFreeChargeDensityCPerM3,
+              crystalRotationSo3: ctx.draft.piezoCrystalRotationSo3,
+            }}
+            onChange={(patch) => {
+              ctx.patchDraft({
+                ...(patch.eVoigtCPerM2 !== undefined
+                  ? { piezoEVoigtCPerM2: patch.eVoigtCPerM2 }
+                  : {}),
+                ...(patch.epsilonSUpperFPerM !== undefined
+                  ? { piezoEpsilonSUpperFPerM: patch.epsilonSUpperFPerM }
+                  : {}),
+                ...(patch.freeChargeDensityCPerM3 !== undefined
+                  ? { piezoFreeChargeDensityCPerM3: patch.freeChargeDensityCPerM3 }
+                  : {}),
+                ...(patch.crystalRotationSo3 !== undefined
+                  ? { piezoCrystalRotationSo3: patch.crystalRotationSo3 }
+                  : {}),
+              });
+            }}
+            onSelectPreset={(preset) => {
+              const comp = preset.elasticCompanion;
+              ctx.patchDraft({
+                density: comp.densityKgM3,
+                elasticSymmetry: comp.symmetry,
+                c11: comp.c11Pa,
+                c12: comp.c12Pa,
+                c13: comp.c13Pa,
+                ...(comp.c14Pa !== undefined ? { c14: comp.c14Pa } : {}),
+                c33: comp.c33Pa,
+                c44: comp.c44Pa,
+                crystalRotationSo3: preset.crystalRotationSo3
+                  ? [
+                      [...preset.crystalRotationSo3[0]] as [number, number, number],
+                      [...preset.crystalRotationSo3[1]] as [number, number, number],
+                      [...preset.crystalRotationSo3[2]] as [number, number, number],
+                    ]
+                  : null,
+              });
+            }}
           />
         ),
       },

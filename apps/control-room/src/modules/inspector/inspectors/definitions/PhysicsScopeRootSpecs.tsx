@@ -49,6 +49,8 @@ interface GlobalPhysicsDraft {
   couplingCount: number;
   mechanicalBcCount: number;
   acousticDriveCount: number;
+  electricBcCount: number;
+  mechanicalInterfaceCount: number;
 }
 
 export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelProps) {
@@ -151,6 +153,8 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
   const couplingCount = scene.data?.couplings?.length ?? 0;
   const mechanicalBcCount = scene.data?.mechanical_bcs?.length ?? 0;
   const acousticDriveCount = scene.data?.acoustic_drives?.length ?? 0;
+  const electricBcCount = scene.data?.electric_bcs?.length ?? 0;
+  const mechanicalInterfaceCount = scene.data?.mechanical_interfaces?.length ?? 0;
 
   const baseline = useMemo<GlobalPhysicsDraft>(
     () => ({
@@ -160,8 +164,18 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       couplingCount,
       mechanicalBcCount,
       acousticDriveCount,
+      electricBcCount,
+      mechanicalInterfaceCount,
     }),
-    [acousticDriveCount, couplingCount, fieldDriveCount, mechanicalBcCount, terms],
+    [
+      acousticDriveCount,
+      couplingCount,
+      electricBcCount,
+      fieldDriveCount,
+      mechanicalBcCount,
+      mechanicalInterfaceCount,
+      terms,
+    ],
   );
 
   const handleToggleTerm = useCallback(
@@ -393,6 +407,28 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
                         "physics.acoustic-drives",
                         "model:physics:acoustic-drives",
                         "Acoustic Drives",
+                      ),
+                    },
+                    {
+                      id: "electric-bcs",
+                      title: "Electric BCs",
+                      subtitle: "Grounded, open-circuit, Dirichlet V, floating Q₀ & IDT voltage",
+                      badge: `${ctx.draft.electricBcCount}`,
+                      selection: buildRootSelection(
+                        "physics.electric-bcs",
+                        "model:physics:electric-bcs",
+                        "Electric BCs",
+                      ),
+                    },
+                    {
+                      id: "mechanical-interfaces",
+                      title: "Mechanical Interfaces",
+                      subtitle: "Compliant Schoenberg linear-slip interfaces (K_if, D_if)",
+                      badge: `${ctx.draft.mechanicalInterfaceCount}`,
+                      selection: buildRootSelection(
+                        "physics.mechanical-interfaces",
+                        "model:physics:mechanical-interfaces",
+                        "Mechanical Interfaces",
                       ),
                     },
                   ]}

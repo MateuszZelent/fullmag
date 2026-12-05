@@ -1,9 +1,12 @@
 import type { JsonObject, JsonValue, SceneResource } from "@/kernel/api/apiTypes";
 import {
   DEFAULT_SHAPE_NORMAL,
+  normalizeElasticKinematics,
+  normalizeFiniteStrainConstitutiveModel,
   normalizeShapeNormal,
   resolveKelvinVoigtFromFQ,
 } from "@/shared/domain/material/materialLibrary";
+export { buildCanonicalPiezoelectricModuleIR } from "@/shared/domain/physics/piezoelectricPresets";
 
 import type { UnifiedObjectMaterialDraft } from "./materialDraftTypes";
 import { asRecord, draftToStiffness6x6 } from "./materialMechanicsHelpers";
@@ -45,6 +48,8 @@ export function buildCanonicalElasticityModuleIR(
         | "kelvinVoigtPaS"
         | "rayleighAlphaR"
         | "rayleighBetaR"
+        | "elasticKinematics"
+        | "finiteStrainConstitutiveModel"
       >
     >,
   existingModule?: Record<string, unknown> | null,
@@ -221,6 +226,15 @@ export function buildCanonicalElasticityModuleIR(
         ? (existingModule.crystal_rotation_so3 as JsonValue)
         : undefined;
 
+  const kinematics =
+    "elasticKinematics" in draft && draft.elasticKinematics !== undefined
+      ? normalizeElasticKinematics(draft.elasticKinematics)
+      : normalizeElasticKinematics(existingModule?.kinematics);
+  const constitutiveModel =
+    "finiteStrainConstitutiveModel" in draft && draft.finiteStrainConstitutiveModel !== undefined
+      ? normalizeFiniteStrainConstitutiveModel(draft.finiteStrainConstitutiveModel)
+      : normalizeFiniteStrainConstitutiveModel(existingModule?.constitutive_model);
+
   return {
     id:
       typeof existingModule?.id === "string" && existingModule.id.trim().length > 0
@@ -238,6 +252,10 @@ export function buildCanonicalElasticityModuleIR(
       typeof existingModule?.thermal_bath_enabled === "boolean"
         ? existingModule.thermal_bath_enabled
         : false,
+    ...(kinematics !== "small_strain" ? { kinematics } : {}),
+    ...(constitutiveModel !== "saint_venant_kirchhoff"
+      ? { constitutive_model: constitutiveModel }
+      : {}),
   };
 }
 
