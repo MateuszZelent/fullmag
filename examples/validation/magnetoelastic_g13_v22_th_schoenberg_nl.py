@@ -2127,12 +2127,16 @@ def build_g13_1b_yig_elastomer_bilayer_spectral_ir(
     ir["geometry_assets"] = assets
     ir["study"]["equilibrium_mechanics"] = u0_cert
     if stage_kind == "frequency_response":
-        ir["study"]["sampling"]["outputs"].extend(
-            [
-                {"kind": "frequency_response_output", "observable": "susceptibility_tensor"},
-                {"kind": "frequency_response_output", "observable": "u_complex"},
-            ]
-        )
+        existing_obs = {
+            o.get("observable")
+            for o in ir["study"]["sampling"]["outputs"]
+            if o.get("kind") == "frequency_response_output"
+        }
+        for obs in ("susceptibility_tensor", "u_complex"):
+            if obs not in existing_obs:
+                ir["study"]["sampling"]["outputs"].append(
+                    {"kind": "frequency_response_output", "observable": obs}
+                )
     return ir, nodes
 
 
@@ -2454,9 +2458,13 @@ def build_g13_2b_schoenberg_fr_ir(
         bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
     )
     ir = s.to_ir(stage_index=0, include_geometry_assets=False)
-    ir["study"]["sampling"]["outputs"].append(
-        {"kind": "frequency_response_output", "observable": "u_complex"}
-    )
+    if not any(
+        o.get("kind") == "frequency_response_output" and o.get("observable") == "u_complex"
+        for o in ir["study"]["sampling"]["outputs"]
+    ):
+        ir["study"]["sampling"]["outputs"].append(
+            {"kind": "frequency_response_output", "observable": "u_complex"}
+        )
     nodes_arr: np.ndarray | None = None
     if engine == "fem":
         gnames = [e["name"] for e in ir["geometry"]["entries"]]
@@ -2564,9 +2572,13 @@ def build_g13_2c_thin_layer_fr_ir(
         bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
     )
     ir = s.to_ir(stage_index=0, include_geometry_assets=False)
-    ir["study"]["sampling"]["outputs"].append(
-        {"kind": "frequency_response_output", "observable": "u_complex"}
-    )
+    if not any(
+        o.get("kind") == "frequency_response_output" and o.get("observable") == "u_complex"
+        for o in ir["study"]["sampling"]["outputs"]
+    ):
+        ir["study"]["sampling"]["outputs"].append(
+            {"kind": "frequency_response_output", "observable": "u_complex"}
+        )
     nodes_arr: np.ndarray | None = None
     if engine == "fem":
         gnames = [e["name"] for e in ir["geometry"]["entries"]]
