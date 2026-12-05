@@ -1508,6 +1508,26 @@ function isHeldStudyRetirementPending(error: unknown): boolean {
     error.status === 503 && error.code === "accepted_held_supersession_pending";
 }
 
+function parseSessionScopeKeyIdentity(scopeKey: string | null | undefined): {
+  readonly sessionId: string;
+  readonly requestScopeEpoch: string;
+  readonly apiInstancePrefix: string | null;
+} | null {
+  if (!scopeKey) {
+    return null;
+  }
+  const params = new URLSearchParams(scopeKey);
+  const sessionId = params.get("session")?.trim() ?? "";
+  const requestScopeEpoch = params.get("request_scope_epoch")?.trim() ?? "";
+  if (!sessionId || !requestScopeEpoch) {
+    return null;
+  }
+  const colonIndex = requestScopeEpoch.lastIndexOf(":");
+  const apiInstancePrefix =
+    colonIndex > 0 ? requestScopeEpoch.slice(0, colonIndex).trim() || null : null;
+  return { sessionId, requestScopeEpoch, apiInstancePrefix };
+}
+
 export class ControlRoomApi {
   /** Unique cache namespace for this API client instance. */
   readonly resourceCacheScope: string;
@@ -1521,6 +1541,7 @@ export class ControlRoomApi {
   private readonly credentialsMode: RequestCredentials | undefined;
   private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
   private readonly expectedApiInstance: string | null;
+  private lastObservedApiInstanceId: string | null = null;
   private apiInstanceMismatch = false;
   private readonly baseUrl: string;
   private readonly binaryDecodeScheduler: BinaryDecodeScheduler;
@@ -1531,7 +1552,7 @@ export class ControlRoomApi {
   private readonly retiredSessionScopeKeys = new Set<string>();
   private readonly retiredReplacedSessions: Array<{
     readonly sessionId: string;
-    readonly requestScopeEpoch: number | null;
+    readonly requestScopeEpoch: string;
   }> = [];
   private readonly maxGetRetries: number;
   private readonly retryDelayMs: number;
@@ -1592,23 +1613,39 @@ export class ControlRoomApi {
         options,
       );
       if (explicitReplaceSessionId) {
+        const parsedDiagnosticBeforeCreate = parseSessionScopeKeyIdentity(
+          diagnosticScopeBeforeCreate,
+        );
+        const diagnosticMatchesReplaced =
+          parsedDiagnosticBeforeCreate !== null &&
+          parsedDiagnosticBeforeCreate.sessionId === explicitReplaceSessionId;
         if (explicitReplaceEpoch !== null) {
-          this.retiredReplacedSessions.push({
-            sessionId: explicitReplaceSessionId,
-            requestScopeEpoch: explicitReplaceEpoch,
-          });
-        } else if (response.session_id !== explicitReplaceSessionId) {
-          this.retiredReplacedSessions.push({
-            sessionId: explicitReplaceSessionId,
-            requestScopeEpoch: null,
-          });
-        } else if (
-          diagnosticScopeBeforeCreate &&
-          new URLSearchParams(diagnosticScopeBeforeCreate).get("session") ===
-            explicitReplaceSessionId
-        ) {
+          // Only retire when we can confirm the full `<api_instance_id>:<epoch>`
+          // identity of the replaced predecessor; never match bare numeric epochs
+          // across API restarts or insert wildcard `null` retirements.
+          const confirmedApiInstanceId =
+            this.expectedApiInstance ??
+            this.lastObservedApiInstanceId ??
+            parsedDiagnosticBeforeCreate?.apiInstancePrefix ??
+            null;
+          if (confirmedApiInstanceId) {
+            this.retiredReplacedSessions.push({
+              sessionId: explicitReplaceSessionId,
+              requestScopeEpoch: `${confirmedApiInstanceId}:${explicitReplaceEpoch}`,
+            });
+          } else if (
+            diagnosticMatchesReplaced &&
+            diagnosticScopeBeforeCreate
+          ) {
+            this.retiredSessionScopeKeys.add(diagnosticScopeBeforeCreate);
+          }
+        } else if (diagnosticMatchesReplaced && diagnosticScopeBeforeCreate) {
           this.retiredSessionScopeKeys.add(diagnosticScopeBeforeCreate);
         }
+        // When `replace_session_epoch` is omitted and the client's active
+        // diagnostic scope does not identify the replaced predecessor, leave
+        // stale-scope rejection to the server rather than inserting a wildcard
+        // retirement that would block a validly reopened session of the same ID.
       } else if (previousSessionScopeKey) {
         this.retiredSessionScopeKeys.add(previousSessionScopeKey);
       }
@@ -4829,28 +4866,14 @@ export class ControlRoomApi {
     if (this.retiredReplacedSessions.length === 0) {
       return false;
     }
-    const params = new URLSearchParams(requestedScopeKey);
-    const sessionId = params.get("session")?.trim() ?? "";
-    if (!sessionId) {
+    const parsed = parseSessionScopeKeyIdentity(requestedScopeKey);
+    if (!parsed) {
       return false;
-    }
-    const rawRequestScopeEpoch = params.get("request_scope_epoch")?.trim() ?? "";
-    let parsedEpoch: number | null = null;
-    if (rawRequestScopeEpoch) {
-      const colonIndex = rawRequestScopeEpoch.lastIndexOf(":");
-      const numericPart =
-        colonIndex >= 0
-          ? rawRequestScopeEpoch.slice(colonIndex + 1)
-          : rawRequestScopeEpoch;
-      if (/^\d+$/.test(numericPart)) {
-        parsedEpoch = Number(numericPart);
-      }
     }
     return this.retiredReplacedSessions.some(
       (entry) =>
-        entry.sessionId === sessionId &&
-        (entry.requestScopeEpoch === null ||
-          entry.requestScopeEpoch === parsedEpoch),
+        entry.sessionId === parsed.sessionId &&
+        entry.requestScopeEpoch === parsed.requestScopeEpoch,
     );
   }
 
@@ -6026,7 +6049,11 @@ export class ControlRoomApi {
           response,
           this.expectedApiInstance,
         );
-        if (!transportUnavailable && (this.apiInstanceMismatch || (this.expectedApiInstance && response.headers.get(API_INSTANCE_HEADER) !== this.expectedApiInstance))) {
+        const observedApiInstance = response.headers.get(API_INSTANCE_HEADER)?.trim() || null;
+        if (!transportUnavailable) {
+          this.lastObservedApiInstanceId = observedApiInstance;
+        }
+        if (!transportUnavailable && (this.apiInstanceMismatch || (this.expectedApiInstance && observedApiInstance !== this.expectedApiInstance))) {
           this.apiInstanceMismatch = true;
           throw new ControlRoomApiError("API instance changed; reopen Fullmag", 409, response.headers.get("x-request-id"), "API_INSTANCE_MISMATCH");
         }

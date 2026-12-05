@@ -3,6 +3,7 @@
 import { ExternalLink, Pin } from "lucide-react";
 
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   type ActiveResultFieldRef,
 } from "@/kernel/analysis";
@@ -158,11 +159,17 @@ function EigenModeAnalyzeActions({
   const ref = selection.ref?.type === "frequency-domain" ? selection.ref : null;
 
   const openInAnalyzeEigensolve = (): void => {
+    const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+    const runId = ref?.analysisRunId ?? "current";
     const source = kernel.analysisContext?.get().activeSource ?? {
       kind: "active-study" as const,
-      id: `active-study:${ref?.analysisRunId ?? "current"}`,
-      sessionId: "current",
-      runId: ref?.analysisRunId ?? "current",
+      id: buildActiveStudySourceId({
+        apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
+        sessionId,
+        runId,
+      }),
+      sessionId,
+      runId,
       stageId: ref?.analysisStageId,
       status: "completed" as const,
       label: summary.modeIdentity,

@@ -5,8 +5,8 @@ import { BarChart3, Download, Layers, SlidersHorizontal } from "lucide-react";
 
 import {
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
-  analysisContextStore,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   type AnalysisContextStore,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -28,7 +28,8 @@ import {
   type TimeTablesAxisLayout,
 } from "../timeTablesModel";
 
-function useTimeTablesStore(store: AnalysisContextStore = analysisContextStore) {
+function useTimeTablesStore(explicitStore?: AnalysisContextStore) {
+  const store = useAnalysisContextStore(explicitStore);
   const viewStore = getTimeTablesViewStore(store);
   const settings = useSyncExternalStore(
     useCallback((cb) => viewStore.subscribe(cb), [viewStore]),
@@ -40,15 +41,15 @@ function useTimeTablesStore(store: AnalysisContextStore = analysisContextStore) 
     useCallback(() => viewStore.getSnapshot(), [viewStore]),
     useCallback(() => viewStore.getSnapshot(), [viewStore]),
   );
-  return { viewStore, settings, snapshot };
+  return { store, viewStore, settings, snapshot };
 }
 
 export interface TimeTablesRightToolPanelProps extends AnalyzeModulePanelProps {
   readonly store?: AnalysisContextStore;
 }
 
-function PlotOptionsToolPanel({ store = analysisContextStore }: TimeTablesRightToolPanelProps) {
-  const { viewStore, settings, snapshot } = useTimeTablesStore(store);
+function PlotOptionsToolPanel({ store: explicitStore }: TimeTablesRightToolPanelProps) {
+  const { viewStore, settings, snapshot } = useTimeTablesStore(explicitStore);
 
   const handleExportCsv = useCallback(() => {
     const activeTable = snapshot.activeTable;
@@ -151,8 +152,8 @@ function PlotOptionsToolPanel({ store = analysisContextStore }: TimeTablesRightT
   );
 }
 
-function SpatialFrameToolPanel({ store = analysisContextStore }: TimeTablesRightToolPanelProps) {
-  const { viewStore, settings, snapshot } = useTimeTablesStore(store);
+function SpatialFrameToolPanel({ store: explicitStore }: TimeTablesRightToolPanelProps) {
+  const { store, viewStore, settings, snapshot } = useTimeTablesStore(explicitStore);
   const availableQuantities = useAnalysisContextSelector(
     (s) => s.availableSpatialQuantities,
     { store },
@@ -282,8 +283,8 @@ function SpatialFrameToolPanel({ store = analysisContextStore }: TimeTablesRight
   );
 }
 
-function SeriesStatsToolPanel({ store = analysisContextStore }: TimeTablesRightToolPanelProps) {
-  const { settings, snapshot } = useTimeTablesStore(store);
+function SeriesStatsToolPanel({ store: explicitStore }: TimeTablesRightToolPanelProps) {
+  const { settings, snapshot } = useTimeTablesStore(explicitStore);
   const statsCaptionId = useId();
 
   const allStats = useMemo(() => {

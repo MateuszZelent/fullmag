@@ -4,6 +4,7 @@ import { ExternalLink, Layers, SlidersHorizontal } from "lucide-react";
 import { useCallback, useMemo } from "react";
 
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   useAnalysisContextSelector,
   type ActiveResultFieldPlane,
@@ -65,12 +66,20 @@ export function ModeVisualizationOverviewPanel({
     { store: kernel.analysisContext },
   );
 
+  const fallbackSessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+  const fallbackApiBaseUrl = kernel.api?.getBaseUrl?.() ?? null;
+  const fallbackActiveStudyId = buildActiveStudySourceId({
+    apiBaseUrl: fallbackApiBaseUrl,
+    sessionId: fallbackSessionId,
+    runId: "current",
+  });
+
   const effectiveFieldRef = useMemo<ActiveResultFieldRef | null>(() => {
     if (activeResultFieldRef) return activeResultFieldRef;
     if (!target) return null;
     return {
       id: `${target.source}:${target.fieldId}`,
-      sourceId: activeSource?.id ?? "active-study:current",
+      sourceId: activeSource?.id ?? fallbackActiveStudyId,
       sourceKind:
         target.source === "eigen-mode" ? "eigen-mode" : "frequency-response",
       discretization: activeSource && "discretization" in activeSource && activeSource.discretization === "fem" ? "fem" : "fdm",
@@ -85,7 +94,7 @@ export function ModeVisualizationOverviewPanel({
       plane: "xy",
       sliceFraction: 0.5,
     };
-  }, [activeResultFieldRef, activeSource, selection.label, target]);
+  }, [activeResultFieldRef, activeSource, fallbackActiveStudyId, selection.label, target]);
 
   const patchActiveFieldRef = useCallback(
     (patch: Partial<ActiveResultFieldRef>) => {
@@ -108,8 +117,8 @@ export function ModeVisualizationOverviewPanel({
     }
     const source = activeSource ?? {
       kind: "active-study" as const,
-      id: "active-study:current",
-      sessionId: "current",
+      id: fallbackActiveStudyId,
+      sessionId: fallbackSessionId,
       runId: "current",
       status: "completed" as const,
       label: "Active study",
@@ -130,7 +139,7 @@ export function ModeVisualizationOverviewPanel({
         sourceDetail: "object.mode_visualization",
       }),
     );
-  }, [activeSource, effectiveFieldRef, kernel, target?.source]);
+  }, [activeSource, effectiveFieldRef, fallbackActiveStudyId, fallbackSessionId, kernel, target?.source]);
 
   // A mode is a quantity on the magnetic object, so the Inspector keeps
   // VisualizationTargetInspectorPanel (spec 32 §12) and binds spatial display

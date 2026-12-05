@@ -82,9 +82,22 @@ pub async fn get_platform_gpus(
             .as_ref()
             .map(|snap| snap.session.session_id.clone())
     };
+    let current_owner_generation = current_session_id.as_ref().map(|_| {
+        let epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        format!("{}:{epoch}", state.request_scope_instance_id)
+    });
+    let expected_prior_reservation = if current_session_id.is_some() {
+        state.active_gpu_reservation_target.read().await.clone()
+    } else {
+        None
+    };
     let snapshot = discover_platform_gpu_inventory(&state).await?;
     let request = GpuSelectionRequest {
         current_owner_id: current_session_id,
+        current_owner_generation,
+        expected_prior_reservation,
         ..Default::default()
     };
     let (evaluations, recommended_uuid, recommendation_reason) =
@@ -125,13 +138,26 @@ pub async fn post_recommend_gpu(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GpuRecommendationRequest>,
 ) -> Result<Json<GpuRecommendationResource>, ApiError> {
-    let current_session_id = if req.owner_id.is_some() {
-        req.owner_id.clone()
-    } else {
+    let live_session_id = {
         let guard = state.current_live_state.read().await;
         guard
             .as_ref()
             .map(|snap| snap.session.session_id.clone())
+    };
+    let current_session_id = req.owner_id.clone().or_else(|| live_session_id.clone());
+    let matches_live_session = current_session_id.is_some() && current_session_id == live_session_id;
+    let current_owner_generation = if matches_live_session {
+        let epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        Some(format!("{}:{epoch}", state.request_scope_instance_id))
+    } else {
+        None
+    };
+    let expected_prior_reservation = if matches_live_session {
+        state.active_gpu_reservation_target.read().await.clone()
+    } else {
+        None
     };
 
     if req.min_vram_bytes == Some(0) {
@@ -163,7 +189,10 @@ pub async fn post_recommend_gpu(
         allocation_mode: fullmag_ir::GpuAllocationModeIR::OnCompute,
         min_vram_bytes: req.min_vram_bytes,
         current_owner_id: current_session_id,
+        current_owner_generation,
+        expected_prior_reservation,
         transferable_owner_id: None,
+        transferable_owner_generation: None,
         require_process_cuda_visibility: true,
     };
 

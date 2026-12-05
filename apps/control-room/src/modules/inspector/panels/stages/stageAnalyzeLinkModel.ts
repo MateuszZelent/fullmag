@@ -1,4 +1,5 @@
 import {
+  buildActiveStudySourceId,
   buildSavedStudyStageResultFieldRef,
   derivedDatasetRegistry,
   hasStudyResultProjectsApi,
@@ -96,7 +97,8 @@ export async function openStageResultInAnalyze(
         kernel.api,
         result,
         {
-          datasetRegistry: options.datasetRegistry ?? derivedDatasetRegistry,
+          datasetRegistry:
+            options.datasetRegistry ?? kernel.derivedDatasets ?? derivedDatasetRegistry,
           signal: options.signal,
         },
       );
@@ -128,6 +130,7 @@ export function buildStageLiveTelemetryAnalyzeAction(
   options: {
     readonly runId?: string | null;
     readonly sessionId?: string | null;
+    readonly apiBaseUrl?: string | null;
     readonly stageConfig?: Readonly<Record<string, unknown>> | null;
   } = {},
 ): {
@@ -152,7 +155,11 @@ export function buildStageLiveTelemetryAnalyzeAction(
     input: {
       source: {
         kind: "active-study",
-        id: `active-study:${runId}`,
+        id: buildActiveStudySourceId({
+          apiBaseUrl: options.apiBaseUrl,
+          sessionId,
+          runId,
+        }),
         sessionId,
         runId,
         ...(stageId ? { stageId } : {}),

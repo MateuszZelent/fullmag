@@ -1,4 +1,5 @@
 import {
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   resolveStageAnalyzeTarget,
   type ActiveStudyAnalysisSource,
@@ -99,6 +100,7 @@ export function resolveModelStageAnalyzeTarget(
 export function buildActiveStudyAnalysisSource(options: {
   readonly runId?: string | null;
   readonly sessionId?: string | null;
+  readonly apiBaseUrl?: string | null;
   readonly stageId?: string;
   readonly status?: "running" | "partial" | "completed" | "failed";
   readonly label?: string;
@@ -108,7 +110,11 @@ export function buildActiveStudyAnalysisSource(options: {
   const sessionId = options.sessionId?.trim() || "current";
   return {
     kind: "active-study",
-    id: `active-study:${runId}`,
+    id: buildActiveStudySourceId({
+      apiBaseUrl: options.apiBaseUrl,
+      sessionId,
+      runId,
+    }),
     sessionId,
     runId,
     ...(options.stageId ? { stageId: options.stageId } : {}),
@@ -123,6 +129,7 @@ export function buildOpenAnalyzeInputForLink(
   options: {
     readonly runId?: string | null;
     readonly sessionId?: string | null;
+    readonly apiBaseUrl?: string | null;
     readonly label?: string;
     readonly discretization?: "fdm" | "fem";
   } = {},
@@ -133,6 +140,7 @@ export function buildOpenAnalyzeInputForLink(
     source: buildActiveStudyAnalysisSource({
       runId: options.runId,
       sessionId: options.sessionId,
+      apiBaseUrl: options.apiBaseUrl,
       stageId: link.stageId,
       status: sourceStatus,
       label: options.label,
@@ -518,7 +526,8 @@ export function buildModelResultsShortcutsNode(
     .filter((link): link is StageResultLink => link !== null);
 
   const runId = resources?.currentRun?.run_id ?? null;
-  const sessionId = resources?.currentRun?.session_id ?? null;
+  const sessionId = resources?.currentRun?.session_id ?? resources?.activeSessionId ?? null;
+  const apiBaseUrl = resources?.apiBaseUrl ?? null;
   const discretization = snapshot?.domainDiscretization ?? undefined;
 
   const shortcutChildren: ExplorerNode[] = [];
@@ -544,6 +553,7 @@ export function buildModelResultsShortcutsNode(
     const commandInput = buildOpenAnalyzeInputForLink(link, {
       runId,
       sessionId,
+      apiBaseUrl,
       ...(discretization ? { discretization } : {}),
     });
 
@@ -591,6 +601,7 @@ export function buildModelResultsShortcutsNode(
       [OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID]: buildOpenAnalyzeInputForLink(allRunsLink, {
         runId,
         sessionId,
+        apiBaseUrl,
         ...(discretization ? { discretization } : {}),
       }),
     },

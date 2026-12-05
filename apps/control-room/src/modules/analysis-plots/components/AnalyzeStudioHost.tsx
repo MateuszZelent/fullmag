@@ -14,9 +14,9 @@ import {
 
 import {
   ANALYZE_MODULE_REGISTRY,
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModuleId,
   type AnalyzeModuleRegistry,
@@ -138,13 +138,16 @@ export function AnalyzeStudioHost({
   kernel = null,
   store,
   registry = ANALYZE_MODULE_REGISTRY,
-  datasetRegistry = derivedDatasetRegistry,
+  datasetRegistry: explicitDatasetRegistry,
   phaseClock,
   className,
   onPluginError,
   onRoiBoxSelect,
 }: AnalyzeStudioHostProps = {}) {
-  const activeStore = store ?? kernel?.analysisContext ?? analysisContextStore;
+  const activeStore = useAnalysisContextStore(store ?? kernel?.analysisContext);
+  const datasetRegistry = useDerivedDatasetRegistry(
+    explicitDatasetRegistry ?? kernel?.derivedDatasets,
+  );
   const resolvedPhaseClock = phaseClock ?? kernel?.analysisFieldOverlay?.phaseClock ?? null;
   const sessionMode = useWorkspaceSessionMode();
 

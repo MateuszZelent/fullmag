@@ -13,7 +13,10 @@ import {
   useState,
 } from "react";
 
-import { OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID } from "@/kernel/analysis";
+import {
+  buildActiveStudySourceId,
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+} from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { Button } from "@/shared/ui/Button";
@@ -125,11 +128,17 @@ export function PostprocessingModelInspectorView({
 
   const openInAnalysis = useCallback(() => {
     if (!kernel) return;
+    const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+    const runId = fdRef?.analysisRunId ?? "current";
     const activeSource = kernel.analysisContext?.get().activeSource ?? {
       kind: "active-study" as const,
-      id: "active-study:current",
-      sessionId: "current",
-      runId: fdRef?.analysisRunId ?? "current",
+      id: buildActiveStudySourceId({
+        apiBaseUrl: kernel.api?.getBaseUrl?.() ?? null,
+        sessionId,
+        runId,
+      }),
+      sessionId,
+      runId,
       status: "completed" as const,
       label: model.title,
     };

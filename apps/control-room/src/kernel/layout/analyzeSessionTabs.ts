@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 
 import {
+  AnalysisContextStore,
   analysisContextStore,
   DEFAULT_ANALYSIS_CONTEXT_STATE,
   MAX_PINNED_COMPARE_SOURCES,
@@ -260,6 +261,12 @@ function publish(next: AnalyzeSessionTabsSnapshot): void {
   }
 }
 
+let boundAnalysisContext: AnalysisContextStore = analysisContextStore;
+
+function getAnalysisStore(): AnalysisContextStore {
+  return boundAnalysisContext;
+}
+
 function ensureStoreSyncSubscribed(): void {
   if (storeSyncUnsubscribe) return;
   const syncFromLiveStores = () => {
@@ -268,7 +275,7 @@ function ensureStoreSyncSubscribed(): void {
     const index = snapshot.tabs.findIndex((tab) => tab.id === activeId);
     if (index < 0) return;
     const currentTab = snapshot.tabs[index]!;
-    const currentAnalysis = analysisContextStore.get();
+    const currentAnalysis = getAnalysisStore().get();
     const shell = analyzeShellState.getSnapshot();
     const nextMode = currentAnalysis.activeSource
       ? inferModeFromSource(currentAnalysis.activeSource, currentTab.mode)
@@ -294,7 +301,7 @@ function ensureStoreSyncSubscribed(): void {
     publish({ ...snapshot, tabs: nextTabs });
   };
 
-  const unsubAnalysis = analysisContextStore.subscribe(syncFromLiveStores);
+  const unsubAnalysis = getAnalysisStore().subscribe(syncFromLiveStores);
   const unsubShell = analyzeShellState.subscribe(syncFromLiveStores);
   storeSyncUnsubscribe = () => {
     unsubAnalysis();
@@ -307,7 +314,7 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   if (snapshot.activeTabId === null) {
     const shell = analyzeShellState.getSnapshot();
     liveSessionBackup = {
-      analysisState: cloneAnalysisState(analysisContextStore.get()),
+      analysisState: cloneAnalysisState(getAnalysisStore().get()),
       leftDrawerView: shell.leftDrawerView,
       rightAnalyzeToolActive: shell.rightAnalyzeToolActive,
       activeViewportMainModuleId: viewportModuleReader?.() ?? null,
@@ -319,7 +326,7 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
   const index = snapshot.tabs.findIndex((tab) => tab.id === activeId);
   if (index < 0) return snapshot.tabs;
   const currentTab = snapshot.tabs[index]!;
-  const currentAnalysis = analysisContextStore.get();
+  const currentAnalysis = getAnalysisStore().get();
   const shell = analyzeShellState.getSnapshot();
   const nextTabs = [...snapshot.tabs];
   nextTabs[index] = {
@@ -334,7 +341,7 @@ function captureCurrentActiveTab(): readonly AnalyzeSessionTab[] {
 function applyTabIntoStores(tab: AnalyzeSessionTab): void {
   swapping = true;
   try {
-    analysisContextStore.replaceState(tab.analysisState);
+    getAnalysisStore().replaceState(tab.analysisState);
     analyzeShellState.setLeftDrawerView(tab.leftDrawerView);
     analyzeShellState.setRightAnalyzeToolActive(tab.rightAnalyzeToolActive);
     analyzeShellState.closeEmptySessionAnalyze();
@@ -347,7 +354,7 @@ function restoreLiveSessionFromBackup(): void {
   swapping = true;
   try {
     if (liveSessionBackup) {
-      analysisContextStore.replaceState(liveSessionBackup.analysisState);
+      getAnalysisStore().replaceState(liveSessionBackup.analysisState);
       analyzeShellState.setLeftDrawerView(liveSessionBackup.leftDrawerView);
       analyzeShellState.setRightAnalyzeToolActive(
         liveSessionBackup.rightAnalyzeToolActive,
@@ -357,7 +364,7 @@ function restoreLiveSessionFromBackup(): void {
       }
       liveSessionBackup = null;
     } else {
-      analysisContextStore.reset();
+      getAnalysisStore().reset();
       analyzeShellState.setLeftDrawerView("analyze-module");
       analyzeShellState.setRightAnalyzeToolActive(false);
     }
@@ -517,9 +524,38 @@ export const analyzeSessionTabs = {
     };
   },
 
+  bindAnalysisContext: (store: AnalysisContextStore): (() => void) => {
+    const wasSubscribed = storeSyncUnsubscribe !== null;
+    if (wasSubscribed) {
+      storeSyncUnsubscribe?.();
+    }
+    boundAnalysisContext = store;
+    if (wasSubscribed) {
+      ensureStoreSyncSubscribed();
+    }
+    if (snapshot.activeTabId !== null) {
+      const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+      if (activeTab) {
+        applyTabIntoStores(activeTab);
+      }
+    }
+    return () => {
+      if (boundAnalysisContext !== store) return;
+      const subscribed = storeSyncUnsubscribe !== null;
+      if (subscribed) {
+        storeSyncUnsubscribe?.();
+      }
+      boundAnalysisContext = analysisContextStore;
+      if (subscribed) {
+        ensureStoreSyncSubscribed();
+      }
+    };
+  },
+
   resetForTests: (): void => {
     storeSyncUnsubscribe?.();
     storeSyncUnsubscribe = null;
+    boundAnalysisContext = analysisContextStore;
     snapshot = EMPTY_SNAPSHOT;
     nextOrdinal = 1;
     restored = false;

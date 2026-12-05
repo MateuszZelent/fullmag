@@ -19,9 +19,9 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModuleWorkspaceProps,
   type FolderBatchOverlayBundlePayload,
@@ -88,13 +88,14 @@ export interface HysteresisCenterWorkspaceProps extends AnalyzeModuleWorkspacePr
 
 export function HysteresisCenterWorkspace({
   splitMode,
-  store = analysisContextStore,
+  store: explicitStore,
   viewStore: explicitViewStore,
   client,
   loadDeps,
   initialStageData,
   initialArchivedTable = null,
 }: HysteresisCenterWorkspaceProps) {
+  const store = useAnalysisContextStore(explicitStore);
   const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const kernel = useContext(KernelContext);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
@@ -278,16 +279,17 @@ export function HysteresisCenterWorkspace({
     };
   }, [compareKey, compareTargets, effectiveLoadDeps, viewStore]);
 
+  const derivedRegistry = useDerivedDatasetRegistry();
   const derivedOverlayBundle = useMemo<FolderBatchOverlayBundlePayload | null>(() => {
     if (!activeDerivedDatasetId) return null;
-    const payload = derivedDatasetRegistry.getPayloadForDataset<{ kind?: string }>(
+    const payload = derivedRegistry.getPayloadForDataset<{ kind?: string }>(
       activeDerivedDatasetId,
     );
     if (payload && payload.kind === "folder_overlay_bundle") {
       return payload as FolderBatchOverlayBundlePayload;
     }
     return null;
-  }, [activeDerivedDatasetId]);
+  }, [activeDerivedDatasetId, derivedRegistry]);
 
   const points = useMemo(() => stageData?.points ?? [], [stageData?.points]);
   const activePointIndex = useMemo(() => {

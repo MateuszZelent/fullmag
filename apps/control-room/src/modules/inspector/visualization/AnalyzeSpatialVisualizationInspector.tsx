@@ -4,9 +4,9 @@ import { useMemo } from "react";
 import { Box, Layers, SlidersHorizontal } from "lucide-react";
 
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type AnalysisContextStore,
   type AnalyzeSpatialQuantityOption,
@@ -153,8 +153,10 @@ function buildSectionGeometryFromPayload(
  */
 export function AnalyzeSpatialVisualizationInspector({
   mode,
-  store = analysisContextStore,
+  store: explicitStore,
 }: AnalyzeSpatialVisualizationInspectorProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const availableQuantities = useAnalysisContextSelector(
     (s) => s.availableSpatialQuantities,
@@ -246,10 +248,10 @@ export function AnalyzeSpatialVisualizationInspector({
 
   const leasedPayload = useMemo<GridPayloadShapeLike | null>(() => {
     if (!activeFieldRef?.payloadLeaseId) return null;
-    const raw = derivedDatasetRegistry.getPayload(activeFieldRef.payloadLeaseId);
+    const raw = derivedRegistry.getPayload(activeFieldRef.payloadLeaseId);
     if (!raw || typeof raw !== "object") return null;
     return raw as GridPayloadShapeLike;
-  }, [activeFieldRef]);
+  }, [activeFieldRef, derivedRegistry]);
 
   const sectionGeometry = useMemo(
     () => buildSectionGeometryFromPayload(leasedPayload, viz.plane),

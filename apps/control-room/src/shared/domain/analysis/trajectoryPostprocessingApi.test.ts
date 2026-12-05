@@ -1067,7 +1067,18 @@ with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
     );
     expect(teamBCalls[0]?.authorization).toBeNull();
     expect(teamBCalls[0]?.apiInstance).toBeNull();
-    expect(teamBCalls[0]?.credentials).not.toBe("include");
+    expect(teamBCalls[0]?.credentials).toBe("omit");
+
+    // 1b. Standalone explicit baseUrl override without an api reference targeting a different deployment prefix
+    // ALSO sends explicit `credentials: "omit"` (never undefined / implicit `same-origin`).
+    const standaloneRemoteCalls: CapturedRequest[] = [];
+    const standaloneRemoteClient = createTrajectoryPostprocessingClient({
+      baseUrl: "https://proxy.example/team-b",
+      fetchImpl: makeFetch(standaloneRemoteCalls),
+    });
+    await standaloneRemoteClient.listTrajectories();
+    expect(standaloneRemoteCalls).toHaveLength(1);
+    expect(standaloneRemoteCalls[0]?.credentials).toBe("omit");
 
     // 2. Same deployment path prefix with trailing slash (/team-a/) DOES inherit credentials, instance pin, and sessionId.
     const teamASamePrefixCalls: CapturedRequest[] = [];
@@ -1084,5 +1095,118 @@ with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
     expect(teamASamePrefixCalls[0]?.authorization).toBe("Bearer team-a-secret-token");
     expect(teamASamePrefixCalls[0]?.apiInstance).toBe(teamAInstanceId);
     expect(teamASamePrefixCalls[0]?.credentials).toBe("include");
+  });
+
+  it("propagates 404/409/412 from an explicitly targeted session without falling back to sessionless /v2/analysis, while keeping fallback for unpinned clients", async () => {
+    for (const status of [404, 409, 412] as const) {
+      const requestedUrls: string[] = [];
+      const pinnedApi = new ControlRoomApi({
+        allowLocalAuthoringPin: false,
+        allowLocalBridgeCapability: false,
+        authToken: "remote-token",
+        baseUrl: "https://proxy.example/team/backend",
+        expectedApiInstance: null,
+        sessionId: "A",
+        fetchImpl: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          requestedUrls.push(url);
+          return new Response(
+            JSON.stringify({ message: `Session A error ${status}` }),
+            {
+              status,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        },
+      });
+
+      const pinnedClient = createTrajectoryPostprocessingClient({
+        api: pinnedApi,
+        sessionless: false,
+        fallbackToLocal: false,
+      });
+
+      await expect(pinnedClient.listTrajectories()).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.inspectTrajectory({ path: "/runs/a/m.zarr" }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.runTrajectoryPipeline({
+          path: "/runs/a/m.zarr",
+          component: "mz",
+          operation: "temporal_fft",
+        }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+      await expect(
+        pinnedClient.fetchTrajectoryFrame({
+          path: "/runs/a/m.zarr",
+          frame_index: 0,
+        }),
+      ).rejects.toMatchObject({
+        name: "ControlRoomApiError",
+        status,
+      });
+
+      // Exactly 4 session-scoped calls — ZERO fallback calls to `/v2/analysis/postprocessing/...`!
+      expect(requestedUrls).toEqual([
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/list",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/inspect",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/run",
+        "https://proxy.example/team/backend/v2/sessions/A/analysis/postprocessing/trajectories/frame",
+      ]);
+    }
+
+    // Unpinned client (no explicit sessionId, api has no active session) still falls back on 404/409.
+    const unpinnedUrls: string[] = [];
+    const unpinnedApi = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://proxy.example/team/backend",
+      expectedApiInstance: null,
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        unpinnedUrls.push(url);
+        if (url.includes("/v2/sessions/current/")) {
+          return new Response(JSON.stringify({ message: "No active session" }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ trajectories: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const unpinnedClient = createTrajectoryPostprocessingClient({
+      api: unpinnedApi,
+      sessionless: false,
+      fallbackToLocal: false,
+    });
+    const listed = await unpinnedClient.listTrajectories();
+    expect(listed.trajectories).toEqual([]);
+    expect(unpinnedUrls).toEqual([
+      "https://proxy.example/team/backend/v2/sessions/current/analysis/postprocessing/trajectories/list",
+      "https://proxy.example/team/backend/v2/analysis/postprocessing/trajectories/list",
+    ]);
   });
 });

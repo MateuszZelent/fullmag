@@ -5,7 +5,8 @@ import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { LayoutController } from "@/kernel/layout/LayoutController";
 
-import { createAnalysisContextStore } from "./analysisContextStore";
+import { buildActiveStudySourceId, createAnalysisContextStore } from "./analysisContextStore";
+import { createDerivedDatasetRegistry } from "./derivedDatasetRegistry";
 import type {
   AnalysisSource,
   AnalyzeModuleManifest,
@@ -20,6 +21,7 @@ import {
   ANALYZE_VIEWPORT_MODULE_ID,
   createOpenAnalyzeForSourceCommand,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
   resolveStageAnalyzeTarget,
 } from "./openAnalyzeForSource";
 
@@ -344,5 +346,79 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
 
     unregister();
     expect(registry.getManifest("analysis.s21")).toBeUndefined();
+  });
+
+  it("normalizes unscoped active-study IDs against deps.api and isolates per-kernel derivedDatasetRegistry in adapter lookup", async () => {
+    const apiA = new ControlRoomApi({
+      baseUrl: "https://node-a.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const apiB = new ControlRoomApi({
+      baseUrl: "https://node-b.example/api",
+      sessionId: "sess-b",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const storeA = createAnalysisContextStore();
+    const storeB = createAnalysisContextStore();
+
+    const outcomeA = await openAnalyzeForSource(
+      {
+        source: {
+          kind: "active-study",
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          status: "completed",
+          label: "Active Study",
+        },
+        moduleId: "analysis.runs",
+      },
+      { api: apiA, analysisContext: storeA },
+    );
+    const outcomeB = await openAnalyzeForSource(
+      {
+        source: {
+          kind: "active-study",
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          status: "completed",
+          label: "Active Study",
+        },
+        moduleId: "analysis.runs",
+      },
+      { api: apiB, analysisContext: storeB },
+    );
+
+    expect(outcomeA.source.id).toBe(
+      buildActiveStudySourceId({
+        apiBaseUrl: "https://node-a.example/api",
+        sessionId: "sess-a",
+        runId: "current",
+      }),
+    );
+    expect(outcomeB.source.id).toBe(
+      buildActiveStudySourceId({
+        apiBaseUrl: "https://node-b.example/api",
+        sessionId: "sess-b",
+        runId: "current",
+      }),
+    );
+    expect(outcomeA.source.id).not.toBe(outcomeB.source.id);
+    expect(storeA.get().activeSource?.id).toBe(outcomeA.source.id);
+    expect(storeB.get().activeSource?.id).toBe(outcomeB.source.id);
+
+    // Passing distinct DerivedDatasetRegistry instances returns distinct adapter registries.
+    const derivedA = createDerivedDatasetRegistry();
+    const derivedB = createDerivedDatasetRegistry();
+    const adaptersA = getAnalysisSourceAdapterRegistryForApi(apiA, undefined, derivedA);
+    const adaptersB = getAnalysisSourceAdapterRegistryForApi(apiA, undefined, derivedB);
+    expect(adaptersA).not.toBe(adaptersB);
+    expect(getAnalysisSourceAdapterRegistryForApi(apiA, undefined, derivedA)).toBe(adaptersA);
   });
 });

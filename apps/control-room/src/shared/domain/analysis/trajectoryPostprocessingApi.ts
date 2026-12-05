@@ -437,6 +437,7 @@ export interface ControlRoomApiTargetLike {
   getBaseUrl(): string;
   getExpectedApiInstance(): string | null;
   getActiveSessionId?(): string | null;
+  subscribeActiveSessionId?(listener: (sessionId: string | null) => void): () => void;
   getAuthToken?(): string | null;
   getCredentialsMode?(): RequestCredentials | undefined;
   getFetchImpl?(): ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined;
@@ -455,6 +456,8 @@ export interface TrajectoryPostprocessingClientOptions {
   sessionId?: string | null;
   /** Optional `x-fullmag-session-scope` header forwarded on requests when bound to the same API base. */
   sessionScopeKey?: string | null;
+  /** Optional explicit credentials mode for this target (defaults to `"omit"` when overriding `baseUrl` to a different deployment). */
+  credentialsMode?: RequestCredentials;
   /** Optional custom fetch implementation passed into `createOpenApiV2Transport`. */
   fetchImpl?: NonNullable<OpenApiV2TransportOptions>["fetch"];
   /** When true, routes trajectory list/inspect/run directly to sessionless `/v2/analysis/...` paths. */
@@ -587,6 +590,38 @@ function parseTransportError(error: unknown, status: number, requestId: string |
 
 const SESSION_SCOPE_HEADER = "x-fullmag-session-scope";
 
+function hasExplicitRemoteBaseOverride(
+  options: TrajectoryPostprocessingClientOptions,
+): boolean {
+  const normalizedExplicitBaseUrl = options.baseUrl
+    ? (normalizeControlRoomApiBase(options.baseUrl) ?? options.baseUrl.replace(/\/+$/, ""))
+    : null;
+  if (normalizedExplicitBaseUrl === null) {
+    return false;
+  }
+  const referenceBase = options.api
+    ? (normalizeControlRoomApiBase(options.api.getBaseUrl()) ??
+      options.api.getBaseUrl().replace(/\/+$/, ""))
+    : resolveControlRoomApiBase();
+  return !sameControlRoomApiBaseUrl(normalizedExplicitBaseUrl, referenceBase);
+}
+
+function resolveExplicitSessionTarget(
+  options: TrajectoryPostprocessingClientOptions,
+): string | null {
+  const trimmedOption = options.sessionId?.trim() ?? "";
+  if (trimmedOption.length > 0 && trimmedOption !== "current") {
+    return trimmedOption;
+  }
+  if (options.api && !hasExplicitRemoteBaseOverride(options)) {
+    const active = options.api.getActiveSessionId?.()?.trim() ?? "";
+    if (active.length > 0 && active !== "current") {
+      return active;
+    }
+  }
+  return null;
+}
+
 function createOpenApiTrajectoryTransport(
   options: TrajectoryPostprocessingClientOptions,
 ): TrajectoryApiTransport {
@@ -603,10 +638,7 @@ function createOpenApiTrajectoryTransport(
     resolveControlRoomApiBase()
   ).replace(/\/+$/, "");
 
-  const hasExplicitRemoteOverride =
-    normalizedExplicitBaseUrl !== null &&
-    (!normalizedApiBaseUrl ||
-      !sameControlRoomApiBaseUrl(normalizedExplicitBaseUrl, normalizedApiBaseUrl));
+  const hasExplicitRemoteOverride = hasExplicitRemoteBaseOverride(options);
   const expectedApiInstance = hasExplicitRemoteOverride
     ? null
     : (options.api?.getExpectedApiInstance() ?? null);
@@ -615,24 +647,20 @@ function createOpenApiTrajectoryTransport(
     headers[API_INSTANCE_HEADER] = expectedApiInstance;
   }
 
-  const credentialsMode = hasExplicitRemoteOverride
-    ? undefined
-    : options.api?.getCredentialsMode?.();
+  // Explicitly force `credentials: "omit"` when targeting a different normalized
+  // deployment base URL (even on the same origin, e.g. `/team-b` vs `/team-a`)
+  // so Fetch's default `"same-origin"` mode never leaks cookies across prefixes.
+  const credentialsMode: RequestCredentials | undefined =
+    options.credentialsMode ??
+    (hasExplicitRemoteOverride ? "omit" : options.api?.getCredentialsMode?.());
   const explicitApiAuthToken =
     !hasExplicitRemoteOverride ? (options.api?.getAuthToken?.() ?? null) : null;
-  const explicitSessionId =
-    options.sessionId && options.sessionId.trim() && options.sessionId.trim() !== "current"
-      ? options.sessionId.trim()
-      : null;
   const defaultSessionScopeKey = hasExplicitRemoteOverride
     ? null
     : (options.sessionScopeKey?.trim() || null);
 
   const resolveRequestPath = (path: string): string => {
-    const targetSessionId =
-      explicitSessionId ??
-      (!hasExplicitRemoteOverride ? (options.api?.getActiveSessionId?.() ?? null) : null);
-    return rewriteSessionScopedApiPath(path, targetSessionId);
+    return rewriteSessionScopedApiPath(path, resolveExplicitSessionTarget(options));
   };
 
   const resolveAuthToken = async (): Promise<string | null> => {
@@ -848,10 +876,14 @@ export function createTrajectoryPostprocessingClient(
     if (preferSessionless) {
       return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
     }
+    const pinnedExplicitSession = resolveExplicitSessionTarget(options) !== null;
     try {
       return await transport.requestJson<TResponse, TBody>(sessionPath, reqOptions);
     } catch (error) {
-      if (isSessionlessRetryEligibleError(error)) {
+      // Never silently redirect an explicit session's 404/409/412 (e.g. a closed
+      // or stale session A) onto the sessionless endpoint, which can surface a
+      // different session's outputs. Keep fallback strictly for unpinned clients.
+      if (!pinnedExplicitSession && isSessionlessRetryEligibleError(error)) {
         return transport.requestJson<TResponse, TBody>(sessionlessPath, reqOptions);
       }
       throw error;

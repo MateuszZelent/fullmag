@@ -298,6 +298,8 @@ export interface DerivedDatasetRecipeRef {
 export interface DerivedDataset {
   /** Deterministic identifier `"derived:<cacheKey>"`. */
   readonly id: string;
+  /** Optional workspace/backend owner key isolating derived datasets across workspaces. */
+  readonly ownerKey?: string;
   /** SHA-256 key from backend or deterministic batch recipe hash. */
   readonly cacheKey: string;
   readonly label: string;

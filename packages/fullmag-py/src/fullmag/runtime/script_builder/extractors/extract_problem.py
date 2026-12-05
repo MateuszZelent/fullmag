@@ -308,6 +308,15 @@ def export_builder_draft(
     hidden_object_ids = authored_problem.runtime_metadata.get("hidden_scene_object_ids")
     if hidden_object_ids:
         draft["hidden_scene_object_ids"] = hidden_object_ids
+    object_notes = authored_problem.runtime_metadata.get("scene_object_notes")
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            draft["scene_object_notes"] = normalized_notes
     from fullmag.runtime.domain_mesh_source import source_from_problem
     shared_source = source_from_problem(base_problem)
     if shared_source is not None:

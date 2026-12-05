@@ -89,6 +89,13 @@ impl WorkspaceRestartAcquisition {
         self
     }
 
+    /// Mark the managed live retirement for `operation_id` as durably committed:
+    /// workspace mutations remain fenced across errors or dropped requests, while
+    /// retries of the EXACT SAME `operation_id` can resume and finish completion.
+    pub(crate) fn arm_pending_retirement(&mut self, operation_id: &str) {
+        self._freeze.arm_pending_retirement(operation_id);
+    }
+
     /// Reopen mutation admission only after the durable completion boundary
     /// has been confirmed. Consuming this guard releases exclusivity first.
     pub(crate) fn reopen_after_confirmed_completion(mut self) {
@@ -115,7 +122,7 @@ impl WorkspaceRestartAcquisition {
 pub(crate) async fn acquire_workspace_for_restart(
     state: &AppState,
 ) -> Result<WorkspaceRestartAcquisition, ApiError> {
-    acquire_workspace_for_restart_inner(state, false).await
+    acquire_workspace_for_restart_inner(state, false, None).await
 }
 
 /// Acquire the same restart-safe workspace guards for the private terminal
@@ -127,14 +134,33 @@ pub(crate) async fn acquire_workspace_for_restart(
 pub(crate) async fn acquire_workspace_for_live_retirement(
     state: &AppState,
 ) -> Result<WorkspaceRestartAcquisition, ApiError> {
-    acquire_workspace_for_restart_inner(state, true).await
+    acquire_workspace_for_restart_inner(state, true, None).await
+}
+
+/// Acquire workspace guards for managed live retirement `operation_id`,
+/// allowing retries of the exact same committed `operation_id` to re-enter
+/// while keeping normal workspace mutations fenced.
+pub(crate) async fn acquire_workspace_for_live_retirement_operation(
+    state: &AppState,
+    operation_id: &str,
+) -> Result<WorkspaceRestartAcquisition, ApiError> {
+    acquire_workspace_for_restart_inner(state, true, Some(operation_id)).await
 }
 
 async fn acquire_workspace_for_restart_inner(
     state: &AppState,
     allow_restored_terminal_without_display_timestamp: bool,
+    retirement_operation_id: Option<&str>,
 ) -> Result<WorkspaceRestartAcquisition, ApiError> {
-    let freeze = state.development_admission.begin_freeze().await?;
+    let freeze = match retirement_operation_id {
+        Some(operation_id) => {
+            state
+                .development_admission
+                .begin_freeze_for_retirement(operation_id)
+                .await?
+        }
+        None => state.development_admission.begin_freeze().await?,
+    };
     let _registry_transition = state.session_registry_transition.lock().await;
     let (primary_id, primary_ctx) = match state.current_live_session_entry() {
         Some((id, ctx)) => (Some(id), ctx),

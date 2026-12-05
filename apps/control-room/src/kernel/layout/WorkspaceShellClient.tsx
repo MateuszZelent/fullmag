@@ -75,11 +75,15 @@ export function WorkspaceShellClient() {
         createCommandContext("workspace", kernel, { input }),
       ),
     );
+    const unbindAnalysisContext = kernel.analysisContext
+      ? analyzeSessionTabs.bindAnalysisContext(kernel.analysisContext)
+      : () => {};
     const unbindViewport = analyzeSessionTabs.bindViewportRestore(
       () => kernel.layout.get().activeViewportMainModuleId,
       (moduleId) => kernel.layout.setActiveViewportMainModule(moduleId),
     );
     return () => {
+      unbindAnalysisContext();
       unbindViewport();
       kernel.layout.setCommandExecutor(null);
     };

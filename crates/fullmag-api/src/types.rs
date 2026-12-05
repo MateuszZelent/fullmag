@@ -119,13 +119,18 @@ pub(crate) struct SyncedCanonicalScript {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingGpuReservationReconcile {
-    /// PUT committed new GPU lease `keep_reservation_id`; finish releasing `release_reservation_id`.
+    /// PUT committed new GPU lease `keep_reservation_id`; finish releasing `release_reservation_id`
+    /// (and exact `release_target` when superseding an adopted/legacy lease outside `own_scope`).
     ReleaseSuperseded {
         release_reservation_id: String,
+        release_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
         keep_reservation_id: String,
     },
-    /// DELETE committed OnCompute scene; finish releasing all leases for this session.
-    ReleaseAllForSession,
+    /// DELETE committed OnCompute scene; finish releasing all leases in `own_scope`
+    /// (plus exact `adopted_target` when an adopted/legacy lease was active).
+    ReleaseAllForSession {
+        adopted_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
+    },
 }
 
 /// Per-session live state isolated from other concurrent live sessions in the
@@ -230,6 +235,11 @@ pub(crate) struct LiveSessionContext {
     /// Pending post-commit GPU reservation release reconciliation intent when a
     /// registry release failed after committing the scene document.
     pub pending_gpu_reservation_reconcile: Arc<RwLock<Option<PendingGpuReservationReconcile>>>,
+    /// Exact identity of the GPU reservation currently owned (or explicitly adopted)
+    /// by this live session context, used to authorize explicit cross-generation
+    /// renewal without ever overwriting an unrelated newer generation's lease.
+    pub active_gpu_reservation_target:
+        Arc<RwLock<Option<fullmag_runner::gpu_reservations::PendingReservationTarget>>>,
 }
 
 impl LiveSessionContext {
@@ -309,6 +319,7 @@ impl LiveSessionContext {
             recent_field_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             last_synced_canonical_script: Arc::new(RwLock::new(None)),
             pending_gpu_reservation_reconcile: Arc::new(RwLock::new(None)),
+            active_gpu_reservation_target: Arc::new(RwLock::new(None)),
         }
     }
 }
@@ -411,6 +422,11 @@ pub(crate) struct AppState {
     /// session replacement handoff completes, verifying atomic `rollback_owner_handoff`.
     #[cfg(test)]
     pub fail_next_replace_after_handoff_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only fault injector forcing final validation inside managed live
+    /// retirement to fail with `409` after archive publication so tests can verify
+    /// that GPU leases remain intact and the session remains active and mutable.
+    #[cfg(test)]
+    pub fail_next_retirement_final_validation_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only hook invoked inside `GET /model/script` right between rendering
     /// a stale generated canonical script and acquiring the CAS commit write lock,
     /// allowing deterministic interleaving with concurrent `POST /model/script/save`.

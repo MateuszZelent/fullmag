@@ -13,12 +13,12 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalysisDatasetDescriptor,
   type AnalyzeModulePanelProps,
@@ -70,14 +70,17 @@ export interface RunsSweepsLeftPanelProps extends AnalyzeModulePanelProps {
 
 export function RunsSweepsLeftPanel({
   initialEntries,
-  store = analysisContextStore,
+  store: explicitStore,
   client,
   onOpenSource,
 }: RunsSweepsLeftPanelProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const adapterRegistry = useMemo(
-    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api, client),
-    [client, kernel?.api],
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, client, derivedRegistry),
+    [client, derivedRegistry, kernelApi],
   );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
@@ -229,8 +232,8 @@ export function RunsSweepsLeftPanel({
   );
 
   const derivedForActive = useMemo(
-    () => (activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : []),
-    [activeSource],
+    () => (activeSource ? derivedRegistry.listForSource(activeSource.id) : []),
+    [activeSource, derivedRegistry],
   );
 
   const provenanceRows = useMemo(

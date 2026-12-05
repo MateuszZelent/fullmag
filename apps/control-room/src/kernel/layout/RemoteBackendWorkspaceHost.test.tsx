@@ -10,6 +10,12 @@ import {
   getBridgedDesktopOrigin,
   resetBridgedDesktopOriginForTests,
 } from "../api/apiRuntimeTarget";
+import {
+  buildActiveStudySourceId,
+  useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
+  type DerivedDatasetRegistry,
+} from "../analysis";
 import { toBase64UrlNoPad } from "../realtime/RealtimeClient";
 import { useKernel } from "../KernelContext";
 import {
@@ -1146,6 +1152,138 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       );
       expect(remoteWs).toBeDefined();
       expect(remoteWs?.protocols).toBe("fullmag.live.v1");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("gives every KernelProvider isolated AnalysisContextStore + DerivedDatasetRegistry and resets analysisContext on same-API session switch", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const captured: Record<string, KernelApi | null> = { a: null, b: null };
+    const capturedRegistries: Record<string, DerivedDatasetRegistry | null> = {
+      a: null,
+      b: null,
+    };
+    const renderedSourceIds: Record<string, string | null> = { a: null, b: null };
+
+    function KernelAnalysisProbe({ slot }: { readonly slot: "a" | "b" }) {
+      const kernel = useKernel();
+      const derivedRegistry = useDerivedDatasetRegistry();
+      const activeSourceId = useAnalysisContextSelector((s) => s.activeSource?.id ?? null);
+      useEffect(() => {
+        captured[slot] = kernel;
+        capturedRegistries[slot] = derivedRegistry;
+      }, [derivedRegistry, kernel, slot]);
+      renderedSourceIds[slot] = activeSourceId;
+      return <div data-slot={slot}>{activeSourceId ?? "none"}</div>;
+    }
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <div>
+            <KernelProvider
+              connection={{
+                baseUrl: "https://workspace-a.example",
+                expectedApiInstance: null,
+                sessionId: "sess-a",
+              }}
+              sessionRuntimeEnabled={false}
+            >
+              <KernelAnalysisProbe slot="a" />
+            </KernelProvider>
+            <KernelProvider
+              connection={{
+                baseUrl: "https://workspace-b.example",
+                expectedApiInstance: null,
+                sessionId: "sess-b",
+              }}
+              sessionRuntimeEnabled={false}
+            >
+              <KernelAnalysisProbe slot="b" />
+            </KernelProvider>
+          </div>,
+        );
+      });
+
+      expect(captured.a?.analysisContext).toBeDefined();
+      expect(captured.b?.analysisContext).toBeDefined();
+      expect(captured.a?.analysisContext).not.toBe(captured.b?.analysisContext);
+      expect(captured.a?.derivedDatasets).toBeDefined();
+      expect(captured.b?.derivedDatasets).toBeDefined();
+      expect(captured.a?.derivedDatasets).not.toBe(captured.b?.derivedDatasets);
+      expect(capturedRegistries.a).toBe(captured.a?.derivedDatasets);
+      expect(capturedRegistries.b).toBe(captured.b?.derivedDatasets);
+
+      const sourceAId = buildActiveStudySourceId({
+        apiBaseUrl: "https://workspace-a.example",
+        sessionId: "sess-a",
+        runId: "run-1",
+      });
+      const sourceBId = buildActiveStudySourceId({
+        apiBaseUrl: "https://workspace-b.example",
+        sessionId: "sess-b",
+        runId: "run-1",
+      });
+      expect(sourceAId).not.toBe(sourceBId);
+
+      // Registering a derived dataset in workspace A MUST NOT be visible in workspace B.
+      captured.a!.derivedDatasets!.register(
+        {
+          id: "derived-a-1",
+          parentSourceId: sourceAId,
+          datasetKind: "fmr_spectrum",
+          label: "Workspace A Spectrum",
+          cacheKey: "ws-a-spec",
+          recipe: {
+            kind: "single-trajectory",
+            spec: { path: "/a/m.zarr", operation: "spectrum_fft" },
+          },
+          summary: {},
+          hasSpatialModeSlice: false,
+          createdAtIso: "2026-12-05T00:00:00.000Z",
+        },
+        { kind: "test-a" },
+      );
+      expect(captured.a!.derivedDatasets!.listAll()).toHaveLength(1);
+      expect(captured.b!.derivedDatasets!.listAll()).toHaveLength(0);
+
+      await act(async () => {
+        captured.a!.analysisContext!.setActiveSource({
+          kind: "active-study",
+          id: sourceAId,
+          sessionId: "sess-a",
+          runId: "run-1",
+          status: "completed",
+          label: "Workspace A Study",
+        });
+        captured.b!.analysisContext!.setActiveSource({
+          kind: "active-study",
+          id: sourceBId,
+          sessionId: "sess-b",
+          runId: "run-1",
+          status: "completed",
+          label: "Workspace B Study",
+        });
+      });
+
+      expect(renderedSourceIds.a).toBe(sourceAId);
+      expect(renderedSourceIds.b).toBe(sourceBId);
+
+      // Switching active session on workspace A's ControlRoomApi MUST reset workspace A's analysisContext
+      // without touching workspace B!
+      await act(async () => {
+        captured.a!.api.setActiveSessionId("sess-a-next");
+      });
+
+      expect(renderedSourceIds.a).toBeNull();
+      expect(captured.a!.analysisContext!.get().activeSource).toBeNull();
+      expect(renderedSourceIds.b).toBe(sourceBId);
+      expect(captured.b!.analysisContext!.get().activeSource?.id).toBe(sourceBId);
     } finally {
       await act(async () => root.unmount());
       dom.restore();

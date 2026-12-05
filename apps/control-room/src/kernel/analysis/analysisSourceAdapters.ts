@@ -779,18 +779,53 @@ const apiScopedAdapterRegistries = new WeakMap<
   AnalysisSourceAdapterRegistry
 >();
 
+const apiAndDerivedScopedAdapterRegistries = new WeakMap<
+  ControlRoomApiTargetLike,
+  WeakMap<DerivedDatasetRegistry, AnalysisSourceAdapterRegistry>
+>();
+
+const derivedScopedAdapterRegistries = new WeakMap<
+  DerivedDatasetRegistry,
+  AnalysisSourceAdapterRegistry
+>();
+
 export function getAnalysisSourceAdapterRegistryForApi(
   api?: ControlRoomApiTargetLike | null,
   client?: TrajectoryPostprocessingClient,
+  derivedRegistry?: DerivedDatasetRegistry,
 ): AnalysisSourceAdapterRegistry {
   if (client) {
     return createAnalysisSourceAdapterRegistry({
       client,
       ...(api ? { api } : {}),
+      ...(derivedRegistry ? { derivedRegistry } : {}),
     });
   }
   if (!api) {
-    return analysisSourceAdapterRegistry;
+    if (!derivedRegistry || derivedRegistry === derivedDatasetRegistry) {
+      return analysisSourceAdapterRegistry;
+    }
+    const existing = derivedScopedAdapterRegistries.get(derivedRegistry);
+    if (existing) {
+      return existing;
+    }
+    const created = createAnalysisSourceAdapterRegistry({ derivedRegistry });
+    derivedScopedAdapterRegistries.set(derivedRegistry, created);
+    return created;
+  }
+  if (derivedRegistry && derivedRegistry !== derivedDatasetRegistry) {
+    let byRegistry = apiAndDerivedScopedAdapterRegistries.get(api);
+    if (!byRegistry) {
+      byRegistry = new WeakMap<DerivedDatasetRegistry, AnalysisSourceAdapterRegistry>();
+      apiAndDerivedScopedAdapterRegistries.set(api, byRegistry);
+    }
+    const existing = byRegistry.get(derivedRegistry);
+    if (existing) {
+      return existing;
+    }
+    const created = createAnalysisSourceAdapterRegistry({ api, derivedRegistry });
+    byRegistry.set(derivedRegistry, created);
+    return created;
   }
   const existing = apiScopedAdapterRegistries.get(api);
   if (existing) {

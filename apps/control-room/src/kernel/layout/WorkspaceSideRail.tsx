@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -29,8 +30,8 @@ import {
 import {
   ANALYZE_MODULE_REGISTRY,
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import {
   EXPLORER_TABS,
@@ -192,12 +193,20 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     return ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId) ?? null;
   }, [activeAnalyzeModuleId, registryRevision]);
 
+  const derivedRegistry = useDerivedDatasetRegistry(kernel.derivedDatasets);
+  const derivedVersion = useSyncExternalStore(
+    useCallback((cb) => derivedRegistry.subscribe(cb), [derivedRegistry]),
+    useCallback(() => derivedRegistry.listAll().length, [derivedRegistry]),
+    useCallback(() => derivedRegistry.listAll().length, [derivedRegistry]),
+  );
+
   const activeDatasetKinds = useMemo(() => {
+    void derivedVersion;
     if (!activeAnalysisSource) return [];
-    return derivedDatasetRegistry
+    return derivedRegistry
       .listForSource(activeAnalysisSource.id)
       .map((item) => item.datasetKind);
-  }, [activeAnalysisSource]);
+  }, [activeAnalysisSource, derivedRegistry, derivedVersion]);
 
   const open = side === "left" ? panelVisible.left : panelVisible.right;
   const setOpen = (visible: boolean) =>

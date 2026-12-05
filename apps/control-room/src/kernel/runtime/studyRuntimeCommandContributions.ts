@@ -32,10 +32,12 @@ import {
 } from "../api/apiPaths";
 import {
   analysisContextStore,
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   resolveStageAnalyzeTarget,
   type ActiveResultFieldRef,
+  type AnalysisContextStore,
   type AnalysisFocus,
   type AnalysisSource,
   type AnalyzeModuleId,
@@ -3739,11 +3741,17 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: context.api?.getActiveSessionId?.() ?? "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
@@ -3756,7 +3764,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           ...(moduleId ? { moduleId } : {}),
           ...(focus ? { focus } : {}),
         },
-        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3779,11 +3792,17 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason || !target) {
         return { status: "failed", message: reason ?? "No eigenmode selected." };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: context.api?.getActiveSessionId?.() ?? "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3801,14 +3820,19 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
         sourceKind: "eigen-mode",
       });
       if (fieldRef) {
-        analysisContextStore.setActiveResultFieldRef(fieldRef);
+        analysisContext.setActiveResultFieldRef(fieldRef);
       }
       return {
         status: "completed",
@@ -3831,11 +3855,17 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason || !target) {
         return { status: "failed", message: reason ?? "No response field selected." };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: context.api?.getActiveSessionId?.() ?? "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           ...(target.stageId ? { stageId: target.stageId } : {}),
           status: "completed" as const,
@@ -3852,14 +3882,19 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
           },
         },
-        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       const fieldRef = buildSpatialFieldRefFromTarget(source, {
         ...target,
         sourceKind: "frequency-response",
       });
       if (fieldRef) {
-        analysisContextStore.setActiveResultFieldRef(fieldRef);
+        analysisContext.setActiveResultFieldRef(fieldRef);
       }
       return {
         status: "completed",
@@ -3893,16 +3928,22 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           },
         });
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: context.api?.getActiveSessionId?.() ?? "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
         };
-      const currentState = analysisContextStore.get();
+      const currentState = analysisContext.get();
       await openAnalyzeForSource(
         {
           source,
@@ -3915,7 +3956,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           splitMode:
             currentState.splitMode === "solo" ? "split-2d" : currentState.splitMode,
         },
-        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3939,16 +3985,22 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
+      const analysisContext = getStudyAnalysisContext(context);
+      const fallbackSessionId = context.api?.getActiveSessionId?.() ?? "current";
       const source =
         resolveStudyAnalyzeSource(context) ?? {
           kind: "active-study" as const,
-          id: "active-study:current",
-          sessionId: context.api?.getActiveSessionId?.() ?? "current",
+          id: buildActiveStudySourceId({
+            apiBaseUrl: context.api?.getBaseUrl?.(),
+            sessionId: fallbackSessionId,
+            runId: "current",
+          }),
+          sessionId: fallbackSessionId,
           runId: "current",
           status: "completed" as const,
           label: "Active Study",
         };
-      analysisContextStore.pinCompareSource(source);
+      analysisContext.pinCompareSource(source);
       const modalTarget = selectedModalTargetInfo(context);
       const moduleId: AnalyzeModuleId = modalTarget
         ? modalTarget.isDispersion
@@ -3964,7 +4016,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           rightToolId: modalTarget ? "overlap" : "compare",
           ...(focus ? { focus } : {}),
         },
-        { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+        {
+          analysisContext,
+          ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+          ...(context.api ? { api: context.api } : {}),
+          layout: context.layout,
+        },
       );
       return {
         status: "completed",
@@ -3986,7 +4043,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       if (reason) {
         return { status: "failed", message: reason };
       }
-      const state = analysisContextStore.get();
+      const state = getStudyAnalysisContext(context).get();
       const selection = context.selection?.get() ?? null;
       const source = resolveStudyAnalyzeSource(context);
       const focus = resolveStudyFocusFromContext(context) ?? state.focus;
@@ -4024,7 +4081,12 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
             rightToolId: "export",
             ...(focus ? { focus } : {}),
           },
-          { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+          {
+            analysisContext: getStudyAnalysisContext(context),
+            ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+            ...(context.api ? { api: context.api } : {}),
+            layout: context.layout,
+          },
         );
       }
       return {
@@ -4107,12 +4169,16 @@ function studyCapabilityBlockedReason(
   return null;
 }
 
+function getStudyAnalysisContext(context: CommandContext): AnalysisContextStore {
+  return context.analysisContext ?? analysisContextStore;
+}
+
 function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | null {
   const input = studyCommandInputRecord(context.input);
   if (isAnalysisSourceLike(input?.source)) {
     return input.source;
   }
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   if (activeSource) return activeSource;
 
   const currentRun = context.resourceData?.[SIMULATION_RUN_CURRENT_PATH] as
@@ -4138,7 +4204,8 @@ function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | nu
   const inputRunId = typeof input?.runId === "string" && input.runId.trim() ? input.runId.trim() : null;
   const inputStageId = typeof input?.stageId === "string" && input.stageId.trim() ? input.stageId.trim() : null;
   const runId = inputRunId ?? refRunId ?? currentRun?.run_id ?? status?.run?.run_id ?? null;
-  const sessionId = currentRun?.session_id ?? status?.session?.session_id ?? null;
+  const sessionId =
+    currentRun?.session_id ?? status?.session?.session_id ?? context.api?.getActiveSessionId?.() ?? null;
   const stageId = inputStageId ?? refStageId;
   const discretizationRaw = status?.domain?.discretization?.toLowerCase();
   const discretization =
@@ -4150,10 +4217,15 @@ function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | nu
     return null;
   }
   const resolvedRunId = runId || "current";
+  const resolvedSessionId = sessionId || "current";
   return {
     kind: "active-study",
-    id: `active-study:${resolvedRunId}`,
-    sessionId: sessionId || "current",
+    id: buildActiveStudySourceId({
+      apiBaseUrl: context.api?.getBaseUrl?.(),
+      sessionId: resolvedSessionId,
+      runId: resolvedRunId,
+    }),
+    sessionId: resolvedSessionId,
     runId: resolvedRunId,
     ...(stageId ? { stageId } : {}),
     status: currentRun?.status === "running" ? "partial" : "completed",
@@ -4240,7 +4312,7 @@ function selectedModalTargetInfo(context: CommandContext): {
   const input = studyCommandInputRecord(context.input);
   const selection = context.selection?.get();
   const ref = selection?.ref;
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
 
   if (
     typeof input?.fieldId === "string" ||
@@ -4322,7 +4394,7 @@ function selectedResponseFieldTargetInfo(context: CommandContext): {
   const input = studyCommandInputRecord(context.input);
   const selection = context.selection?.get();
   const ref = selection?.ref;
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
 
   if (
     typeof input?.fieldId === "string" ||
@@ -4400,7 +4472,7 @@ function openDynamicsWorkbenchDisabledReason(context: CommandContext): string | 
     capabilities.eigen_modes === false &&
     capabilities.frequency_response === false &&
     capabilities.binary_fields === false &&
-    !analysisContextStore.get().activeSource
+    !getStudyAnalysisContext(context).get().activeSource
   ) {
     return "Active backend does not publish dynamics or analysis field capabilities.";
   }
@@ -4430,7 +4502,7 @@ function plotSelectedResponseFieldDisabledReason(context: CommandContext): strin
 }
 
 function animatePhaseDisabledReason(context: CommandContext): string | null {
-  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeField = getStudyAnalysisContext(context).get().activeResultFieldRef;
   const activeOverlay = context.analysisFieldOverlay?.getSnapshot?.() ?? null;
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
@@ -4447,7 +4519,7 @@ function animatePhaseDisabledReason(context: CommandContext): string | null {
 function compareSelectedPeakDisabledReason(context: CommandContext): string | null {
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   const hasPeakOrMode =
     activeSource !== null ||
     typeof input?.frequencyHz === "number" ||
@@ -4466,7 +4538,7 @@ function compareSelectedPeakDisabledReason(context: CommandContext): string | nu
 function exportSelectedMetadataDisabledReason(context: CommandContext): string | null {
   const input = studyCommandInputRecord(context.input);
   const ref = context.selection?.get()?.ref;
-  const activeSource = analysisContextStore.get().activeSource;
+  const activeSource = getStudyAnalysisContext(context).get().activeSource;
   if (!ref && !activeSource && !input) {
     return "Select a study stage, mode, peak, or active analysis source to export metadata.";
   }

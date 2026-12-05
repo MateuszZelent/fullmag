@@ -26,6 +26,8 @@ export const DEFAULT_FOLDER_BATCH_CONCURRENCY = 3;
 export interface RunFolderBatchRecipeOptions extends FolderBatchRunOptions {
   /** Target DerivedDatasetRegistry (defaults to singleton `derivedDatasetRegistry`). */
   readonly registry?: DerivedDatasetRegistry;
+  /** Optional workspace/backend owner key isolating derived datasets across workspaces. */
+  readonly ownerKey?: string;
 }
 
 export type FolderBatchRecipeSpec = Omit<TrajectoryPipelineSpec, "path"> & {
@@ -613,7 +615,14 @@ export async function runFolderBatchRecipe(
   };
 
   const isSyntheticBatch = Boolean(primaryPayload.isSynthetic);
+  const ownerKey = options.ownerKey;
+  const hasExplicitOwner = Boolean(ownerKey && ownerKey !== "default");
+  const scopedDerivedId = hasExplicitOwner ? `derived:${ownerKey}:${cacheKey}` : undefined;
+  const scopedLeaseId = hasExplicitOwner ? `lease:${ownerKey}:${cacheKey}` : undefined;
   const derivedDataset: DerivedDataset = registry.register({
+    ...(scopedDerivedId ? { id: scopedDerivedId } : {}),
+    ...(scopedLeaseId ? { payloadLeaseId: scopedLeaseId } : {}),
+    ...(ownerKey ? { ownerKey } : {}),
     cacheKey,
     label:
       options.label ??
@@ -637,7 +646,7 @@ export async function runFolderBatchRecipe(
     payload: primaryPayload,
   });
 
-  if (spec.persist_to_results && options.persistence) {
+  if (!cancelled && !controller.signal.aborted && spec.persist_to_results && options.persistence) {
     await options.persistence.saveRecord(source, {
       recordId: `recipe:${cacheKey}`,
       kind: "postprocess-recipe",

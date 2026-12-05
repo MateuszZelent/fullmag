@@ -2,7 +2,7 @@
 
 import { useAnalysisResultDatasetCatalogResource } from "@/kernel/resources/analysisResultResources";
 import { usePostprocessingDefinitionsResource } from "@/kernel/resources/postprocessingDefinitionResources";
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   ChevronsDownUp,
   ChevronsUpDown,
@@ -306,6 +306,19 @@ function planarMonitorTargetCapabilitiesFromResources({
 }
 
 export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
+  const kernelApi = kernel.api;
+  const apiBaseUrl = kernelApi?.getBaseUrl?.() ?? null;
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeActiveSessionId
+          ? kernelApi.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const activeTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
   const filterText = useExplorerStoreSelector((explorer) => explorer.filterText);
   const keyboardRow = useExplorerStoreSelector((explorer) => explorer.keyboardRow);
@@ -832,6 +845,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
               domainPresentation,
             },
             {
+              apiBaseUrl,
+              activeSessionId,
               activeAnalysisFieldOverlay,
               analysisDatasets: analysisDatasetCatalog.data?.items ?? null,
               artifacts: runtimeSnapshot.source.artifacts,
@@ -850,6 +865,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
             },
           )
         : buildExplorerTree(activeTab, {
+              apiBaseUrl,
+              activeSessionId,
               activeAnalysisFieldOverlay,
               analysisDefinitions: analysisDefinitions.data?.definitions ?? null,
               analysisDatasets: analysisDatasetCatalog.data?.items ?? null,
@@ -877,6 +894,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     activeBuild.data,
     latestSuccessfulBuild.data,
     activeTab,
+    apiBaseUrl,
+    activeSessionId,
     analysisDatasetCatalog.data,
     analysisDefinitions.data,
     crossSections,

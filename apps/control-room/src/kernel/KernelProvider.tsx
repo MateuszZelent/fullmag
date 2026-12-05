@@ -104,7 +104,8 @@ import { CameraRegistryController } from "./visualization/CameraRegistryControll
 import { AnalysisFieldOverlayController } from "./visualization/AnalysisFieldOverlayController";
 import { ModeCompositionController } from "./visualization/ModeCompositionController";
 import {
-  analysisContextStore,
+  createAnalysisContextStore,
+  createDerivedDatasetRegistry,
   createOpenAnalyzeForSourceCommand,
 } from "./analysis";
 import { ANALYSIS_FIELD_OVERLAY_COMMANDS } from "./visualization/analysisFieldOverlayCommandContributions";
@@ -289,9 +290,11 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   for (const cmd of POSTPROCESSING_DEFINITION_COMMANDS) {
     commands.register(cmd);
   }
+  const analysisContext = createAnalysisContextStore();
+  const derivedDatasets = createDerivedDatasetRegistry();
   commands.register(
     createOpenAnalyzeForSourceCommand({
-      analysisContext: analysisContextStore,
+      analysisContext,
       api,
       layout,
     }),
@@ -348,7 +351,8 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     savedRun,
     savedResultsPlayback,
     api,
-    analysisContext: analysisContextStore,
+    analysisContext,
+    derivedDatasets,
     analysisFieldOverlay,
     authoringHistory,
     objectEditSession,
@@ -1347,6 +1351,22 @@ export function KernelProvider({
 }: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
   const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
+
+  useEffect(() => {
+    let previousSessionId: string | null = kernel.api.getActiveSessionId();
+    return kernel.api.subscribeActiveSessionId((nextSessionId) => {
+      const activeSource = kernel.analysisContext?.get().activeSource ?? null;
+      const shouldReset =
+        (previousSessionId !== null && previousSessionId !== nextSessionId) ||
+        (nextSessionId !== null &&
+          activeSource?.kind === "active-study" &&
+          activeSource.sessionId !== nextSessionId);
+      previousSessionId = nextSessionId;
+      if (shouldReset) {
+        kernel.analysisContext?.reset();
+      }
+    });
+  }, [kernel]);
 
   useEffect(() => {
     if (connection?.sessionId !== undefined) {

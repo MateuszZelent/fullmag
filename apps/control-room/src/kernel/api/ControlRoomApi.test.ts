@@ -4166,11 +4166,11 @@ describe("ControlRoomApi", () => {
     });
   });
 
-  it("retires only the explicitly replaced session/epoch while keeping active session C and a recreated session-a at epoch 2 working", async () => {
+  it("retires only the explicitly replaced session/epoch while keeping active session C and a recreated session-a at epoch 7 working on /sessions/session-a", async () => {
     const diagnostics = new RequestDiagnosticsController();
-    const sessionCScope = "session=session-c&epoch=epoch-c&request_scope_epoch=api%3A5";
-    const replacedSessionAEpoch1Scope = "session=session-a&epoch=epoch-a&request_scope_epoch=api%3A1";
-    const recreatedSessionAEpoch2Scope = "session=session-a&epoch=epoch-a2&request_scope_epoch=api%3A2";
+    const sessionCScope = "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5";
+    const replacedSessionAEpoch1Scope = "session=session-a&epoch=epoch-a&request_scope_epoch=inst-1%3A1";
+    const recreatedSessionAEpoch7Scope = "session=session-a&epoch=epoch-a7&request_scope_epoch=inst-1%3A7";
     const requests: Array<{ path: string; scope: string | null }> = [];
 
     const api = new ControlRoomApi({
@@ -4184,9 +4184,12 @@ describe("ControlRoomApi", () => {
           scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
         });
         if (new URL(String(url)).pathname === SESSIONS_PATH) {
-          return jsonResponse({ session_id: "session-a" }, { status: 201 });
+          return jsonResponse(
+            { session_id: "session-a" },
+            { status: 201, headers: { "x-fullmag-api-instance": "inst-1" } },
+          );
         }
-        return jsonResponse({});
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": "inst-1" } });
       },
     });
 
@@ -4200,25 +4203,120 @@ describe("ControlRoomApi", () => {
       replace_session_epoch: 1,
     } as never);
 
-    // Requests carrying the replaced session-a@epoch=1 scope are aborted before reaching HTTP.
+    // Requests carrying the replaced session-a@inst-1:1 scope are aborted before reaching HTTP.
     await expect(
       api.sessions.current.status({ sessionScopeKey: replacedSessionAEpoch1Scope }),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(requests).toEqual([{ path: SESSIONS_PATH, scope: null }]);
     expect(diagnostics.list().filter(isRequestDiagnosticFailure)).toEqual([]);
 
-    // Active session C continues working cleanly.
+    // Active session C continues working cleanly on /v2/sessions/session-c/status.
     await api.sessions.current.status({ sessionScopeKey: sessionCScope });
     expect(requests.at(-1)).toEqual({
       path: "/v2/sessions/session-c/status",
       scope: sessionCScope,
     });
 
-    // A recreated session-a at epoch 2 continues working cleanly.
-    await api.sessions.current.status({ sessionScopeKey: recreatedSessionAEpoch2Scope });
+    // Activating recreated session-a at epoch 7 hits /v2/sessions/session-a/status with the new scope header.
+    api.setActiveSessionId("session-a");
+    await api.sessions.current.status({ sessionScopeKey: recreatedSessionAEpoch7Scope });
     expect(requests.at(-1)).toEqual({
-      path: "/v2/sessions/session-c/status",
-      scope: recreatedSessionAEpoch2Scope,
+      path: "/v2/sessions/session-a/status",
+      scope: recreatedSessionAEpoch7Scope,
+    });
+  });
+
+  it("does not block reopened session-a when replace_session_epoch was omitted or when an API restart reuses epoch 1 under a new api instance UUID", async () => {
+    // 1. Omitted replace_session_epoch while session-c is active (response creates session-b)
+    // MUST NOT insert a wildcard `null` retirement that would block a validly reopened session-a.
+    const omittedEpochRequests: Array<{ path: string; scope: string | null }> = [];
+    const omittedEpochApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      sessionId: "session-c",
+      getDiagnosticSessionScope: () =>
+        "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5",
+      fetchImpl: async (url, init) => {
+        omittedEpochRequests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse(
+            { session_id: "session-b" },
+            { status: 201, headers: { "x-fullmag-api-instance": "inst-1" } },
+          );
+        }
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": "inst-1" } });
+      },
+    });
+
+    await omittedEpochApi.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replacement-without-epoch",
+      precision: "double",
+      replace_current: true,
+      replace_session_id: "session-a",
+    } as never);
+
+    omittedEpochApi.setActiveSessionId("session-a");
+    const reopenedAScope = "session=session-a&epoch=epoch-a-reopened&request_scope_epoch=inst-1%3A7";
+    await omittedEpochApi.sessions.current.status({ sessionScopeKey: reopenedAScope });
+    expect(omittedEpochRequests.at(-1)).toEqual({
+      path: "/v2/sessions/session-a/status",
+      scope: reopenedAScope,
+    });
+
+    // 2. Retiring session-a at inst-1:1 MUST NOT block reopened session-a at inst-2:1 after an API restart.
+    const restartRequests: Array<{ path: string; scope: string | null }> = [];
+    let currentInstance = "inst-1";
+    const restartApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "session-c",
+      getDiagnosticSessionScope: () =>
+        "session=session-c&epoch=epoch-c&request_scope_epoch=inst-1%3A5",
+      fetchImpl: async (url, init) => {
+        restartRequests.push({
+          path: new URL(String(url)).pathname,
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+        });
+        if (new URL(String(url)).pathname === SESSIONS_PATH) {
+          return jsonResponse(
+            { session_id: "session-b" },
+            { status: 201, headers: { "x-fullmag-api-instance": currentInstance } },
+          );
+        }
+        return jsonResponse({}, { headers: { "x-fullmag-api-instance": currentInstance } });
+      },
+    });
+
+    await restartApi.sessions.create({
+      backend: "fdm",
+      device: "cpu",
+      name: "replace-inst1-epoch1",
+      precision: "double",
+      replace_current: true,
+      replace_session_id: "session-a",
+      replace_session_epoch: 1,
+    } as never);
+
+    // Stale inst-1:1 is locally aborted (0 extra HTTP calls).
+    await expect(
+      restartApi.sessions.current.status({
+        sessionScopeKey: "session=session-a&epoch=epoch-old&request_scope_epoch=inst-1%3A1",
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(restartRequests).toHaveLength(1);
+
+    // API restarts as inst-2 and reopens session-a reusing numeric epoch 1 (inst-2:1).
+    currentInstance = "inst-2";
+    restartApi.setActiveSessionId("session-a");
+    const restartedInst2Scope = "session=session-a&epoch=epoch-inst2&request_scope_epoch=inst-2%3A1";
+    await restartApi.sessions.current.status({ sessionScopeKey: restartedInst2Scope });
+    expect(restartRequests.at(-1)).toEqual({
+      path: "/v2/sessions/session-a/status",
+      scope: restartedInst2Scope,
     });
   });
 

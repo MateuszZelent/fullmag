@@ -41,10 +41,10 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -76,6 +76,10 @@ const BRIDGE_HTTPS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_STOP_POLL_SLICE: Duration = Duration::from_millis(100);
 const MAX_TLS_RELAY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_DNS_RESOLVERS: usize = 8;
+#[cfg(not(unix))]
+const MAX_CONCURRENT_FALLBACK_CONNECTORS: usize = 8;
+const WS_RELAY_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowBridgeTimeouts {
@@ -234,6 +238,85 @@ impl WindowBridgeSessionBootstrap {
     }
 }
 
+struct ActiveRelaySocketRegistry {
+    next_id: AtomicU64,
+    sockets: Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl Default for ActiveRelaySocketRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            sockets: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct ActiveRelaySocketGuard<'a> {
+    registry: &'a ActiveRelaySocketRegistry,
+    ids: Vec<u64>,
+}
+
+impl Drop for ActiveRelaySocketGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .sockets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in self.ids.drain(..) {
+            map.remove(&id);
+        }
+    }
+}
+
+impl ActiveRelaySocketRegistry {
+    fn register_pair<'a>(
+        &'a self,
+        client: &TcpStream,
+        upstream: &TcpStream,
+        stop: &AtomicBool,
+    ) -> Option<ActiveRelaySocketGuard<'a>> {
+        let mut ids = Vec::with_capacity(2);
+        let mut map = self
+            .sockets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if stop.load(Ordering::Acquire) {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+            return None;
+        }
+        if let Ok(clone) = client.try_clone() {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            map.insert(id, clone);
+            ids.push(id);
+        }
+        if let Ok(clone) = upstream.try_clone() {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            map.insert(id, clone);
+            ids.push(id);
+        }
+        Some(ActiveRelaySocketGuard {
+            registry: self,
+            ids,
+        })
+    }
+
+    fn shutdown_all(&self) {
+        let drained: Vec<TcpStream> = {
+            let mut map = self
+                .sockets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.drain().map(|(_, stream)| stream).collect()
+        };
+        for stream in drained {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 struct WindowBridgeState {
     bridge_port: u16,
     upstream: ApiEndpoint,
@@ -245,6 +328,7 @@ struct WindowBridgeState {
     loopback_client: VerifiedLoopbackHttpClient,
     stop: Arc<AtomicBool>,
     timeouts: WindowBridgeTimeouts,
+    active_relay_sockets: Arc<ActiveRelaySocketRegistry>,
 }
 
 pub struct LocalAuthorizedWindowBridge {
@@ -255,6 +339,7 @@ pub struct LocalAuthorizedWindowBridge {
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    active_relay_sockets: Arc<ActiveRelaySocketRegistry>,
 }
 
 fn generate_256_bit_secret() -> String {
@@ -330,6 +415,7 @@ impl LocalAuthorizedWindowBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_relay_sockets = Arc::new(ActiveRelaySocketRegistry::default());
         let state = Arc::new(WindowBridgeState {
             bridge_port: port,
             upstream: ApiEndpoint {
@@ -345,6 +431,7 @@ impl LocalAuthorizedWindowBridge {
             loopback_client: VerifiedLoopbackHttpClient::new(),
             stop: Arc::clone(&stop),
             timeouts,
+            active_relay_sockets: Arc::clone(&active_relay_sockets),
         });
 
         let stop_thread = Arc::clone(&stop);
@@ -392,6 +479,7 @@ impl LocalAuthorizedWindowBridge {
             stop,
             accept_thread: Some(accept_thread),
             workers,
+            active_relay_sockets,
         })
     }
 
@@ -461,6 +549,7 @@ impl LocalAuthorizedWindowBridge {
 impl Drop for LocalAuthorizedWindowBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.active_relay_sockets.shutdown_all();
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(50),
@@ -1094,12 +1183,82 @@ fn status_forbids_content_length_and_body(status: u16) -> bool {
     (100..200).contains(&status) || status == 204 || status == 304
 }
 
+#[derive(Debug)]
+struct BlockingHelperSaturatedError(&'static str);
+
+impl std::fmt::Display for BlockingHelperSaturatedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BlockingHelperSaturatedError {}
+
+struct BlockingHelperLimiter {
+    in_flight: AtomicUsize,
+    max_concurrent: usize,
+}
+
+struct BlockingHelperPermit(&'static BlockingHelperLimiter);
+
+impl Drop for BlockingHelperPermit {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl BlockingHelperLimiter {
+    const fn new(max_concurrent: usize) -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            max_concurrent,
+        }
+    }
+
+    fn try_acquire(&'static self, limit_override: Option<usize>) -> Option<BlockingHelperPermit> {
+        let cap = limit_override.unwrap_or(self.max_concurrent).max(1);
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= cap {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(BlockingHelperPermit(self)),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+}
+
+static DNS_RESOLVER_LIMITER: BlockingHelperLimiter =
+    BlockingHelperLimiter::new(MAX_CONCURRENT_DNS_RESOLVERS);
+
+#[cfg(not(unix))]
+static FALLBACK_CONNECT_LIMITER: BlockingHelperLimiter =
+    BlockingHelperLimiter::new(MAX_CONCURRENT_FALLBACK_CONNECTORS);
+
 fn is_timeout_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.kind() == ErrorKind::TimedOut)
     })
+}
+
+fn is_saturated_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<BlockingHelperSaturatedError>().is_some())
 }
 
 fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
@@ -1520,6 +1679,13 @@ fn handle_http_forward(
                     "window_bridge_upstream_timeout",
                     &format!("Pinned Fullmag API upstream timed out: {error}"),
                 );
+            } else if is_saturated_error(&error) {
+                write_simple_json_response(
+                    client_stream,
+                    "503 Service Unavailable",
+                    "window_bridge_upstream_saturated",
+                    &format!("Pinned Fullmag API upstream helper concurrency limit reached: {error}"),
+                );
             } else {
                 write_simple_json_response(
                     client_stream,
@@ -1817,6 +1983,43 @@ fn handle_websocket_upgrade(
     handle_loopback_http_websocket_upgrade(client_stream, client_leftover, request, state);
 }
 
+#[cfg(test)]
+static TEST_WS_RELAY_WRITE_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+fn write_all_relay_cancellable(
+    writer: &mut TcpStream,
+    mut bytes: &[u8],
+    stop: &AtomicBool,
+    peer_done: &AtomicBool,
+    stall_timeout: Duration,
+) -> bool {
+    let _ = writer.set_write_timeout(Some(BRIDGE_STOP_POLL_SLICE));
+    let mut last_progress = Instant::now();
+    while !bytes.is_empty() {
+        if stop.load(Ordering::Acquire) || peer_done.load(Ordering::Acquire) {
+            return false;
+        }
+        if last_progress.elapsed() >= stall_timeout {
+            return false;
+        }
+        match writer.write(bytes) {
+            Ok(0) => return false,
+            Ok(n) => {
+                bytes = &bytes[n..];
+                last_progress = Instant::now();
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                #[cfg(test)]
+                TEST_WS_RELAY_WRITE_BLOCKED.store(true, Ordering::Release);
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn relay_plain_tcp_one_way(
     mut reader: TcpStream,
     mut writer: TcpStream,
@@ -1824,7 +2027,7 @@ fn relay_plain_tcp_one_way(
     peer_done: &AtomicBool,
 ) {
     let _ = reader.set_read_timeout(Some(BRIDGE_STOP_POLL_SLICE));
-    let _ = writer.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = writer.set_write_timeout(Some(BRIDGE_STOP_POLL_SLICE));
     let mut buf = [0u8; 8192];
     loop {
         if stop.load(Ordering::Acquire) || peer_done.load(Ordering::Acquire) {
@@ -1833,7 +2036,13 @@ fn relay_plain_tcp_one_way(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
+                if !write_all_relay_cancellable(
+                    &mut writer,
+                    &buf[..n],
+                    stop,
+                    peer_done,
+                    WS_RELAY_WRITE_STALL_TIMEOUT,
+                ) {
                     break;
                 }
             }
@@ -1845,7 +2054,12 @@ fn relay_plain_tcp_one_way(
         }
     }
     peer_done.store(true, Ordering::Release);
-    let _ = writer.shutdown(Shutdown::Write);
+    if stop.load(Ordering::Acquire) {
+        let _ = writer.shutdown(Shutdown::Both);
+        let _ = reader.shutdown(Shutdown::Both);
+    } else {
+        let _ = writer.shutdown(Shutdown::Write);
+    }
 }
 
 enum WsUpgradeHeaderReadError {
@@ -1939,22 +2153,24 @@ fn handle_loopback_http_websocket_upgrade(
     let upgrade_req = build_upstream_ws_upgrade_request(request, state);
     let _ = upstream_reader
         .get_mut()
-        .set_write_timeout(Some(Duration::from_secs(10)));
-    let _ = upstream_reader
-        .get_mut()
         .set_read_timeout(Some(BRIDGE_STOP_POLL_SLICE));
-    if upstream_reader
-        .get_mut()
-        .write_all(upgrade_req.as_bytes())
-        .is_err()
+    if write_all_cancellable(
+        upstream_reader.get_mut(),
+        upgrade_req.as_bytes(),
+        &state.stop,
+        Duration::from_secs(10),
+    )
+    .is_err()
         || upstream_reader.get_mut().flush().is_err()
     {
-        write_simple_json_response(
-            &mut client_stream,
-            "502 Bad Gateway",
-            "window_bridge_ws_upgrade_write_failed",
-            "Failed to send WebSocket upgrade request to verified upstream",
-        );
+        if !state.stop.load(Ordering::Acquire) {
+            write_simple_json_response(
+                &mut client_stream,
+                "502 Bad Gateway",
+                "window_bridge_ws_upgrade_write_failed",
+                "Failed to send WebSocket upgrade request to verified upstream",
+            );
+        }
         return;
     }
 
@@ -2014,7 +2230,15 @@ fn handle_loopback_http_websocket_upgrade(
     let upstream_leftover = upstream_reader.buffer().to_vec();
     let mut upstream_stream = upstream_reader.into_inner();
 
-    if client_stream.write_all(&resp_header_buf).is_err() || client_stream.flush().is_err() {
+    if write_all_cancellable(
+        &mut client_stream,
+        &resp_header_buf,
+        &state.stop,
+        BRIDGE_CLIENT_IDLE_TIMEOUT,
+    )
+    .is_err()
+        || client_stream.flush().is_err()
+    {
         return;
     }
     if status_code != 101 {
@@ -2022,13 +2246,37 @@ fn handle_loopback_http_websocket_upgrade(
     }
 
     // 3. Flush any already-buffered post-upgrade bytes in both directions, then
-    //    relay raw WebSocket frames bidirectionally with prompt shutdown cancellation.
-    if !upstream_leftover.is_empty() && client_stream.write_all(&upstream_leftover).is_err() {
+    //    register active relay sockets so `Drop` interrupts stalled writes promptly.
+    if !upstream_leftover.is_empty()
+        && write_all_cancellable(
+            &mut client_stream,
+            &upstream_leftover,
+            &state.stop,
+            WS_RELAY_WRITE_STALL_TIMEOUT,
+        )
+        .is_err()
+    {
         return;
     }
-    if !client_leftover.is_empty() && upstream_stream.write_all(&client_leftover).is_err() {
+    if !client_leftover.is_empty()
+        && write_all_cancellable(
+            &mut upstream_stream,
+            &client_leftover,
+            &state.stop,
+            WS_RELAY_WRITE_STALL_TIMEOUT,
+        )
+        .is_err()
+    {
         return;
     }
+
+    let Some(_relay_guard) = state.active_relay_sockets.register_pair(
+        &client_stream,
+        &upstream_stream,
+        &state.stop,
+    ) else {
+        return;
+    };
 
     let (Ok(c_read), Ok(u_write)) = (client_stream.try_clone(), upstream_stream.try_clone()) else {
         return;
@@ -2097,6 +2345,9 @@ static TEST_DNS_RESOLVER: std::sync::RwLock<Option<TestDnsResolverFn>> =
     std::sync::RwLock::new(None);
 
 #[cfg(test)]
+static TEST_DNS_RESOLVER_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
 static TEST_TCP_CONNECT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 fn resolve_upstream_addrs_cancellable(
@@ -2133,11 +2384,24 @@ fn resolve_upstream_addrs_cancellable(
     }
 
     let is_loopback = is_loopback_host(&normalized);
+    #[cfg(test)]
+    let limit_override = {
+        let configured = TEST_DNS_RESOLVER_LIMIT.load(Ordering::Acquire);
+        (configured > 0).then_some(configured)
+    };
+    #[cfg(not(test))]
+    let limit_override: Option<usize> = None;
+    let Some(dns_permit) = DNS_RESOLVER_LIMITER.try_acquire(limit_override) else {
+        return Err(anyhow::Error::new(BlockingHelperSaturatedError(
+            "HTTPS DNS resolver concurrency limit reached",
+        )));
+    };
     let resolve_host = normalized.clone();
     let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<SocketAddr>>>(1);
     thread::Builder::new()
         .name("fullmag-bridge-dns".to_string())
         .spawn(move || {
+            let _permit = dns_permit;
             #[cfg(test)]
             let custom = TEST_DNS_RESOLVER
                 .read()
@@ -2435,10 +2699,17 @@ fn connect_tcp_addr_cancellable(
             format!("timed out connecting to {addr}"),
         ));
     }
+    let Some(connect_permit) = FALLBACK_CONNECT_LIMITER.try_acquire(None) else {
+        return Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            BlockingHelperSaturatedError("HTTPS TCP connect helper concurrency limit reached"),
+        ));
+    };
     let (tx, rx) = mpsc::sync_channel::<std::io::Result<TcpStream>>(1);
     thread::Builder::new()
         .name("fullmag-bridge-connect".to_string())
         .spawn(move || {
+            let _permit = connect_permit;
             let _ = tx.send(TcpStream::connect_timeout(&addr, initial_remaining));
         })?;
     loop {
@@ -2580,6 +2851,8 @@ fn handle_https_websocket_upgrade(
             if !state.stop.load(Ordering::Acquire) {
                 let status = if is_timeout_error(&error) {
                     "504 Gateway Timeout"
+                } else if is_saturated_error(&error) {
+                    "503 Service Unavailable"
                 } else {
                     "502 Bad Gateway"
                 };
@@ -2713,14 +2986,30 @@ fn handle_https_websocket_upgrade(
             }
         };
 
-    if client_stream.write_all(&resp_header_bytes).is_err() || client_stream.flush().is_err() {
+    if write_all_cancellable(
+        &mut client_stream,
+        &resp_header_bytes,
+        &state.stop,
+        BRIDGE_CLIENT_IDLE_TIMEOUT,
+    )
+    .is_err()
+        || client_stream.flush().is_err()
+    {
         return;
     }
     if status_code != 101 {
         return;
     }
 
-    // 3. Full-duplex non-blocking TLS relay with stop-flag cancellation.
+    // 3. Register active relay sockets and run full-duplex non-blocking TLS relay
+    //    with immediate shutdown cancellation on bridge `Drop`.
+    let Some(_relay_guard) = state.active_relay_sockets.register_pair(
+        &client_stream,
+        &upstream_tcp,
+        &state.stop,
+    ) else {
+        return;
+    };
     relay_client_and_tls_upstream(
         client_stream,
         upstream_tcp,
@@ -3064,7 +3353,6 @@ mod tests {
         TEST_HTTPS_ROOT_CERT_PEM,
     };
     use std::process::{Command as ProcessCommand, Stdio};
-    use std::sync::atomic::AtomicUsize;
 
     static TEST_TLS_ROOT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -5806,5 +6094,290 @@ mod tests {
         drop(bridge);
         stop.store(true, Ordering::Release);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn bridge_drop_interrupts_ws_relay_with_full_outgoing_send_buffer_promptly() {
+        let _lock = TEST_TLS_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let uuid = "f0f0f0f0-f0f0-40f0-80f0-f0f0f0f0f0f0";
+        let secret = "p2-1-ws-full-buffer-drop-secret";
+
+        TEST_WS_RELAY_WRITE_BLOCKED.store(false, Ordering::Release);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind flood WS upstream");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let stop_conn = Arc::clone(&stop_srv);
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let mut reader = BufReader::new(&mut stream);
+                            while let Some(req) = read_http_req_on_socket(&mut reader) {
+                                let first = req.lines().next().unwrap_or_default();
+                                if first.starts_with("GET /healthz ") {
+                                    let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {uuid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if first.starts_with("GET /v2/sessions/s1/events/ws ")
+                                    && req.to_ascii_lowercase().contains("upgrade: websocket")
+                                {
+                                    let resp = format!(
+                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: flood-ok\r\nSec-WebSocket-Protocol: fullmag.live.v1\r\nx-fullmag-api-instance: {uuid}\r\n\r\n"
+                                    );
+                                    if reader.get_mut().write_all(resp.as_bytes()).is_err()
+                                        || reader.get_mut().flush().is_err()
+                                    {
+                                        return;
+                                    }
+                                    // Continuously flood downstream bytes to completely saturate
+                                    // the bridge's outgoing client TCP send buffer while the client
+                                    // deliberately never reads post-upgrade data.
+                                    let flood = vec![0x5Au8; 64 * 1024];
+                                    while !stop_conn.load(Ordering::Acquire) {
+                                        match reader.get_mut().write(&flood) {
+                                            Ok(0) => break,
+                                            Ok(_) => {}
+                                            Err(err)
+                                                if matches!(
+                                                    err.kind(),
+                                                    ErrorKind::WouldBlock
+                                                        | ErrorKind::TimedOut
+                                                        | ErrorKind::Interrupted
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bridge = LocalAuthorizedWindowBridge::start(
+            ApiEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+        )
+        .expect("start flood WS bridge");
+        let ws_auth = bridge.session_bootstrap().to_ws_auth_subprotocol();
+
+        // Connect WS client with a small receive buffer and STOP reading right after
+        // the 101 headers so the bridge's relay write path hits a full send buffer.
+        let mut ws = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rcvbuf: libc::c_int = 4096;
+            // SAFETY: Valid socket FD and `libc::c_int` buffer size option.
+            unsafe {
+                let _ = libc::setsockopt(
+                    ws.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&rcvbuf as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ws.write_all(
+            format!(
+                "GET /v2/sessions/s1/events/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: fullmag.live.v1, {ws_auth}\r\n\r\n",
+                bridge.port(),
+                bridge.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut ws_reader = BufReader::new(ws);
+        let mut ws_head = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(ws_reader.read_line(&mut line).unwrap() > 0);
+            ws_head.push_str(&line);
+            if ws_head.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(ws_head.starts_with("HTTP/1.1 101 "), "{ws_head}");
+
+        // Wait until the bridge's relay writer genuinely blocks on the full send buffer.
+        let wait_blocked = Instant::now() + Duration::from_secs(5);
+        while !TEST_WS_RELAY_WRITE_BLOCKED.load(Ordering::Acquire) && Instant::now() < wait_blocked
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            TEST_WS_RELAY_WRITE_BLOCKED.load(Ordering::Acquire),
+            "WS relay should have encountered full outgoing send buffer backpressure before Drop"
+        );
+
+        // Drop MUST interrupt the blocked relay write and join all workers far below
+        // the 10s WS_RELAY_WRITE_STALL_TIMEOUT!
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "bridge Drop blocked on full WS relay send buffer: took {:?}",
+            drop_start.elapsed()
+        );
+
+        drop(ws_reader);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn https_bridge_bounds_concurrent_dns_resolver_helpers_under_cancelled_lookups() {
+        let _lock = TEST_TLS_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let uuid = "f1f1f1f1-f1f1-41f1-81f1-f1f1f1f1f1f1";
+        let secret = "p2-1-dns-limiter-secret";
+
+        struct ResetDnsTestHooks;
+        impl Drop for ResetDnsTestHooks {
+            fn drop(&mut self) {
+                TEST_DNS_RESOLVER_LIMIT.store(0, Ordering::Release);
+                *TEST_DNS_RESOLVER
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        }
+        let _hooks_reset = ResetDnsTestHooks;
+
+        // Wait briefly in case any prior test's detached DNS thread is still releasing its permit.
+        let wait_idle = Instant::now() + Duration::from_secs(2);
+        while DNS_RESOLVER_LIMITER.in_flight() > 0 && Instant::now() < wait_idle {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(DNS_RESOLVER_LIMITER.in_flight(), 0);
+
+        TEST_DNS_RESOLVER_LIMIT.store(2, Ordering::Release);
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let release_dns = Arc::new(AtomicBool::new(false));
+        {
+            let started = Arc::clone(&started_count);
+            let release = Arc::clone(&release_dns);
+            *TEST_DNS_RESOLVER.write().unwrap() = Some(Arc::new(move |_host, _port| {
+                started.fetch_add(1, Ordering::AcqRel);
+                let limit = Instant::now() + Duration::from_secs(15);
+                while !release.load(Ordering::Acquire) && Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "blocked DNS helper released",
+                ))
+            }));
+        }
+
+        let bridge = LocalAuthorizedWindowBridge::start_with_timeouts(
+            ApiEndpoint {
+                scheme: "https".to_string(),
+                host: "saturated-dns.example".to_string(),
+                port: 443,
+            },
+            uuid.to_string(),
+            secret.to_string(),
+            WindowBridgeTimeouts {
+                https_connect: Duration::from_millis(200),
+                https_header: Duration::from_secs(5),
+                https_idle: Duration::from_secs(5),
+            },
+        )
+        .expect("start DNS limiter bridge");
+        let api_bearer = bridge.session_bootstrap().to_bearer_header_value();
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // First two timed-out requests occupy both DNS resolver permits (cap = 2).
+        for _ in 0..2 {
+            let resp = http
+                .get(format!("{}/v2/sessions", bridge.base_url()))
+                .header(reqwest::header::AUTHORIZATION, &api_bearer)
+                .send()
+                .expect("timed-out DNS lookup should return 504");
+            assert_eq!(resp.status().as_u16(), 504);
+        }
+        assert_eq!(started_count.load(Ordering::Acquire), 2);
+        assert_eq!(DNS_RESOLVER_LIMITER.in_flight(), 2);
+
+        // Subsequent requests MUST fail closed immediately with 503 WITHOUT spawning
+        // additional detached resolver threads!
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let resp = http
+                .get(format!("{}/v2/sessions", bridge.base_url()))
+                .header(reqwest::header::AUTHORIZATION, &api_bearer)
+                .send()
+                .expect("saturated DNS limiter should fail closed with 503");
+            assert_eq!(resp.status().as_u16(), 503);
+            assert!(
+                t0.elapsed() < Duration::from_millis(150),
+                "saturated DNS rejection should fail immediately, took {:?}",
+                t0.elapsed()
+            );
+        }
+        assert_eq!(
+            started_count.load(Ordering::Acquire),
+            2,
+            "DNS limiter must never spawn more helper threads than its cap"
+        );
+        assert_eq!(DNS_RESOLVER_LIMITER.in_flight(), 2);
+
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "bridge Drop with saturated DNS limiter must complete in < 1s, took {:?}",
+            drop_start.elapsed()
+        );
+
+        // Releasing the blocked test lookups cleanly restores all permits to 0.
+        release_dns.store(true, Ordering::Release);
+        let wait_released = Instant::now() + Duration::from_secs(3);
+        while DNS_RESOLVER_LIMITER.in_flight() > 0 && Instant::now() < wait_released {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            DNS_RESOLVER_LIMITER.in_flight(),
+            0,
+            "all DNS resolver permits must be returned once helper threads exit"
+        );
     }
 }

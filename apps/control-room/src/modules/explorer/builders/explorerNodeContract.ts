@@ -24,6 +24,10 @@ import type { PinnedQuickChart } from "@/kernel/workspace/quickChartWorkspace";
 import type { ExplorerNode, ExplorerNodeStatus } from "../explorerTypes";
 import type { RuntimeResourceSnapshot } from "./runtimeExplorerSnapshot";
 export interface ExplorerTreeResources {
+  /** Optional API base URL of the owning ControlRoomApi for session-scoped Analyze sources. */
+  apiBaseUrl?: string | null;
+  /** Optional active session ID of the owning ControlRoomApi when currentRun omits session_id. */
+  activeSessionId?: string | null;
   /** Optional pre-inspected Analyze source capabilities for living shortcuts. */
   analysisCapabilities?: AnalysisSourceCapabilities | null;
   /** User-created Results nodes saved with the project (ADR 0054). */

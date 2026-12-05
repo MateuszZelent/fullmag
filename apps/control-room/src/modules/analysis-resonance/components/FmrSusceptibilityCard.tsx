@@ -3,7 +3,7 @@
 import { useCallback, type JSX } from "react";
 import type { EChartsOption } from "echarts";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import {
   minMaxFinite,
   ScientificEChart,
@@ -46,6 +46,7 @@ const FIT_MODEL_OPTIONS: readonly { label: string; value: ResonanceFitModel }[] 
  * - Interactive A/B cursor fit window + inline non-modal Lorentzian/Dyson fit (f_r, Delta f, Q, phi + residuals)
  */
 export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const antennaPreset = useResonanceSelector((s) => s.antennaPreset);
   const fitModel = useResonanceSelector((s) => s.fitModel);
   const showChiImag = useResonanceSelector((s) => s.showChiImag);
@@ -245,11 +246,11 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
     (params: ScientificEChartPointSelectParams) => {
       const fGHz = spec.freqsGHz[params.dataIndex];
       if (fGHz !== undefined && Number.isFinite(fGHz)) {
-        analysisContextStore.patchFocus({ frequencyHz: fGHz * 1e9 });
+        analysisContext.patchFocus({ frequencyHz: fGHz * 1e9 });
         resonanceModuleStore.patchState({ selectedFreqGHz: fGHz });
       }
     },
-    [spec.freqsGHz],
+    [analysisContext, spec.freqsGHz],
   );
 
   return (

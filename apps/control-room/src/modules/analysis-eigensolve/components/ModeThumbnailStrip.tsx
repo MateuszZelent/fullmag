@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, type JSX } from "react";
+import { useContext, useEffect, useRef, type JSX } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import { Badge } from "@/shared/ui/Badge";
@@ -91,6 +92,8 @@ export function ModeThumbnailStrip({
   modes,
   selectedModeId,
 }: ModeThumbnailStripProps): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const analysisContext = kernel?.analysisContext ?? analysisContextStore;
   const sortBy = useEigensolveSelector((s) => s.sortBy);
 
   return (
@@ -146,7 +149,7 @@ export function ModeThumbnailStrip({
                 aria-selected={isSelected}
                 onClick={() => {
                   eigensolveModuleStore.patchState({ selectedModeId: mode.id });
-                  selectEigenModeIntoContext(mode, analysisContextStore);
+                  selectEigenModeIntoContext(mode, analysisContext);
                 }}
                 style={{
                   display: "flex",

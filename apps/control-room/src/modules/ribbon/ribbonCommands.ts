@@ -1,8 +1,10 @@
 import {
   analysisContextStore,
   ANALYZE_VIEWPORT_MODULE_ID,
+  buildActiveStudySourceId,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
+  type AnalysisContextStore,
   type AnalysisSource,
   type AnalyzeModuleId,
   type AnalyzeSplitMode,
@@ -248,7 +250,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "charts" &&
@@ -266,7 +268,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-3d" &&
@@ -285,7 +287,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-3d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-3d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "charts", splitMode: "split-3d" }),
   },
   {
@@ -310,7 +312,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().activeModuleId === "analysis.postprocess",
+      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.postprocess",
     run: (context) => openRibbonAnalyzeTarget(context, { moduleId: "analysis.postprocess" }),
   },
   {
@@ -323,7 +325,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().activeModuleId === "analysis.runs",
+      getRibbonAnalysisContext(context).get().activeModuleId === "analysis.runs",
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
         moduleId: "analysis.runs",
@@ -340,7 +342,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: async (context) => {
       const source = resolveRibbonAnalysisSource(context);
-      analysisContextStore.pinCompareSource(source);
+      getRibbonAnalysisContext(context).pinCompareSource(source);
       return openRibbonAnalyzeTarget(context, {
         moduleId: "analysis.runs",
         rightToolId: "compare",
@@ -357,7 +359,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "compare-ab",
+      getRibbonAnalysisContext(context).get().splitMode === "compare-ab",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "compare-ab" }),
   },
   {
@@ -369,7 +371,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "charts" &&
@@ -387,7 +389,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-2d" &&
@@ -405,7 +407,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) => {
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       return (
         context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
         state.viewSurface === "analyze-3d" &&
@@ -424,7 +426,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-2d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-2d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-2d" }),
   },
   {
@@ -437,7 +439,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
       context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
-      analysisContextStore.get().splitMode === "split-3d",
+      getRibbonAnalysisContext(context).get().splitMode === "split-3d",
     run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-3d" }),
   },
   {
@@ -450,7 +452,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
-        moduleId: analysisContextStore.get().activeModuleId,
+        moduleId: getRibbonAnalysisContext(context).get().activeModuleId,
         rightToolId: "export",
       }),
   },
@@ -463,7 +465,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     isEnabled: () => true,
     run: async (context) => {
       const source = resolveRibbonAnalysisSource(context);
-      const state = analysisContextStore.get();
+      const state = getRibbonAnalysisContext(context).get();
       const snippet = buildRibbonAnalysisPythonSnippet(source, state.activeModuleId);
       try {
         if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -494,7 +496,7 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     run: (context) =>
       openRibbonAnalyzeTarget(context, {
-        moduleId: analysisContextStore.get().activeModuleId,
+        moduleId: getRibbonAnalysisContext(context).get().activeModuleId,
         rightToolId: "export",
       }),
   },
@@ -755,8 +757,12 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
   },
 ];
 
+function getRibbonAnalysisContext(context: CommandContext): AnalysisContextStore {
+  return context.analysisContext ?? analysisContextStore;
+}
+
 function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
-  const active = analysisContextStore.get().activeSource;
+  const active = getRibbonAnalysisContext(context).get().activeSource;
   if (active) return active;
 
   const rawStatus = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
@@ -773,7 +779,11 @@ function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
 
   return {
     kind: "active-study",
-    id: `active-study:${runId}`,
+    id: buildActiveStudySourceId({
+      apiBaseUrl: context.api?.getBaseUrl?.(),
+      sessionId,
+      runId,
+    }),
     sessionId,
     runId,
     status: "completed",
@@ -794,6 +804,7 @@ async function openRibbonAnalyzeTarget(
   if (!context.layout) {
     return { status: "failed", message: "Workspace layout is unavailable." };
   }
+  const analysisContext = getRibbonAnalysisContext(context);
   const source = resolveRibbonAnalysisSource(context);
   const outcome = await openAnalyzeForSource(
     {
@@ -803,7 +814,12 @@ async function openRibbonAnalyzeTarget(
       ...(options.splitMode ? { splitMode: options.splitMode } : {}),
       ...(options.viewSurface ? { viewSurface: options.viewSurface } : {}),
     },
-    { ...(context.api ? { api: context.api } : {}), layout: context.layout },
+    {
+      analysisContext,
+      ...(context.derivedDatasets ? { derivedRegistry: context.derivedDatasets } : {}),
+      ...(context.api ? { api: context.api } : {}),
+      layout: context.layout,
+    },
   );
   return {
     status: "completed",
@@ -822,11 +838,12 @@ function applyAnalyzeSurfaceLayout(
   if (!context.layout) {
     return { status: "failed", message: "Workspace layout is unavailable." };
   }
+  const analysisContext = getRibbonAnalysisContext(context);
   if (patch.viewSurface !== undefined) {
-    analysisContextStore.setViewSurface(patch.viewSurface);
+    analysisContext.setViewSurface(patch.viewSurface);
   }
   if (patch.splitMode !== undefined) {
-    analysisContextStore.setSplitMode(patch.splitMode);
+    analysisContext.setSplitMode(patch.splitMode);
   }
   context.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
   context.layout.setFocusedSlot("viewport-main");

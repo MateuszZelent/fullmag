@@ -23,6 +23,7 @@ export interface DerivedPayloadPutResult {
 
 export interface RegisterDerivedDatasetInput<TPayload = unknown> {
   readonly id?: string;
+  readonly ownerKey?: string;
   readonly cacheKey: string;
   readonly label: string;
   readonly parentSourceId: string;
@@ -257,6 +258,7 @@ export class DerivedDatasetRegistry {
 
     const record: DerivedDataset = {
       id,
+      ...(input.ownerKey ? { ownerKey: input.ownerKey } : {}),
       cacheKey: input.cacheKey,
       label: input.label,
       parentSourceId: input.parentSourceId,
@@ -295,10 +297,22 @@ export class DerivedDatasetRegistry {
     return Array.from(this.datasets.values());
   }
 
-  listForSource(sourceId: string): readonly DerivedDataset[] {
+  listForSource(sourceId: string, ownerKey?: string): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
-      if (dataset.parentSourceId === sourceId) {
+      if (dataset.parentSourceId !== sourceId) continue;
+      if (ownerKey !== undefined && dataset.ownerKey !== undefined && dataset.ownerKey !== ownerKey) {
+        continue;
+      }
+      results.push(dataset);
+    }
+    return results;
+  }
+
+  listForOwner(ownerKey: string): readonly DerivedDataset[] {
+    const results: DerivedDataset[] = [];
+    for (const dataset of this.datasets.values()) {
+      if (dataset.ownerKey === undefined || dataset.ownerKey === ownerKey) {
         results.push(dataset);
       }
     }
@@ -308,10 +322,14 @@ export class DerivedDatasetRegistry {
   listForModule(
     moduleId: AnalyzeModuleId,
     sourceId?: string,
+    ownerKey?: string,
   ): readonly DerivedDataset[] {
     const results: DerivedDataset[] = [];
     for (const dataset of this.datasets.values()) {
       if (sourceId !== undefined && dataset.parentSourceId !== sourceId) continue;
+      if (ownerKey !== undefined && dataset.ownerKey !== undefined && dataset.ownerKey !== ownerKey) {
+        continue;
+      }
       if (dataset.compatibleModules.includes(moduleId)) {
         results.push(dataset);
       }

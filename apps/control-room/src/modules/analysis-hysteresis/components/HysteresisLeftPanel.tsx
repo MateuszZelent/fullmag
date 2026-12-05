@@ -5,9 +5,10 @@ import { Camera, Magnet, Search } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
   getAnalysisSourceAdapterRegistryForApi,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisContextStore,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
@@ -45,13 +46,16 @@ const BRANCH_PILLS: readonly { readonly id: HysteresisViewMode; readonly label: 
 ];
 
 export function HysteresisLeftPanel({
-  store = analysisContextStore,
+  store: explicitStore,
   viewStore: explicitViewStore,
 }: HysteresisLeftPanelProps) {
+  const store = useAnalysisContextStore(explicitStore);
+  const derivedRegistry = useDerivedDatasetRegistry();
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
   const adapterRegistry = useMemo(
-    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
-    [kernel?.api],
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, undefined, derivedRegistry),
+    [derivedRegistry, kernelApi],
   );
   const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });

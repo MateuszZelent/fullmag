@@ -12,10 +12,11 @@ import {
 import { useCallback, useContext, useRef, useState, useSyncExternalStore, type JSX } from "react";
 
 import {
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
   type DerivedDataset,
+  type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { Badge } from "@/shared/ui/Badge";
@@ -29,7 +30,7 @@ import { formatTrajectoryFormatChip, POSTPROCESS_MODULE_ID } from "../postproces
 import {
   basenameOfPath,
   formatByteSize,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -38,18 +39,28 @@ export interface PostprocessLeftPanelProps extends AnalyzeModulePanelProps {
   readonly controller?: PostprocessWorkspaceController;
 }
 
-function useDerivedDatasetsForPostprocess(): readonly DerivedDataset[] {
-  const snapshotRef = useRef<readonly DerivedDataset[]>(derivedDatasetRegistry.listAll());
+function useDerivedDatasetsForPostprocess(
+  registry: DerivedDatasetRegistry,
+): readonly DerivedDataset[] {
+  const snapshotRef = useRef<{
+    registry: DerivedDatasetRegistry;
+    items: readonly DerivedDataset[];
+  }>({ registry, items: registry.listAll() });
 
   const subscribe = useCallback(
     (cb: () => void) =>
-      derivedDatasetRegistry.subscribe(() => {
-        snapshotRef.current = derivedDatasetRegistry.listAll();
+      registry.subscribe(() => {
+        snapshotRef.current = { registry, items: registry.listAll() };
         cb();
       }),
-    [],
+    [registry],
   );
-  const getSnapshot = useCallback(() => snapshotRef.current, []);
+  const getSnapshot = useCallback(() => {
+    if (snapshotRef.current.registry !== registry) {
+      snapshotRef.current = { registry, items: registry.listAll() };
+    }
+    return snapshotRef.current.items;
+  }, [registry]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
@@ -60,9 +71,12 @@ function useDerivedDatasetsForPostprocess(): readonly DerivedDataset[] {
  * - Persisted `Saved Recipes` (`AnalysisPersistenceAdapter`) with Apply / Delete.
  */
 export function PostprocessLeftPanel({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
 }: PostprocessLeftPanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const controller = usePostprocessWorkspaceController(explicitController);
+  const derivedRegistry = useDerivedDatasetRegistry();
+  const workspaceOwnerKey = controller.getWorkspaceOwnerKey();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const availableTrajectories = usePostprocessWorkspaceSelector(
@@ -75,16 +89,18 @@ export function PostprocessLeftPanel({
     controller,
   );
   const savedRecipes = usePostprocessWorkspaceSelector((s) => s.savedRecipes, controller);
-  const allDerived = useDerivedDatasetsForPostprocess();
+  const allDerived = useDerivedDatasetsForPostprocess(derivedRegistry);
 
   const [manualPath, setManualPath] = useState("");
 
   const folderMembers =
     activeSource?.kind === "folder-batch" ? activeSource.memberPaths : [];
-  const derivedList = allDerived.filter((d) =>
-    d.compatibleModules.includes(POSTPROCESS_MODULE_ID) ||
-    d.recipe.kind === "single-trajectory" ||
-    d.recipe.kind === "folder-batch",
+  const derivedList = allDerived.filter(
+    (d) =>
+      (d.ownerKey === undefined || d.ownerKey === workspaceOwnerKey) &&
+      (d.compatibleModules.includes(POSTPROCESS_MODULE_ID) ||
+        d.recipe.kind === "single-trajectory" ||
+        d.recipe.kind === "folder-batch"),
   );
 
   const handleOpenManualPath = () => {

@@ -807,6 +807,21 @@ def build_script_plan(
                 meta=StatementMeta(domain="metadata", field_path="hidden_scene_object_ids", surface=resolved_surface),
             )
         )
+    object_notes = meta_map.get("scene_object_notes")
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            trailers.append(
+                MetadataTrailer(
+                    key="scene_object_notes",
+                    value=normalized_notes,
+                    meta=StatementMeta(domain="metadata", field_path="scene_object_notes", surface=resolved_surface),
+                )
+            )
 
     if resolved_surface == "build_fn":
         trailer_calls = [
@@ -1374,6 +1389,21 @@ def render_loaded_problem_as_script(
         lines.append(
             f"fm.runtime_metadata('hidden_scene_object_ids', {_py_literal(hidden_object_ids)})"
         )
+
+    object_notes = overrides.get(
+        "scene_object_notes",
+        authored_problem.runtime_metadata.get("scene_object_notes"),
+    )
+    if isinstance(object_notes, Mapping) and object_notes:
+        normalized_notes = {
+            str(obj_id): str(note)
+            for obj_id, note in sorted(object_notes.items())
+            if isinstance(note, str) and note != ""
+        }
+        if normalized_notes:
+            lines.append(
+                f"fm.runtime_metadata('scene_object_notes', {_py_literal(normalized_notes)})"
+            )
 
     return "\n".join(lines).rstrip() + "\n"
 

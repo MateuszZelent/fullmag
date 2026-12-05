@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Box, Camera, Download, RotateCcw } from "lucide-react";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import {
   Plot3DExportDialog,
@@ -77,6 +77,7 @@ const DISPERSION_3D_COORD_OPTIONS: readonly { readonly value: Dispersion3DCoordi
  * - Dual-mode export: 2D PNG (1×/2×/4×, viewport/transparent) & 3D model (GLB/glTF/VTU/VTU.zip)
  */
 export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 520, h: 320 });
@@ -314,7 +315,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
       }
     }
 
-    const picked = handleDispersionPointPick(bestKz, bestKy, bundle, analysisContextStore);
+    const picked = handleDispersionPointPick(bestKz, bestKy, bundle, analysisContext);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 
@@ -447,7 +448,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
                   dispersionModuleStore.patchState({ azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 });
                 } else if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  const picked = handleDispersionPointPick(0, 0, bundle, analysisContextStore);
+                  const picked = handleDispersionPointPick(0, 0, bundle, analysisContext);
                   dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
                 } else if (event.key === "Escape") {
                   event.preventDefault();
@@ -502,7 +503,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
               const v = vals[0];
               if (v !== undefined) {
                 dispersionModuleStore.patchState({ f0GHz: v });
-                analysisContextStore.patchFocus({ frequencyHz: v * 1e9 });
+                analysisContext.patchFocus({ frequencyHz: v * 1e9 });
               }
             }}
             valueText={(v) => formatScientificNumber(v, 2, "GHz")}

@@ -21,6 +21,8 @@ import {
   type BulkModeLoadRequest,
 } from "./bulkModeLoader";
 import {
+  buildBulkLoadRequestsFromModes,
+  buildEigenModeVectorCacheScope,
   buildModeThumbnailPixels,
   formatEigenNumber,
   generateEigensolvePythonSnippet,
@@ -273,7 +275,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       },
     });
 
-    await loader.loadModes(modes.map((m) => ({ modeId: m.id })));
+    await loader.loadModes(buildBulkLoadRequestsFromModes(modes));
 
     const bundle = resolveEigensolveBundle({
       activeSource: null,
@@ -568,5 +570,258 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       vi.unstubAllGlobals();
       dom.restore();
     }
+  });
+
+  it("isolates shared LRU mode vectors across backends, sessions, and runs with identical native mode IDs while keeping intra-run cache hits", async () => {
+    const makeConstantVector = (
+      nPts: number,
+      xPattern: (i: number) => number,
+      yPattern: (i: number) => number,
+    ): ComplexModeVector => {
+      const reX = new Float64Array(nPts);
+      const imX = new Float64Array(nPts);
+      const reY = new Float64Array(nPts);
+      const imY = new Float64Array(nPts);
+      const reZ = new Float64Array(nPts);
+      const imZ = new Float64Array(nPts);
+      for (let i = 0; i < nPts; i++) {
+        reX[i] = xPattern(i);
+        reY[i] = yPattern(i);
+      }
+      return { reX, imX, reY, imY, reZ, imZ };
+    };
+
+    const run1Modes: EigenModeEntry[] = [
+      {
+        ...makeSampleModes()[1]!,
+        id: "sample-0000/mode-0000",
+        modeIndex: 0,
+        label: "Run 1 Mode 0",
+        runId: "run-shared-1",
+        quantityId: "eigenmode_0",
+        ellipticityFactor: Number.NaN,
+      },
+      {
+        ...makeSampleModes()[2]!,
+        id: "sample-0000/mode-0001",
+        modeIndex: 1,
+        label: "Run 1 Mode 1",
+        runId: "run-shared-1",
+        quantityId: "eigenmode_1",
+        ellipticityFactor: Number.NaN,
+      },
+    ];
+    const run2Modes: EigenModeEntry[] = [
+      {
+        ...run1Modes[0]!,
+        label: "Run 2 Mode 0",
+        runId: "run-shared-2",
+      },
+      {
+        ...run1Modes[1]!,
+        label: "Run 2 Mode 1",
+        runId: "run-shared-2",
+      },
+    ];
+
+    const apiA = new ControlRoomApi({
+      baseUrl: "https://backend-a.example/api",
+      sessionId: "sess-a",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+    const apiB = new ControlRoomApi({
+      baseUrl: "https://backend-b.example/api",
+      sessionId: "sess-b",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+
+    const sourceA = {
+      kind: "saved-run" as const,
+      id: "saved-run:run-shared-1",
+      runId: "run-shared-1",
+      folderPath: "/runs/run-shared-1",
+      label: "Run 1",
+      discretization: "fem" as const,
+    };
+    const sourceB = {
+      kind: "saved-run" as const,
+      id: "saved-run:run-shared-2",
+      runId: "run-shared-2",
+      folderPath: "/runs/run-shared-2",
+      label: "Run 2",
+      discretization: "fem" as const,
+    };
+
+    const fetchedKeys: string[] = [];
+    const sharedLoader = createBoundedModeLruLoader({
+      maxModes: 16,
+      maxBytes: 10 * 1024 * 1024,
+      fetcher: async (req) => {
+        fetchedKeys.push(`${req.apiBaseUrl ?? ""}|${req.runId ?? ""}|${req.modeId}`);
+        if (req.runId === "run-shared-1") {
+          // Run 1: both modes point along +x with component 1 -> |<m0|m1>| == 1.0
+          return makeConstantVector(16, () => 1, () => 0);
+        }
+        // Run 2: mode 0 points along +x with component 2, mode 1 points along +y with component 2 -> orthogonal (0.0)
+        return req.modeId === "sample-0000/mode-0000"
+          ? makeConstantVector(16, () => 2, () => 0)
+          : makeConstantVector(16, () => 0, () => 2);
+      },
+    });
+
+    const emptyRegistry = createDerivedDatasetRegistry();
+
+    const preBundleA = resolveEigensolveBundle({
+      activeSource: sourceA,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader: sharedLoader,
+      sortBy: "frequency",
+      selectedModeId: "sample-0000/mode-0000",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: run1Modes,
+      api: apiA,
+    });
+    const reqsA = buildBulkLoadRequestsFromModes(preBundleA.sortedModes, preBundleA.cacheScope);
+    const firstLoadA = await sharedLoader.loadModes(reqsA, {
+      clientOptions: { api: apiA, sessionless: true },
+      cacheScope: preBundleA.cacheScope,
+    });
+    expect(firstLoadA.vectors.get("sample-0000/mode-0000")?.reX[0]).toBe(1);
+    expect(fetchedKeys).toHaveLength(2);
+
+    // Cache hit MUST be preserved within the same run/scope (zero extra fetches).
+    const repeatLoadA = await sharedLoader.loadModes(reqsA, {
+      clientOptions: { api: apiA, sessionless: true },
+      cacheScope: preBundleA.cacheScope,
+    });
+    expect(repeatLoadA.vectors.get("sample-0000/mode-0000")?.reX[0]).toBe(1);
+    expect(fetchedKeys).toHaveLength(2);
+
+    // Loading Run 2 on backend B with the EXACT SAME native modeIds MUST fetch distinct vectors.
+    const preBundleB = resolveEigensolveBundle({
+      activeSource: sourceB,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader: sharedLoader,
+      sortBy: "frequency",
+      selectedModeId: "sample-0000/mode-0000",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: run2Modes,
+      api: apiB,
+    });
+    // Before loading Run 2, Run 2 MUST NOT see Run 1's cached vectors!
+    expect(preBundleB.loadedVectorCount).toBe(0);
+
+    const reqsB = buildBulkLoadRequestsFromModes(preBundleB.sortedModes, preBundleB.cacheScope);
+    const firstLoadB = await sharedLoader.loadModes(reqsB, {
+      clientOptions: { api: apiB, sessionless: true },
+      cacheScope: preBundleB.cacheScope,
+    });
+    expect(fetchedKeys).toHaveLength(4);
+    expect(firstLoadB.vectors.get("sample-0000/mode-0000")?.reX[0]).toBe(2);
+    expect(firstLoadB.vectors.get("sample-0000/mode-0001")?.reY[0]).toBe(2);
+
+    // Both bundles read their own distinct vectors and compute distinct overlap matrices.
+    const bundleA = resolveEigensolveBundle({
+      activeSource: sourceA,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader: sharedLoader,
+      sortBy: "frequency",
+      selectedModeId: "sample-0000/mode-0000",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: run1Modes,
+      api: apiA,
+    });
+    const bundleB = resolveEigensolveBundle({
+      activeSource: sourceB,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader: sharedLoader,
+      sortBy: "frequency",
+      selectedModeId: "sample-0000/mode-0000",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: run2Modes,
+      api: apiB,
+    });
+
+    expect(bundleA.loadedVectorCount).toBe(2);
+    expect(bundleB.loadedVectorCount).toBe(2);
+    expect(bundleA.overlapMatrix?.matrix[0]?.[1]).toBeCloseTo(1.0, 5);
+    expect(bundleB.overlapMatrix?.matrix[0]?.[1]).toBeCloseTo(0.0, 5);
+  });
+
+  it("includes saved-run projectId and ControlRoomApi activeSessionId in buildEigenModeVectorCacheScope", () => {
+    const sharedApi = new ControlRoomApi({
+      baseUrl: "https://same-backend.example/api",
+      sessionId: "sess-1",
+      expectedApiInstance: null,
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+    });
+
+    // Two saved-run sources with identical runId across different projects MUST produce distinct cache scopes.
+    const scopeProjA = buildEigenModeVectorCacheScope({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:run-shared",
+        runId: "run-shared",
+        projectId: "proj-alpha",
+        label: "Project Alpha Run",
+      },
+      api: sharedApi,
+    });
+    const scopeProjB = buildEigenModeVectorCacheScope({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:run-shared",
+        runId: "run-shared",
+        projectId: "proj-beta",
+        label: "Project Beta Run",
+      },
+      api: sharedApi,
+    });
+    expect(scopeProjA.projectId).toBe("proj-alpha");
+    expect(scopeProjB.projectId).toBe("proj-beta");
+    expect(scopeProjA.sessionId).toBe("sess-1");
+
+    // Switching active session on the same ControlRoomApi MUST change cacheScope.sessionId
+    // even for an active-study source whose literal sessionId was "current".
+    const scopeSess1 = buildEigenModeVectorCacheScope({
+      activeSource: {
+        kind: "active-study",
+        id: "active-study:current",
+        sessionId: "current",
+        runId: "current",
+        status: "completed",
+        label: "Current Study",
+      },
+      api: sharedApi,
+    });
+    expect(scopeSess1.sessionId).toBe("sess-1");
+
+    sharedApi.setActiveSessionId("sess-2");
+    const scopeSess2 = buildEigenModeVectorCacheScope({
+      activeSource: {
+        kind: "active-study",
+        id: "active-study:current",
+        sessionId: "current",
+        runId: "current",
+        status: "completed",
+        label: "Current Study",
+      },
+      api: sharedApi,
+    });
+    expect(scopeSess2.sessionId).toBe("sess-2");
+    expect(scopeSess2.sessionId).not.toBe(scopeSess1.sessionId);
   });
 });

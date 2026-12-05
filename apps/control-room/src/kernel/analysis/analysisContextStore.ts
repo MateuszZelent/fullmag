@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useCallback, useContext, useRef, useSyncExternalStore } from "react";
+
+import { normalizeControlRoomApiBase } from "../api/apiRuntimeTarget";
+import { KernelContext } from "../KernelContext";
+import {
+  derivedDatasetRegistry,
+  type DerivedDatasetRegistry,
+} from "./derivedDatasetRegistry";
 
 import type {
   ActiveResultFieldRef,
@@ -479,9 +486,51 @@ export function createAnalysisContextStore(
 
 export const analysisContextStore = new AnalysisContextStore();
 
+/**
+ * Builds a collision-free `active-study` source ID scoped by optional backend `apiBaseUrl`,
+ * `sessionId`, and `runId` so concurrent sessions or remote backends with identical `runId`
+ * (or `"current"`) never collide in `AnalysisContextStore`, derived registries, or recipes.
+ */
+export function buildActiveStudySourceId(options: {
+  readonly apiBaseUrl?: string | null;
+  readonly sessionId?: string | null;
+  readonly runId?: string | null;
+}): string {
+  const runId = options.runId?.trim() || "current";
+  const sessionId = options.sessionId?.trim() || "current";
+  const normalizedBase = options.apiBaseUrl
+    ? (normalizeControlRoomApiBase(options.apiBaseUrl) ?? options.apiBaseUrl.trim())
+    : null;
+  return normalizedBase
+    ? `active-study:${encodeURIComponent(normalizedBase)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`
+    : `active-study:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`;
+}
+
 export interface UseAnalysisContextSelectorOptions<T> {
   readonly store?: AnalysisContextStore;
   readonly isEqual?: (previous: T, next: T) => boolean;
+}
+
+/**
+ * Resolves the active `AnalysisContextStore` for the nearest `KernelProvider` (falling back
+ * to the module default only outside a `KernelProvider` or when an explicit override is passed).
+ */
+export function useAnalysisContextStore(
+  explicitStore?: AnalysisContextStore,
+): AnalysisContextStore {
+  const kernel = useContext(KernelContext);
+  return explicitStore ?? kernel?.analysisContext ?? analysisContextStore;
+}
+
+/**
+ * Resolves the active `DerivedDatasetRegistry` for the nearest `KernelProvider` (falling
+ * back to the module default only outside a `KernelProvider` or when explicitly overridden).
+ */
+export function useDerivedDatasetRegistry(
+  explicitRegistry?: DerivedDatasetRegistry,
+): DerivedDatasetRegistry {
+  const kernel = useContext(KernelContext);
+  return explicitRegistry ?? kernel?.derivedDatasets ?? derivedDatasetRegistry;
 }
 
 /**
@@ -491,7 +540,7 @@ export function useAnalysisContextSelector<T>(
   selector: (state: AnalysisContextState) => T,
   options: UseAnalysisContextSelectorOptions<T> = {},
 ): T {
-  const store = options.store ?? analysisContextStore;
+  const store = useAnalysisContextStore(options.store);
   const isEqual = options.isEqual ?? Object.is;
   const selectedRef = useRef<{ selected: T } | null>(null);
 

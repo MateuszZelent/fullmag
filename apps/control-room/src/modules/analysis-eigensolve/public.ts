@@ -1,21 +1,25 @@
 export { default, eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
 export {
   BoundedModeLruLoader,
+  buildModeVectorCacheKey,
   createBoundedModeLruLoader,
   DEFAULT_BULK_MODE_MAX_BYTES,
   DEFAULT_BULK_MODE_MAX_MODES,
   eigensolveBulkModeLoader,
   estimateModeVectorBytes,
+  extractModeVectorCacheScopeFromClientOptions,
   type BoundedModeLruLoaderOptions,
   type BulkModeLoadCallOptions,
   type BulkModeLoadProgress,
   type BulkModeLoadRequest,
   type BulkModeLoadResult,
   type BulkModeLruStats,
+  type ModeVectorCacheScope,
   type ModeVectorFetcher,
 } from "./bulkModeLoader";
 export {
   buildBulkLoadRequestsFromModes,
+  buildEigenModeVectorCacheScope,
   buildModeFieldRef,
   buildModeThumbnailPixels,
   buildThumbnailGridFromVector,

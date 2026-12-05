@@ -4,9 +4,9 @@ import { useState, type JSX } from "react";
 import { Activity, Download, Layers, Radio } from "lucide-react";
 
 import {
-  analysisContextStore,
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type ActiveResultFieldPlane,
   type AnalyzeModulePanelProps,
   type AnalyzeRightToolPanelDescriptor,
@@ -32,6 +32,7 @@ import {
 import { resonanceModuleStore, useResonanceSelector } from "../resonanceStore";
 
 function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const material = useResonanceSelector((s) => s.material);
   const showChiImag = useResonanceSelector((s) => s.showChiImag);
   const showChiReal = useResonanceSelector((s) => s.showChiReal);
@@ -90,7 +91,7 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         <span>ANALYTIC MODEL Kittel &amp; Gilbert</span>
         <Switch
           checked={analyticOverlayEnabled}
-          onCheckedChange={(v) => analysisContextStore.setAnalyticOverlayEnabled(v)}
+          onCheckedChange={(v) => analysisContext.setAnalyticOverlayEnabled(v)}
         />
       </label>
 
@@ -359,6 +360,7 @@ function AntennaUblsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const spatialPlane = useAnalysisContextSelector((s) => s.spatialVisualization.plane);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
@@ -376,7 +378,7 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           { label: "A vs B", value: "compare-ab" },
         ]}
         value={splitMode}
-        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+        onValueChange={(next) => analysisContext.setSplitMode(next)}
       />
 
       {activeField ? (
@@ -392,7 +394,7 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={activeField.representation}
             onValueChange={(representation) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+              analysisContext.setActiveResultFieldRef({ ...activeField, representation })
             }
           />
           <SegmentedControl<ActiveResultFieldPlane>
@@ -404,8 +406,8 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ]}
             value={spatialPlane}
             onValueChange={(plane) => {
-              analysisContextStore.patchSpatialVisualization({ plane });
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+              analysisContext.patchSpatialVisualization({ plane });
+              analysisContext.setActiveResultFieldRef({ ...activeField, plane });
             }}
           />
         </div>
@@ -419,6 +421,7 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 }
 
 function ResonanceExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
@@ -434,7 +437,7 @@ function ResonanceExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
   const bundle = resolveResonanceBundle({
     activeSource,
     activeDerivedDatasetId,
-    registry: derivedDatasetRegistry,
+    registry: derivedRegistry,
     material,
     analyticOverlayEnabled,
     antennaPreset,

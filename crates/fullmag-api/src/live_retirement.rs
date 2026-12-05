@@ -275,12 +275,15 @@ async fn retire_current_live_checked(
         .map_err(|error| ApiError::bad_request(format!("invalid workspace retirement: {error}")))?;
 
     // Close HTTP mutation admission before taking the transition guard. The
-    // returned guard remains held through authoring capture, archive CAS, and
-    // pointer retirement; this prevents queued/admitted commands from being
-    // lost by the final process-local reset.
+    // returned guard remains held through authoring capture, archive CAS,
+    // final validation, durable retirement commitment, GPU release, and pointer
+    // retirement. If a previous attempt already durably committed this exact
+    // `operation_id`, re-enter the fenced retirement to complete it before
+    // reopening normal workspace mutations.
     let mut acquisition = Some(
-        crate::router_v2::handlers::platform::development_restart::acquire_workspace_for_live_retirement(
+        crate::router_v2::handlers::platform::development_restart::acquire_workspace_for_live_retirement_operation(
             &state,
+            &request.operation_id,
         )
         .await
         .map_err(map_workspace_acquisition_error)?,
@@ -363,9 +366,12 @@ async fn retire_current_live_checked(
     };
     let current_fence = current_retirement_fence(&primary_state, &current);
 
-    // A publication may have succeeded immediately before a process failure.
-    // Validate that immutable archive against the still-current owner, then
-    // finish the pointer transition without touching native run state again.
+    // A publication may have succeeded immediately before a process failure or
+    // after a previous attempt failed final validation / GPU release.
+    // Validate that immutable archive against the still-current owner, run
+    // final evidence + workspace validation BEFORE releasing any GPU lease,
+    // then durably commit the retirement decision and fence mutations until
+    // GPU release and workspace clear finish.
     if let Some((proof, bytes)) = existing {
         validate_proof_for_current(
             &proof,
@@ -382,31 +388,78 @@ async fn retire_current_live_checked(
             current.display_selection.revision,
         )
         .await;
-        // Confirm durable GPU release BEFORE clearing the current workspace
-        // pointer or returning `replayed`; if both release and ledger pending
-        // persistence fail, record the exact captured targets in the durable
-        // retirement sidecar, preserve the live session, and fail closed.
+        let existing_commitment =
+            read_pending_gpu_release(&archive_root, &request.operation_id).map_err(|error| {
+                ApiError::internal(format!(
+                    "live_retirement_gpu_release_failed: cannot inspect retirement commitment sidecar: {error:#}"
+                ))
+            })?;
+        let already_committed = existing_commitment
+            .as_ref()
+            .is_some_and(|record| record.retirement_committed);
+        if !already_committed {
+            // Final evidence + pointer identity validation MUST pass BEFORE we
+            // touch GPU leases or commit the retirement fence! On failure here,
+            // zero GPU leases are released, `acquisition` drops reopening HTTP
+            // mutations, and the session remains active and mutable.
+            let replay_validation = authority.with_evidence(
+                &primary_state,
+                &request.run_id,
+                Some(&proof.terminal_outcome),
+                |evidence| {
+                    validate_evidence_for_proof(&proof, &evidence)?;
+                    #[cfg(test)]
+                    if primary_state
+                        .fail_next_retirement_final_validation_for_test
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        bail!("injected retirement final validation failure during replay");
+                    }
+                    verify_current_workspace_pointer_matches(&primary_state, &current_fence)
+                },
+            );
+            if let Err(error) = replay_validation {
+                return Err(ApiError::conflict_with_code(
+                    "live_retirement_current_changed",
+                    format!("current workspace changed or durable evidence drifted before replay: {error}"),
+                ));
+            }
+            commit_retirement_decision_with_gpu_targets(
+                &primary_state,
+                &archive_root,
+                &request.operation_id,
+                &current_fence.session_id,
+                &proof.request_scope_epoch,
+                existing_commitment.as_ref(),
+            )
+            .await?;
+        }
+        // Durable retirement decision is now committed: fence all workspace
+        // mutations (even across failed/dropped requests) while allowing retry
+        // of THIS EXACT `operation_id` to finish GPU release + workspace clear.
+        acquisition
+            .as_mut()
+            .expect("retirement acquisition must remain held")
+            .arm_pending_retirement(&request.operation_id);
         ensure_retirement_gpu_released(
             &primary_state,
             &archive_root,
             &request.operation_id,
             &current_fence.session_id,
             &proof.request_scope_epoch,
+            false,
         )
         .await?;
-        let replay_result = authority.with_evidence(&primary_state, &request.run_id, Some(&proof.terminal_outcome), |evidence| {
-            validate_evidence_for_proof(&proof, &evidence)?;
-            clear_current_workspace_pointer(&primary_state, &current_fence)
-        });
-        if let Err(error) = replay_result {
-            return Err(ApiError::conflict_with_code(
-                "live_retirement_current_changed",
-                format!("current workspace changed or durable evidence drifted before replay: {error}"),
-            ));
-        }
-        if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
-            return Err(error);
-        }
+        clear_current_workspace_pointer_async(&primary_state, &current_fence)
+            .await
+            .map_err(|error| {
+                ApiError::conflict_with_code(
+                    "live_retirement_current_changed",
+                    format!("current workspace changed during committed retirement replay: {error}"),
+                )
+            })?;
+        finish_current_workspace_clear(&primary_state, &realtime).await?;
+        clear_pending_gpu_release(&archive_root, &request.operation_id);
         acquisition
             .take()
             .expect("retirement acquisition must remain held")
@@ -478,41 +531,37 @@ async fn retire_current_live_checked(
         current.display_selection.revision,
     )
     .await;
-    // The archive is durable here. Confirm GPU reservation release is either
-    // completed or durably queued in the shared ledger BEFORE clearing the
-    // current workspace pointer or returning `retired`. On `FailedNotDurable`,
-    // durably persist the exact captured GPU targets beside the retirement
-    // archive, keep the current live workspace intact, and fail closed so retry
-    // (same process or post-restart) finishes releasing the exact leases.
-    ensure_retirement_gpu_released(
-        &primary_state,
-        &archive_root,
-        &request.operation_id,
-        &current_fence.session_id,
-        &proof.request_scope_epoch,
-    )
-    .await?;
-    // A busy host-ledger or store writer while taking the fence must not turn
-    // that into an unknown outcome: retry the fence until the pointer transition
-    // starts, never after it.
-    let pointer_transition_started = std::cell::Cell::new(false);
+    // The archive is durable here, but we have NOT yet released GPU leases or
+    // committed retirement. Run final evidence + workspace validation FIRST
+    // (retrying transient `StoreWriterBusy` up to `RETIREMENT_EVIDENCE_WRITER_WAIT`).
+    // If final validation fails here, return `409` with ZERO GPU leases released
+    // and reopen HTTP mutations so the still-active session keeps both its GPU
+    // lease and full mutability.
+    let validation_checked = std::cell::Cell::new(false);
     let fence_deadline = std::time::Instant::now() + RETIREMENT_EVIDENCE_WRITER_WAIT;
-    let final_result = loop {
+    let final_validation = loop {
         let attempt = authority.with_evidence(
             &primary_state,
             &request.run_id,
             Some(&proof.terminal_outcome),
             |final_evidence| {
-                pointer_transition_started.set(true);
+                validation_checked.set(true);
                 if final_evidence != initial_evidence {
                     bail!("terminal evidence changed after archive publication");
                 }
-                clear_current_workspace_pointer(&primary_state, &current_fence)
+                #[cfg(test)]
+                if primary_state
+                    .fail_next_retirement_final_validation_for_test
+                    .swap(false, Ordering::AcqRel)
+                {
+                    bail!("injected retirement final validation failure after archive publication");
+                }
+                verify_current_workspace_pointer_matches(&primary_state, &current_fence)
             },
         );
         match attempt {
             Err(error)
-                if !pointer_transition_started.get()
+                if !validation_checked.get()
                     && error
                         .chain()
                         .any(|cause| cause.is::<fullmag_session::StoreWriterBusy>())
@@ -523,15 +572,51 @@ async fn retire_current_live_checked(
             result => break result,
         }
     };
-    if let Err(error) = final_result {
+    if let Err(error) = final_validation {
         return Err(ApiError::conflict_with_code(
             "live_retirement_current_changed_after_publication",
             format!("retirement archive is durable but current workspace changed: {error}"),
         ));
     }
-    if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
-        return Err(error);
-    }
+
+    // Final validation passed: durably commit the retirement decision with the
+    // exact scoped GPU lease targets and fence workspace mutations BEFORE
+    // releasing GPU or clearing the workspace pointer. If GPU release fails
+    // after this point, normal HTTP mutations stay fenced (`409`) while retry
+    // of this exact `operation_id` can resume and complete retirement.
+    commit_retirement_decision_with_gpu_targets(
+        &primary_state,
+        &archive_root,
+        &request.operation_id,
+        &current_fence.session_id,
+        &proof.request_scope_epoch,
+        None,
+    )
+    .await?;
+    acquisition
+        .as_mut()
+        .expect("retirement acquisition must remain held")
+        .arm_pending_retirement(&request.operation_id);
+
+    ensure_retirement_gpu_released(
+        &primary_state,
+        &archive_root,
+        &request.operation_id,
+        &current_fence.session_id,
+        &proof.request_scope_epoch,
+        false,
+    )
+    .await?;
+    clear_current_workspace_pointer_async(&primary_state, &current_fence)
+        .await
+        .map_err(|error| {
+            ApiError::conflict_with_code(
+                "live_retirement_current_changed_after_publication",
+                format!("retirement decision is durable but current workspace changed: {error}"),
+            )
+        })?;
+    finish_current_workspace_clear(&primary_state, &realtime).await?;
+    clear_pending_gpu_release(&archive_root, &request.operation_id);
     acquisition
         .take()
         .expect("retirement acquisition must remain held")
@@ -1272,18 +1357,35 @@ fn response_for_proof(
     }
 }
 
-fn clear_current_workspace_pointer(
+fn verify_current_workspace_pointer_matches(
     state: &AppState,
     expected: &CurrentRetirementFence,
 ) -> Result<()> {
-    let mut current = state
+    let current = state
         .current_live_state
-        .try_write()
-        .map_err(|_| anyhow::anyhow!("current live state is busy during retirement"))?;
-    let mut reattach = state
+        .try_read()
+        .map_err(|_| anyhow::anyhow!("current live state is busy during retirement validation"))?;
+    let _reattach = state
         .accepted_run_reattach_identity
-        .try_write()
-        .map_err(|_| anyhow::anyhow!("accepted-run reattach identity is busy during retirement"))?;
+        .try_read()
+        .map_err(|_| {
+            anyhow::anyhow!("accepted-run reattach identity is busy during retirement validation")
+        })?;
+    let observed = current
+        .as_ref()
+        .context("current workspace disappeared before retirement commitment")?;
+    if &current_retirement_fence(state, observed) != expected {
+        bail!("current workspace identity changed before retirement commitment");
+    }
+    Ok(())
+}
+
+async fn clear_current_workspace_pointer_async(
+    state: &AppState,
+    expected: &CurrentRetirementFence,
+) -> Result<()> {
+    let mut current = state.current_live_state.write().await;
+    let mut reattach = state.accepted_run_reattach_identity.write().await;
     let observed = current
         .as_ref()
         .context("current workspace disappeared before retirement pointer clear")?;
@@ -1308,6 +1410,10 @@ struct PendingRetirementGpuRelease {
     #[serde(default)]
     targets: Vec<fullmag_runner::gpu_reservations::PendingReservationTarget>,
     targets_captured: bool,
+    /// True once final validation passed and the retirement decision has been
+    /// durably committed before releasing GPU leases or clearing the workspace.
+    #[serde(default)]
+    retirement_committed: bool,
 }
 
 fn pending_gpu_release_file_name(operation_id: &str) -> String {
@@ -1398,12 +1504,74 @@ fn clear_pending_gpu_release(archive_root: &Path, operation_id: &str) {
     }
 }
 
+/// Capture the exact scoped GPU lease targets for `(retired_session_id,
+/// retired_request_scope_epoch)` and durably persist the retirement commitment
+/// sidecar (`retirement_committed = true`) BEFORE releasing GPU or fencing
+/// subsequent workspace mutations.
+async fn commit_retirement_decision_with_gpu_targets(
+    state: &AppState,
+    archive_root: &Path,
+    operation_id: &str,
+    retired_session_id: &str,
+    retired_request_scope_epoch: &str,
+    existing_sidecar: Option<&PendingRetirementGpuRelease>,
+) -> Result<(), ApiError> {
+    let (targets, targets_captured) = match existing_sidecar {
+        Some(prev) if prev.targets_captured => (prev.targets.clone(), true),
+        _ => {
+            let registry = state.gpu_reservations.clone();
+            let owner_id = retired_session_id.to_string();
+            let scope_epoch = retired_request_scope_epoch.to_string();
+            match tokio::task::spawn_blocking(move || {
+                let scope =
+                    fullmag_runner::gpu_reservations::OwnerReleaseScope::from_scope_epoch(
+                        &scope_epoch,
+                    );
+                registry.list_active_for_owner_in_scope(
+                    fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                    &owner_id,
+                    scope,
+                )
+            })
+            .await
+            {
+                Ok(Ok(records)) => (
+                    records
+                        .iter()
+                        .map(fullmag_runner::gpu_reservations::PendingReservationTarget::from_record)
+                        .collect(),
+                    true,
+                ),
+                Ok(Err(_)) | Err(_) => (Vec::new(), false),
+            }
+        }
+    };
+    let commitment = PendingRetirementGpuRelease {
+        schema: PENDING_GPU_RELEASE_SCHEMA.to_string(),
+        operation_id: operation_id.to_string(),
+        session_id: retired_session_id.to_string(),
+        request_scope_epoch: Some(retired_request_scope_epoch.to_string()),
+        targets,
+        targets_captured,
+        retirement_committed: true,
+    };
+    write_pending_gpu_release(archive_root, &commitment).map_err(|error| {
+        ApiError::conflict_with_code(
+            "live_retirement_commitment_failed",
+            format!(
+                "failed to persist durable retirement commitment before GPU release: {error:#}"
+            ),
+        )
+    })
+}
+
 async fn ensure_retirement_gpu_released(
     state: &AppState,
     archive_root: &Path,
     operation_id: &str,
     retired_session_id: &str,
     retired_request_scope_epoch: &str,
+    clear_sidecar_on_success: bool,
 ) -> Result<(), ApiError> {
     let existing_sidecar =
         read_pending_gpu_release(archive_root, operation_id).map_err(|error| {
@@ -1445,7 +1613,7 @@ async fn ensure_retirement_gpu_released(
 
     match outcome {
         crate::SessionGpuReleaseOutcome::Released => {
-            if existing_sidecar.is_some() {
+            if clear_sidecar_on_success && existing_sidecar.is_some() {
                 clear_pending_gpu_release(archive_root, operation_id);
             }
             Ok(())
@@ -1457,7 +1625,7 @@ async fn ensure_retirement_gpu_released(
                 error = %error.message,
                 "GPU reservation release during retirement failed; exact reservation targets durably queued in shared ledger"
             );
-            if existing_sidecar.is_some() {
+            if clear_sidecar_on_success && existing_sidecar.is_some() {
                 clear_pending_gpu_release(archive_root, operation_id);
             }
             Ok(())
@@ -1469,13 +1637,14 @@ async fn ensure_retirement_gpu_released(
         } => {
             let sidecar_record = match existing_sidecar {
                 Some(prev) if prev.targets_captured && !prev.targets.is_empty() => prev,
-                _ => PendingRetirementGpuRelease {
+                prev_opt => PendingRetirementGpuRelease {
                     schema: PENDING_GPU_RELEASE_SCHEMA.to_string(),
                     operation_id: operation_id.to_string(),
                     session_id: retired_session_id.to_string(),
                     request_scope_epoch: Some(retired_request_scope_epoch.to_string()),
                     targets: captured_targets,
                     targets_captured,
+                    retirement_committed: prev_opt.is_some_and(|p| p.retirement_committed),
                 },
             };
             if let Err(sidecar_err) = write_pending_gpu_release(archive_root, &sidecar_record) {
@@ -1511,6 +1680,7 @@ async fn reconcile_retirement_gpu_on_replay(
         operation_id,
         &proof.session_id,
         &proof.request_scope_epoch,
+        true,
     )
     .await?;
     if state.gpu_reservations.has_pending_owner_release(

@@ -1,17 +1,17 @@
 "use client";
 
-import { useContext, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Atom } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 
 import {
-  derivedDatasetRegistry,
   useAnalysisContextSelector,
+  useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
-import { eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
@@ -29,30 +29,48 @@ import {
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeActiveSessionId
+          ? kernelApi.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
   const [rev, setRev] = useState(0);
 
   useEffect(() => {
-    const unsubReg = derivedDatasetRegistry.subscribe(() => setRev((n) => n + 1));
+    const unsubReg = derivedRegistry.subscribe(() => setRev((n) => n + 1));
     const unsubLru = eigensolveBulkModeLoader.subscribe(() => setRev((n) => n + 1));
     return () => {
       unsubReg();
       unsubLru();
     };
-  }, []);
+  }, [derivedRegistry]);
 
-  const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
+  const scopedSourceKey = activeSource
+    ? buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+      })
+    : null;
+  const prevSourceIdRef = useRef<string | null>(scopedSourceKey);
   useEffect(() => {
-    const nextId = activeSource?.id ?? null;
-    if (prevSourceIdRef.current !== nextId) {
-      prevSourceIdRef.current = nextId;
+    if (prevSourceIdRef.current !== scopedSourceKey) {
+      prevSourceIdRef.current = scopedSourceKey;
       eigensolveModuleStore.patchState({
         selectedModeId: null,
         comparePairIds: null,
       });
     }
-  }, [activeSource?.id]);
+  }, [scopedSourceKey]);
 
   // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active
   // so opening a persisted eigensolve run works even when derivedDatasetRegistry is empty.
@@ -61,7 +79,12 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
       return;
     }
-    const pinnedSourceId = activeSource.id;
+    const pinnedSourceId =
+      scopedSourceKey ??
+      buildModeVectorCacheKey(activeSource.id, {
+        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
+        sessionId: activeSessionId,
+      });
     const controller = new AbortController();
     let alive = true;
 
@@ -78,7 +101,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       activeSource,
       {
         clientOptions: {
-          ...(kernel?.api ? { api: kernel.api } : {}),
+          ...(kernelApi ? { api: kernelApi } : {}),
           sessionless: true,
         },
       },
@@ -113,7 +136,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       alive = false;
       controller.abort();
     };
-  }, [activeSource, kernel?.api]);
+  }, [activeSessionId, activeSource, kernelApi, scopedSourceKey]);
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
@@ -122,31 +145,36 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
 
   const scopedNativeModes =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.modes : undefined;
   const nativeStatus =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.status : "idle";
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.status : "idle";
   const nativeError =
-    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.error : null;
+    scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.error : null;
 
   const bundle = useMemo(() => {
     void rev;
+    void activeSessionId;
     return resolveEigensolveBundle({
       activeSource,
       activeDerivedDatasetId,
-      registry: derivedDatasetRegistry,
+      registry: derivedRegistry,
       loader: eigensolveBulkModeLoader,
       sortBy,
       selectedModeId,
       allowClientStiffnessEstimate,
       material,
+      api: kernelApi,
       ...(scopedNativeModes && scopedNativeModes.length > 0
         ? { explicitModes: scopedNativeModes }
         : {}),
     });
   }, [
     activeDerivedDatasetId,
+    activeSessionId,
     activeSource,
     allowClientStiffnessEstimate,
+    derivedRegistry,
+    kernelApi,
     material,
     rev,
     scopedNativeModes,

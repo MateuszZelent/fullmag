@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Camera } from "lucide-react";
 
-import { analysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import {
   Plot3DExportDialog,
@@ -45,6 +45,7 @@ export interface Ifc2DCanvasProps {
  * - High-DPI PNG export (1×/2×/4×, viewport/transparent)
  */
 export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 360, h: 320 });
@@ -132,7 +133,7 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     const v = Math.max(0, Math.min(1, 1 - (py - pad.top) / plotH));
     const kz = grid.kzMinRadPerUm + u * kzSpan;
     const ky = grid.kyMinRadPerUm + v * kySpan;
-    const picked = handleDispersionPointPick(kz, ky, bundle, analysisContextStore);
+    const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 
@@ -167,7 +168,7 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     }
 
     event.preventDefault();
-    const picked = handleDispersionPointPick(nextKz, nextKy, bundle, analysisContextStore);
+    const picked = handleDispersionPointPick(nextKz, nextKy, bundle, analysisContext);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 

@@ -9,6 +9,7 @@ import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajecto
 
 import {
   analysisContextStore,
+  buildActiveStudySourceId,
   type AnalysisContextStore,
 } from "./analysisContextStore";
 import type {
@@ -23,6 +24,7 @@ import {
   getAnalysisSourceAdapterRegistryForApi,
   type AnalysisSourceAdapterRegistry,
 } from "./analysisSourceAdapters";
+import type { DerivedDatasetRegistry } from "./derivedDatasetRegistry";
 
 export const OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID = "analyze.openForSource";
 export const ANALYZE_VIEWPORT_MODULE_ID = "analysis-plots";
@@ -207,6 +209,7 @@ export interface OpenAnalyzeForSourceLayoutLike {
 export interface OpenAnalyzeForSourceDeps {
   readonly api?: ControlRoomApiTargetLike;
   readonly analysisContext?: AnalysisContextStore;
+  readonly derivedRegistry?: DerivedDatasetRegistry;
   readonly adapterRegistry?: AnalysisSourceAdapterRegistry;
   readonly layout?: OpenAnalyzeForSourceLayoutLike;
   readonly onOpened?: (result: {
@@ -246,13 +249,45 @@ function parseOpenAnalyzeInput(input: unknown): OpenAnalyzeForSourceInput | null
  * 3. Switches `layout.activeViewportMainModuleId` to `"analysis-plots"` WITHOUT mutating
  *    `Model Builder` tree, `Selection` drafts, or Live `viewportCompanion` split state.
  */
+function normalizeActiveStudySourceForApi(
+  source: AnalysisSource,
+  api?: ControlRoomApiTargetLike,
+): AnalysisSource {
+  if (!api || source.kind !== "active-study") {
+    return source;
+  }
+  const rawSession = source.sessionId.trim();
+  const apiSession = api.getActiveSessionId?.()?.trim() ?? "";
+  const effectiveSessionId =
+    rawSession.length > 0 && rawSession !== "current"
+      ? rawSession
+      : apiSession.length > 0
+        ? apiSession
+        : rawSession || "current";
+  const scopedId = buildActiveStudySourceId({
+    apiBaseUrl: api.getBaseUrl?.(),
+    sessionId: effectiveSessionId,
+    runId: source.runId,
+  });
+  if (source.id === scopedId && source.sessionId === effectiveSessionId) {
+    return source;
+  }
+  return {
+    ...source,
+    id: scopedId,
+    sessionId: effectiveSessionId,
+  };
+}
+
 export async function openAnalyzeForSource(
   input: OpenAnalyzeForSourceInput,
   deps: OpenAnalyzeForSourceDeps = {},
 ): Promise<OpenAnalyzeForSourceOutcome> {
   const store = deps.analysisContext ?? analysisContextStore;
+  const normalizedSource = normalizeActiveStudySourceForApi(input.source, deps.api);
   const adapters =
-    deps.adapterRegistry ?? getAnalysisSourceAdapterRegistryForApi(deps.api);
+    deps.adapterRegistry ??
+    getAnalysisSourceAdapterRegistryForApi(deps.api, undefined, deps.derivedRegistry);
 
   let moduleId: AnalyzeModuleId;
   if (input.moduleId) {
@@ -260,15 +295,15 @@ export async function openAnalyzeForSource(
   } else {
     let capabilities: AnalysisSourceCapabilities | null = null;
     try {
-      capabilities = await adapters.inspectCapabilities(input.source);
+      capabilities = await adapters.inspectCapabilities(normalizedSource);
     } catch {
       capabilities = null;
     }
-    moduleId = resolveDefaultModuleForSource(input.source, capabilities);
+    moduleId = resolveDefaultModuleForSource(normalizedSource, capabilities);
   }
 
   store.applyOpenTarget({
-    source: input.source,
+    source: normalizedSource,
     moduleId,
     ...(input.derivedDatasetId !== undefined
       ? { derivedDatasetId: input.derivedDatasetId }
@@ -291,7 +326,7 @@ export async function openAnalyzeForSource(
   }
 
   const outcome: OpenAnalyzeForSourceOutcome = {
-    source: input.source,
+    source: normalizedSource,
     moduleId,
   };
   deps.onOpened?.(outcome);
@@ -324,8 +359,12 @@ export function createOpenAnalyzeForSourceCommand(
       }
       const layout = deps.layout ?? context.layout;
       const api = deps.api ?? context.api;
+      const analysisContext = deps.analysisContext ?? context.analysisContext;
+      const derivedRegistry = deps.derivedRegistry ?? context.derivedDatasets;
       const outcome = await openAnalyzeForSource(parsed, {
         ...deps,
+        ...(analysisContext ? { analysisContext } : {}),
+        ...(derivedRegistry ? { derivedRegistry } : {}),
         ...(api ? { api } : {}),
         ...(layout ? { layout } : {}),
       });

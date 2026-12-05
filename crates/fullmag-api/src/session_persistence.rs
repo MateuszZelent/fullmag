@@ -4272,9 +4272,21 @@ pub(crate) async fn import_session_commit_with_context(
             *layout = persisted.workspace_layout.clone();
         }
 
-        // Require old session A's GPU reservation to be either released or durably
-        // queued with exact `reservation_ids` BEFORE clearing/replacing context A.
-        match crate::release_or_persist_session_gpu_reservations(&state, prev_id).await {
+        // Require old session A's GPU reservation (strictly scoped to A's verified
+        // generation!) to be either released or durably queued with exact targets
+        // BEFORE clearing/replacing context A.
+        let prev_epoch = state
+            .bound_session
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let prev_scope_epoch = format!("{}:{prev_epoch}", state.request_scope_instance_id);
+        match crate::release_or_persist_session_gpu_reservations_scoped(
+            &state,
+            prev_id,
+            Some(&prev_scope_epoch),
+        )
+        .await
+        {
             crate::SessionGpuReleaseOutcome::Released => {}
             crate::SessionGpuReleaseOutcome::DurablyQueued { error } => {
                 tracing::warn!(
@@ -4309,7 +4321,17 @@ pub(crate) async fn import_session_commit_with_context(
         new_state
     } else {
         if let Some(prev_id) = previous_session_id.as_deref() {
-            match crate::release_or_persist_session_gpu_reservations(&state, prev_id).await {
+            let prev_epoch = state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let prev_scope_epoch = format!("{}:{prev_epoch}", state.request_scope_instance_id);
+            match crate::release_or_persist_session_gpu_reservations_scoped(
+                &state,
+                prev_id,
+                Some(&prev_scope_epoch),
+            )
+            .await
+            {
                 crate::SessionGpuReleaseOutcome::Released => {}
                 crate::SessionGpuReleaseOutcome::DurablyQueued { error } => {
                     tracing::warn!(

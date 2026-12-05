@@ -564,10 +564,219 @@ impl Drop for TempFileCleanup {
     }
 }
 
+fn overrides_has_key(overrides: &Value, key: &str) -> bool {
+    overrides
+        .as_object()
+        .is_some_and(|map| map.contains_key(key))
+}
+
+fn merge_explicit_overrides_onto_scene_overrides(
+    mut base: Value,
+    explicit: &Value,
+) -> Result<Value, ApiError> {
+    const ATOMIC_OBJECT_OVERRIDE_KEYS: &[&str] = &[
+        "pbc",
+        "thermal_noise",
+        "external_field",
+        "initial_state",
+        "output_storage",
+        "table_autosave",
+        "study_pipeline",
+        "excitation_analysis",
+        "compute_resources",
+        "execution_profile",
+        "shared_domain_mesh_source",
+        "fem_domain_mesh",
+        "universe",
+        "scene_object_notes",
+    ];
+    let explicit_map = explicit.as_object().ok_or_else(|| {
+        ApiError::bad_request("explicit script overrides must be a JSON object")
+    })?;
+    let base_map = base.as_object_mut().ok_or_else(|| {
+        ApiError::internal("scene document rewrite overrides must be a JSON object")
+    })?;
+    for (key, value) in explicit_map {
+        if ATOMIC_OBJECT_OVERRIDE_KEYS.contains(&key.as_str()) {
+            base_map.insert(key.clone(), value.clone());
+            continue;
+        }
+        match (base_map.get_mut(key), value) {
+            (Some(Value::Object(existing_obj)), Value::Object(patch_obj)) => {
+                for (nested_key, nested_val) in patch_obj {
+                    existing_obj.insert(nested_key.clone(), nested_val.clone());
+                }
+            }
+            _ => {
+                base_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(base)
+}
+
+fn approx_opt_f64_eq(a: Option<f64>, b: Option<f64>, treat_zero_as_none: bool) -> bool {
+    let normalize = |value: Option<f64>| {
+        if treat_zero_as_none && value.is_some_and(|v| v == 0.0) {
+            None
+        } else {
+            value
+        }
+    };
+    match (normalize(a), normalize(b)) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if x == y {
+                true
+            } else {
+                let scale = x.abs().max(y.abs()).max(1.0);
+                (x - y).abs() <= 1e-9 * scale
+            }
+        }
+        _ => false,
+    }
+}
+
+fn approx_opt_vec3_eq(a: Option<[f64; 3]>, b: Option<[f64; 3]>) -> bool {
+    let normalize = |value: Option<[f64; 3]>| match value {
+        Some([x, y, z]) if x == 0.0 && y == 0.0 && z == 0.0 => None,
+        other => other,
+    };
+    match (normalize(a), normalize(b)) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => lhs
+            .iter()
+            .zip(rhs.iter())
+            .all(|(x, y)| approx_opt_f64_eq(Some(*x), Some(*y), false)),
+        _ => false,
+    }
+}
+
+/// Fail-closed verification that a partial `POST /model/syncs` with explicit
+/// `overrides` did not silently revert committed live scene edits on domains
+/// that were NOT included in `explicit_overrides`.
+fn verify_non_overridden_scene_fields_preserved(
+    existing: &SceneDocument,
+    lowered: &SceneDocument,
+    explicit_overrides: &Value,
+) -> Result<(), ApiError> {
+    if !overrides_has_key(explicit_overrides, "geometries")
+        && !overrides_has_key(explicit_overrides, "materials")
+        && !overrides_has_key(explicit_overrides, "material_assets")
+    {
+        for existing_mat in &existing.materials {
+            let Some(lowered_mat) = lowered.materials.iter().find(|m| m.id == existing_mat.id)
+            else {
+                return Err(ApiError::conflict_with_code(
+                    "sync_override_reverted_scene_field",
+                    format!(
+                        "partial script sync dropped committed material '{}'",
+                        existing_mat.id
+                    ),
+                ));
+            };
+            let ep = &existing_mat.properties;
+            let lp = &lowered_mat.properties;
+            let checks: [(&str, Option<f64>, Option<f64>, bool); 10] = [
+                ("Ms", ep.ms, lp.ms, false),
+                ("Aex", ep.aex, lp.aex, false),
+                ("alpha", ep.alpha, lp.alpha, false),
+                ("Dind", ep.dind, lp.dind, true),
+                ("Dbulk", ep.dbulk, lp.dbulk, true),
+                ("Ku1", ep.ku1, lp.ku1, true),
+                ("Ku2", ep.ku2, lp.ku2, true),
+                ("Kc1", ep.kc1, lp.kc1, true),
+                ("Kc2", ep.kc2, lp.kc2, true),
+                ("Kc3", ep.kc3, lp.kc3, true),
+            ];
+            for (field, before, after, zero_eq_none) in checks {
+                if !approx_opt_f64_eq(before, after, zero_eq_none) {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed material '{}' field '{}' ({:?} -> {:?})",
+                            existing_mat.id, field, before, after
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "pbc") {
+        let existing_pbc = existing.study.pbc.as_ref().and_then(|v| v.as_ref());
+        let lowered_pbc = lowered.study.pbc.as_ref().and_then(|v| v.as_ref());
+        if existing_pbc != lowered_pbc {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.pbc",
+            ));
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "exchange_enabled")
+        && existing.study.exchange_enabled != lowered.study.exchange_enabled
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.exchange_enabled",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "demag_enabled")
+        && existing.study.demag_enabled != lowered.study.demag_enabled
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.demag_enabled",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "external_field")
+        && !approx_opt_vec3_eq(existing.study.external_field, lowered.study.external_field)
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.external_field",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "thermal_noise")
+        && existing.study.thermal_noise != lowered.study.thermal_noise
+    {
+        return Err(ApiError::conflict_with_code(
+            "sync_override_reverted_scene_field",
+            "partial script sync reverted committed study.thermal_noise",
+        ));
+    }
+
+    if !overrides_has_key(explicit_overrides, "geometries")
+        && !overrides_has_key(explicit_overrides, "objects")
+        && !overrides_has_key(explicit_overrides, "scene_object_notes")
+    {
+        for existing_obj in &existing.objects {
+            if let Some(lowered_obj) = lowered.objects.iter().find(|o| o.id == existing_obj.id) {
+                if lowered_obj.notes != existing_obj.notes {
+                    return Err(ApiError::conflict_with_code(
+                        "sync_override_reverted_scene_field",
+                        format!(
+                            "partial script sync reverted committed notes on object '{}'",
+                            existing_obj.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Preserve non-physics authoring metadata (`scene.id`, `editor`, `analysis`,
-/// un-overridden `compute_resources`) and unambiguous `material.id` /
-/// `magnetization_asset.id` identities from `existing` onto a freshly lowered
-/// `SceneDocument` produced by `POST /model/syncs` with explicit `overrides`.
+/// un-overridden `compute_resources`, per-object `notes`/`locked`/`tags`) and
+/// unambiguous `material.id` / `magnetization_asset.id` identities from
+/// `existing` onto a freshly lowered `SceneDocument` produced by
+/// `POST /model/syncs` with explicit `overrides`.
 fn preserve_existing_scene_identities_for_sync(
     existing: &SceneDocument,
     lowered: &mut SceneDocument,
@@ -581,14 +790,18 @@ fn preserve_existing_scene_identities_for_sync(
     }
     lowered.editor = existing.editor.clone();
     lowered.analysis = existing.analysis.clone();
-    let compute_resources_overridden = overrides
-        .as_object()
-        .is_some_and(|map| map.contains_key("compute_resources"));
+    let compute_resources_overridden = overrides_has_key(overrides, "compute_resources");
     if !compute_resources_overridden && lowered.study.compute_resources.is_none() {
         lowered.study.compute_resources = existing.study.compute_resources.clone();
     }
 
-    // Build unambiguous name -> object lookup for both scenes.
+    // Build stable `id` lookup first and unambiguous `name` lookup as fallback.
+    let existing_by_id: std::collections::HashMap<&str, &fullmag_authoring::SceneObject> =
+        existing
+            .objects
+            .iter()
+            .map(|obj| (obj.id.as_str(), obj))
+            .collect();
     let mut existing_by_name: std::collections::HashMap<&str, Option<&fullmag_authoring::SceneObject>> =
         std::collections::HashMap::new();
     for obj in &existing.objects {
@@ -597,22 +810,42 @@ fn preserve_existing_scene_identities_for_sync(
             .and_modify(|slot| *slot = None)
             .or_insert(Some(obj));
     }
-    let mut lowered_name_counts: std::collections::HashMap<&str, usize> =
+    let mut lowered_name_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for obj in &lowered.objects {
-        *lowered_name_counts.entry(obj.name.as_str()).or_insert(0) += 1;
+        *lowered_name_counts.entry(obj.name.clone()).or_insert(0) += 1;
     }
 
-    // Collect unambiguous `material.id` renames (`new_id -> old_id`).
+    let notes_overridden = overrides_has_key(overrides, "scene_object_notes");
+
+    // Collect unambiguous `material.id` / `magnetization_asset.id` renames
+    // (`new_id -> old_id`) and preserve per-object authoring metadata.
     let mut mat_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut mag_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for new_obj in &lowered.objects {
-        if lowered_name_counts.get(new_obj.name.as_str()) != Some(&1) {
-            continue;
-        }
-        let Some(Some(old_obj)) = existing_by_name.get(new_obj.name.as_str()) else {
+    for new_obj in &mut lowered.objects {
+        let old_obj = existing_by_id.get(new_obj.id.as_str()).copied().or_else(|| {
+            if lowered_name_counts.get(new_obj.name.as_str()) == Some(&1) {
+                existing_by_name
+                    .get(new_obj.name.as_str())
+                    .copied()
+                    .flatten()
+            } else {
+                None
+            }
+        });
+        let Some(old_obj) = old_obj else {
             continue;
         };
+        if !notes_overridden && new_obj.notes.is_none() && old_obj.notes.is_some() {
+            new_obj.notes = old_obj.notes.clone();
+        }
+        new_obj.locked = old_obj.locked;
+        if new_obj.tags.is_empty() && !old_obj.tags.is_empty() {
+            new_obj.tags = old_obj.tags.clone();
+        }
+        if new_obj.visualization_hint.is_empty() && !old_obj.visualization_hint.is_empty() {
+            new_obj.visualization_hint = old_obj.visualization_hint.clone();
+        }
         if !old_obj.material_ref.trim().is_empty()
             && !new_obj.material_ref.trim().is_empty()
             && old_obj.material_ref != new_obj.material_ref
@@ -774,12 +1007,21 @@ async fn sync_current_live_script_with_request_inner(
                 script_path.display()
             )));
         }
-        let overrides = if let Some(overrides) = req.overrides.clone() {
-            Some(overrides)
-        } else if let Some(scene_document) = scene_document.as_ref() {
-            Some(scene_document_overrides(scene_document)?)
-        } else {
-            None
+        let overrides = match (req.overrides.as_ref(), scene_document.as_ref()) {
+            (Some(explicit_overrides), Some(existing_scene)) => {
+                // Apply explicit partial overrides ON TOP of the current live
+                // `SceneDocument` projection so committed live edits (e.g. a
+                // prior `PATCH /model/materials/{id}` or object notes edit) are
+                // preserved instead of reverted back to the older on-disk script.
+                let base_overrides = scene_document_overrides(existing_scene)?;
+                Some(merge_explicit_overrides_onto_scene_overrides(
+                    base_overrides,
+                    explicit_overrides,
+                )?)
+            }
+            (Some(explicit_overrides), None) => Some(explicit_overrides.clone()),
+            (None, Some(existing_scene)) => Some(scene_document_overrides(existing_scene)?),
+            (None, None) => None,
         };
         let repo_root = state.repo_root.clone();
         let workspace_root = workspace_root.clone();
@@ -879,12 +1121,18 @@ async fn sync_current_live_script_with_request_inner(
                 )
             })
             .await?;
+            let explicit_overrides = req.overrides.as_ref().expect("checked is_some");
             let mut lowered_scene = exported.scene_document;
             preserve_existing_scene_identities_for_sync(
                 existing_scene,
                 &mut lowered_scene,
-                req.overrides.as_ref().expect("checked is_some"),
+                explicit_overrides,
             );
+            verify_non_overridden_scene_fields_preserved(
+                existing_scene,
+                &lowered_scene,
+                explicit_overrides,
+            )?;
             let existing_exec = fullmag_authoring::scene_execution_input_identity(existing_scene)
                 .map_err(|error| {
                     ApiError::internal(format!(
@@ -897,7 +1145,17 @@ async fn sync_current_live_script_with_request_inner(
                         "failed to hash lowered override scene execution input: {error}"
                     ))
                 })?;
-            if existing_exec != lowered_exec {
+            let object_metadata_changed = existing_scene.objects.len() != lowered_scene.objects.len()
+                || existing_scene
+                    .objects
+                    .iter()
+                    .zip(lowered_scene.objects.iter())
+                    .any(|(before, after)| {
+                        before.id != after.id
+                            || before.notes != after.notes
+                            || before.visible != after.visible
+                    });
+            if existing_exec != lowered_exec || object_metadata_changed {
                 Some(lowered_scene)
             } else {
                 None
@@ -3685,9 +3943,32 @@ pub(crate) fn scene_document_builder_projection(
 }
 
 pub(crate) fn scene_document_overrides(scene_document: &SceneDocument) -> Result<Value, ApiError> {
-    Ok(scene_document_problem_projection(scene_document)
+    let mut overrides = scene_document_problem_projection(scene_document)
         .map_err(|error| ApiError::bad_request(error.message))?
-        .rewrite_overrides)
+        .rewrite_overrides;
+    if let Some(map) = overrides.as_object_mut() {
+        let mut hidden_ids: Vec<String> = scene_document
+            .objects
+            .iter()
+            .filter(|obj| !obj.visible)
+            .map(|obj| obj.id.clone())
+            .collect();
+        hidden_ids.sort();
+        map.entry("hidden_scene_object_ids".to_string())
+            .or_insert_with(|| serde_json::json!(hidden_ids));
+
+        let mut notes_map = serde_json::Map::new();
+        let mut sorted_objects: Vec<&fullmag_authoring::SceneObject> =
+            scene_document.objects.iter().collect();
+        sorted_objects.sort_by(|a, b| a.id.cmp(&b.id));
+        for obj in sorted_objects {
+            if let Some(note) = obj.notes.as_ref().filter(|n| !n.is_empty()) {
+                notes_map.insert(obj.id.clone(), Value::String(note.clone()));
+            }
+        }
+        map.insert("scene_object_notes".to_string(), Value::Object(notes_map));
+    }
+    Ok(overrides)
 }
 
 /// Resolve the one Fullmag Python interpreter for `repo_root` (see

@@ -36,6 +36,8 @@ export function OverlapMatrixCard({
   loader = eigensolveBulkModeLoader,
 }: OverlapMatrixCardProps): JSX.Element {
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const analysisContext = kernel?.analysisContext ?? analysisContextStore;
   const abortRef = useRef<AbortController | null>(null);
   const progress = useEigensolveSelector((s) => s.bulkLoadProgress);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
@@ -53,9 +55,10 @@ export function OverlapMatrixCard({
     abortRef.current = controller;
     loader.configureCaps({ maxModes: maxModesCap, maxBytes: maxBytesCap });
 
-    const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes);
+    const requests = buildBulkLoadRequestsFromModes(bundle.sortedModes, bundle.cacheScope);
     void loader.loadModes(requests, {
-      ...(kernel?.api ? { clientOptions: { api: kernel.api, sessionless: true } } : {}),
+      ...(kernelApi ? { clientOptions: { api: kernelApi, sessionless: true } } : {}),
+      cacheScope: bundle.cacheScope,
       signal: controller.signal,
       onProgress: (p) => {
         eigensolveModuleStore.patchState({ bulkLoadProgress: p });
@@ -268,7 +271,7 @@ export function OverlapMatrixCard({
                         onClick={() => {
                           if (!isFiniteVal || !modeA || !modeB) return;
                           eigensolveModuleStore.patchState({ comparePairIds: [modeA.id, modeB.id] });
-                          openOverlapComparisonPair(modeA, modeB, analysisContextStore);
+                          openOverlapComparisonPair(modeA, modeB, analysisContext);
                         }}
                         style={{
                           height: 30,

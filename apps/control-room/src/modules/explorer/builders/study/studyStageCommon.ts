@@ -38,7 +38,8 @@ export function buildStudyStageBaseNode({
   const analyzeInput = stageResultLink
     ? buildOpenAnalyzeInputForLink(stageResultLink, {
         runId: resources?.currentRun?.run_id ?? null,
-        sessionId: resources?.currentRun?.session_id ?? null,
+        sessionId: resources?.currentRun?.session_id ?? resources?.activeSessionId ?? null,
+        apiBaseUrl: resources?.apiBaseUrl ?? null,
       })
     : null;
   return {

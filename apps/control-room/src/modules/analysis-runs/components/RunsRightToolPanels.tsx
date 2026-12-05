@@ -15,14 +15,14 @@ import {
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
-  analysisContextStore,
   createAnalysisPersistenceAdapter,
-  derivedDatasetRegistry,
   getAnalysisSourceAdapterRegistryForApi,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
   resolvePersistenceScopeForSource,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
+  useDerivedDatasetRegistry,
   type AnalysisDatasetDescriptor,
   type AnalysisSourceCapabilities,
   type AnalyzeModulePanelProps,
@@ -43,9 +43,11 @@ import {
 
 function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const adapterRegistry = useMemo(
-    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
-    [kernel?.api],
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, undefined, derivedRegistry),
+    [derivedRegistry, kernelApi],
   );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const [summaryState, setSummaryState] = useState<{
@@ -146,6 +148,7 @@ function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function CompareAndRefsToolPanel(_props: AnalyzeModulePanelProps) {
+  const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
 
@@ -189,7 +192,7 @@ function CompareAndRefsToolPanel(_props: AnalyzeModulePanelProps) {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => analysisContextStore.setActiveSource(source)}
+                      onClick={() => analysisContext.setActiveSource(source)}
                     >
                       Activate
                     </Button>
@@ -197,7 +200,7 @@ function CompareAndRefsToolPanel(_props: AnalyzeModulePanelProps) {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => analysisContextStore.unpinCompareSource(source.id)}
+                    onClick={() => analysisContext.unpinCompareSource(source.id)}
                   >
                     <Trash2 aria-hidden="true" className="mr-1 h-3 w-3" />
                     Unpin
@@ -213,7 +216,7 @@ function CompareAndRefsToolPanel(_props: AnalyzeModulePanelProps) {
         <Button
           size="sm"
           variant="secondary"
-          onClick={() => analysisContextStore.clearPinnedCompareSources()}
+          onClick={() => analysisContext.clearPinnedCompareSources()}
         >
           Clear All Pinned Sources
         </Button>
@@ -224,6 +227,7 @@ function CompareAndRefsToolPanel(_props: AnalyzeModulePanelProps) {
 
 function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
   const kernel = useContext(KernelContext);
+  const analysisContext = useAnalysisContextStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId);
   const focus = useAnalysisContextSelector((s) => s.focus);
@@ -400,7 +404,7 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
                             moduleId: record.moduleId,
                           },
                           {
-                            analysisContext: analysisContextStore,
+                            analysisContext,
                             api: kernel?.api,
                             layout: kernel?.layout,
                           },
@@ -431,9 +435,11 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
 
 function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
   const kernel = useContext(KernelContext);
+  const kernelApi = kernel?.api;
+  const derivedRegistry = useDerivedDatasetRegistry();
   const adapterRegistry = useMemo(
-    () => getAnalysisSourceAdapterRegistryForApi(kernel?.api),
-    [kernel?.api],
+    () => getAnalysisSourceAdapterRegistryForApi(kernelApi, undefined, derivedRegistry),
+    [derivedRegistry, kernelApi],
   );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
@@ -468,8 +474,8 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
   }, [activeSource, adapterRegistry]);
 
   const derivedDatasets = useMemo(
-    () => (activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : []),
-    [activeSource],
+    () => (activeSource ? derivedRegistry.listForSource(activeSource.id) : []),
+    [activeSource, derivedRegistry],
   );
 
   const provenanceRows = useMemo(

@@ -727,6 +727,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         test_gpu_inventory_override: Arc::new(std::sync::Mutex::new(None)),
         before_scene_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         fail_next_replace_after_handoff_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fail_next_retirement_final_validation_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         before_generated_script_refresh_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     })
@@ -3548,6 +3549,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         test_gpu_inventory_override: Arc::new(std::sync::Mutex::new(None)),
         before_scene_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         fail_next_replace_after_handoff_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fail_next_retirement_final_validation_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         before_generated_script_refresh_commit_hook: Arc::new(tokio::sync::Mutex::new(None)),
         bound_session,
     });
@@ -63999,10 +64001,10 @@ async fn gpu_reservation_post_commit_release_failure_returns_500_and_reconciles_
         StatusCode::INTERNAL_SERVER_ERROR,
         "DELETE must return 500 when post-commit release_by_owner fails"
     );
-    assert_eq!(
+    assert!(matches!(
         *s1_ctx.pending_gpu_reservation_reconcile.read().await,
-        Some(crate::types::PendingGpuReservationReconcile::ReleaseAllForSession)
-    );
+        Some(crate::types::PendingGpuReservationReconcile::ReleaseAllForSession { .. })
+    ));
 
     // Retry DELETE -> succeeds idempotently (200 OK), scene=OnCompute, registry empty!
     let retry_del = app
@@ -64270,10 +64272,10 @@ async fn gpu_reservation_get_reconciles_pending_delete_without_renewing_stale_le
         .await
         .unwrap();
     assert_eq!(failed_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
+    assert!(matches!(
         *s1_ctx.pending_gpu_reservation_reconcile.read().await,
-        Some(crate::types::PendingGpuReservationReconcile::ReleaseAllForSession)
-    );
+        Some(crate::types::PendingGpuReservationReconcile::ReleaseAllForSession { .. })
+    ));
     assert_eq!(
         state
             .gpu_reservations
@@ -65483,7 +65485,7 @@ async fn gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gp
             owner_kind: GpuReservationOwnerKind::Session,
             owner_id: restarted_id.clone(),
             owner_label: "Pre-Restart Session".to_string(),
-            api_instance_id: Some("old-instance".to_string()),
+            api_instance_id: None,
             owner_generation: None,
             ttl_ms: Some(60_000),
             replace_owner_reservations: true,
@@ -67539,6 +67541,14 @@ async fn gpu_reservation_put_same_gpu_cross_instance_commit_failure_restores_pri
             replace_owner_reservations: false,
         })
         .unwrap();
+    // Explicitly record `prior_lease` as this session's expected prior lease
+    // (cross-generation renewal must identify the expected prior record).
+    {
+        let ctx = state.get_live_session(&session_id).unwrap();
+        *ctx.active_gpu_reservation_target.write().await = Some(
+            fullmag_runner::gpu_reservations::PendingReservationTarget::from_record(&prior_lease),
+        );
+    }
 
     // Fail the scene commit inside PUT /gpu-reservation!
     let entered = Arc::new(Notify::new());
@@ -68092,6 +68102,1285 @@ async fn concurrent_get_script_refresh_and_script_save_never_clobbers_disk_sha25
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn imported_fms_material_and_object_notes_patch_survive_partial_pbc_sync_and_fms_roundtrip() {
+    use base64::Engine as _;
+    use std::fs;
+    use std::io::{Cursor, Read};
+
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-p1-4-p2-2-patch-then-partial-sync-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let seed_script = user_dir.join("seed_patch_then_pbc.py");
+    fs::write(
+        &seed_script,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"seed_patch_then_pbc\")\n",
+            "study.engine(\"fdm\")\n",
+            "film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name=\"film\")\n",
+            "film.Ms = 710e3\n",
+            "film.Aex = 13e-12\n",
+            "film.alpha = 0.015\n",
+            "film.m = fm.texture.uniform(1, 0, 0)\n",
+            "study.pbc(x=True, y=True, demag=\"truncated_images\", images=(2, 3, 0))\n",
+        ),
+    )
+    .unwrap();
+
+    let repo_root = crate::script::repo_root();
+    let mut seed_scene =
+        crate::script::load_scene_document_state(&repo_root, &workspace_dir, &seed_script)
+            .expect("export initial PBC SceneDocument via Python");
+    seed_scene.revision = 1;
+    let material_id = seed_scene.materials[0].id.clone();
+    let object_id = seed_scene.objects[0].id.clone();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = repo_root.clone();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Seed Patch Then Partial Sync",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let seed_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let ctx = state.get_live_session(&seed_id).unwrap();
+        seed_scene.scene.id = seed_id.clone();
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = seed_script.display().to_string();
+        snap.scene_document = Some(seed_scene);
+    }
+
+    // Export seed `.fms`, delete seed, and import `.fms` (giving a generated `project/main.py`
+    // with Ms=710e3 and PBC X/Y [2,3,0]).
+    let seed_export = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{seed_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_export.status(), StatusCode::OK);
+    let seed_fms_b64 = body_json(seed_export).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v2/sessions/{seed_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": seed_fms_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let imported_id = body_json(import_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. FIRST commit a material PATCH (Ms=710e3 -> 910e3, alpha=0.065) into the live scene
+    //    (while on-disk `project/main.py` STILL has Ms=710e3!).
+    let patch_mat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/materials/{material_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "properties": { "Ms": 910000.0, "alpha": 0.065 }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_mat.status(), StatusCode::OK);
+
+    // 2. SECOND commit an object `notes` PATCH into the live scene (P2 #2).
+    const EXPECTED_NOTE: &str = "calibrated permalloy film note";
+    let patch_obj = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/v2/sessions/{imported_id}/model/objects/{object_id}"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "notes": EXPECTED_NOTE }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_obj.status(), StatusCode::OK);
+
+    // 3. THIRD call partial `POST /model/syncs` with ONLY PBC override (`X/Y [2,3,0] -> X/Z [5,0,7]`)!
+    //    MUST NOT revert Ms=910000, alpha=0.065, material.id, or object notes!
+    let expected_pbc = fullmag_ir::FdmPeriodicityIR {
+        axes: [
+            fullmag_ir::AxisBoundary::Periodic,
+            fullmag_ir::AxisBoundary::Open,
+            fullmag_ir::AxisBoundary::Periodic,
+        ],
+        demag: fullmag_ir::FdmDemagPeriodicityIR::TruncatedImages,
+        image_counts: Some([5, 0, 7]),
+    };
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "overrides": {
+                            "pbc": expected_pbc
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+
+    // Verify live scene immediately after partial Sync preserves Ms, alpha, material.id, notes, AND applies PBC!
+    {
+        let ctx = state.get_live_session(&imported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        let live_scene = guard.as_ref().unwrap().scene_document.as_ref().unwrap();
+        assert_eq!(live_scene.materials[0].id, material_id);
+        assert_eq!(live_scene.materials[0].properties.ms, Some(910e3));
+        assert_eq!(live_scene.materials[0].properties.alpha, Some(0.065));
+        assert_eq!(live_scene.study.pbc, Some(Some(expected_pbc.clone())));
+        assert_eq!(live_scene.objects[0].id, object_id);
+        assert_eq!(live_scene.objects[0].notes.as_deref(), Some(EXPECTED_NOTE));
+    }
+
+    // 4. Export `.fms` and inspect BOTH `project/scene_document.json` AND `project/main.py`!
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{imported_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let exported_b64 = body_json(export_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let exported_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&exported_b64)
+        .unwrap();
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(exported_bytes)).unwrap();
+    let mut scene_json_bytes = Vec::new();
+    archive
+        .by_name("project/scene_document.json")
+        .unwrap()
+        .read_to_end(&mut scene_json_bytes)
+        .unwrap();
+    let archived_scene: fullmag_authoring::SceneDocument =
+        serde_json::from_slice(&scene_json_bytes).unwrap();
+    let mut main_py = Vec::new();
+    archive
+        .by_name("project/main.py")
+        .unwrap()
+        .read_to_end(&mut main_py)
+        .unwrap();
+    let check_path = root.join("verify_patch_then_sync.py");
+    fs::write(&check_path, &main_py).unwrap();
+    let lowered_from_py =
+        crate::script::load_scene_document_state(&repo_root, &workspace_dir, &check_path).unwrap();
+
+    for (label, doc) in [
+        ("project/scene_document.json", &archived_scene),
+        ("project/main.py (lowered)", &lowered_from_py),
+    ] {
+        assert_eq!(
+            doc.materials[0].id, material_id,
+            "{label} must preserve original material.id"
+        );
+        assert_eq!(
+            doc.materials[0].properties.ms,
+            Some(910e3),
+            "{label} must preserve committed Ms=910000 after partial PBC sync"
+        );
+        assert_eq!(
+            doc.materials[0].properties.alpha,
+            Some(0.065),
+            "{label} must preserve committed alpha=0.065 after partial PBC sync"
+        );
+        assert_eq!(
+            doc.study.pbc,
+            Some(Some(expected_pbc.clone())),
+            "{label} must reflect updated PBC X/Z [5,0,7]"
+        );
+        assert_eq!(
+            doc.objects[0].id, object_id,
+            "{label} must preserve stable object.id"
+        );
+        assert_eq!(
+            doc.objects[0].notes.as_deref(),
+            Some(EXPECTED_NOTE),
+            "{label} must preserve object notes across Sync and .fms export"
+        );
+    }
+
+    // 5. Re-import the exported `.fms` and verify all fields + object notes survive re-import!
+    let reimport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": exported_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reimport_resp.status(), StatusCode::OK);
+    let reimported_id = body_json(reimport_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let ctx = state.get_live_session(&reimported_id).unwrap();
+        let guard = ctx.current_live_state.read().await;
+        let reimported_scene = guard.as_ref().unwrap().scene_document.as_ref().unwrap();
+        assert_eq!(reimported_scene.materials[0].id, material_id);
+        assert_eq!(reimported_scene.materials[0].properties.ms, Some(910e3));
+        assert_eq!(reimported_scene.materials[0].properties.alpha, Some(0.065));
+        assert_eq!(reimported_scene.study.pbc, Some(Some(expected_pbc)));
+        assert_eq!(reimported_scene.objects[0].id, object_id);
+        assert_eq!(
+            reimported_scene.objects[0].notes.as_deref(),
+            Some(EXPECTED_NOTE),
+            "re-imported .fms live scene must preserve object notes"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn shared_ledger_old_generation_gpu_operations_never_touch_newer_generation_same_session_id() {
+    use base64::Engine as _;
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRegistry};
+
+    const GPU_A: &str = "GPU-aaaaaaaa-1111-2222-3333-444444444444";
+    const GPU_B: &str = "GPU-bbbbbbbb-1111-2222-3333-444444444444";
+    const SHARED_SESSION_ID: &str = "shared-gen-session-1";
+
+    let fake_gpu = |uuid: &str, idx: u32, name: &str| GpuInventoryDevice {
+        uuid: uuid.to_string(),
+        host_index: idx,
+        cuda_ordinal: Some(idx),
+        name: name.to_string(),
+        pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 1.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(40.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("gpu-reservations.v1.json");
+    let repo_root = crate::script::repo_root();
+    let seed_py = dir.path().join("shared_seed.py");
+    std::fs::write(
+        &seed_py,
+        concat!(
+            "import fullmag as fm\n",
+            "study = fm.study(\"shared_seed\")\n",
+            "study.engine(\"fdm\")\n",
+            "film = study.geometry(fm.Box(80e-9, 60e-9, 20e-9), name=\"film\")\n",
+            "film.Ms = 800e3\n",
+            "film.Aex = 13e-12\n",
+            "film.alpha = 0.015\n",
+            "film.m = fm.texture.uniform(1, 0, 0)\n",
+        ),
+    )
+    .unwrap();
+
+    let make_instance = |inst_id: &str, ws_name: &str| {
+        let ws_dir = dir.path().join(ws_name);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let mut st = test_app_state();
+        {
+            let st_mut = Arc::get_mut(&mut st).expect("unique state");
+            st_mut.repo_root = repo_root.clone();
+            st_mut.current_workspace_root = ws_dir;
+            st_mut.current_command_journal_store_root = Some(dir.path().join(format!("{ws_name}-store")));
+            st_mut.request_scope_instance_id = inst_id.to_string();
+            st_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+        }
+        *st.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+            fake_gpu(GPU_A, 0, "RTX A"),
+            fake_gpu(GPU_B, 1, "RTX B"),
+        ]);
+        st
+    };
+
+    let state_a = make_instance("api-inst-old-a", "ws-a");
+    let state_b = make_instance("api-inst-new-b", "ws-b");
+    let app_a = crate::router_v2::build_v2_app(state_a.clone());
+    let app_b = crate::router_v2::build_v2_app(state_b.clone());
+
+    let hydrate_shared_session = |state: &Arc<AppState>, gpu_mode: fullmag_ir::GpuAllocationModeIR| {
+        let state = state.clone();
+        let seed_py_str = seed_py.display().to_string();
+        async move {
+            let ctx = state.new_live_session_context(64, 1_700_000_000_000);
+            let epoch = state.allocate_live_session_epoch().unwrap();
+            ctx.current_live_session_epoch
+                .store(epoch, std::sync::atomic::Ordering::Release);
+            let mut scene = sample_scene_document();
+            scene.scene.id = SHARED_SESSION_ID.to_string();
+            scene.study.requested_device = "gpu".to_string();
+            scene.study.compute_resources = Some(fullmag_ir::ComputeResourcesIR {
+                gpu: Some(fullmag_ir::GpuResourcesIR {
+                    selector: fullmag_ir::GpuSelectorIR::Required,
+                    device_uuids: vec![GPU_A.to_string()],
+                    allocation_mode: gpu_mode,
+                    ..fullmag_ir::GpuResourcesIR::default()
+                }),
+                ..fullmag_ir::ComputeResourcesIR::default()
+            });
+            let snap_req: crate::types::CurrentLiveSnapshotRequest =
+                serde_json::from_value(serde_json::json!({ "session_id": SHARED_SESSION_ID }))
+                    .unwrap();
+            let mut snap = crate::default_current_live_state(&snap_req);
+            snap.session.session_id = SHARED_SESSION_ID.to_string();
+            snap.session.run_id = format!("run-{epoch}");
+            snap.session.status = "awaiting_command".to_string();
+            snap.session.script_path = seed_py_str;
+            snap.session.problem_name = format!("Shared Session ({})", state.request_scope_instance_id);
+            snap.scene_document = Some(scene);
+            *ctx.current_live_state.write().await = Some(snap);
+            state.register_or_rekey_live_session(
+                None,
+                SHARED_SESSION_ID.to_string(),
+                ctx.clone(),
+                true,
+            );
+            (ctx, epoch)
+        }
+    };
+
+    // Hydrate BOTH instances with the exact same `session_id` (`SHARED_SESSION_ID`).
+    let (_ctx_a, _epoch_a) =
+        hydrate_shared_session(&state_a, fullmag_ir::GpuAllocationModeIR::OnCompute).await;
+    let (_ctx_b, epoch_b) =
+        hydrate_shared_session(&state_b, fullmag_ir::GpuAllocationModeIR::OnCompute).await;
+
+    // New Gen B reserves GPU_A via public PUT /gpu-reservation.
+    let put_b = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_b.status(), StatusCode::OK);
+    let record_b = state_b
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, SHARED_SESSION_ID)
+        .unwrap();
+    assert_eq!(record_b.len(), 1);
+    let record_b = record_b[0].clone();
+    assert_eq!(
+        record_b.owner_generation.as_deref(),
+        Some(format!("api-inst-new-b:{epoch_b}").as_str())
+    );
+
+    let assert_b_untouched = |step: &str| {
+        let active = GpuReservationRegistry::open(&ledger_path)
+            .list_active_for_owner(GpuReservationOwnerKind::Session, SHARED_SESSION_ID)
+            .unwrap();
+        assert_eq!(
+            active,
+            vec![record_b.clone()],
+            "New Gen B's exact GPU record MUST remain 100% intact after Old Gen A step: {step}"
+        );
+    };
+
+    // 1. Old Gen A GET /gpu-reservation (with OnCompute scene) MUST NOT release B's lease!
+    let get_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_a.status(), StatusCode::OK);
+    assert_eq!(body_json(get_a).await["allocation_mode"], "on_compute");
+    assert_b_untouched("GET /gpu-reservation");
+
+    // 2. Old Gen A PUT /gpu-reservation targeting GPU_A without expecting B's lease MUST Conflict (409)!
+    let put_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_A]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        put_a.status(),
+        StatusCode::CONFLICT,
+        "Old Gen A PUT targeting New Gen B's GPU_A must fail with 409 Conflict"
+    );
+    assert_b_untouched("PUT /gpu-reservation");
+
+    // 3. Old Gen A DELETE /gpu-reservation MUST NOT release B's lease!
+    let del_gpu_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_gpu_a.status(), StatusCode::OK);
+    assert_b_untouched("DELETE /gpu-reservation");
+
+    // 4. Old Gen A GPU->GPU replace targeting `SHARED_SESSION_ID` and GPU_A MUST Conflict (409)!
+    let replace_gpu_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Old Gen GPU Replace",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": SHARED_SESSION_ID,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [GPU_A],
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replace_gpu_a.status(),
+        StatusCode::CONFLICT,
+        "Old Gen A GPU->GPU replace must not steal New Gen B's GPU_A"
+    );
+    assert_eq!(
+        body_json(replace_gpu_a).await["code"].as_str(),
+        Some("gpu_reservation_conflict"),
+        "Old Gen A GPU->GPU replace must fail with gpu_reservation_conflict"
+    );
+    assert_b_untouched("POST /sessions GPU->GPU replace");
+
+    // 5. Old Gen A replace-to-CPU targeting `SHARED_SESSION_ID` MUST NOT release B's lease!
+    let replace_cpu_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Old Gen CPU Replace",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": SHARED_SESSION_ID
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replace_cpu_a.status(), StatusCode::CREATED);
+    assert_b_untouched("POST /sessions replace-to-CPU");
+
+    // 6. Old Gen A DELETE /v2/sessions/{SHARED_SESSION_ID} MUST NOT release B's lease!
+    let _ = hydrate_shared_session(&state_a, fullmag_ir::GpuAllocationModeIR::SessionReserved).await;
+    let delete_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_a.status(), StatusCode::NO_CONTENT);
+    assert_b_untouched("DELETE /sessions/{id}");
+
+    // 7a. Old Gen A POST /persistence/imports (same-ID re-import, session_persistence.rs:4312)
+    //     MUST NOT release B's lease!
+    let _ = hydrate_shared_session(&state_a, fullmag_ir::GpuAllocationModeIR::SessionReserved).await;
+    let export_same_id = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{SHARED_SESSION_ID}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_same_id.status(), StatusCode::OK);
+    let fms_same_b64 = body_json(export_same_id).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!base64::engine::general_purpose::STANDARD
+        .decode(&fms_same_b64)
+        .unwrap()
+        .is_empty());
+
+    let import_same_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_same_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_same_a.status(), StatusCode::OK);
+    assert_b_untouched("POST /persistence/imports (same-ID re-import)");
+
+    // 7b. Old Gen A POST /persistence/imports (different-ID import replacing SHARED_SESSION_ID,
+    //     session_persistence.rs:4277) MUST NOT release B's lease!
+    let other_ctx = state_a.new_live_session_context(64, 1_700_000_000_000);
+    let other_epoch = state_a.allocate_live_session_epoch().unwrap();
+    other_ctx
+        .current_live_session_epoch
+        .store(other_epoch, std::sync::atomic::Ordering::Release);
+    let mut other_scene = sample_scene_document();
+    other_scene.scene.id = "other-import-source-id".to_string();
+    let other_req: crate::types::CurrentLiveSnapshotRequest =
+        serde_json::from_value(serde_json::json!({ "session_id": "other-import-source-id" }))
+            .unwrap();
+    let mut other_snap = crate::default_current_live_state(&other_req);
+    other_snap.session.status = "awaiting_command".to_string();
+    other_snap.session.script_path = seed_py.display().to_string();
+    other_snap.scene_document = Some(other_scene);
+    *other_ctx.current_live_state.write().await = Some(other_snap);
+    state_a.register_or_rekey_live_session(
+        None,
+        "other-import-source-id".to_string(),
+        other_ctx,
+        false,
+    );
+    let export_other = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/other-import-source-id/persistence/exports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "profile": "compact" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_other.status(), StatusCode::OK);
+    let fms_other_b64 = body_json(export_other).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v2/sessions/other-import-source-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let import_diff_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_other_b64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_diff_a.status(), StatusCode::OK);
+    assert_b_untouched("POST /persistence/imports (different-ID replace)");
+}
+
+#[tokio::test]
+async fn replace_gpu_to_gpu_post_handoff_rollback_storage_failure_persists_both_ends_and_surfaces_recovery(
+) {
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRegistry};
+
+    const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const GPU_B: &str = "GPU-99887766-1122-3344-5566-778899aabbcc";
+
+    let fake_gpu = |uuid: &str, idx: u32, name: &str| GpuInventoryDevice {
+        uuid: uuid.to_string(),
+        host_index: idx,
+        cuda_ordinal: Some(idx),
+        name: name.to_string(),
+        pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 1.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(40.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("gpu-reservations.v1.json");
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("unique state");
+        state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    }
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+        fake_gpu(GPU_A, 0, "RTX A"),
+        fake_gpu(GPU_B, 1, "RTX B"),
+    ]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Create Session A holding GPU_A.
+    let create_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A on GPU A",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [GPU_A],
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a.status(), StatusCode::CREATED);
+    let session_a = body_json(create_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prior_a_record = state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &session_a)
+        .unwrap()[0]
+        .clone();
+
+    // 2. Arm BOTH post-handoff failure AND rollback storage failure!
+    state
+        .fail_next_replace_after_handoff_for_test
+        .store(true, std::sync::atomic::Ordering::Release);
+    state.gpu_reservations.fail_next_rollback_for_test();
+
+    let failed_replace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session B on GPU B",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": session_a,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [GPU_B],
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_replace.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err_json = body_json(failed_replace).await;
+    let err_msg = err_json["message"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("gpu_handoff_rollback_recovery_queued"),
+        "error response must explicitly surface durable handoff rollback recovery status: {err_json:#}"
+    );
+
+    // 3. Reopen an independent registry handle: durable recovery record MUST cover
+    //    BOTH ends (`remove_target` for GPU_B AND `restore_records` for Session A's GPU_A)!
+    let reopened = GpuReservationRegistry::open(&ledger_path);
+    let pending_rollbacks = reopened.pending_handoff_rollbacks();
+    assert_eq!(pending_rollbacks.len(), 1);
+    assert_eq!(pending_rollbacks[0].restore_records, vec![prior_a_record.clone()]);
+    assert!(!pending_rollbacks[0].remove_target.reservation_id.is_empty());
+
+    // 4. Reconciling on the reopened handle removes aborted GPU_B AND restores exact Session A GPU_A!
+    assert_eq!(reopened.reconcile_pending_releases().unwrap(), 1);
+    assert!(reopened.pending_handoff_rollbacks().is_empty());
+    assert_eq!(
+        reopened.list_active().unwrap(),
+        vec![prior_a_record],
+        "reconciling PendingHandoffRollback must remove aborted GPU_B and restore Session A's exact GPU_A record"
+    );
+}
+
+#[tokio::test]
+async fn gpu_reservation_legacy_isolation_adopted_cleanup_and_put_conflict_no_zombie_rollback() {
+    use fullmag_runner::gpu_inventory::GpuInventoryDevice;
+    use fullmag_runner::gpu_reservations::{
+        GpuReservationOwnerKind, GpuReservationRegistry, GpuReservationRequest,
+        PendingReservationTarget,
+    };
+    use tokio::sync::Notify;
+
+    const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const GPU_B: &str = "GPU-99887766-1122-3344-5566-778899aabbcc";
+
+    let fake_gpu = |uuid: &str, idx: u32, name: &str| GpuInventoryDevice {
+        uuid: uuid.to_string(),
+        host_index: idx,
+        cuda_ordinal: Some(idx),
+        name: name.to_string(),
+        pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+        compute_capability: "8.6".to_string(),
+        compute_capability_major: 8,
+        compute_capability_minor: 6,
+        memory_total_bytes: 12 * 1024 * 1024 * 1024,
+        memory_free_bytes: 11 * 1024 * 1024 * 1024,
+        memory_used_bytes: 1024 * 1024 * 1024,
+        utilization_gpu_percent: 1.0,
+        utilization_memory_percent: 5.0,
+        temperature_c: Some(40.0),
+        arch_compatible: true,
+        arch_compatibility_reason: None,
+        policy_allowed: true,
+        reservation: None,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("gpu-reservations.v1.json");
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("unique state");
+        state_mut.request_scope_instance_id = "inst-current".to_string();
+        state_mut.gpu_reservations = GpuReservationRegistry::open(&ledger_path);
+    }
+    *state.test_gpu_inventory_override.lock().unwrap() = Some(vec![
+        fake_gpu(GPU_A, 0, "RTX A"),
+        fake_gpu(GPU_B, 1, "RTX B"),
+    ]);
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Audit #96 Regressions",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let session_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // ── 1. Finding #1: Other API instance's `owner_generation: None` lease MUST NOT be deleted or shown! ──
+    let other_inst_lease = state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_id.clone(),
+            owner_label: "Other Live Instance".to_string(),
+            api_instance_id: Some("other-live-instance".to_string()),
+            owner_generation: None,
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    let get_with_other = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_id}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_with_other.status(), StatusCode::OK);
+    let get_json = body_json(get_with_other).await;
+    assert_eq!(get_json["allocation_mode"], "on_compute");
+    assert!(get_json["reservation"].is_null());
+    assert_eq!(
+        state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &session_id)
+            .unwrap(),
+        vec![other_inst_lease.clone()],
+        "GET /gpu-reservation MUST NOT delete another instance's api_instance_id lease even when owner_generation is None"
+    );
+    // Finding #5: POST /v2/platform/gpus/recommend MUST NOT treat `other_inst_lease` on GPU_A
+    // as owned by the current live session generation — it should recommend free GPU_B!
+    let rec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/platform/gpus/recommend")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "selector": "any_compatible" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(rec_resp).await["recommended_gpu_uuid"].as_str(),
+        Some(GPU_B),
+        "recommend must skip GPU_A held by another API instance with the same session_id"
+    );
+    let _ = state
+        .gpu_reservations
+        .release(&other_inst_lease.reservation_id, Some(&session_id))
+        .unwrap();
+
+    // ── 2. Finding #2: Adopted legacy lease (`owner_generation: None, api_instance_id: None`)
+    //       MUST be released cleanly on BOTH cross-GPU PUT (GPU_A -> GPU_B) AND DELETE! ──
+    let legacy_a = state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_id.clone(),
+            owner_label: "Legacy Lease".to_string(),
+            api_instance_id: None,
+            owner_generation: None,
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    {
+        let ctx = state.get_live_session(&session_id).unwrap();
+        let mut guard = ctx.current_live_state.write().await;
+        let scene = guard.as_mut().unwrap().scene_document.as_mut().unwrap();
+        scene.study.compute_resources = Some(fullmag_ir::ComputeResourcesIR {
+            gpu: Some(fullmag_ir::GpuResourcesIR {
+                selector: fullmag_ir::GpuSelectorIR::Required,
+                device_uuids: vec![GPU_A.to_string()],
+                allocation_mode: fullmag_ir::GpuAllocationModeIR::SessionReserved,
+                ..fullmag_ir::GpuResourcesIR::default()
+            }),
+            ..fullmag_ir::ComputeResourcesIR::default()
+        });
+    }
+    // GET adopts `legacy_a` into `active_gpu_reservation_target`.
+    let get_adopt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_id}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_adopt.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(get_adopt).await["reservation"]["reservation_id"].as_str(),
+        Some(legacy_a.reservation_id.as_str())
+    );
+    // Cross-GPU PUT switching to GPU_B MUST release `legacy_a` on GPU_A (holding ONLY GPU_B)!
+    let put_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v2/sessions/{session_id}/gpu-reservation"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "selector": "required",
+                        "device_uuids": [GPU_B]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_b.status(), StatusCode::OK);
+    let active_after_put = state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &session_id)
+        .unwrap();
+    assert_eq!(
+        active_after_put.len(),
+        1,
+        "cross-GPU PUT after adopting legacy lease MUST release old GPU_A without holding 2 GPUs: {active_after_put:?}"
+    );
+    assert_eq!(active_after_put[0].gpu_uuid, GPU_B);
+    let _ = state
+        .gpu_reservations
+        .release(&active_after_put[0].reservation_id, Some(&session_id))
+        .unwrap();
+
+    // Now adopt a legacy lease on GPU_A again and verify DELETE /gpu-reservation releases it cleanly!
+    let legacy_a2 = state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_id.clone(),
+            owner_label: "Legacy Lease 2".to_string(),
+            api_instance_id: None,
+            owner_generation: None,
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    {
+        let ctx = state.get_live_session(&session_id).unwrap();
+        *ctx.active_gpu_reservation_target.write().await =
+            Some(PendingReservationTarget::from_record(&legacy_a2));
+    }
+    let del_legacy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{session_id}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_legacy.status(), StatusCode::OK);
+    assert!(
+        state
+            .gpu_reservations
+            .list_active_for_owner(GpuReservationOwnerKind::Session, &session_id)
+            .unwrap()
+            .is_empty(),
+        "DELETE /gpu-reservation MUST release adopted legacy lease"
+    );
+
+    // ── 3. Finding #4: PUT same-GPU cross-instance rollback Conflict MUST NOT queue zombie PendingHandoffRollback! ──
+    let prior_cross = state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_id.clone(),
+            owner_label: "Prior Instance".to_string(),
+            api_instance_id: Some("prior-inst".to_string()),
+            owner_generation: Some("prior-inst:1".to_string()),
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: false,
+        })
+        .unwrap();
+    {
+        let ctx = state.get_live_session(&session_id).unwrap();
+        *ctx.active_gpu_reservation_target.write().await =
+            Some(PendingReservationTarget::from_record(&prior_cross));
+    }
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *state.before_scene_commit_hook.lock().await = Some(crate::types::BeforeSceneCommitHook {
+        target_session_id: session_id.clone(),
+        entered: entered.clone(),
+        resume: resume.clone(),
+        fail_with_message: Some("injected commit failure before conflict rollback".to_string()),
+    });
+    let app_for_put = app.clone();
+    let sid_for_put = session_id.clone();
+    let put_task = tokio::spawn(async move {
+        app_for_put
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v2/sessions/{sid_for_put}/gpu-reservation"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "selector": "required",
+                            "device_uuids": [GPU_A]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    // Wait until PUT acquired the new lease on GPU_A and paused before scene commit.
+    entered.notified().await;
+    // Simulate a competing third party taking GPU_A right before rollback executes!
+    let new_put_res = state
+        .gpu_reservations
+        .list_active_for_owner(GpuReservationOwnerKind::Session, &session_id)
+        .unwrap()[0]
+        .clone();
+    let _ = state
+        .gpu_reservations
+        .release(&new_put_res.reservation_id, Some(&session_id))
+        .unwrap();
+    let third_party = state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: GPU_A.to_string(),
+            gpu_name: "RTX A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: "third-party-session".to_string(),
+            owner_label: "Third Party".to_string(),
+            api_instance_id: Some("inst-other".to_string()),
+            owner_generation: Some("inst-other:5".to_string()),
+            ttl_ms: Some(120_000),
+            replace_owner_reservations: true,
+        })
+        .unwrap();
+    resume.notify_one();
+
+    let put_resp = put_task.await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::CONFLICT);
+    let put_err = body_json(put_resp).await;
+    assert!(
+        put_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("gpu_handoff_rollback_partial_conflict"),
+        "PUT rollback conflict must explicitly report partial conflict: {put_err:#}"
+    );
+    assert!(
+        state.gpu_reservations.pending_handoff_rollbacks().is_empty(),
+        "PUT rollback Conflict MUST NOT queue a zombie PendingHandoffRollback that could resurrect stale prior_cross!"
+    );
+    // Even after third_party releases GPU_A and reconciliation runs, stale `prior_cross` MUST NOT resurrect!
+    let _ = state
+        .gpu_reservations
+        .release(&third_party.reservation_id, Some("third-party-session"))
+        .unwrap();
+    assert_eq!(state.gpu_reservations.reconcile_pending_releases().unwrap(), 0);
+    assert!(
+        state.gpu_reservations.list_active().unwrap().is_empty(),
+        "stale prior_cross must NEVER resurrect after third_party releases GPU_A"
+    );
 }
 
 #[path = "tests_multi_gpu.rs"]

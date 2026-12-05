@@ -24,7 +24,7 @@ import {
   formatKMaxRadPerUm,
   formatShapeTuple,
   isActiveSimulationPartialSource,
-  postprocessWorkspaceController,
+  usePostprocessWorkspaceController,
   usePostprocessWorkspaceSelector,
   type PostprocessWorkspaceController,
 } from "../postprocessWorkspaceStore";
@@ -40,9 +40,10 @@ export interface TrajectoryInspectorStripProps {
  * sampling indicator, tensor shape, Δt, f_Nyq, k_max, and chunked byte footprint.
  */
 export function TrajectoryInspectorStrip({
-  controller = postprocessWorkspaceController,
+  controller: explicitController,
   className,
 }: TrajectoryInspectorStripProps): JSX.Element {
+  const controller = usePostprocessWorkspaceController(explicitController);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const selectedPath = usePostprocessWorkspaceSelector(
     (s) => s.selectedTrajectoryPath,
