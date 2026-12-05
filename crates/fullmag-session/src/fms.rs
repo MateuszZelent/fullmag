@@ -545,29 +545,25 @@ fn plan_cas_entries(
     // The separately supplied current workspace snapshot carries both CAS
     // and ordinary run-artifact edges. Validate its exact export bytes against
     // the selected inventory, not against extra files left in the source store.
-    let snapshot = project_documents
-        .get("current_live_snapshot.json")
-        .or_else(|| project_documents.get("project/current_live_snapshot.json"));
     let has_synthetic_run = run_entries.iter().any(|entry| entry.inline_data.is_some());
+    let mut inline = HashMap::new();
+    for (name, data) in project_documents {
+        let archive_path = project_archive_path(name)?;
+        if has_synthetic_run
+            || archive_path == "project/current_live_snapshot.json"
+            || archive_path == "project/scene_document.json"
+            || archive_path.starts_with("project/assets/")
+        {
+            inline.insert(archive_path, data.as_slice());
+        }
+    }
     let report = if has_synthetic_run {
-        // A synthetic v2 run manifest is deliberately sanitized to have no
-        // outbound authority or CAS references.  Do not ask the file-backed
-        // walker to open its absent live-store path; only project documents
-        // can contribute ordinary live-store CAS references here.
-        let empty = HashMap::new();
-        let inline = project_documents
-            .iter()
-            .map(|(name, data)| Ok((project_archive_path(name)?, data.clone())))
-            .collect::<Result<HashMap<_, _>>>()?;
-        reachability::walk_export_file_documents_with_project(&empty, canonical_root, &inline)?
-    } else if let Some(snapshot) = snapshot {
-        let inline = HashMap::from([(
-            "project/current_live_snapshot.json".to_string(),
-            snapshot.clone(),
-        )]);
-        reachability::walk_export_file_documents_with_project(&documents, canonical_root, &inline)?
-    } else {
+        // The synthetic run manifest is inline and references no live-store files.
+        reachability::walk_export_file_documents_with_project(&HashMap::new(), canonical_root, &inline)?
+    } else if inline.is_empty() {
         reachability::walk_export_file_documents(&documents, canonical_root)?
+    } else {
+        reachability::walk_export_file_documents_with_project(&documents, canonical_root, &inline)?
     };
     report.require_complete()?;
 

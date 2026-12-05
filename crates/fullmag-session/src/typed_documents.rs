@@ -14,7 +14,7 @@
 //! sure opaque inline fields cannot hide missing run files from reachability.
 use crate::types::BackendStatePayload;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Known checkpoint schemas; v2 declares an explicit committed-output CAS edge.
 const COUPLED_M3_SCHEMA: &str = "fullmag.fdm.coupled_m3_checkpoint.v1";
@@ -106,12 +106,19 @@ pub(crate) struct LiveSnapshotArtifactReferences {
     pub artifacts: Vec<LiveSnapshotArtifactReference>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PortableStlInput {
+    pub content_sha256: String,
+    pub asset_ids: BTreeSet<String>,
+}
+
 /// CAS scanning and artifact projection are independent so an opaque inline
 /// field cannot suppress validation of declared run artifact paths.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LiveSnapshotInspection {
     pub object_refs: Result<Vec<String>, String>,
     pub artifact_refs: Result<LiveSnapshotArtifactReferences, String>,
+    pub portable_stl_refs: Result<BTreeMap<String, PortableStlInput>, String>,
 }
 
 fn is_reference_key(key: &str) -> bool {
@@ -1058,13 +1065,61 @@ pub(crate) fn inspect_live_snapshot(data: &[u8]) -> LiveSnapshotInspection {
             return LiveSnapshotInspection {
                 object_refs: Err(reason.clone()),
                 artifact_refs: Err(reason),
+                portable_stl_refs: Ok(BTreeMap::new()),
             };
         }
     };
     LiveSnapshotInspection {
         object_refs: inspect_live_snapshot_object_refs(&value),
         artifact_refs: inspect_live_snapshot_artifact_refs(&value),
+        portable_stl_refs: inspect_portable_stl_refs(&value["scene_document"]),
     }
+}
+
+pub(crate) fn inspect_portable_stl_refs(
+    scene: &Value,
+) -> Result<BTreeMap<String, PortableStlInput>, String> {
+    let mut references = BTreeMap::new();
+    let mut paths_by_asset_id = BTreeMap::new();
+    let Some(objects) = scene.get("objects").and_then(Value::as_array) else {
+        return Ok(references);
+    };
+    for object in objects {
+        let geometry = &object["geometry"];
+        let pin = &geometry["source_asset"];
+        let source = geometry
+            .pointer("/geometry_params/source")
+            .and_then(Value::as_str);
+        if pin.is_null() || !source.is_some_and(|path| path.starts_with("project/assets/")) {
+            continue;
+        }
+        let reference: fullmag_authoring::SceneImportedGeometryAssetRef =
+            serde_json::from_value(pin.clone()).map_err(|error| error.to_string())?;
+        reference.validate().map_err(str::to_string)?;
+        if geometry["geometry_kind"] != "ImportedGeometry"
+            || source != Some(reference.archive_path.as_str())
+        {
+            return Err("portable STL reference does not match the scene geometry".into());
+        }
+        fullmag_authoring::imported_stl_parameters(&geometry["geometry_params"])?;
+        if paths_by_asset_id
+            .insert(reference.asset_id.clone(), reference.archive_path.clone())
+            .is_some_and(|prior| prior != reference.archive_path)
+        {
+            return Err("portable STL asset_id has conflicting archive paths".into());
+        }
+        let input = references
+            .entry(reference.archive_path)
+            .or_insert_with(|| PortableStlInput {
+                content_sha256: reference.content_sha256.clone(),
+                asset_ids: BTreeSet::new(),
+            });
+        if input.content_sha256 != reference.content_sha256 {
+            return Err("portable STL path has conflicting pinned digests".into());
+        }
+        input.asset_ids.insert(reference.asset_id);
+    }
+    Ok(references)
 }
 
 fn inspect_live_snapshot_object_refs(value: &Value) -> Result<Vec<String>, String> {
@@ -1496,6 +1551,27 @@ mod tests {
             "mesh_revision": 1, "mesh_build_revision": 1,
             "latest_fields": {"m": {"topology_hash": "a".repeat(64)}}
         })
+    }
+
+    #[test]
+    fn portable_stl_source_identity_cannot_bind_two_archive_paths() {
+        let geometry = |path: &str| json!({
+            "geometry_kind": "ImportedGeometry",
+            "geometry_params": {"source": path, "format": "stl"},
+            "source_asset": {
+                "asset_id": "same-asset",
+                "archive_path": path,
+                "content_sha256": "a".repeat(64),
+            },
+        });
+        let first = json!({"geometry": geometry("project/assets/first.stl")});
+        let second = json!({"geometry": geometry("project/assets/second.stl")});
+        let shared = inspect_portable_stl_refs(&json!({"objects": [first, first]})).unwrap();
+        assert_eq!(shared.len(), 1);
+        let error = inspect_portable_stl_refs(&json!({"objects": [first, second]})).unwrap_err();
+        assert!(error.contains("conflicting archive paths"));
+        let invalid = json!({"objects": [{"geometry": geometry("project/assets/source.bin")}]});
+        assert!(inspect_portable_stl_refs(&invalid).unwrap_err().contains("local .stl"));
     }
 
     #[test]
