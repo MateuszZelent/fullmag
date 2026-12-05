@@ -1022,6 +1022,10 @@ fn handle_assignment<'tree, 'src>(
                                 if state.def_build_study_var.is_none() {
                                     state.def_build_study_var = Some(var_name);
                                 }
+                            } else if state.study_var.is_none() && state.def_build_study_var.is_none() {
+                                // Track study receiver alias even inside helper builders (e.g. `st = fm.study(...)`)
+                                // so downstream `st.*` calls resolve to their DSL schema specs (still Option-A protected).
+                                state.study_var = Some(var_name);
                             }
                             state.has_study_call = true;
                         }
@@ -1166,13 +1170,42 @@ fn classify_handle_assignment(
     if is_fm_prefix && leaf == "study" {
         return HandleBindingKind::Study;
     }
+    let is_bare = !callee.contains('.');
     if (is_study_prefix
         && matches!(
             leaf,
-            "geometry" | "geometry_object" | "antenna_object" | "solid" | "add_magnet" | "magnet"
+            "geometry"
+                | "geometry_object"
+                | "antenna_object"
+                | "solid"
+                | "conductor"
+                | "add_magnet"
+                | "magnet"
         ))
         || leaf == "add_region"
-        || (is_fm_prefix && matches!(leaf, "Ferromagnet" | "add_magnet" | "Box" | "Cylinder"))
+        || ((is_fm_prefix || is_bare)
+            && matches!(
+                leaf,
+                "geometry"
+                    | "geometry_object"
+                    | "antenna_object"
+                    | "solid"
+                    | "conductor"
+                    | "Ferromagnet"
+                    | "NonMagneticSolid"
+                    | "add_magnet"
+                    | "Box"
+                    | "Cylinder"
+                    | "Sphere"
+                    | "Cone"
+                    | "Torus"
+                    | "Ellipse"
+                    | "Ellipsoid"
+                    | "PolygonPrism"
+                    | "SinWaveguide"
+                    | "ArchWaveguide"
+                    | "ImportedGeometry"
+            ))
     {
         let entity_id = extract_string_kwarg(rhs, source, &["object_id", "name"])
             .unwrap_or_else(|| var_name.to_string());
@@ -1183,10 +1216,17 @@ fn classify_handle_assignment(
             .unwrap_or_else(|| stage_ordinal.to_string());
         return HandleBindingKind::Stage(format!("stage:{stage_id}"));
     }
-    if (is_fm_prefix
+    if ((is_fm_prefix || is_bare)
         && matches!(
             leaf,
-            "Material" | "Problem" | "Simulation" | "object_core_relaxation"
+            "Material"
+                | "ElasticMaterial"
+                | "MagnetoelasticMaterial"
+                | "ChargeTransportMaterial"
+                | "SpinTransportMaterial"
+                | "Problem"
+                | "Simulation"
+                | "object_core_relaxation"
         ))
         || callee == "build"
     {

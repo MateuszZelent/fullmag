@@ -4760,4 +4760,88 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         );
         let _ = fs::remove_dir_all(&temp);
     }
+
+    #[test]
+    fn diff_scenes_matches_study_backend_device_and_canonical_anisotropy_attrs() {
+        let base = crate::router_v2::tests::sample_scene_document();
+        let mut target = base.clone();
+        target.study.requested_backend = if base.study.requested_backend == "fem" {
+            "fdm".to_string()
+        } else {
+            "fem".to_string()
+        };
+        target.study.requested_device = if base.study.requested_device == "gpu" {
+            "cpu".to_string()
+        } else {
+            "gpu".to_string()
+        };
+        let target_obj_id = target.objects[0].id.clone();
+        let target_mat_id = target.objects[0].material_ref.clone();
+        if let Some(mat) = target.materials.iter_mut().find(|m| m.id == target_mat_id) {
+            mat.properties.ku1 = Some(5e5);
+        }
+
+        let bindings = vec![
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: None,
+                field_path: "study.backend".into(),
+                span: fullmag_script_cst::ByteRange::new(0, 10),
+                value_span: fullmag_script_cst::ByteRange::new(5, 9),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(base.study.requested_backend)),
+                runtime_trace_index: None,
+            },
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: None,
+                field_path: "study.device".into(),
+                span: fullmag_script_cst::ByteRange::new(11, 21),
+                value_span: fullmag_script_cst::ByteRange::new(16, 20),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(base.study.requested_device)),
+                runtime_trace_index: None,
+            },
+            fullmag_script_cst::ScriptEntityBinding {
+                scope: "base".into(),
+                entity_id: Some(target_obj_id.clone()),
+                field_path: "material.Ku1".into(),
+                span: fullmag_script_cst::ByteRange::new(22, 35),
+                value_span: fullmag_script_cst::ByteRange::new(30, 35),
+                editability: fullmag_script_cst::EditabilityClass::Literal,
+                evaluated_value: Some(json!(0.0)),
+                runtime_trace_index: None,
+            },
+        ];
+
+        let plan = crate::router_v2::handlers::model::diff::diff_scenes_to_patch_ops(
+            &base,
+            &target,
+            &bindings,
+            fullmag_script_cst::ConstEditStrategy::Protect,
+            false,
+        );
+        let field_paths: Vec<String> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                fullmag_script_cst::ScenePatchOp::UpdateValue { field_path, .. } => {
+                    Some(field_path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_paths.contains(&"study.backend".to_string()),
+            "expected study.backend in {field_paths:?}"
+        );
+        assert!(
+            field_paths.contains(&"study.device".to_string()),
+            "expected study.device in {field_paths:?}"
+        );
+        assert!(
+            field_paths.contains(&"material.Ku1".to_string()),
+            "expected material.Ku1 in {field_paths:?}"
+        );
+    }
 }

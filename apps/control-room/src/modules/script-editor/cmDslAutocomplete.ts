@@ -15,6 +15,7 @@ import type {
   DslSchema,
   ParamSpec,
   QuantitySchemaEntry,
+  ScriptMaterialCatalogItem,
 } from "./scriptEditorStore";
 
 export interface DslHoverInfo {
@@ -111,7 +112,7 @@ export function inferDocumentSymbols(docText: string): DocumentSymbols {
       : "study";
 
   const magnetRe = new RegExp(
-    `^\\s*([A-Za-z_]\\w*)\\s*=\\s*(?:(?:${studyAlternation})\\.(?:geometry|magnet|add_magnet)|(?:${escapedFm}\\.)?(?:geometry|Magnet))\\s*\\(`,
+    `^\\s*([A-Za-z_]\\w*)\\s*=\\s*(?:(?:${studyAlternation})\\.(?:geometry|magnet|add_magnet)|(?:${escapedFm}\\.)?(?:geometry|add_magnet|Magnet))\\s*\\(`,
     "gm",
   );
   for (const match of docText.matchAll(magnetRe)) {
@@ -119,7 +120,7 @@ export function inferDocumentSymbols(docText: string): DocumentSymbols {
   }
 
   const solidRe = new RegExp(
-    `^\\s*([A-Za-z_]\\w*)\\s*=\\s*(?:(?:${studyAlternation})\\.(?:solid|conductor|geometry_object)|(?:${escapedFm}\\.)?(?:solid|conductor|geometry_object))\\s*\\(`,
+    `^\\s*([A-Za-z_]\\w*)\\s*=\\s*(?:(?:${studyAlternation})\\.(?:solid|conductor|geometry_object|antenna_object)|(?:${escapedFm}\\.)?(?:solid|conductor|geometry_object|antenna_object))\\s*\\(`,
     "gm",
   );
   for (const match of docText.matchAll(solidRe)) {
@@ -570,14 +571,113 @@ function buildEnumValueCompletions(
   };
 }
 
+function summarizeMaterialCatalogItem(item: ScriptMaterialCatalogItem): string {
+  const props = item.properties ?? {};
+  const parts: string[] = [];
+  if (typeof props.Ms === "number" && Number.isFinite(props.Ms) && props.Ms > 0) {
+    parts.push(`Ms=${(props.Ms / 1e3).toFixed(0)} kA/m`);
+  }
+  if (typeof props.Aex === "number" && Number.isFinite(props.Aex) && props.Aex > 0) {
+    parts.push(`Aex=${(props.Aex * 1e12).toFixed(1)} pJ/m`);
+  }
+  if (typeof props.alpha === "number" && Number.isFinite(props.alpha)) {
+    parts.push(`α=${props.alpha}`);
+  }
+  if (typeof props.density_kg_m3 === "number" && Number.isFinite(props.density_kg_m3) && parts.length === 0) {
+    parts.push(`ρ=${props.density_kg_m3} kg/m³`);
+  }
+  return parts.join(" · ") || item.materialClass || item.kind;
+}
+
+function buildMaterialLibraryCompletions(
+  normalizedReceiver: string,
+  from: number,
+  materials: readonly ScriptMaterialCatalogItem[],
+): CompletionResult | null {
+  if (materials.length === 0) return null;
+
+  if (normalizedReceiver === "fm.materials") {
+    const options: Completion[] = [
+      {
+        label: "builtins",
+        type: "namespace",
+        detail: "fm.materials.builtins.<family>",
+        info: "Verified read-only built-in material catalog.",
+        boost: 20,
+      },
+    ];
+    const seenFamilies = new Set<string>(["builtins"]);
+    for (const item of materials) {
+      if (!item.family || seenFamilies.has(item.family)) continue;
+      seenFamilies.add(item.family);
+      options.push({
+        label: item.family,
+        type: "namespace",
+        detail: `${item.name} (${summarizeMaterialCatalogItem(item)})`,
+        info: item.summary ?? `Material family ${item.family} (use .v1 or published version).`,
+        boost: 15,
+      });
+    }
+    return { from, options, validFor: /^[\w]*$/ };
+  }
+
+  if (normalizedReceiver === "fm.materials.builtins") {
+    const options: Completion[] = [];
+    const seen = new Set<string>();
+    for (const item of materials) {
+      if (item.kind !== "builtin" || !item.family || seen.has(item.family)) continue;
+      seen.add(item.family);
+      options.push({
+        label: item.family,
+        type: "constant",
+        detail: summarizeMaterialCatalogItem(item),
+        info: `${item.name}${item.summary ? ` — ${item.summary}` : ""}`,
+        boost: 16,
+      });
+    }
+    return options.length > 0 ? { from, options, validFor: /^[\w]*$/ } : null;
+  }
+
+  if (normalizedReceiver.startsWith("fm.materials.")) {
+    const family = normalizedReceiver.slice("fm.materials.".length);
+    if (!family || family.includes(".")) return null;
+    const options: Completion[] = [];
+    const seenVersions = new Set<string>();
+    for (const item of materials) {
+      if (item.family !== family) continue;
+      const versionKey = item.version ?? (item.kind === "builtin" ? "v1" : null);
+      if (!versionKey || seenVersions.has(versionKey)) continue;
+      seenVersions.add(versionKey);
+      options.push({
+        label: versionKey,
+        type: "constant",
+        detail: `${item.name} · ${summarizeMaterialCatalogItem(item)}`,
+        info: item.summary ?? `Material version ${family}.${versionKey}`,
+        boost: item.kind === "published" ? 18 : 14,
+      });
+    }
+    return options.length > 0 ? { from, options, validFor: /^[\w]*$/ } : null;
+  }
+
+  return null;
+}
+
 function buildDotCompletions(
   schema: DslSchema,
   receiverExpr: string,
   from: number,
   symbols: DocumentSymbols,
+  materials: readonly ScriptMaterialCatalogItem[] = [],
 ): CompletionResult | null {
   const normalizedReceiver = normalizeReceiverPath(receiverExpr, symbols);
   if (!normalizedReceiver) return null;
+
+  const materialResult = buildMaterialLibraryCompletions(
+    normalizedReceiver,
+    from,
+    materials,
+  );
+  if (materialResult) return materialResult;
 
   const prefixDot = `${normalizedReceiver}.`;
   const options: Completion[] = [];
@@ -616,6 +716,17 @@ function buildDotCompletions(
       detail: `${normalizedReceiver}.${ns}.*`,
       info: `Fullmag ${ns} namespace`,
       boost: 15,
+    });
+  }
+
+  if (normalizedReceiver === "fm" && materials.length > 0 && !seenLabels.has("materials")) {
+    seenLabels.add("materials");
+    options.push({
+      label: "materials",
+      type: "namespace",
+      detail: "fm.materials.<family>.<version>",
+      info: "Fullmag Material Library (verified built-ins and published user material versions).",
+      boost: 16,
     });
   }
 
@@ -658,6 +769,7 @@ function buildDotCompletions(
  */
 export function createDslCompletionSource(
   getSchema: () => DslSchema | null,
+  getMaterialLibrary?: () => readonly ScriptMaterialCatalogItem[],
 ): CompletionSource {
   return (context: CompletionContext): CompletionResult | null => {
     const schema = getSchema();
@@ -666,7 +778,7 @@ export function createDslCompletionSource(
     const docText = context.state.doc.toString();
     const symbols = inferDocumentSymbols(docText);
 
-    // 1. Dot member completion (`fm.`, `study.stages.add_`, `m.Ms`)
+    // 1. Dot member completion (`fm.`, `fm.materials.`, `study.stages.add_`, `m.Ms`)
     const memberMatch = context.matchBefore(
       /[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.[A-Za-z_0-9]*/,
     );
@@ -678,6 +790,7 @@ export function createDslCompletionSource(
         receiver,
         memberMatch.from + lastDot + 1,
         symbols,
+        getMaterialLibrary?.() ?? [],
       );
       if (result) return result;
     }
@@ -937,10 +1050,11 @@ export function createDslHoverTooltip(
 
 export function createDslAutocompleteExtension(
   getSchema: () => DslSchema | null,
+  getMaterialLibrary?: () => readonly ScriptMaterialCatalogItem[],
 ): Extension {
   return [
     autocompletion({
-      override: [createDslCompletionSource(getSchema)],
+      override: [createDslCompletionSource(getSchema, getMaterialLibrary)],
       activateOnTyping: true,
     }),
     createDslHoverTooltip(getSchema),

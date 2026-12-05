@@ -113,6 +113,28 @@ describe("viewport3dPrimitiveModel", () => {
     );
   });
 
+  it("bounds a non-square primitive after a centroid rotation", () => {
+    const model = buildViewport3DPrimitiveRenderModel(
+      {
+        objects: [
+          {
+            geometry: { geometry_kind: "Box", geometry_params: { size: [100, 50, 30] } },
+            id: "box",
+            transform: {
+              rotation_quat: [0, 0, Math.SQRT1_2, Math.SQRT1_2],
+              translation: [60, -25, 15],
+            },
+          },
+        ],
+        revision: 3,
+      },
+      null,
+    );
+    const bounds = model.objects[0]!.bounds;
+    [50, 100, 30].forEach((size, axis) => expect(bounds.size[axis]).toBeCloseTo(size));
+    [60, -25, 15].forEach((center, axis) => expect(bounds.center[axis]).toBeCloseTo(center));
+  });
+
   it("moves the selected primitive preview from the shared placement draft", () => {
     const scene = {
       objects: [
@@ -1051,9 +1073,13 @@ describe("viewport3dPrimitiveModel", () => {
       height: 200e-9,
       radius: 10e-9,
     });
-    expect(wire?.bounds.size[0]).toBeCloseTo(200e-9, 12);
-    expect(wire?.bounds.size[1]).toBeCloseTo(20e-9, 12);
-    expect(wire?.bounds.size[2]).toBeCloseTo(20e-9, 12);
+    const localSize = wire!.localSize!;
+    [200e-9, 20e-9, 20e-9].forEach((size, axis) =>
+      expect(localSize[axis]).toBeCloseTo(size, 12));
+    [40e-9, 200e-9, 20e-9].forEach((size, axis) =>
+      expect(wire!.bounds.size[axis]).toBeCloseTo(size, 12));
+    [15e-9, 15e-9, 0].forEach((center, axis) =>
+      expect(wire!.bounds.center[axis]).toBeCloseTo(center, 12));
     expect(wire?.transform).toEqual({
       pivot: [5e-9, 0, 0],
       rotationQuat: [0, 0, halfSqrt2, halfSqrt2],

@@ -1421,6 +1421,8 @@ fn verify_call_callee_matches_binding(
             return Ok(());
         }
         let domain_matches = cmd.domain == first_seg
+            || (first_seg == "study"
+                && (cmd.domain == "runtime_solver" || cmd.id.starts_with("study.")))
             || (first_seg == "stage" && cmd.domain == "stages")
             || (first_seg == "mesh" && cmd.domain == "mesh_workflow")
             || (matches!(first_seg, "geometry" | "material")
@@ -1466,6 +1468,23 @@ fn verify_call_callee_matches_binding(
     }
 
     let canonical_match = match first_seg {
+        "study" | "solver" | "runtime_solver" => matches!(
+            leaf,
+            "engine"
+                | "device"
+                | "mode"
+                | "threads"
+                | "solver"
+                | "fem_demag_solver"
+                | "LLG"
+                | "b_ext"
+                | "demag"
+                | "pbc"
+                | "cell"
+                | "add_run"
+                | "add_relax"
+                | "add_minimize"
+        ),
         "geometry" | "geometry_materials" => matches!(
             leaf,
             "Box"
@@ -1544,16 +1563,6 @@ fn verify_call_callee_matches_binding(
                 | "SaveScalar"
                 | "add_planar"
                 | "add_planar_monitor"
-        ),
-        "solver" | "runtime_solver" => matches!(
-            leaf,
-            "solver"
-                | "fem_demag_solver"
-                | "engine"
-                | "LLG"
-                | "add_run"
-                | "add_relax"
-                | "add_minimize"
         ),
         "coupling" | "couplings" | "couplings_boundaries" => matches!(
             leaf,
