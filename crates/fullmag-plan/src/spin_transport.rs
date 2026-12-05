@@ -979,6 +979,11 @@ pub(crate) fn resolve_fem_charge_only_transport(
         if *model == fullmag_ir::CurrentTransportModelIR::PrescribedDensity {
             continue;
         }
+        if !allow_antenna_current_terminals
+            && crate::mtj::is_mtj_circuit_antenna_stage_current_transport(problem, name)
+        {
+            continue;
+        }
 
         let prefix = format!("FEM charge transport '{name}'");
         if *model != fullmag_ir::CurrentTransportModelIR::OhmicPoisson

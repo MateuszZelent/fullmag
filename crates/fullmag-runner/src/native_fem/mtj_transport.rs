@@ -207,11 +207,55 @@ pub(crate) fn build_fem_field_line_basis(
             }
             Ok(flat)
         }
-        ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive { drive_id, .. } => Err(RunError {
-            message: format!(
-                "mtj_field_line_basis_unsupported_fem: SolvedAntennaDrive '{drive_id}' is not implemented on FEM M2.2d-1"
-            ),
-        }),
+        ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            projection_ref,
+            port_mode_id,
+            ..
+        } => {
+            let basis_entry = plan
+                .solved_antenna_drive_bases
+                .iter()
+                .find(|entry| entry.drive.id == *drive_id)
+                .ok_or_else(|| RunError {
+                    message: format!(
+                        "mtj_field_line_basis_missing: SolvedAntennaDrive '{drive_id}' was not materialized onto FEM plan.solved_antenna_drive_bases"
+                    ),
+                })?;
+            if basis_entry.drive.projection_ref != *projection_ref
+                || basis_entry.drive.port_mode_id != *port_mode_id
+            {
+                return Err(RunError {
+                    message: format!(
+                        "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' projection/port ({}, {}) differs from MTJ plan ({projection_ref}, {port_mode_id})",
+                        basis_entry.drive.projection_ref, basis_entry.drive.port_mode_id
+                    ),
+                });
+            }
+            if basis_entry.field_xyz_apm_per_a.len() != plan.mesh.nodes.len() {
+                return Err(RunError {
+                    message: format!(
+                        "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' node count {} != mesh node count {}",
+                        basis_entry.field_xyz_apm_per_a.len(),
+                        plan.mesh.nodes.len()
+                    ),
+                });
+            }
+            let mut flat = Vec::with_capacity(plan.mesh.nodes.len() * 3);
+            for (idx, h) in basis_entry.field_xyz_apm_per_a.iter().enumerate() {
+                if !h.iter().all(|v| v.is_finite()) {
+                    return Err(RunError {
+                        message: format!(
+                            "mtj_field_line_basis_mismatch: SolvedAntennaDrive '{drive_id}' has non-finite H_FL basis component at node {idx}"
+                        ),
+                    });
+                }
+                flat.push(h[0]);
+                flat.push(h[1]);
+                flat.push(h[2]);
+            }
+            Ok(flat)
+        }
         ResolvedFdmMtjFieldLineBasisIR::PrecomputedPerLayer { .. } => Err(RunError {
             message: "mtj_field_line_basis_unsupported_fem: PrecomputedPerLayer field-line basis is not supported on FEM M2.2d-1"
                 .to_string(),

@@ -41,6 +41,22 @@ mod stage_transport;
 mod steady_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use mtj_transport::{solve_fem_mtj_tunnel_transport_cpu, FemTunnelOracleResult};
+
+/// Returns the `SolvedAntennaDrive` ID consumed by an MTJ circuit field line, if any.
+pub(crate) fn mtj_circuit_consumed_antenna_drive_id(plan: &fullmag_ir::FemPlanIR) -> Option<&str> {
+    match plan
+        .mtj_interfaces
+        .as_ref()
+        .and_then(|mtj| mtj.tunnel_transport.as_ref())
+        .and_then(|tr| tr.oersted.field_line_basis.as_ref())
+    {
+        Some(fullmag_ir::mtj::ResolvedFdmMtjFieldLineBasisIR::SolvedAntennaDrive {
+            drive_id,
+            ..
+        }) => Some(drive_id.as_str()),
+        _ => None,
+    }
+}
 #[allow(unused_imports)]
 pub(crate) use availability::{
     is_cpu_available, is_gpu_available, native_availability, native_frequency_domain_availability,
@@ -2027,11 +2043,13 @@ fn pack_native_regional_field_drives(
     let mut marker_storage = Vec::with_capacity(plan.field_drives.len());
     let mut point_storage = Vec::with_capacity(plan.field_drives.len());
     let mut geometry_node_storage = Vec::with_capacity(plan.field_drives.len());
+    let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(plan);
     if let Some(inactive) = plan.solved_antenna_drive_bases.iter().find(|basis| {
-        !basis.drive.activation.is_active_for(
-            plan.time_stage.study_kind,
-            plan.time_stage.active_stage_id.as_deref(),
-        )
+        Some(basis.drive.id.as_str()) != consumed_mtj_antenna
+            && !basis.drive.activation.is_active_for(
+                plan.time_stage.study_kind,
+                plan.time_stage.active_stage_id.as_deref(),
+            )
     }) {
         return Err(RunError {
             message: format!(
@@ -2040,7 +2058,11 @@ fn pack_native_regional_field_drives(
             ),
         });
     }
-    let resolved_solved_bases = &plan.solved_antenna_drive_bases;
+    let resolved_solved_bases: Vec<&fullmag_ir::ResolvedSolvedAntennaDriveBasisIR> = plan
+        .solved_antenna_drive_bases
+        .iter()
+        .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+        .collect();
     let mut basis_storage = resolved_solved_bases
         .iter()
         .map(|basis| {
@@ -2308,7 +2330,7 @@ fn pack_native_regional_field_drives(
             },
         });
     }
-    for (index, (basis, values)) in resolved_solved_bases.iter().zip(&basis_storage).enumerate() {
+    for (index, (basis, values)) in resolved_solved_bases.iter().copied().zip(&basis_storage).enumerate() {
         if basis.field_xyz_apm_per_a.len() != plan.mesh.nodes.len() {
             return Err(RunError {
                 message: format!(
@@ -9971,9 +9993,16 @@ impl PersistentNativeFemSession {
         let fem_mesh_generation_id = stage_context.generation_id();
         let native_relaxation_step =
             crate::fem::relax::algorithm::native_step_control(runtime_plan.relaxation.as_ref());
+        let consumed_mtj_antenna = mtj_circuit_consumed_antenna_drive_id(&runtime_plan);
+        let standalone_solved_bases: Vec<_> = runtime_plan
+            .solved_antenna_drive_bases
+            .iter()
+            .filter(|basis| Some(basis.drive.id.as_str()) != consumed_mtj_antenna)
+            .cloned()
+            .collect();
         let time_events = crate::time_events::build_native_fem_stage_event_schedule(
             &runtime_plan.field_drives,
-            &runtime_plan.solved_antenna_drive_bases,
+            &standalone_solved_bases,
             &runtime_plan.time_stage,
             until_seconds,
             &[],
