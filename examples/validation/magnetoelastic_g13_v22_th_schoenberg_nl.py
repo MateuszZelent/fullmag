@@ -2658,8 +2658,8 @@ def build_g13_3b_uniaxial_stretch_ir(
         relax_kwargs.update(
             kinematics="green_lagrange",
             newton_max_iterations=25,
-            newton_rtol=1.0e-10,
-            newton_atol=1.0e-12,
+            newton_rtol=1.0e-12,
+            newton_atol=1.0e-24,
             load_steps=load_steps,
         )
     s.stages.add_relax(**relax_kwargs)
@@ -2770,8 +2770,8 @@ def build_g13_3c_lossless_nl_dynamics_ir(
             mechanical_dt=dt,
             kinematics="green_lagrange",
             newton_max_iterations=25,
-            newton_rtol=1.0e-10,
-            newton_atol=1.0e-12,
+            newton_rtol=1.0e-12,
+            newton_atol=1.0e-24,
             load_steps=1,
         )
     else:
@@ -2782,8 +2782,8 @@ def build_g13_3c_lossless_nl_dynamics_ir(
             mechanical_dt=dt,
             kinematics="green_lagrange",
             newton_max_iterations=25,
-            newton_rtol=1.0e-10,
-            newton_atol=1.0e-12,
+            newton_rtol=1.0e-12,
+            newton_atol=1.0e-24,
             load_steps=1,
         )
 
@@ -4390,8 +4390,8 @@ def run_g13_3(
             elastic_rtol=1.0e-12,
             kinematics="green_lagrange",
             newton_max_iterations=25,
-            newton_rtol=1.0e-10,
-            newton_atol=1.0e-12,
+            newton_rtol=1.0e-12,
+            newton_atol=1.0e-24,
         )
         ir_x = sx.to_ir(stage_index=0, include_geometry_assets=False)
         if engine == "fem":
