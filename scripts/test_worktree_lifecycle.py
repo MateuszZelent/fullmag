@@ -245,6 +245,80 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with self.assertRaises(lifecycle.LifecycleError):
             lifecycle.trim_docker_cache(self.main, keep_images=0)
 
+    def test_gc_apply_records_ephemera_errors_and_still_removes_merged_clean_worktree(self):
+        wt_merged = self._add_worktree("merged-with-locked-ephem")
+        merged_layout = storage.resolve_layout(wt_merged)
+        storage_root = Path(merged_layout["storage_root"])
+        storage.initialize(merged_layout)
+        locked_dir = storage_root / "runtimes" / merged_layout["worktree_id"]
+        locked_dir.mkdir(parents=True, exist_ok=True)
+        (locked_dir / "locked.bin").write_bytes(b"z" * 16)
+        real_rmtree = storage.shutil.rmtree
+
+        def lock_only_runtime(path, *args, **kwargs):
+            if Path(path).resolve() == locked_dir.resolve():
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            if args[:1] == ("inspect",):
+                return subprocess.CompletedProcess(["docker", *args], 0, "[]", "")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
+                patch.object(storage.shutil, "rmtree", side_effect=lock_only_runtime):
+            result = lifecycle.gc_worktrees(self.main, apply=True)
+
+        self.assertFalse(wt_merged.exists())
+        self.assertFalse((storage_root / "builds" / merged_layout["worktree_id"]).exists())
+        self.assertEqual(result["applied"]["removed_worktrees"], [str(wt_merged)])
+        self.assertEqual(result["applied"]["deleted_branches"], ["codex/merged-with-locked-ephem"])
+        self.assertEqual(len(result["applied"]["errors"]), 1)
+        self.assertIn("permission denied", result["applied"]["errors"][0].lower())
+
+    @unittest.skipIf(os.name == "nt", "POSIX container UID fallback")
+    def test_gc_apply_uses_scoped_docker_helper_for_container_uid_ephemera(self):
+        wt_merged = self._add_worktree("merged-container-uid-ephem")
+        merged_layout = storage.resolve_layout(wt_merged)
+        storage_root = Path(merged_layout["storage_root"])
+        storage.initialize(merged_layout)
+        locked_dir = storage_root / "runtimes" / merged_layout["worktree_id"]
+        (locked_dir / "docker-volume-dev").mkdir(parents=True, exist_ok=True)
+        (locked_dir / "docker-volume-dev" / "run.bin").write_bytes(b"q" * 24)
+        real_rmtree = storage.shutil.rmtree
+        locked_attempts = {"count": 0}
+        docker_ops: list[tuple[str, ...]] = []
+
+        def flaky_rmtree(path, *args, **kwargs):
+            if Path(path).resolve() == locked_dir.resolve():
+                locked_attempts["count"] += 1
+                if locked_attempts["count"] <= 2:
+                    raise PermissionError(13, "Permission denied", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            docker_ops.append(args)
+            if args[:1] == ("inspect",):
+                return subprocess.CompletedProcess(["docker", *args], 0, "[]", "")
+            if args[:2] == ("image", "ls") and args[-1] == "fullmag/development-backend":
+                return subprocess.CompletedProcess(
+                    ["docker", *args], 0, "fullmag/development-backend:inputs-abc123\n", ""
+                )
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
+                patch.object(storage.shutil, "rmtree", side_effect=flaky_rmtree):
+            result = lifecycle.gc_worktrees(self.main, apply=True)
+
+        self.assertEqual(result["applied"]["errors"], [])
+        self.assertFalse(locked_dir.exists())
+        self.assertFalse(wt_merged.exists())
+        run_calls = [op for op in docker_ops if op[:1] == ("run",)]
+        self.assertEqual(len(run_calls), 1)
+        self.assertIn("--pull=never", run_calls[0])
+        self.assertIn("--read-only", run_calls[0])
+        self.assertIn(f"{locked_dir.resolve()}:/cleanup/d0:rw", run_calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

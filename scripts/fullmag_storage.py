@@ -45,6 +45,10 @@ HOST_LEDGER_IMAGE_NAME = "fullmag-host-ledger-v1.ext4"
 HOST_LEDGER_SIZE_BYTES = 128 * 1024 * 1024
 LOW_DISK_FREE_BYTES = 20 * 1024 * 1024 * 1024
 LOW_DISK_USED_PERCENT = 90.0
+FULLMAG_CLEANUP_HELPER_REPOS = (
+    "fullmag/development-backend",
+    "fullmag/development-dev",
+)
 PATH_OVERRIDES = {
     "FULLMAG_WINDOWS_BUILD_ROOT": "build_root",
     "FULLMAG_WINDOWS_CACHE_ROOT": "cache_root",
@@ -1360,6 +1364,184 @@ def _is_main_checkout(layout):
     return repo == main_repo
 
 
+def _default_docker_runner(args, timeout=120):
+    try:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(["docker", *args], 127, "", str(exc))
+
+
+def _select_local_fullmag_cleanup_image(*, docker_runner=None):
+    """Return an already-installed local Fullmag dev image without pulling or touching foreign images."""
+    runner = docker_runner or _default_docker_runner
+    for repo in FULLMAG_CLEANUP_HELPER_REPOS:
+        res = runner(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", repo], timeout=30)
+        if res.returncode != 0:
+            continue
+        for raw in res.stdout.splitlines():
+            ref = raw.strip()
+            if ref.startswith(f"{repo}:") and not ref.endswith(":<none>"):
+                return ref
+    return None
+
+
+def _make_host_tree_writable(target):
+    """Best-effort chmod u+rwx on host-owned entries inside target without following symlinks."""
+    try:
+        if not target.is_symlink():
+            os.chmod(target, stat.S_IRWXU)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+        keep_dirs = []
+        for name in dirs:
+            entry = Path(root, name)
+            if entry.is_symlink():
+                continue
+            try:
+                os.chmod(entry, stat.S_IRWXU)
+            except OSError:
+                pass
+            keep_dirs.append(name)
+        dirs[:] = keep_dirs
+        for name in files:
+            entry = Path(root, name)
+            if entry.is_symlink():
+                continue
+            try:
+                os.chmod(entry, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
+def _is_posix_host():
+    return os.name == "posix"
+
+
+def purge_container_owned_dirs(targets, *, docker_runner=None, batch_size=24):
+    """Empty validated container-UID-owned directories via a read-only, networkless local Fullmag helper."""
+    validated = []
+    errors = []
+    for target, allowed_root in targets:
+        target = Path(target)
+        allowed_root = Path(allowed_root)
+        if not target.exists():
+            continue
+        if target.is_symlink():
+            raise StorageError(f"Refusing container cleanup of symlinked path: {target}")
+        if not target.is_dir():
+            errors.append(f"remove {target}: permission denied")
+            continue
+        validate_path(target, allowed_root, "container-owned ephemeral cleanup")
+        resolved = target.resolve()
+        if resolved == allowed_root.resolve():
+            raise StorageError(f"Refusing container cleanup of root directory: {target}")
+        validated.append(resolved)
+
+    if not validated:
+        return [], errors
+
+    if not _is_posix_host():
+        for target in validated:
+            errors.append(f"remove {target}: permission denied")
+        return [], errors
+
+    for target in validated:
+        if any(ch in str(target) for ch in (":", "\n", "\r", "\x00")):
+            raise StorageError(f"Refusing container cleanup of unsafe path: {target}")
+
+    runner = docker_runner or _default_docker_runner
+    helper = _select_local_fullmag_cleanup_image(docker_runner=runner)
+    if not helper:
+        for target in validated:
+            errors.append(
+                f"remove {target}: permission denied (container-owned) and no local Fullmag helper image installed"
+            )
+        return [], errors
+
+    removed = []
+    for offset in range(0, len(validated), batch_size):
+        batch = validated[offset:offset + batch_size]
+        mount_args = []
+        mount_points = []
+        for idx, target in enumerate(batch):
+            mp = f"/cleanup/d{idx}"
+            mount_args.extend(["-v", f"{target}:{mp}:rw"])
+            mount_points.append(mp)
+        cmd = "find " + " ".join(mount_points) + " -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"
+        res = runner(
+            [
+                "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                "--user", "0:0", "--entrypoint", "/bin/sh",
+                *mount_args, helper, "-c", cmd,
+            ],
+            timeout=300,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            errors.append(f"docker container-uid purge ({len(batch)} dirs): {detail}")
+            continue
+        for target in batch:
+            try:
+                if target.is_symlink():
+                    raise StorageError(f"Refusing to remove symlinked path after purge: {target}")
+                if target.exists():
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                removed.append(target)
+            except OSError as exc:
+                errors.append(f"remove {target}: {exc}")
+    return removed, errors
+
+
+def remove_ephemeral_paths(targets, *, docker_runner=None):
+    """Remove validated ephemeral paths, falling back to a scoped local Fullmag helper on container UID PermissionError."""
+    removed = []
+    errors = []
+    pending_docker = []
+    for target, allowed_root in targets:
+        target = Path(target)
+        allowed_root = Path(allowed_root)
+        if not target.exists():
+            continue
+        if target.is_symlink():
+            raise StorageError(f"Refusing to delete symlinked ephemeral path: {target}")
+        validate_path(target, allowed_root, "ephemeral cleanup")
+        if target.resolve() == allowed_root.resolve():
+            raise StorageError(f"Refusing to delete allowed root directly: {target}")
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            removed.append(target)
+            continue
+        except PermissionError:
+            if target.is_dir() and not target.is_symlink():
+                _make_host_tree_writable(target)
+                try:
+                    shutil.rmtree(target)
+                    removed.append(target)
+                    continue
+                except PermissionError:
+                    pending_docker.append((target, allowed_root))
+                    continue
+                except OSError as exc:
+                    errors.append(f"remove {target}: {exc}")
+                    continue
+            errors.append(f"remove {target}: permission denied")
+        except OSError as exc:
+            errors.append(f"remove {target}: {exc}")
+
+    if pending_docker:
+        docker_removed, docker_errors = purge_container_owned_dirs(
+            pending_docker, docker_runner=docker_runner
+        )
+        removed.extend(docker_removed)
+        errors.extend(docker_errors)
+
+    return removed, errors
+
+
 def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
     """Remove only ephemeral builds, runtimes, runs, tmp, and .next* outputs owned by one non-main worktree.
 
@@ -1390,7 +1572,7 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
         if target.parent.resolve() != parent.resolve() or target.name != wt:
             raise StorageError(f"Worktree ephemeral path escaped expected parent: {target}")
         seen.add(key)
-        candidates.append((category, target))
+        candidates.append((category, target, base))
 
     for base in (storage_root, build_storage_root):
         for category in ("builds", "runtimes", "runs", "tmp"):
@@ -1408,18 +1590,17 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
                     key = os.path.normcase(str(entry))
                     if key not in seen:
                         seen.add(key)
-                        candidates.append(("control-room-next", entry))
+                        candidates.append(("control-room-next", entry, control_room))
 
     removed = []
     reclaimed_bytes = 0
     with build_lock(layout):
-        for category, target in candidates:
-            size_bytes = _tree_bytes(target)
-            if not dry_run:
-                if target.is_dir():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink()
+        sized = [(category, target, allowed_root, _tree_bytes(target)) for category, target, allowed_root in candidates]
+        if not dry_run and sized:
+            _, errors = remove_ephemeral_paths([(target, allowed_root) for _, target, allowed_root, _ in sized])
+            if errors:
+                raise StorageError("Failed to clean worktree ephemera: " + "; ".join(errors))
+        for category, target, _, size_bytes in sized:
             reclaimed_bytes += size_bytes
             removed.append({"category": category, "path": str(target), "bytes": size_bytes})
 

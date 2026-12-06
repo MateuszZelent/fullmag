@@ -472,20 +472,26 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
                 applied["errors"].append(f"rm image {img}: {res.stderr.strip()}")
 
         # 4. Remove ephemeral host directories for safe_to_reclaim and orphaned worktrees.
+        docker_runner = lambda args, timeout=120: _docker(*args, allow_failure=True, timeout=timeout)
+        ephemera_targets: list[tuple[Path, Path]] = []
         for item in safe_to_reclaim:
             wt_id = item["worktree_id"]
             for category in EPHEMERAL_CATEGORIES:
                 target = storage_root / category / wt_id
                 if target.exists() and not target.is_symlink():
                     storage.validate_path(target, storage_root, f"gc ephemeral {category}")
-                    shutil.rmtree(target) if target.is_dir() else target.unlink()
-                    applied["removed_ephemera_paths"].append(str(target))
+                    ephemera_targets.append((target, storage_root))
         for eph in orphaned_ephemera:
             target = Path(eph["path"])
             if target.exists() and not target.is_symlink():
                 storage.validate_path(target, storage_root, f"gc orphaned {eph['category']}")
-                shutil.rmtree(target) if target.is_dir() else target.unlink()
-                applied["removed_ephemera_paths"].append(str(target))
+                ephemera_targets.append((target, storage_root))
+        if ephemera_targets:
+            removed_paths, ephemera_errors = storage.remove_ephemeral_paths(
+                ephemera_targets, docker_runner=docker_runner
+            )
+            applied["removed_ephemera_paths"].extend(str(path) for path in removed_paths)
+            applied["errors"].extend(ephemera_errors)
 
         # 5. Remove merged clean worktrees (NO --force!) and their merged local branches.
         for item in safe_to_reclaim:
@@ -494,9 +500,16 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
                 # Remove any untracked .next* dir inside apps/control-room before clean removal.
                 cr = wt_path / "apps" / "control-room"
                 if cr.is_dir() and not cr.is_symlink():
-                    for entry in cr.iterdir():
-                        if (entry.name == ".next" or entry.name.startswith(".next-")) and not entry.is_symlink():
-                            shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+                    next_targets = [
+                        (entry, cr)
+                        for entry in cr.iterdir()
+                        if (entry.name == ".next" or entry.name.startswith(".next-")) and not entry.is_symlink()
+                    ]
+                    if next_targets:
+                        _, next_errors = storage.remove_ephemeral_paths(
+                            next_targets, docker_runner=docker_runner
+                        )
+                        applied["errors"].extend(next_errors)
                 res = _git(main_repo, "worktree", "remove", str(wt_path), allow_failure=True)
                 if res.returncode == 0:
                     applied["removed_worktrees"].append(str(wt_path))
