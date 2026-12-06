@@ -255,6 +255,32 @@
   overflow: hidden;
 }
 
+/* Folded (header-only 42px) and hidden (0px) bottom diagnostics dock:
+   override react-resizable-panels' inline flex-grow deterministically so the
+   folded strip never scales on viewport resize, never drifts across ribbon
+   toggles or reloads, and preserves the user's saved expanded split ratio
+   untouched until unfolded again. */
+[data-panel][id="panel-bottom"][data-folded="true"] {
+  flex: 0 0 42px !important;
+  block-size: 42px !important;
+  min-block-size: 42px !important;
+  max-block-size: 42px !important;
+}
+
+[data-panel][id="panel-bottom"][data-dock-hidden="true"] {
+  flex: 0 0 0px !important;
+  block-size: 0 !important;
+  min-block-size: 0 !important;
+  max-block-size: 0 !important;
+}
+
+.fm-resizable-group:has(
+    > [data-panel][id="panel-bottom"]:is([data-folded="true"], [data-dock-hidden="true"])
+  )
+  > [data-panel][id="workspace-main"] {
+  flex: 1 1 0px !important;
+}
+
 .fm-dock-column {
   display: block;
   height: 100%;
@@ -426,7 +452,7 @@
     box-shadow var(--fm-transition-fast);
 }
 
-.fm-resize-handle:hover,
+.fm-resize-handle:not([data-separator="disabled"]):hover,
 .fm-resize-handle[data-resize-handle-active] {
   background: color-mix(in srgb, var(--fm-accent) 55%, transparent);
 }
@@ -439,6 +465,11 @@
 .fm-resize-handle--horizontal {
   height: var(--fm-space-2);
   cursor: row-resize;
+}
+
+.fm-resize-handle--horizontal[data-separator="disabled"] {
+  cursor: default;
+  pointer-events: none;
 }
 
 /* Stable panel frames retain drafts when hidden; central surfaces stay active-only. */
