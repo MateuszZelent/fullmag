@@ -149,15 +149,26 @@ worked examples.
 inputs and governed by the `frozen_spins.v1` qualification scope (`scope_revision: 2`,
 `product_version: frozen_spins.v1`). Across FDM CPU (single-grid and multilayer), FDM CUDA
 (FP64/FP32 single-grid), FEM CPU, FEM GPU, API v2, and Control Room WebGL preview/solver parity,
-implementation status is `RUNTIME_CONFIRMED` with passing isolated receipts — re-verified clean-tree
-on **2026-12-05 (`2e2c150e8` / `67bbb7cba`, RTX 4080 SUPER)** across scope/authoring, `fdm-cpu`
-scientific (14/14 PASS), `fdm-multilayer` + ABM3 (30/30 PASS), `cross-discretization` runtime
-(6/6 plans PASS), `fdm-cuda` single-grid (`max_abs_component_diff = 1.110e-16`,
-`max_normalized_error = 2.220e-11`, capability/boundary/hot-rebuild PASS), and `fem-gpu`
-capability + hot-rebuild PASS — while release `qualification_status` truthfully remains
-`UNQUALIFIED` until a unified clean-tree P15/P16 release receipt closes the full matrix including
-live browser WebGL and million-site performance receipts (CUDA multilayer v2 remains explicitly
-fail-closed).
+implementation status is `RUNTIME_CONFIRMED` with passing clean-tree receipts — re-verified on
+**2026-12-06 (`1b6503b28abd`, `source_snapshot_id = sha256:93160056635ed8df...`, RTX 4080 SUPER)**
+across scope/authoring/aggregator unit tests (`13/13 PASS`), `fdm-cpu` scientific (`14/14 PASS` +
+ABM3 checkpoint), `fdm-multilayer` + stateful ABM3 (`30/30 PASS`), `cross-discretization` runtime
+(`6/6` FDM↔FEM plans PASS, relative error `0.0`), `fdm-cuda` single-grid (`FP64`+`FP32`,
+`max_abs_component_diff = 1.110e-16`, `max_normalized_error = 2.220e-11`, capability/boundary/hot-rebuild
+PASS), `fem-gpu` (`MFEM 4.10` / `Hypre 3.1.0` / `CUDA 12.6`, `0` hot-loop transfers, hot-rebuild PASS),
+and the `fullmag-bench frozen-spins-performance` million-site probe (after chunking AoS Rayon hot loops
+by `4096` cells: `4 096` sites `partial_mask` dropped from `133.0 ms` to `1.49 ms`, `1.02×` vs
+`no_mask` with `0` steady-state allocations; `1 000 000` sites `partial_mask` dropped from `1 168 ms`
+to `724 ms`, `1.58×` vs `no_mask`, within the `<= 3.0×` median ratio threshold). Release
+`qualification_status` truthfully remains **`UNQUALIFIED`** (fail-closed) due to three explicit open
+gates: (1) `frozen_spins_performance_thresholds.v1.json` remains `provisional_engineering_gate` /
+`draft_pending_owner_approval`, requires `RAYON_NUM_THREADS = 48` (exceeding the 40-thread host where
+oversubscription triggers 2× `1520 B` Rayon queue allocations > `max_allocation_count_per_sample = 1`
+on 1M sites), and leaves global `FS-P15-PERFORMANCE` / `FS-P15-MILLION-SITES` unclaimed by CPU-only
+probes; (2) clean-tree live browser WebGL receipts (`FS-P15-BROWSER-QUANTITY`,
+`FS-P15-PREVIEW-SOLVER-PARITY`) remain pending; and (3) unified P16
+`fullmag.frozen_spins_qualification.v1` release receipts covering all `60` required `FS-P*` case IDs
+remain open (CUDA multilayer v2 remains explicitly fail-closed).
 
 Feature coverage is verified through dedicated commands (`just verify-frozen-spins-qualification`
 and lane companions) rather than by inference from relaxation or dynamics tables, covering:
