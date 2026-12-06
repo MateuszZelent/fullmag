@@ -172,10 +172,31 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(flat_index, h)| {
+            const AOS_PAR_CHUNK: usize = 4096;
+            if h_eff.len() > AOS_PAR_CHUNK {
+                h_eff
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            let h_ex = self.cell_exchange_field(
+                                base + j,
+                                magnetization,
+                                px,
+                                py,
+                                pz,
+                                dx2,
+                                dy2,
+                                dz2,
+                            );
+                            h[0] += h_ex[0];
+                            h[1] += h_ex[1];
+                            h[2] += h_ex[2];
+                        }
+                    });
+            } else {
+                for (flat_index, h) in h_eff.iter_mut().enumerate() {
                     let h_ex = self.cell_exchange_field(
                         flat_index,
                         magnetization,
@@ -189,7 +210,8 @@ impl ExchangeLlgProblem {
                     h[0] += h_ex[0];
                     h[1] += h_ex[1];
                     h[2] += h_ex[2];
-                });
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {

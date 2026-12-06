@@ -258,9 +258,23 @@ impl ExchangeLlgProblem {
 
         #[cfg(feature = "parallel")]
         {
-            h_eff.par_iter_mut().enumerate().for_each(|(i, h)| {
-                compute_aniso(i, &magnetization[i], h);
-            });
+            const AOS_PAR_CHUNK: usize = 4096;
+            if h_eff.len() > AOS_PAR_CHUNK {
+                h_eff
+                    .par_chunks_mut(AOS_PAR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * AOS_PAR_CHUNK;
+                        for (j, h) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            compute_aniso(i, &magnetization[i], h);
+                        }
+                    });
+            } else {
+                for (i, h) in h_eff.iter_mut().enumerate() {
+                    compute_aniso(i, &magnetization[i], h);
+                }
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
