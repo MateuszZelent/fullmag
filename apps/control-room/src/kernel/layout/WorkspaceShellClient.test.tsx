@@ -25,6 +25,7 @@ import {
 } from "../resources/ResourceRuntimeStore";
 import type { KernelApi, ModuleManifest } from "../types";
 
+import { analyzeShellState } from "./analyzeShellState";
 import { LayoutController } from "./LayoutController";
 import { SHELL_COMMANDS } from "./shellCommands";
 import {
@@ -87,6 +88,7 @@ vi.mock("@/shared/ui/Sortable", () => ({
 
 afterEach(() => {
   resetSharedResourceRuntimeStoreForTests();
+  analyzeShellState.resetForTests();
   startScreenStore.resetForTests();
   vi.restoreAllMocks();
 });
@@ -117,6 +119,135 @@ describe("WorkspaceShellClient Home entry surface", () => {
       await settle();
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       expect(container.textContent).toContain("Welcome to Fullmag");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("restores 3D View as default when a live session opens after standalone Analyze forced analysis-plots", async () => {
+    const playback = new SavedResultsPlaybackController();
+    playback.open({ itemId: "result-source-less", name: "orphaned-run" });
+    const sessionList = {
+      schema_version: "2.0.0",
+      sessions: [{
+        current: true,
+        name: "Live 3D session",
+        session_id: "live-3d-session",
+        status: "running",
+      }],
+    };
+    let sessionsAvailable = false;
+    const list = vi.fn(async () =>
+      sessionsAvailable ? sessionList : { schema_version: "2.0.0", sessions: [] },
+    );
+    const currentStatus = vi.fn(async () => ({
+      resources: {},
+      session: {
+        name: "Live 3D session",
+        request_scope_epoch: "api-instance:live-3d-session",
+        session_epoch: "live-3d-session@1700000000000",
+        session_id: "live-3d-session",
+      },
+      domain: UNMATERIALIZED_DOMAIN,
+      lifecycle: ACTIVE_IDLE_LIFECYCLE,
+      solver: { state: "idle" },
+    }) as LiveStatusResource);
+    const kernel = makeKernel(list, currentStatus, undefined, {
+      savedResultsPlayback: playback,
+      includeViewport3D: true,
+    });
+    const { container, dispose } = await mountWorkspace(kernel);
+
+    try {
+      await settle();
+      expect(findByAttribute(container, "data-workspace-session-mode", "standalone-folder")).toBeTruthy();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("analysis-plots");
+
+      // Closing standalone Analyze returns to Home while layout still holds analysis-plots.
+      await act(async () => playback.close());
+      await settle();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("analysis-plots");
+
+      // Opening a live session restores 3D View as default instead of staying stuck on Analyze.
+      sessionsAvailable = true;
+      await act(async () => {
+        kernel.resources.invalidate(SESSIONS_PATH, "session:live-3d-session");
+      });
+      await settle();
+
+      expect(findByAttribute(container, "data-workspace-session-mode", "live-session")).toBeTruthy();
+      expect(findByAttribute(container, "data-workspace-surface", "live")).toBeTruthy();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+
+      // Explicit user switch to Analyze inside an already-live session is preserved.
+      await act(async () => {
+        kernel.layout.setActiveViewportMainModule("analysis-plots");
+      });
+      await settle();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("analysis-plots");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("keeps 3D View default without flickering into project-readonly Analyze while a live session status is loading", async () => {
+    const sessionList = {
+      schema_version: "2.0.0",
+      sessions: [{
+        current: true,
+        name: "New FEM simulation",
+        session_id: "new-fem-session",
+        status: "running",
+      }],
+    };
+    const pendingStatus = deferred<LiveStatusResource>();
+    const projectListeners = new Set<() => void>();
+    const projectSnapshot = {
+      error: null,
+      lastSavedAt: null,
+      project: { project_id: "proj-1", name: "New FEM simulation" },
+      state: "ready" as const,
+    };
+    const projectDocument = {
+      getSnapshot: () => projectSnapshot,
+      subscribe: (listener: () => void) => {
+        projectListeners.add(listener);
+        return () => { projectListeners.delete(listener); };
+      },
+    };
+    const kernel = makeKernel(
+      vi.fn(async () => sessionList),
+      vi.fn(() => pendingStatus.promise),
+      undefined,
+      { includeViewport3D: true, projectDocument },
+    );
+    const { container, dispose } = await mountWorkspace(kernel);
+
+    try {
+      await settle();
+      // While the live session status is loading, do not enter project-readonly or flip to analysis-plots.
+      expect(findByAttribute(container, "data-workspace-session-mode", "project-readonly")).toBeNull();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+
+      await act(async () => {
+        pendingStatus.resolve({
+          resources: {},
+          session: {
+            name: "New FEM simulation",
+            request_scope_epoch: "api-instance:new-fem-session",
+            session_epoch: "new-fem-session@1700000000000",
+            session_id: "new-fem-session",
+          },
+          domain: UNMATERIALIZED_DOMAIN,
+          lifecycle: ACTIVE_IDLE_LIFECYCLE,
+          solver: { state: "idle" },
+        } as LiveStatusResource);
+      });
+      await settle();
+
+      expect(findByAttribute(container, "data-workspace-session-mode", "live-session")).toBeTruthy();
+      expect(findByAttribute(container, "data-workspace-surface", "live")).toBeTruthy();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("viewport-3d");
     } finally {
       await dispose();
     }
@@ -767,6 +898,8 @@ function makeKernel(
   },
   options: {
     readonly includeStartScreen?: boolean;
+    readonly includeViewport3D?: boolean;
+    readonly projectDocument?: unknown;
     readonly startScreenComponent?: ModuleManifest["component"];
     readonly startScreenId?: string;
     readonly savedResultsPlayback?: SavedResultsPlaybackController;
@@ -782,16 +915,28 @@ function makeKernel(
       component: options.startScreenComponent ?? (async () => ({ default: StartScreen })),
     });
   }
-  modules.register({
-    id: "workspace-shell-test-viewport",
-    title: "Workspace shell test viewport",
-    version: "0.1.0",
-    slots: ["viewport-main"],
-    component: async () => ({
-      default: () => <input aria-label="Workspace draft" />,
-    }),
-  });
-  if (options.savedResultsPlayback) {
+  if (options.includeViewport3D) {
+    modules.register({
+      id: "viewport-3d",
+      title: "3D View",
+      version: "0.1.0",
+      slots: ["viewport-main"],
+      component: async () => ({
+        default: () => <div data-viewport-3d-surface="mounted" />,
+      }),
+    });
+  } else {
+    modules.register({
+      id: "workspace-shell-test-viewport",
+      title: "Workspace shell test viewport",
+      version: "0.1.0",
+      slots: ["viewport-main"],
+      component: async () => ({
+        default: () => <input aria-label="Workspace draft" />,
+      }),
+    });
+  }
+  if (options.savedResultsPlayback || options.includeViewport3D) {
     modules.register({
       id: "analysis-plots",
       title: "Analyze Studio",
@@ -803,6 +948,7 @@ function makeKernel(
   for (const command of SHELL_COMMANDS) commands.register(command);
   for (const command of startScreenManifest.contributes?.commands ?? []) commands.register(command);
   return {
+    projectDocument: options.projectDocument,
     savedResultsPlayback: options.savedResultsPlayback,
     visualization: new ObjectVisualizationController(),
     api: {
