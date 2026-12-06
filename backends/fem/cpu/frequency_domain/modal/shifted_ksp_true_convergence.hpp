@@ -724,6 +724,24 @@ inline PetscErrorCode floquet_shifted_true_convergence_test(
     if (error != 0) {
         return record_probe_failure(error);
     }
+    // When GMRES+LU's preconditioned recursive residual collapses to machine
+    // zero (< 1e-30 * ||b||) after at least two iterations under an explicit
+    // ultra-tight rtol (< 1e-11) while the true unpreconditioned relative
+    // residual is already at the fp64 backward-error floor (<= 1e-11 * ||b||),
+    // further GMRES iterations cannot improve accuracy and would spin until
+    // KSP_DIVERGED_ITS.  Never relax above 1e-11 so inaccurate iterates
+    // (e.g. ~1e-9 or ~1e-8 near-pole solves) still fail this gate cleanly.
+    constexpr PetscReal kFp64RoundoffFloorRtol = static_cast<PetscReal>(1.0e-11);
+    if (default_reason > 0 &&
+        (*reason == KSP_CONVERGED_ITERATING || *reason == KSP_DIVERGED_ITS) &&
+        iteration >= 2 &&
+        rhs_norm > 0.0 &&
+        context->rtol < kFp64RoundoffFloorRtol &&
+        std::isfinite(static_cast<double>(recursive_residual_norm)) &&
+        recursive_residual_norm <= static_cast<PetscReal>(1.0e-30) * rhs_norm &&
+        residual_norm <= kFp64RoundoffFloorRtol * rhs_norm) {
+        *reason = default_reason;
+    }
     context->last_true_probe_available = true;
     ++context->true_probe_count;
     context->last_true_rhs_norm = rhs_norm;

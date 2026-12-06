@@ -57,6 +57,7 @@ fn fem_eigen_smoke_completes_without_errors() {
         OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         },
         OutputIR::EigenMode {
             field: "mode".to_string(),
@@ -156,6 +157,7 @@ fn fem_eigen_lowest_mode_order_of_magnitude() {
     let outputs = vec![OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
 
     let result = fullmag_runner::run_reference_fem_eigen(&plan, &outputs)
@@ -232,6 +234,7 @@ fn fem_eigen_modes_are_non_trivial() {
         OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         },
         OutputIR::EigenMode {
             field: "mode".to_string(),
@@ -351,6 +354,7 @@ fn fem_eigen_frequency_is_stable_across_resolutions() {
         let outputs = vec![OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }];
         let result = fullmag_runner::run_reference_fem_eigen(&plan, &outputs)
             .expect("FEM eigen convergence run must succeed");
@@ -441,6 +445,7 @@ fn fem_eigen_periodic_k_zero_runs_with_periodic_node_pairs() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("periodic k=0 FEM eigen solve should execute");
@@ -517,6 +522,7 @@ fn fem_eigen_floquet_runs_with_phase_aware_metadata() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("floquet FEM eigen solve should execute");
@@ -584,6 +590,7 @@ fn fem_eigen_damping_include_emits_nonzero_imaginary_frequency() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("damped FEM eigen solve should execute");
@@ -652,6 +659,7 @@ fn fem_eigen_surface_anisotropy_runs_and_reports_term() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("surface anisotropy FEM eigen solve should execute");
@@ -733,6 +741,7 @@ fn fem_eigen_floquet_exchange_only_is_reciprocal_for_plus_minus_k() {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect("floquet exchange-only FEM eigen solve should execute");
@@ -822,6 +831,7 @@ fn fem_eigen_floquet_bulk_dmi_is_nonreciprocal_for_plus_minus_k() {
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         )
         .expect("floquet bulk DMI FEM eigen solve should execute");
@@ -909,6 +919,7 @@ fn fem_eigen_demag_lowers_frequency() {
     let outputs = vec![OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
 
     let result_no_demag = fullmag_runner::run_reference_fem_eigen(&make_plan(false), &outputs)
@@ -1015,6 +1026,7 @@ fn fem_eigen_poisson_robin_demag_runs_on_shared_domain_mesh() {
     let outputs = [OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
 
     let result = fullmag_runner::run_reference_fem_eigen(&plan, &outputs)
@@ -1097,6 +1109,7 @@ fn eigen_bc_free_baseline() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("Free BC eigen solve must succeed");
@@ -1207,6 +1220,7 @@ fn eigen_bc_pinned_higher_frequency() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("Free BC eigen solve must succeed");
@@ -1216,6 +1230,7 @@ fn eigen_bc_pinned_higher_frequency() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     );
 
@@ -1322,6 +1337,7 @@ fn eigen_bc_periodic_requires_pairs_error() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     );
 
@@ -1414,6 +1430,7 @@ fn eigen_bc_periodic_k_zero_matches_free() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("Free BC must succeed");
@@ -1423,6 +1440,7 @@ fn eigen_bc_periodic_k_zero_matches_free() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("Periodic k=0 must succeed");
@@ -1508,6 +1526,7 @@ fn floquet_k0_equals_periodic() {
     let outputs = [OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
         scope: None,
+        fourier_projection: None,
     }];
     let periodic = fullmag_runner::run_reference_fem_eigen(
         &make_plan(fullmag_ir::SpinWaveBoundaryKindIR::Periodic),
@@ -1603,6 +1622,7 @@ fn fem_eigen_path_writes_v2_dispersion_artifacts() {
         &[OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         }],
     )
     .expect("path eigensolve should produce V2 artifacts");
@@ -1730,6 +1750,7 @@ fn fem_eigen_single_k_dispersion_request_writes_v2_dispersion_artifact() {
             OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             },
             OutputIR::DispersionCurve {
                 name: "dispersion".to_string(),

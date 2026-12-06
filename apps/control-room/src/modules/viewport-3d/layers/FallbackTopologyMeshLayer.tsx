@@ -1,8 +1,8 @@
 "use client";
 
 import { type ThreeEvent } from "@react-three/fiber";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
-import { BufferAttribute, BufferGeometry } from "three";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BufferAttribute, BufferGeometry, type Material } from "three";
 import {
   RENDER_POLICIES,
   materialPolicyProps,
@@ -48,10 +48,17 @@ import type {
 } from "../viewport3dRenderModel";
 import { FULL_VIEWPORT_3D_TARGET_ID } from "../viewport3dRenderModel";
 import {
+  applyScalarSurfaceMaterialPolicy,
   canApplyScalarShaderColorBuffer,
   createScalarSurfaceShaderMaterial,
   updateScalarSurfaceShaderMaterial,
 } from "../viewport3dScalarSurfaceShader";
+import { useViewport3DTrimAndPeelState } from "../viewport3dStore";
+import {
+  applyViewport3DTrimShaderPatch,
+  syncViewport3DMaterialProgramFlags,
+  syncViewport3DMaterialTrimGate,
+} from "../viewport3dTrimShader";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import { prepareViewport3DFieldPresentationNormals } from "../viewport3dFieldPresentationMaterial";
 import { ComplexGlyphPassLayer } from "./ComplexVectorGlyphLayer";
@@ -296,14 +303,21 @@ export function FallbackTopologyMeshLayer({
   const hasScalarColors = vertexColorsEnabled && (colorScopeKey
     ? canApplyVertexScalarColorBuffer(vertexSurfaceBuffer, topologyModel?.nodeCount ?? 0)
     : canUseVertexScalarColors && visibleScalarColors === effectiveScalarColors);
+  const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
+  const fallbackTrimApply = trim.mode !== "off";
+  const fallbackPeelApply = peel.enabled;
+  const fallbackPeelAlphaActive = fallbackPeelApply && peel.style === "alpha";
   const renderPlan = resolveViewport3DTargetRenderPlan(
     renderSettings,
     materialProfile,
   );
   const surfaceOpacity = renderPlan.surface.opacity;
+  const effectivePolicyOpacity = fallbackPeelAlphaActive
+    ? Math.min(surfaceOpacity, 0.999)
+    : surfaceOpacity;
   const surfacePolicy = useMemo(
-    () => surfaceMaterialPolicyProps(surfaceOpacity),
-    [surfaceOpacity],
+    () => surfaceMaterialPolicyProps(effectivePolicyOpacity),
+    [effectivePolicyOpacity],
   );
   const scalarShaderMaterial = useMemo(() => {
     if (!fieldColorLayersEnabled && !meshQualityColors) return null;
@@ -336,6 +350,7 @@ export function FallbackTopologyMeshLayer({
   );
   useEffect(() => {
     if (!scalarShaderMaterial || !shaderSurfaceBuffer) return;
+    applyScalarSurfaceMaterialPolicy(scalarShaderMaterial, surfacePolicy);
     updateScalarSurfaceShaderMaterial(
       scalarShaderMaterial,
       shaderSurfaceBuffer,
@@ -343,7 +358,19 @@ export function FallbackTopologyMeshLayer({
       materialProfile.magneticSurface.shadeStrength,
       materialProfile.magneticSurface.presentation,
     );
-  }, [scalarShaderMaterial, shaderSurfaceBuffer, surfaceOpacity, materialProfile.magneticSurface]);
+    syncViewport3DMaterialTrimGate(scalarShaderMaterial, {
+      peelApply: fallbackPeelApply,
+      trimApply: fallbackTrimApply,
+    });
+  }, [
+    fallbackPeelApply,
+    fallbackTrimApply,
+    materialProfile.magneticSurface,
+    scalarShaderMaterial,
+    shaderSurfaceBuffer,
+    surfaceOpacity,
+    surfacePolicy,
+  ]);
   useLayoutEffect(() => {
     if (prepareViewport3DFieldPresentationNormals(geometry, Boolean(materialProfile.magneticSurface.presentation))) invalidate();
   }, [geometry, invalidate, materialProfile.magneticSurface.presentation]);
@@ -404,6 +431,8 @@ export function FallbackTopologyMeshLayer({
       hasScalarColors={hasScalarColors}
       materialProfile={materialProfile}
       onPointerDown={handlePointerDown}
+      peelAlphaActive={fallbackPeelAlphaActive}
+      peelApply={fallbackPeelApply}
       pointGeometry={pointGeometry}
       renderSettings={renderSettings}
       renderPlan={renderPlan}
@@ -412,6 +441,7 @@ export function FallbackTopologyMeshLayer({
       surfaceOpacity={surfaceOpacity}
       surfacePolicy={surfacePolicy}
       tracker={tracker}
+      trimApply={fallbackTrimApply}
       vectorBuildReference={vectorLayerInput.buildReference}
       vectorColorMode={vectorColorMode}
       vectorComplexGlyphs={vectorLayerInput.complexGlyphs ?? null}
@@ -433,6 +463,8 @@ function FallbackTopologyMeshPrimitives({
   hasScalarColors,
   materialProfile,
   onPointerDown,
+  peelAlphaActive = false,
+  peelApply = false,
   pointGeometry,
   renderSettings,
   renderPlan,
@@ -441,6 +473,7 @@ function FallbackTopologyMeshPrimitives({
   surfaceOpacity,
   surfacePolicy,
   tracker,
+  trimApply = false,
   vectorBuildReference,
   vectorColorMode,
   vectorComplexGlyphs,
@@ -458,6 +491,8 @@ function FallbackTopologyMeshPrimitives({
   hasScalarColors: boolean;
   materialProfile: Viewport3DMaterialProfile;
   onPointerDown: (event: ThreeEvent<PointerEvent>) => void;
+  peelAlphaActive?: boolean;
+  peelApply?: boolean;
   pointGeometry: BufferGeometry | null;
   renderSettings: VisualizationTargetSettings;
   renderPlan: Viewport3DTargetRenderPlan;
@@ -466,6 +501,7 @@ function FallbackTopologyMeshPrimitives({
   surfaceOpacity: number;
   surfacePolicy: ReturnType<typeof surfaceMaterialPolicyProps>;
   tracker: Viewport3DResourceTracker;
+  trimApply?: boolean;
   vectorBuildReference: Viewport3DFieldRenderModel["fullVectorBuild"];
   vectorColorMode: string;
   vectorComplexGlyphs: Viewport3DComplexGlyphPass | null;
@@ -473,6 +509,26 @@ function FallbackTopologyMeshPrimitives({
   vectorSegments: Viewport3DFieldRenderModel["fullVectorSegments"];
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
+  const surfaceMaterialRef = useRef<Material | null>(null);
+  const attachSurfaceTrimMaterial = useCallback(
+    (material: Material | null) => {
+      surfaceMaterialRef.current = material;
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, { peelApply, trimApply });
+    },
+    [peelApply, trimApply],
+  );
+  const attachOverlayTrimMaterial = useCallback(
+    (material: Material | null) => {
+      if (!material) return;
+      applyViewport3DTrimShaderPatch(material, { peelApply, trimApply });
+    },
+    [peelApply, trimApply],
+  );
+  useLayoutEffect(() => {
+    syncViewport3DMaterialProgramFlags(surfaceMaterialRef.current);
+  }, [surfacePolicy.side, surfacePolicy.transparent]);
+
   return (
     <group onPointerDown={onPointerDown}>
       {renderPlan.surface.visible && geometry ? (
@@ -492,6 +548,7 @@ function FallbackTopologyMeshPrimitives({
             <meshStandardMaterial
               color={surfaceMaterialColorFromSettings(renderSettings, colors.mesh, hasScalarColors)}
               opacity={surfaceOpacity}
+              ref={attachSurfaceTrimMaterial}
               roughness={materialProfile.magneticSurface.presentation.roughness}
               metalness={materialProfile.magneticSurface.presentation.metalness}
               toneMapped={materialProfile.magneticSurface.toneMapped}
@@ -507,6 +564,7 @@ function FallbackTopologyMeshPrimitives({
                 hasScalarColors,
               )}
               opacity={surfaceOpacity}
+              ref={attachSurfaceTrimMaterial}
               toneMapped={materialProfile.magneticSurface.toneMapped}
               vertexColors={hasScalarColors}
               {...surfacePolicy}
@@ -524,6 +582,7 @@ function FallbackTopologyMeshPrimitives({
           <lineBasicMaterial
             color={wireframeColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.wireframe.opacity}
+            ref={attachOverlayTrimMaterial}
             {...materialPolicyProps("featureEdges")}
           />
         </Viewport3DInteractionWireframe>
@@ -536,6 +595,7 @@ function FallbackTopologyMeshPrimitives({
           <pointsMaterial
             color={pointColorFromSettings(renderSettings, colors.wire)}
             opacity={renderPlan.points.opacity}
+            ref={attachOverlayTrimMaterial}
             sizeAttenuation={false}
             size={3}
             {...materialPolicyProps("points")}
@@ -549,9 +609,12 @@ function FallbackTopologyMeshPrimitives({
           fallbackColor={String(colors.field)}
           opacity={renderPlan.vectors.opacity}
           pass={vectorComplexGlyphs}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={peelApply}
           sessionIdentity={sessionIdentity}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={trimApply}
         />
       ) : viewport3DVectorLayersEnabledFromBrowserConfig() &&
       renderPlan.vectors.visible ? (
@@ -568,10 +631,13 @@ function FallbackTopologyMeshPrimitives({
           )}
           materialProfile={materialProfile.glyphs}
           opacity={renderPlan.vectors.opacity}
+          peelAlphaActive={peelAlphaActive}
+          peelApply={peelApply}
           sessionIdentity={sessionIdentity}
           segments={vectorSegments}
           style={vectorStyleFromSettings(renderSettings, vectorStyle)}
           tracker={tracker}
+          trimApply={trimApply}
         />
       ) : null}
     </group>

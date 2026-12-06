@@ -623,6 +623,7 @@ def _dockerfile_values() -> dict[str, str]:
         "MFEM_REF",
         "MFEM_SOURCE_COMMIT",
         "HYPRE_REF",
+        "HYPRE_SOURCE_COMMIT",
         "CMAKE_VERSION",
         "PETSC_REF",
         "PETSC_SOURCE_COMMIT",
@@ -635,6 +636,8 @@ def _dockerfile_values() -> dict[str, str]:
         values[name] = match.group(1)
     if not re.fullmatch(r"[0-9a-f]{40}", values["MFEM_SOURCE_COMMIT"]):
         raise ContractRunError("MFEM_SOURCE_COMMIT is not a full lowercase Git SHA")
+    if not re.fullmatch(r"[0-9a-f]{40}", values["HYPRE_SOURCE_COMMIT"]):
+        raise ContractRunError("HYPRE_SOURCE_COMMIT is not a full lowercase Git SHA")
     if not values["MFEM_REF"].startswith("v"):
         raise ContractRunError("MFEM_REF must remain an explicit version tag")
     if not values["PETSC_REF"].startswith("v") or not values["SLEPC_REF"].startswith("v"):
@@ -1217,6 +1220,10 @@ def _execute_contract(args: Any) -> int:
             or image_inputs.get("mfem_source_commit_observed")
             != dockerfile_pins["MFEM_SOURCE_COMMIT"]
             or image_inputs.get("hypre_ref") != dockerfile_pins["HYPRE_REF"]
+            or image_inputs.get("hypre_source_commit_expected")
+            != dockerfile_pins["HYPRE_SOURCE_COMMIT"]
+            or image_inputs.get("hypre_source_commit_observed")
+            != dockerfile_pins["HYPRE_SOURCE_COMMIT"]
             or image_inputs.get("cmake_version") != dockerfile_pins["CMAKE_VERSION"]
             or image_inputs.get("dependency_build_jobs") != DOCKER_BUILD_JOBS
         ):
@@ -1259,7 +1266,11 @@ def _execute_contract(args: Any) -> int:
                 "--with-hip=0",
                 "--with-sycl=0",
                 "--with-opencl=0",
-                "--with-blaslapack-lib=-llapack -lblas",
+                "--with-blaslapack-lib=-lopenblas",
+                "--download-mumps",
+                "--download-scalapack",
+                "--with-metis-dir=/opt/fullmag-metis",
+                "--with-parmetis-dir=/opt/fullmag-metis",
                 "--with-hypre=1",
                 f"--with-hypre-dir={INSTALL_PREFIX}",
             ]
@@ -1280,6 +1291,10 @@ def _execute_contract(args: Any) -> int:
                 or slepc_inputs.get("petsc_accelerators") != expected_accelerators
                 or slepc_inputs.get("petsc_use_real_double_macro") is not True
                 or slepc_inputs.get("petsc_use_complex_macro") is not False
+                or slepc_inputs.get("petsc_have_mumps") is not True
+                or slepc_inputs.get("petsc_have_metis") is not True
+                or slepc_inputs.get("petsc_have_parmetis") is not True
+                or slepc_inputs.get("petsc_have_scalapack") is not True
                 or not re.fullmatch(r"[0-9a-f]{64}", str(slepc_inputs.get("petscconf_sha256", "")))
                 or not str(slepc_inputs.get("petsc_pkgconfig_dir", "")).startswith(INSTALL_PREFIX + "/")
                 or slepc_inputs.get("slepc_ref") != dockerfile_pins["SLEPC_REF"]
@@ -1288,6 +1303,7 @@ def _execute_contract(args: Any) -> int:
                 or slepc_inputs.get("slepc_source_commit_observed")
                 != dockerfile_pins["SLEPC_SOURCE_COMMIT"]
                 or slepc_inputs.get("slepc_version") != dockerfile_pins["SLEPC_REF"][1:]
+                or slepc_inputs.get("slepc_patches") != ["slepc-3.24.3-krylov-residual-work.diff"]
                 or slepc_inputs.get("slepc_prefix") != INSTALL_PREFIX
                 or slepc_inputs.get("slepc_petsc_dir") != INSTALL_PREFIX
                 or slepc_inputs.get("slepc_petsc_arch_environment_set") is not False
@@ -1300,6 +1316,8 @@ def _execute_contract(args: Any) -> int:
                 or slepc_inputs.get("slepc_configure_flags") != [f"--prefix={INSTALL_PREFIX}"]
                 or not str(slepc_inputs.get("slepc_pkgconfig_dir", "")).startswith(INSTALL_PREFIX + "/")
                 or slepc_inputs.get("hypre_ref") != dockerfile_pins["HYPRE_REF"]
+                or slepc_inputs.get("hypre_source_commit_expected")
+                != dockerfile_pins["HYPRE_SOURCE_COMMIT"]
                 or slepc_inputs.get("hypre_source_commit_observed")
                 != image_inputs.get("hypre_source_commit_observed")
                 or slepc_inputs.get("dependency_build_jobs") != DOCKER_BUILD_JOBS

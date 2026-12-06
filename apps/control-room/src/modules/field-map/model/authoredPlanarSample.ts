@@ -1022,6 +1022,22 @@ export function buildAuthoredPlanarSample(
   const du = spanU / nx;
   const dv = spanV / ny;
   let occupiedCount = 0;
+  let overlapCount = 0;
+
+  // Precompute per-object normal-axis bounds so touching bilayers resolve seam
+  // slices deterministically (strict interior always beats boundary touch; exact
+  // touching seams break deterministically by upper/lower side of the slice).
+  const objectNormalBounds = objects.map((obj) => {
+    const lo = obj.worldAabb[0][normalIndex];
+    const hi = obj.worldAabb[1][normalIndex];
+    const span = Math.max(hi - lo, MIN_EXTENT_M);
+    return {
+      center: 0.5 * (lo + hi),
+      eps: Math.max(1e-15, span * 1e-6),
+      hi,
+      lo,
+    };
+  });
 
   for (let row = 0; row < ny; row += 1) {
     const v = boundsUv[2] + (row + 0.5) * dv;
@@ -1034,15 +1050,55 @@ export function buildAuthoredPlanarSample(
       ];
 
       let matched: CompiledAuthoredObject | null = null;
+      let matchedStrictlyInterior = false;
+      let matchedCenter = 0;
+      let strictHitCount = 0;
+
       for (let objIndex = 0; objIndex < objects.length; objIndex += 1) {
         const candidate = objects[objIndex]!;
-        if (pointInsideCompiledObject(worldPt, candidate)) {
+        if (!pointInsideCompiledObject(worldPt, candidate)) continue;
+        const nb = objectNormalBounds[objIndex]!;
+        const interiorMargin = Math.min(
+          worldPt[normalIndex] - nb.lo,
+          nb.hi - worldPt[normalIndex],
+        );
+        const strictlyInterior = interiorMargin > nb.eps;
+        if (strictlyInterior) strictHitCount += 1;
+
+        if (!matched) {
           matched = candidate;
-          break;
+          matchedStrictlyInterior = strictlyInterior;
+          matchedCenter = nb.center;
+          continue;
+        }
+        // Strictly interior match always beats a coplanar seam touch.
+        if (strictlyInterior && !matchedStrictlyInterior) {
+          matched = candidate;
+          matchedStrictlyInterior = true;
+          matchedCenter = nb.center;
+          continue;
+        }
+        if (strictlyInterior === matchedStrictlyInterior) {
+          // Deterministic tie-break on touching seams: prefer upper layer at
+          // fraction >= 0.5 and lower layer at fraction < 0.5, then lexical id.
+          const preferHigher = clampedFraction >= 0.5;
+          const centerDiff = nb.center - matchedCenter;
+          const epsCenter = Math.max(normalExtent * 1e-9, 1e-15);
+          const candidateWins =
+            Math.abs(centerDiff) > epsCenter
+              ? preferHigher
+                ? centerDiff > 0
+                : centerDiff < 0
+              : candidate.id < matched.id;
+          if (candidateWins) {
+            matched = candidate;
+            matchedCenter = nb.center;
+          }
         }
       }
 
       if (!matched) continue;
+      if (strictHitCount > 1) overlapCount += 1;
 
       const index = row * nx + col;
       mask[index] = PLANAR_OCCUPANCY.occupied;
@@ -1120,14 +1176,47 @@ export function buildAuthoredPlanarSample(
   const boundsKey = boundsUv.map((v) => v.toExponential(4)).join(",");
   const etag = `authored-m:${sceneRevision}:${contentHash}:${plane}:${clampedFraction.toFixed(4)}:${resolvedComponent}:${nx}x${ny}:${boundsKey}:${scopeKey}`;
 
+  const layerStops: number[] = [];
+  if (objects.length >= 2 && normalExtent > 0) {
+    const rawMidplanes = objectNormalBounds
+      .map((nb) => nb.center)
+      .filter((c) => Number.isFinite(c))
+      .sort((a, b) => a - b);
+    const stopTol = Math.max(normalExtent * 1e-4, 1e-13);
+    for (const mid of rawMidplanes) {
+      const prev = layerStops[layerStops.length - 1];
+      if (prev === undefined || Math.abs(mid - prev) > stopTol) {
+        layerStops.push(mid);
+      }
+    }
+  }
+  const hasDiscreteObjectLayers = layerStops.length >= 2;
+  let resolvedLayerIndex: number | null = null;
+  let resolvedLayerSpacing: number | null = null;
+  if (hasDiscreteObjectLayers) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < layerStops.length; i += 1) {
+      const d = Math.abs(layerStops[i]! - resolvedCoord);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    resolvedLayerIndex = bestIdx;
+    resolvedLayerSpacing =
+      (layerStops[layerStops.length - 1]! - layerStops[0]!) /
+      (layerStops.length - 1);
+  }
+
   const section: PlanarFieldMetaResource["section"] =
     normalExtent > 0
       ? {
           cut_element_count: null,
-          layer_count: null,
-          layer_index: null,
-          layer_spacing_m: null,
-          layer_stops_m: [],
+          layer_count: hasDiscreteObjectLayers ? layerStops.length : null,
+          layer_index: resolvedLayerIndex,
+          layer_spacing_m: resolvedLayerSpacing,
+          layer_stops_m: hasDiscreteObjectLayers ? layerStops : [],
           navigation_step_kind: "extent_fraction",
           navigation_step_m: normalExtent * 0.01,
           normal_axis: axes.normal,
@@ -1187,7 +1276,7 @@ export function buildAuthoredPlanarSample(
       partial: 0,
     },
     operator: { kind: "plane_sample" },
-    overlap_count: 0,
+    overlap_count: overlapCount,
     pixel_size_m: [du, dv],
     quantity_id: "m",
     resolution: [nx, ny],

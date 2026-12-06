@@ -2701,6 +2701,103 @@ typedef struct {
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY (1u << 2)
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI (1u << 3)
 #define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG (1u << 4)
+/* Bits 5..8 are reserved by native/include/fullmag_fem_mtj_eigen.h
+ * (FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS). */
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY (1u << 9)
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC (1u << 10)
+#define FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING (1u << 11)
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION 1u
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA \
+    "modal_interactions_extension.v1"
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN (1u << 0)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN (1u << 1)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER (1u << 2)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE (1u << 3)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE (1u << 4)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN (1u << 5)
+
+typedef struct {
+    uint32_t node_a;
+    uint32_t node_b;
+    double area_m2;
+    double j1_j_per_m2;
+    double j2_j_per_m2;
+} FullmagFemModalIecPair;
+
+/*
+ * Optional append-only physical interactions & boundary extension carried by
+ * FullmagFemModalSharedDomainPayload.interactions_extension.  All fields are
+ * naturally aligned with zero implicit padding.
+ */
+typedef struct {
+    uint32_t abi_version;
+    uint32_t flags;
+    uint64_t struct_size;
+    const char *schema_version;
+
+    /* Spatial exchange stiffness A_ex(r) [J/m]; overrides scalar exchange_material_view when non-null. */
+    const double *exchange_stiffness_per_node_j_per_m;
+    uint64_t exchange_stiffness_per_node_count;
+
+    /* Full uniaxial anisotropy: e_u = -Ku1*(m.u)^2 - Ku2*(m.u)^4 [J/m^3].
+       When active, takes precedence over legacy descriptor.uniaxial_anisotropy_field_a_per_m. */
+    double uniform_ku1_j_per_m3;
+    double uniform_ku2_j_per_m3;
+    const double *ku1_per_node_j_per_m3;
+    uint64_t ku1_per_node_count;
+    const double *ku2_per_node_j_per_m3;
+    uint64_t ku2_per_node_count;
+    double uniform_uniaxial_axis_xyz[3];
+    const double *uniaxial_axis_per_node_xyz;
+    uint64_t uniaxial_axis_per_node_xyz_count;
+
+    /* Full cubic anisotropy: e_c = Kc1*sigma + Kc2*m1^2*m2^2*m3^2 + Kc3*sigma^2 [J/m^3]. */
+    double uniform_kc1_j_per_m3;
+    double uniform_kc2_j_per_m3;
+    double uniform_kc3_j_per_m3;
+    const double *kc1_per_node_j_per_m3;
+    uint64_t kc1_per_node_count;
+    const double *kc2_per_node_j_per_m3;
+    uint64_t kc2_per_node_count;
+    const double *kc3_per_node_j_per_m3;
+    uint64_t kc3_per_node_count;
+    double cubic_axis1_xyz[3];
+    double cubic_axis2_xyz[3];
+
+    /* Bulk, interfacial, and rotated-interfacial DMI [J/m^2].
+       Assembled as real symmetric full-domain weak form so Bloch projection
+       C_q(k)^H A_qq^DMI C_q(k) stays strictly Hermitian for CPU LDLT and GPU cuDSS. */
+    double uniform_interfacial_dmi_j_per_m2;
+    double uniform_bulk_dmi_j_per_m2;
+    double uniform_rotated_interfacial_dmi_j_per_m2;
+    double dmi_interface_normal_xyz[3];
+    const double *interfacial_dmi_per_node_j_per_m2;
+    uint64_t interfacial_dmi_per_node_count;
+    const double *bulk_dmi_per_node_j_per_m2;
+    uint64_t bulk_dmi_per_node_count;
+
+    /* Surface anisotropy Ks [J/m^2]: E_s = -int_{Gamma_FM} Ks*(m.u_s)^2 dS.
+       Zero axis vector selects local outward FM boundary face normal;
+       marker == 0 applies to all non-periodic FM-to-air / FM exterior faces. */
+    double surface_anisotropy_ks_j_per_m2;
+    double surface_anisotropy_axis_xyz[3];
+    uint32_t surface_anisotropy_boundary_marker;
+    uint32_t reserved0;
+
+    /* Optional IEC / RKKY bilinear+biquadratic interface pairs. */
+    const FullmagFemModalIecPair *iec_pairs;
+    uint64_t iec_pair_count;
+
+    /* Optional local dipole Robin origin [m] (when FLAG_HAS_ROBIN_ORIGIN set). */
+    double robin_origin_xyz[3];
+
+    /* Optional static demag P1 transverse torque check threshold [A/m].
+       When <= 0.0 and FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE is set, defaults
+       to payload.acceptance_threshold. */
+    double static_demag_p1_transverse_torque_tolerance_a_per_m;
+} FullmagFemModalInteractionsExtensionV1;
 
 typedef struct {
     uint32_t abi_version;
@@ -2858,6 +2955,9 @@ typedef struct {
     double acceptance_metric_value;
     double acceptance_threshold;
     const char *acceptance_certificate_sha256;
+    /* Append-only optional full-interactions & boundary extension.  May only be
+       dereferenced when struct_size covers this field and the pointer is non-null. */
+    const FullmagFemModalInteractionsExtensionV1 *interactions_extension;
 } FullmagFemModalSharedDomainPayload;
 
 typedef struct {
@@ -3445,6 +3545,57 @@ typedef enum {
     X(reserved1) \
     X(exchange_stiffness_j_per_m)
 
+#define FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_LIST(X) \
+    X(node_a) \
+    X(node_b) \
+    X(area_m2) \
+    X(j1_j_per_m2) \
+    X(j2_j_per_m2)
+
+#define FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_LIST(X) \
+    X(abi_version) \
+    X(flags) \
+    X(struct_size) \
+    X(schema_version) \
+    X(exchange_stiffness_per_node_j_per_m) \
+    X(exchange_stiffness_per_node_count) \
+    X(uniform_ku1_j_per_m3) \
+    X(uniform_ku2_j_per_m3) \
+    X(ku1_per_node_j_per_m3) \
+    X(ku1_per_node_count) \
+    X(ku2_per_node_j_per_m3) \
+    X(ku2_per_node_count) \
+    X(uniform_uniaxial_axis_xyz) \
+    X(uniaxial_axis_per_node_xyz) \
+    X(uniaxial_axis_per_node_xyz_count) \
+    X(uniform_kc1_j_per_m3) \
+    X(uniform_kc2_j_per_m3) \
+    X(uniform_kc3_j_per_m3) \
+    X(kc1_per_node_j_per_m3) \
+    X(kc1_per_node_count) \
+    X(kc2_per_node_j_per_m3) \
+    X(kc2_per_node_count) \
+    X(kc3_per_node_j_per_m3) \
+    X(kc3_per_node_count) \
+    X(cubic_axis1_xyz) \
+    X(cubic_axis2_xyz) \
+    X(uniform_interfacial_dmi_j_per_m2) \
+    X(uniform_bulk_dmi_j_per_m2) \
+    X(uniform_rotated_interfacial_dmi_j_per_m2) \
+    X(dmi_interface_normal_xyz) \
+    X(interfacial_dmi_per_node_j_per_m2) \
+    X(interfacial_dmi_per_node_count) \
+    X(bulk_dmi_per_node_j_per_m2) \
+    X(bulk_dmi_per_node_count) \
+    X(surface_anisotropy_ks_j_per_m2) \
+    X(surface_anisotropy_axis_xyz) \
+    X(surface_anisotropy_boundary_marker) \
+    X(reserved0) \
+    X(iec_pairs) \
+    X(iec_pair_count) \
+    X(robin_origin_xyz) \
+    X(static_demag_p1_transverse_torque_tolerance_a_per_m)
+
 #define FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER(name) + 1
 enum {
     FULLMAG_FEM_MODAL_LINEARIZED_OPERATOR_REQUEST_FIELD_COUNT =
@@ -3471,6 +3622,10 @@ enum {
         0 FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
     FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_FIELD_COUNT =
         0 FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
+    FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_COUNT =
+        0 FULLMAG_FEM_MODAL_IEC_PAIR_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
+    FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_COUNT =
+        0 FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_FIELD_LIST(FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER),
 };
 #undef FULLMAG_FEM_ABI_FIELD_COUNT_MEMBER
 
@@ -3656,6 +3811,22 @@ typedef struct {
     uint64_t modal_gpu_attestation_v1_field_count;
     uint64_t modal_gpu_attestation_v1_field_offsets[128];
 } fullmag_fem_frequency_domain_modal_abi_layout_v5;
+
+#define FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6 6u
+typedef struct {
+    /* v5 remains the frozen request/shared-payload v19 + GPU attestation v1 manifest. */
+    fullmag_fem_frequency_domain_modal_abi_layout_v5 v5;
+    uint64_t modal_shared_domain_payload_full_size;
+    uint64_t modal_shared_domain_payload_interactions_extension_offset;
+    uint64_t modal_iec_pair_size;
+    uint64_t modal_iec_pair_align;
+    uint64_t modal_iec_pair_field_count;
+    uint64_t modal_iec_pair_field_offsets[8];
+    uint64_t modal_interactions_extension_v1_size;
+    uint64_t modal_interactions_extension_v1_align;
+    uint64_t modal_interactions_extension_v1_field_count;
+    uint64_t modal_interactions_extension_v1_field_offsets[64];
+} fullmag_fem_frequency_domain_modal_abi_layout_v6;
 
 typedef struct {
     uint64_t h2d_bytes;
@@ -4013,6 +4184,9 @@ FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v4(
 );
 FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
     fullmag_fem_frequency_domain_modal_abi_layout_v5 *out_layout
+);
+FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
+    fullmag_fem_frequency_domain_modal_abi_layout_v6 *out_layout
 );
 FULLMAG_FEM_API int fullmag_fem_get_mesh_abi_layout(fullmag_fem_mesh_abi_layout *out_layout);
 FULLMAG_FEM_API int fullmag_fem_prepare_mesh_space_v1(

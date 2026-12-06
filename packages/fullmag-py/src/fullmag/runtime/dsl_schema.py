@@ -547,6 +547,7 @@ _DOMAIN_BY_METHOD_PREFIX: tuple[tuple[tuple[str, ...], str], ...] = (
             "storage",
             "SaveField",
             "SaveScalar",
+            "FourierProjection",
             "SaveSpectrum",
             "SaveMode",
             "SaveDispersion",
@@ -647,6 +648,7 @@ _CORE_MODEL_TARGETS: tuple[tuple[str, str], ...] = (
     # Energy & waveforms
     ("fullmag/model/energy.py", "Exchange"),
     ("fullmag/model/energy.py", "Demag"),
+    ("fullmag/model/energy.py", "AirBoxPolicy"),
     ("fullmag/model/energy.py", "InterfacialDMI"),
     ("fullmag/model/energy.py", "RotatedInterfacialDMI"),
     ("fullmag/model/energy.py", "BulkDMI"),
@@ -695,6 +697,7 @@ _CORE_MODEL_TARGETS: tuple[tuple[str, str], ...] = (
     # Outputs & monitors & constraints
     ("fullmag/model/outputs.py", "SaveField"),
     ("fullmag/model/outputs.py", "SaveScalar"),
+    ("fullmag/model/outputs.py", "FourierProjection"),
     ("fullmag/model/outputs.py", "SaveSpectrum"),
     ("fullmag/model/outputs.py", "SaveMode"),
     ("fullmag/model/outputs.py", "SaveDispersion"),

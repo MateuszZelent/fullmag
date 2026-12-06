@@ -855,6 +855,65 @@ class StorageTests(unittest.TestCase):
             storage.initialize(layout)
         self.assertFalse((self.project / "storage").exists())
 
+    def test_inventory_reports_disk_headroom(self):
+        layout = self.resolve()
+        result = storage.inventory(layout)
+        self.assertIn("disk", result)
+        for key in ("total_bytes", "used_bytes", "free_bytes", "free_gib", "used_percent", "low_disk_warning"):
+            self.assertIn(key, result["disk"])
+
+    def test_cleanup_worktree_ephemera_removes_only_target_worktree_artifacts(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture"], check=True)
+        wt_path = self.project / "worktrees" / "task-ephemera"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--quiet", "-b", "codex/task-ephemera", str(wt_path)], check=True)
+        wt_layout = storage.resolve_layout(wt_path, profile="test", environ={})
+        main_layout = self.resolve()
+        storage.initialize(wt_layout)
+
+        # Refuses main checkout strictly.
+        with self.assertRaisesRegex(storage.StorageError, "main checkout"):
+            storage.cleanup_worktree_ephemera(main_layout)
+
+        storage_root = Path(wt_layout["storage_root"])
+        wt_id = wt_layout["worktree_id"]
+        sibling_id = "other-worktree-keep"
+        # Populate target ephemera, protected user-data/results, sibling ephemera, and .next outputs.
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            target_dir = storage_root / category / wt_id
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "artifact.bin").write_bytes(b"x" * 128)
+            sibling_dir = storage_root / category / sibling_id
+            sibling_dir.mkdir(parents=True, exist_ok=True)
+            (sibling_dir / "keep.bin").write_bytes(b"y" * 64)
+        user_data = storage_root / "user-data" / "session.zarr"
+        user_data.parent.mkdir(parents=True, exist_ok=True)
+        user_data.write_text("keep-user", encoding="utf-8")
+        results_file = storage_root / "results" / "run.json"
+        results_file.parent.mkdir(parents=True, exist_ok=True)
+        results_file.write_text("{}", encoding="utf-8")
+        next_dir = wt_path / "apps" / "control-room" / ".next-qa"
+        next_dir.mkdir(parents=True, exist_ok=True)
+        (next_dir / "trace").write_bytes(b"z" * 32)
+        next_env = wt_path / "apps" / "control-room" / "next-env.d.ts"
+        next_env.write_text("// keep\n", encoding="utf-8")
+
+        dry = storage.cleanup_worktree_ephemera(wt_layout, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["reclaimed_bytes"], 128 * 4 + 32)
+        self.assertTrue((storage_root / "builds" / wt_id).exists())
+
+        actual = storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
+        self.assertFalse(actual["dry_run"])
+        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32)
+        for category in ("builds", "runtimes", "runs", "tmp"):
+            self.assertFalse((storage_root / category / wt_id).exists())
+            self.assertTrue((storage_root / category / sibling_id / "keep.bin").exists())
+        self.assertFalse(next_dir.exists())
+        self.assertTrue(next_env.exists())
+        self.assertTrue(user_data.exists())
+        self.assertTrue(results_file.exists())
+
     @unittest.skipIf(os.name == "nt", "Linux mount contract")
     def test_wrong_ext4_image_is_rejected(self):
         with patch.object(storage, "filesystem_type", return_value="cifs"):

@@ -1817,5 +1817,61 @@ buildReference: null,
       );
       expect(Array.from(filteredTop)).toEqual([5, 5, 5, 6, 7, 8]);
     });
+
+    it("detects non-conformal / broken-H1 duplicated-node bilayer interfaces via quantized vertex positions and provides per-part secondary deduplication", () => {
+      // Layer A uses nodes 0..5, Layer B uses completely disjoint nodes 6..11,
+      // but nodes (3,4,5) and (6,7,8) sit at the exact same coplanar z = 2nm seam.
+      const positions = new Float32Array([
+        // Layer A bottom face (z = 0)
+        0, 0, 0,
+        100e-9, 0, 0,
+        0, 100e-9, 0,
+        // Layer A interface face (z = 2nm) -> nodes 3,4,5
+        0, 0, 2e-9,
+        100e-9, 0, 2e-9,
+        0, 100e-9, 2e-9,
+        // Layer B interface face (z = 2nm, duplicated nodes!) -> nodes 6,7,8
+        0, 0, 2e-9,
+        100e-9, 0, 2e-9,
+        0, 100e-9, 2e-9,
+        // Layer B top face (z = 4nm)
+        0, 0, 4e-9,
+        100e-9, 0, 4e-9,
+        0, 100e-9, 4e-9,
+      ]);
+      const partA = {
+        opaque: true,
+        partId: "broken-h1-bottom",
+        surfaceIndices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+      };
+      const partB = {
+        opaque: true,
+        partId: "broken-h1-top",
+        surfaceIndices: new Uint32Array([8, 7, 6, 9, 10, 11]),
+      };
+
+      const shared = buildSharedFemInterfaceFaceKeys([partA, partB], positions);
+      expect(shared.opaqueToOpaque.size).toBe(1);
+      expect(shared.spatialInvQuantStep).not.toBeNull();
+      // Primary owner (bottom) has no secondary suppression; secondary owner (top) drops the duplicate seam
+      expect(shared.secondaryOpaqueByPart.get("broken-h1-bottom")).toBeUndefined();
+      const topSecondary = shared.secondaryOpaqueByPart.get("broken-h1-top");
+      expect(topSecondary?.size).toBe(1);
+
+      const dedupedBottom = suppressSharedFemInterfaceTriangles(
+        partA.surfaceIndices,
+        shared.secondaryOpaqueByPart.get("broken-h1-bottom"),
+        positions,
+        shared.spatialInvQuantStep,
+      );
+      const dedupedTop = suppressSharedFemInterfaceTriangles(
+        partB.surfaceIndices,
+        topSecondary,
+        positions,
+        shared.spatialInvQuantStep,
+      );
+      expect(Array.from(dedupedBottom)).toEqual([0, 1, 2, 3, 4, 5]);
+      expect(Array.from(dedupedTop)).toEqual([8, 8, 8, 9, 10, 11]);
+    });
   });
 });

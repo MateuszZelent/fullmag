@@ -2,6 +2,12 @@ import { Color, DataTexture, DoubleSide, LinearFilter, RGBAFormat, ShaderMateria
 import { antennaSurfaceColorRange, resolveAntennaColorRange, type AntennaColorRange } from "@/kernel/visualization/antennaColorRange";
 import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 import { VIEWPORT_3D_ORIENTATION_COLOR_GLSL } from "../viewport3dScalarSurfaceShader";
+import {
+  createViewport3DScalarShaderTrimUniforms,
+  syncViewport3DMaterialTrimGate,
+  VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL,
+  VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL,
+} from "../viewport3dTrimShader";
 import type { AntennaFieldOverlayModel } from "../model/antennaFieldOverlayModel";
 
 /** Interpolate the owned vector trace, then project its component/norm in the fragment. */
@@ -23,13 +29,16 @@ export function createAntennaCurrentSurfaceMaterial() {
       fmAntennaOpacity: { value: 1 },
       fmAntennaMinimum: { value: 0 },
       fmAntennaMaximum: { value: 1 },
+      ...createViewport3DScalarShaderTrimUniforms(),
     },
     vertexShader: `
       #include <clipping_planes_pars_vertex>
       attribute vec3 fmAntennaCurrentVector;
       varying vec3 vAntennaCurrent;
+      ${VIEWPORT_3D_TRIM_VERTEX_PARS_GLSL}
       void main() {
         vAntennaCurrent = fmAntennaCurrentVector;
+        vFmTrimWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mvPosition;
         #include <clipping_planes_vertex>
@@ -45,6 +54,7 @@ export function createAntennaCurrentSurfaceMaterial() {
       uniform float fmAntennaMinimum;
       uniform float fmAntennaMaximum;
       varying vec3 vAntennaCurrent;
+      ${VIEWPORT_3D_TRIM_FRAGMENT_PARS_GLSL}
       ${VIEWPORT_3D_ORIENTATION_COLOR_GLSL}
       void main() {
         #include <clipping_planes_fragment>
@@ -56,7 +66,10 @@ export function createAntennaCurrentSurfaceMaterial() {
         vec4 color = texture2D(fmAntennaPalette, vec2((t * 255.0 + 0.5) / 256.0, 0.5));
         if (fmAntennaColorMode == 1) color = vec4(srgbToLinearVec3(orientationColor(vAntennaCurrent)), 1.0);
         if (fmAntennaColorMode == 2) color = vec4(fmAntennaMonoColor, 1.0);
-        gl_FragColor = vec4(color.rgb, color.a * fmAntennaOpacity);
+        vec3 fmRgb = color.rgb;
+        float fmAlpha = color.a * fmAntennaOpacity;
+        fmEvaluateTrimAndPeel(fmRgb, fmAlpha);
+        gl_FragColor = vec4(fmRgb, fmAlpha);
         #include <colorspace_fragment>
       }`,
   });
@@ -64,12 +77,20 @@ export function createAntennaCurrentSurfaceMaterial() {
   return { material, palette };
 }
 
-export function updateAntennaCurrentSurfaceMaterial(material: ShaderMaterial, palette: DataTexture, model: Pick<AntennaFieldOverlayModel, "minimum" | "maximum" | "surfaceVectorScale"> & { intent: { component: AntennaFieldOverlayModel["intent"]["component"]; palette: string; colorRange?: AntennaColorRange } }, presentation: { colorMode?: string; monoColor?: string; opacity?: number } = {}): void {
+export function updateAntennaCurrentSurfaceMaterial(material: ShaderMaterial, palette: DataTexture, model: Pick<AntennaFieldOverlayModel, "minimum" | "maximum" | "surfaceVectorScale"> & { intent: { component: AntennaFieldOverlayModel["intent"]["component"]; palette: string; colorRange?: AntennaColorRange } }, presentation: { colorMode?: string; monoColor?: string; opacity?: number; peelAlphaActive?: boolean; peelApply?: boolean; trimApply?: boolean } = {}): void {
   const opacity = presentation.opacity ?? 1;
   if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) throw new Error("Invalid surface opacity.");
   material.uniforms.fmAntennaOpacity.value = opacity;
-  material.transparent = opacity < 1;
-  material.depthWrite = opacity === 1;
+  const transparent = opacity < 1 || Boolean(presentation.peelAlphaActive);
+  if (material.transparent !== transparent) {
+    material.transparent = transparent;
+    material.needsUpdate = true;
+  }
+  material.depthWrite = !transparent;
+  syncViewport3DMaterialTrimGate(material, {
+    peelApply: presentation.peelApply ?? true,
+    trimApply: presentation.trimApply ?? true,
+  });
   material.uniforms.fmAntennaColorMode.value = presentation.colorMode === "orientation" || presentation.colorMode === "hsl_sphere" ? 1 : presentation.colorMode === "monochrome" ? 2 : 0;
   material.uniforms.fmAntennaMonoColor.value.set(presentation.monoColor ?? "white");
   const scale = model.surfaceVectorScale ?? 1;

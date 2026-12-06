@@ -419,7 +419,22 @@ function RenderablePrimitiveObject({
     },
     [targetTrim.peelActive, targetTrim.trimActive],
   );
-  const effectiveCutOpen = cutOpen || targetTrim.cutOpen;
+  const primitiveHasAnalyticalCutCap =
+    object.kind === "box" ||
+    object.kind === "sphere" ||
+    object.kind === "cylinder" ||
+    object.kind === "cylinder-cylinder-difference" ||
+    object.kind === "box-cylinder-difference";
+  const sealedByAnalyticalCap = Boolean(
+    targetTrim.trimActive &&
+      trim?.showCap &&
+      primitiveHasAnalyticalCutCap &&
+      !targetTrim.peelActive,
+  );
+  const effectiveCutOpen =
+    cutOpen ||
+    targetTrim.peelActive ||
+    (targetTrim.trimActive && !sealedByAnalyticalCap);
   const peelAlphaActive = Boolean(
     peel && targetTrim.peelActive && peel.style === "alpha",
   );

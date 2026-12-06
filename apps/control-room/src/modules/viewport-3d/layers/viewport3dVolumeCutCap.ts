@@ -1,6 +1,7 @@
 import { Matrix4, Vector3 } from "three";
 
-import type { DecodedTopology } from "@/kernel/api/codecs";
+import type { DecodedFieldVector, DecodedTopology } from "@/kernel/api/codecs";
+import type { MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 import type { Viewport3DPrimitiveObject } from "../viewport3dPrimitiveModel";
 import type { Viewport3DBounds } from "../viewport3dRenderModel";
 import {
@@ -49,6 +50,14 @@ export interface FemCutCapSliceResult {
   readonly vectorValues?: Float32Array;
   readonly complexRealValues?: Float32Array;
   readonly complexImagValues?: Float32Array;
+  readonly triangleCount: number;
+}
+
+export interface FdmCutCapSliceResult {
+  readonly positions: Float32Array;
+  readonly normals: Float32Array;
+  /** Global FDM grid cell ordinal for each emitted vertex (length === positions.length / 3). */
+  readonly cellOrdinals: Uint32Array;
   readonly triangleCount: number;
 }
 
@@ -908,6 +917,7 @@ function clipSlicedPolyByHalfSpace(
  * vector, or complex fields onto the interior cross-section cap.
  */
 export function sliceFemVolumeByTrim({
+  allowedNodes,
   bounds,
   complexImagValues,
   complexRealValues,
@@ -919,6 +929,8 @@ export function sliceFemVolumeByTrim({
   trim,
   vectorValues,
 }: {
+  /** Optional fallback node-membership set when a part has no contiguous element_start/element_count. */
+  readonly allowedNodes?: ReadonlySet<number> | null;
   readonly bounds: Viewport3DBounds | null;
   readonly complexImagValues?: Float32Array | null;
   readonly complexRealValues?: Float32Array | null;
@@ -961,6 +973,7 @@ export function sliceFemVolumeByTrim({
   const outComplexReal: number[] | null = hasComplex ? [] : null;
   const outComplexImag: number[] | null = hasComplex ? [] : null;
   let triangleCount = 0;
+  const planeTriangleCap = Math.max(1, Math.floor(maxTriangles / cutPlanes.length));
 
   const eps = Math.max(bounds.radius * 1e-7, 1e-15);
 
@@ -990,13 +1003,15 @@ export function sliceFemVolumeByTrim({
     return v;
   };
 
+  let planeTriangles = 0;
+
   const emitTriangle = (
     a: SlicedVertex,
     b: SlicedVertex,
     c: SlicedVertex,
     normal: readonly [number, number, number],
   ) => {
-    if (triangleCount >= maxTriangles) return;
+    if (planeTriangles >= planeTriangleCap || triangleCount >= maxTriangles) return;
     // Ensure consistent winding matching `normal`
     const e1x = b.x - a.x;
     const e1y = b.y - a.y;
@@ -1019,6 +1034,7 @@ export function sliceFemVolumeByTrim({
         outComplexImag.push(v.cix ?? 0, v.ciy ?? 0, v.ciz ?? 0);
       }
     }
+    planeTriangles += 1;
     triangleCount += 1;
   };
 
@@ -1029,15 +1045,15 @@ export function sliceFemVolumeByTrim({
     n3: number,
     plane: TrimCutCapPlaneSpec,
   ) => {
-    if (triangleCount >= maxTriangles) return;
+    if (planeTriangles >= planeTriangleCap || triangleCount >= maxTriangles) return;
     const [nx, ny, nz] = plane.outwardNormal;
     const c = plane.constant;
-    const nodes = [n0, n1, n2, n3];
     const d0 = nx * (positions[n0 * 3] ?? 0) + ny * (positions[n0 * 3 + 1] ?? 0) + nz * (positions[n0 * 3 + 2] ?? 0) + c;
     const d1 = nx * (positions[n1 * 3] ?? 0) + ny * (positions[n1 * 3 + 1] ?? 0) + nz * (positions[n1 * 3 + 2] ?? 0) + c;
     const d2 = nx * (positions[n2 * 3] ?? 0) + ny * (positions[n2 * 3 + 1] ?? 0) + nz * (positions[n2 * 3 + 2] ?? 0) + c;
     const d3 = nx * (positions[n3 * 3] ?? 0) + ny * (positions[n3 * 3 + 1] ?? 0) + nz * (positions[n3 * 3 + 2] ?? 0) + c;
 
+    // Zero-allocation fast reject for ~98% of tetrahedra not straddling the plane.
     if (
       (d0 > 0 && d1 > 0 && d2 > 0 && d3 > 0) ||
       (d0 < 0 && d1 < 0 && d2 < 0 && d3 < 0)
@@ -1045,6 +1061,7 @@ export function sliceFemVolumeByTrim({
       return;
     }
 
+    const nodes = [n0, n1, n2, n3];
     const dists = [d0, d1, d2, d3];
     const posIdx: number[] = [];
     const negIdx: number[] = [];
@@ -1104,11 +1121,22 @@ export function sliceFemVolumeByTrim({
 
   for (const plane of cutPlanes) {
     if (triangleCount >= maxTriangles) break;
+    planeTriangles = 0;
     for (let element = startElement; element < endElement; element += 1) {
-      if (triangleCount >= maxTriangles) break;
+      if (planeTriangles >= planeTriangleCap || triangleCount >= maxTriangles) break;
       const start = cellStart(cells, element);
       const end = cellEnd(cells, element);
       const type = cellType(cells, element);
+      if (allowedNodes) {
+        let allAllowed = true;
+        for (let idx = start; idx < end; idx += 1) {
+          if (!allowedNodes.has(cells.nodes[idx] ?? -1)) {
+            allAllowed = false;
+            break;
+          }
+        }
+        if (!allAllowed) continue;
+      }
       if (type === 1 && end - start >= 4) {
         sliceTetAgainstPlane(
           cells.nodes[start] ?? 0,
@@ -1159,6 +1187,381 @@ export function sliceFemVolumeByTrim({
     ...(outVectors ? { vectorValues: Float32Array.from(outVectors) } : {}),
     ...(outComplexReal ? { complexRealValues: Float32Array.from(outComplexReal) } : {}),
     ...(outComplexImag ? { complexImagValues: Float32Array.from(outComplexImag) } : {}),
+    triangleCount,
+  };
+}
+
+// =============================================================================
+// FDM Structured Volume Slicer (Single-Grid, Sub-Regions, Native Multilayer, 2D)
+// =============================================================================
+
+function resolveFdmDisplacementOffset(
+  cellOrdinal: number,
+  displacementField: MechanicalDisplacementCarrier | DecodedFieldVector | null | undefined,
+  cellToLocal: Map<number, number> | null,
+  warpScale: number,
+): [number, number, number] {
+  if (!displacementField || !(warpScale > 0) || displacementField.nComp !== 3) {
+    return [0, 0, 0];
+  }
+  const localIdx = cellToLocal ? cellToLocal.get(cellOrdinal) : cellOrdinal;
+  if (localIdx === undefined || localIdx < 0 || localIdx >= displacementField.pointCount) {
+    return [0, 0, 0];
+  }
+  const off = localIdx * 3;
+  const ux = displacementField.values[off] ?? 0;
+  const uy = displacementField.values[off + 1] ?? 0;
+  const uz = displacementField.values[off + 2] ?? 0;
+  if (!Number.isFinite(ux) || !Number.isFinite(uy) || !Number.isFinite(uz)) {
+    return [0, 0, 0];
+  }
+  return [warpScale * ux, warpScale * uy, warpScale * uz];
+}
+
+/**
+ * Slices a structured 3D or 2D (`nz === 1`) FDM domain against the active 3D
+ * trim cut planes (`plane`, `box`, `corner` / octant, tilted oblique planes),
+ * emitting filled, outward-wound cross-section quads tagged with the exact
+ * global FDM cell ordinal per vertex for live field or authored texture coloring.
+ *
+ * Uses O(N_slice) direct grid slicing for axis-aligned planes and O(gridRes^2)
+ * voxel-lookup slicing for arbitrary tilted planes so interactive dragging stays
+ * sub-millisecond even on dense 3D FDM grids.
+ */
+export function sliceFdmVolumeByTrim({
+  bounds,
+  displacementField = null,
+  isCellActive,
+  maxQuadsPerPlane = 16_384,
+  origin,
+  shape,
+  spacing,
+  trim,
+  warpScale = 0,
+}: {
+  readonly bounds: Viewport3DBounds | null;
+  readonly displacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
+  readonly isCellActive?: (cellOrdinal: number) => boolean;
+  readonly maxQuadsPerPlane?: number;
+  readonly origin: readonly [number, number, number];
+  readonly shape: readonly [number, number, number];
+  readonly spacing: readonly [number, number, number];
+  readonly trim: Viewport3DTrimState;
+  readonly warpScale?: number;
+}): FdmCutCapSliceResult | null {
+  if (!bounds || trim.mode === "off" || !trim.showCap) return null;
+  const [nx, ny, nz] = shape;
+  const [dx, dy, dz] = spacing;
+  const [ox, oy, oz] = origin;
+  if (
+    nx <= 0 ||
+    ny <= 0 ||
+    nz <= 0 ||
+    !(dx > 0) ||
+    !(dy > 0) ||
+    !(dz > 0)
+  ) {
+    return null;
+  }
+
+  const cutPlanes = resolveActiveTrimCutPlanes(trim, bounds);
+  if (cutPlanes.length === 0) return null;
+
+  const domainMin: [number, number, number] = [ox, oy, oz];
+  const domainMax: [number, number, number] = [
+    ox + nx * dx,
+    oy + ny * dy,
+    oz + nz * dz,
+  ];
+  const maxDim = Math.max(nx * dx, ny * dy, nz * dz, 1e-12);
+  const eps = maxDim * 1e-6;
+  const planeStride = nx * ny;
+
+  let warpCellToLocal: Map<number, number> | null = null;
+  if (
+    displacementField &&
+    warpScale > 0 &&
+    displacementField.nComp === 3 &&
+    displacementField.nodeIndices &&
+    displacementField.nodeIndices.length === displacementField.pointCount
+  ) {
+    warpCellToLocal = new Map<number, number>();
+    for (let local = 0; local < displacementField.pointCount; local += 1) {
+      const globalCell = displacementField.nodeIndices[local];
+      if (globalCell !== undefined) warpCellToLocal.set(globalCell, local);
+    }
+  }
+
+  const outPositions: number[] = [];
+  const outNormals: number[] = [];
+  const outCellOrdinals: number[] = [];
+  let triangleCount = 0;
+
+  const emitClippedQuad = (
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    normal: readonly [number, number, number],
+    clipHalfSpaces: readonly TrimHalfSpace[],
+    cellOrdinal: number,
+  ) => {
+    let poly: Vec3[] = [p0, p1, p2, p3];
+    for (const hs of clipHalfSpaces) {
+      poly = clipPolygonByHalfSpace(poly, hs.normal, hs.constant, eps);
+      if (poly.length < 3) return;
+    }
+    const [wx, wy, wz] =
+      warpScale > 0 && displacementField
+        ? resolveFdmDisplacementOffset(
+            cellOrdinal,
+            displacementField,
+            warpCellToLocal,
+            warpScale,
+          )
+        : [0, 0, 0];
+    for (let k = 1; k + 1 < poly.length; k += 1) {
+      const a = poly[0]!;
+      const b = poly[k]!;
+      const c = poly[k + 1]!;
+      const e1x = b.x - a.x;
+      const e1y = b.y - a.y;
+      const e1z = b.z - a.z;
+      const e2x = c.x - a.x;
+      const e2y = c.y - a.y;
+      const e2z = c.z - a.z;
+      const cx = e1y * e2z - e1z * e2y;
+      const cy = e1z * e2x - e1x * e2z;
+      const cz = e1x * e2y - e1y * e2x;
+      const dotN = cx * normal[0] + cy * normal[1] + cz * normal[2];
+      const verts = dotN >= 0 ? [a, b, c] : [a, c, b];
+      for (const v of verts) {
+        outPositions.push(v.x + wx, v.y + wy, v.z + wz);
+        outNormals.push(normal[0], normal[1], normal[2]);
+        outCellOrdinals.push(cellOrdinal);
+      }
+      triangleCount += 1;
+    }
+  };
+
+  const domainHalfSpaces: TrimHalfSpace[] = [
+    { normal: [1, 0, 0], constant: -domainMin[0] },
+    { normal: [-1, 0, 0], constant: domainMax[0] },
+    { normal: [0, 1, 0], constant: -domainMin[1] },
+    { normal: [0, -1, 0], constant: domainMax[1] },
+    { normal: [0, 0, 1], constant: -domainMin[2] },
+    { normal: [0, 0, -1], constant: domainMax[2] },
+  ];
+
+  for (const plane of cutPlanes) {
+    const [pnx, pny, pnz] = plane.outwardNormal;
+    const axisIndex: 0 | 1 | 2 | -1 =
+      Math.abs(pnx) > 0.9995
+        ? 0
+        : Math.abs(pny) > 0.9995
+          ? 1
+          : Math.abs(pnz) > 0.9995
+            ? 2
+            : -1;
+
+    if (axisIndex !== -1) {
+      const axisCoord = plane.point[axisIndex]!;
+      const axisMin = domainMin[axisIndex]!;
+      const axisMax = domainMax[axisIndex]!;
+      const axisSpacing = spacing[axisIndex]!;
+      const axisCount = shape[axisIndex]!;
+      if (
+        axisCoord < axisMin - axisSpacing * 1e-4 ||
+        axisCoord > axisMax + axisSpacing * 1e-4
+      ) {
+        continue;
+      }
+      // Pick the cell immediately on the kept side of the plane (-outwardNormal)
+      // when the cut falls right on a voxel boundary so two touching FDM layers
+      // each sample their own boundary cell cleanly.
+      const normalSign = plane.outwardNormal[axisIndex]!;
+      const shifted = axisCoord - normalSign * axisSpacing * 1e-4;
+      const iCut = Math.max(
+        0,
+        Math.min(axisCount - 1, Math.floor((shifted - axisMin) / axisSpacing)),
+      );
+
+      const uAxis: 0 | 1 | 2 = axisIndex === 0 ? 1 : 0;
+      const vAxis: 0 | 1 | 2 = axisIndex === 2 ? 1 : 2;
+      const nu = shape[uAxis]!;
+      const nv = shape[vAxis]!;
+      const du = spacing[uAxis]!;
+      const dv = spacing[vAxis]!;
+      const ou = domainMin[uAxis]!;
+      const ov = domainMin[vAxis]!;
+
+      const totalSliceCells = nu * nv;
+      const stride =
+        totalSliceCells > maxQuadsPerPlane
+          ? Math.max(1, Math.ceil(Math.sqrt(totalSliceCells / maxQuadsPerPlane)))
+          : 1;
+
+      const makeVec = (u: number, v: number): Vec3 => {
+        const coords: [number, number, number] = [0, 0, 0];
+        coords[axisIndex] = axisCoord;
+        coords[uAxis] = u;
+        coords[vAxis] = v;
+        return { x: coords[0], y: coords[1], z: coords[2] };
+      };
+
+      const idxTuple: [number, number, number] = [0, 0, 0];
+      idxTuple[axisIndex] = iCut;
+
+      for (let iv = 0; iv < nv; iv += stride) {
+        const ivEnd = Math.min(nv, iv + stride);
+        const ivSample = Math.min(nv - 1, iv + Math.floor((ivEnd - iv) / 2));
+        idxTuple[vAxis] = ivSample;
+        const v0 = ov + iv * dv;
+        const v1 = ov + ivEnd * dv;
+
+        for (let iu = 0; iu < nu; iu += stride) {
+          const iuEnd = Math.min(nu, iu + stride);
+          const iuSample = Math.min(nu - 1, iu + Math.floor((iuEnd - iu) / 2));
+          idxTuple[uAxis] = iuSample;
+          const cellOrdinal =
+            idxTuple[0] + idxTuple[1] * nx + idxTuple[2] * planeStride;
+          if (isCellActive && !isCellActive(cellOrdinal)) continue;
+
+          const u0 = ou + iu * du;
+          const u1 = ou + iuEnd * du;
+          emitClippedQuad(
+            makeVec(u0, v0),
+            makeVec(u1, v0),
+            makeVec(u1, v1),
+            makeVec(u0, v1),
+            plane.outwardNormal,
+            plane.clipHalfSpaces,
+            cellOrdinal,
+          );
+        }
+      }
+      continue;
+    }
+
+    // Oblique / tilted plane: intersect domain box corners to find exact tight
+    // UV footprint on the cut plane, then sample cells via O(1) voxel lookup.
+    const boxCorners: Vec3[] = [
+      { x: domainMin[0], y: domainMin[1], z: domainMin[2] },
+      { x: domainMax[0], y: domainMin[1], z: domainMin[2] },
+      { x: domainMax[0], y: domainMax[1], z: domainMin[2] },
+      { x: domainMin[0], y: domainMax[1], z: domainMin[2] },
+      { x: domainMin[0], y: domainMin[1], z: domainMax[2] },
+      { x: domainMax[0], y: domainMin[1], z: domainMax[2] },
+      { x: domainMax[0], y: domainMax[1], z: domainMax[2] },
+      { x: domainMin[0], y: domainMax[1], z: domainMax[2] },
+    ];
+    const boxEdges: readonly [number, number][] = [
+      [0, 1], [1, 2], [2, 3], [3, 0],
+      [4, 5], [5, 6], [6, 7], [7, 4],
+      [0, 4], [1, 5], [2, 6], [3, 7],
+    ];
+    const evalD = (p: Vec3) =>
+      pnx * p.x + pny * p.y + pnz * p.z + plane.constant;
+    const hits: Vec3[] = [];
+    for (const [i0, i1] of boxEdges) {
+      const a = boxCorners[i0]!;
+      const b = boxCorners[i1]!;
+      const da = evalD(a);
+      const db = evalD(b);
+      if (Math.abs(da) <= eps) hits.push(a);
+      if (Math.abs(db) <= eps) hits.push(b);
+      if ((da > 0 && db < 0) || (da < 0 && db > 0)) {
+        const t = da / (da - db);
+        hits.push({
+          x: a.x + (b.x - a.x) * t,
+          y: a.y + (b.y - a.y) * t,
+          z: a.z + (b.z - a.z) * t,
+        });
+      }
+    }
+    if (hits.length < 3) continue;
+
+    const { basisU, basisV } = buildOrthonormalBasisForNormal(plane.outwardNormal);
+    const originOnPlane: Vec3 = {
+      x: -pnx * plane.constant,
+      y: -pny * plane.constant,
+      z: -pnz * plane.constant,
+    };
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const h of hits) {
+      const rx = h.x - originOnPlane.x;
+      const ry = h.y - originOnPlane.y;
+      const rz = h.z - originOnPlane.z;
+      const u = rx * basisU[0] + ry * basisU[1] + rz * basisU[2];
+      const v = rx * basisV[0] + ry * basisV[1] + rz * basisV[2];
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const spanU = maxU - minU;
+    const spanV = maxV - minV;
+    if (!(spanU > eps) || !(spanV > eps)) continue;
+
+    const minSpacingU = Math.max(
+      Math.abs(basisU[0]) * dx + Math.abs(basisU[1]) * dy + Math.abs(basisU[2]) * dz,
+      1e-18,
+    );
+    const minSpacingV = Math.max(
+      Math.abs(basisV[0]) * dx + Math.abs(basisV[1]) * dy + Math.abs(basisV[2]) * dz,
+      1e-18,
+    );
+    const maxSide = Math.max(16, Math.min(128, Math.floor(Math.sqrt(maxQuadsPerPlane))));
+    const gridU = Math.max(1, Math.min(maxSide, Math.ceil(spanU / minSpacingU)));
+    const gridV = Math.max(1, Math.min(maxSide, Math.ceil(spanV / minSpacingV)));
+    const stepU = spanU / gridU;
+    const stepV = spanV / gridV;
+    const allHalfSpaces = [...domainHalfSpaces, ...plane.clipHalfSpaces];
+
+    const ptOnPlane = (u: number, v: number): Vec3 => ({
+      x: originOnPlane.x + basisU[0] * u + basisV[0] * v,
+      y: originOnPlane.y + basisU[1] * u + basisV[1] * v,
+      z: originOnPlane.z + basisU[2] * u + basisV[2] * v,
+    });
+
+    for (let iv = 0; iv < gridV; iv += 1) {
+      const v0 = minV + iv * stepV;
+      const v1 = v0 + stepV;
+      const vm = 0.5 * (v0 + v1);
+      for (let iu = 0; iu < gridU; iu += 1) {
+        const u0 = minU + iu * stepU;
+        const u1 = u0 + stepU;
+        const um = 0.5 * (u0 + u1);
+        const mid = ptOnPlane(um, vm);
+        const ix = Math.floor((mid.x - ox) / dx);
+        const iy = Math.floor((mid.y - oy) / dy);
+        const iz = Math.floor((mid.z - oz) / dz);
+        if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) {
+          continue;
+        }
+        const cellOrdinal = ix + iy * nx + iz * planeStride;
+        if (isCellActive && !isCellActive(cellOrdinal)) continue;
+        emitClippedQuad(
+          ptOnPlane(u0, v0),
+          ptOnPlane(u1, v0),
+          ptOnPlane(u1, v1),
+          ptOnPlane(u0, v1),
+          plane.outwardNormal,
+          allHalfSpaces,
+          cellOrdinal,
+        );
+      }
+    }
+  }
+
+  if (triangleCount === 0) return null;
+  return {
+    positions: Float32Array.from(outPositions),
+    normals: Float32Array.from(outNormals),
+    cellOrdinals: Uint32Array.from(outCellOrdinals),
     triangleCount,
   };
 }

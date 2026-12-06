@@ -2745,6 +2745,19 @@ pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD: u32 = 1 << 1;
 pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY: u32 = 1 << 2;
 pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI: u32 = 1 << 3;
 pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG: u32 = 1 << 4;
+// Bits 5..8 are reserved by `crate::mtj_eigen::FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS`.
+pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY: u32 = 1 << 9;
+pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC: u32 = 1 << 10;
+pub const FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DAMPING: u32 = 1 << 11;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA: &[u8] =
+    b"modal_interactions_extension.v1\0";
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN: u32 = 1 << 0;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN: u32 = 1 << 1;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER: u32 = 1 << 2;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE: u32 = 1 << 3;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE: u32 = 1 << 4;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN: u32 = 1 << 5;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNSPECIFIED: u32 = 0;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_ACCEPTED: u32 = 1;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNVERIFIABLE: u32 = 2;
@@ -2985,6 +2998,64 @@ pub struct FullmagFemModalSharedDomainPayload {
     pub acceptance_metric_value: f64,
     pub acceptance_threshold: f64,
     pub acceptance_certificate_sha256: *const c_char,
+    pub interactions_extension: *const FullmagFemModalInteractionsExtensionV1,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FullmagFemModalIecPair {
+    pub node_a: u32,
+    pub node_b: u32,
+    pub area_m2: f64,
+    pub j1_j_per_m2: f64,
+    pub j2_j_per_m2: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FullmagFemModalInteractionsExtensionV1 {
+    pub abi_version: u32,
+    pub flags: u32,
+    pub struct_size: u64,
+    pub schema_version: *const c_char,
+    pub exchange_stiffness_per_node_j_per_m: *const f64,
+    pub exchange_stiffness_per_node_count: u64,
+    pub uniform_ku1_j_per_m3: f64,
+    pub uniform_ku2_j_per_m3: f64,
+    pub ku1_per_node_j_per_m3: *const f64,
+    pub ku1_per_node_count: u64,
+    pub ku2_per_node_j_per_m3: *const f64,
+    pub ku2_per_node_count: u64,
+    pub uniform_uniaxial_axis_xyz: [f64; 3],
+    pub uniaxial_axis_per_node_xyz: *const f64,
+    pub uniaxial_axis_per_node_xyz_count: u64,
+    pub uniform_kc1_j_per_m3: f64,
+    pub uniform_kc2_j_per_m3: f64,
+    pub uniform_kc3_j_per_m3: f64,
+    pub kc1_per_node_j_per_m3: *const f64,
+    pub kc1_per_node_count: u64,
+    pub kc2_per_node_j_per_m3: *const f64,
+    pub kc2_per_node_count: u64,
+    pub kc3_per_node_j_per_m3: *const f64,
+    pub kc3_per_node_count: u64,
+    pub cubic_axis1_xyz: [f64; 3],
+    pub cubic_axis2_xyz: [f64; 3],
+    pub uniform_interfacial_dmi_j_per_m2: f64,
+    pub uniform_bulk_dmi_j_per_m2: f64,
+    pub uniform_rotated_interfacial_dmi_j_per_m2: f64,
+    pub dmi_interface_normal_xyz: [f64; 3],
+    pub interfacial_dmi_per_node_j_per_m2: *const f64,
+    pub interfacial_dmi_per_node_count: u64,
+    pub bulk_dmi_per_node_j_per_m2: *const f64,
+    pub bulk_dmi_per_node_count: u64,
+    pub surface_anisotropy_ks_j_per_m2: f64,
+    pub surface_anisotropy_axis_xyz: [f64; 3],
+    pub surface_anisotropy_boundary_marker: u32,
+    pub reserved0: u32,
+    pub iec_pairs: *const FullmagFemModalIecPair,
+    pub iec_pair_count: u64,
+    pub robin_origin_xyz: [f64; 3],
+    pub static_demag_p1_transverse_torque_tolerance_a_per_m: f64,
 }
 
 #[repr(C)]
@@ -3435,6 +3506,30 @@ impl Default for fullmag_fem_frequency_domain_modal_abi_layout_v5 {
     }
 }
 
+pub const FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6: u32 = 6;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_frequency_domain_modal_abi_layout_v6 {
+    pub v5: fullmag_fem_frequency_domain_modal_abi_layout_v5,
+    pub modal_shared_domain_payload_full_size: u64,
+    pub modal_shared_domain_payload_interactions_extension_offset: u64,
+    pub modal_iec_pair_size: u64,
+    pub modal_iec_pair_align: u64,
+    pub modal_iec_pair_field_count: u64,
+    pub modal_iec_pair_field_offsets: [u64; 8],
+    pub modal_interactions_extension_v1_size: u64,
+    pub modal_interactions_extension_v1_align: u64,
+    pub modal_interactions_extension_v1_field_count: u64,
+    pub modal_interactions_extension_v1_field_offsets: [u64; 64],
+}
+
+impl Default for fullmag_fem_frequency_domain_modal_abi_layout_v6 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_transfer_audit {
@@ -3796,6 +3891,9 @@ extern "C" {
     ) -> i32;
     pub fn fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
         out_layout: *mut fullmag_fem_frequency_domain_modal_abi_layout_v5,
+    ) -> i32;
+    pub fn fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
+        out_layout: *mut fullmag_fem_frequency_domain_modal_abi_layout_v6,
     ) -> i32;
     pub fn fullmag_fem_frequency_domain_initial_sweep_progress(
         total_frequency_points: u64,
@@ -6911,7 +7009,10 @@ mod tests {
         );
         assert_eq!(
             layout.v3.v2.modal_shared_domain_payload_size,
-            std::mem::size_of::<FullmagFemModalSharedDomainPayload>() as u64
+            (std::mem::offset_of!(
+                FullmagFemModalSharedDomainPayload,
+                acceptance_certificate_sha256
+            ) + std::mem::size_of::<*const c_char>()) as u64
         );
         assert_eq!(layout.v3.v2.modal_shared_domain_payload_field_count, 65);
         assert_eq!(layout.modal_acceptance_certificate_field_count, 6);
@@ -7209,6 +7310,117 @@ mod tests {
         );
         assert!(
             layout.modal_gpu_attestation_v1_field_offsets[attestation_offsets.len()..]
+                .iter()
+                .all(|offset| *offset == 0)
+        );
+    }
+
+    #[test]
+    fn frequency_domain_modal_abi_layout_v6_publishes_interactions_extension() {
+        type Payload = FullmagFemModalSharedDomainPayload;
+        type IecPair = FullmagFemModalIecPair;
+        type Ext = FullmagFemModalInteractionsExtensionV1;
+        assert_eq!(std::mem::size_of::<IecPair>(), 32);
+        assert_eq!(std::mem::align_of::<IecPair>(), 8);
+        assert_eq!(std::mem::size_of::<Ext>(), 416);
+        assert_eq!(std::mem::align_of::<Ext>(), 8);
+
+        let iec_offsets = [
+            std::mem::offset_of!(IecPair, node_a),
+            std::mem::offset_of!(IecPair, node_b),
+            std::mem::offset_of!(IecPair, area_m2),
+            std::mem::offset_of!(IecPair, j1_j_per_m2),
+            std::mem::offset_of!(IecPair, j2_j_per_m2),
+        ];
+        let ext_offsets = [
+            std::mem::offset_of!(Ext, abi_version),
+            std::mem::offset_of!(Ext, flags),
+            std::mem::offset_of!(Ext, struct_size),
+            std::mem::offset_of!(Ext, schema_version),
+            std::mem::offset_of!(Ext, exchange_stiffness_per_node_j_per_m),
+            std::mem::offset_of!(Ext, exchange_stiffness_per_node_count),
+            std::mem::offset_of!(Ext, uniform_ku1_j_per_m3),
+            std::mem::offset_of!(Ext, uniform_ku2_j_per_m3),
+            std::mem::offset_of!(Ext, ku1_per_node_j_per_m3),
+            std::mem::offset_of!(Ext, ku1_per_node_count),
+            std::mem::offset_of!(Ext, ku2_per_node_j_per_m3),
+            std::mem::offset_of!(Ext, ku2_per_node_count),
+            std::mem::offset_of!(Ext, uniform_uniaxial_axis_xyz),
+            std::mem::offset_of!(Ext, uniaxial_axis_per_node_xyz),
+            std::mem::offset_of!(Ext, uniaxial_axis_per_node_xyz_count),
+            std::mem::offset_of!(Ext, uniform_kc1_j_per_m3),
+            std::mem::offset_of!(Ext, uniform_kc2_j_per_m3),
+            std::mem::offset_of!(Ext, uniform_kc3_j_per_m3),
+            std::mem::offset_of!(Ext, kc1_per_node_j_per_m3),
+            std::mem::offset_of!(Ext, kc1_per_node_count),
+            std::mem::offset_of!(Ext, kc2_per_node_j_per_m3),
+            std::mem::offset_of!(Ext, kc2_per_node_count),
+            std::mem::offset_of!(Ext, kc3_per_node_j_per_m3),
+            std::mem::offset_of!(Ext, kc3_per_node_count),
+            std::mem::offset_of!(Ext, cubic_axis1_xyz),
+            std::mem::offset_of!(Ext, cubic_axis2_xyz),
+            std::mem::offset_of!(Ext, uniform_interfacial_dmi_j_per_m2),
+            std::mem::offset_of!(Ext, uniform_bulk_dmi_j_per_m2),
+            std::mem::offset_of!(Ext, uniform_rotated_interfacial_dmi_j_per_m2),
+            std::mem::offset_of!(Ext, dmi_interface_normal_xyz),
+            std::mem::offset_of!(Ext, interfacial_dmi_per_node_j_per_m2),
+            std::mem::offset_of!(Ext, interfacial_dmi_per_node_count),
+            std::mem::offset_of!(Ext, bulk_dmi_per_node_j_per_m2),
+            std::mem::offset_of!(Ext, bulk_dmi_per_node_count),
+            std::mem::offset_of!(Ext, surface_anisotropy_ks_j_per_m2),
+            std::mem::offset_of!(Ext, surface_anisotropy_axis_xyz),
+            std::mem::offset_of!(Ext, surface_anisotropy_boundary_marker),
+            std::mem::offset_of!(Ext, reserved0),
+            std::mem::offset_of!(Ext, iec_pairs),
+            std::mem::offset_of!(Ext, iec_pair_count),
+            std::mem::offset_of!(Ext, robin_origin_xyz),
+            std::mem::offset_of!(Ext, static_demag_p1_transverse_torque_tolerance_a_per_m),
+        ];
+
+        let mut layout = fullmag_fem_frequency_domain_modal_abi_layout_v6::default();
+        layout.v5.v4.v3.v2.struct_size = std::mem::size_of_val(&layout) as u64;
+        assert_eq!(
+            unsafe { fullmag_fem_get_frequency_domain_modal_abi_layout_v6(&mut layout) },
+            0
+        );
+        assert_eq!(
+            layout.v5.v4.v3.v2.abi_version,
+            FULLMAG_FEM_FREQUENCY_DOMAIN_MODAL_ABI_LAYOUT_V6
+        );
+        assert_eq!(layout.v5.v4.v3.v2.modal_abi_schema, 6);
+        assert_eq!(
+            layout.modal_shared_domain_payload_full_size,
+            std::mem::size_of::<Payload>() as u64
+        );
+        assert_eq!(
+            layout.modal_shared_domain_payload_interactions_extension_offset,
+            std::mem::offset_of!(Payload, interactions_extension) as u64
+        );
+        assert_eq!(layout.modal_iec_pair_size, std::mem::size_of::<IecPair>() as u64);
+        assert_eq!(layout.modal_iec_pair_align, std::mem::align_of::<IecPair>() as u64);
+        assert_eq!(layout.modal_iec_pair_field_count, iec_offsets.len() as u64);
+        assert_eq!(
+            &layout.modal_iec_pair_field_offsets[..iec_offsets.len()],
+            &iec_offsets.map(|offset| offset as u64)
+        );
+        assert_eq!(
+            layout.modal_interactions_extension_v1_size,
+            std::mem::size_of::<Ext>() as u64
+        );
+        assert_eq!(
+            layout.modal_interactions_extension_v1_align,
+            std::mem::align_of::<Ext>() as u64
+        );
+        assert_eq!(
+            layout.modal_interactions_extension_v1_field_count,
+            ext_offsets.len() as u64
+        );
+        assert_eq!(
+            &layout.modal_interactions_extension_v1_field_offsets[..ext_offsets.len()],
+            &ext_offsets.map(|offset| offset as u64)
+        );
+        assert!(
+            layout.modal_interactions_extension_v1_field_offsets[ext_offsets.len()..]
                 .iter()
                 .all(|offset| *offset == 0)
         );

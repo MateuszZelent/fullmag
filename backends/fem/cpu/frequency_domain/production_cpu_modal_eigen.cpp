@@ -25,6 +25,16 @@ namespace fullmag::fem::frequency_domain {
 
 namespace detail {
 
+double resolve_native_floquet_residual_tolerance(
+    double requested_residual_tolerance) noexcept
+{
+    // Zero is the public ABI sentinel for an omitted residual tolerance policy;
+    // match solve_native_floquet_modal_eigen()'s default certification gate.
+    return requested_residual_tolerance == 0.0
+        ? 1.0e-10
+        : requested_residual_tolerance;
+}
+
 bool native_floquet_best_effort_budget_partials_are_publishable(
     bool native_floquet_sparse,
     int completeness_policy,
@@ -47,9 +57,12 @@ bool native_floquet_best_effort_budget_partials_are_publishable(
 
     constexpr const char *kOuterIterationBudgetExhausted =
         "floquet_nev_refill_outer_iteration_budget_exhausted";
+    constexpr const char *kDimensionLimitReached =
+        "floquet_nev_refill_dimension_limit_reached";
     for (std::size_t index = 0u; index < partial_count; ++index) {
         if (partial_reasons[index] == nullptr ||
-            std::strcmp(partial_reasons[index], kOuterIterationBudgetExhausted) != 0 ||
+            (std::strcmp(partial_reasons[index], kOuterIterationBudgetExhausted) != 0 &&
+             std::strcmp(partial_reasons[index], kDimensionLimitReached) != 0) ||
             partial_has_global_window_certified_mode[index] == 0u) {
             return false;
         }
@@ -5099,23 +5112,38 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
     // Internal NEV overfetch is not a public minimum mode count. A
     // best_effort window may return a nonempty certified pool after only the
     // legal dimension guard is exhausted, while its completeness stays partial.
+    // R-7: Never mask a subwindow where zero modes passed residual certification.
+    const bool any_empty_residual_rejected_subwindow = std::any_of(
+        subwindow_solves.begin(),
+        subwindow_solves.end(),
+        [](const DenseSubwindowSolve &solve) {
+            return solve.result.accepted_modes.empty() &&
+                solve.result.unsupported_reason != nullptr &&
+                std::strcmp(solve.result.unsupported_reason,
+                            "floquet_original_descriptor_residual_not_met") == 0;
+        });
     const bool native_floquet_best_effort_dimension_limited_partial_with_modes =
         native_floquet_sparse &&
         request.completeness_policy == 0 &&
         native_floquet_refill_partial &&
         native_floquet_refill_dimension_limited &&
         !native_floquet_refill_other_partial &&
+        !any_empty_residual_rejected_subwindow &&
         !accepted_modes.empty();
     const bool best_effort_dimension_limited_partial_with_modes =
         generic_best_effort_dimension_limited_partial_with_modes ||
         native_floquet_best_effort_dimension_limited_partial_with_modes;
 
     // The global best_effort mode pool is already tangent-mass deduplicated and
-    // capped above. Preserve it after an EPS outer-iteration limit only when
-    // every partial shift contributes a fully certified mode inside the global
-    // requested interval and the unique pool meets the public count. Guard-only
-    // modes, an empty partial shift, any other partial reason, hard errors, and
-    // certified_count all remain fail-closed.
+    // capped above. Preserve it after EPS outer-iteration budget or legal
+    // dimension-limit partials (including mixed occurrences across shifts) only
+    // when every partial shift contributes a fully certified mode inside the
+    // global requested interval and the unique pool meets the public count.
+    // Guard-only modes, an empty partial shift, residual rejections, any other
+    // partial reason, hard errors, and certified_count all remain fail-closed.
+    const double effective_residual_tolerance =
+        detail::resolve_native_floquet_residual_tolerance(
+            request.residual_tolerance);
     std::vector<const char *> partial_reasons;
     std::vector<std::uint8_t> partial_has_global_window_certified_mode;
     for (const DenseSubwindowSolve &solve : subwindow_solves) {
@@ -5127,13 +5155,13 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         const bool has_global_window_certified_mode = std::any_of(
             solve.result.accepted_modes.begin(),
             solve.result.accepted_modes.end(),
-            [&request](const SLEPcModalAcceptedMode &mode) {
+            [&request, effective_residual_tolerance](const SLEPcModalAcceptedMode &mode) {
                 return std::isfinite(mode.frequency_hz) &&
                     mode.frequency_hz >= request.frequency_min_hz &&
                     mode.frequency_hz <= request.frequency_max_hz &&
                     std::isfinite(mode.relative_residual) &&
                     mode.relative_residual >= 0.0 &&
-                    mode.relative_residual <= request.residual_tolerance &&
+                    mode.relative_residual <= effective_residual_tolerance &&
                     mode.floquet_descriptor_certified &&
                     mode.floquet_seam_frame_certified &&
                     mode.floquet_gauge_policy_satisfied;
@@ -5147,7 +5175,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
             request.completeness_policy,
             request.requested_mode_count,
             accepted_mode_count_before_cap,
-            subwindow_hard_failure || cancellation_interrupted,
+            subwindow_hard_failure || cancellation_interrupted ||
+                any_empty_residual_rejected_subwindow,
             partial_reasons.size(),
             partial_reasons.data(),
             partial_has_global_window_certified_mode.data());

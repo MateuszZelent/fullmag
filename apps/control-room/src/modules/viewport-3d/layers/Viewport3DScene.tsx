@@ -1445,7 +1445,10 @@ function Viewport3DModelLayerStack({
   sessionIdentity,
   airboxSettings,
   bounds,
+  clip,
   colors,
+  fallbackSettings,
+  fdmDomain,
   fdmAirboxPassPlan,
   fdmAirboxFieldVector,
   fdmAirboxInstanceModel,
@@ -1494,6 +1497,7 @@ function Viewport3DModelLayerStack({
   selectedObjectId,
   selectedOperandId,
   selectedRegionId,
+  selectionBounds,
   textureTransformModel,
   topologyFreshness,
   topology,
@@ -1516,7 +1520,10 @@ function Viewport3DModelLayerStack({
   | "sessionIdentity"
   | "airboxSettings"
   | "bounds"
+  | "clip"
   | "colors"
+  | "fallbackSettings"
+  | "fdmDomain"
   | "fdmAirboxPassPlan"
   | "fdmAirboxFieldVector"
   | "fdmAirboxInstanceModel"
@@ -1564,6 +1571,7 @@ function Viewport3DModelLayerStack({
   | "regionOverlays"
   | "selectedObjectId"
   | "selectedRegionId"
+  | "selectionBounds"
   | "textureTransformModel"
   | "topology"
   | "topologyFreshness"
@@ -1780,6 +1788,7 @@ function Viewport3DModelLayerStack({
   }, [showFdmSurfaces, fdmNativeLayerViews, fdmTargetViews, textureBinding, textureTransformModel]);
   const { trim: trimState, dynamicCameraPeel: peelState } =
     useViewport3DTrimAndPeelState();
+  const globalClipActive = Boolean(clip?.enabled);
   const fdmTargetTrimById = useMemo(() => {
     const map = new Map<
       string,
@@ -1792,13 +1801,23 @@ function Viewport3DModelLayerStack({
         selectedObjectId,
         trim: trimState,
       });
+      const sealedByFdmCap = Boolean(
+        resolved.trimActive &&
+          trimState.showCap &&
+          view.sourceModel.boundaryCoverage !== "sampled" &&
+          !resolved.peelActive,
+      );
       map.set(view.target.id, {
         ...resolved,
+        cutOpen:
+          globalClipActive ||
+          resolved.peelActive ||
+          (resolved.trimActive && !sealedByFdmCap),
         peelAlphaActive: resolved.peelActive && peelState.style === "alpha",
       });
     }
     return map;
-  }, [fdmTargetViews, peelState, selectedObjectId, trimState]);
+  }, [fdmTargetViews, globalClipActive, peelState, selectedObjectId, trimState]);
 
   if (!sceneLayersEnabled) return null;
 
@@ -1838,12 +1857,22 @@ function Viewport3DModelLayerStack({
               selectedObjectId,
               trim: trimState,
             });
+            const sealedByNativeCap = Boolean(
+              targetTrim.trimActive &&
+                trimState.showCap &&
+                view.model?.boundaryCoverage !== "sampled" &&
+                !targetTrim.peelActive,
+            );
+            const nativeCutOpen =
+              globalClipActive ||
+              targetTrim.peelActive ||
+              (targetTrim.trimActive && !sealedByNativeCap);
             return (
               <FdmCuboidLayer
                 adoptionRegistry={adoptionRegistry}
                 carrierId={view.target.id}
                 colors={colors}
-                cutOpen={targetTrim.cutOpen}
+                cutOpen={nativeCutOpen}
                 peelAlphaActive={targetTrim.peelActive && peelState.style === "alpha"}
                 peelApply={targetTrim.peelActive}
                 trimApply={targetTrim.trimActive}
@@ -1878,7 +1907,11 @@ function Viewport3DModelLayerStack({
               adoptionRegistry={adoptionRegistry}
               carrierId={fdmMultilayerAirboxView.target.id}
               colors={colors}
-              cutOpen={trimState.mode !== "off" || peelState.enabled}
+              cutOpen={
+                globalClipActive ||
+                (trimState.mode !== "off" && trimState.scope === "scene") ||
+                (peelState.enabled && peelState.scope === "scene")
+              }
               peelAlphaActive={peelState.enabled && peelState.scope === "scene" && peelState.style === "alpha"}
               peelApply={peelState.enabled && peelState.scope === "scene"}
               trimApply={trimState.mode !== "off" && trimState.scope === "scene"}
@@ -1965,7 +1998,11 @@ function Viewport3DModelLayerStack({
             adoptionRegistry={adoptionRegistry}
             carrierId="fdm-universe-outside-support"
             colors={colors}
-            cutOpen={trimState.mode !== "off" || peelState.enabled}
+            cutOpen={
+              globalClipActive ||
+              (trimState.mode !== "off" && trimState.scope === "scene") ||
+              (peelState.enabled && peelState.scope === "scene")
+            }
             peelAlphaActive={
               peelState.enabled &&
               peelState.scope === "scene" &&
@@ -2016,6 +2053,7 @@ function Viewport3DModelLayerStack({
         <>
           <PrimitiveObjectLayer
             colors={colors}
+            cutOpenAll={globalClipActive}
             getObjectSettings={getObjectSettings}
             materialProfile={materialProfile}
             onSelectObject={onSelectObject}
@@ -2029,6 +2067,7 @@ function Viewport3DModelLayerStack({
           <Array3DInstancedPreviewLayer
             colors={colors}
             primitiveModel={primitiveModel}
+            selectedObjectId={selectedObjectId}
             suppressedSolidObjectIds={authoredTextureSurfaceObjectIds}
             tracker={tracker}
           />
@@ -2067,16 +2106,27 @@ function Viewport3DModelLayerStack({
         authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}
         bounds={bounds}
         colors={colors}
+        fallbackSettings={fallbackSettings}
+        fdmDomain={fdmDomain}
+        fdmNativeLayerViews={fdmNativeLayerViews}
+        fdmTargetViews={fdmTargetViews}
+        fdmTextureColors={fdmTextureColors}
         fieldModel={fieldModel}
         getObjectSettings={getObjectSettings}
         getPartSettings={effectiveGetPartSettings}
         materialProfile={materialProfile}
         mechanicalDisplacementField={mechanicalDisplacementField}
+        meshQualityColors={meshQualityColors}
+        meshQualityOverlayVisible={stagedMeshQualityOverlayVisible}
+        modeCompositionFieldLayers={modeCompositionFieldLayers}
+        modeCompositionId={modeCompositionId}
+        modeCompositionPhaseUniformByLayerId={modeCompositionPhaseUniformByLayerId}
         onGestureActiveChange={onMoveGestureActiveChange}
         primitiveModel={primitiveModel}
         realizedObjectIds={realizedObjectIds}
         savedViewportActive={savedViewportActive}
         selectedObjectId={selectedObjectId}
+        selectionBounds={selectionBounds}
         textureTransformModel={textureTransformModel}
         topology={topology}
         topologyModel={topologyModel}
@@ -2086,6 +2136,7 @@ function Viewport3DModelLayerStack({
         <group visible={stageVisibility.baseGeometry}>
           <TopologyMeshLayer
             authoredTextureSurfaceObjectIds={authoredTextureSurfaceObjectIds}
+            cutOpen={globalClipActive}
             onGeometryReady={onTopologyGeometryReady}
             replacementObjectIds={realizedObjectIds}
             selectedObjectId={selectedObjectId}
@@ -2119,6 +2170,7 @@ function Viewport3DModelLayerStack({
         <RegionMeshOverlayLayer
           models={realizedRegionOverlayModels.models}
           onSelectRegion={onSelectRegion}
+          selectedObjectId={selectedObjectId}
           targetVisualizationRevision={visualizationRevision}
           topologyRevision={topologyRevision}
           tracker={tracker}
@@ -2911,7 +2963,10 @@ export function Viewport3DScene({
         sessionIdentity={sessionIdentity}
         airboxSettings={airboxSettings}
         bounds={bounds}
+        clip={clip}
         colors={colors}
+        fallbackSettings={fallbackSettings}
+        fdmDomain={fdmDomain}
         fdmLaneActive={fdmLaneActive}
         fdmAirboxFieldVector={fdmAirboxFieldVector}
         fdmAirboxInstanceModel={fdmAirboxInstanceModel}
@@ -2961,6 +3016,7 @@ export function Viewport3DScene({
         regionOverlays={regionOverlays}
         selectedObjectId={selectedObjectId}
         selectedRegionId={selectedRegionId}
+        selectionBounds={selectionBounds}
         textureTransformModel={textureTransformModel}
         sceneLayersEnabled={sceneLayersEnabled}
         savedViewportActive={savedViewportActive}

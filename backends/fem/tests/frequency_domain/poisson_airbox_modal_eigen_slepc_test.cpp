@@ -21,6 +21,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <pthread.h>
 
 #if defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
 #include <petscsys.h>
@@ -2692,8 +2693,9 @@ void solve_shared_domain_cpu_schur_fixture_above_exact_preconditioner_cap(
           "shared-domain CPU Schur GMRES fixture must satisfy the requested full residual");
     check(std::abs(result.frequency_hz - 2.0e9) / 2.0e9 <= 1.0e-8,
           "dimensionless CPU scaling must preserve the physical two-gigahertz mode");
-    check(contains(result.diagnostics_json, "\"ksp_type\":\"gmres\""),
-          "fixture above the exact-preconditioner cap must exercise GMRES convergence");
+    check(contains(result.diagnostics_json, "\"ksp_type\":\"gmres\"") ||
+              contains(result.diagnostics_json, "\"ksp_type\":\"fgmres\""),
+          "fixture above the exact-preconditioner cap must exercise GMRES/FGMRES convergence");
     check(result.split_dof_count_available &&
               result.split_dof_count == 2u * result.q_dof_count,
           "above-cap fixture must publish the configured real-split dimension");
@@ -3101,6 +3103,433 @@ void CertifiesChargeFreeProbeWithoutDividingByCancelledSource()
           "nonfinite probe coefficients fail closed");
 }
 
+void RunAuditCpuEigensolverVerificationSuite()
+{
+    constexpr double kMu0Local = 4.0 * 3.14159265358979323846 * 1.0e-7;
+
+    // 1) C-3: evaluate_poisson_airbox_modal_residuals rejects pure-phi zero-q vector.
+    {
+        TinySparseFixture fixture = make_tiny_full_coupled_fixture();
+        fd::PoissonAirboxEigenBlockProblem problem = sparse_problem_from_fixture(fixture);
+        const std::uint64_t full_dim = problem.q_dof_count + problem.phi_dof_count + 1u;
+        std::vector<double> zero_q_re(static_cast<std::size_t>(full_dim), 0.0);
+        std::vector<double> zero_q_im(static_cast<std::size_t>(full_dim), 0.0);
+        zero_q_re[static_cast<std::size_t>(problem.q_dof_count)] = 1.0; // phi != 0, q == 0
+        fd::PoissonAirboxModalResidualMetrics metrics{};
+        const fd::FrequencyDomainStatus status =
+            fd::evaluate_poisson_airbox_modal_residuals(
+                problem,
+                zero_q_re.data(),
+                zero_q_im.data(),
+                full_dim,
+                0.0,
+                kTwoPi * 2.0e9,
+                0.0,
+                &metrics);
+        check(status != fd::FrequencyDomainStatus::ok,
+              "C-3: residual evaluator must reject pure-phi vectors with ||q||_2 == 0");
+        std::printf("PASS: audit_c3_zero_q_vector_gate\n");
+    }
+
+    // 2) C-4 + O-1: Symmetric reciprocal shared-domain frequency_window with f_min == 0.0
+    //    uses MUMPS LDL^T Sylvester inertia, certifies window_complete == true, and reuses METIS!
+    {
+        // Build a 4-mode (8 q-DOF, 4 phi-DOF) symmetric reciprocal K0 pencil with
+        // modes at 1.5, 3.0, 4.5, and 8.0 GHz, and A_qphi = -mu0 * A_phiq^T!
+        const double freqs[4] = {1.5e9, 3.0e9, 4.5e9, 8.0e9};
+        constexpr std::size_t kQ = 8u;
+        constexpr std::size_t kPhi = 4u;
+        std::vector<double> a_qq(kQ * kQ, 0.0);
+        std::vector<double> b_qq(kQ * kQ, 0.0);
+        std::vector<double> a_phiq(kPhi * kQ, 0.0);
+        std::vector<double> a_qphi(kQ * kPhi, 0.0);
+        std::vector<double> p_mat(kPhi * kPhi, 0.0);
+        for (std::size_t m = 0u; m < 4u; ++m) {
+            const double w = kTwoPi * freqs[m];
+            const std::size_t i0 = 2u * m;
+            const std::size_t i1 = 2u * m + 1u;
+            a_qq[i0 * kQ + i0] = w;
+            a_qq[i1 * kQ + i1] = w;
+            b_qq[i0 * kQ + i1] = 1.0;
+            b_qq[i1 * kQ + i0] = -1.0;
+            p_mat[m * kPhi + m] = 1.0;
+            const double g = 1.0e-3 * std::sqrt(w);
+            a_phiq[m * kQ + i0] = g;
+            a_qphi[i0 * kPhi + m] = -kMu0Local * g;
+        }
+        auto csr_a_qq = dense_to_csr(kQ, kQ, a_qq.data());
+        auto csr_b_qq = dense_to_csr(kQ, kQ, b_qq.data());
+        auto csr_a_phiq = dense_to_csr(kPhi, kQ, a_phiq.data());
+        auto csr_a_qphi = dense_to_csr(kQ, kPhi, a_qphi.data());
+        auto csr_p = dense_to_csr(kPhi, kPhi, p_mat.data());
+
+        fd::PoissonAirboxEigenBlockProblem problem{};
+        problem.q_dof_count = kQ;
+        problem.phi_dof_count = kPhi;
+        problem.A_qq = csr_a_qq.view();
+        problem.A_qphi = csr_a_qphi.view();
+        problem.A_phiq = csr_a_phiq.view();
+        problem.A_phiphi = csr_p.view();
+        problem.B_qq = csr_b_qq.view();
+        problem.target_kind = "frequency_window";
+        problem.frequency_min_hz = 0.0; // C-4: exact f_min == 0.0!
+        problem.frequency_max_hz = 6.0e9;
+        problem.target_frequency_hz = 3.0e9;
+        problem.requested_mode_count = 8u;
+        problem.residual_tolerance = 1.0e-8;
+        problem.demag_kind = "open_airbox_k0";
+        problem.assembly_kind = "mfem_weak_form_shared_domain";
+        problem.periodic_mesh_certificate_schema = "periodic_mesh_certificate.v6";
+        problem.outer_boundary_kind = "poisson_robin";
+        problem.robin_beta = 1.0;
+        problem.gauge_policy = "none";
+        problem.gauge_reason = "coercive_outer_boundary";
+        problem.production_shared_domain = true;
+        problem.max_outer_iterations = 256u;
+        problem.max_linear_iterations = 256u;
+
+        auto result = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        const fd::FrequencyDomainStatus status =
+            fd::solve_poisson_airbox_modal_eigen_cpu_schur(problem, result.get());
+        check(status == fd::FrequencyDomainStatus::ok, result->error_message);
+        check(result->window_complete,
+              "O-1: symmetric reciprocal CPU frequency_window must certify window_complete=true");
+        check(result->accepted_mode_count == 3u,
+              "C-4+O-1: frequency_window [0, 6 GHz] must accept all 3 modes inside window");
+        check(contains(result->diagnostics_json, "\"method\":\"mumps_sylvester_inertia_ldlt\""),
+              "O-1: CPU frequency_window must use MUMPS LDL^T Sylvester inertia certification");
+        check(contains(result->diagnostics_json, "\"mumps_symbolic_analysis_count\":1"),
+              "O-1: MUMPS Sylvester inertia window must reuse METIS symbolic analysis across shifts");
+        for (std::size_t m = 0u; m < 3u; ++m) {
+            check(std::abs(result->accepted_modes[m].frequency_hz - freqs[m]) / freqs[m] <= 1.0e-5,
+                  "C-4+O-1: accepted mode frequency must match exact physical mode");
+        }
+        std::printf("PASS: audit_c4_o1_fmin_zero_mumps_sylvester_inertia_and_metis_reuse\n");
+
+        // 3) R-6: Cancel during CPU Schur solve returns interrupted WITHOUT quarantining PETSc,
+        //    and a follow-up solve in the SAME process succeeds cleanly!
+        auto cancel_after_one = [](void *ud) -> int {
+            int *count = static_cast<int *>(ud);
+            return (++(*count) >= 1) ? 1 : 0;
+        };
+        int cancel_counter = 0;
+        fd::PoissonAirboxEigenBlockProblem cancelled_problem = problem;
+        cancelled_problem.target_kind = "nearest_frequency";
+        cancelled_problem.frequency_min_hz = 0.0;
+        cancelled_problem.frequency_max_hz = 0.0;
+        cancelled_problem.target_frequency_hz = 2.8e9;
+        cancelled_problem.requested_mode_count = 1u;
+        cancelled_problem.cancel_requested = cancel_after_one;
+        cancelled_problem.cancel_user_data = &cancel_counter;
+        auto cancelled_result = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        check(fd::solve_poisson_airbox_modal_eigen_cpu_schur(
+                  cancelled_problem, cancelled_result.get()) ==
+                  fd::FrequencyDomainStatus::interrupted,
+              "R-6: cancelled CPU Schur solve must return interrupted");
+
+        fd::PoissonAirboxEigenBlockProblem followup_problem = problem;
+        followup_problem.target_kind = "nearest_frequency";
+        followup_problem.frequency_min_hz = 0.0;
+        followup_problem.frequency_max_hz = 0.0;
+        followup_problem.target_frequency_hz = 2.8e9;
+        followup_problem.requested_mode_count = 1u;
+        auto followup_result = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        check(fd::solve_poisson_airbox_modal_eigen_cpu_schur(
+                  followup_problem, followup_result.get()) ==
+                  fd::FrequencyDomainStatus::ok,
+              "R-6: process must NOT be quarantined after cancel; follow-up solve must succeed");
+        check(followup_result->accepted_mode_count == 1u &&
+                  std::abs(followup_result->frequency_hz - 3.0e9) / 3.0e9 <= 1.0e-5,
+              "R-6: follow-up solve after cancel must recover exact 3 GHz mode");
+        std::printf("PASS: audit_r6_cancel_non_quarantine_contract\n");
+    }
+
+    // 4) C-2: Exact non-Hermitian Gilbert damping on CPU Schur matches analytical LLG eigenvalue!
+    {
+        const double omega1 = kTwoPi * 2.0e9;
+        const double omega2 = kTwoPi * 5.0e9;
+        const double alpha = 0.05;
+        const double a_qq_d[4] = {omega1, 0.0, 0.0, omega2};
+        // B_damped = B_gyro - D_qq = [[-alpha, 1], [-1, -alpha]]
+        const double b_qq_d[4] = {-alpha, 1.0, -1.0, -alpha};
+        const double coupling_d[4] = {1.0e-9, 0.0, 0.0, 0.0};
+        const double qphi_d[4] = {-kMu0Local * 1.0e-9, 0.0, 0.0, 0.0};
+        const double p_d[4] = {1.0, 0.0, 0.0, 1.0};
+        auto csr_a = dense_to_csr(2, 2, a_qq_d);
+        auto csr_b = dense_to_csr(2, 2, b_qq_d);
+        auto csr_phiq = dense_to_csr(2, 2, coupling_d);
+        auto csr_qphi = dense_to_csr(2, 2, qphi_d);
+        auto csr_p = dense_to_csr(2, 2, p_d);
+
+        fd::PoissonAirboxEigenBlockProblem damped{};
+        damped.q_dof_count = 2u;
+        damped.phi_dof_count = 2u;
+        damped.A_qq = csr_a.view();
+        damped.A_qphi = csr_qphi.view();
+        damped.A_phiq = csr_phiq.view();
+        damped.A_phiphi = csr_p.view();
+        damped.B_qq = csr_b.view();
+        damped.target_kind = "nearest_frequency";
+        damped.target_frequency_hz = std::sqrt(2.0e9 * 5.0e9);
+        damped.requested_mode_count = 1u;
+        damped.residual_tolerance = 1.0e-8;
+        damped.demag_kind = "open_airbox_k0";
+        damped.assembly_kind = "mfem_weak_form_shared_domain";
+        damped.periodic_mesh_certificate_schema = "periodic_mesh_certificate.v6";
+        damped.alpha_zero_required = false;
+        damped.outer_boundary_kind = "poisson_robin";
+        damped.robin_beta = 1.0;
+        damped.gauge_policy = "none";
+        damped.gauge_reason = "coercive_outer_boundary";
+        damped.production_shared_domain = true;
+        damped.max_outer_iterations = 256u;
+        damped.max_linear_iterations = 256u;
+
+        auto damped_res = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        check(fd::solve_poisson_airbox_modal_eigen_cpu_schur(damped, damped_res.get()) ==
+                  fd::FrequencyDomainStatus::ok,
+              damped_res->error_message);
+        check(damped_res->accepted_mode_count == 1u,
+              "C-2: exact damped CPU Schur must accept the passive damped mode");
+        const double denom = 2.0 * (1.0 + alpha * alpha);
+        const double expected_re = -alpha * (omega1 + omega2) / denom;
+        const double expected_im = std::sqrt(
+            4.0 * (1.0 + alpha * alpha) * omega1 * omega2 -
+            alpha * alpha * (omega1 + omega2) * (omega1 + omega2)) / denom;
+        check(std::abs(damped_res->eigenvalue_real - expected_re) / std::abs(expected_re) <= 1.0e-5 &&
+                  std::abs(damped_res->eigenvalue_imag - expected_im) / expected_im <= 1.0e-5,
+              "C-2: exact damped CPU Schur eigenvalue must match analytical LLG decay rate and frequency");
+        std::printf("PASS: audit_c2_exact_damped_cpu_schur_llg_linewidth\n");
+
+        // 5) Phase 3 E2E #1: 2 MiB Rayon-sized thread stack safety (no 800 KiB stack temps).
+        {
+            struct StackWorkerArgs {
+                const fd::PoissonAirboxEigenBlockProblem *prob = nullptr;
+                fd::FrequencyDomainStatus status = fd::FrequencyDomainStatus::solve_error;
+                bool residual_ok = false;
+            };
+            StackWorkerArgs args{};
+            args.prob = &damped;
+            auto worker_fn = [](void *raw) -> void * {
+                auto *a = static_cast<StackWorkerArgs *>(raw);
+                auto res = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+                a->status = fd::solve_poisson_airbox_modal_eigen_cpu_schur(*a->prob, res.get());
+                if (a->status == fd::FrequencyDomainStatus::ok && !res->accepted_modes.empty()) {
+                    const auto &m = res->accepted_modes.front();
+                    std::vector<double> vr(m.full_vector.size(), 0.0);
+                    std::vector<double> vi(m.full_vector.size(), 0.0);
+                    for (std::size_t i = 0u; i < m.full_vector.size(); ++i) {
+                        vr[i] = m.full_vector[i].real();
+                        vi[i] = m.full_vector[i].imag();
+                    }
+                    fd::PoissonAirboxModalResidualMetrics metrics{};
+                    a->residual_ok =
+                        fd::evaluate_poisson_airbox_modal_residuals(
+                            *a->prob, vr.data(), vi.data(), m.full_vector.size(),
+                            m.eigenvalue_real, m.eigenvalue_imag, 0.0, &metrics) ==
+                        fd::FrequencyDomainStatus::ok;
+                }
+                return nullptr;
+            };
+            pthread_attr_t attr{};
+            check(pthread_attr_init(&attr) == 0, "pthread_attr_init");
+            check(pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u) == 0,
+                  "pthread_attr_setstacksize(2 MiB)");
+            pthread_t thread{};
+            check(pthread_create(&thread, &attr, worker_fn, &args) == 0, "pthread_create(2 MiB)");
+            check(pthread_join(thread, nullptr) == 0, "pthread_join(2 MiB)");
+            pthread_attr_destroy(&attr);
+            check(args.status == fd::FrequencyDomainStatus::ok && args.residual_ok,
+                  "2 MiB worker stack must run CPU Schur + residual evaluator without stack overflow");
+            std::printf("PASS: audit_e2e_2mib_stack_safety\n");
+        }
+    }
+
+    // 6) Phase 3 E2E #4: Sylvester bisection early-stop must NOT stop on uncertified
+    //    spillover modes above interval.f_lo!
+    {
+        // 12 modes: 11 inside [0, 8 GHz] (> kMaxModesPerLeaf=8, forcing bisection into
+        // [0, 4] with 4 modes and [4, 8] with 7 modes). Requesting count=5 must return
+        // the exact 5 lowest modes {1.0, 2.0, 3.0, 4.0, 5.1} GHz even when the [0, 4]
+        // leaf discovers spillover modes above 4.0 GHz!
+        const double freqs[12] = {
+            1.0e9, 2.0e9, 3.0e9, 4.0e9,
+            5.1e9, 5.2e9, 5.3e9, 5.4e9,
+            6.0e9, 6.2e9, 7.0e9, 9.0e9};
+        constexpr std::size_t kModes = 12u;
+        constexpr std::size_t kQ = 2u * kModes;
+        constexpr std::size_t kPhi = kModes;
+        std::vector<double> a_qq(kQ * kQ, 0.0);
+        std::vector<double> b_qq(kQ * kQ, 0.0);
+        std::vector<double> a_phiq(kPhi * kQ, 0.0);
+        std::vector<double> a_qphi(kQ * kPhi, 0.0);
+        std::vector<double> p_mat(kPhi * kPhi, 0.0);
+        for (std::size_t m = 0u; m < kModes; ++m) {
+            const double w = kTwoPi * freqs[m];
+            const std::size_t i0 = 2u * m;
+            const std::size_t i1 = 2u * m + 1u;
+            a_qq[i0 * kQ + i0] = w;
+            a_qq[i1 * kQ + i1] = w;
+            b_qq[i0 * kQ + i1] = 1.0;
+            b_qq[i1 * kQ + i0] = -1.0;
+            p_mat[m * kPhi + m] = 1.0;
+            const double g = 1.0e-3 * std::sqrt(w);
+            a_phiq[m * kQ + i0] = g;
+            a_qphi[i0 * kPhi + m] = -kMu0Local * g;
+        }
+        auto csr_a_qq = dense_to_csr(kQ, kQ, a_qq.data());
+        auto csr_b_qq = dense_to_csr(kQ, kQ, b_qq.data());
+        auto csr_a_phiq = dense_to_csr(kPhi, kQ, a_phiq.data());
+        auto csr_a_qphi = dense_to_csr(kQ, kPhi, a_qphi.data());
+        auto csr_p = dense_to_csr(kPhi, kPhi, p_mat.data());
+
+        fd::PoissonAirboxEigenBlockProblem problem{};
+        problem.q_dof_count = kQ;
+        problem.phi_dof_count = kPhi;
+        problem.A_qq = csr_a_qq.view();
+        problem.A_qphi = csr_a_qphi.view();
+        problem.A_phiq = csr_a_phiq.view();
+        problem.A_phiphi = csr_p.view();
+        problem.B_qq = csr_b_qq.view();
+        problem.target_kind = "frequency_window";
+        problem.frequency_min_hz = 0.0;
+        problem.frequency_max_hz = 8.0e9;
+        problem.target_frequency_hz = 0.0;
+        problem.requested_mode_count = 5u;
+        problem.residual_tolerance = 1.0e-8;
+        problem.demag_kind = "open_airbox_k0";
+        problem.assembly_kind = "mfem_weak_form_shared_domain";
+        problem.periodic_mesh_certificate_schema = "periodic_mesh_certificate.v6";
+        problem.outer_boundary_kind = "poisson_robin";
+        problem.robin_beta = 1.0;
+        problem.gauge_policy = "none";
+        problem.gauge_reason = "coercive_outer_boundary";
+        problem.production_shared_domain = true;
+        problem.max_outer_iterations = 256u;
+        problem.max_linear_iterations = 256u;
+
+        auto res = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        check(fd::solve_poisson_airbox_modal_eigen_cpu_schur(problem, res.get()) ==
+                  fd::FrequencyDomainStatus::ok,
+              res->error_message);
+        check(res->accepted_mode_count == 5u,
+              "Sylvester early-stop must return exactly the 5 requested lowest modes");
+        for (std::size_t m = 0u; m < 5u; ++m) {
+            check(std::abs(res->accepted_modes[m].frequency_hz - freqs[m]) / freqs[m] <= 1.0e-5,
+                  "Sylvester early-stop must not skip modes in (f_lo, f_spillover)");
+        }
+        std::printf("PASS: audit_e2e_sylvester_bisection_no_spillover_early_stop\n");
+    }
+
+    // 7) Phase 3 E2E #64-2: Exact non-Hermitian Gilbert damping in frequency_window
+    //    mode with lower subwindows strictly below the fundamental mode.
+    //    Verifies real-scalar PETSc conjugate partners (kr, -Gamma) are NOT
+    //    counted as raw_ritz_complex_rejected_count and lower subwindows below
+    //    the fundamental damped mode certify cleanly via complex-disk coverage.
+    {
+        // 10 damped modes from 13.74 GHz up to 28.0 GHz, window [5, 25] GHz:
+        // lower subwindows [5, 12.5] GHz lie strictly below 13.74 GHz and
+        // |-13.74 - 5.625| = 19.37 GHz is further than the positive cluster
+        // [13.74, 24.0] GHz, reproducing the exact damping_alpha002_cpu geometry.
+        const double undamped_freqs[10] = {
+            13.74e9, 14.80e9, 15.90e9, 17.10e9, 18.40e9,
+            19.80e9, 21.30e9, 23.00e9, 25.50e9, 28.00e9};
+        constexpr double alpha = 0.02;
+        constexpr std::size_t kModes = 10u;
+        constexpr std::size_t kQ = 2u * kModes;
+        constexpr std::size_t kPhi = 2u;
+        std::vector<double> a_qq(kQ * kQ, 0.0);
+        std::vector<double> b_qq(kQ * kQ, 0.0);
+        std::vector<double> a_phiq(kPhi * kQ, 0.0);
+        std::vector<double> a_qphi(kQ * kPhi, 0.0);
+        const double p_d[4] = {1.0, 0.0, 0.0, 1.0};
+        for (std::size_t m = 0u; m < kModes; ++m) {
+            const double w = kTwoPi * undamped_freqs[m];
+            const std::size_t i = 2u * m;
+            a_qq[i * kQ + i] = w;
+            a_qq[(i + 1u) * kQ + (i + 1u)] = w;
+            b_qq[i * kQ + i] = -alpha;
+            b_qq[i * kQ + (i + 1u)] = 1.0;
+            b_qq[(i + 1u) * kQ + i] = -1.0;
+            b_qq[(i + 1u) * kQ + (i + 1u)] = -alpha;
+        }
+        a_phiq[0u] = 1.0e-9;
+        a_qphi[0u] = -kMu0Local * 1.0e-9;
+        auto csr_a = dense_to_csr(kQ, kQ, a_qq.data());
+        auto csr_b = dense_to_csr(kQ, kQ, b_qq.data());
+        auto csr_phiq = dense_to_csr(kPhi, kQ, a_phiq.data());
+        auto csr_qphi = dense_to_csr(kQ, kPhi, a_qphi.data());
+        auto csr_p = dense_to_csr(kPhi, kPhi, p_d);
+
+        fd::PoissonAirboxEigenBlockProblem problem{};
+        problem.q_dof_count = kQ;
+        problem.phi_dof_count = kPhi;
+        problem.A_qq = csr_a.view();
+        problem.A_qphi = csr_qphi.view();
+        problem.A_phiq = csr_phiq.view();
+        problem.A_phiphi = csr_p.view();
+        problem.B_qq = csr_b.view();
+        problem.target_kind = "frequency_window";
+        problem.frequency_min_hz = 5.0e9;
+        problem.frequency_max_hz = 25.0e9;
+        problem.requested_mode_count = 2u;
+        problem.residual_tolerance = 1.0e-8;
+        problem.demag_kind = "open_airbox_k0";
+        problem.assembly_kind = "mfem_weak_form_shared_domain";
+        problem.periodic_mesh_certificate_schema = "periodic_mesh_certificate.v6";
+        problem.alpha_zero_required = false;
+        problem.outer_boundary_kind = "poisson_robin";
+        problem.robin_beta = 1.0;
+        problem.gauge_policy = "none";
+        problem.gauge_reason = "coercive_outer_boundary";
+        problem.production_shared_domain = true;
+        problem.max_outer_iterations = 256u;
+        problem.max_linear_iterations = 256u;
+
+        auto res = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        const fd::FrequencyDomainStatus status =
+            fd::solve_poisson_airbox_modal_eigen_cpu_schur(problem, res.get());
+        check(status == fd::FrequencyDomainStatus::ok,
+              res->error_message[0] != '\0' ? res->error_message : res->stop_reason);
+        check(res->accepted_mode_count == 2u,
+              "damped frequency_window must return the 2 lowest damped modes");
+        for (std::size_t m = 0u; m < 2u; ++m) {
+            // For isotropic A_qq = w*I and B_qq = B_gyro - alpha*I:
+            // lambda = (-alpha + i) * w / (1 + alpha^2)
+            const double w = kTwoPi * undamped_freqs[m];
+            const double expected_re = -alpha * w / (1.0 + alpha * alpha);
+            const double expected_im = w / (1.0 + alpha * alpha);
+            const auto &mode = res->accepted_modes[m];
+            check(std::abs(mode.eigenvalue_real - expected_re) / std::abs(expected_re) <= 1.0e-5 &&
+                      std::abs(mode.eigenvalue_imag - expected_im) / expected_im <= 1.0e-5,
+                  "damped frequency_window mode must match exact analytical frequency and decay rate");
+        }
+        check(!contains(res->executed_subwindows_json, "\"complex_rejected_count\":1") &&
+                  !contains(res->executed_subwindows_json, "\"complex_rejected_count\":2") &&
+                  !contains(res->executed_subwindows_json, "\"complex_rejected_count\":3"),
+              "damped conjugate partners must not increment raw_ritz_complex_rejected_count");
+
+        // Also exercise count=1 (matching damping_alpha002_cpu CLI default).
+        problem.requested_mode_count = 1u;
+        auto res1 = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        const fd::FrequencyDomainStatus status1 =
+            fd::solve_poisson_airbox_modal_eigen_cpu_schur(problem, res1.get());
+        check(status1 == fd::FrequencyDomainStatus::ok &&
+                  res1->accepted_mode_count == 1u,
+              res1->error_message[0] != '\0' ? res1->error_message : res1->stop_reason);
+        {
+            const double w0 = kTwoPi * undamped_freqs[0];
+            const double expected_re0 = -alpha * w0 / (1.0 + alpha * alpha);
+            const double expected_im0 = w0 / (1.0 + alpha * alpha);
+            const auto &mode0 = res1->accepted_modes[0];
+            check(std::abs(mode0.eigenvalue_real - expected_re0) / std::abs(expected_re0) <= 1.0e-5 &&
+                      std::abs(mode0.eigenvalue_imag - expected_im0) / expected_im0 <= 1.0e-5,
+                  "count=1 damped frequency_window must match exact fundamental frequency and decay rate");
+        }
+        std::printf("PASS: audit_e2e_damped_frequency_window_below_fundamental_mode\n");
+    }
+}
+
 } // namespace
 
 int main()
@@ -3114,6 +3543,10 @@ int main()
 #endif
     if (std::getenv("FULLMAG_NEAREST_SEMANTICS_FOCUSED") != nullptr) {
         SolvesSharedDomainCpuSchurModalFixture();
+        return 0;
+    }
+    if (std::getenv("FULLMAG_AUDIT_SUITE_FOCUSED") != nullptr) {
+        RunAuditCpuEigensolverVerificationSuite();
         return 0;
     }
     if (std::getenv("FULLMAG_REFINEMENT_TELEMETRY_FOCUSED") != nullptr) {
@@ -3185,6 +3618,7 @@ int main()
     PureNeumannRequiresMeanZeroGaugeWithWeights();
     RejectsUnsupportedBoundaryGaugePairsBeforeSlepcSetup();
     RejectsInconsistentProvenanceBeforeSlepcSetup();
+    RunAuditCpuEigensolverVerificationSuite();
 #if defined(FULLMAG_POISSON_AIRBOX_MODAL_GPU_AVAILABLE)
     if (!skip_gpu_tests) {
         SolvesSharedDomainGpuValidationModalFixture();

@@ -1103,11 +1103,6 @@ fn periodic_airbox_k0_rejections_use_stable_reason_tokens() {
             serde_json::json!(["periodic", "periodic", "periodic"]),
             "eigenmodes.k0_periodic_airbox_rejects_fully_periodic_3d",
         ),
-        (
-            "damping_policy",
-            serde_json::json!("include"),
-            "eigenmodes.k0_periodic_airbox_requires_alpha_zero",
-        ),
     ];
     for (path, replacement, token) in cases {
         let mut candidate = value.clone();
@@ -5275,6 +5270,7 @@ fn eigenmodes_with_spectrum_and_mode_outputs_validate() {
                 OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 OutputIR::EigenMode {
                     field: "mode".to_string(),
@@ -5398,6 +5394,7 @@ fn eigenmodes_k0_kittel_validation_runtime_metadata_deserializes_to_typed_ir() {
             outputs: vec![OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -5487,7 +5484,7 @@ fn eigenmodes_closed_k_path_sample_count_and_segment_length_validate() {
         bias_field_sweep: None,
         normalization: EigenNormalizationIR::UnitL2,
         damping_policy: EigenDampingPolicyIR::Ignore,
-        spin_wave_bc: SpinWaveBoundaryConditionIR::default(),
+        spin_wave_bc: SpinWaveBoundaryConditionIR::Legacy(SpinWaveBoundaryKindIR::Floquet),
         magnetostatic_bc: MagnetostaticBoundaryConditionIR::default(),
         sampling: SamplingIR {
             table_autosave: None,
@@ -5496,6 +5493,7 @@ fn eigenmodes_closed_k_path_sample_count_and_segment_length_validate() {
                 OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 },
                 OutputIR::DispersionCurve {
                     name: "dispersion".to_string(),
@@ -5555,6 +5553,7 @@ fn eigenmodes_rejects_closed_k_path_with_open_segment_count() {
             outputs: vec![OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
+                fourier_projection: None,
             }],
         },
         mode_tracking: None,
@@ -6583,6 +6582,7 @@ fn eigenmodes_accept_and_retain_diagnostics_only_and_mixed_outputs() {
         OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         },
     ];
     if let StudyIR::Eigenmodes { sampling, .. } = &mut ir.study {
@@ -9321,4 +9321,358 @@ fn rotated_dmi_object_scope_roundtrip_and_validation() {
     assert_eq!(serde_json::from_value::<EnergyTermIR>(value).unwrap(), term);
     ir.energy_terms = vec![EnergyTermIR::Exchange, term];
     ir.validate().expect("existing explicit magnet ID is legal");
+}
+
+#[test]
+fn eigenmodes_c7_rejects_active_nonzero_stt_sot_and_allows_zero_or_disabled() {
+    // 1. Active non-zero Zhang-Li STT -> rejected
+    let mut zhang_li = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    zhang_li.spin_torque_modules = vec![SpinTorqueModuleIR::ZhangLi {
+        schema_version: None,
+        id: None,
+        target: None,
+        formula_version: "zhang_li.legacy_fullmag.v0".to_string(),
+        operator_version: None,
+        current_density: Some([1.0e11, 0.0, 0.0]),
+        current_source: None,
+        degree: 0.5,
+        beta: 0.05,
+        lande_g: None,
+    }];
+    let err = zhang_li
+        .validate()
+        .expect_err("non-zero Zhang-Li STT must fail-closed on Eigenmodes");
+    assert!(
+        err.iter().any(|msg| msg.contains("spin_torque")),
+        "expected spin_torque rejection, got {err:?}"
+    );
+
+    // 2. Active non-zero Slonczewski STT -> rejected
+    let mut slonczewski = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    slonczewski.spin_torque_modules = vec![SpinTorqueModuleIR::Slonczewski {
+        schema_version: None,
+        id: None,
+        target: None,
+        formula_version: "slonczewski.legacy_fullmag.v0".to_string(),
+        current_density: Some([0.0, 0.0, 1.0e10]),
+        current_source: None,
+        degree: 0.5,
+        spin_polarization: [0.0, 0.0, 1.0],
+        stack_normal: None,
+        lambda_asymmetry: 1.5,
+        epsilon_prime: 0.0,
+        free_layer_thickness_m: Some(1.7e-9),
+        fixed_layer_position: Some("bottom".to_string()),
+        realization: None,
+        time_expression: None,
+    }];
+    let err = slonczewski
+        .validate()
+        .expect_err("non-zero Slonczewski STT must fail-closed on Eigenmodes");
+    assert!(
+        err.iter().any(|msg| msg.contains("spin_torque")),
+        "expected spin_torque rejection, got {err:?}"
+    );
+
+    // 3. Active non-zero Prescribed SOT -> rejected
+    let mut sot = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    sot.spin_torque_modules = vec![SpinTorqueModuleIR::PrescribedSot {
+        schema_version: "prescribed_sot.v1".to_string(),
+        id: "sot-1".to_string(),
+        target: Some(RegionRefIR {
+            object_id: "film".to_string(),
+            region_id: None,
+        }),
+        formula: PrescribedSotFormulaIR::FullmagV1 {
+            drive: PrescribedSotV1DriveIR::SignedScalar {
+                current_density_apm2: 5.0e10,
+                sigma_hat: [0.0, 1.0, 0.0],
+                envelope: None,
+            },
+            xi_dl: 0.1,
+            xi_fl: 0.02,
+            free_layer_thickness_m: 1.7e-9,
+        },
+    }];
+    let err = sot
+        .validate()
+        .expect_err("non-zero SOT must fail-closed on Eigenmodes");
+    assert!(
+        err.iter().any(|msg| msg.contains("spin_torque")),
+        "expected spin_torque rejection, got {err:?}"
+    );
+
+    // 4. Active non-zero legacy STT -> rejected
+    let mut legacy = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    legacy.current_density = Some([1.0e11, 0.0, 0.0]);
+    legacy.stt_degree = Some(0.5);
+    legacy.stt_beta = Some(0.05);
+    let err = legacy
+        .validate()
+        .expect_err("non-zero legacy STT must fail-closed on Eigenmodes");
+    assert!(
+        err.iter().any(|msg| msg.contains("stt") || msg.contains("spin_torque")),
+        "expected legacy STT rejection, got {err:?}"
+    );
+
+    // 5. Current-source-bound Zhang-Li with non-zero CurrentTransport -> rejected
+    let mut sourced = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    sourced.current_modules = vec![CurrentModuleIR::CurrentTransport {
+        name: "dc_j".to_string(),
+        model: CurrentTransportModelIR::PrescribedDensity,
+        current_density: Some([2.0e10, 0.0, 0.0]),
+        solve_region: None,
+        conductivity_s_per_m: None,
+        coupling: Default::default(),
+        time_envelope: None,
+        definition: None,
+    }];
+    sourced.spin_torque_modules = vec![SpinTorqueModuleIR::ZhangLi {
+        schema_version: None,
+        id: None,
+        target: None,
+        formula_version: "zhang_li.legacy_fullmag.v0".to_string(),
+        operator_version: None,
+        current_density: None,
+        current_source: Some("dc_j".to_string()),
+        degree: 0.5,
+        beta: 0.05,
+        lande_g: None,
+    }];
+    let err = sourced
+        .validate()
+        .expect_err("current_source-bound non-zero STT must fail-closed on Eigenmodes");
+    assert!(
+        err.iter().any(|msg| msg.contains("spin_torque")),
+        "expected spin_torque rejection, got {err:?}"
+    );
+
+    // 6. Zero current density (J == 0) is allowed for Zhang-Li, Slonczewski, SOT, legacy
+    let mut zero_zl = zhang_li.clone();
+    if let SpinTorqueModuleIR::ZhangLi { current_density, .. } = &mut zero_zl.spin_torque_modules[0] {
+        *current_density = Some([0.0, 0.0, 0.0]);
+    }
+    zero_zl.validate().expect("zero-current Zhang-Li STT should be allowed");
+
+    let mut zero_sl = slonczewski.clone();
+    if let SpinTorqueModuleIR::Slonczewski { current_density, .. } = &mut zero_sl.spin_torque_modules[0] {
+        *current_density = Some([0.0, 0.0, 0.0]);
+    }
+    zero_sl.validate().expect("zero-current Slonczewski STT should be allowed");
+
+    let mut zero_sot = sot.clone();
+    if let SpinTorqueModuleIR::PrescribedSot {
+        formula: PrescribedSotFormulaIR::FullmagV1 {
+            drive: PrescribedSotV1DriveIR::SignedScalar { current_density_apm2, .. },
+            ..
+        },
+        ..
+    } = &mut zero_sot.spin_torque_modules[0]
+    {
+        *current_density_apm2 = 0.0;
+    }
+    zero_sot.validate().expect("zero-current SOT should be allowed");
+
+    let mut zero_legacy = legacy.clone();
+    zero_legacy.current_density = Some([0.0, 0.0, 0.0]);
+    zero_legacy.validate().expect("zero-current legacy STT should be allowed");
+
+    // 7. Disabled torque module via physics_graph is allowed even when J != 0
+    let mut disabled_sot = sot.clone();
+    disabled_sot.physics_graph = Some(serde_json::json!({
+        "schema_version": "physics_graph.v1",
+        "modules": [{
+            "id": "sot-1",
+            "kind": "spin_torque",
+            "activation": "inactive"
+        }]
+    }));
+    disabled_sot
+        .validate()
+        .expect("inactive torque module in physics_graph should be allowed");
+}
+
+#[test]
+fn eigenmodes_c5_rejects_nonzero_k_and_kpath_for_nonperiodic_bc_and_inconsistent_floquet_airbox() {
+    for bc in [
+        SpinWaveBoundaryConditionIR::Legacy(SpinWaveBoundaryKindIR::Free),
+        SpinWaveBoundaryConditionIR::Legacy(SpinWaveBoundaryKindIR::Pinned),
+        SpinWaveBoundaryConditionIR::Config(SpinWaveBoundaryConfigIR {
+            kind: SpinWaveBoundaryKindIR::SurfaceAnisotropy,
+            boundary_pair_id: None,
+            pair_ids: Vec::new(),
+            phase_convention: PhaseConventionIR::ExpMinusIKDotDeltaR,
+            surface_anisotropy_ks: Some(1.0e-3),
+            surface_anisotropy_axis: Some([0.0, 0.0, 1.0]),
+        }),
+    ] {
+        // Non-zero single k -> rejected
+        let mut single_k = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+        if let StudyIR::Eigenmodes {
+            spin_wave_bc,
+            k_sampling,
+            ..
+        } = &mut single_k.study
+        {
+            *spin_wave_bc = bc.clone();
+            *k_sampling = Some(KSamplingIR::Single {
+                k_vector: [1.0e7, 0.0, 0.0],
+            });
+        }
+        let err = single_k
+            .validate()
+            .expect_err("nonzero k must be rejected on non-periodic spin_wave_bc");
+        assert!(
+            err.iter().any(|m| m.contains("nonperiodic_spin_wave_bc_rejects_nonzero_k")),
+            "expected nonzero-k error, got {err:?}"
+        );
+
+        // KPath -> rejected
+        let mut k_path = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+        if let StudyIR::Eigenmodes {
+            spin_wave_bc,
+            k_sampling,
+            ..
+        } = &mut k_path.study
+        {
+            *spin_wave_bc = bc.clone();
+            *k_sampling = Some(KSamplingIR::Path {
+                points: vec![
+                    KPointIR::gamma(),
+                    KPointIR {
+                        label: Some("X".to_string()),
+                        k_vector: [1.0e7, 0.0, 0.0],
+                    },
+                ],
+                samples_per_segment: vec![4],
+                closed: false,
+            });
+        }
+        let err = k_path
+            .validate()
+            .expect_err("KPath must be rejected on non-periodic spin_wave_bc");
+        assert!(
+            err.iter().any(|m| m.contains("nonperiodic_spin_wave_bc_rejects_k_path")),
+            "expected k_path error, got {err:?}"
+        );
+
+        // k = [0, 0, 0] -> allowed
+        let mut k_zero = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+        if let StudyIR::Eigenmodes {
+            spin_wave_bc,
+            k_sampling,
+            ..
+        } = &mut k_zero.study
+        {
+            *spin_wave_bc = bc;
+            *k_sampling = Some(KSamplingIR::Single {
+                k_vector: [0.0, 0.0, 0.0],
+            });
+        }
+        k_zero
+            .validate()
+            .expect("k=0 should remain allowed on non-periodic spin_wave_bc");
+    }
+
+    // Inconsistent (FloquetAirbox, !Floquet) and missing demag -> rejected
+    let mut bad_floquet = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    if let StudyIR::Eigenmodes {
+        magnetostatic_bc,
+        spin_wave_bc,
+        operator,
+        ..
+    } = &mut bad_floquet.study
+    {
+        *magnetostatic_bc = MagnetostaticBoundaryConditionIR::FloquetAirbox;
+        *spin_wave_bc = SpinWaveBoundaryConditionIR::Legacy(SpinWaveBoundaryKindIR::Free);
+        operator.include_demag = false;
+    }
+    let err = bad_floquet
+        .validate()
+        .expect_err("(FloquetAirbox, Free) without demag must fail-closed");
+    assert!(
+        err.iter().any(|m| m.contains("floquet_airbox_requires_floquet_spin_wave_bc")),
+        "missing floquet spin_wave_bc error: {err:?}"
+    );
+    assert!(
+        err.iter().any(|m| m.contains("floquet_airbox_requires_demag")),
+        "missing floquet demag error: {err:?}"
+    );
+}
+
+#[test]
+fn eigenmodes_c4_frequency_window_allows_zero_fmin_and_rejects_negative() {
+    let mut zero_min = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    if let StudyIR::Eigenmodes { target, .. } = &mut zero_min.study {
+        *target = EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 0.0,
+            frequency_max_hz: 10.0e9,
+        };
+    }
+    zero_min
+        .validate()
+        .expect("frequency_min_hz == 0.0 should be allowed by IR");
+
+    let mut neg_min = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    if let StudyIR::Eigenmodes { target, .. } = &mut neg_min.study {
+        *target = EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: -1.0,
+            frequency_max_hz: 10.0e9,
+        };
+    }
+    neg_min
+        .validate()
+        .expect_err("negative frequency_min_hz must be rejected");
+}
+
+#[test]
+fn eigenmodes_o8_fourier_projection_roundtrip_validation_and_k_grid_expansion() {
+    let mut ir = eigenmodes_problem_with_spectrum_quantity("eigenfrequency");
+    let projection = EigenFourierProjectionIR {
+        k_grid: EigenFourierKGridIR::Line {
+            direction: [2.0, 0.0, 0.0],
+            k_min_rad_per_m: -4.0e7,
+            k_max_rad_per_m: 4.0e7,
+            count: 5,
+        },
+        components: vec!["x".to_string(), "y".to_string(), "z".to_string()],
+        weighting: "fem_volume".to_string(),
+        include_complex_amplitudes: false,
+    };
+    let k_vectors = projection.resolve_k_vectors().expect("valid line k_grid");
+    assert_eq!(k_vectors.len(), 5);
+    assert!((k_vectors[0][0] - (-4.0e7)).abs() < 1e-6);
+    assert!((k_vectors[2][0] - 0.0).abs() < 1e-6);
+    assert!((k_vectors[4][0] - 4.0e7).abs() < 1e-6);
+
+    if let StudyIR::Eigenmodes { sampling, .. } = &mut ir.study {
+        sampling.outputs = vec![OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: Some(EigenSpectrumScopeIR::PerSample),
+            fourier_projection: Some(projection),
+        }];
+    }
+    let json = serde_json::to_value(&ir).unwrap();
+    assert_eq!(
+        json["study"]["sampling"]["outputs"][0]["fourier_projection"]["k_grid"]["kind"],
+        "line"
+    );
+    let roundtrip: ProblemIR = serde_json::from_value(json).unwrap();
+    roundtrip
+        .validate()
+        .expect("valid O-8 fourier_projection should pass validation");
+
+    // Invalid empty explicit k-grid and unknown component must fail validation
+    let bad = EigenFourierProjectionIR {
+        k_grid: EigenFourierKGridIR::Explicit {
+            k_vectors_rad_per_m: Vec::new(),
+        },
+        components: vec!["w".to_string()],
+        weighting: "bad".to_string(),
+        include_complex_amplitudes: false,
+    };
+    let errs = bad.validation_errors("fp");
+    assert!(errs.iter().any(|e| e.contains("must not be empty")));
+    assert!(errs.iter().any(|e| e.contains("unsupported")));
+    assert!(errs.iter().any(|e| e.contains("weighting")));
 }

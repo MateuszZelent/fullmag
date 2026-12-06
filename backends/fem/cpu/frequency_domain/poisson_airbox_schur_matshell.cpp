@@ -1632,6 +1632,33 @@ bool create_production_augmented_poisson(
         MatAssemblyEnd(context->poisson, MAT_FINAL_ASSEMBLY) == 0;
 }
 
+bool poisson_airbox_b_qq_is_damped(const CsrMatrixView &b_qq) noexcept
+{
+    if (b_qq.row_count == 0u ||
+        b_qq.row_count != b_qq.column_count ||
+        b_qq.row_offsets == nullptr ||
+        b_qq.column_indices == nullptr ||
+        b_qq.values == nullptr) {
+        return false;
+    }
+    double max_abs = 0.0;
+    double max_diag = 0.0;
+    for (std::uint64_t r = 0u; r < b_qq.row_count; ++r) {
+        for (std::uint32_t e = b_qq.row_offsets[r];
+             e < b_qq.row_offsets[r + 1u]; ++e) {
+            const double mag = std::abs(b_qq.values[e]);
+            if (mag > max_abs) {
+                max_abs = mag;
+            }
+            if (static_cast<std::uint64_t>(b_qq.column_indices[e]) == r &&
+                mag > max_diag) {
+                max_diag = mag;
+            }
+        }
+    }
+    return max_abs > 0.0 && max_diag > 1.0e-10 * max_abs;
+}
+
 bool create_production_split_mass(
     const CsrMatrixView &mass,
     double mass_scale,
@@ -1857,7 +1884,7 @@ bool configure_production_context(
         KSPSetOperators(context->poisson_ksp, context->poisson, context->poisson) != 0 ||
         KSPSetType(context->poisson_ksp, KSPPREONLY) != 0 ||
         KSPGetPC(context->poisson_ksp, &pc) != 0 ||
-        configure_modal_poisson_lu(pc, MAT_SHIFT_NONZERO) != 0 ||
+        configure_modal_poisson_lu(pc, MAT_SHIFT_NONE) != 0 ||
         KSPSetTolerances(
             context->poisson_ksp,
             1.0e-12,
@@ -2379,6 +2406,9 @@ struct ProductionCpuOperatorContext {
     Mat schur_shell = nullptr;
     Mat split_mass = nullptr;
     Mat cached_window_schur = nullptr;
+    std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter>
+        reusable_augmented_shift{};
+    bool inertia_window_active = false;
     PetscInt split_count = 0;
     double descriptor_mass_norm = 0.0;
     double descriptor_operator_norm = 0.0;
@@ -2499,6 +2529,8 @@ void destroy_production_cpu_operator_context(
         return;
     }
     context->solve_control.disarm();
+    context->reusable_augmented_shift.reset();
+    context->inertia_window_active = false;
     if (context->cached_window_schur != nullptr) {
         MatDestroy(&context->cached_window_schur);
     }
@@ -3020,6 +3052,7 @@ bool configure_production_refinement_ksp(
     KSP source_ksp,
     Mat schur_shell,
     Mat split_mass,
+    AugmentedShiftSolver *augmented_shift,
     PetscReal shift,
     PetscInt split_count,
     PetscReal eigensolver_tolerance,
@@ -3044,12 +3077,16 @@ bool configure_production_refinement_ksp(
 
     Mat ignored_shifted_operator = nullptr;
     Mat shifted_preconditioner = nullptr;
-    if (KSPGetOperators(
-            source_ksp,
-            &ignored_shifted_operator,
-            &shifted_preconditioner) != 0 ||
-        shifted_preconditioner == nullptr ||
-        !create_production_shifted_operator(
+    if (augmented_shift == nullptr) {
+        if (KSPGetOperators(
+                source_ksp,
+                &ignored_shifted_operator,
+                &shifted_preconditioner) != 0 ||
+            shifted_preconditioner == nullptr) {
+            return false;
+        }
+    }
+    if (!create_production_shifted_operator(
             schur_shell,
             split_mass,
             split_count,
@@ -3061,48 +3098,50 @@ bool configure_production_refinement_ksp(
 
     KSP refinement_ksp = nullptr;
     PC refinement_pc = nullptr;
+    // Scale refinement KSP tolerance tightly below the outer eigensolver
+    // tolerance instead of a dead clamp to 1e-10.
     const PetscReal refinement_tolerance = std::max(
-        static_cast<PetscReal>(1.0e-10),
+        static_cast<PetscReal>(1.0e-13),
         std::min(
             static_cast<PetscReal>(1.0e-10),
             static_cast<PetscReal>(1.0e-2) * eigensolver_tolerance));
     const PetscInt refinement_max_iterations =
         max_linear_iterations > 0 ? max_linear_iterations : 1000;
+    const bool use_augmented = augmented_shift != nullptr;
     bool configured =
         KSPCreate(PETSC_COMM_SELF, &refinement_ksp) == 0 &&
         KSPSetOperators(
             refinement_ksp,
             *out_operator,
-            shifted_preconditioner) == 0 &&
-        // The correction loop supplies the original-descriptor residual.  A
-        // single preconditioner application is not a solve for the Schur
-        // MatShell and can move a Ritz vector farther from the eigenspace;
-        // use an independent GMRES instance for the actual shifted solve.
-        KSPSetType(refinement_ksp, KSPGMRES) == 0 &&
+            use_augmented ? *out_operator : shifted_preconditioner) == 0 &&
+        KSPSetType(refinement_ksp, use_augmented ? KSPFGMRES : KSPGMRES) == 0 &&
         KSPGMRESSetRestart(
             refinement_ksp,
             std::min<PetscInt>(split_count, static_cast<PetscInt>(256))) == 0 &&
-        // The Schur MatShell contains an inner Poisson solve with its own
-        // finite stopping criterion.  That makes the restart residual a
-        // conservative diagnostic rather than an exact GMRES recurrence;
-        // retain the true residual gate below while allowing this bounded
-        // inner solve to continue across a restart.
-        set_gmres_breakdown_tolerance_compat(
-            refinement_ksp,
-            static_cast<PetscReal>(32.0)) == 0 &&
+        (use_augmented ||
+         set_gmres_breakdown_tolerance_compat(
+             refinement_ksp,
+             static_cast<PetscReal>(32.0)) == 0) &&
+        KSPSetPCSide(refinement_ksp, PC_RIGHT) == 0 &&
+        KSPSetNormType(refinement_ksp, KSP_NORM_UNPRECONDITIONED) == 0 &&
         KSPGetPC(refinement_ksp, &refinement_pc) == 0 &&
-        PCSetType(refinement_pc, PCLU) == 0 &&
-        PCFactorReorderForNonzeroDiagonal(refinement_pc, 1.0e-12) == 0 &&
-        PCFactorSetShiftType(refinement_pc, MAT_SHIFT_NONE) == 0 &&
+        (use_augmented
+             ? configure_augmented_shift_pc(refinement_pc, augmented_shift) == 0
+             : (PCSetType(refinement_pc, PCLU) == 0 &&
+                PCFactorReorderForNonzeroDiagonal(refinement_pc, 1.0e-12) == 0 &&
+                PCFactorSetShiftType(refinement_pc, MAT_SHIFT_NONE) == 0)) &&
         KSPSetTolerances(
             refinement_ksp,
             refinement_tolerance,
             PETSC_DEFAULT,
             PETSC_DEFAULT,
             refinement_max_iterations) == 0 &&
-        KSPSetNormType(refinement_ksp, KSP_NORM_UNPRECONDITIONED) == 0 &&
         KSPSetErrorIfNotConverged(refinement_ksp, PETSC_FALSE) == 0 &&
         KSPSetInitialGuessNonzero(refinement_ksp, PETSC_FALSE) == 0 &&
+        install_production_modal_ksp_convergence_test(
+            refinement_ksp,
+            solve_control,
+            PoissonAirboxModalLinearSolverRole::shift_invert) == 0 &&
         KSPSetUp(refinement_ksp) == 0;
     if (!configured) {
         if (refinement_ksp != nullptr) {
@@ -3118,25 +3157,29 @@ bool configure_production_refinement_ksp(
 // SLEPc's convergence test is performed on the transformed pencil.  For a
 // MatShell shift-invert solve that test can accept a Ritz vector before the
 // independently reconstructed original descriptor reaches the public
-// residual gate.  Refine the real/imaginary Ritz pair with the already
-// configured shifted KSP before reconstructing phi.  This is a correction of
-// the vector, not a change to the acceptance threshold or eigenvalue
-// convention.
+// residual gate.  Refine the real/imaginary Ritz pair via bordered Newton /
+// Rayleigh-quotient inverse iteration:
+//   (S - lambda B) y = B x,
+//   lambda_new = (y^H S y) / (y^H B y)  (or bordered update lambda + ||x||^2 / (x^H y)),
+//   x_new = y / ||y||_2.
+// Only strictly improving, non-zero (||x||_2 > sqrt(eps)) iterates are
+// accepted; otherwise the original pair is preserved untouched.
 bool refine_production_split_ritz_pair(
     KSP shifted_ksp,
     Mat schur_shell,
     Mat split_mass,
+    ProductionShiftedOperatorContext *shifted_operator_context,
     Vec real_part,
     Vec imag_part,
-    double eigenvalue_real,
+    double *eigenvalue_real_io,
     double eigenvalue_imag,
     double target_relative_residual,
     PetscInt max_refinement_iterations,
     double *out_relative_residual)
 {
     if (shifted_ksp == nullptr || schur_shell == nullptr || split_mass == nullptr ||
-        real_part == nullptr || imag_part == nullptr ||
-        !std::isfinite(eigenvalue_real) || !std::isfinite(eigenvalue_imag) ||
+        real_part == nullptr || imag_part == nullptr || eigenvalue_real_io == nullptr ||
+        !std::isfinite(*eigenvalue_real_io) || !std::isfinite(eigenvalue_imag) ||
         !std::isfinite(target_relative_residual) || target_relative_residual <= 0.0 ||
         max_refinement_iterations < 0) {
         return false;
@@ -3145,155 +3188,293 @@ bool refine_production_split_ritz_pair(
         *out_relative_residual = std::numeric_limits<double>::infinity();
     }
 
-    // EPS leaves the ST-owned KSP configured for shift-invert.  Reuse that
-    // operator and preconditioner, but force every correction solve to start
-    // from the explicitly zero correction vector.  KSPReset/KSPSetUp must not
-    // be called here: the ST-owned KSP may carry a DMShell without a global
-    // vector factory, and rebuilding it would fail before KSPSolve.
     if (KSPSetInitialGuessNonzero(shifted_ksp, PETSC_FALSE) != 0) {
         return false;
     }
 
+    const double kMinVectorNorm = std::sqrt(std::numeric_limits<double>::epsilon());
     Vec action_real = nullptr;
     Vec action_imag = nullptr;
     Vec mass_real = nullptr;
     Vec mass_imag = nullptr;
     Vec residual_real = nullptr;
     Vec residual_imag = nullptr;
-    Vec correction_real = nullptr;
-    Vec correction_imag = nullptr;
-    Vec delta_real = nullptr;
-    Vec delta_imag = nullptr;
+    Vec y_real = nullptr;
+    Vec y_imag = nullptr;
+    Vec best_real = nullptr;
+    Vec best_imag = nullptr;
     const bool allocated =
         VecDuplicate(real_part, &action_real) == 0 &&
         VecDuplicate(real_part, &mass_real) == 0 &&
         VecDuplicate(real_part, &residual_real) == 0 &&
-        VecDuplicate(real_part, &correction_real) == 0 &&
-        VecDuplicate(real_part, &delta_real) == 0 &&
+        VecDuplicate(real_part, &y_real) == 0 &&
+        VecDuplicate(real_part, &best_real) == 0 &&
         VecDuplicate(imag_part, &action_imag) == 0 &&
         VecDuplicate(imag_part, &mass_imag) == 0 &&
         VecDuplicate(imag_part, &residual_imag) == 0 &&
-        VecDuplicate(imag_part, &correction_imag) == 0 &&
-        VecDuplicate(imag_part, &delta_imag) == 0;
-    if (!allocated) {
-        if (delta_imag != nullptr) VecDestroy(&delta_imag);
-        if (delta_real != nullptr) VecDestroy(&delta_real);
-        if (correction_imag != nullptr) VecDestroy(&correction_imag);
-        if (correction_real != nullptr) VecDestroy(&correction_real);
+        VecDuplicate(imag_part, &y_imag) == 0 &&
+        VecDuplicate(imag_part, &best_imag) == 0;
+    auto cleanup = [&]() noexcept {
+        if (best_imag != nullptr) VecDestroy(&best_imag);
+        if (best_real != nullptr) VecDestroy(&best_real);
+        if (y_imag != nullptr) VecDestroy(&y_imag);
+        if (y_real != nullptr) VecDestroy(&y_real);
         if (residual_imag != nullptr) VecDestroy(&residual_imag);
         if (residual_real != nullptr) VecDestroy(&residual_real);
         if (mass_imag != nullptr) VecDestroy(&mass_imag);
         if (mass_real != nullptr) VecDestroy(&mass_real);
         if (action_imag != nullptr) VecDestroy(&action_imag);
         if (action_real != nullptr) VecDestroy(&action_real);
+    };
+    if (!allocated) {
+        cleanup();
         return false;
     }
 
-    bool ok = true;
-    double relative_residual = std::numeric_limits<double>::infinity();
-    for (PetscInt iteration = 0; iteration <= max_refinement_iterations; ++iteration) {
-        if (MatMult(schur_shell, real_part, action_real) != 0 ||
-            MatMult(split_mass, real_part, mass_real) != 0 ||
-            MatMult(schur_shell, imag_part, action_imag) != 0 ||
-            MatMult(split_mass, imag_part, mass_imag) != 0 ||
+    auto evaluate_pair = [&](
+        Vec xr_vec,
+        Vec xi_vec,
+        double lambda_r,
+        double lambda_i,
+        double *out_vec_norm,
+        double *out_rel_res,
+        double *out_rq_real) -> bool {
+        PetscReal xr_norm = 0.0;
+        PetscReal xi_norm = 0.0;
+        if (VecNorm(xr_vec, NORM_2, &xr_norm) != 0 ||
+            VecNorm(xi_vec, NORM_2, &xi_norm) != 0) {
+            return false;
+        }
+        const double vec_norm = std::hypot(
+            static_cast<double>(xr_norm), static_cast<double>(xi_norm));
+        if (out_vec_norm != nullptr) {
+            *out_vec_norm = vec_norm;
+        }
+        if (!std::isfinite(vec_norm) || !(vec_norm > kMinVectorNorm)) {
+            return false;
+        }
+        if (MatMult(schur_shell, xr_vec, action_real) != 0 ||
+            MatMult(split_mass, xr_vec, mass_real) != 0 ||
+            MatMult(schur_shell, xi_vec, action_imag) != 0 ||
+            MatMult(split_mass, xi_vec, mass_imag) != 0 ||
             VecWAXPY(
                 residual_real,
-                static_cast<PetscScalar>(-eigenvalue_real),
+                static_cast<PetscScalar>(-lambda_r),
                 mass_real,
                 action_real) != 0 ||
             VecWAXPY(
                 residual_imag,
-                static_cast<PetscScalar>(-eigenvalue_real),
+                static_cast<PetscScalar>(-lambda_r),
                 mass_imag,
                 action_imag) != 0 ||
             VecAXPY(
                 residual_real,
-                static_cast<PetscScalar>(eigenvalue_imag),
+                static_cast<PetscScalar>(lambda_i),
                 mass_imag) != 0 ||
             VecAXPY(
                 residual_imag,
-                static_cast<PetscScalar>(-eigenvalue_imag),
+                static_cast<PetscScalar>(-lambda_i),
                 mass_real) != 0) {
-            ok = false;
+            return false;
+        }
+        PetscReal action_r_norm = 0.0, action_i_norm = 0.0;
+        PetscReal mass_r_norm = 0.0, mass_i_norm = 0.0;
+        PetscReal res_r_norm = 0.0, res_i_norm = 0.0;
+        if (VecNorm(action_real, NORM_2, &action_r_norm) != 0 ||
+            VecNorm(action_imag, NORM_2, &action_i_norm) != 0 ||
+            VecNorm(mass_real, NORM_2, &mass_r_norm) != 0 ||
+            VecNorm(mass_imag, NORM_2, &mass_i_norm) != 0 ||
+            VecNorm(residual_real, NORM_2, &res_r_norm) != 0 ||
+            VecNorm(residual_imag, NORM_2, &res_i_norm) != 0) {
+            return false;
+        }
+        const double res_norm = std::hypot(
+            static_cast<double>(res_r_norm), static_cast<double>(res_i_norm));
+        const double act_norm = std::hypot(
+            static_cast<double>(action_r_norm), static_cast<double>(action_i_norm));
+        const double m_norm = std::hypot(
+            static_cast<double>(mass_r_norm), static_cast<double>(mass_i_norm));
+        const double rel_res = res_norm /
+            (act_norm + std::hypot(lambda_r, lambda_i) * m_norm + 1.0e-300);
+        if (out_rel_res != nullptr) {
+            *out_rel_res = rel_res;
+        }
+        if (out_rq_real != nullptr) {
+            PetscScalar xSx_r = 0.0, xSx_i = 0.0, xBx_r = 0.0, xBx_i = 0.0;
+            if (VecDot(xr_vec, action_real, &xSx_r) == 0 &&
+                VecDot(xi_vec, action_imag, &xSx_i) == 0 &&
+                VecDot(xr_vec, mass_real, &xBx_r) == 0 &&
+                VecDot(xi_vec, mass_imag, &xBx_i) == 0) {
+                const double num = static_cast<double>(PetscRealPart(xSx_r)) +
+                    static_cast<double>(PetscRealPart(xSx_i));
+                const double den = static_cast<double>(PetscRealPart(xBx_r)) +
+                    static_cast<double>(PetscRealPart(xBx_i));
+                if (std::isfinite(num) && std::isfinite(den) &&
+                    std::abs(den) > kMinVectorNorm * vec_norm * m_norm) {
+                    const double rq = num / den;
+                    if (std::isfinite(rq)) {
+                        *out_rq_real = rq;
+                    }
+                }
+            }
+        }
+        return std::isfinite(rel_res);
+    };
+
+    double best_lambda = *eigenvalue_real_io;
+    double best_rel_res = std::numeric_limits<double>::infinity();
+    double initial_norm = 0.0;
+    double rq_candidate = best_lambda;
+    if (!evaluate_pair(
+            real_part, imag_part, best_lambda, eigenvalue_imag,
+            &initial_norm, &best_rel_res, &rq_candidate) ||
+        VecCopy(real_part, best_real) != 0 ||
+        VecCopy(imag_part, best_imag) != 0) {
+        cleanup();
+        return false;
+    }
+    if (out_relative_residual != nullptr) {
+        *out_relative_residual = best_rel_res;
+    }
+    if (best_rel_res <= target_relative_residual || max_refinement_iterations == 0) {
+        cleanup();
+        return true;
+    }
+
+    // Normalize working copy so inverse-iteration solves are O(1) scaled.
+    double current_lambda = best_lambda;
+    if (VecScale(real_part, static_cast<PetscScalar>(1.0 / initial_norm)) != 0 ||
+        VecScale(imag_part, static_cast<PetscScalar>(1.0 / initial_norm)) != 0) {
+        (void)VecCopy(best_real, real_part);
+        (void)VecCopy(best_imag, imag_part);
+        cleanup();
+        return false;
+    }
+
+    for (PetscInt iteration = 0; iteration < max_refinement_iterations; ++iteration) {
+        if (shifted_operator_context != nullptr) {
+            shifted_operator_context->shift = static_cast<PetscReal>(current_lambda);
+        }
+        // Refresh B*x for the current normalized vector.
+        if (MatMult(split_mass, real_part, mass_real) != 0 ||
+            MatMult(split_mass, imag_part, mass_imag) != 0) {
+            break;
+        }
+        // Bordered Newton / shifted inverse iteration step: (S - lambda B) y = B x.
+        if (VecSet(y_real, static_cast<PetscScalar>(0.0)) != 0 ||
+            KSPSolve(shifted_ksp, mass_real, y_real) != 0) {
+            break;
+        }
+        KSPConvergedReason reason_r = KSP_CONVERGED_ITERATING;
+        if (KSPGetConvergedReason(shifted_ksp, &reason_r) != 0 || reason_r < 0) {
+            break;
+        }
+        PetscReal xi_norm = 0.0;
+        if (VecNorm(imag_part, NORM_2, &xi_norm) != 0) {
+            break;
+        }
+        if (static_cast<double>(xi_norm) > 0.0) {
+            if (VecSet(y_imag, static_cast<PetscScalar>(0.0)) != 0 ||
+                KSPSolve(shifted_ksp, mass_imag, y_imag) != 0) {
+                break;
+            }
+            KSPConvergedReason reason_i = KSP_CONVERGED_ITERATING;
+            if (KSPGetConvergedReason(shifted_ksp, &reason_i) != 0 || reason_i < 0) {
+                break;
+            }
+        } else {
+            if (VecSet(y_imag, static_cast<PetscScalar>(0.0)) != 0) {
+                break;
+            }
+        }
+
+        PetscReal yr_norm = 0.0, yi_norm = 0.0;
+        if (VecNorm(y_real, NORM_2, &yr_norm) != 0 ||
+            VecNorm(y_imag, NORM_2, &yi_norm) != 0) {
+            break;
+        }
+        const double y_norm = std::hypot(
+            static_cast<double>(yr_norm), static_cast<double>(yi_norm));
+        if (!std::isfinite(y_norm) || !(y_norm > kMinVectorNorm)) {
+            break;
+        }
+        // Compute bordered Newton eigenvalue update lambda_new = lambda + (x^H x)/(x^H y)
+        // as fallback before normalizing y.
+        double bordered_lambda = current_lambda;
+        PetscScalar xy_r = 0.0, xy_i = 0.0;
+        if (VecDot(real_part, y_real, &xy_r) == 0 &&
+            VecDot(imag_part, y_imag, &xy_i) == 0) {
+            const double xy_real = static_cast<double>(PetscRealPart(xy_r)) +
+                static_cast<double>(PetscRealPart(xy_i));
+            if (std::isfinite(xy_real) && std::abs(xy_real) > kMinVectorNorm * y_norm) {
+                const double cand = current_lambda + 1.0 / xy_real;
+                if (std::isfinite(cand)) {
+                    bordered_lambda = cand;
+                }
+            }
+        }
+        if (VecScale(y_real, static_cast<PetscScalar>(1.0 / y_norm)) != 0 ||
+            VecScale(y_imag, static_cast<PetscScalar>(1.0 / y_norm)) != 0) {
             break;
         }
 
-        PetscReal action_real_norm = 0.0;
-        PetscReal action_imag_norm = 0.0;
-        PetscReal mass_real_norm = 0.0;
-        PetscReal mass_imag_norm = 0.0;
-        PetscReal residual_real_norm = 0.0;
-        PetscReal residual_imag_norm = 0.0;
-        if (VecNorm(action_real, NORM_2, &action_real_norm) != 0 ||
-            VecNorm(action_imag, NORM_2, &action_imag_norm) != 0 ||
-            VecNorm(mass_real, NORM_2, &mass_real_norm) != 0 ||
-            VecNorm(mass_imag, NORM_2, &mass_imag_norm) != 0 ||
-            VecNorm(residual_real, NORM_2, &residual_real_norm) != 0 ||
-            VecNorm(residual_imag, NORM_2, &residual_imag_norm) != 0) {
-            ok = false;
+        // Evaluate Rayleigh quotient and true residual for the normalized iterate.
+        double step_norm = 0.0;
+        double step_rel_res = std::numeric_limits<double>::infinity();
+        double step_rq = bordered_lambda;
+        if (!evaluate_pair(
+                y_real, y_imag, bordered_lambda, eigenvalue_imag,
+                &step_norm, &step_rel_res, &step_rq)) {
             break;
         }
-        const double residual_norm = std::hypot(
-            static_cast<double>(residual_real_norm),
-            static_cast<double>(residual_imag_norm));
-        const double action_norm = std::hypot(
-            static_cast<double>(action_real_norm),
-            static_cast<double>(action_imag_norm));
-        const double mass_norm = std::hypot(
-            static_cast<double>(mass_real_norm),
-            static_cast<double>(mass_imag_norm));
-        relative_residual = residual_norm /
-            (action_norm +
-             std::hypot(eigenvalue_real, eigenvalue_imag) * mass_norm +
-             1.0e-300);
-        if (out_relative_residual != nullptr) {
-            *out_relative_residual = relative_residual;
+        double candidate_lambda = bordered_lambda;
+        if (std::isfinite(step_rq) && step_rq != bordered_lambda) {
+            double rq_rel_res = std::numeric_limits<double>::infinity();
+            if (evaluate_pair(
+                    y_real, y_imag, step_rq, eigenvalue_imag,
+                    &step_norm, &rq_rel_res, nullptr) &&
+                rq_rel_res < step_rel_res) {
+                step_rel_res = rq_rel_res;
+                candidate_lambda = step_rq;
+            }
         }
-        if (!std::isfinite(relative_residual) ||
-            relative_residual <= target_relative_residual ||
-            iteration == max_refinement_iterations) {
+
+        // Guard against jumping to a different eigenvalue branch far from the Ritz pair.
+        const double max_lambda_shift =
+            std::max(1.0e-3, 1.0e-2 * std::abs(best_lambda));
+        if (!std::isfinite(step_rel_res) ||
+            std::abs(candidate_lambda - best_lambda) > max_lambda_shift) {
             break;
         }
 
-        if (VecCopy(residual_real, correction_real) != 0 ||
-            VecScale(correction_real, static_cast<PetscScalar>(-1.0)) != 0 ||
-            VecSet(delta_real, static_cast<PetscScalar>(0.0)) != 0 ||
-            KSPSolve(shifted_ksp, correction_real, delta_real) != 0) {
-            ok = false;
+        if (step_rel_res < best_rel_res) {
+            best_rel_res = step_rel_res;
+            best_lambda = candidate_lambda;
+            if (VecCopy(y_real, best_real) != 0 ||
+                VecCopy(y_imag, best_imag) != 0) {
+                break;
+            }
+        }
+        if (VecCopy(y_real, real_part) != 0 ||
+            VecCopy(y_imag, imag_part) != 0) {
             break;
         }
-        KSPConvergedReason reason = KSP_CONVERGED_ITERATING;
-        if (KSPGetConvergedReason(shifted_ksp, &reason) != 0 || reason < 0 ||
-            VecAXPY(real_part, static_cast<PetscScalar>(1.0), delta_real) != 0) {
-            ok = false;
-            break;
-        }
-        if (VecCopy(residual_imag, correction_imag) != 0 ||
-            VecScale(correction_imag, static_cast<PetscScalar>(-1.0)) != 0 ||
-            VecSet(delta_imag, static_cast<PetscScalar>(0.0)) != 0 ||
-            KSPSolve(shifted_ksp, correction_imag, delta_imag) != 0) {
-            ok = false;
-            break;
-        }
-        reason = KSP_CONVERGED_ITERATING;
-        if (KSPGetConvergedReason(shifted_ksp, &reason) != 0 || reason < 0 ||
-            VecAXPY(imag_part, static_cast<PetscScalar>(1.0), delta_imag) != 0) {
-            ok = false;
+        current_lambda = candidate_lambda;
+        if (best_rel_res <= target_relative_residual) {
             break;
         }
     }
 
-    VecDestroy(&delta_imag);
-    VecDestroy(&delta_real);
-    VecDestroy(&correction_imag);
-    VecDestroy(&correction_real);
-    VecDestroy(&residual_imag);
-    VecDestroy(&residual_real);
-    VecDestroy(&mass_imag);
-    VecDestroy(&mass_real);
-    VecDestroy(&action_imag);
-    VecDestroy(&action_real);
-    return ok && std::isfinite(relative_residual);
+    // Restore the best strictly non-zero iterate (guaranteed >= as good as input).
+    const bool restored =
+        VecCopy(best_real, real_part) == 0 &&
+        VecCopy(best_imag, imag_part) == 0;
+    *eigenvalue_real_io = best_lambda;
+    if (out_relative_residual != nullptr) {
+        *out_relative_residual = best_rel_res;
+    }
+    cleanup();
+    return restored && std::isfinite(best_rel_res);
 }
 
 bool reconstruct_production_mode(
@@ -4170,6 +4351,777 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         const double upper_coverage_margin_hz =
             refinement_last_shift_hz - problem.frequency_max_hz;
         const auto window_started_at = std::chrono::steady_clock::now();
+        std::vector<double> window_q_mass_weights(
+            static_cast<std::size_t>(problem.q_dof_count),
+            1.0);
+        if (problem.B_qq.row_count == problem.q_dof_count &&
+            problem.B_qq.row_offsets != nullptr &&
+            problem.B_qq.values != nullptr) {
+            for (std::uint64_t row = 0u; row < problem.q_dof_count; ++row) {
+                double row_l1 = 0.0;
+                for (std::uint32_t edge = problem.B_qq.row_offsets[row];
+                     edge < problem.B_qq.row_offsets[row + 1u];
+                     ++edge) {
+                    const double val = std::abs(problem.B_qq.values[edge]);
+                    if (std::isfinite(val)) {
+                        row_l1 += val;
+                    }
+                }
+                if (std::isfinite(row_l1) && row_l1 > 0.0) {
+                    window_q_mass_weights[static_cast<std::size_t>(row)] = row_l1;
+                }
+            }
+        }
+        const auto q_mass_inner = [&](
+            const std::vector<Complex> &left,
+            const std::vector<Complex> &right) -> Complex {
+            const std::size_t n = std::min({
+                left.size(),
+                right.size(),
+                window_q_mass_weights.size()});
+            Complex sum = 0.0;
+            for (std::size_t idx = 0u; idx < n; ++idx) {
+                sum += window_q_mass_weights[idx] *
+                    std::conj(left[idx]) * right[idx];
+            }
+            return sum;
+        };
+        const auto q_mass_norm = [&](const std::vector<Complex> &vec) -> double {
+            const std::size_t n = std::min(vec.size(), window_q_mass_weights.size());
+            double sum = 0.0;
+            for (std::size_t idx = 0u; idx < n; ++idx) {
+                sum += window_q_mass_weights[idx] * std::norm(vec[idx]);
+            }
+            return std::sqrt(std::max(0.0, sum));
+        };
+
+        // O-1: For symmetric reciprocal K0 problems, use MUMPS symmetric
+        // indefinite LDL^T Sylvester inertia to certify exact mode counts,
+        // skip empty intervals, reuse a single METIS symbolic analysis across
+        // the entire window, and certify window_complete = true.
+        bool try_inertia_window =
+            augmented_shift_solver_enabled() &&
+            augmented_shift_problem_is_symmetric_reciprocal(problem, fullmag::fem::kMu0);
+        if (try_inertia_window) {
+            window_operator_context.solve_control.arm(problem, callback_started_at);
+            ProductionCpuSolveControlScope inertia_control_scope{
+                &window_operator_context.solve_control};
+            if (!configure_production_cpu_operator_context(
+                    problem, &window_operator_context)) {
+                try_inertia_window = false;
+            } else if (problem.k0_demag_probe != nullptr &&
+                       !window_operator_context.k0_demag_probe_completed) {
+                const bool probe_passed = run_k0_demag_operator_probe(
+                    problem, &window_operator_context);
+                window_operator_context.k0_demag_probe_completed = true;
+                out_result->k0_demag_operator_probe =
+                    window_operator_context.k0_demag_operator_probe;
+                if (!probe_passed) {
+                    return fail_production_schur(
+                        problem,
+                        out_result,
+                        FrequencyDomainStatus::operator_error,
+                        "production shared-domain K0 demag operator probe failed before Sylvester inertia window",
+                        "k0_demag_operator_probe_failed");
+                }
+            }
+            if (try_inertia_window) {
+                window_operator_context.reusable_augmented_shift.reset(
+                    new (std::nothrow) AugmentedShiftSolver{});
+                std::int64_t n_neg_min = 0;
+                std::int64_t n_neg_max = 0;
+                const bool inertia_bounds_ok =
+                    window_operator_context.reusable_augmented_shift != nullptr &&
+                    query_augmented_shift_inertia_k0(
+                        problem,
+                        window_operator_context.schur.gauge_augmented,
+                        window_operator_context.operator_scale,
+                        window_operator_context.mass_scale,
+                        window_operator_context.angular_frequency_scale,
+                        problem.frequency_min_hz,
+                        window_operator_context.reusable_augmented_shift.get(),
+                        &n_neg_min,
+                        fullmag::fem::kMu0) &&
+                    query_augmented_shift_inertia_k0(
+                        problem,
+                        window_operator_context.schur.gauge_augmented,
+                        window_operator_context.operator_scale,
+                        window_operator_context.mass_scale,
+                        window_operator_context.angular_frequency_scale,
+                        problem.frequency_max_hz,
+                        window_operator_context.reusable_augmented_shift.get(),
+                        &n_neg_max,
+                        fullmag::fem::kMu0) &&
+                    n_neg_max >= n_neg_min;
+                if (!inertia_bounds_ok) {
+                    window_operator_context.reusable_augmented_shift.reset();
+                    window_operator_context.inertia_window_active = false;
+                    try_inertia_window = false;
+                } else {
+                    window_operator_context.inertia_window_active = true;
+                    const std::uint64_t exact_window_count =
+                        static_cast<std::uint64_t>(n_neg_max - n_neg_min);
+                    const std::uint64_t requested_count_u64 = static_cast<std::uint64_t>(
+                        std::max<std::uint32_t>(1u, problem.requested_mode_count));
+                    const std::uint64_t target_mode_count =
+                        std::min<std::uint64_t>(exact_window_count, requested_count_u64);
+                    const auto symbolic_count = [&]() -> std::uint64_t {
+                        return window_operator_context.reusable_augmented_shift != nullptr
+                            ? window_operator_context.reusable_augmented_shift->symbolic_analysis_count
+                            : 0u;
+                    };
+                    const auto numeric_count = [&]() -> std::uint64_t {
+                        return window_operator_context.reusable_augmented_shift != nullptr
+                            ? window_operator_context.reusable_augmented_shift->numeric_factorization_count
+                            : 0u;
+                    };
+
+                    if (exact_window_count == 0u) {
+                        finalize_subwindow_json();
+                        out_result->window_subwindow_count = 0u;
+                        out_result->window_completed_subwindow_count = 0u;
+                        out_result->window_failed_subwindow_count = 0u;
+                        out_result->window_empty_subwindow_count = 0u;
+                        out_result->window_complete = true;
+                        out_result->operator_context_setup_count =
+                            window_operator_context.operator_context_setup_count;
+                        out_result->poisson_factorization_setup_count =
+                            window_operator_context.poisson_factorization_setup_count;
+                        out_result->shift_solver_setup_count =
+                            window_operator_context.shift_solver_setup_count;
+                        std::snprintf(
+                            out_result->window_certificate_json,
+                            sizeof(out_result->window_certificate_json),
+                            "{\"schema_version\":\"poisson_airbox_frequency_window_certificate.v2\","
+                            "\"status\":\"certified\","
+                            "\"spectrum_scope\":\"complete_window\","
+                            "\"window_complete\":true,"
+                            "\"count_certificate\":{\"status\":\"certified\","
+                            "\"method\":\"mumps_sylvester_inertia_ldlt\",\"count\":0},"
+                            "\"search_stability\":{\"status\":\"certified\","
+                            "\"requested_cluster_limit_covered\":true},"
+                            "\"method\":\"mumps_sylvester_inertia_bisection_v1\","
+                            "\"requested_min_hz\":%.17g,\"requested_max_hz\":%.17g,"
+                            "\"requested_mode_count\":%u,"
+                            "\"mumps_symbolic_analysis_count\":%llu,"
+                            "\"mumps_numeric_factorization_count\":%llu,"
+                            "\"accepted_cluster_frequencies_hz\":[],\"cluster_ranks\":[],"
+                            "\"stop_reason\":\"frequency_window_no_accepted_mode\"}",
+                            problem.frequency_min_hz,
+                            problem.frequency_max_hz,
+                            problem.requested_mode_count,
+                            static_cast<unsigned long long>(symbolic_count()),
+                            static_cast<unsigned long long>(numeric_count()));
+                        return fail_production_schur(
+                            problem,
+                            out_result,
+                            FrequencyDomainStatus::solve_error,
+                            "production shared-domain K0 Schur Sylvester inertia certified zero modes in requested window",
+                            "frequency_window_no_accepted_mode");
+                    }
+
+                    struct InertiaInterval {
+                        double f_lo = 0.0;
+                        double f_hi = 0.0;
+                        std::int64_t n_lo = 0;
+                        std::int64_t n_hi = 0;
+                        std::uint32_t depth = 0u;
+                    };
+                    std::vector<InertiaInterval> interval_stack;
+                    interval_stack.push_back(InertiaInterval{
+                        problem.frequency_min_hz,
+                        problem.frequency_max_hz,
+                        n_neg_min,
+                        n_neg_max,
+                        0u});
+                    constexpr std::uint64_t kMaxModesPerLeaf = 8u;
+                    constexpr std::uint32_t kMaxBisectionDepth = 24u;
+                    std::uint32_t inertia_subwindow_count = 0u;
+
+                    auto append_inertia_mode = [&](const PoissonAirboxModalEigenResult::AcceptedMode &mode) {
+                        if (mode.frequency_hz < problem.frequency_min_hz ||
+                            mode.frequency_hz > problem.frequency_max_hz ||
+                            mode.full_vector.size() < static_cast<std::size_t>(problem.q_dof_count)) {
+                            return;
+                        }
+                        const double mode_norm = q_mass_norm(mode.full_vector);
+                        if (!(mode_norm > 0.0) || !std::isfinite(mode_norm)) {
+                            return;
+                        }
+                        for (WindowCandidate &existing : window_candidates) {
+                            const double rel_diff = std::abs(existing.mode.frequency_hz - mode.frequency_hz) /
+                                std::max({1.0, std::abs(existing.mode.frequency_hz), std::abs(mode.frequency_hz)});
+                            if (rel_diff > 1.0e-6) {
+                                continue;
+                            }
+                            const double ex_norm = q_mass_norm(existing.mode.full_vector);
+                            if (!(ex_norm > 0.0) || !std::isfinite(ex_norm)) {
+                                continue;
+                            }
+                            const double overlap = std::abs(q_mass_inner(
+                                existing.mode.full_vector, mode.full_vector)) /
+                                (ex_norm * mode_norm + 1.0e-300);
+                            if (overlap >= 1.0 - 1.0e-5) {
+                                if (mode.relative_residual < existing.mode.relative_residual) {
+                                    existing.mode = mode;
+                                }
+                                return;
+                            }
+                        }
+                        window_candidates.push_back(WindowCandidate{mode, 0u});
+                    };
+
+                    auto count_candidates_in_interval = [&](double f_lo, double f_hi) -> std::uint64_t {
+                        std::uint64_t count_in = 0u;
+                        for (const WindowCandidate &cand : window_candidates) {
+                            if (cand.mode.frequency_hz >= f_lo && cand.mode.frequency_hz <= f_hi) {
+                                ++count_in;
+                            }
+                        }
+                        return count_in;
+                    };
+
+                    while (!interval_stack.empty() && !window_interrupted) {
+                        const InertiaInterval interval = interval_stack.back();
+                        interval_stack.pop_back();
+                        if (interval.n_hi <= interval.n_lo) {
+                            continue;
+                        }
+                        // Left-to-right DFS ensures all modes strictly below
+                        // interval.f_lo are already certified. Count only
+                        // candidates in [f_min, interval.f_lo] so uncertified
+                        // spillover modes discovered above interval.f_lo never
+                        // trigger a premature early stop that skips modes in
+                        // [interval.f_lo, f_spillover).
+                        if (exact_window_count > target_mode_count &&
+                            count_candidates_in_interval(
+                                problem.frequency_min_hz, interval.f_lo) >= target_mode_count) {
+                            break;
+                        }
+                        if (poisson_airbox_modal_cancel_requested(problem)) {
+                            window_interrupted = true;
+                            copy_message(window_failure_reason, sizeof(window_failure_reason), "cancel_requested");
+                            break;
+                        }
+                        const std::uint64_t leaf_count =
+                            static_cast<std::uint64_t>(interval.n_hi - interval.n_lo);
+                        const double width_hz = interval.f_hi - interval.f_lo;
+                        const bool can_bisect =
+                            interval.depth < kMaxBisectionDepth &&
+                            width_hz > 1.0e-7 * std::max(1.0, std::abs(interval.f_hi));
+                        if (leaf_count > kMaxModesPerLeaf && can_bisect) {
+                            const double mid_hz = 0.5 * (interval.f_lo + interval.f_hi);
+                            std::int64_t n_mid = 0;
+                            if (query_augmented_shift_inertia_k0(
+                                    problem,
+                                    window_operator_context.schur.gauge_augmented,
+                                    window_operator_context.operator_scale,
+                                    window_operator_context.mass_scale,
+                                    window_operator_context.angular_frequency_scale,
+                                    mid_hz,
+                                    window_operator_context.reusable_augmented_shift.get(),
+                                    &n_mid,
+                                    fullmag::fem::kMu0) &&
+                                n_mid >= interval.n_lo && n_mid <= interval.n_hi) {
+                                // Push upper interval first so lower interval runs first.
+                                if (interval.n_hi > n_mid) {
+                                    interval_stack.push_back(InertiaInterval{
+                                        mid_hz, interval.f_hi, n_mid, interval.n_hi, interval.depth + 1u});
+                                }
+                                if (n_mid > interval.n_lo) {
+                                    interval_stack.push_back(InertiaInterval{
+                                        interval.f_lo, mid_hz, interval.n_lo, n_mid, interval.depth + 1u});
+                                }
+                                continue;
+                            }
+                        }
+                        // Check if modes already collected from adjacent shifts satisfy this interval.
+                        if (count_candidates_in_interval(interval.f_lo, interval.f_hi) >= leaf_count) {
+                            continue;
+                        }
+                        char leaf_failure_reason[256]{};
+                        const auto run_leaf_shift = [&](double shift_hz, std::uint32_t req_modes) -> FrequencyDomainStatus {
+                            const auto sub_started = std::chrono::steady_clock::now();
+                            const std::uint32_t sub_idx = inertia_subwindow_count++;
+                            PoissonAirboxEigenBlockProblem shifted_problem = problem;
+                            shifted_problem.target_kind = "nearest_frequency";
+                            shifted_problem.frequency_min_hz = 0.0;
+                            shifted_problem.frequency_max_hz = 0.0;
+                            shifted_problem.target_frequency_hz = shift_hz;
+                            shifted_problem.requested_mode_count = std::max<std::uint32_t>(1u, req_modes);
+                            shifted_problem.retain_window_discovery_pool = true;
+                            shifted_problem.progress_window_phase = "sylvester_inertia";
+                            shifted_problem.progress_current_subwindow = sub_idx + 1u;
+                            shifted_problem.progress_total_subwindows = 0u;
+                            auto shifted_result = std::make_unique<PoissonAirboxModalEigenResult>();
+                            const FrequencyDomainStatus status =
+                                solve_poisson_airbox_modal_eigen_cpu_schur(
+                                    shifted_problem, shifted_result.get());
+                            const double elapsed = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - sub_started).count();
+                            out_result->operator_context_setup_count =
+                                window_operator_context.operator_context_setup_count;
+                            out_result->poisson_factorization_setup_count =
+                                window_operator_context.poisson_factorization_setup_count;
+                            out_result->shift_solver_setup_count =
+                                window_operator_context.shift_solver_setup_count;
+                            converged_total += shifted_result->converged_eigenpair_count;
+                            finite_real_total += shifted_result->finite_real_eigenpair_count;
+                            positive_total += shifted_result->positive_frequency_eigenpair_count;
+                            residual_evaluated_total += shifted_result->action_residual_evaluated_count;
+                            action_residual_evaluation_failed_total +=
+                                shifted_result->action_residual_evaluation_failed_count;
+                            q_vector_extraction_failed_total +=
+                                shifted_result->q_vector_extraction_failed_count;
+                            full_vector_reconstruction_failed_total +=
+                                shifted_result->full_vector_reconstruction_failed_count;
+                            full_vector_nonfinite_total += shifted_result->full_vector_nonfinite_count;
+                            reconstructed_total += shifted_result->reconstructed_mode_count;
+                            full_residual_evaluation_failed_total +=
+                                shifted_result->full_residual_evaluation_failed_count;
+                            full_residual_rejected_total += shifted_result->full_residual_rejected_count;
+                            full_residual_accepted_total += shifted_result->full_residual_accepted_count;
+                            outer_iterations_total += shifted_result->outer_iterations;
+                            if (status == FrequencyDomainStatus::ok && !window_template_initialized) {
+                                *window_template_storage = *shifted_result;
+                                window_template_initialized = true;
+                            }
+                            std::size_t local_found = 0u;
+                            for (const auto &mode : shifted_result->accepted_modes) {
+                                append_inertia_mode(mode);
+                                if (mode.frequency_hz >= interval.f_lo &&
+                                    mode.frequency_hz <= interval.f_hi) {
+                                    ++local_found;
+                                }
+                            }
+                            if (status == FrequencyDomainStatus::ok) {
+                                ++out_result->window_completed_subwindow_count;
+                                if (local_found == 0u) {
+                                    ++window_empty_subwindow_count;
+                                }
+                            } else if (status == FrequencyDomainStatus::interrupted) {
+                                window_interrupted = true;
+                                if (window_failure_reason[0] == '\0') {
+                                    copy_message(window_failure_reason, sizeof(window_failure_reason), "cancel_requested");
+                                }
+                            } else {
+                                ++out_result->window_failed_subwindow_count;
+                                if (leaf_failure_reason[0] == '\0') {
+                                    copy_message(
+                                        leaf_failure_reason,
+                                        sizeof(leaf_failure_reason),
+                                        shifted_result->stop_reason[0] != '\0'
+                                            ? shifted_result->stop_reason
+                                            : "subwindow_failed");
+                                }
+                            }
+                            append_subwindow_json(
+                                "%s{\"pass\":\"sylvester_inertia\",\"subwindow_index\":%u,"
+                                "\"shift_frequency_hz\":%.17g,\"local_frequency_min_hz\":%.17g,"
+                                "\"local_frequency_max_hz\":%.17g,\"expected_mode_count\":%llu,"
+                                "\"status\":\"%s\",\"accepted_mode_count\":%zu,"
+                                "\"elapsed_seconds\":%.17g,\"stop_reason\":\"%s\"}",
+                                sub_idx == 0u ? "" : ",",
+                                sub_idx,
+                                shift_hz,
+                                interval.f_lo,
+                                interval.f_hi,
+                                static_cast<unsigned long long>(leaf_count),
+                                status == FrequencyDomainStatus::ok ? "ok" : "failed",
+                                local_found,
+                                elapsed,
+                                shifted_result->stop_reason[0] != '\0'
+                                    ? shifted_result->stop_reason
+                                    : (status == FrequencyDomainStatus::ok ? "converged" : "subwindow_failed"));
+                            return status;
+                        };
+
+                        const std::uint32_t max_safe_req = static_cast<std::uint32_t>(
+                            std::min<std::uint64_t>(
+                                std::max<std::uint64_t>(1u, maximum_nev / 4u),
+                                static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())));
+                        const std::uint32_t initial_req = std::min<std::uint32_t>(
+                            max_safe_req,
+                            static_cast<std::uint32_t>(std::max<std::uint64_t>(leaf_count + 2u, 2u)));
+                        auto pick_pole_safe_shift = [&](double candidate_hz) -> double {
+                            constexpr double kOffsets[] = {0.0, 0.013, -0.017, 0.031, -0.037, 0.071, -0.073};
+                            Vec probe_x = nullptr;
+                            Vec probe_y = nullptr;
+                            const bool have_probe =
+                                VecCreateSeq(PETSC_COMM_SELF, window_operator_context.split_count, &probe_x) == 0 &&
+                                VecCreateSeq(PETSC_COMM_SELF, window_operator_context.split_count, &probe_y) == 0 &&
+                                VecSet(probe_x, static_cast<PetscScalar>(1.0)) == 0;
+                            double best_hz = candidate_hz;
+                            double best_gain = std::numeric_limits<double>::infinity();
+                            for (double off : kOffsets) {
+                                const double probe_hz = candidate_hz + off * width_hz;
+                                if (off != 0.0 && (probe_hz <= interval.f_lo || probe_hz >= interval.f_hi)) {
+                                    continue;
+                                }
+                                const double scaled = (6.283185307179586476925286766559 * probe_hz) /
+                                    window_operator_context.angular_frequency_scale;
+                                if (update_augmented_shift_solver(
+                                        problem,
+                                        window_operator_context.schur.gauge_augmented,
+                                        window_operator_context.operator_scale,
+                                        scaled * window_operator_context.mass_scale,
+                                        window_operator_context.reusable_augmented_shift.get(),
+                                        fullmag::fem::kMu0) &&
+                                    window_operator_context.reusable_augmented_shift->inertia_zero_real == 0) {
+                                    if (!have_probe) {
+                                        best_hz = probe_hz;
+                                        break;
+                                    }
+                                    if (apply_augmented_shift_solver(
+                                            window_operator_context.reusable_augmented_shift.get(),
+                                            probe_x,
+                                            probe_y) == 0) {
+                                        PetscReal yn = 0.0;
+                                        PetscReal xn = 1.0;
+                                        if (VecNorm(probe_y, NORM_2, &yn) == 0 &&
+                                            VecNorm(probe_x, NORM_2, &xn) == 0 &&
+                                            std::isfinite(static_cast<double>(yn)) &&
+                                            xn > 0.0) {
+                                            const double gain = static_cast<double>(yn / xn);
+                                            if (gain < best_gain) {
+                                                best_gain = gain;
+                                                best_hz = probe_hz;
+                                            }
+                                            if (gain < 1.0e7) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (probe_y != nullptr) VecDestroy(&probe_y);
+                            if (probe_x != nullptr) VecDestroy(&probe_x);
+                            return best_hz;
+                        };
+                        const double mid_hz = 0.5 * (interval.f_lo + interval.f_hi);
+                        const double safe_mid_hz = pick_pole_safe_shift(mid_hz);
+                        (void)run_leaf_shift(safe_mid_hz, initial_req);
+                        if (window_operator_context.invalidated || window_interrupted) {
+                            break;
+                        }
+                        if (count_candidates_in_interval(interval.f_lo, interval.f_hi) < leaf_count) {
+                            if (leaf_count > 1u && can_bisect) {
+                                std::int64_t n_mid = 0;
+                                double split_hz = mid_hz;
+                                bool split_ok =
+                                    query_augmented_shift_inertia_k0(
+                                        problem,
+                                        window_operator_context.schur.gauge_augmented,
+                                        window_operator_context.operator_scale,
+                                        window_operator_context.mass_scale,
+                                        window_operator_context.angular_frequency_scale,
+                                        split_hz,
+                                        window_operator_context.reusable_augmented_shift.get(),
+                                        &n_mid,
+                                        fullmag::fem::kMu0) &&
+                                    n_mid >= interval.n_lo && n_mid <= interval.n_hi &&
+                                    n_mid > interval.n_lo && n_mid < interval.n_hi;
+                                if (!split_ok) {
+                                    split_hz = interval.f_lo + 0.43 * width_hz;
+                                    split_ok =
+                                        query_augmented_shift_inertia_k0(
+                                            problem,
+                                            window_operator_context.schur.gauge_augmented,
+                                            window_operator_context.operator_scale,
+                                            window_operator_context.mass_scale,
+                                            window_operator_context.angular_frequency_scale,
+                                            split_hz,
+                                            window_operator_context.reusable_augmented_shift.get(),
+                                            &n_mid,
+                                            fullmag::fem::kMu0) &&
+                                        n_mid >= interval.n_lo && n_mid <= interval.n_hi &&
+                                        n_mid > interval.n_lo && n_mid < interval.n_hi;
+                                }
+                                if (split_ok) {
+                                    interval_stack.push_back(InertiaInterval{
+                                        split_hz, interval.f_hi, n_mid, interval.n_hi, interval.depth + 1u});
+                                    interval_stack.push_back(InertiaInterval{
+                                        interval.f_lo, split_hz, interval.n_lo, n_mid, interval.depth + 1u});
+                                    continue;
+                                }
+                            }
+                            const std::uint32_t retry_req = std::min<std::uint32_t>(
+                                max_safe_req,
+                                static_cast<std::uint32_t>(std::max<std::uint64_t>(2u * leaf_count + 4u, 6u)));
+                            const double retry_fracs[2] = {0.37, 0.63};
+                            for (double frac : retry_fracs) {
+                                if (count_candidates_in_interval(interval.f_lo, interval.f_hi) >= leaf_count ||
+                                    window_operator_context.invalidated || window_interrupted) {
+                                    break;
+                                }
+                                (void)run_leaf_shift(
+                                    pick_pole_safe_shift(interval.f_lo + frac * width_hz), retry_req);
+                            }
+                            if (!window_interrupted &&
+                                count_candidates_in_interval(interval.f_lo, interval.f_hi) < leaf_count) {
+                                window_failed = true;
+                                if (window_failure_reason[0] == '\0') {
+                                    copy_message(
+                                        window_failure_reason,
+                                        sizeof(window_failure_reason),
+                                        leaf_failure_reason[0] != '\0'
+                                            ? leaf_failure_reason
+                                            : "sylvester_inertia_leaf_incomplete");
+                                }
+                            }
+                        }
+                    }
+
+                    finalize_subwindow_json();
+                    out_result->window_subwindow_count = inertia_subwindow_count;
+                    out_result->window_empty_subwindow_count = window_empty_subwindow_count;
+                    out_result->window_failed_subwindow = window_failed;
+                    out_result->window_cancelled = window_interrupted;
+
+                    std::sort(
+                        window_candidates.begin(),
+                        window_candidates.end(),
+                        [](const WindowCandidate &left, const WindowCandidate &right) {
+                            return left.mode.frequency_hz < right.mode.frequency_hz;
+                        });
+
+                    if (window_candidates.empty()) {
+                        const char *empty_stop = window_interrupted
+                            ? "cancel_requested"
+                            : (window_failure_reason[0] != '\0'
+                                   ? window_failure_reason
+                                   : "frequency_window_no_accepted_mode");
+                        std::snprintf(
+                            out_result->window_certificate_json,
+                            sizeof(out_result->window_certificate_json),
+                            "{\"schema_version\":\"poisson_airbox_frequency_window_certificate.v2\","
+                            "\"status\":\"%s\","
+                            "\"spectrum_scope\":\"selected\","
+                            "\"window_complete\":false,"
+                            "\"count_certificate\":{\"status\":\"certified\","
+                            "\"method\":\"mumps_sylvester_inertia_ldlt\",\"count\":%llu},"
+                            "\"method\":\"mumps_sylvester_inertia_bisection_v1\","
+                            "\"requested_min_hz\":%.17g,\"requested_max_hz\":%.17g,"
+                            "\"requested_mode_count\":%u,"
+                            "\"mumps_symbolic_analysis_count\":%llu,"
+                            "\"mumps_numeric_factorization_count\":%llu,"
+                            "\"stop_reason\":\"%s\"}",
+                            window_failed ? "failed" : "not_certified",
+                            static_cast<unsigned long long>(exact_window_count),
+                            problem.frequency_min_hz,
+                            problem.frequency_max_hz,
+                            problem.requested_mode_count,
+                            static_cast<unsigned long long>(symbolic_count()),
+                            static_cast<unsigned long long>(numeric_count()),
+                            empty_stop);
+                        return fail_production_schur(
+                            problem,
+                            out_result,
+                            window_interrupted
+                                ? FrequencyDomainStatus::interrupted
+                                : FrequencyDomainStatus::solve_error,
+                            window_interrupted
+                                ? "production shared-domain K0 Schur inertia window was cancelled"
+                                : "production shared-domain K0 Schur inertia window found no accepted mode",
+                            empty_stop);
+                    }
+
+                    const std::uint64_t discovered_total =
+                        static_cast<std::uint64_t>(window_candidates.size());
+                    if (window_candidates.size() > static_cast<std::size_t>(requested_count_u64)) {
+                        window_candidates.resize(static_cast<std::size_t>(requested_count_u64));
+                    }
+                    const bool all_exact_recovered =
+                        !window_failed && !window_interrupted &&
+                        discovered_total == exact_window_count;
+                    const bool truncated_by_request =
+                        !window_failed && !window_interrupted &&
+                        exact_window_count > requested_count_u64 &&
+                        window_candidates.size() == static_cast<std::size_t>(requested_count_u64);
+                    const bool certified_complete =
+                        all_exact_recovered && exact_window_count <= requested_count_u64;
+                    const bool inertia_solve_ok = certified_complete || truncated_by_request;
+
+                    auto aggregate_storage = std::make_unique<PoissonAirboxModalEigenResult>();
+                    if (window_template_initialized) {
+                        *aggregate_storage = *window_template_storage;
+                    }
+                    PoissonAirboxModalEigenResult &aggregate = *aggregate_storage;
+                    aggregate.accepted_modes.clear();
+                    aggregate.accepted_modes.reserve(window_candidates.size());
+                    for (WindowCandidate &cand : window_candidates) {
+                        aggregate.accepted_modes.push_back(std::move(cand.mode));
+                    }
+                    const auto &selected = aggregate.accepted_modes.front();
+                    aggregate.accepted_mode_count =
+                        static_cast<std::uint32_t>(aggregate.accepted_modes.size());
+                    aggregate.selected_eigenpair_index = selected.eigenpair_index;
+                    aggregate.eigenvalue_real = selected.eigenvalue_real;
+                    aggregate.eigenvalue_imag = selected.eigenvalue_imag;
+                    aggregate.omega_rad_s = selected.omega_rad_s;
+                    aggregate.frequency_hz = selected.frequency_hz;
+                    aggregate.slepc_reported_backward_error = selected.slepc_reported_backward_error;
+                    aggregate.full_residual_reconstruction_relative_error =
+                        selected.full_residual_reconstruction_relative_error;
+                    aggregate.eigen_residual_relative = selected.relative_residual;
+                    aggregate.magnetic_block_backward_error = selected.magnetic_block_backward_error;
+                    aggregate.poisson_block_backward_error = selected.poisson_block_backward_error;
+                    aggregate.gauge_constraint_backward_error = selected.gauge_constraint_backward_error;
+                    aggregate.magnetic_residual_l2 = selected.magnetic_residual_l2;
+                    aggregate.poisson_residual_l2 = selected.poisson_residual_l2;
+                    aggregate.gauge_residual_abs = selected.gauge_residual_abs;
+                    aggregate.gauge_mean_abs = selected.gauge_mean_abs;
+                    aggregate.converged_eigenpair_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(converged_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.finite_real_eigenpair_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(finite_real_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.positive_frequency_eigenpair_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(positive_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.action_residual_evaluated_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(residual_evaluated_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.action_residual_evaluation_failed_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(action_residual_evaluation_failed_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.q_vector_extraction_failed_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(q_vector_extraction_failed_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.full_vector_reconstruction_failed_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(full_vector_reconstruction_failed_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.full_vector_nonfinite_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(full_vector_nonfinite_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.reconstructed_mode_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(reconstructed_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.full_residual_evaluation_failed_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(full_residual_evaluation_failed_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.full_residual_rejected_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(full_residual_rejected_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.full_residual_accepted_count = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(full_residual_accepted_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.outer_iterations = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(outer_iterations_total, std::numeric_limits<std::uint32_t>::max()));
+                    aggregate.window_subwindow_count = inertia_subwindow_count;
+                    aggregate.window_completed_subwindow_count = out_result->window_completed_subwindow_count;
+                    aggregate.window_failed_subwindow_count = out_result->window_failed_subwindow_count;
+                    aggregate.window_empty_subwindow_count = window_empty_subwindow_count;
+                    aggregate.window_failed_subwindow = window_failed;
+                    aggregate.window_cancelled = window_interrupted;
+                    aggregate.window_complete = certified_complete;
+                    copy_message(
+                        aggregate.operator_context_scope,
+                        sizeof(aggregate.operator_context_scope),
+                        "frequency_window");
+                    aggregate.operator_context_setup_count =
+                        window_operator_context.operator_context_setup_count;
+                    aggregate.poisson_factorization_setup_count =
+                        window_operator_context.poisson_factorization_setup_count;
+                    aggregate.shift_solver_setup_count =
+                        window_operator_context.shift_solver_setup_count;
+                    aggregate.q_dof_count = static_cast<std::uint64_t>(
+                        std::max<PetscInt>(window_operator_context.schur.q_count, 0));
+                    aggregate.phi_dof_count = static_cast<std::uint64_t>(
+                        std::max<PetscInt>(window_operator_context.schur.phi_count, 0));
+                    aggregate.augmented_dof_count = aggregate.q_dof_count +
+                        aggregate.phi_dof_count +
+                        (window_operator_context.schur.gauge_augmented ? 1u : 0u);
+                    aggregate.split_dof_count_available = window_operator_context.split_count > 0;
+                    aggregate.split_dof_count = aggregate.split_dof_count_available
+                        ? static_cast<std::uint64_t>(window_operator_context.split_count)
+                        : 0u;
+                    aggregate.shifted_preconditioner_setup_timing_available = false;
+                    aggregate.shifted_preconditioner_setup_seconds = 0.0;
+                    aggregate.eps_solve_timing_available = false;
+                    aggregate.eps_solve_seconds = 0.0;
+                    copy_message(
+                        aggregate.shifted_preconditioner_kind,
+                        sizeof(aggregate.shifted_preconditioner_kind),
+                        "augmented_exact_shift_mumps_ldlt");
+                    const char *inertia_stop_reason = certified_complete
+                        ? "certified_complete"
+                        : (truncated_by_request
+                               ? "truncated_by_requested_count"
+                               : (window_interrupted
+                                      ? "cancel_requested"
+                                      : (window_failed
+                                             ? "frequency_window_subwindow_failed"
+                                             : "frequency_window_incomplete_mode_coverage")));
+                    copy_message(
+                        aggregate.stop_reason,
+                        sizeof(aggregate.stop_reason),
+                        inertia_stop_reason);
+                    std::snprintf(
+                        aggregate.window_certificate_json,
+                        sizeof(aggregate.window_certificate_json),
+                        "{\"schema_version\":\"poisson_airbox_frequency_window_certificate.v2\","
+                        "\"status\":\"%s\","
+                        "\"spectrum_scope\":\"%s\","
+                        "\"window_complete\":%s,"
+                        "\"count_certificate\":{\"status\":\"certified\","
+                        "\"method\":\"mumps_sylvester_inertia_ldlt\",\"count\":%llu},"
+                        "\"search_stability\":{\"status\":\"%s\","
+                        "\"requested_cluster_limit_covered\":%s},"
+                        "\"method\":\"mumps_sylvester_inertia_bisection_v1\","
+                        "\"requested_min_hz\":%.17g,\"requested_max_hz\":%.17g,"
+                        "\"requested_mode_count\":%u,"
+                        "\"discovered_mode_count\":%llu,\"accepted_mode_count\":%u,"
+                        "\"mumps_symbolic_analysis_count\":%llu,"
+                        "\"mumps_numeric_factorization_count\":%llu,"
+                        "\"stop_reason\":\"%s\"}",
+                        certified_complete
+                            ? "certified"
+                            : (truncated_by_request
+                                   ? "truncated_by_requested_count"
+                                   : (window_failed ? "failed" : "not_certified")),
+                        certified_complete ? "complete_window" : "selected",
+                        certified_complete ? "true" : "false",
+                        static_cast<unsigned long long>(exact_window_count),
+                        inertia_solve_ok ? "certified" : "not_established",
+                        inertia_solve_ok ? "true" : "false",
+                        problem.frequency_min_hz,
+                        problem.frequency_max_hz,
+                        problem.requested_mode_count,
+                        static_cast<unsigned long long>(discovered_total),
+                        aggregate.accepted_mode_count,
+                        static_cast<unsigned long long>(symbolic_count()),
+                        static_cast<unsigned long long>(numeric_count()),
+                        inertia_stop_reason);
+                    aggregate.status = inertia_solve_ok
+                        ? FrequencyDomainStatus::ok
+                        : (window_interrupted
+                               ? FrequencyDomainStatus::interrupted
+                               : FrequencyDomainStatus::solve_error);
+                    copy_message(
+                        aggregate.error_message,
+                        sizeof(aggregate.error_message),
+                        aggregate.status == FrequencyDomainStatus::ok
+                            ? ""
+                            : (window_interrupted
+                                   ? "production shared-domain K0 Schur inertia window was cancelled"
+                                   : "production shared-domain K0 Schur inertia window did not recover all certified modes"));
+                    copy_message(
+                        aggregate.executed_subwindows_json,
+                        sizeof(aggregate.executed_subwindows_json),
+                        executed_subwindows_json.data());
+                    *out_result = std::move(aggregate);
+                    out_result->k0_demag_operator_probe =
+                        window_operator_context.k0_demag_operator_probe;
+                    write_production_schur_diagnostics(
+                        problem,
+                        *out_result,
+                        out_result->status == FrequencyDomainStatus::ok
+                            ? "ok"
+                            : (out_result->status == FrequencyDomainStatus::interrupted
+                                   ? "interrupted"
+                                   : "solve_error"),
+                        out_result->stop_reason,
+                        out_result);
+                    return out_result->status;
+                }
+            }
+        }
+        const bool problem_b_is_damped =
+            poisson_airbox_b_qq_is_damped(problem.B_qq);
+        const std::uint32_t refinement_pass_request_cap =
+            problem_b_is_damped
+                ? std::max<std::uint32_t>(refined_requested_mode_count, 16u)
+                : refined_requested_mode_count;
         for (std::uint32_t pass_index = 0;
              pass_index < pass_count && !window_interrupted;
              ++pass_index) {
@@ -4179,7 +5131,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                 pass_index == 0u
                     ? base_window_requested_mode_count
                     : std::min<std::uint32_t>(
-                          refined_requested_mode_count,
+                          refinement_pass_request_cap,
                           std::max<std::uint32_t>(
                               refinement_window_requested_mode_count,
                               pass_effective_requested_mode_count[0] + 1u));
@@ -4211,7 +5163,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                 const std::uint32_t maximum_subwindow_requested_mode_count =
                     pass_index == 0u
                         ? problem.requested_mode_count
-                        : refined_requested_mode_count;
+                        : refinement_pass_request_cap;
                 std::uint32_t subwindow_requested_mode_count =
                     pass_initial_requested_mode_count;
                 const double local_half_width_hz = pass_index == 0u
@@ -4297,6 +5249,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                         *shifted_result_storage;
                     std::size_t local_accepted_mode_count = 0u;
                     double selected_coverage_radius_hz = 0.0;
+                    double selected_complex_coverage_radius_hz = 0.0;
+                    double max_observed_decay_hz = 0.0;
                     double selected_frequency_min_hz =
                         std::numeric_limits<double>::infinity();
                     double selected_frequency_max_hz =
@@ -4315,11 +5269,23 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                                 local_frequency_max_hz + local_tolerance_hz) {
                             ++local_accepted_mode_count;
                         }
+                        const double real_dist_hz = std::abs(
+                            mode.frequency_hz -
+                            shifted_problem.target_frequency_hz);
+                        const double decay_hz = std::abs(
+                            frequency_hz_from_omega_rad_s(mode.eigenvalue_real));
+                        if (std::isfinite(decay_hz)) {
+                            max_observed_decay_hz = std::max(
+                                max_observed_decay_hz, decay_hz);
+                        }
                         selected_coverage_radius_hz = std::max(
                             selected_coverage_radius_hz,
-                            std::abs(
-                                mode.frequency_hz -
-                                shifted_problem.target_frequency_hz));
+                            real_dist_hz);
+                        selected_complex_coverage_radius_hz = std::max(
+                            selected_complex_coverage_radius_hz,
+                            std::isfinite(decay_hz)
+                                ? std::hypot(real_dist_hz, decay_hz)
+                                : real_dist_hz);
                         selected_frequency_min_hz = std::min(
                             selected_frequency_min_hz,
                             mode.frequency_hz);
@@ -4336,10 +5302,15 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                             selected_frequency_min_hz, guard_frequency_hz);
                         selected_frequency_max_hz = std::max(
                             selected_frequency_max_hz, guard_frequency_hz);
+                        const double guard_dist_hz = std::abs(
+                            guard_frequency_hz -
+                            shifted_problem.target_frequency_hz);
                         selected_coverage_radius_hz = std::max(
                             selected_coverage_radius_hz,
-                            std::abs(guard_frequency_hz -
-                                     shifted_problem.target_frequency_hz));
+                            guard_dist_hz);
+                        selected_complex_coverage_radius_hz = std::max(
+                            selected_complex_coverage_radius_hz,
+                            guard_dist_hz);
                     }
                     const double local_coverage_tolerance_hz = std::max(
                         1.0,
@@ -4413,11 +5384,29 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                         attempted_result.full_residual_rejected_count;
                     const bool rejection_stage_clean =
                         rejection_stage_count == 0u;
+                    // For exact non-Hermitian Gilbert damping, Sylvester
+                    // inertia is unavailable because B_qq is non-skew-symmetric,
+                    // and subwindows below the fundamental mode have no nearby
+                    // lower-edge eigenvalue.  Shift-and-invert EPS_TARGET_MAGNITUDE
+                    // converges eigenvalues ordered by |w - sigma|, so a clean
+                    // complex spectral disk covering [local_min, local_max]
+                    // (including observed damping width) certifies local coverage.
+                    const double required_damped_coverage_radius_hz =
+                        std::hypot(
+                            required_local_coverage_radius_hz,
+                            max_observed_decay_hz);
+                    const bool damped_radial_coverage_certified =
+                        problem_b_is_damped &&
+                        selected_frequency_range_available &&
+                        selected_complex_coverage_radius_hz +
+                                local_coverage_tolerance_hz >=
+                            required_damped_coverage_radius_hz;
                     const bool local_coverage_certified =
                         shifted_status == FrequencyDomainStatus::ok &&
                         rejection_stage_clean &&
                         (!result_truncated_at_requested_count ||
-                         (lower_edge_covered && upper_edge_covered));
+                         (lower_edge_covered && upper_edge_covered) ||
+                         damped_radial_coverage_certified);
                     final_local_accepted_mode_count =
                         local_accepted_mode_count;
                     final_selected_coverage_radius_hz =
@@ -4934,7 +5923,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                     const bool duplicate = std::any_of(
                         window_candidates.begin(),
                         window_candidates.end(),
-                        [&mode, pass_index](const WindowCandidate &existing) {
+                        [&mode, pass_index, &q_mass_inner, &q_mass_norm, &problem](
+                            const WindowCandidate &existing) {
                             if (existing.pass_index != pass_index) {
                                 return false;
                             }
@@ -4947,27 +5937,18 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                                      std::abs(existing.mode.frequency_hz),
                                      std::abs(mode.frequency_hz)});
                             if (relative_frequency_difference > 1.0e-8 ||
-                                existing.mode.full_vector.size() !=
-                                    mode.full_vector.size()) {
+                                existing.mode.full_vector.size() <
+                                    static_cast<std::size_t>(problem.q_dof_count) ||
+                                mode.full_vector.size() <
+                                    static_cast<std::size_t>(problem.q_dof_count)) {
                                 return false;
                             }
-                            Complex overlap = 0.0;
-                            double existing_norm = 0.0;
-                            double candidate_norm = 0.0;
-                            for (std::size_t component = 0;
-                                 component < mode.full_vector.size();
-                                 ++component) {
-                                overlap +=
-                                    std::conj(existing.mode.full_vector[component]) *
-                                    mode.full_vector[component];
-                                existing_norm +=
-                                    std::norm(existing.mode.full_vector[component]);
-                                candidate_norm +=
-                                    std::norm(mode.full_vector[component]);
-                            }
+                            const double existing_norm = q_mass_norm(existing.mode.full_vector);
+                            const double candidate_norm = q_mass_norm(mode.full_vector);
+                            const Complex overlap = q_mass_inner(
+                                existing.mode.full_vector, mode.full_vector);
                             const double normalized_overlap = std::abs(overlap) /
-                                (std::sqrt(existing_norm * candidate_norm) +
-                                 1.0e-300);
+                                (existing_norm * candidate_norm + 1.0e-300);
                             return normalized_overlap >= 1.0 - 1.0e-6;
                         });
                     if (!duplicate) {
@@ -5160,18 +6141,21 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                     candidate.mode.full_vector.begin(),
                     candidate.mode.full_vector.begin() +
                         static_cast<std::ptrdiff_t>(problem.q_dof_count));
+                // Normalize in the W-mass norm BEFORE orthogonalization so the
+                // linear-independence gate is scale-invariant (R-8).
+                const double initial_norm = q_mass_norm(vector);
+                if (!(initial_norm > 0.0) || !std::isfinite(initial_norm)) {
+                    continue;
+                }
+                for (Complex &value : vector) {
+                    value /= initial_norm;
+                }
                 for (int orthogonalization_pass = 0;
                      orthogonalization_pass < 2;
                      ++orthogonalization_pass) {
                     for (const std::vector<Complex> &basis_vector :
                          cluster.orthonormal_basis) {
-                        Complex projection = 0.0;
-                        for (std::size_t component = 0;
-                             component < vector.size();
-                             ++component) {
-                            projection += std::conj(basis_vector[component]) *
-                                vector[component];
-                        }
+                        const Complex projection = q_mass_inner(basis_vector, vector);
                         for (std::size_t component = 0;
                              component < vector.size();
                              ++component) {
@@ -5180,11 +6164,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                         }
                     }
                 }
-                double norm_squared = 0.0;
-                for (const Complex value : vector) {
-                    norm_squared += std::norm(value);
-                }
-                const double norm = std::sqrt(norm_squared);
+                const double norm = q_mass_norm(vector);
                 if (!(norm > 1.0e-8) || !std::isfinite(norm)) {
                     continue;
                 }
@@ -5245,7 +6225,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         const bool coverage_margins_positive =
             std::isfinite(lower_coverage_margin_hz) &&
             std::isfinite(upper_coverage_margin_hz) &&
-            lower_coverage_margin_hz > 0.0 &&
+            (problem.frequency_min_hz == 0.0
+                 ? lower_coverage_margin_hz >= 0.0
+                 : lower_coverage_margin_hz > 0.0) &&
             upper_coverage_margin_hz > 0.0;
         bool refinement_disagreement = false;
         const char *perturbation_result = "stable";
@@ -5292,13 +6274,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                          base_cluster.orthonormal_basis) {
                         for (const std::vector<Complex> &refinement_vector :
                              refinement_cluster.orthonormal_basis) {
-                            Complex overlap = 0.0;
-                            for (std::size_t component = 0;
-                                 component < base_vector.size();
-                                 ++component) {
-                                overlap += std::conj(base_vector[component]) *
-                                    refinement_vector[component];
-                            }
+                            const Complex overlap =
+                                q_mass_inner(base_vector, refinement_vector);
                             squared_overlap_sum += std::norm(overlap);
                         }
                     }
@@ -6041,8 +7018,13 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         ? static_cast<PetscInt>(problem.max_outer_iterations)
         : PETSC_DEFAULT;
     Mat shifted_preconditioner = nullptr;
+    const bool use_reusable_augmented_shift =
+        borrowed_window_operator &&
+        operator_context->inertia_window_active &&
+        augmented_shift_solver_enabled();
     const bool bounded_window_preconditioner =
         borrowed_window_operator &&
+        !use_reusable_augmented_shift &&
         split_count <= kProductionWindowExactPreconditionerMaxDimension;
     const bool exact_preconditioner_eligible =
         borrowed_window_operator
@@ -6095,6 +7077,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                     : (exact_shifted_preconditioner
                            ? "cache_reused"
                            : "cache_failed"));
+        } else if (use_reusable_augmented_shift) {
+            copy_message(
+                out_result->exact_preconditioner_status,
+                sizeof(out_result->exact_preconditioner_status),
+                "superseded_by_reusable_augmented_shift");
         }
     } else if (exact_preconditioner_eligible) {
         out_result->exact_preconditioner_column_count_available = true;
@@ -6135,8 +7122,114 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
             "production shared-domain K0 cached window preconditioner setup failed",
             "cached_window_preconditioner_setup_failed");
     }
-    if (!exact_shifted_preconditioner) {
-        exact_shifted_preconditioner = false;
+    if (!exact_shifted_preconditioner &&
+        !borrowed_window_operator && exact_preconditioner_eligible) {
+        copy_message(
+            out_result->exact_preconditioner_status,
+            sizeof(out_result->exact_preconditioner_status),
+            "single_shift_materialization_failed_fallback");
+    }
+    // Exact shift-invert through the sparse augmented (q, phi) system (note
+    // 0830, eq-poisson-airbox-augmented-shift).  Try augmented MUMPS LDL^T/LU
+    // BEFORE allocating the magnetic-only preconditioner so we never allocate
+    // or factor an unused magnetic shift matrix when MUMPS succeeds (O-1/O-6).
+    std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter> owned_augmented_shift;
+    AugmentedShiftSolver *augmented_shift_ptr = nullptr;
+    if (!exact_shifted_preconditioner && augmented_shift_solver_enabled()) {
+        const auto augmented_setup_started_at = std::chrono::steady_clock::now();
+        if (use_reusable_augmented_shift) {
+            if (!operator_context->reusable_augmented_shift) {
+                operator_context->reusable_augmented_shift.reset(
+                    new (std::nothrow) AugmentedShiftSolver{});
+            }
+            if (operator_context->reusable_augmented_shift != nullptr &&
+                update_augmented_shift_solver(
+                    problem,
+                    context.gauge_augmented,
+                    operator_scale,
+                    target_eigenvalue * mass_scale,
+                    operator_context->reusable_augmented_shift.get(),
+                    fullmag::fem::kMu0)) {
+                if (operator_context->reusable_augmented_shift->symmetric_ldlt &&
+                    operator_context->reusable_augmented_shift->inertia_zero_real > 0) {
+                    // Shift landed directly on a null pivot (eigenvalue pole);
+                    // nudge the preconditioner shift slightly so MUMPS LDL^T
+                    // stays nonsingular while still preconditioning (S - tau B).
+                    constexpr double kPcJitters[] = {1.0e-5, -1.0e-5, 1.0e-4, -1.0e-4};
+                    for (double jitter : kPcJitters) {
+                        const double pc_coeff = target_eigenvalue > 0.0
+                            ? (target_eigenvalue * (1.0 + jitter)) * mass_scale
+                            : std::abs(jitter) * mass_scale;
+                        if (update_augmented_shift_solver(
+                                problem,
+                                context.gauge_augmented,
+                                operator_scale,
+                                pc_coeff,
+                                operator_context->reusable_augmented_shift.get(),
+                                fullmag::fem::kMu0) &&
+                            operator_context->reusable_augmented_shift->inertia_zero_real == 0) {
+                            break;
+                        }
+                    }
+                }
+                if (!operator_context->reusable_augmented_shift->symmetric_ldlt ||
+                    operator_context->reusable_augmented_shift->inertia_zero_real == 0) {
+                    augmented_shift_ptr = operator_context->reusable_augmented_shift.get();
+                }
+            }
+        } else {
+            owned_augmented_shift.reset(new (std::nothrow) AugmentedShiftSolver{});
+            if (owned_augmented_shift != nullptr &&
+                create_augmented_shift_solver(
+                    problem,
+                    context.gauge_augmented,
+                    operator_scale,
+                    target_eigenvalue * mass_scale,
+                    owned_augmented_shift.get(),
+                    fullmag::fem::kMu0)) {
+                if (owned_augmented_shift->symmetric_ldlt &&
+                    owned_augmented_shift->inertia_zero_real > 0) {
+                    constexpr double kPcJitters[] = {1.0e-5, -1.0e-5, 1.0e-4, -1.0e-4};
+                    for (double jitter : kPcJitters) {
+                        const double pc_coeff = target_eigenvalue > 0.0
+                            ? (target_eigenvalue * (1.0 + jitter)) * mass_scale
+                            : std::abs(jitter) * mass_scale;
+                        if (update_augmented_shift_solver(
+                                problem,
+                                context.gauge_augmented,
+                                operator_scale,
+                                pc_coeff,
+                                owned_augmented_shift.get(),
+                                fullmag::fem::kMu0) &&
+                            owned_augmented_shift->inertia_zero_real == 0) {
+                            break;
+                        }
+                    }
+                }
+                if (!owned_augmented_shift->symmetric_ldlt ||
+                    owned_augmented_shift->inertia_zero_real == 0) {
+                    augmented_shift_ptr = owned_augmented_shift.get();
+                } else {
+                    owned_augmented_shift.reset();
+                }
+            } else {
+                owned_augmented_shift.reset();
+            }
+        }
+        if (augmented_shift_ptr == nullptr) {
+            std::fprintf(
+                stderr,
+                "production K0 Schur: augmented exact shift factorization unavailable; "
+                "using the magnetic-only preconditioner\n");
+        }
+        out_result->shifted_preconditioner_setup_timing_available = true;
+        out_result->shifted_preconditioner_setup_seconds +=
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - augmented_setup_started_at)
+                .count();
+    }
+    const bool augmented_shifted_preconditioner = augmented_shift_ptr != nullptr;
+    if (!exact_shifted_preconditioner && !augmented_shifted_preconditioner) {
         const auto fallback_setup_started_at = std::chrono::steady_clock::now();
         const bool fallback_setup_succeeded = create_production_shift_preconditioner(
                 problem.A_qq,
@@ -6162,43 +7255,6 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                 "shifted_preconditioner_setup_failed");
         }
     }
-    if (!exact_shifted_preconditioner &&
-        !borrowed_window_operator && exact_preconditioner_eligible) {
-        copy_message(
-            out_result->exact_preconditioner_status,
-            sizeof(out_result->exact_preconditioner_status),
-            "single_shift_materialization_failed_fallback");
-    }
-    // Exact shift-invert through the sparse augmented (q, phi) system (note
-    // 0830, eq-poisson-airbox-augmented-shift).  The magnetic-only matrix
-    // above stays the ST preconditioning matrix and the fallback when MUMPS
-    // is unavailable, disabled, or the factorization fails.  The solver must
-    // outlive the EPS: it is released (leaked) together with an EPS that is
-    // quarantined after a failed EPSSolve.
-    std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter> augmented_shift;
-    if (!exact_shifted_preconditioner && augmented_shift_solver_enabled()) {
-        const auto augmented_setup_started_at = std::chrono::steady_clock::now();
-        augmented_shift.reset(new (std::nothrow) AugmentedShiftSolver{});
-        if (augmented_shift != nullptr &&
-            !create_augmented_shift_solver(
-                problem,
-                context.gauge_augmented,
-                operator_scale,
-                target_eigenvalue * mass_scale,
-                augmented_shift.get())) {
-            augmented_shift.reset();
-            std::fprintf(
-                stderr,
-                "production K0 Schur: augmented exact shift factorization unavailable; "
-                "using the magnetic-only preconditioner\n");
-        }
-        out_result->shifted_preconditioner_setup_timing_available = true;
-        out_result->shifted_preconditioner_setup_seconds +=
-            std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - augmented_setup_started_at)
-                .count();
-    }
-    const bool augmented_shifted_preconditioner = augmented_shift != nullptr;
     std::snprintf(
         out_result->shifted_preconditioner_kind,
         sizeof(out_result->shifted_preconditioner_kind),
@@ -6206,9 +7262,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         exact_shifted_preconditioner
             ? "exact_shifted_schur_action"
             : (augmented_shifted_preconditioner
-                   ? "augmented_exact_shift_mumps"
+                   ? (augmented_shift_ptr->symmetric_ldlt
+                          ? "augmented_exact_shift_mumps_ldlt"
+                          : "augmented_exact_shift_mumps")
                    : "magnetic_shift_preconditioner"));
-    if (shifted_preconditioner == nullptr) {
+    if (!augmented_shifted_preconditioner && shifted_preconditioner == nullptr) {
         destroy_slepc_objects(&eps, &xr, &xi, nullptr, nullptr);
         return fail_production_schur(
             problem,
@@ -6220,7 +7278,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
 
     if (poisson_airbox_modal_cancel_requested(problem)) {
         destroy_slepc_objects(&eps, &xr, &xi, nullptr, nullptr);
-        MatDestroy(&shifted_preconditioner);
+        if (shifted_preconditioner != nullptr) {
+            MatDestroy(&shifted_preconditioner);
+        }
         return fail_production_schur(
             problem,
             out_result,
@@ -6267,44 +7327,29 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         STSetType(st, STSINVERT) == 0 &&
         STSetMatMode(st, ST_MATMODE_SHELL) == 0 &&
         STSetShift(st, static_cast<PetscScalar>(target_eigenvalue)) == 0 &&
-        set_st_preconditioner_mat_compat(st, shifted_preconditioner) == 0 &&
+        (augmented_shifted_preconditioner
+             ? STSetMatMode(st, ST_MATMODE_SHELL) == 0
+             : set_st_preconditioner_mat_compat(st, shifted_preconditioner) == 0) &&
         STGetKSP(st, &st_ksp) == 0;
-    if (augmented_shifted_preconditioner) {
-        // Standard right-preconditioned GMRES forms x = x0 + K^{-1}(V y) with
-        // one extra K^{-1} application whose rounding error never enters its
-        // residual estimate; with the augmented factorization EPS then sees an
-        // inexact shift-invert operator and stagnates (measured: 2412 restarts
-        // without convergence at split 4824).  FGMRES forms x = x0 + Z y from
-        // the already-preconditioned basis, so its residual is the true one.
-        resolved_tuning.shifted_ksp_type = "fgmres";
-    }
+    resolved_tuning.shifted_ksp_type = select_shifted_ksp_type_for_augmented_shift(
+        resolved_tuning.shifted_ksp_type,
+        std::getenv("FULLMAG_MODAL_SHIFTED_KSP_TYPE") != nullptr,
+        augmented_shifted_preconditioner);
     if (configured) {
-        // Defaults preserve the existing GMRES path. An explicit common
-        // runtime override also applies to Gamma within a Floquet sweep.
+        // Right-preconditioned GMRES/FGMRES with unpreconditioned residual norm
+        // certifies ||b - (A - tau B) x|| directly (R-6).
         configured = KSPSetType(st_ksp, resolved_tuning.shifted_ksp_type) == 0 &&
-            KSPGMRESSetRestart(st_ksp, shifted_restart) == 0;
-        if (configured && std::strcmp(resolved_tuning.shifted_ksp_type, "fgmres") == 0) {
-            configured = KSPSetPCSide(st_ksp, PC_RIGHT) == 0 &&
-                KSPSetNormType(st_ksp, KSP_NORM_UNPRECONDITIONED) == 0;
-        }
+            KSPGMRESSetRestart(st_ksp, shifted_restart) == 0 &&
+            KSPSetPCSide(st_ksp, PC_RIGHT) == 0 &&
+            KSPSetNormType(st_ksp, KSP_NORM_UNPRECONDITIONED) == 0;
     }
     configured = configured && KSPGetPC(st_ksp, &st_pc) == 0;
     if (configured && augmented_shifted_preconditioner) {
-        // FGMRES (selected above) with right preconditioning and the
-        // unpreconditioned norm certifies ||b - (A - tau B) x|| itself.
-        configured = configure_augmented_shift_pc(st_pc, augmented_shift.get()) == 0 &&
-            KSPSetPCSide(st_ksp, PC_RIGHT) == 0 &&
-            KSPSetNormType(st_ksp, KSP_NORM_UNPRECONDITIONED) == 0;
+        configured = configure_augmented_shift_pc(st_pc, augmented_shift_ptr) == 0;
     } else if (configured) {
         configured =
             PCSetType(st_pc, PCLU) == 0 &&
-            // MATSOLVERUMFPACK/MATSOLVERKLU are public string constants even
-            // when PETSc was built without those packages.  Do not use their
-            // preprocessor presence as an availability probe; PETSc's default
-            // sequential factorization is always valid for this bounded path.
             PCFactorReorderForNonzeroDiagonal(st_pc, 1.0e-12) == 0 &&
-            // The transformed pencil is dimensionless, so the factorization uses
-            // PETSc's default zero-pivot policy without the former SI workaround.
             PCFactorSetShiftType(st_pc, MAT_SHIFT_NONE) == 0;
     }
     configured = configured &&
@@ -6408,8 +7453,44 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         operator_context->solve_control.cancellation_observed ||
         poisson_airbox_modal_cancel_requested(problem);
     if (eps_solve_status != PETSC_SUCCESS) {
-        // The quarantined EPS keeps a reference to the shell preconditioner.
-        static_cast<void>(augmented_shift.release());
+        KSPConvergedReason st_ksp_reason = KSP_CONVERGED_ITERATING;
+        (void)KSPGetConvergedReason(st_ksp, &st_ksp_reason);
+        // R-6: User-requested cancellation (KSP_DIVERGED_USER /
+        // PETSC_ERR_NOT_CONVERGED) is a normal controlled abort and must NOT
+        // quarantine the PETSc/SLEPc process or leak the augmented shift solver.
+        const bool clean_cancel_abort =
+            solve_interrupted &&
+            (st_ksp_reason == KSP_DIVERGED_USER ||
+             eps_solve_status == PETSC_ERR_NOT_CONVERGED);
+        if (clean_cancel_abort) {
+            destroy_slepc_objects(&eps, &xr, &xi, nullptr, nullptr);
+            if (shifted_preconditioner != nullptr) {
+                MatDestroy(&shifted_preconditioner);
+            }
+            out_result->operator_apply_count =
+                context.operator_apply_count - operator_apply_count_before;
+            out_result->poisson_solve_count =
+                context.poisson_solve_count - poisson_solve_count_before;
+            out_result->poisson_iteration_count = context.poisson_iteration_count;
+            copy_exact_cache_observability(*operator_context, out_result);
+            copy_message(
+                out_result->eps_stop_reason,
+                sizeof(out_result->eps_stop_reason),
+                "cancel_requested");
+            return fail_production_schur(
+                problem,
+                out_result,
+                FrequencyDomainStatus::interrupted,
+                "production shared-domain K0 Schur solve was cancelled during EPSSolve",
+                "cancel_requested");
+        }
+        // Genuine internal PETSc/SLEPc failure: quarantine the graph so
+        // teardown cannot touch corrupted borrowed DS views.
+        if (owned_augmented_shift) {
+            static_cast<void>(owned_augmented_shift.release());
+        } else if (use_reusable_augmented_shift) {
+            static_cast<void>(operator_context->reusable_augmented_shift.release());
+        }
         operator_context->eps_lifetime_unsafe = true;
         operator_context->invalidated = true;
         operator_context->solve_control.disarm();
@@ -6527,6 +7608,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
             st_ksp,
             schur_shell,
             split_mass,
+            augmented_shift_ptr,
             target_eigenvalue,
             split_count,
             eigensolver_tolerance,
@@ -6538,7 +7620,9 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
             &refinement_operator,
             &refinement_operator_context)) {
         destroy_slepc_objects(&eps, &xr, &xi, nullptr, nullptr);
-        MatDestroy(&shifted_preconditioner);
+        if (shifted_preconditioner != nullptr) {
+            MatDestroy(&shifted_preconditioner);
+        }
         return fail_production_schur(
             problem,
             out_result,
@@ -6641,6 +7725,22 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         raw_ritz_samples_size += static_cast<std::size_t>(written);
         ++raw_ritz_sample_count;
     };
+    const bool b_is_damped = poisson_airbox_b_qq_is_damped(problem.B_qq);
+    std::vector<std::pair<double, double>> converged_damped_eigs;
+    if (b_is_damped && converged > 0) {
+        converged_damped_eigs.reserve(static_cast<std::size_t>(converged));
+        for (PetscInt j = 0; j < converged; ++j) {
+            PetscScalar ekr = 0.0;
+            PetscScalar eki = 0.0;
+            if (EPSGetEigenvalue(eps, j, &ekr, &eki) == 0) {
+                const double r = static_cast<double>(PetscRealPart(ekr));
+                const double i = static_cast<double>(PetscRealPart(eki));
+                if (std::isfinite(r) && std::isfinite(i)) {
+                    converged_damped_eigs.emplace_back(r, i);
+                }
+            }
+        }
+    }
     for (PetscInt index = 0; index < converged; ++index) {
         PetscScalar kr = 0.0;
         PetscScalar ki = 0.0;
@@ -6665,16 +7765,91 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
             scaled_eigenvalue * angular_frequency_scale;
         const double split_imaginary =
             scaled_imaginary * angular_frequency_scale;
-        // The rotated real-scalar descriptor is mathematically real, but
-        // SLEPc may return a tiny projected imaginary component.  Compare it
-        // in the dimensionless scaled pencil, where the solver tolerance is
-        // defined; comparing the unscaled rad/s value against 1e-10 would
-        // reject harmless roundoff after the physical scaling.
+        // The rotated real-scalar descriptor is mathematically real when
+        // undamped, or has ki = +Gamma >= 0 (lambda = i*(kr + i*ki) = -ki + i*kr)
+        // for passive Gilbert-damped modes.  Compare against the dimensionless
+        // solver tolerance.
         const double scaled_real_axis_tolerance = std::max(
             1.0e-8,
             10.0 * std::max(problem.residual_tolerance, 0.0));
-        if (std::abs(scaled_imaginary) >
-            scaled_real_axis_tolerance * std::max(1.0, std::abs(scaled_eigenvalue))) {
+        const double imag_gate =
+            scaled_real_axis_tolerance * std::max(1.0, std::abs(scaled_eigenvalue));
+        if (b_is_damped && scaled_imaginary < -imag_gate) {
+            // In real-scalar PETSc EPS_GNHEP, every passive damped physical
+            // mode w_+ = kr + i*Gamma (Gamma > 0, +i J-eigenspace) pairs with
+            // its algebraic conjugate w_- = kr - i*Gamma in the redundant -i
+            // J-eigenspace where u + i*v == 0 (vs ||u + i*v||/||x|| == sqrt(2)
+            // for a genuinely unstable +i mode).  Skip verified passive
+            // conjugate partners without counting them as rejected Ritz pairs.
+            const double pair_tol = std::max(
+                imag_gate,
+                1.0e-6 * std::hypot(scaled_eigenvalue, scaled_imaginary));
+            bool has_passive_conjugate_partner = false;
+            for (const auto &eig : converged_damped_eigs) {
+                if (eig.second > imag_gate &&
+                    std::abs(eig.first - scaled_eigenvalue) <= pair_tol &&
+                    std::abs(eig.second + scaled_imaginary) <= pair_tol) {
+                    has_passive_conjugate_partner = true;
+                    break;
+                }
+            }
+            bool in_redundant_minus_i_subspace = false;
+            if (has_passive_conjugate_partner) {
+                const PetscScalar *xr_vals = nullptr;
+                const PetscScalar *xi_vals = nullptr;
+                if (VecGetArrayRead(xr, &xr_vals) == 0 &&
+                    VecGetArrayRead(xi, &xi_vals) == 0) {
+                    double q_plus_norm_sq = 0.0;
+                    double split_norm_sq = 0.0;
+                    for (PetscInt k = 0; k < base_count; ++k) {
+#if defined(PETSC_USE_COMPLEX)
+                        const Complex u{
+                            static_cast<double>(PetscRealPart(xr_vals[k])),
+                            static_cast<double>(PetscImaginaryPart(xr_vals[k]))};
+                        const Complex v{
+                            static_cast<double>(PetscRealPart(xr_vals[k + base_count])),
+                            static_cast<double>(PetscImaginaryPart(xr_vals[k + base_count]))};
+#else
+                        const Complex u{
+                            static_cast<double>(PetscRealPart(xr_vals[k])),
+                            static_cast<double>(PetscRealPart(xi_vals[k]))};
+                        const Complex v{
+                            static_cast<double>(PetscRealPart(xr_vals[k + base_count])),
+                            static_cast<double>(PetscRealPart(xi_vals[k + base_count]))};
+#endif
+                        const Complex q_plus = u + Complex{0.0, 1.0} * v;
+                        q_plus_norm_sq += std::norm(q_plus);
+                        split_norm_sq += std::norm(u) + std::norm(v);
+                    }
+                    VecRestoreArrayRead(xi, &xi_vals);
+                    VecRestoreArrayRead(xr, &xr_vals);
+                    if (std::isfinite(q_plus_norm_sq) &&
+                        std::isfinite(split_norm_sq) &&
+                        split_norm_sq > 0.0) {
+                        const double q_proj_ratio =
+                            std::sqrt(q_plus_norm_sq / split_norm_sq);
+                        in_redundant_minus_i_subspace = q_proj_ratio <= 0.1;
+                    }
+                } else {
+                    if (xi_vals != nullptr) {
+                        VecRestoreArrayRead(xi, &xi_vals);
+                    }
+                    if (xr_vals != nullptr) {
+                        VecRestoreArrayRead(xr, &xr_vals);
+                    }
+                }
+            }
+            if (has_passive_conjugate_partner && in_redundant_minus_i_subspace) {
+                append_raw_ritz_sample(
+                    index, scaled_eigenvalue, scaled_imaginary, "damped_conjugate_partner");
+                continue;
+            }
+            ++out_result->raw_ritz_complex_rejected_count;
+            append_raw_ritz_sample(
+                index, scaled_eigenvalue, scaled_imaginary, "complex_rejected");
+            continue;
+        }
+        if (!b_is_damped && std::abs(scaled_imaginary) > imag_gate) {
             ++out_result->raw_ritz_complex_rejected_count;
             append_raw_ritz_sample(
                 index, scaled_eigenvalue, scaled_imaginary, "complex_rejected");
@@ -6683,17 +7858,15 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         ++out_result->raw_ritz_real_axis_count;
         ++out_result->finite_real_eigenpair_count;
         // The rotated pencil eigenvalue is w = kr + i*ki while the original
-        // descriptor uses lambda = i*w = -ki + i*kr.  Preserve the small
-        // computed real component while refining and certifying the original
-        // descriptor residual.  The public undamped mode remains projected
-        // onto the imaginary axis below; using that projected value for the
-        // residual makes harmless Ritz roundoff dominate certification after
-        // restoring the physical rad/s scale.
+        // descriptor uses lambda = i*w = -ki + i*kr.  When damped, publish
+        // the physical decay rate Re(lambda) = -Gamma; when undamped, project
+        // the public mode onto the imaginary axis while keeping the small
+        // roundoff component during certification.
         const Complex residual_lambda = original_descriptor_eigenvalue_from_rotated(
             {scaled_eigenvalue, scaled_imaginary},
             angular_frequency_scale);
         const double residual_lambda_real = residual_lambda.real();
-        const double published_lambda_real = 0.0;
+        const double published_lambda_real = b_is_damped ? residual_lambda_real : 0.0;
         const double lambda_imag = residual_lambda.imag();
         const ModeKinematics kinematics = map_eigenvalue(
             {published_lambda_real, lambda_imag},
@@ -6758,20 +7931,41 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         // MatShell shift to this candidate before solving; retaining the
         // original target shift can leave the correction under-resolved when
         // a selected pair is away from tau.
-        if (refinement_operator_context != nullptr) {
-            refinement_operator_context->shift = scaled_eigenvalue;
+        double refined_scaled_eigenvalue = scaled_eigenvalue;
+        const bool damped_complex_eigenpair =
+            b_is_damped && std::abs(scaled_imaginary) > imag_gate;
+        bool refinement_succeeded = false;
+        if (!damped_complex_eigenpair) {
+            if (refinement_operator_context != nullptr) {
+                refinement_operator_context->shift = scaled_eigenvalue;
+            }
+            refinement_succeeded = refine_production_split_ritz_pair(
+                refinement_ksp,
+                schur_shell,
+                split_mass,
+                refinement_operator_context,
+                xr,
+                xi,
+                &refined_scaled_eigenvalue,
+                scaled_imaginary,
+                static_cast<double>(eigensolver_tolerance),
+                3,
+                &refined_action_residual);
         }
-        const bool refinement_succeeded = refine_production_split_ritz_pair(
-            refinement_ksp,
-            schur_shell,
-            split_mass,
-            xr,
-            xi,
-            scaled_eigenvalue,
-            scaled_imaginary,
-            static_cast<double>(eigensolver_tolerance),
-            3,
-            &refined_action_residual);
+        const Complex refined_residual_lambda =
+            original_descriptor_eigenvalue_from_rotated(
+                {refined_scaled_eigenvalue, scaled_imaginary},
+                angular_frequency_scale);
+        const double active_residual_lambda_real = refined_residual_lambda.real();
+        const double active_published_lambda_real =
+            b_is_damped ? active_residual_lambda_real : 0.0;
+        const double active_lambda_imag = refined_residual_lambda.imag();
+        const ModeKinematics active_kinematics = map_eigenvalue(
+            {active_published_lambda_real, active_lambda_imag},
+            FrequencyDomainPhaseConvention::exp_i_omega_t);
+        const bool active_publish_positive = select_positive_frequency_mode(
+            active_kinematics, ZeroFrequencyModePolicy::exclude);
+        const double active_scaled_eigenvalue = refined_scaled_eigenvalue;
         (void)KSPGetTotalIterations(
             refinement_ksp,
             &refinement_iterations_after);
@@ -6821,18 +8015,61 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         if (residual_error == 0) {
             residual_error = VecWAXPY(
                 residual_vec,
-                static_cast<PetscScalar>(-scaled_eigenvalue),
+                static_cast<PetscScalar>(-active_scaled_eigenvalue),
                 mass_vec,
                 action_vec);
         }
-        if (residual_error == 0) {
-            residual_error = VecNorm(action_vec, NORM_2, &action_norm);
-        }
-        if (residual_error == 0) {
-            residual_error = VecNorm(mass_vec, NORM_2, &mass_norm);
-        }
-        if (residual_error == 0) {
-            residual_error = VecNorm(residual_vec, NORM_2, &residual_norm);
+        double complex_action_norm_sq = 0.0;
+        double complex_mass_norm_sq = 0.0;
+        double complex_residual_norm_sq = 0.0;
+        if (damped_complex_eigenpair && residual_error == 0) {
+            Vec action_imag_vec = nullptr;
+            Vec mass_imag_vec = nullptr;
+            Vec residual_imag_vec = nullptr;
+            if (VecDuplicate(xr, &action_imag_vec) == 0 &&
+                VecDuplicate(xr, &mass_imag_vec) == 0 &&
+                VecDuplicate(xr, &residual_imag_vec) == 0 &&
+                MatMult(schur_shell, xi, action_imag_vec) == 0 &&
+                MatMult(split_mass, xi, mass_imag_vec) == 0 &&
+                // Real part: S xr - kr B xr + ki B xi
+                VecAXPY(residual_vec, static_cast<PetscScalar>(scaled_imaginary), mass_imag_vec) == 0 &&
+                // Imag part: S xi - kr B xi - ki B xr
+                VecWAXPY(residual_imag_vec,
+                         static_cast<PetscScalar>(-active_scaled_eigenvalue),
+                         mass_imag_vec, action_imag_vec) == 0 &&
+                VecAXPY(residual_imag_vec, static_cast<PetscScalar>(-scaled_imaginary), mass_vec) == 0) {
+                PetscReal ar = 0.0, ai = 0.0, mr = 0.0, mi = 0.0, rr = 0.0, ri = 0.0;
+                if (VecNorm(action_vec, NORM_2, &ar) == 0 &&
+                    VecNorm(action_imag_vec, NORM_2, &ai) == 0 &&
+                    VecNorm(mass_vec, NORM_2, &mr) == 0 &&
+                    VecNorm(mass_imag_vec, NORM_2, &mi) == 0 &&
+                    VecNorm(residual_vec, NORM_2, &rr) == 0 &&
+                    VecNorm(residual_imag_vec, NORM_2, &ri) == 0) {
+                    complex_action_norm_sq = static_cast<double>(ar) * ar + static_cast<double>(ai) * ai;
+                    complex_mass_norm_sq = static_cast<double>(mr) * mr + static_cast<double>(mi) * mi;
+                    complex_residual_norm_sq = static_cast<double>(rr) * rr + static_cast<double>(ri) * ri;
+                    action_norm = static_cast<PetscReal>(std::sqrt(complex_action_norm_sq));
+                    mass_norm = static_cast<PetscReal>(std::sqrt(complex_mass_norm_sq));
+                    residual_norm = static_cast<PetscReal>(std::sqrt(complex_residual_norm_sq));
+                } else {
+                    residual_error = PETSC_ERR_LIB;
+                }
+            } else {
+                residual_error = PETSC_ERR_LIB;
+            }
+            if (action_imag_vec != nullptr) VecDestroy(&action_imag_vec);
+            if (mass_imag_vec != nullptr) VecDestroy(&mass_imag_vec);
+            if (residual_imag_vec != nullptr) VecDestroy(&residual_imag_vec);
+        } else {
+            if (residual_error == 0) {
+                residual_error = VecNorm(action_vec, NORM_2, &action_norm);
+            }
+            if (residual_error == 0) {
+                residual_error = VecNorm(mass_vec, NORM_2, &mass_norm);
+            }
+            if (residual_error == 0) {
+                residual_error = VecNorm(residual_vec, NORM_2, &residual_norm);
+            }
         }
         const bool residual_ok = residual_error == 0;
         if (residual_vec != nullptr) {
@@ -6849,8 +8086,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
             continue;
         }
         ++out_result->action_residual_evaluated_count;
+        const double eigenvalue_mag = damped_complex_eigenpair
+            ? std::hypot(active_scaled_eigenvalue, scaled_imaginary)
+            : std::abs(active_scaled_eigenvalue);
         residual = residual_norm /
-            (action_norm + std::abs(scaled_eigenvalue) * mass_norm + 1.0e-300);
+            (action_norm + eigenvalue_mag * mass_norm + 1.0e-300);
         const std::vector<Complex> q = copy_production_split_eigenvector(
             xr,
             xi,
@@ -6890,8 +8130,8 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                 vector_real.data(),
                 vector_imag.data(),
                 static_cast<std::uint64_t>(full_vector.size()),
-                residual_lambda_real,
-                lambda_imag,
+                active_residual_lambda_real,
+                active_lambda_imag,
                 static_cast<double>(residual),
                 &metrics);
         if (residual_status == FrequencyDomainStatus::ok) {
@@ -6927,11 +8167,16 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         }
         if (certify_signed_guard) {
             out_result->certified_spectral_guard_frequencies_hz.push_back(
-                kinematics.frequency_hz);
+                active_kinematics.frequency_hz);
         }
-        if (!publish_positive) {
+        if (!active_publish_positive) {
             // This eigenpair proves signed spectral coverage only. Keep it
             // out of public positive modes, cluster ranks and branch tracking.
+            continue;
+        }
+        if (frequency_window &&
+            (active_kinematics.frequency_hz < problem.frequency_min_hz ||
+             active_kinematics.frequency_hz > problem.frequency_max_hz)) {
             continue;
         }
         ++out_result->full_residual_accepted_count;
@@ -6944,7 +8189,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
                 "\"poisson_backward_error\":%.17g,\"gauge_backward_error\":%.17g}",
                 reconstructed_sample_count == 0u ? "" : ",",
                 static_cast<int>(index),
-                kinematics.frequency_hz,
+                active_kinematics.frequency_hz,
                 metrics.reconstructed_full_descriptor_backward_error,
                 metrics.magnetic_block_backward_error,
                 metrics.poisson_block_backward_error,
@@ -6960,11 +8205,11 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         }
         candidates.push_back(Candidate{
             index,
-            std::abs(kinematics.omega_rad_s - target_omega),
-            published_lambda_real,
-            lambda_imag,
-            kinematics.omega_rad_s,
-            kinematics.frequency_hz,
+            std::abs(active_kinematics.omega_rad_s - target_omega),
+            active_published_lambda_real,
+            active_lambda_imag,
+            active_kinematics.omega_rad_s,
+            active_kinematics.frequency_hz,
             static_cast<double>(residual),
             q,
             std::move(full_vector),
@@ -7035,8 +8280,13 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         out_result->shift_linear_iteration_count = static_cast<std::uint64_t>(
             std::max<PetscInt>(0, shift_linear_iterations));
     }
+    // Destroy refinement_ksp BEFORE destroying eps/shifted_preconditioner so
+    // any borrowed shifted_preconditioner Mat outlives refinement_ksp cleanly.
+    destroy_refinement_ksp();
     destroy_slepc_objects(&eps, &xr, &xi, nullptr, nullptr);
-    MatDestroy(&shifted_preconditioner);
+    if (shifted_preconditioner != nullptr) {
+        MatDestroy(&shifted_preconditioner);
+    }
 
     // Cancellation can arrive while reconstructing diagnostic partial Ritz vectors.
     solve_interrupted = solve_interrupted ||
@@ -7083,14 +8333,63 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         modal_candidate.mode = candidates[index].q_vector;
         modal_candidates.push_back(std::move(modal_candidate));
     }
-    const std::vector<ModalCandidate> deduplicated =
-        deduplicate_modes_by_frequency_and_overlap(
+    // R-8: Deduplicate J-equivalence classes in the positive lumped magnetic
+    // mass metric W_r = sum_c |B_qq(r, c)| instead of unweighted Euclidean norm.
+    std::vector<double> q_mass_weights(static_cast<std::size_t>(base_count), 1.0);
+    if (problem.B_qq.row_count == static_cast<std::uint64_t>(base_count) &&
+        problem.B_qq.row_offsets != nullptr &&
+        problem.B_qq.values != nullptr) {
+        for (std::uint64_t row = 0u; row < static_cast<std::uint64_t>(base_count); ++row) {
+            double row_l1 = 0.0;
+            for (std::uint32_t edge = problem.B_qq.row_offsets[row];
+                 edge < problem.B_qq.row_offsets[row + 1u];
+                 ++edge) {
+                const double val = std::abs(problem.B_qq.values[edge]);
+                if (std::isfinite(val)) {
+                    row_l1 += val;
+                }
+            }
+            if (std::isfinite(row_l1) && row_l1 > 0.0) {
+                q_mass_weights[static_cast<std::size_t>(row)] = row_l1;
+            }
+        }
+    }
+    const ModalMassAction diagonal_mass_action = [](
+        const void *ctx,
+        const std::complex<double> *input,
+        std::complex<double> *output,
+        std::size_t dof_count) -> bool {
+        if (ctx == nullptr || input == nullptr || output == nullptr) {
+            return false;
+        }
+        const auto *weights = static_cast<const std::vector<double> *>(ctx);
+        if (weights->size() != dof_count) {
+            return false;
+        }
+        for (std::size_t idx = 0u; idx < dof_count; ++idx) {
+            output[idx] = (*weights)[idx] * input[idx];
+        }
+        return true;
+    };
+    const ModalDeduplicationResult dedup_result =
+        deduplicate_modes_by_frequency_and_overlap_with_mass_action(
             modal_candidates,
-            nullptr,
             static_cast<std::size_t>(base_count),
+            diagonal_mass_action,
+            &q_mass_weights,
             1.0e-8,
             1.0e-12,
             0.90);
+    const std::vector<ModalCandidate> deduplicated =
+        dedup_result.status == ModalDeduplicationStatus::success
+            ? dedup_result.modes
+            : deduplicate_modes_by_frequency_and_overlap(
+                  modal_candidates,
+                  nullptr,
+                  static_cast<std::size_t>(base_count),
+                  1.0e-8,
+                  1.0e-12,
+                  0.90);
     std::vector<Candidate> physical_candidates;
     physical_candidates.reserve(deduplicated.size());
     for (std::size_t index = 0; index < candidates.size(); ++index) {
@@ -7151,13 +8450,7 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur(
         mode.poisson_residual_l2 = candidate.metrics.poisson_residual_l2;
         mode.gauge_residual_abs = candidate.metrics.gauge_residual_abs;
         mode.gauge_mean_abs = candidate.metrics.gauge_mean_abs;
-        if (problem.retain_window_discovery_pool) {
-            // The child already owns this reconstruction; transfer it rather
-            // than keeping a second full discovery pool alive.
-            mode.full_vector = std::move(candidate.full_vector);
-        } else {
-            mode.full_vector = candidate.full_vector;
-        }
+        mode.full_vector = std::move(candidate.full_vector);
         out_result->accepted_modes.push_back(std::move(mode));
     }
     const Candidate &selected = candidates.front();

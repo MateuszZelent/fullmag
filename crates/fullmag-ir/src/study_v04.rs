@@ -457,6 +457,7 @@ impl StudyIRV04 {
                 equilibrium_mechanics,
                 mechanical_damping_policy,
                 sampling,
+                spatial_representation,
                 ..
             } => crate::StudyIR::Eigenmodes {
                 dynamics: dynamics.clone(),
@@ -468,7 +469,18 @@ impl StudyIRV04 {
                 bias_field_sweep: bias_field_sweep.clone(),
                 normalization: normalization.clone(),
                 damping_policy: damping_policy.clone(),
-                spin_wave_bc: spin_wave_bc.clone(),
+                // Waveguide 2.5D omits legacy 3D spin_wave_bc on the wire and
+                // analytically propagates exp(-i k s) along the waveguide axis.
+                spin_wave_bc: if matches!(
+                    spatial_representation,
+                    SpatialRepresentationIR::Waveguide2p5d { .. }
+                ) {
+                    crate::SpinWaveBoundaryConditionIR::Legacy(
+                        crate::SpinWaveBoundaryKindIR::Floquet,
+                    )
+                } else {
+                    spin_wave_bc.clone()
+                },
                 // Validation-only legacy view: the V04 boundary guard runs before
                 // this projection; this default is never serialized as V04 intent.
                 magnetostatic_bc: magnetostatic_bc.clone().unwrap_or_default(),

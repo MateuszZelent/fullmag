@@ -45,6 +45,8 @@ _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$")
 _VOLUME_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,199}$")
 _V1_FRONTEND = re.compile(r"^fullmag-dev-frontend-v1-([0-9a-f]{24})$")
+_WSL_UNC_BIND = re.compile(r"^(?:\\\\|//)(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)[\\/](.+)$", re.IGNORECASE)
+_DOCKER_DESKTOP_WSL_DISTROS = frozenset({"docker-desktop", "docker-desktop-data"})
 _PRIVATE_UNIT_SCHEMA = "fullmag.private-group-cache-unit.v1"
 _PRIVATE_CACHE_LEAVES = {
     "backend": ("workspace/.fullmag-build",),
@@ -1078,6 +1080,38 @@ def _registered_other_shared_consumer(document: Mapping[str, Any], identity: Map
         raise CacheRetirementError("Shared package runtime root/private aliases do not match the registered group")
 
 
+def _container_label(document: Mapping[str, Any]) -> str:
+    name = document.get("Name")
+    if isinstance(name, str) and name.strip():
+        return name.strip().lstrip("/")
+    return str(document.get("Id", "<unknown>"))
+
+
+def _classify_unc_bind_source(source: str, container_label: str) -> str:
+    """Resolve explicit user WSL2 UNC binds to POSIX paths while failing closed on ambiguous UNC shares."""
+    match = _WSL_UNC_BIND.fullmatch(source)
+    if match is None:
+        raise CacheRetirementError(
+            f"Container {container_label} UNC bind-source inventory is ambiguous: {source!r}"
+        )
+    distro, rest = match.group(1), match.group(2)
+    if distro.casefold() in _DOCKER_DESKTOP_WSL_DISTROS:
+        raise CacheRetirementError(
+            f"Container {container_label} UNC bind-source inventory is ambiguous: {source!r}"
+        )
+    trimmed = rest.rstrip("\\/")
+    if not trimmed:
+        raise CacheRetirementError(
+            f"Container {container_label} UNC bind-source inventory is ambiguous: {source!r}"
+        )
+    parts = re.split(r"[\\/]", trimmed)
+    if any(not part or part in (".", "..") or any(ord(ch) < 32 for ch in part) for part in parts):
+        raise CacheRetirementError(
+            f"Container {container_label} UNC bind-source inventory is ambiguous: {source!r}"
+        )
+    return "/" + "/".join(parts)
+
+
 def _check_consumers(documents: list[dict[str, Any]], identity: Mapping[str, str],
                      volumes: list[dict[str, Any]], shared_doc: Mapping[str, Any] | None,
                      retiring_units: set[str], allowed_helpers: set[str],
@@ -1087,41 +1121,45 @@ def _check_consumers(documents: list[dict[str, Any]], identity: Mapping[str, str
     mounts = {item["name"]: item for item in volumes}
     for document in documents:
         helper = document["Id"] in allowed_helpers
+        label = _container_label(document)
         for mount in document["Mounts"]:
             if mount.get("Type") == "volume":
                 name = mount.get("Name")
                 if protected_control_volume is not None and name == protected_control_volume and not helper:
                     raise CacheRetirementError(
-                        f"Container {document['Id']} still mounts the protected group control volume"
+                        f"Container {label} ({document['Id']}) still mounts the protected group control volume"
                     )
                 if name in mounts:
-                    raise CacheRetirementError(f"Container {document['Id']} still mounts private cache volume {name}")
+                    raise CacheRetirementError(f"Container {label} ({document['Id']}) still mounts private cache volume {name}")
             elif mount.get("Type") == "bind":
                 import docker_backend_volume_cache as cache
                 source = mount.get("Source")
                 # Docker Desktop reports unrelated native Windows binds with
-                # drive letters, including mixed separators. They are not
-                # daemon-local named-volume paths. UNC aliases remain unknown.
+                # drive letters (including mixed separators) and user WSL2
+                # distro UNC binds (\\wsl.localhost\<distro>\...). Unknown UNC
+                # shares and Docker Desktop internal distros remain ambiguous.
                 if isinstance(source, str) and source.startswith(("\\\\", "//")):
-                    raise CacheRetirementError("Container UNC bind-source inventory is ambiguous")
+                    source = _classify_unc_bind_source(source, label)
                 try:
                     source = cache._linux_bind_source(source)
                 except cache.BackendVolumeCacheError as error:
-                    raise CacheRetirementError("Container bind-source inventory is ambiguous") from error
+                    raise CacheRetirementError(
+                        f"Container {label} bind-source inventory is ambiguous: {source!r}"
+                    ) from error
                 if source is None:
                     continue
                 for item in volumes:
                     root = item["mountpoint"].rstrip("/")
                     if source == root or source.startswith(root + "/") or root.startswith(source.rstrip("/") + "/"):
-                        raise CacheRetirementError(f"Container {document['Id']} bind-aliases private cache volume {item['name']}")
+                        raise CacheRetirementError(f"Container {label} ({document['Id']}) bind-aliases private cache volume {item['name']}")
                 if shared_doc is not None:
                     root = shared_doc["mountpoint"].rstrip("/")
                     if source == root or source.startswith(root + "/") or root.startswith(source.rstrip("/") + "/"):
-                        raise CacheRetirementError(f"Container {document['Id']} bind-aliases the shared package volume")
+                        raise CacheRetirementError(f"Container {label} ({document['Id']}) bind-aliases the shared package volume")
                 if protected_control_mountpoint is not None:
                     root = protected_control_mountpoint.rstrip("/")
                     if source == root or source.startswith(root + "/") or root.startswith(source.rstrip("/") + "/"):
-                        raise CacheRetirementError(f"Container {document['Id']} bind-aliases the protected group control volume")
+                        raise CacheRetirementError(f"Container {label} ({document['Id']}) bind-aliases the protected group control volume")
         if shared_doc is not None and any(
             mount.get("Type") == "volume" and mount.get("Name") == shared_doc["name"]
             for mount in document["Mounts"]

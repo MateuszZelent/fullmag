@@ -680,6 +680,7 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
             "nonzero-k Floquet shared-domain blocks require periodic translation pairs");
         return FrequencyDomainStatus::validation_error;
     }
+    double resolved_robin_beta = request.robin_beta;
     switch (request.boundary_kind) {
     case FloquetAirboxBoundaryKind::robin:
         if (!std::isfinite(request.robin_beta) || request.robin_beta <= 0.0 ||
@@ -687,6 +688,34 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
             copy_block_error(
                 out_result,
                 "Floquet shared-domain Robin boundary requires beta>0 and a boundary marker");
+            return FrequencyDomainStatus::validation_error;
+        }
+        break;
+    case FloquetAirboxBoundaryKind::dtn_robin: {
+        if (!std::isfinite(request.robin_beta) || request.robin_beta < 0.0 ||
+            request.robin_boundary_marker == nullptr) {
+            copy_block_error(
+                out_result,
+                "Floquet shared-domain DtN Robin boundary requires beta>=0 and a boundary marker");
+            return FrequencyDomainStatus::validation_error;
+        }
+        if (resolved_robin_beta == 0.0) {
+            resolved_robin_beta = std::sqrt(k_squared);
+        }
+        if (!(resolved_robin_beta > 0.0)) {
+            copy_block_error(
+                out_result,
+                "Floquet shared-domain DtN Robin boundary requires nonzero |k_parallel| or beta>0");
+            return FrequencyDomainStatus::validation_error;
+        }
+        break;
+    }
+    case FloquetAirboxBoundaryKind::robin_local:
+        if (!std::isfinite(request.robin_local_scale) || request.robin_local_scale <= 0.0 ||
+            request.robin_boundary_marker == nullptr) {
+            copy_block_error(
+                out_result,
+                "Floquet shared-domain local Robin boundary requires scale>0 and a boundary marker");
             return FrequencyDomainStatus::validation_error;
         }
         break;
@@ -752,8 +781,12 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
         FloquetBlochScalarAssemblyRequest scalar_request{};
         scalar_request.scalar_space = request.scalar_space;
         scalar_request.k_rad_per_m = request.k_rad_per_m;
-        scalar_request.robin_beta = request.robin_beta;
-        scalar_request.robin_boundary_marker = request.robin_boundary_marker;
+        const bool constant_robin_bc =
+            request.boundary_kind == FloquetAirboxBoundaryKind::robin ||
+            request.boundary_kind == FloquetAirboxBoundaryKind::dtn_robin;
+        scalar_request.robin_beta = constant_robin_bc ? resolved_robin_beta : 0.0;
+        scalar_request.robin_boundary_marker =
+            constant_robin_bc ? request.robin_boundary_marker : nullptr;
         scalar_request.representation =
             FloquetBlochScalarRepresentation::full_field_phase_constrained;
         FloquetBlochScalarAssemblyResult scalar_result{};
@@ -763,6 +796,122 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
         if (status != FrequencyDomainStatus::ok) {
             copy_block_error(out_result, "Floquet scalar operator assembly failed");
             return status;
+        }
+        if (request.boundary_kind == FloquetAirboxBoundaryKind::robin_local) {
+            mfem::Mesh *mesh = request.scalar_space->GetMesh();
+            std::array<double, 3> origin = request.robin_origin_xyz;
+            if (!request.has_robin_origin) {
+                double vol_sum = 0.0;
+                std::array<double, 3> centroid_sum{0.0, 0.0, 0.0};
+                mfem::Vector pt(3);
+                for (int elem = 0; elem < mesh->GetNE(); ++elem) {
+                    if (request.magnetic_element_mask[static_cast<std::size_t>(elem)] == 0u) {
+                        continue;
+                    }
+                    mfem::ElementTransformation *tr = mesh->GetElementTransformation(elem);
+                    const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                        mesh->GetElementBaseGeometry(elem), 1);
+                    for (int p = 0; p < ir.GetNPoints(); ++p) {
+                        const mfem::IntegrationPoint &ip = ir.IntPoint(p);
+                        tr->SetIntPoint(&ip);
+                        const double w = tr->Weight() * ip.weight;
+                        tr->Transform(ip, pt);
+                        vol_sum += w;
+                        for (int a = 0; a < 3; ++a) {
+                            centroid_sum[static_cast<std::size_t>(a)] += w * pt[a];
+                        }
+                    }
+                }
+                if (vol_sum > 0.0) {
+                    for (int a = 0; a < 3; ++a) {
+                        origin[static_cast<std::size_t>(a)] =
+                            centroid_sum[static_cast<std::size_t>(a)] / vol_sum;
+                    }
+                }
+            }
+            const double local_scale = request.robin_local_scale > 0.0
+                ? request.robin_local_scale : 2.0;
+            mfem::SparseMatrix local_robin_mat(
+                request.scalar_space->GetVSize(), request.scalar_space->GetVSize());
+            mfem::Array<int> bdofs;
+            mfem::Vector shape;
+            mfem::Vector x_pt(3);
+            mfem::Vector normal(3);
+            mfem::Vector elem_center(3);
+            for (int be = 0; be < mesh->GetNBE(); ++be) {
+                const int attr = mesh->GetBdrAttribute(be);
+                if (attr <= 0 || attr > request.robin_boundary_marker->Size() ||
+                    (*request.robin_boundary_marker)[attr - 1] == 0) {
+                    continue;
+                }
+                int adj_elem = -1;
+                int adj_info = 0;
+                mesh->GetBdrElementAdjacentElement(be, adj_elem, adj_info);
+                if (adj_elem < 0) {
+                    continue;
+                }
+                mesh->GetElementCenter(adj_elem, elem_center);
+                const mfem::FiniteElement *bfe = request.scalar_space->GetBE(be);
+                mfem::ElementTransformation *btr = mesh->GetBdrElementTransformation(be);
+                request.scalar_space->GetBdrElementDofs(be, bdofs);
+                shape.SetSize(bdofs.Size());
+                const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                    bfe->GetGeomType(), std::max(4, 2 * bfe->GetOrder() + 2));
+                for (int p = 0; p < ir.GetNPoints(); ++p) {
+                    const mfem::IntegrationPoint &ip = ir.IntPoint(p);
+                    btr->SetIntPoint(&ip);
+                    bfe->CalcShape(ip, shape);
+                    btr->Transform(ip, x_pt);
+                    mfem::CalcOrtho(btr->Jacobian(), normal);
+                    const double n_norm = normal.Norml2();
+                    if (!(n_norm > 0.0) || !std::isfinite(n_norm)) {
+                        continue;
+                    }
+                    double n_unit[3] = {normal[0] / n_norm, normal[1] / n_norm, normal[2] / n_norm};
+                    const double out_dot =
+                        (x_pt[0] - elem_center[0]) * n_unit[0] +
+                        (x_pt[1] - elem_center[1]) * n_unit[1] +
+                        (x_pt[2] - elem_center[2]) * n_unit[2];
+                    if (out_dot < 0.0) {
+                        n_unit[0] = -n_unit[0];
+                        n_unit[1] = -n_unit[1];
+                        n_unit[2] = -n_unit[2];
+                    }
+                    const double rx = x_pt[0] - origin[0];
+                    const double ry = x_pt[1] - origin[1];
+                    const double rz = x_pt[2] - origin[2];
+                    const double r2 = rx * rx + ry * ry + rz * rz;
+                    if (!(r2 > 0.0) || !std::isfinite(r2)) {
+                        continue;
+                    }
+                    const double r_dot_n = rx * n_unit[0] + ry * n_unit[1] + rz * n_unit[2];
+                    const double beta_local = local_scale * std::max(0.0, r_dot_n / r2);
+                    if (!(beta_local > 0.0) || !std::isfinite(beta_local)) {
+                        continue;
+                    }
+                    const double w = btr->Weight() * ip.weight * beta_local;
+                    for (int i = 0; i < bdofs.Size(); ++i) {
+                        const int ri = bdofs[i] >= 0 ? bdofs[i] : -1 - bdofs[i];
+                        const double si = bdofs[i] >= 0 ? 1.0 : -1.0;
+                        for (int j = 0; j < bdofs.Size(); ++j) {
+                            const int cj = bdofs[j] >= 0 ? bdofs[j] : -1 - bdofs[j];
+                            const double sj = bdofs[j] >= 0 ? 1.0 : -1.0;
+                            local_robin_mat.Add(ri, cj, w * si * sj * shape[i] * shape[j]);
+                        }
+                    }
+                }
+            }
+            local_robin_mat.Finalize();
+            mfem::SparseMatrix *summed_real =
+                mfem::Add(1.0, scalar_result.operator_matrix->real(), 1.0, local_robin_mat);
+            auto copied_imag = std::make_unique<mfem::SparseMatrix>(
+                scalar_result.operator_matrix->imag());
+            scalar_result.operator_matrix = std::make_unique<mfem::ComplexSparseMatrix>(
+                summed_real,
+                copied_imag.release(),
+                true,
+                true,
+                mfem::ComplexOperator::HERMITIAN);
         }
 
         FloquetBlochScalarConstraintRequest scalar_constraint_request{};

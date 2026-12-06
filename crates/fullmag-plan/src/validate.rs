@@ -1210,13 +1210,22 @@ pub(crate) fn validate_eigen_outputs(
         matches!(k_sampling, Some(KSamplingIR::Path { .. })) || gamma_bias_field_sweep;
     for output in outputs {
         match output {
-            OutputIR::EigenSpectrum { quantity, scope } => {
+            OutputIR::EigenSpectrum {
+                quantity,
+                scope,
+                fourier_projection,
+            } => {
                 if !fullmag_ir::is_supported_eigen_spectrum_quantity(quantity) {
                     errors.push(format!(
                         "eigen_spectrum quantity '{quantity}' is unsupported; supported quantity is '{}'",
                         fullmag_ir::CANONICAL_EIGEN_SPECTRUM_QUANTITY
                     ));
                     continue;
+                }
+                if let Some(projection) = fourier_projection {
+                    errors.extend(
+                        projection.validation_errors("eigen_spectrum.fourier_projection"),
+                    );
                 }
                 let key = format!("eigen_spectrum:{}:{:?}", quantity.trim(), scope.unwrap_or_default());
                 if !seen.insert(key) {

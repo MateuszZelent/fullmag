@@ -4,10 +4,12 @@ import type { Viewport3DPrimitiveObject } from "../viewport3dPrimitiveModel";
 import {
   applyViewport3DTrimPreset,
   DEFAULT_VIEWPORT_3D_TRIM_STATE,
+  normalizeViewport3DTrimState,
 } from "../viewport3dTrimModel";
 import {
   buildPrimitiveCutCapData,
   resolveActiveTrimCutPlanes,
+  sliceFdmVolumeByTrim,
   sliceFemVolumeByTrim,
 } from "./viewport3dVolumeCutCap";
 
@@ -209,5 +211,233 @@ describe("viewport3dVolumeCutCap", () => {
       const cy = (positionsWorld[ia + 1]! + positionsWorld[ib + 1]! + positionsWorld[ic + 1]!) / 3;
       expect(Math.hypot(cx, cy)).toBeGreaterThanOrEqual(44e-9);
     }
+  });
+
+  it("isolates FEM parts via allowedNodes fallback, interpolates complex modal fields, and balances multi-plane budgets", () => {
+    // Two disjoint Tet4 elements: Element 0 (magnet, nodes 0..3) in x in [0,1], Element 1 (airbox, nodes 4..7) in x in [0,1] shifted to y in [10,11]
+    const positions = new Float32Array([
+      0, 0, 0,
+      1, 0, 0,
+      0.5, 1, 0,
+      0.5, 0.5, 1,
+      0, 10, 0,
+      1, 10, 0,
+      0.5, 11, 0,
+      0.5, 10.5, 1,
+    ]);
+    const complexReal = new Float32Array(8 * 3);
+    const complexImag = new Float32Array(8 * 3);
+    for (let n = 0; n < 8; n += 1) {
+      complexReal[n * 3] = positions[n * 3]!; // Re(mx) = x
+      complexImag[n * 3 + 2] = 2 * positions[n * 3]!; // Im(mz) = 2x
+    }
+    const topology = {
+      cellNodes: new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7]),
+      cellOffsets: new Uint32Array([0, 4, 8]),
+      cellTypes: new Uint32Array([1, 1]), // Tet4
+      indices: new Uint32Array(),
+      nodeCount: 8,
+    };
+    const bounds = {
+      center: [0.5, 0.5, 0.5] as [number, number, number],
+      radius: 1,
+      size: [1, 1, 1] as [number, number, number],
+    };
+    const halfX = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "half-x");
+    const sliced = sliceFemVolumeByTrim({
+      allowedNodes: new Set([0, 1, 2, 3]),
+      bounds,
+      complexImagValues: complexImag,
+      complexRealValues: complexReal,
+      positions,
+      topology,
+      trim: halfX,
+    });
+    expect(sliced).not.toBeNull();
+    expect(sliced!.complexRealValues).toBeDefined();
+    expect(sliced!.complexImagValues).toBeDefined();
+    // Airbox element (y in [10, 11]) must be completely excluded
+    for (let i = 0; i < sliced!.positions.length; i += 3) {
+      expect(sliced!.positions[i]).toBeCloseTo(0.5, 5);
+      expect(sliced!.positions[i + 1]).toBeLessThan(2);
+      expect(sliced!.complexRealValues![i]).toBeCloseTo(0.5, 4);
+      expect(sliced!.complexImagValues![i + 2]).toBeCloseTo(1.0, 4);
+    }
+
+    // Balanced multi-plane budget on octant cutaway (3 planes) with tight maxTriangles
+    const hexPositions = new Float32Array([
+      0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0,
+      0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
+    ]);
+    const hexTopo = {
+      cellNodes: new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7]),
+      cellOffsets: new Uint32Array([0, 8]),
+      cellTypes: new Uint32Array([4]),
+      indices: new Uint32Array(),
+      nodeCount: 8,
+    };
+    const octant = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "octant");
+    const budgeted = sliceFemVolumeByTrim({
+      bounds,
+      maxTriangles: 9, // 3 per plane
+      positions: hexPositions,
+      topology: hexTopo,
+      trim: octant,
+    });
+    expect(budgeted).not.toBeNull();
+    const axesHit = new Set<string>();
+    for (let i = 0; i < budgeted!.normals.length; i += 3) {
+      if (Math.abs(budgeted!.normals[i]!) > 0.9) axesHit.add("x");
+      if (Math.abs(budgeted!.normals[i + 1]!) > 0.9) axesHit.add("y");
+      if (Math.abs(budgeted!.normals[i + 2]!) > 0.9) axesHit.add("z");
+    }
+    expect(axesHit.size).toBe(3);
+  });
+
+  it("slices 3D FDM spheres (Half X, Octant, oblique tilt), 2D FDM sheets (nz=1), and variable-dz multilayers with exact cell ordinals", () => {
+    // 8x8x8 FDM sphere mask of radius 40nm
+    const shape: [number, number, number] = [8, 8, 8];
+    const spacing: [number, number, number] = [10e-9, 10e-9, 10e-9];
+    const origin: [number, number, number] = [-40e-9, -40e-9, -40e-9];
+    const bounds = {
+      center: [0, 0, 0] as [number, number, number],
+      radius: 40e-9 * Math.sqrt(3),
+      size: [80e-9, 80e-9, 80e-9] as [number, number, number],
+    };
+    const activeSet = new Set<number>();
+    for (let iz = 0; iz < 8; iz += 1) {
+      for (let iy = 0; iy < 8; iy += 1) {
+        for (let ix = 0; ix < 8; ix += 1) {
+          const cx = origin[0] + (ix + 0.5) * spacing[0];
+          const cy = origin[1] + (iy + 0.5) * spacing[1];
+          const cz = origin[2] + (iz + 0.5) * spacing[2];
+          if (Math.hypot(cx, cy, cz) <= 38e-9) {
+            activeSet.add(ix + iy * 8 + iz * 64);
+          }
+        }
+      }
+    }
+
+    // 1. Axis-aligned Half X on 3D FDM sphere
+    const halfX = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "half-x");
+    const halfCap = sliceFdmVolumeByTrim({
+      bounds,
+      isCellActive: (cell) => activeSet.has(cell),
+      origin,
+      shape,
+      spacing,
+      trim: halfX,
+    });
+    expect(halfCap).not.toBeNull();
+    expect(halfCap!.triangleCount).toBeGreaterThan(20);
+    expect(halfCap!.cellOrdinals.length).toBe(halfCap!.positions.length / 3);
+    for (let v = 0; v < halfCap!.cellOrdinals.length; v += 1) {
+      expect(activeSet.has(halfCap!.cellOrdinals[v]!)).toBe(true);
+      expect(halfCap!.positions[v * 3]).toBeCloseTo(0, 12);
+      expect(halfCap!.normals[v * 3]).toBeCloseTo(1, 5);
+    }
+
+    // 2. Octant cutaway on 3D FDM sphere emits caps on all 3 planes
+    const octant = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "octant");
+    const octCap = sliceFdmVolumeByTrim({
+      bounds,
+      isCellActive: (cell) => activeSet.has(cell),
+      origin,
+      shape,
+      spacing,
+      trim: octant,
+    });
+    expect(octCap).not.toBeNull();
+    const octAxes = new Set<string>();
+    for (let i = 0; i < octCap!.normals.length; i += 3) {
+      if (Math.abs(octCap!.normals[i]!) > 0.9) octAxes.add("x");
+      if (Math.abs(octCap!.normals[i + 1]!) > 0.9) octAxes.add("y");
+      if (Math.abs(octCap!.normals[i + 2]!) > 0.9) octAxes.add("z");
+    }
+    expect(octAxes.size).toBe(3);
+
+    // 3. Oblique tilted cut plane on 3D FDM sphere
+    const oblique = normalizeViewport3DTrimState({
+      mode: "plane",
+      axis: "x",
+      position: 0.5,
+      azimuthDeg: 35,
+      elevationDeg: 20,
+      showCap: true,
+    });
+    const obliqueCap = sliceFdmVolumeByTrim({
+      bounds,
+      isCellActive: (cell) => activeSet.has(cell),
+      origin,
+      shape,
+      spacing,
+      trim: oblique,
+    });
+    expect(obliqueCap).not.toBeNull();
+    expect(obliqueCap!.triangleCount).toBeGreaterThan(20);
+    for (const ordinal of obliqueCap!.cellOrdinals) {
+      expect(activeSet.has(ordinal)).toBe(true);
+    }
+
+    // 4. 2D FDM thin film (nz = 1) sliced by Half X AND Half Z
+    const sheetBounds = {
+      center: [0, 0, 1e-9] as [number, number, number],
+      radius: 100e-9,
+      size: [160e-9, 160e-9, 2e-9] as [number, number, number],
+    };
+    const sheetHalfX = sliceFdmVolumeByTrim({
+      bounds: sheetBounds,
+      origin: [-80e-9, -80e-9, 0],
+      shape: [16, 16, 1],
+      spacing: [10e-9, 10e-9, 2e-9],
+      trim: halfX,
+    });
+    expect(sheetHalfX).not.toBeNull();
+    expect(sheetHalfX!.triangleCount).toBe(16 * 2); // 16 quads across Y, 1 cell thick in Z
+
+    const halfZ = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "half-z");
+    const sheetHalfZ = sliceFdmVolumeByTrim({
+      bounds: sheetBounds,
+      origin: [-80e-9, -80e-9, 0],
+      shape: [16, 16, 1],
+      spacing: [10e-9, 10e-9, 2e-9],
+      trim: halfZ,
+    });
+    expect(sheetHalfZ).not.toBeNull();
+    expect(sheetHalfZ!.triangleCount).toBe(16 * 16 * 2);
+
+    // 5. Variable-dz native multilayer (Layer 1 z in [0, 2nm], Layer 2 z in [2nm, 5nm])
+    const multilayerBounds = {
+      center: [0, 0, 2.5e-9] as [number, number, number],
+      radius: 60e-9,
+      size: [80e-9, 80e-9, 5e-9] as [number, number, number],
+    };
+    const layer1Cap = sliceFdmVolumeByTrim({
+      bounds: multilayerBounds,
+      origin: [-40e-9, -40e-9, 0],
+      shape: [8, 8, 2],
+      spacing: [10e-9, 10e-9, 1e-9],
+      trim: halfX,
+    });
+    const layer2Cap = sliceFdmVolumeByTrim({
+      bounds: multilayerBounds,
+      origin: [-40e-9, -40e-9, 2e-9],
+      shape: [8, 8, 2],
+      spacing: [10e-9, 10e-9, 1.5e-9],
+      trim: halfX,
+    });
+    expect(layer1Cap).not.toBeNull();
+    expect(layer2Cap).not.toBeNull();
+    let maxZ1 = -Infinity;
+    let minZ2 = Infinity;
+    for (let i = 2; i < layer1Cap!.positions.length; i += 3) {
+      maxZ1 = Math.max(maxZ1, layer1Cap!.positions[i]!);
+    }
+    for (let i = 2; i < layer2Cap!.positions.length; i += 3) {
+      minZ2 = Math.min(minZ2, layer2Cap!.positions[i]!);
+    }
+    // Touching flush at z = 2nm without overlap
+    expect(maxZ1).toBeCloseTo(2e-9, 14);
+    expect(minZ2).toBeCloseTo(2e-9, 14);
   });
 });

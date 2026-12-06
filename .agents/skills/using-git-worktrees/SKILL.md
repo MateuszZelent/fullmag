@@ -5,6 +5,23 @@ description: Use when starting feature work that needs isolation from current wo
 
 # Using Git Worktrees
 
+## Fullmag Repository Contract (Overrides Generic Defaults Below)
+
+This repository runs parallel **Antigravity** and **Codex** threads under strict disk and environment isolation (see [`AGENTS.md`](../../../AGENTS.md) and [`docs/guides/fullmag-build-storage-governance.md`](../../../docs/guides/fullmag-build-storage-governance.md)):
+
+- **1 thread = 1 sibling worktree**: ALWAYS place task worktrees at `<project-root>/worktrees/<task-id>` (sibling of the main checkout `fullmag/`, **NEVER** `.worktrees/` inside the repo), on branch `codex/<task-id>` (or `antigravity/<task-id>`).
+- **Never edit in the main checkout during parallel work**: treat `<project-root>/fullmag` as reference `master`. If it has uncommitted changes from another session, leave it untouched and branch directly from `origin/master`:
+  ```bash
+  git -C "<main-checkout>" fetch origin master
+  git -C "<main-checkout>" worktree add -b codex/<task-id> "<project-root>/worktrees/<task-id>" origin/master
+  python3 "<project-root>/worktrees/<task-id>/scripts/fullmag_storage.py" register \
+    --repo-root "<project-root>/worktrees/<task-id>" \
+    --task-id "<task-id>" --owner "<antigravity|codex>" --purpose "<concise goal>"
+  ```
+- **Independent runtime environment**: each worktree gets its own Docker Compose group `fullmag-worktree-<worktree_id>` and unique loopback port via `just docker-dev "<worktree>" <port>`. Never share containers or mutate another worktree's build/runtime state.
+- **No host Rust/CUDA compilation or generic `npm install` in Step 2**: follow `AGENTS.md` (do NOT run `cargo build`, `cargo test`, `just test`, or `npm install` on the host). For frontend-only work use `pnpm` inside `apps/control-room/`; for backend/native work use the worktree's managed Docker Compose group.
+- **Disk headroom preflight**: check `python3 scripts/fullmag_storage.py inventory` (or `df -h`) before heavy builds. If free space is `< 20 GiB` or usage is `>= 90%`, warn the user and avoid creating unnecessary builds/copies.
+
 ## Overview
 
 Ensure work happens in an isolated workspace. Prefer your platform's native worktree tools. Fall back to manual git worktrees only when no native tool is available.

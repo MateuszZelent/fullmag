@@ -532,6 +532,11 @@ impl ProblemIRV04 {
                 backend_policy: &self.backend_policy,
                 validation_profile: &self.validation_profile,
                 pbc: self.pbc.as_ref(),
+                current_modules: &self.current_modules,
+                spin_torque_modules: &self.spin_torque_modules,
+                spin_transport_modules: &self.spin_transport_modules,
+                legacy_current_density: self.current_density,
+                physics_graph: self.physics_graph.as_ref(),
             },
         ));
         if errors.is_empty() {

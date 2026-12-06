@@ -16788,11 +16788,13 @@ class RegionMeshPolicyTests(unittest.TestCase):
 
         geometry = fm.Box(4e-6, 2e-6, 0.2e-6, name="route_box")
         cases = (
-            ("exact_cell", [4e-6, 2e-6, 4e-6], [0.0, 0.0, 0.0], True),
-            ("lateral_padding", [8e-6, 6e-6, 4e-6], [0.0, 0.0, 0.0], False),
-            ("shifted_airbox", [8e-6, 6e-6, 4e-6], [0.5e-6, 0.0, 0.0], False),
+            ("exact_cell", [4e-6, 2e-6, 4e-6], [0.0, 0.0, 0.0], "geometric", True),
+            ("lateral_padding", [8e-6, 6e-6, 4e-6], [0.0, 0.0, 0.0], "geometric", True),
+            ("shifted_airbox", [8e-6, 6e-6, 4e-6], [0.5e-6, 0.0, 0.0], "geometric", True),
+            ("partial_lateral_padding", [8e-6, 2e-6, 4e-6], [0.0, 0.0, 0.0], "geometric", False),
+            ("linear_grading", [8e-6, 6e-6, 4e-6], [0.0, 0.0, 0.0], "linear", False),
         )
-        for name, size, center, layered in cases:
+        for name, size, center, grading, layered in cases:
             with self.subTest(name=name), patch(
                 "fullmag.meshing.asset_pipeline.generate_mesh",
                 side_effect=LayeredRouteReached,
@@ -16806,7 +16808,12 @@ class RegionMeshPolicyTests(unittest.TestCase):
                     realize_fem_domain_mesh_asset_from_components_with_report(
                         geometries=[geometry],
                         hints=fm.FEM(order=1, hmax=0.8e-6),
-                        study_universe={"mode": "manual", "size": size, "center": center},
+                        study_universe={
+                            "mode": "manual",
+                            "size": size,
+                            "center": center,
+                            "airbox_grading": grading,
+                        },
                         mesh_workflow={"mesh_options": {
                             "mesh_strategy": "thin_film_tetrahedral",
                             "through_thickness_elements": 1,

@@ -18,29 +18,35 @@ pub(super) fn gpu_modal_dispersion_path_unavailable_error(plan: &FemEigenPlanIR)
 }
 
 pub(super) fn gpu_modal_k0_kittel_path_supported(plan: &FemEigenPlanIR) -> bool {
-    if !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
-        || !matches!(
-            plan.damping_policy,
-            fullmag_ir::EigenDampingPolicyIR::Ignore
-        )
-    {
+    if !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
         return false;
     }
     let Some(fullmag_ir::KSamplingIR::Path { points, .. }) = plan.k_sampling.as_ref() else {
         return false;
     };
-    let gamma_only_path = !points.is_empty()
-        && points.iter().all(|point| {
-            point.k_vector.iter().all(|component| {
-                component.is_finite() && component.abs() <= GAMMA_K_TOLERANCE_RAD_PER_M
-            })
-        });
+    if points.is_empty() {
+        return false;
+    }
+
+    // O-2: Unblock GPU Floquet dynamic-demag KPath via cuDSS.
+    if crate::fem::eigen_capability::native_gpu_modal_window_has_floquet_dynamic_demag_path(plan) {
+        return true;
+    }
+
+    let gamma_only_path = points.iter().all(|point| {
+        point.k_vector.iter().all(|component| {
+            component.is_finite() && component.abs() <= GAMMA_K_TOLERANCE_RAD_PER_M
+        })
+    });
     if !gamma_only_path {
         return false;
     }
 
     if !plan.operator.include_demag && !plan.enable_demag {
-        return true;
+        return matches!(
+            plan.damping_policy,
+            fullmag_ir::EigenDampingPolicyIR::Ignore
+        );
     }
 
     let positive_frequency_target = match plan.target {
@@ -61,7 +67,6 @@ pub(super) fn gpu_modal_k0_kittel_path_supported(plan: &FemEigenPlanIR) -> bool 
 
     (periodic_airbox_k0_runtime_supported(plan) || open_airbox_k0_runtime_supported(plan))
         && plan.count > 0
-        && plan.count <= 32
         && positive_frequency_target
 }
 
@@ -69,7 +74,6 @@ pub(super) fn open_airbox_k0_runtime_supported(plan: &FemEigenPlanIR) -> bool {
     if !crate::fem::eigen_policy::open_airbox_k0_modal_requested(plan)
         || !fem_eigen::native_shared_domain_magnetic_assembly_available(plan)
         || plan.count == 0
-        || plan.count > 32
     {
         return false;
     }
@@ -130,9 +134,11 @@ fn normalize_gamma_floquet_point_to_periodic_k0(
         .iter()
         .all(|component| component.is_finite() && component.abs() <= GAMMA_K_TOLERANCE_RAD_PER_M);
     if !gamma
-        || !crate::fem::eigen_capability::native_cpu_modal_window_has_floquet_dynamic_demag_path(
+        || !(crate::fem::eigen_capability::native_cpu_modal_window_has_floquet_dynamic_demag_path(
             source_plan,
-        )
+        ) || crate::fem::eigen_capability::native_gpu_modal_window_has_floquet_dynamic_demag_path(
+            source_plan,
+        ))
     {
         return;
     }

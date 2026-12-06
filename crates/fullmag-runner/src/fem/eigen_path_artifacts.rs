@@ -1345,7 +1345,7 @@ mod output_publication_tests {
                 .unwrap()
                 .remove(key);
         }
-        let mut geometry_result = path_result(
+        let geometry_result = path_result(
             vec![sample(
                 9,
                 [0.0, 0.0, 0.0],
@@ -1839,6 +1839,7 @@ mod output_publication_tests {
                 &[OutputIR::EigenSpectrum {
                     quantity: "eigenfrequency".to_string(),
                     scope: None,
+                    fourier_projection: None,
                 }],
                 &plan.equilibrium_magnetization,
                 &reduction,
@@ -2650,6 +2651,7 @@ pub(in crate::fem) fn eigen_path_tracking_outputs(outputs: &[OutputIR], mode_cou
         tracking_outputs.push(OutputIR::EigenSpectrum {
             quantity: "eigenfrequency".to_string(),
             scope: None,
+            fourier_projection: None,
         });
     }
 

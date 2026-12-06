@@ -100,6 +100,7 @@ from .dynamics import (
     QuasistaticElasticity,
 )
 from .energy import (
+    AirBoxPolicy,
     BulkDMI,
     Constant,
     CubicAnisotropy,
@@ -190,7 +191,7 @@ from .geometry import (
     Union,
     Xor,
 )
-from .outputs import SaveDispersion, SaveEigenDiagnostics, SaveField, SaveMode, SaveQuantity, SaveResponse, SaveScalar, SaveSpectrum, Snapshot
+from .outputs import FourierProjection, SaveDispersion, SaveEigenDiagnostics, SaveField, SaveMode, SaveQuantity, SaveResponse, SaveScalar, SaveSpectrum, Snapshot
 from .problem import (
     BackendTarget,
     DeviceTarget,
@@ -388,6 +389,7 @@ __all__ = [
     "SurfaceProjection",
     "Constant",
     "Cylinder",
+    "AirBoxPolicy",
     "Demag",
     "DeviceTarget",
     "Difference",
@@ -457,6 +459,7 @@ __all__ = [
     "Pulse",
     "SincPulse",
     "SincFieldProfile",
+    "FourierProjection",
     "SaveDispersion",
     "SaveField",
     "SaveMode",

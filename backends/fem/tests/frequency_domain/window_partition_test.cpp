@@ -79,6 +79,26 @@ void window_partition_never_uses_negative_frequency()
     }
 }
 
+void window_partition_is_continuous_at_zero_lower_bound()
+{
+    fd::FrequencyWindowPartitionRequest zero_min{};
+    zero_min.frequency_min_hz = 0.0;
+    zero_min.frequency_max_hz = 100.0e9;
+    zero_min.requested_mode_count = 32;
+
+    fd::FrequencyWindowPartitionRequest tiny_min = zero_min;
+    tiny_min.frequency_min_hz = 1.0;
+
+    const fd::FrequencyWindowPartition p0 = fd::partition_frequency_window(zero_min);
+    const fd::FrequencyWindowPartition p1 = fd::partition_frequency_window(tiny_min);
+
+    check(!p0.subwindows.empty(), "zero-min window partition must be non-empty");
+    check(p0.subwindows.size() == p1.subwindows.size(),
+          "window partition count must be continuous between f_min=0 and f_min=1 Hz");
+    check(p0.subwindows.front().search_min_hz >= 0.0,
+          "zero-min lower guard must stay non-negative");
+}
+
 } // namespace
 
 int main()
@@ -86,5 +106,6 @@ int main()
     window_partition_covers_requested_interval();
     window_partition_adds_guard_bands();
     window_partition_never_uses_negative_frequency();
+    window_partition_is_continuous_at_zero_lower_bound();
     return 0;
 }
