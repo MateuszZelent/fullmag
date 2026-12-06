@@ -2938,13 +2938,17 @@ fn completed_modal_eigen_root(
             || modal_manifest["scope_id"].as_str() != Some("scope:modal-eigen")
             || modal_manifest["runtime_id"].as_str() != Some(runtime_id.as_str())
             || modal_manifest["requested_execution"]["backend"].as_str() != Some("fem")
-            || modal_manifest["requested_execution"]["device"].as_str() != Some("cpu")
+            || !matches!(
+                modal_manifest["requested_execution"]["device"].as_str(),
+                Some("cpu" | "gpu" | "auto")
+            )
             || modal_manifest["requested_execution"]["precision"].as_str() != Some("double")
             || modal_manifest["requested_execution"]["operator"].as_str()
                 != Some("full_2x2")
             || modal_manifest["requested_execution"]["execution_mode"].as_str()
                 != Some("strict")
-            || !bundle.payloads.contains_key("eigen/dispersion.csv")
+            || (!bundle.payloads.contains_key("eigen/dispersion.csv")
+                && !bundle.payloads.contains_key("eigen/spectrum.v2.json"))
         {
             bail!("modal generation manifest is not bound to the exact passive FEM worker contract");
         }

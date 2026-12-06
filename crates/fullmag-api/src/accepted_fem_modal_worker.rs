@@ -321,8 +321,11 @@ fn validate_output(
     } else {
         false
     };
+    let has_path_dispersion = bundle.payloads.contains_key("eigen/path.json")
+        && bundle.payloads.contains_key("eigen/dispersion.csv");
+    let has_single_k_spectrum = bundle.payloads.contains_key("eigen/spectrum.v2.json");
     if !samples_valid
-        || !bundle.payloads.contains_key("eigen/dispersion.csv")
+        || (!has_path_dispersion && !has_single_k_spectrum)
         || !bundle
             .payloads
             .contains_key("eigen/diagnostics/solver.v1.json")
