@@ -30,6 +30,7 @@ pub(crate) const CPU_AOS_DIRECT_MINIMIZER_REALIZATION: &str = "cpu_aos_tangent_g
 /// the optimizer state, tangent gradient, and Armijo line search run on the
 /// host over device field and energy evaluation
 /// (`fdm/gpu/cuda/direct_minimizer.rs`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION: &str =
     "cuda_fdm_host_tangent_gradient";
 pub(crate) const NATIVE_LLG_TIME_INTEGRATOR_REALIZATION: &str = "native_llg_time_integrator";
@@ -61,18 +62,16 @@ pub(crate) fn expected_cpu_direct_minimizer_realization(
 
 /// Expected CUDA single-grid FDM direct-minimizer realization.
 ///
-/// Single-layer `ProjectedGradientBb` executes fully device-resident via
-/// `single_layer_bb.cu` (`native_cuda_pgbb`, matching device-resident
-/// multilayer CUDA PG-BB and the relaxation qualification contract), while
-/// `NonlinearCg` remains host-orchestrated (`cuda_fdm_host_tangent_gradient`).
+/// Both single-layer `ProjectedGradientBb` (`native_cuda_pgbb`) and
+/// `NonlinearCg` (`native_cuda_nonlinear_cg`) execute fully device-resident via
+/// `single_layer_bb.cu` with zero hot-loop vector transfers.
 pub(crate) fn cuda_fdm_direct_minimizer_realization(
     algorithm: RelaxationAlgorithmIR,
 ) -> Option<&'static str> {
     match algorithm {
-        RelaxationAlgorithmIR::ProjectedGradientBb => {
+        RelaxationAlgorithmIR::ProjectedGradientBb | RelaxationAlgorithmIR::NonlinearCg => {
             native_direct_minimizer_realization(algorithm, true)
         }
-        RelaxationAlgorithmIR::NonlinearCg => Some(CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
         RelaxationAlgorithmIR::TangentPlaneImplicit | RelaxationAlgorithmIR::LlgOverdamped => None,
     }
 }
@@ -305,14 +304,14 @@ mod tests {
     }
 
     #[test]
-    fn cuda_fdm_realization_distinguishes_resident_pgbb_from_host_ncg() {
+    fn cuda_fdm_realization_maps_both_direct_minimizers_to_resident_cuda() {
         assert_eq!(
             cuda_fdm_direct_minimizer_realization(RelaxationAlgorithmIR::ProjectedGradientBb),
             Some("native_cuda_pgbb")
         );
         assert_eq!(
             cuda_fdm_direct_minimizer_realization(RelaxationAlgorithmIR::NonlinearCg),
-            Some(CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION)
+            Some("native_cuda_nonlinear_cg")
         );
         assert_eq!(
             cuda_fdm_direct_minimizer_realization(RelaxationAlgorithmIR::TangentPlaneImplicit),

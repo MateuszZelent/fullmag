@@ -465,6 +465,186 @@ __global__ void finish_two_sums_kernel(
 }
 
 template <typename Scalar>
+__global__ void ncg_reset_dir_kernel(
+    DeviceVectorField m_field,
+    DeviceVectorField h_field,
+    DeviceVectorField dir_out,
+    const uint8_t *active_mask,
+    const double *ms_field,
+    const double *volume_fraction,
+    double uniform_ms,
+    double cell_volume,
+    uint64_t cell_count,
+    double *partials,
+    uint64_t blocks)
+{
+    __shared__ double shared0[BLOCK_SIZE];
+    __shared__ double shared1[BLOCK_SIZE];
+    double v0 = 0.0;
+    double v1 = 0.0;
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < cell_count; idx += stride) {
+        if (!active_mask || active_mask[idx] != 0) {
+            const Vec3 m = read_vec<Scalar>(m_field, idx);
+            const Vec3 h = read_vec<Scalar>(h_field, idx);
+            const Vec3 g = scale3(tangent_proj(m, h), -1.0);
+            static_cast<Scalar *>(dir_out.x)[idx] = static_cast<Scalar>(g.x);
+            static_cast<Scalar *>(dir_out.y)[idx] = static_cast<Scalar>(g.y);
+            static_cast<Scalar *>(dir_out.z)[idx] = static_cast<Scalar>(g.z);
+            const Vec3 d_stored = read_vec<Scalar>(dir_out, idx);
+            v0 += dot3(d_stored, d_stored);
+            const double ms_i = ms_field ? ms_field[idx] : uniform_ms;
+            const double phi_i = volume_fraction ? volume_fraction[idx] : 1.0;
+            const double vol_i = cell_volume * phi_i;
+            if (isfinite(ms_i) && ms_i > 0.0 && isfinite(vol_i) && vol_i > 0.0) {
+                v1 += -(MU0 * ms_i * vol_i) * dot3(d_stored, g);
+            }
+        } else {
+            const Scalar zero = static_cast<Scalar>(0.0);
+            static_cast<Scalar *>(dir_out.x)[idx] = zero;
+            static_cast<Scalar *>(dir_out.y)[idx] = zero;
+            static_cast<Scalar *>(dir_out.z)[idx] = zero;
+        }
+    }
+    shared0[threadIdx.x] = v0;
+    shared1[threadIdx.x] = v1;
+    __syncthreads();
+    for (int offset = BLOCK_SIZE / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            shared0[threadIdx.x] += shared0[threadIdx.x + offset];
+            shared1[threadIdx.x] += shared1[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partials[0ULL * blocks + blockIdx.x] = shared0[0];
+        partials[1ULL * blocks + blockIdx.x] = shared1[0];
+    }
+}
+
+template <typename Scalar>
+__global__ void ncg_pr_terms_kernel(
+    DeviceVectorField m_new_field,
+    DeviceVectorField h_new_field,
+    DeviceVectorField g_old_field,
+    const uint8_t *active_mask,
+    const double *ms_field,
+    const double *volume_fraction,
+    double uniform_ms,
+    double cell_volume,
+    uint64_t cell_count,
+    double *partials,
+    uint64_t blocks)
+{
+    __shared__ double shared0[BLOCK_SIZE];
+    __shared__ double shared1[BLOCK_SIZE];
+    double v0 = 0.0;
+    double v1 = 0.0;
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < cell_count; idx += stride) {
+        if (active_mask && active_mask[idx] == 0) {
+            continue;
+        }
+        const double ms_i = ms_field ? ms_field[idx] : uniform_ms;
+        const double phi_i = volume_fraction ? volume_fraction[idx] : 1.0;
+        const double vol_i = cell_volume * phi_i;
+        if (!isfinite(ms_i) || ms_i <= 0.0 || !isfinite(vol_i) || vol_i <= 0.0) {
+            continue;
+        }
+        const double w = MU0 * ms_i * vol_i;
+        const Vec3 m = read_vec<Scalar>(m_new_field, idx);
+        const Vec3 h = read_vec<Scalar>(h_new_field, idx);
+        const Vec3 g_new = scale3(tangent_proj(m, h), -1.0);
+        const Vec3 g_old = read_vec<Scalar>(g_old_field, idx);
+        const Vec3 y_pr = sub3(g_new, tangent_proj(m, g_old));
+        v0 += w * dot3(g_new, y_pr);
+        v1 += w * dot3(g_old, g_old);
+    }
+    shared0[threadIdx.x] = v0;
+    shared1[threadIdx.x] = v1;
+    __syncthreads();
+    for (int offset = BLOCK_SIZE / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            shared0[threadIdx.x] += shared0[threadIdx.x + offset];
+            shared1[threadIdx.x] += shared1[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partials[0ULL * blocks + blockIdx.x] = shared0[0];
+        partials[1ULL * blocks + blockIdx.x] = shared1[0];
+    }
+}
+
+template <typename Scalar>
+__global__ void ncg_update_dir_kernel(
+    DeviceVectorField m_new_field,
+    DeviceVectorField h_new_field,
+    DeviceVectorField dir_field,
+    const uint8_t *active_mask,
+    const double *ms_field,
+    const double *volume_fraction,
+    double uniform_ms,
+    double cell_volume,
+    double beta,
+    uint64_t cell_count,
+    double *partials,
+    uint64_t blocks)
+{
+    __shared__ double shared0[BLOCK_SIZE];
+    __shared__ double shared1[BLOCK_SIZE];
+    double v0 = 0.0;
+    double v1 = 0.0;
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < cell_count; idx += stride) {
+        if (!active_mask || active_mask[idx] != 0) {
+            const Vec3 m = read_vec<Scalar>(m_new_field, idx);
+            const Vec3 h = read_vec<Scalar>(h_new_field, idx);
+            const Vec3 g_new = scale3(tangent_proj(m, h), -1.0);
+            const Vec3 d_old = read_vec<Scalar>(dir_field, idx);
+            const Vec3 d_trans = tangent_proj(m, d_old);
+            const Vec3 d_new = add3(g_new, scale3(d_trans, beta));
+            static_cast<Scalar *>(dir_field.x)[idx] = static_cast<Scalar>(d_new.x);
+            static_cast<Scalar *>(dir_field.y)[idx] = static_cast<Scalar>(d_new.y);
+            static_cast<Scalar *>(dir_field.z)[idx] = static_cast<Scalar>(d_new.z);
+            const Vec3 d_stored = read_vec<Scalar>(dir_field, idx);
+            v0 += dot3(d_stored, d_stored);
+            const double ms_i = ms_field ? ms_field[idx] : uniform_ms;
+            const double phi_i = volume_fraction ? volume_fraction[idx] : 1.0;
+            const double vol_i = cell_volume * phi_i;
+            if (isfinite(ms_i) && ms_i > 0.0 && isfinite(vol_i) && vol_i > 0.0) {
+                v1 += -(MU0 * ms_i * vol_i) * dot3(d_stored, g_new);
+            }
+        } else {
+            const Scalar zero = static_cast<Scalar>(0.0);
+            static_cast<Scalar *>(dir_field.x)[idx] = zero;
+            static_cast<Scalar *>(dir_field.y)[idx] = zero;
+            static_cast<Scalar *>(dir_field.z)[idx] = zero;
+        }
+    }
+    shared0[threadIdx.x] = v0;
+    shared1[threadIdx.x] = v1;
+    __syncthreads();
+    for (int offset = BLOCK_SIZE / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            shared0[threadIdx.x] += shared0[threadIdx.x + offset];
+            shared1[threadIdx.x] += shared1[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partials[0ULL * blocks + blockIdx.x] = shared0[0];
+        partials[1ULL * blocks + blockIdx.x] = shared1[0];
+    }
+}
+
+template <typename Scalar>
 __global__ void evaluate_metrics_kernel(
     SingleLayerBbMetricsParams p,
     double *partials,
@@ -904,6 +1084,38 @@ bool ensure_single_layer_bb_scratch(Context &ctx, uint64_t blocks) {
     return true;
 }
 
+template <typename Scalar>
+bool ensure_single_layer_ncg_dir(Context &ctx) {
+    if (ctx.single_layer_ncg_dir.x != nullptr &&
+        ctx.single_layer_ncg_dir.y != nullptr &&
+        ctx.single_layer_ncg_dir.z != nullptr) {
+        return true;
+    }
+    const bool setup_extension = ctx.gpu_workspace_observed_step_count == 0;
+    if (setup_extension) {
+        ctx.gpu_workspace_setup_complete = false;
+    }
+    const uint64_t bytes = ctx.cell_count * static_cast<uint64_t>(sizeof(Scalar));
+    void **ptrs[3] = {
+        &ctx.single_layer_ncg_dir.x,
+        &ctx.single_layer_ncg_dir.y,
+        &ctx.single_layer_ncg_dir.z,
+    };
+    for (int c = 0; c < 3; ++c) {
+        if (*ptrs[c] == nullptr) {
+            const cudaError_t err = context_gpu_workspace_cuda_malloc(ctx, ptrs[c], bytes);
+            if (err != cudaSuccess) {
+                set_cuda_error(ctx, "allocate single-layer NCG direction", err);
+                return false;
+            }
+        }
+    }
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
 void invalidate_single_layer_bb_state(Context &ctx) {
     ctx.single_layer_bb_evaluation_valid = false;
     ctx.fsal_valid = false;
@@ -1082,23 +1294,34 @@ bool run_single_layer_bb_typed(
         return true;
     }
 
-    if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL) {
+    if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL) {
         if (!ctx.single_layer_bb_history_valid) {
-            ctx.last_error = "resident single-layer BB trial has no accepted state";
+            ctx.last_error = "resident single-layer minimizer trial has no accepted state";
             return false;
         }
         if (!std::isfinite(lambda) || lambda <= 0.0) {
-            ctx.last_error = "resident single-layer BB trial requires a positive finite step";
+            ctx.last_error = "resident single-layer minimizer trial requires a positive finite step";
             return false;
         }
         if (!ensure_single_layer_bb_scratch(ctx, blocks)) {
             return false;
         }
+        DeviceVectorField dir_field = ctx.k1;
+        if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL) {
+            if (!ctx.single_layer_ncg_dir.x ||
+                !ctx.single_layer_ncg_dir.y ||
+                !ctx.single_layer_ncg_dir.z) {
+                ctx.last_error = "resident single-layer NCG trial requires initialized direction";
+                return false;
+            }
+            dir_field = ctx.single_layer_ncg_dir;
+        }
         invalidate_single_layer_bb_state(ctx);
         trial_retract_kernel<Scalar><<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
             ctx.m,
             ctx.gpu_transport_pre_step_m,
-            ctx.k1,
+            dir_field,
             ctx.has_active_mask ? ctx.active_mask : nullptr,
             ctx.cell_count,
             lambda,
@@ -1116,7 +1339,7 @@ bool run_single_layer_bb_typed(
                 trial_status,
                 sizeof(trial_status),
                 stream,
-                "resident single-layer BB trial reduction")) {
+                "resident single-layer minimizer trial reduction")) {
             return false;
         }
         for (uint64_t k = 0; k < count; ++k) {
@@ -1127,6 +1350,169 @@ bool run_single_layer_bb_typed(
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
         fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(trial_status));
         fullmag_fdm_record_control_scalar_host_sync(ctx);
+        return true;
+    }
+
+    if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET) {
+        if (!ctx.single_layer_bb_evaluation_valid) {
+            ctx.last_error = "resident single-layer NCG reset requires a fresh evaluated state";
+            return false;
+        }
+        if (!ensure_single_layer_bb_scratch(ctx, blocks) ||
+            !ensure_single_layer_ncg_dir<Scalar>(ctx)) {
+            return false;
+        }
+        const double *vol_frac = (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr)
+            ? ctx.volume_fraction
+            : nullptr;
+        ncg_reset_dir_kernel<Scalar><<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
+            ctx.m,
+            ctx.work,
+            ctx.single_layer_ncg_dir,
+            ctx.has_active_mask ? ctx.active_mask : nullptr,
+            ctx.ms_field,
+            vol_frac,
+            ctx.Ms,
+            ctx.dx * ctx.dy * ctx.dz,
+            ctx.cell_count,
+            ctx.single_layer_bb_partials,
+            blocks);
+        finish_two_sums_kernel<<<2U, BLOCK_SIZE, 0, stream>>>(
+            ctx.single_layer_bb_partials,
+            ctx.single_layer_bb_scalars,
+            blocks);
+        double dir_stats[2] = {0.0, 0.0};
+        if (!readback_bb_scalars_pinned(
+                ctx,
+                ctx.single_layer_bb_scalars,
+                dir_stats,
+                sizeof(dir_stats),
+                stream,
+                "resident single-layer NCG reset reduction")) {
+            return false;
+        }
+        for (uint64_t k = 0; k < count; ++k) {
+            out[k] = 0.0;
+        }
+        out[0] = dir_stats[0];
+        out[1] = dir_stats[1];
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(dir_stats));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+        return true;
+    }
+
+    if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
+        if (!ctx.single_layer_bb_evaluation_valid || !ctx.single_layer_bb_history_valid) {
+            ctx.last_error = "resident single-layer NCG update requires evaluated state and history";
+            return false;
+        }
+        if (!ensure_single_layer_bb_scratch(ctx, blocks) ||
+            !ensure_single_layer_ncg_dir<Scalar>(ctx)) {
+            return false;
+        }
+        const double *vol_frac = (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr)
+            ? ctx.volume_fraction
+            : nullptr;
+        const bool force_restart = (lambda >= 0.5);
+        double beta = 0.0;
+        if (!force_restart) {
+            ncg_pr_terms_kernel<Scalar><<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
+                ctx.m,
+                ctx.work,
+                ctx.k1,
+                ctx.has_active_mask ? ctx.active_mask : nullptr,
+                ctx.ms_field,
+                vol_frac,
+                ctx.Ms,
+                ctx.dx * ctx.dy * ctx.dz,
+                ctx.cell_count,
+                ctx.single_layer_bb_partials,
+                blocks);
+            finish_two_sums_kernel<<<2U, BLOCK_SIZE, 0, stream>>>(
+                ctx.single_layer_bb_partials,
+                ctx.single_layer_bb_scalars,
+                blocks);
+            double pr_terms[2] = {0.0, 0.0};
+            if (!readback_bb_scalars_pinned(
+                    ctx,
+                    ctx.single_layer_bb_scalars,
+                    pr_terms,
+                    sizeof(pr_terms),
+                    stream,
+                    "resident single-layer NCG PR+ reduction")) {
+                return false;
+            }
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(pr_terms));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+            if (std::isfinite(pr_terms[0]) && std::isfinite(pr_terms[1]) && pr_terms[1] > 0.0) {
+                beta = std::max(0.0, pr_terms[0] / pr_terms[1]);
+            }
+        }
+        ncg_update_dir_kernel<Scalar><<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
+            ctx.m,
+            ctx.work,
+            ctx.single_layer_ncg_dir,
+            ctx.has_active_mask ? ctx.active_mask : nullptr,
+            ctx.ms_field,
+            vol_frac,
+            ctx.Ms,
+            ctx.dx * ctx.dy * ctx.dz,
+            beta,
+            ctx.cell_count,
+            ctx.single_layer_bb_partials,
+            blocks);
+        finish_two_sums_kernel<<<2U, BLOCK_SIZE, 0, stream>>>(
+            ctx.single_layer_bb_partials,
+            ctx.single_layer_bb_scalars,
+            blocks);
+        double dir_stats[2] = {0.0, 0.0};
+        if (!readback_bb_scalars_pinned(
+                ctx,
+                ctx.single_layer_bb_scalars,
+                dir_stats,
+                sizeof(dir_stats),
+                stream,
+                "resident single-layer NCG direction update reduction")) {
+            return false;
+        }
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(dir_stats));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+        if (!std::isfinite(dir_stats[1]) || dir_stats[1] >= 0.0) {
+            ncg_reset_dir_kernel<Scalar><<<grid_blocks, BLOCK_SIZE, 0, stream>>>(
+                ctx.m,
+                ctx.work,
+                ctx.single_layer_ncg_dir,
+                ctx.has_active_mask ? ctx.active_mask : nullptr,
+                ctx.ms_field,
+                vol_frac,
+                ctx.Ms,
+                ctx.dx * ctx.dy * ctx.dz,
+                ctx.cell_count,
+                ctx.single_layer_bb_partials,
+                blocks);
+            finish_two_sums_kernel<<<2U, BLOCK_SIZE, 0, stream>>>(
+                ctx.single_layer_bb_partials,
+                ctx.single_layer_bb_scalars,
+                blocks);
+            if (!readback_bb_scalars_pinned(
+                    ctx,
+                    ctx.single_layer_bb_scalars,
+                    dir_stats,
+                    sizeof(dir_stats),
+                    stream,
+                    "resident single-layer NCG descent reset reduction")) {
+                return false;
+            }
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(dir_stats));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+        }
+        for (uint64_t k = 0; k < count; ++k) {
+            out[k] = 0.0;
+        }
+        out[0] = dir_stats[0];
+        out[1] = dir_stats[1];
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
         return true;
     }
 
@@ -1205,13 +1591,16 @@ bool context_single_layer_bb(
         ctx.last_error = "resident single-layer BB requires a non-empty single-grid context";
         return false;
     }
-    if (op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE) {
+    if (op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
         ctx.last_error = "resident single-layer BB operation out of range";
         return false;
     }
     const bool needs_output =
         op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE ||
-        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL;
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE;
     if (needs_output && (out == nullptr || count != FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1)) {
         ctx.last_error = "resident single-layer BB scalar count mismatch";
         return false;

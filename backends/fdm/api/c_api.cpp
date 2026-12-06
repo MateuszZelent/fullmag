@@ -4251,7 +4251,7 @@ int fullmag_fdm_backend_single_layer_bb_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
     auto &ctx = *reinterpret_cast<Context *>(handle);
-    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE) {
+    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
         ctx.last_error =
             "resident single-layer BB requires a single-grid context and valid operation";
         return FULLMAG_FDM_ERR_INVALID;
@@ -4297,7 +4297,9 @@ int fullmag_fdm_backend_single_layer_bb_v1(
         }
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
-    } else if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL) {
+    } else if (
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL ||
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
     }

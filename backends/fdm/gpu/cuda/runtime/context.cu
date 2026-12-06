@@ -3953,6 +3953,7 @@ void context_free_device(Context &ctx) {
     (void)free_multilayer_plan_v2(ctx);
     if (ctx.single_layer_bb_partials) cudaFree(ctx.single_layer_bb_partials);
     if (ctx.single_layer_bb_scalars) cudaFree(ctx.single_layer_bb_scalars);
+    free_vector_field(ctx.single_layer_ncg_dir);
     ctx.single_layer_bb_history_valid = false;
     ctx.single_layer_bb_evaluation_valid = false;
     ctx.single_layer_bb_partials = nullptr;

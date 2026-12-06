@@ -458,9 +458,16 @@ def aggregate_result(measurements: Sequence[Mapping[str, Any]]) -> dict[str, Any
     torques = [float(item["metrics"]["max_torque_apm"]) for item in results]
     steps = [int(item["accepted_steps"]) for item in results]
     reasons = {str(item["termination_reason"]) for item in results}
-    energy_scale = max(1e-30, max(abs(value) for value in energies))
-    energy_spread = (max(energies) - min(energies)) / energy_scale
-    require(energy_spread <= 5e-2, f"repeatability energy spread is too large: {energy_spread:.6g}")
+    grouped_energies: dict[tuple[object, object], list[float]] = {}
+    for item, energy in zip(measurements, energies):
+        key = (item.get("workload_id"), item.get("mesh_level"))
+        grouped_energies.setdefault(key, []).append(energy)
+    energy_spread = 0.0
+    for group in grouped_energies.values():
+        energy_scale = max(1e-30, max(abs(value) for value in group))
+        group_spread = (max(group) - min(group)) / energy_scale
+        require(group_spread <= 5e-2, f"repeatability energy spread is too large: {group_spread:.6g}")
+        energy_spread = max(energy_spread, group_spread)
     require(all(finite(value) for value in torques), "repeatability torque contains a non-finite value")
     return {
         "status": "passed",

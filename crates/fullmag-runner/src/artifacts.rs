@@ -10880,24 +10880,24 @@ mod tests {
         };
 
         let metadata = write_final_execution_test_metadata_without_fem_policy(
-            "cuda-fdm-ncg-realization",
-            &problem,
-            &plan,
-            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
-        )
-        .expect("CUDA FDM NCG metadata should accept the host-orchestrated realization");
-        assert_eq!(
-            metadata["execution_provenance"]["energy_minimizer_realization"],
-            "cuda_fdm_host_tangent_gradient"
-        );
-
-        let error = write_final_execution_test_metadata_without_fem_policy(
             "cuda-fdm-ncg-native-realization",
             &problem,
             &plan,
             provenance("native_cuda_nonlinear_cg"),
         )
-        .expect_err("CUDA FDM metadata must reject the FEM GPU native realization ID");
+        .expect("CUDA FDM NCG metadata should accept the device-resident realization");
+        assert_eq!(
+            metadata["execution_provenance"]["energy_minimizer_realization"],
+            "native_cuda_nonlinear_cg"
+        );
+
+        let error = write_final_execution_test_metadata_without_fem_policy(
+            "cuda-fdm-ncg-host-realization",
+            &problem,
+            &plan,
+            provenance(crate::relaxation::CUDA_FDM_HOST_DIRECT_MINIMIZER_REALIZATION),
+        )
+        .expect_err("CUDA FDM NCG metadata must reject the host-orchestrated realization ID");
         assert!(error.to_string().contains("realization mismatch"));
     }
 

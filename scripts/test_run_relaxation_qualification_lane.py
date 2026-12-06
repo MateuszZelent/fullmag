@@ -234,13 +234,41 @@ def test_aggregate_result_rejects_unrepeatable_energy() -> None:
         lane.aggregate_result(records)
 
 
-def test_contract_matches_runtime_realizations_and_fem_gpu_direction_policies() -> None:
-    from scripts.relaxation_qualification_contract import direction_policy, realization_id
+def test_aggregate_result_computes_repeatability_per_workload_and_mesh() -> None:
+    records = [
+        {"workload_id": "lane.fp64.alg.macrospin", "mesh_level": "coarse", "result": {"metrics": {"energy_j": -1.2e-17, "max_torque_apm": 1e-3, "max_torque_t": 1e-9, "mx": 0.0, "my": 0.0, "mz": 1.0}, "accepted_steps": 10, "termination_reason": "torque"}},
+        {"workload_id": "lane.fp64.alg.macrospin", "mesh_level": "coarse", "result": {"metrics": {"energy_j": -1.2e-17, "max_torque_apm": 1e-3, "max_torque_t": 1e-9, "mx": 0.0, "my": 0.0, "mz": 1.0}, "accepted_steps": 10, "termination_reason": "torque"}},
+        {"workload_id": "lane.fp64.alg.exchange_demag", "mesh_level": "coarse", "result": {"metrics": {"energy_j": -5.2e-18, "max_torque_apm": 1e-3, "max_torque_t": 1e-9, "mx": 1.0, "my": 0.0, "mz": 0.0}, "accepted_steps": 20, "termination_reason": "torque"}},
+        {"workload_id": "lane.fp64.alg.exchange_demag", "mesh_level": "coarse", "result": {"metrics": {"energy_j": -5.2e-18, "max_torque_apm": 1e-3, "max_torque_t": 1e-9, "mx": 1.0, "my": 0.0, "mz": 0.0}, "accepted_steps": 20, "termination_reason": "torque"}},
+    ]
+    summary = lane.aggregate_result(records)
+    assert summary["metrics"]["repeatability_energy_relative_spread"] == 0.0
 
-    assert realization_id("fdm_gpu_production", "projected_gradient_bb") == "native_cuda_pgbb"
-    assert realization_id("fdm_gpu_production", "nonlinear_cg") == "cuda_fdm_host_tangent_gradient"
-    assert realization_id("fem_gpu_public", "projected_gradient_bb") == "native_cuda_pgbb"
-    assert realization_id("fem_gpu_public", "nonlinear_cg") == "native_cuda_nonlinear_cg"
-    assert direction_policy("fem_gpu_public", "projected_gradient_bb") == "device_exchange_mass_preconditioned"
-    assert direction_policy("fem_gpu_public", "nonlinear_cg") == "device_tangent_gradient"
-    assert direction_policy("fem_gpu_public", "llg_overdamped") == "not_applicable"
+
+def test_contract_matches_runtime_realizations_and_fem_gpu_direction_policies() -> None:
+    binding_fdm_ncg = lane.MATRIX.canonical_binding(
+        lane="fdm_gpu_production",
+        algorithm="nonlinear_cg",
+        workload_ids=["fdm_gpu_production.fp64.nonlinear_cg.macrospin"],
+        mesh_levels=("coarse", "medium", "fine"),
+    )
+    assert binding_fdm_ncg["realization_id"] == "native_cuda_nonlinear_cg"
+    assert binding_fdm_ncg["direction_policy"] == "device_tangent_gradient"
+
+    binding_fem_pgbb = lane.MATRIX.canonical_binding(
+        lane="fem_gpu_public",
+        algorithm="projected_gradient_bb",
+        workload_ids=["fem_gpu_public.fp64.projected_gradient_bb.macrospin"],
+        mesh_levels=("coarse", "medium", "fine"),
+    )
+    assert binding_fem_pgbb["realization_id"] == "native_cuda_pgbb"
+    assert binding_fem_pgbb["direction_policy"] == "device_exchange_mass_preconditioned"
+
+    binding_fem_ncg = lane.MATRIX.canonical_binding(
+        lane="fem_gpu_public",
+        algorithm="nonlinear_cg",
+        workload_ids=["fem_gpu_public.fp64.nonlinear_cg.macrospin"],
+        mesh_levels=("coarse", "medium", "fine"),
+    )
+    assert binding_fem_ncg["realization_id"] == "native_cuda_nonlinear_cg"
+    assert binding_fem_ncg["direction_policy"] == "device_tangent_gradient"

@@ -44,7 +44,7 @@ REALIZATION_IDS = {
     },
     "nonlinear_cg": {
         "fdm_cpu_reference": "cpu_soa_tangent_gradient",
-        "fdm_gpu_production": "cuda_fdm_host_tangent_gradient",
+        "fdm_gpu_production": "native_cuda_nonlinear_cg",
         "fem_cpu_public": "native_mfem_nonlinear_cg",
         "fem_gpu_public": "native_cuda_nonlinear_cg",
     },
