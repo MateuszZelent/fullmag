@@ -465,6 +465,27 @@ pub fn sample_compute_node_for_identity(
     })
 }
 
+/// Probe a host before a ledger exists for FDM-only GPU/CPU builds that use a
+/// `host_resource_ledger_policy.v1` ledger (without native FEM readiness).
+pub fn sample_compute_node_for_identity_without_readiness(
+    node_id: String,
+    runtime_owner_id: String,
+    owner_epoch: u64,
+    host_owner: &HostInventoryOwnerDescriptor,
+    previous: Option<&ComputeNodeSnapshot>,
+) -> Result<ComputeNodeSnapshot> {
+    sample_compute_node_with_advanced_timestamp(previous, move || {
+        sample_compute_node_inner(
+            node_id.clone(),
+            runtime_owner_id.clone(),
+            owner_epoch,
+            Some(host_owner),
+            previous,
+            None,
+        )
+    })
+}
+
 const SAMPLE_TIMESTAMP_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const SAMPLE_TIMESTAMP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 

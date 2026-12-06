@@ -1159,6 +1159,7 @@ dependencies = [
  "fullmag-build-info",
  "fullmag-ir",
  "fullmag-plan",
+ "fullmag-postprocess-sys",
  "fullmag-quantities",
  "fullmag-runner",
  "fullmag-runtime-control",
@@ -1170,6 +1171,7 @@ dependencies = [
  "hdf5",
  "libc",
  "png 0.17.16",
+ "rayon",
  "rusqlite",
  "rustfft",
  "serde",
@@ -1362,6 +1364,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "fullmag-postprocess-sys"
+version = "0.1.0"
 
 [[package]]
 name = "fullmag-py-core"

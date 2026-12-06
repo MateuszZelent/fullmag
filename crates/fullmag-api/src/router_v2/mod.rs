@@ -212,6 +212,18 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/analysis/postprocessing/trajectories/frame",
             post(handlers::analysis::get_postprocessing_trajectory_frame),
         )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/device-info",
+            get(handlers::analysis::get_postprocessing_device_info),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/fem-dispersion",
+            post(handlers::analysis::run_postprocessing_fem_dispersion),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/als-baseline",
+            post(handlers::analysis::run_postprocessing_als_baseline),
+        )
         // Sessionless Analysis Data-Plane routes (Decision 1B)
         .route(
             "/v2/analysis/postprocessing/trajectories/list",
@@ -232,6 +244,18 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/analysis/postprocessing/trajectories/frame",
             post(handlers::analysis::get_postprocessing_trajectory_frame),
+        )
+        .route(
+            "/v2/analysis/postprocessing/device-info",
+            get(handlers::analysis::get_postprocessing_device_info),
+        )
+        .route(
+            "/v2/analysis/postprocessing/fem-dispersion",
+            post(handlers::analysis::run_postprocessing_fem_dispersion),
+        )
+        .route(
+            "/v2/analysis/postprocessing/als-baseline",
+            post(handlers::analysis::run_postprocessing_als_baseline),
         )
         .route(
             "/v2/analysis/runs/:run_id/tables",

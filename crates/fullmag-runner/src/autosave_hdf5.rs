@@ -202,6 +202,9 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
                 &manifest.table_quantities,
             )?;
         }
+        if !current.index.is_empty() {
+            write_json_bytes(&current.stage_group, "index_json", &current.index)?;
+        }
         if manifest.layout == AutosaveLayoutIR::Continuous {
             let continuous = require_group(&current.file, "continuous")?;
             let name = format!("stage_{:04}_index_json", manifest.stage_index);
