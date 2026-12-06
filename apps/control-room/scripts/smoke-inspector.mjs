@@ -2183,6 +2183,31 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     const distance = Math.hypot(...position.map((value, index) => value - target[index]));
     return Number.isFinite(distance) && distance > 0 && distance < maximumDistance;
   }, axisLength * 100, { timeout: 10_000 });
+  // Fitting includes the empty scene bounds. At that distance the thin
+  // production handle can be under one device pixel away from a missed hit.
+  // Zoom with native wheel input before Move so the test uses a real hit
+  // without depending on Chromium's fractional pointer-coordinate rounding.
+  const projectedShaftRadius = (diagnostics) => {
+    const distance = Math.hypot(...diagnostics.cameraPosition.map(
+      (coordinate, axis) => coordinate - diagnostics.cameraTarget[axis]));
+    return (axisLength * 0.035 * diagnostics.canvasRect.height) /
+      (2 * Math.tan(42 * Math.PI / 360) * distance);
+  };
+  let framed = await readViewportProjectionDiagnostics(page);
+  for (let attempt = 0; attempt < 8 && projectedShaftRadius(framed) < 2; attempt += 1) {
+    const rect = framed.canvasRect;
+    await page.mouse.move(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    await page.mouse.wheel(0, -700);
+    await page.waitForFunction((previous) => {
+      const current = document.querySelector(".fm-viewport-3d")
+        ?.getAttribute("data-camera-position")?.trim().split(/\s+/).map(Number);
+      return current?.length === 3 && current.some(
+        (coordinate, axis) => Math.abs(coordinate - previous[axis]) > 1e-12);
+    }, framed.cameraPosition, { timeout: 5_000 });
+    framed = await readViewportProjectionDiagnostics(page);
+  }
+  assert(projectedShaftRadius(framed) >= 2,
+    "The production X-axis handle is too small for a stable native pointer hit.");
   const moveAction = page.locator('button[data-action-id="builder-tool-move"]');
   await moveAction.waitFor({ state: "visible", timeout: 60_000 });
   await moveAction.click();
