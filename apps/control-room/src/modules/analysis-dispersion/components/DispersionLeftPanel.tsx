@@ -12,6 +12,7 @@ import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import {
+  buildFourierDispersionHeatmap,
   formatScientificNumber,
   regimeDisplayLabel,
   resolveDispersionBundle,
@@ -35,6 +36,10 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
+  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const nativeFourierGrid = nativeFourierSpectrum
+    ? buildFourierDispersionHeatmap(nativeFourierSpectrum)
+    : null;
 
   const bundle = resolveDispersionBundle({
     activeSource,
@@ -49,6 +54,8 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     angleDeg,
     surfaceGridSize: 20,
     ifcGridSize: 24,
+    nativeFourierHeatmap: nativeFourierGrid?.heatmap1D ?? null,
+    nativeFourierPoints: nativeFourierGrid?.simulated1DPoints,
   });
 
   return (

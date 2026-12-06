@@ -16,10 +16,13 @@ import {
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   buildDispersion3DScene,
+  buildFourierDispersionHeatmap,
   DEFAULT_DISPERSION_MATERIAL,
+  DISPERSION_MATERIAL_PRESETS,
   formatScientificNumber,
   generateDispersionPythonSnippet,
   handleDispersionPointPick,
+  parseNativeFourierSpectrumPayload,
   resolveDispersionBundle,
 } from "./dispersionModel";
 import { createDispersionModuleStore } from "./dispersionStore";
@@ -379,5 +382,66 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     const commandIds = (dispersionAnalysisPlugin.commands ?? []).map((c) => c.id);
     expect(commandIds).toContain("analysis.dispersion.export-png");
     expect(commandIds).toContain("analysis.dispersion.export-3d");
+  });
+
+  it("parses eigen_fourier_spectrum.v1, synthesizes I(k, f) heatmap, and matches CoFeB SP4 Kittel f(0)=1.067 GHz", () => {
+    const cofebSp4 = DISPERSION_MATERIAL_PRESETS.find((p) => p.id === "cofeb_sp4");
+    expect(cofebSp4).toBeDefined();
+    const f0 = evalKalinikosSlavinFreqGHz(
+      0,
+      0,
+      { ...DEFAULT_DISPERSION_MATERIAL, ...cofebSp4!.patch },
+      0,
+      "dipolar_saddle",
+    );
+    expect(f0).toBeCloseTo(1.0665, 2);
+
+    const parsed = parseNativeFourierSpectrumPayload({
+      schema_version: "eigen_fourier_spectrum.v1",
+      weighting: "fem_volume",
+      components: ["x", "y", "z"],
+      k_vectors_rad_per_m: [
+        [-20e6, 0, 0],
+        [-10e6, 0, 0],
+        [0, 0, 0],
+        [10e6, 0, 0],
+        [20e6, 0, 0],
+      ],
+      modes: [
+        {
+          mode_index: 0,
+          frequency_hz: 1.07e9,
+          intensity_total: [0.05, 0.2, 1.0, 0.2, 0.05],
+          intensity_by_component: {
+            x: [0.01, 0.05, 0.6, 0.05, 0.01],
+            y: [0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [0.04, 0.15, 0.4, 0.15, 0.04],
+          },
+        },
+        {
+          mode_index: 1,
+          frequency_hz: 1.8e9,
+          intensity_total: [1.0, 0.15, 0.02, 0.15, 1.0],
+          intensity_by_component: {
+            x: [0.6, 0.1, 0.01, 0.1, 0.6],
+            y: [0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [0.4, 0.05, 0.01, 0.05, 0.4],
+          },
+        },
+      ],
+    });
+    expect(parsed).not.toBeNull();
+    const grid = buildFourierDispersionHeatmap(parsed!, {
+      component: "total",
+      broadeningGHz: 0.1,
+      nFreqBins: 80,
+    });
+    expect(grid.axisLabel).toBe("k_x (rad/μm)");
+    expect(grid.nK).toBe(5);
+    expect(grid.nF).toBe(80);
+    expect(grid.modePeaks).toHaveLength(2);
+    expect(grid.modePeaks[0]!.kCoordRadPerUm).toBeCloseTo(0, 6);
+    expect(Math.abs(grid.modePeaks[1]!.kCoordRadPerUm)).toBeCloseTo(20, 6);
+    expect(grid.simulated1DPoints.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -15,6 +15,7 @@ import {
   type DispersionMaterialPresetId,
   type DispersionSelectedPoint,
   type DispersionUiRegime,
+  type NativeEigenFourierSpectrumPayload,
 } from "./dispersionModel";
 
 export interface DispersionExportDialogState {
@@ -39,6 +40,7 @@ export interface DispersionModuleState {
   readonly zoom: number;
   readonly selectedPoint: DispersionSelectedPoint | null;
   readonly exportDialog: DispersionExportDialogState | null;
+  readonly nativeFourierSpectrum: NativeEigenFourierSpectrumPayload | null;
 }
 
 export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
@@ -61,6 +63,7 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   zoom: 1.0,
   selectedPoint: null,
   exportDialog: null,
+  nativeFourierSpectrum: null,
 };
 
 type Listener = () => void;
@@ -114,6 +117,14 @@ export class DispersionModuleStore {
       ...this.state,
       selectedPoint: null,
       f0GHz: null,
+    });
+  }
+
+  setNativeFourierSpectrum(payload: NativeEigenFourierSpectrumPayload | null): void {
+    if (this.state.nativeFourierSpectrum === payload) return;
+    this.commit({
+      ...this.state,
+      nativeFourierSpectrum: payload,
     });
   }
 

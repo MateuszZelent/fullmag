@@ -1267,6 +1267,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_frequency_domain_eigen_spectrum_v3),
         )
         .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+            get(handlers::analysis::get_frequency_domain_eigen_fourier_spectrum_v1),
+        )
+        .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/branches.v2",
             get(handlers::analysis::get_frequency_domain_eigen_branches_v2),
         )
