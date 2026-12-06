@@ -708,12 +708,40 @@ pub(super) fn validate_native_open_airbox_k0_result_identity(
     expected_robin_beta: f64,
     gpu_attestation: Option<&NativeModalGpuAttestation>,
 ) -> Result<(), RunError> {
+    validate_native_open_airbox_k0_result_identity_with_kind(
+        result_raw,
+        diagnostics_raw,
+        "robin",
+        expected_boundary_gauge_digest,
+        expected_boundary_marker,
+        expected_robin_beta,
+        gpu_attestation,
+    )
+}
+
+pub(super) fn validate_native_open_airbox_k0_result_identity_with_kind(
+    result_raw: &str,
+    diagnostics_raw: Option<&str>,
+    expected_boundary_kind: &str,
+    expected_boundary_gauge_digest: &str,
+    expected_boundary_marker: u32,
+    expected_robin_beta: f64,
+    gpu_attestation: Option<&NativeModalGpuAttestation>,
+) -> Result<(), RunError> {
+    let expected_outer_boundary_kind =
+        super::eigen_shared_domain_geometry::shared_domain_outer_boundary_kind_label(
+            expected_boundary_kind,
+        );
     let expected_digest = parse_prefixed_sha256(expected_boundary_gauge_digest).ok_or_else(|| {
         RunError {
             message: "native open-airbox expected boundary gauge digest is invalid".to_string(),
         }
     })?;
-    if !expected_robin_beta.is_finite() || expected_robin_beta <= 0.0 {
+    let beta_required_positive = expected_boundary_kind != "dirichlet";
+    if !expected_robin_beta.is_finite()
+        || (beta_required_positive && expected_robin_beta <= 0.0)
+        || (!beta_required_positive && expected_robin_beta < 0.0)
+    {
         return Err(RunError {
             message: "native open-airbox expected Robin beta is invalid".to_string(),
         });
@@ -726,10 +754,16 @@ pub(super) fn validate_native_open_airbox_k0_result_identity(
     let result_object = result.as_object().ok_or_else(|| RunError {
         message: "native open-airbox result JSON must be an object".to_string(),
     })?;
-    require_open_airbox_result_identity_fields(result_object, expected_boundary_gauge_digest)?;
+    require_open_airbox_result_identity_fields(
+        result_object,
+        expected_outer_boundary_kind,
+        expected_boundary_gauge_digest,
+    )?;
     validate_optional_open_airbox_identity_fields(
         result_object,
         "result_json",
+        expected_boundary_kind,
+        expected_outer_boundary_kind,
         expected_boundary_gauge_digest,
         expected_boundary_marker,
         expected_robin_beta,
@@ -745,6 +779,8 @@ pub(super) fn validate_native_open_airbox_k0_result_identity(
             validate_optional_open_airbox_identity_fields(
                 diagnostics_object,
                 "diagnostics_json",
+                expected_boundary_kind,
+                expected_outer_boundary_kind,
                 expected_boundary_gauge_digest,
                 expected_boundary_marker,
                 expected_robin_beta,
@@ -792,11 +828,12 @@ pub(super) fn validate_native_open_airbox_k0_result_identity(
 
 fn require_open_airbox_result_identity_fields(
     object: &serde_json::Map<String, serde_json::Value>,
+    expected_outer_boundary_kind: &str,
     expected_boundary_gauge_digest: &str,
 ) -> Result<(), RunError> {
     for (key, expected) in [
         ("demag_kind", "open_airbox_k0"),
-        ("outer_boundary_kind", "poisson_robin"),
+        ("outer_boundary_kind", expected_outer_boundary_kind),
         ("boundary_gauge_digest", expected_boundary_gauge_digest),
     ] {
         let value = object.get(key).and_then(serde_json::Value::as_str);
@@ -814,15 +851,17 @@ fn require_open_airbox_result_identity_fields(
 fn validate_optional_open_airbox_identity_fields(
     object: &serde_json::Map<String, serde_json::Value>,
     source: &str,
+    expected_boundary_kind: &str,
+    expected_outer_boundary_kind: &str,
     expected_boundary_gauge_digest: &str,
     expected_boundary_marker: u32,
     expected_robin_beta: f64,
 ) -> Result<(), RunError> {
     for (key, expected) in [
         ("demag_kind", "open_airbox_k0"),
-        ("outer_boundary_kind", "poisson_robin"),
+        ("outer_boundary_kind", expected_outer_boundary_kind),
         ("boundary_gauge_digest", expected_boundary_gauge_digest),
-        ("boundary_kind", "robin"),
+        ("boundary_kind", expected_boundary_kind),
     ] {
         if let Some(value) = object.get(key) {
             if value.as_str() != Some(expected) {
@@ -845,12 +884,17 @@ fn validate_optional_open_airbox_identity_fields(
     }
     if let Some(value) = object.get("robin_beta") {
         let robin_beta = value.as_f64().unwrap_or(f64::NAN);
-        let relative_error = (robin_beta - expected_robin_beta).abs()
-            / robin_beta
-                .abs()
-                .max(expected_robin_beta.abs())
-                .max(f64::MIN_POSITIVE);
-        if !robin_beta.is_finite() || robin_beta <= 0.0 || relative_error > 1.0e-12 {
+        let beta_invalid = if expected_boundary_kind == "dirichlet" {
+            !robin_beta.is_finite() || (robin_beta - expected_robin_beta).abs() > 1.0e-12
+        } else {
+            let relative_error = (robin_beta - expected_robin_beta).abs()
+                / robin_beta
+                    .abs()
+                    .max(expected_robin_beta.abs())
+                    .max(f64::MIN_POSITIVE);
+            !robin_beta.is_finite() || robin_beta <= 0.0 || relative_error > 1.0e-12
+        };
+        if beta_invalid {
             return Err(RunError {
                 message: format!(
                     "native open-airbox {source} identity mismatch: expected robin_beta approximately {expected_robin_beta:?}, got {robin_beta:?}"
@@ -1369,7 +1413,17 @@ fn native_poisson_airbox_mode_from_payload(
     let frequency_hz = required_f64(mode, "frequency_hz")?;
     let omega_rad_s = required_f64(mode, "omega_rad_s")?;
     validate_native_modal_lambda_frequency_mapping(eigenvalue_imag, omega_rad_s, frequency_hz)?;
-    if eigenvalue_real.abs() > 1.0e-9 * eigenvalue_imag.abs().max(1.0) {
+    let real_eigenvalue_tolerance = 1.0e-9 * eigenvalue_imag.abs().max(1.0);
+    if matches!(plan.damping_policy, fullmag_ir::EigenDampingPolicyIR::Include) {
+        if eigenvalue_real > real_eigenvalue_tolerance {
+            return Err(RunError {
+                message: format!(
+                    "native Poisson-airbox damped mode has unstable positive real eigenvalue: {}",
+                    eigenvalue_real
+                ),
+            });
+        }
+    } else if eigenvalue_real.abs() > real_eigenvalue_tolerance {
         return Err(RunError {
             message: format!(
                 "native Poisson-airbox real-frequency-rotated mode has nonzero real eigenvalue: {}",
@@ -2059,7 +2113,11 @@ fn native_floquet_physical_mode_certificate_from_json(
         .filter(|value| {
             matches!(
                 *value,
-                "pure_neumann" | "poisson_robin" | "poisson_dirichlet"
+                "pure_neumann"
+                    | "poisson_robin"
+                    | "poisson_robin_local"
+                    | "poisson_dtn_robin"
+                    | "poisson_dirichlet"
             )
         })
         .map(str::to_owned)
@@ -2080,7 +2138,10 @@ fn native_floquet_physical_mode_certificate_from_json(
         })?;
     let poisson_policy_matches_boundary = match poisson_boundary_kind.as_str() {
         "pure_neumann" => poisson_gauge_policy == "require_invertible",
-        "poisson_robin" | "poisson_dirichlet" => poisson_gauge_policy == "none",
+        "poisson_robin"
+        | "poisson_robin_local"
+        | "poisson_dtn_robin"
+        | "poisson_dirichlet" => poisson_gauge_policy == "none",
         _ => false,
     };
     if gauge_policy_satisfied != poisson_policy_matches_boundary {
@@ -3215,5 +3276,82 @@ mod tests {
         assert_eq!(typed[0].vector, legacy[0].vector);
         assert_eq!(typed[0].vector.len(), 4);
         assert_eq!(typed[0].floquet_potential_real_split, Vec::new());
+    }
+
+    #[test]
+    fn poisson_airbox_damping_include_admits_passive_negative_real_eigenvalue_and_rejects_unstable() {
+        let mut plan = super::super::eigen_tests::minimal_native_modal_plan();
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+        let freq_hz = 13.740_375e9;
+        let omega = std::f64::consts::TAU * freq_hz;
+        let gamma_rad_s = 2.471_594_520e9;
+
+        let make_payload = |eigenvalue_real: f64| {
+            serde_json::json!({
+                "solver_adapter": "k0_poisson_airbox_cpu_schur_slepc",
+                "accepted_mode_count": 1,
+                "modes": [{
+                    "mode_index": 0,
+                    "q_dof_count": 4,
+                    "phi_dof_count": 2,
+                    "q_layout": "block_component_node",
+                    "eigenvalue_real": eigenvalue_real,
+                    "eigenvalue_imag": omega,
+                    "omega_rad_s": omega,
+                    "frequency_hz": freq_hz,
+                    "relative_residual": 1.0e-12,
+                    "magnetic_block_backward_error": 1.0e-12,
+                    "poisson_block_backward_error": 1.0e-12,
+                    "gauge_constraint_backward_error": null,
+                    "mode_q_real": [1.0, 0.0, 0.0, 0.0],
+                    "mode_q_imag": [0.0, 0.0, 1.0, 0.0],
+                    "mode_phi_real": [0.5, -0.5],
+                    "mode_phi_imag": [0.0, 0.0]
+                }]
+            })
+            .to_string()
+        };
+        let stiffness = DMatrix::<f64>::identity(4, 4);
+        let gyrotropic = vec![0.0; 16];
+        let mass = DMatrix::<f64>::identity(4, 4);
+
+        let damped = native_modal_modes_from_result_json(
+            &plan,
+            &make_payload(-gamma_rad_s),
+            Some((&stiffness, &gyrotropic, &mass)),
+            None,
+        )
+        .expect("damping_policy=Include must accept passive negative real eigenvalue (-Gamma)");
+        assert_eq!(damped.len(), 1);
+        assert_eq!(damped[0].eigenvalue_real, -gamma_rad_s);
+        assert_eq!(damped[0].eigenvalue_imag, omega);
+        assert_eq!(damped[0].frequency_hz, freq_hz);
+
+        let unstable = native_modal_modes_from_result_json(
+            &plan,
+            &make_payload(gamma_rad_s),
+            Some((&stiffness, &gyrotropic, &mass)),
+            None,
+        )
+        .expect_err("damping_policy=Include must still reject unstable positive real eigenvalue");
+        assert!(
+            unstable.message.contains("unstable positive real eigenvalue"),
+            "unexpected error: {}",
+            unstable.message
+        );
+
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
+        let ignored = native_modal_modes_from_result_json(
+            &plan,
+            &make_payload(-gamma_rad_s),
+            Some((&stiffness, &gyrotropic, &mass)),
+            None,
+        )
+        .expect_err("damping_policy=Ignore must still reject nonzero real eigenvalue");
+        assert!(
+            ignored.message.contains("nonzero real eigenvalue"),
+            "unexpected error: {}",
+            ignored.message
+        );
     }
 }

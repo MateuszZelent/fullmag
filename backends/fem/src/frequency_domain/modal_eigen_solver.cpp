@@ -762,6 +762,117 @@ bool json_has_top_level_field(
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+const FullmagFemModalInteractionsExtensionV1 *extract_modal_interactions_extension(
+    const FullmagFemModalSharedDomainPayload *payload) noexcept
+{
+    if (payload == nullptr) {
+        return nullptr;
+    }
+    constexpr std::size_t kMinV20Size =
+        offsetof(FullmagFemModalSharedDomainPayload, interactions_extension) +
+        sizeof(payload->interactions_extension);
+    if (payload->struct_size < kMinV20Size ||
+        payload->interactions_extension == nullptr) {
+        return nullptr;
+    }
+    return payload->interactions_extension;
+}
+
+bool modal_request_uses_perturbative_damping(
+    const ModalEigenRequest &request,
+    bool include_gilbert_damping) noexcept
+{
+    if (!include_gilbert_damping || request.poisson_airbox_shared_domain_enabled == 0) {
+        return false;
+    }
+    const FullmagFemModalInteractionsExtensionV1 *ext =
+        extract_modal_interactions_extension(request.poisson_airbox_shared_domain_payload);
+    return ext != nullptr &&
+        ((ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER) != 0u);
+}
+
+bool compute_perturbative_damping_rate_real_csr(
+    const PoissonAirboxSharedDomainCsrMatrix &d_qq,
+    const PoissonAirboxSharedDomainCsrMatrix &b_qq,
+    const std::complex<double> *q,
+    std::size_t q_count,
+    double omega_rad_s,
+    double *out_gamma_rad_s) noexcept
+{
+    if (out_gamma_rad_s == nullptr || q == nullptr || q_count == 0u ||
+        d_qq.row_count != q_count || d_qq.column_count != q_count ||
+        b_qq.row_count != q_count || b_qq.column_count != q_count ||
+        !std::isfinite(omega_rad_s) || omega_rad_s <= 0.0) {
+        return false;
+    }
+    std::complex<double> d_quad(0.0, 0.0);
+    std::complex<double> b_quad(0.0, 0.0);
+    for (std::size_t r = 0u; r < q_count; ++r) {
+        std::complex<double> d_row(0.0, 0.0);
+        for (std::uint32_t e = d_qq.row_offsets[r]; e < d_qq.row_offsets[r + 1u]; ++e) {
+            d_row += d_qq.values[e] * q[d_qq.column_indices[e]];
+        }
+        d_quad += std::conj(q[r]) * d_row;
+
+        std::complex<double> b_row(0.0, 0.0);
+        for (std::uint32_t e = b_qq.row_offsets[r]; e < b_qq.row_offsets[r + 1u]; ++e) {
+            b_row += b_qq.values[e] * q[b_qq.column_indices[e]];
+        }
+        b_quad += std::conj(q[r]) * b_row;
+    }
+    const double b_imag = std::abs(b_quad.imag());
+    if (!std::isfinite(d_quad.real()) || !std::isfinite(b_imag) || b_imag <= 1.0e-300) {
+        return false;
+    }
+    const double gamma_rate = omega_rad_s * std::max(0.0, d_quad.real()) / b_imag;
+    if (!std::isfinite(gamma_rate)) {
+        return false;
+    }
+    *out_gamma_rad_s = gamma_rate;
+    return true;
+}
+
+bool compute_perturbative_damping_rate_complex_csr(
+    const PoissonAirboxSharedDomainComplexCsrMatrix &d_qq,
+    const PoissonAirboxSharedDomainComplexCsrMatrix &b_qq,
+    const std::complex<double> *q,
+    std::size_t q_count,
+    double omega_rad_s,
+    double *out_gamma_rad_s) noexcept
+{
+    if (out_gamma_rad_s == nullptr || q == nullptr || q_count == 0u ||
+        d_qq.row_count != q_count || d_qq.column_count != q_count ||
+        b_qq.row_count != q_count || b_qq.column_count != q_count ||
+        !std::isfinite(omega_rad_s) || omega_rad_s <= 0.0) {
+        return false;
+    }
+    std::complex<double> d_quad(0.0, 0.0);
+    std::complex<double> b_quad(0.0, 0.0);
+    for (std::size_t r = 0u; r < q_count; ++r) {
+        std::complex<double> d_row(0.0, 0.0);
+        for (std::uint32_t e = d_qq.row_offsets[r]; e < d_qq.row_offsets[r + 1u]; ++e) {
+            d_row += d_qq.values[e] * q[d_qq.column_indices[e]];
+        }
+        d_quad += std::conj(q[r]) * d_row;
+
+        std::complex<double> b_row(0.0, 0.0);
+        for (std::uint32_t e = b_qq.row_offsets[r]; e < b_qq.row_offsets[r + 1u]; ++e) {
+            b_row += b_qq.values[e] * q[b_qq.column_indices[e]];
+        }
+        b_quad += std::conj(q[r]) * b_row;
+    }
+    const double b_imag = std::abs(b_quad.imag());
+    if (!std::isfinite(d_quad.real()) || !std::isfinite(b_imag) || b_imag <= 1.0e-300) {
+        return false;
+    }
+    const double gamma_rate = omega_rad_s * std::max(0.0, d_quad.real()) / b_imag;
+    if (!std::isfinite(gamma_rate)) {
+        return false;
+    }
+    *out_gamma_rad_s = gamma_rate;
+    return true;
+}
+
 std::string shared_domain_operator_provenance_json(
     const PoissonAirboxSharedDomainAssemblyResult &assembly,
     const char *scope)
@@ -771,13 +882,22 @@ std::string shared_domain_operator_provenance_json(
         assembly.quadrature_provenance_json.empty()) {
         return {};
     }
+    const char *damping_mode =
+        assembly.damping_mode[0] != '\0' ? assembly.damping_mode : "ignore";
     return "\"shared_domain_operator_provenance\":{"
         "\"schema_version\":\"poisson_airbox_shared_domain_operator_provenance.v1\","
         "\"publisher_lane\":\"fem_cpu\","
         "\"scope\":\"" + escape_json_string(scope) + "\","
         "\"operator_digest\":\"" +
         escape_json_string(assembly.operator_digest) +
-        "\",\"quadrature\":" + assembly.quadrature_provenance_json + "}";
+        "\",\"damping_mode\":\"" + escape_json_string(damping_mode) +
+        "\",\"static_demag_p1_computed\":" +
+        std::string(assembly.static_demag_p1_computed ? "true" : "false") +
+        ",\"static_demag_p1_cache_hit\":" +
+        std::string(assembly.static_demag_p1_cache_hit ? "true" : "false") +
+        ",\"static_demag_p1_max_transverse_torque_a_per_m\":" +
+        format_double(assembly.static_demag_p1_max_transverse_torque_a_per_m) +
+        ",\"quadrature\":" + assembly.quadrature_provenance_json + "}";
 }
 #endif
 
@@ -2161,6 +2281,11 @@ bool floquet_cudss_request_is_conservative(const ModalEigenRequest &request)
     const bool damping_ignored =
         request.operator_request.damping_policy == nullptr ||
         std::strcmp(request.operator_request.damping_policy, "ignore") == 0;
+    const bool damping_included =
+        request.operator_request.damping_policy != nullptr &&
+        std::strcmp(request.operator_request.damping_policy, "include") == 0;
+    const bool perturbative_damping =
+        modal_request_uses_perturbative_damping(request, damping_included);
     const bool valid_alpha =
         std::isfinite(request.operator_request.alpha) &&
         request.operator_request.alpha >= 0.0;
@@ -2175,7 +2300,7 @@ bool floquet_cudss_request_is_conservative(const ModalEigenRequest &request)
         request.frequency_min_hz >= 0.0 &&
         request.frequency_max_hz > request.frequency_min_hz;
     return valid_alpha &&
-        damping_ignored &&
+        (damping_ignored || perturbative_damping) &&
         request.phase_convention == FrequencyDomainPhaseConvention::exp_i_omega_t &&
         request.scalar_representation == ModalScalarRepresentation::complex_double &&
         (nearest_target || window_target) &&
@@ -2201,6 +2326,8 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
         });
     const bool coercive_boundary =
         std::strcmp(assembly.boundary_kind, "poisson_robin") == 0 ||
+        std::strcmp(assembly.boundary_kind, "poisson_dtn_robin") == 0 ||
+        std::strcmp(assembly.boundary_kind, "poisson_robin_local") == 0 ||
         std::strcmp(assembly.boundary_kind, "poisson_dirichlet") == 0;
     const bool gauge_supported = coercive_boundary
         ? std::strcmp(assembly.gauge_policy, "none") == 0
@@ -2240,7 +2367,8 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
     problem.outer_boundary_kind = assembly.boundary_kind;
     problem.gauge_policy = assembly.gauge_policy;
     problem.gauge_reason = coercive_boundary ? "coercive_outer_boundary" : "invertible_nonzero_k_phase";
-    problem.robin_beta = payload.robin_beta;
+    problem.robin_beta =
+        assembly.k0_demag_probe.robin_beta > 0.0 ? assembly.k0_demag_probe.robin_beta : payload.robin_beta;
     problem.production_shared_domain = true;
     problem.mesh_generation_identity = payload.mesh_generation_identity;
     problem.equilibrium_digest = payload.equilibrium_digest;
@@ -2300,11 +2428,24 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
         const auto phi_begin = mode.full_vector.begin() + static_cast<std::ptrdiff_t>(q_count);
         std::vector<std::complex<double>> q(mode.full_vector.begin(), phi_begin);
         std::vector<std::complex<double>> phi(phi_begin, mode.full_vector.end());
-        const std::complex<double> lambda(mode.eigenvalue_real, mode.eigenvalue_imag);
+        const std::complex<double> certified_lambda(mode.eigenvalue_real, mode.eigenvalue_imag);
         FloquetDeviceModeCertificate certificate;
         if (!certify_floquet_device_mode(
-                phase_operator, q, phi, lambda, problem.residual_tolerance, certificate)) {
+                phase_operator, q, phi, certified_lambda, problem.residual_tolerance, certificate)) {
             return mode_failure("cudss_floquet_full_descriptor_certificate_failed");
+        }
+        std::complex<double> lambda = certified_lambda;
+        if (phase_operator.perturbative_damping && phase_operator.d_qq != nullptr) {
+            double gamma_rate = 0.0;
+            if (compute_perturbative_damping_rate_complex_csr(
+                    *phase_operator.d_qq,
+                    *phase_operator.b_qq,
+                    q.data(),
+                    q.size(),
+                    mode.omega_rad_s,
+                    &gamma_rate)) {
+                lambda = std::complex<double>(-gamma_rate, certified_lambda.imag());
+            }
         }
         const double residual = std::max({mode.relative_residual, certificate.magnetic_relative_residual,
             certificate.potential_relative_residual, certificate.scalar_phase_seam_relative_residual,
@@ -2415,12 +2556,20 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             "invalid_modal_damping_policy",
             request.operator_request.operator_diagnostics_json);
     }
+#if FULLMAG_HAS_MFEM_STACK
+    const bool perturbative_damping =
+        modal_request_uses_perturbative_damping(request, include_gilbert_damping);
+#else
+    const bool perturbative_damping = false;
+#endif
     if (request.poisson_airbox_shared_domain_enabled != 0 &&
-        include_gilbert_damping) {
+        include_gilbert_damping &&
+        request.execution_target == ModalExecutionTarget::production_gpu &&
+        !perturbative_damping) {
         FrequencyDomainContractResult result = shared_domain_provider_failure_result(
             FrequencyDomainStatus::unavailable,
             "modal_eigen",
-            "native FEM modal_eigen exact damping is unavailable for shared-domain operators",
+            "native FEM modal_eigen exact damping is unavailable on GPU cuDSS Hermitian shared-domain solvers; use CPU or request first-order perturbative damping",
             "shared_domain_exact_damping_unavailable",
             request.operator_request.operator_diagnostics_json);
         set_modal_execution(
@@ -2537,7 +2686,12 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
     constexpr bool gpu_floquet = false;
 #endif
     if (shared_domain_floquet &&
-        (request.execution_target == ModalExecutionTarget::production_cpu || gpu_floquet)) {
+        (request.execution_target == ModalExecutionTarget::production_cpu ||
+         request.execution_target == ModalExecutionTarget::auto_select ||
+         gpu_floquet)) {
+        if (request.execution_target == ModalExecutionTarget::auto_select) {
+            effective_request.execution_target = ModalExecutionTarget::production_cpu;
+        }
         std::array<double, 3> floquet_k{};
         if (!modal_request_floquet_k_vector(request, floquet_k)) {
             FrequencyDomainContractResult result = validation_error_result(
@@ -2561,7 +2715,11 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                 request.floquet_periodic_pair_count,
                 &floquet_k,
                 nullptr,
-                false);
+                false,
+                nullptr,
+                include_gilbert_damping && !perturbative_damping,
+                perturbative_damping,
+                request.operator_request.alpha);
         const FrequencyDomainStatus terminal_status =
             resolve_shared_domain_provider_terminal_status(
                 provider_status,
@@ -2591,6 +2749,10 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             &native_floquet_sparse_assembly.floquet_a_qq;
         native_floquet_sparse_operator.b_qq =
             &native_floquet_sparse_assembly.floquet_b_qq;
+        native_floquet_sparse_operator.d_qq = perturbative_damping
+            ? &native_floquet_sparse_assembly.floquet_d_qq
+            : nullptr;
+        native_floquet_sparse_operator.perturbative_damping = perturbative_damping;
         native_floquet_sparse_operator.p =
             &native_floquet_sparse_assembly.floquet_p;
         native_floquet_sparse_operator.a_qphi =
@@ -2610,8 +2772,7 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         native_floquet_sparse_operator.full_descriptor_assembly =
             &native_floquet_sparse_assembly;
         native_floquet_sparse_operator.k_rad_per_m = floquet_k;
-        native_floquet_sparse_operator.mu0_T_m_A =
-            request.operator_request.mu0_T_m_A;
+        native_floquet_sparse_operator.mu0_T_m_A = fullmag::fem::kMu0;
         native_floquet_sparse_operator.boundary_kind =
             native_floquet_sparse_assembly.boundary_kind;
         native_floquet_sparse_operator.gauge_policy =
@@ -2811,8 +2972,11 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                 0u,
                 nullptr,
                 nullptr,
-                allow_mtj_surface_terms,
-                request.mtj_extension);
+                true,
+                request.mtj_extension,
+                include_gilbert_damping && !perturbative_damping,
+                perturbative_damping,
+                request.operator_request.alpha);
         if (assembly_status != FrequencyDomainStatus::ok) {
             return validation_error_result(
                 "modal_eigen",
@@ -2846,7 +3010,10 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         effective_request.poisson_airbox_airbox_pair_count = payload.airbox_pair_count;
         effective_request.poisson_airbox_outer_boundary_kind =
             shared_domain_assembly.boundary_kind;
-        effective_request.poisson_airbox_robin_beta = payload.robin_beta;
+        effective_request.poisson_airbox_robin_beta =
+            shared_domain_assembly.k0_demag_probe.robin_beta > 0.0
+                ? shared_domain_assembly.k0_demag_probe.robin_beta
+                : payload.robin_beta;
         effective_request.poisson_airbox_gauge_policy = shared_domain_assembly.gauge_policy;
         effective_request.poisson_airbox_gauge_reason =
             std::strcmp(shared_domain_assembly.gauge_policy, "none") == 0
@@ -3227,8 +3394,6 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         // explicit and unchanged.
         auto poisson_result_storage =
             std::make_unique<PoissonAirboxModalEigenResult>();
-        PoissonAirboxModalEigenResult &poisson_result =
-            *poisson_result_storage;
         FrequencyDomainStatus status = FrequencyDomainStatus::unavailable;
         const char *gpu_adapter = "k0_poisson_airbox_gpu_petsc_slepc";
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
@@ -3248,19 +3413,19 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         if (open_robin) {
             gpu_adapter = kAugmentedRobinGpuAdapter;
             status = solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
-                problem, fullmag::fem::kMu0, &poisson_result);
+                problem, fullmag::fem::kMu0, poisson_result_storage.get());
         } else if (periodic_robin_eligible) {
             gpu_adapter = kAugmentedRobinGpuAdapter;
             status = solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
-                problem, fullmag::fem::kMu0, &poisson_result);
+                problem, fullmag::fem::kMu0, poisson_result_storage.get());
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC
             if (status != FrequencyDomainStatus::ok &&
                 status != FrequencyDomainStatus::interrupted) {
-                poisson_result = PoissonAirboxModalEigenResult{};
+                poisson_result_storage = std::make_unique<PoissonAirboxModalEigenResult>();
                 gpu_adapter = "k0_poisson_airbox_gpu_petsc_slepc";
                 status = solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                     problem,
-                    &poisson_result);
+                    poisson_result_storage.get());
             }
 #endif
         } else
@@ -3269,59 +3434,85 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         if (request.execution_target == ModalExecutionTarget::production_gpu) {
             status = solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
                 problem,
-                &poisson_result);
+                poisson_result_storage.get());
         } else {
             status = solve_poisson_airbox_modal_eigen_cpu_slepc(
                 problem,
-                &poisson_result);
+                poisson_result_storage.get());
         }
 #elif FULLMAG_HAS_CUDA_RUNTIME
         if (request.execution_target == ModalExecutionTarget::production_gpu) {
-            poisson_result.status = FrequencyDomainStatus::unavailable;
-            poisson_result.q_dof_count = problem.q_dof_count;
-            poisson_result.phi_dof_count = problem.phi_dof_count;
-            poisson_result.augmented_dof_count = problem.q_dof_count + problem.phi_dof_count;
+            poisson_result_storage->status = FrequencyDomainStatus::unavailable;
+            poisson_result_storage->q_dof_count = problem.q_dof_count;
+            poisson_result_storage->phi_dof_count = problem.phi_dof_count;
+            poisson_result_storage->augmented_dof_count = problem.q_dof_count + problem.phi_dof_count;
             std::strncpy(
-                poisson_result.error_message,
+                poisson_result_storage->error_message,
                 "GPU modal K0 requires PETSc/SLEPc support",
-                sizeof(poisson_result.error_message) - 1u);
+                sizeof(poisson_result_storage->error_message) - 1u);
             std::snprintf(
-                poisson_result.diagnostics_json,
-                sizeof(poisson_result.diagnostics_json),
+                poisson_result_storage->diagnostics_json,
+                sizeof(poisson_result_storage->diagnostics_json),
                 "{\"schema_version\":\"poisson_airbox_modal_eigen_gpu.v1\","
                 "\"status\":\"unavailable\","
                 "\"reason\":\"slepc_unavailable\","
                 "\"execution_lane\":\"production_gpu\","
                 "\"cpu_fallback\":\"disabled\",\"fallback_used\":false}");
-            status = poisson_result.status;
+            status = poisson_result_storage->status;
         } else {
             status = solve_poisson_airbox_modal_eigen_cpu_slepc(
                 problem,
-                &poisson_result);
+                poisson_result_storage.get());
         }
 #else
         if (request.execution_target == ModalExecutionTarget::production_gpu) {
-            poisson_result.status = FrequencyDomainStatus::unavailable;
-            poisson_result.q_dof_count = problem.q_dof_count;
-            poisson_result.phi_dof_count = problem.phi_dof_count;
-            poisson_result.augmented_dof_count = problem.q_dof_count + problem.phi_dof_count;
+            poisson_result_storage->status = FrequencyDomainStatus::unavailable;
+            poisson_result_storage->q_dof_count = problem.q_dof_count;
+            poisson_result_storage->phi_dof_count = problem.phi_dof_count;
+            poisson_result_storage->augmented_dof_count = problem.q_dof_count + problem.phi_dof_count;
             std::strncpy(
-                poisson_result.error_message,
+                poisson_result_storage->error_message,
                 "GPU modal K0 requires CUDA runtime support",
-                sizeof(poisson_result.error_message) - 1u);
+                sizeof(poisson_result_storage->error_message) - 1u);
             std::snprintf(
-                poisson_result.diagnostics_json,
-                sizeof(poisson_result.diagnostics_json),
+                poisson_result_storage->diagnostics_json,
+                sizeof(poisson_result_storage->diagnostics_json),
                 "{\"schema_version\":\"poisson_airbox_modal_eigen_gpu.v1\","
                 "\"status\":\"unavailable\","
                 "\"reason\":\"cuda_runtime_unavailable\","
                 "\"execution_lane\":\"production_gpu\","
                 "\"cpu_fallback\":\"disabled\",\"fallback_used\":false}");
-            status = poisson_result.status;
+            status = poisson_result_storage->status;
         } else {
             status = solve_poisson_airbox_modal_eigen_cpu_slepc(
                 problem,
-                &poisson_result);
+                poisson_result_storage.get());
+        }
+#endif
+        PoissonAirboxModalEigenResult &poisson_result = *poisson_result_storage;
+#if FULLMAG_HAS_MFEM_STACK
+        if (perturbative_damping &&
+            (status == FrequencyDomainStatus::ok ||
+             status == FrequencyDomainStatus::interrupted) &&
+            !poisson_result.accepted_modes.empty() &&
+            shared_domain_assembly.d_qq.row_count == poisson_result.q_dof_count &&
+            shared_domain_assembly.b_qq.row_count == poisson_result.q_dof_count) {
+            for (auto &mode : poisson_result.accepted_modes) {
+                if (mode.full_vector.size() >= poisson_result.q_dof_count) {
+                    double gamma_rate = 0.0;
+                    if (compute_perturbative_damping_rate_real_csr(
+                            shared_domain_assembly.d_qq,
+                            shared_domain_assembly.b_qq,
+                            mode.full_vector.data(),
+                            static_cast<std::size_t>(poisson_result.q_dof_count),
+                            mode.omega_rad_s,
+                            &gamma_rate)) {
+                        mode.eigenvalue_real = -gamma_rate;
+                    }
+                }
+            }
+            poisson_result.eigenvalue_real =
+                poisson_result.accepted_modes.front().eigenvalue_real;
         }
 #endif
         poisson_result.q_layout_interleaved_node_component =
@@ -3335,7 +3526,7 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         const bool requested_gpu =
             request.execution_target == ModalExecutionTarget::production_gpu;
         std::string mode_transport_error;
-        if (!requested_gpu && !poisson_result.accepted_modes.empty()) {
+        if (!poisson_result.accepted_modes.empty()) {
             if (!accepted_modal_mode_vectors_valid(poisson_result)) {
                 mode_transport_error = "invalid_mode_vector_extent";
             } else if (!accepted_modal_mode_payload_finite(poisson_result)) {
@@ -3521,7 +3712,7 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             ",\"airbox_pair_count\":" +
             std::to_string(poisson_result.airbox_pair_count) +
             "},\"modes\":" +
-            format_poisson_airbox_modes_json(poisson_result, !requested_gpu) +
+            format_poisson_airbox_modes_json(poisson_result, /*metadata_only=*/true) +
             "}";
         result.result_json = append_json_field(
             std::move(result.result_json),
@@ -3530,10 +3721,10 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             result, k0_shared_domain_provenance);
         const bool publish_typed_mode_prefix =
             !poisson_result.accepted_modes.empty() &&
-            (requested_gpu
-                ? (status == FrequencyDomainStatus::ok ||
-                   status == FrequencyDomainStatus::interrupted)
-                : mode_transport_error.empty());
+            mode_transport_error.empty() &&
+            (!requested_gpu ||
+             status == FrequencyDomainStatus::ok ||
+             status == FrequencyDomainStatus::interrupted);
         if (publish_typed_mode_prefix) {
             result.modal_eigen.q_dof_count = poisson_result.q_dof_count;
             result.modal_eigen.phi_dof_count = poisson_result.phi_dof_count;

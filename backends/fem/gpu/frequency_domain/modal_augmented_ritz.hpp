@@ -15,6 +15,8 @@ struct PoissonAirboxEigenBlockProblem;
 
 namespace gpu {
 
+inline constexpr int max_augmented_projected_dimension = 512;
+
 struct FloquetAirboxAugmentedPencilView;
 struct OpenAirboxAugmentedPencil;
 
@@ -24,6 +26,7 @@ struct AugmentedRitzCandidate {
     double poisson_relative_residual;
     double magnetic_residual_l2;
     double poisson_residual_l2;
+    double gauge_mean_abs = 0.0;
 };
 
 struct AugmentedRitzDeviceMeasurements {

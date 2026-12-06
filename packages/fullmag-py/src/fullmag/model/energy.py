@@ -2,9 +2,109 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from fullmag._validation import as_vector3, require_finite, require_non_empty, require_positive
+
+
+_AIR_BOX_ROBIN_BETA_MODES = frozenset({"legacy", "dipole", "local_dipole", "user"})
+_AIR_BOX_SHAPES = frozenset({"bbox", "sphere"})
+
+
+@dataclass(frozen=True, slots=True)
+class AirBoxPolicy:
+    """User-configurable FEM airbox and Robin boundary policy.
+
+    Mirrors Rust ``AirBoxPolicyIR``:
+
+    - ``robin_beta_mode``: ``"legacy"``, ``"dipole"``, ``"local_dipole"``, or ``"user"``.
+      ``"local_dipole"`` selects spatially varying local dipole Robin damping
+      ``beta(x) = (2 * (x - x_0) . n) / |x - x_0|^2`` on Gamma_out.
+    - ``robin_beta_factor``: user-specified positive factor ``c`` in ``beta = c / R*``.
+    - ``grading``: optional geometric airbox mesh grading factor (``> 1.0``).
+    - ``boundary_marker``: optional explicit positive Gamma_out boundary marker.
+    - ``shape``: optional airbox shape override (``"bbox"`` or ``"sphere"``).
+    """
+
+    grading: float | None = None
+    boundary_marker: int | None = None
+    robin_beta_mode: str | None = None
+    robin_beta_factor: float | None = None
+    shape: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.grading is not None:
+            grading = require_finite(self.grading, "grading")
+            if grading <= 1.0:
+                raise ValueError("AirBoxPolicy.grading must be > 1.0")
+            object.__setattr__(self, "grading", grading)
+        if self.boundary_marker is not None:
+            if isinstance(self.boundary_marker, bool) or not isinstance(
+                self.boundary_marker, int
+            ):
+                raise TypeError("AirBoxPolicy.boundary_marker must be an integer")
+            if self.boundary_marker <= 0:
+                raise ValueError("AirBoxPolicy.boundary_marker must be positive")
+        if self.robin_beta_mode is not None:
+            mode = require_non_empty(self.robin_beta_mode, "robin_beta_mode")
+            if mode not in _AIR_BOX_ROBIN_BETA_MODES:
+                supported = ", ".join(sorted(_AIR_BOX_ROBIN_BETA_MODES))
+                raise ValueError(
+                    f"AirBoxPolicy.robin_beta_mode must be one of {supported}, got {mode!r}"
+                )
+            object.__setattr__(self, "robin_beta_mode", mode)
+        if self.robin_beta_factor is not None:
+            object.__setattr__(
+                self,
+                "robin_beta_factor",
+                require_positive(self.robin_beta_factor, "robin_beta_factor"),
+            )
+        if self.shape is not None:
+            shape = require_non_empty(self.shape, "shape")
+            if shape not in _AIR_BOX_SHAPES:
+                supported = ", ".join(sorted(_AIR_BOX_SHAPES))
+                raise ValueError(
+                    f"AirBoxPolicy.shape must be one of {supported}, got {shape!r}"
+                )
+            object.__setattr__(self, "shape", shape)
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {}
+        if self.grading is not None:
+            payload["grading"] = self.grading
+        if self.boundary_marker is not None:
+            payload["boundary_marker"] = self.boundary_marker
+        if self.robin_beta_mode is not None:
+            payload["robin_beta_mode"] = self.robin_beta_mode
+        if self.robin_beta_factor is not None:
+            payload["robin_beta_factor"] = self.robin_beta_factor
+        if self.shape is not None:
+            payload["shape"] = self.shape
+        return payload
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> "AirBoxPolicy":
+        if not isinstance(payload, Mapping):
+            raise TypeError("AirBoxPolicy.from_ir requires a mapping")
+        return cls(
+            grading=float(payload["grading"]) if payload.get("grading") is not None else None,
+            boundary_marker=(
+                int(payload["boundary_marker"])
+                if payload.get("boundary_marker") is not None
+                else None
+            ),
+            robin_beta_mode=(
+                str(payload["robin_beta_mode"])
+                if payload.get("robin_beta_mode") is not None
+                else None
+            ),
+            robin_beta_factor=(
+                float(payload["robin_beta_factor"])
+                if payload.get("robin_beta_factor") is not None
+                else None
+            ),
+            shape=str(payload["shape"]) if payload.get("shape") is not None else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +166,9 @@ class Demag:
     model: str | None = None
     variant: str | None = None
     realization: str | None = None
+    robin_beta_mode: str | None = None
+    robin_beta_factor: float | None = None
+    air_box_policy: AirBoxPolicy | None = None
 
     def __post_init__(self) -> None:
         # Disallow mixing old and new API
@@ -105,6 +208,35 @@ class Demag:
             raise ValueError(
                 "'variant' requires 'model' to be specified (e.g. model='airbox')."
             )
+
+        if self.air_box_policy is not None and not isinstance(self.air_box_policy, AirBoxPolicy):
+            raise TypeError("Demag.air_box_policy must be an AirBoxPolicy or None")
+        if self.air_box_policy is not None and (
+            self.robin_beta_mode is not None or self.robin_beta_factor is not None
+        ):
+            raise ValueError(
+                "Cannot specify both 'air_box_policy' and 'robin_beta_mode'/'robin_beta_factor'"
+            )
+        policy = self.resolved_air_box_policy()
+        if policy is not None and (
+            policy.robin_beta_mode is not None or policy.robin_beta_factor is not None
+        ):
+            resolved = self._resolved_realization()
+            if resolved not in {"auto", "poisson_robin"}:
+                raise ValueError(
+                    "robin_beta_mode and robin_beta_factor require a Robin airbox "
+                    f"demag realization, got {resolved!r}"
+                )
+
+    def resolved_air_box_policy(self) -> AirBoxPolicy | None:
+        if self.air_box_policy is not None:
+            return self.air_box_policy
+        if self.robin_beta_mode is not None or self.robin_beta_factor is not None:
+            return AirBoxPolicy(
+                robin_beta_mode=self.robin_beta_mode,
+                robin_beta_factor=self.robin_beta_factor,
+            )
+        return None
 
     def _resolved_realization(self) -> str:
         """Return the canonical IR realization string."""

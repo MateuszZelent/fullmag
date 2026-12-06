@@ -8511,9 +8511,12 @@ where
             return pool.install(f);
         }
         _ => {
-            // Build a new pool (first call or thread count changed)
+            // Build a new pool (first call or thread count changed).
+            // Match fullmag-cli's 16 MiB stack size so native FEM C++/SLEPc
+            // calls never overflow a 2 MiB default Rayon worker stack.
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(cpu_threads)
+                .stack_size(16 * 1024 * 1024)
                 .build()
                 .map_err(|error| RunError {
                     message: format!("failed to configure CPU thread pool: {error}"),

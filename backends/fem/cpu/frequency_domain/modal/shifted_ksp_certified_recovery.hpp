@@ -743,6 +743,11 @@ inline PetscErrorCode floquet_shifted_certified_recovery_shell_apply(
             ++context->snapshot.failed_count;
             return error;
         }
+        // R-7: Keep the custom true-convergence callback budget synchronized
+        // with the reduced remaining_iterations of inner_ksp on cycles 2+.
+        const PetscInt saved_true_max_iterations =
+            context->true_convergence_context->max_iterations;
+        context->true_convergence_context->max_iterations = remaining_iterations;
 
         const std::uint64_t callback_count_before_cycle =
             context->true_convergence_context->callback_count;
@@ -752,6 +757,8 @@ inline PetscErrorCode floquet_shifted_certified_recovery_shell_apply(
         ++context->snapshot.cycle_count_total;
         ++context->snapshot.last_cycle_count;
         error = KSPSolve(context->inner_ksp, rhs, solution);
+        context->true_convergence_context->max_iterations =
+            saved_true_max_iterations;
         // KSPSolve's returned error is the primary operation failure even if
         // the convergence callback also recorded a separate cleanup fault.
         record_floquet_certified_recovery_primary_error(context, error);

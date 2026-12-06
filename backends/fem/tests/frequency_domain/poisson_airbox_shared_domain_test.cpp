@@ -2055,14 +2055,14 @@ int main()
               common_frames.data(), common_frames.size()) == fd::FrequencyDomainStatus::ok,
           "opposite nodal axes define the same constant uniaxial energy");
     std::vector<double> nodal_uniaxial_fields(static_cast<std::size_t>(node_count), 3.0);
-    auto unsupported_nodal_uniaxial = uniaxial_descriptor;
-    unsupported_nodal_uniaxial.uniaxial_anisotropy_field_a_per_m = nodal_uniaxial_fields.data();
-    unsupported_nodal_uniaxial.uniaxial_anisotropy_field_count = node_count;
+    auto spatial_nodal_uniaxial = uniaxial_descriptor;
+    spatial_nodal_uniaxial.uniaxial_anisotropy_field_a_per_m = nodal_uniaxial_fields.data();
+    spatial_nodal_uniaxial.uniaxial_anisotropy_field_count = node_count;
     check(fd::assemble_native_magnetic_a_qq(
-              unsupported_nodal_uniaxial, &scalar_space, magnetic_elements.data(),
+              spatial_nodal_uniaxial, &scalar_space, magnetic_elements.data(),
               magnetic_elements.size(), &uniaxial_a, producer_error, nullptr,
-              common_frames.data(), common_frames.size()) == fd::FrequencyDomainStatus::unavailable,
-          "nodal uniaxial field views remain unsupported in this increment");
+              common_frames.data(), common_frames.size()) == fd::FrequencyDomainStatus::ok,
+          "C-2: nodal uniaxial field views are now supported");
     auto unadvertised_uniaxial = uniaxial_descriptor;
     unadvertised_uniaxial.term_presence_mask = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
     unadvertised_uniaxial.field_term_digest = producer_descriptor.linearization_state_digest;
@@ -2077,8 +2077,8 @@ int main()
     check(fd::assemble_native_magnetic_a_qq(
               uniaxial_descriptor, &scalar_space, magnetic_elements.data(),
               magnetic_elements.size(), &uniaxial_a, producer_error, nullptr,
-              common_frames.data(), common_frames.size()) == fd::FrequencyDomainStatus::unavailable,
-          "spatial anisotropy axes remain unsupported in this increment");
+              common_frames.data(), common_frames.size()) == fd::FrequencyDomainStatus::ok,
+          "C-2: spatial anisotropy axes are now supported");
 
     // The independent affine P1 oracle uses only the native MFEM gradients,
     // quadrature weight and the declared material scalar.  Every entry must
@@ -3937,11 +3937,12 @@ int main()
 
     FullmagFemModalSharedDomainPayload open_without_robin = zero_pair_periodic_payload;
     open_without_robin.mesh = &no_pair_map_mesh;
-    open_without_robin.boundary_kind = "dirichlet";
+    open_without_robin.boundary_kind = "pure_neumann";
+    open_without_robin.robin_beta = 0.0;
     expect_open_identity_rejection(
         open_without_robin,
         "incomplete periodic/open-airbox pair identity",
-        "open-airbox identity must require a Robin boundary kind");
+        "open-airbox identity must reject pure_neumann without periodic pairs");
 
     // The payload adapter forwards descriptor alpha into its private request,
     // but the default false opt-in keeps the production Ignore operator intact.
@@ -4643,6 +4644,694 @@ int main()
     check(
         std::strcmp(floquet_pure_neumann_result.gauge_policy, "require_invertible") == 0,
         "pure_neumann Floquet metadata must report the actual no-gauge factorization policy");
+
+    // =========================================================================
+    // Comprehensive Audit Verification Suite (C-1, C-2, C-6, R-1/R-14, R-2, R-3)
+    // =========================================================================
+    {
+        auto make_ext_v1 = []() {
+            FullmagFemModalInteractionsExtensionV1 ext{};
+            ext.abi_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION;
+            ext.struct_size = sizeof(FullmagFemModalInteractionsExtensionV1);
+            ext.schema_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA;
+            return ext;
+        };
+        auto quad_form_real = [](const fd::PoissonAirboxSharedDomainCsrMatrix &mat,
+                                 const std::vector<double> &v) {
+            double total = 0.0;
+            for (std::uint64_t r = 0u; r < mat.row_count; ++r) {
+                double row_sum = 0.0;
+                for (std::uint32_t e = mat.row_offsets[r]; e < mat.row_offsets[r + 1u]; ++e) {
+                    row_sum += mat.values[e] * v[mat.column_indices[e]];
+                }
+                total += v[r] * row_sum;
+            }
+            return total;
+        };
+        auto real_symmetry_error = [](const fd::PoissonAirboxSharedDomainCsrMatrix &mat) {
+            double max_err = 0.0;
+            double scale = 0.0;
+            for (std::uint64_t r = 0u; r < mat.row_count; ++r) {
+                for (std::uint32_t e = mat.row_offsets[r]; e < mat.row_offsets[r + 1u]; ++e) {
+                    const std::uint64_t c = mat.column_indices[e];
+                    const double v_rc = mat.values[e];
+                    const double v_cr = matrix_value(mat, c, r);
+                    max_err = std::max(max_err, std::abs(v_rc - v_cr));
+                    scale = std::max(scale, std::abs(v_rc));
+                }
+            }
+            return std::pair<double, double>{max_err, scale};
+        };
+        auto complex_hermitian_error = [](const fd::PoissonAirboxSharedDomainComplexCsrMatrix &mat) {
+            double max_err = 0.0;
+            double scale = 0.0;
+            for (std::uint64_t r = 0u; r < mat.row_count; ++r) {
+                for (std::uint32_t e = mat.row_offsets[r]; e < mat.row_offsets[r + 1u]; ++e) {
+                    const std::uint64_t c = mat.column_indices[e];
+                    const std::complex<double> v_rc = mat.values[e];
+                    const std::complex<double> v_cr = complex_matrix_value(mat, c, r);
+                    max_err = std::max(max_err, std::abs(v_rc - std::conj(v_cr)));
+                    scale = std::max(scale, std::abs(v_rc));
+                }
+            }
+            return std::pair<double, double>{max_err, scale};
+        };
+
+        // 1) C-1 & C-6: DtN Robin beta=|k_parallel| on Floquet + canonical digest + skip k=0 blocks.
+        {
+            FullmagFemModalInteractionsExtensionV1 ext = make_ext_v1();
+            ext.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN;
+            FullmagFemModalSharedDomainPayload dtn_payload = film_air_payload;
+            dtn_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+            dtn_payload.boundary_kind = "dtn_robin";
+            dtn_payload.robin_beta = 0.0;
+            dtn_payload.interactions_extension = &ext;
+
+            const std::array<double, 3> k_plus{{1.25, 0.0, 0.0}};
+            const std::array<double, 3> k_minus{{-1.25, 0.0, 0.0}};
+            fd::PoissonAirboxSharedDomainAssemblyResult dtn_plus{};
+            fd::PoissonAirboxSharedDomainAssemblyResult dtn_minus{};
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      dtn_payload, &dtn_plus, floquet_reciprocity_pairs, 3u,
+                      &k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+                  dtn_plus.error_message);
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      dtn_payload, &dtn_minus, floquet_reciprocity_pairs, 3u,
+                      &k_minus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+                  dtn_minus.error_message);
+            check(std::strcmp(dtn_plus.boundary_kind, "poisson_dtn_robin") == 0 &&
+                      std::strcmp(dtn_plus.gauge_policy, "none") == 0 &&
+                      dtn_plus.floquet_sparse_operator_ready,
+                  "C-1: dtn_robin produces poisson_dtn_robin with gauge=none");
+            // C-6: Production sparse Floquet skips redundant k=0 blocks and emits k-specific digest.
+            check(dtn_plus.a_qq.values.empty() && dtn_plus.p.values.empty() &&
+                      dtn_plus.a_phiq.values.empty() && dtn_plus.a_qphi.values.empty(),
+                  "C-6: production sparse Floquet must skip redundant k=0 block assembly");
+            check(std::strcmp(dtn_plus.operator_digest, dtn_minus.operator_digest) != 0 &&
+                      std::strcmp(dtn_plus.operator_digest, film_air_result.operator_digest) != 0,
+                  "C-6: canonical operator_digest must distinguish k=0, +k, and -k");
+
+            // Verify DtN Robin matches explicit constant Robin with beta = |k_parallel|.
+            FullmagFemModalSharedDomainPayload explicit_robin_payload = film_air_payload;
+            explicit_robin_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+            explicit_robin_payload.boundary_kind = "robin";
+            explicit_robin_payload.robin_beta = 1.25;
+            fd::PoissonAirboxSharedDomainAssemblyResult explicit_robin_plus{};
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      explicit_robin_payload, &explicit_robin_plus, floquet_reciprocity_pairs, 3u,
+                      &k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+                  explicit_robin_plus.error_message);
+            double p_diff = 0.0;
+            double p_scale = 0.0;
+            for (std::uint64_t r = 0u; r < dtn_plus.floquet_p.row_count; ++r) {
+                for (std::uint64_t c = 0u; c < dtn_plus.floquet_p.column_count; ++c) {
+                    const auto a = complex_matrix_value(dtn_plus.floquet_p, r, c);
+                    const auto b = complex_matrix_value(explicit_robin_plus.floquet_p, r, c);
+                    p_diff = std::max(p_diff, std::abs(a - b));
+                    p_scale = std::max(p_scale, std::abs(b));
+                }
+            }
+            check(p_scale > 0.0 && p_diff <= 1.0e-12 * p_scale,
+                  "C-1: dtn_robin Floquet P must exactly match Robin with beta = |k_parallel|");
+            std::printf("PASS: audit_c1_c6_dtn_robin_and_digest_contract\n");
+        }
+
+        // 2) R-1 / R-14: Static demag P1 torque measurement, caching & enforcement.
+        {
+            const char *torque_eq_digest =
+                "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+            FullmagFemModalInteractionsExtensionV1 ext = make_ext_v1();
+            FullmagFemModalLinearizationDescriptor torque_desc = film_air_descriptor;
+            torque_desc.equilibrium_digest = torque_eq_digest;
+            torque_desc.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+            torque_desc.field_term_digest = film_air_valid_digest;
+            FullmagFemModalSharedDomainPayload torque_payload = film_air_payload;
+            torque_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+            torque_payload.equilibrium_digest = torque_eq_digest;
+            torque_payload.linearization_descriptor = &torque_desc;
+            torque_payload.interactions_extension = &ext;
+            // Supply a mismatched transverse h_demag0 on magnetic nodes so
+            // H_eff0_P1 = H_eff0 + (H_demag_P1 - H_demag0) has known transverse torque.
+            std::vector<double> perturbed_h_demag(15u, 0.0);
+            for (std::uint64_t n = 0u; n < 4u; ++n) {
+                perturbed_h_demag[3u * n + 0u] = 500.0;
+            }
+            torque_payload.linearization_h_demag0_xyz = perturbed_h_demag.data();
+            fd::PoissonAirboxSharedDomainAssemblyResult first_res{};
+            fd::PoissonAirboxSharedDomainAssemblyResult second_res{};
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      torque_payload, &first_res) == fd::FrequencyDomainStatus::ok,
+                  first_res.error_message);
+            check(first_res.static_demag_p1_computed &&
+                      !first_res.static_demag_p1_cache_hit &&
+                      first_res.static_demag_p1_max_transverse_torque_a_per_m >= 499.0,
+                  "R-1: static demag P1 must report full 3D transverse torque");
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      torque_payload, &second_res) == fd::FrequencyDomainStatus::ok,
+                  second_res.error_message);
+            check(second_res.static_demag_p1_cache_hit,
+                  "R-14: static demag P1 must hit cross-k cache on identical state");
+
+            ext.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE;
+            ext.static_demag_p1_transverse_torque_tolerance_a_per_m = 10.0;
+            fd::PoissonAirboxSharedDomainAssemblyResult enforced_res{};
+            check(fd::assemble_poisson_airbox_shared_domain_payload(
+                      torque_payload, &enforced_res) == fd::FrequencyDomainStatus::validation_error &&
+                      std::strstr(enforced_res.error_message,
+                                  "static_demag_p1_transverse_torque_exceeded") != nullptr,
+                  "R-1: FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE must fail closed when torque exceeds threshold");
+            std::printf("PASS: audit_r1_r14_static_demag_p1_torque_and_cache_contract\n");
+        }
+
+        // 3) C-2 (Anisotropy Ku1/Ku2, Cubic Kc1..3, Spatial Aex, DMI Hermiticity & Moon et al., Ks, IEC, Damping)
+        //    + R-2 (Goldstone Zero Mode on Nonuniform Twisted Texture)
+        //    using a clean 3D structured tet mesh of a thin ferromagnetic box + airbox!
+        {
+            mfem::Mesh slab_mesh = mfem::Mesh::MakeCartesian3D(
+                4, 2, 3, mfem::Element::TETRAHEDRON, 40.0e-9, 20.0e-9, 30.0e-9);
+            // Elements in middle z-layer [10nm, 20nm] are magnetic (mask=1), top/bottom are air (mask=0).
+            std::vector<std::uint8_t> mag_mask(static_cast<std::size_t>(slab_mesh.GetNE()), 0u);
+            mfem::Vector center(3);
+            double mag_volume = 0.0;
+            for (int e = 0; e < slab_mesh.GetNE(); ++e) {
+                slab_mesh.GetElementCenter(e, center);
+                if (center[2] > 10.0e-9 && center[2] < 20.0e-9) {
+                    mag_mask[static_cast<std::size_t>(e)] = 1u;
+                    mag_volume += slab_mesh.GetElementVolume(e);
+                }
+            }
+            check(std::abs(mag_volume - 40.0e-9 * 20.0e-9 * 10.0e-9) <= 1.0e-12 * mag_volume,
+                  "slab fixture magnetic volume must equal Lx*Ly*t_mag");
+            mfem::H1_FECollection fec(1, 3);
+            mfem::FiniteElementSpace fespace(&slab_mesh, &fec);
+            const std::uint64_t n_nodes = static_cast<std::uint64_t>(fespace.GetTrueVSize());
+            const std::uint64_t n_q = 2u * n_nodes;
+
+            auto build_base_desc = [&](std::vector<double> &m0_xyz,
+                                       const std::vector<double> &h_eff0_xyz,
+                                       std::vector<fd::TangentFrameNode> &frames,
+                                       std::vector<double> &frame_buf) {
+                frames.resize(static_cast<std::size_t>(n_nodes));
+                fd::TangentFrameDiagnostics fdiag{};
+                check(fd::build_tangent_frame(m0_xyz.data(), n_nodes, frames.data(), &fdiag) ==
+                          fd::FrequencyDomainStatus::ok,
+                      fdiag.error_message);
+                frame_buf.resize(static_cast<std::size_t>(6u * n_nodes));
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    for (int a = 0; a < 3; ++a) {
+                        m0_xyz[3u * i + a] = frames[i].m[a];
+                        frame_buf[6u * i + a] = frames[i].e1[a];
+                        frame_buf[6u * i + 3u + a] = frames[i].e2[a];
+                    }
+                }
+                FullmagFemModalLinearizationDescriptor d{};
+                d.abi_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_V1_ABI_VERSION;
+                d.struct_size = sizeof(d);
+                d.schema_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_SCHEMA;
+                d.linearization_state_digest = film_air_valid_digest;
+                d.equilibrium_digest = film_air_valid_digest;
+                d.operator_input_digest = film_air_valid_digest;
+                d.coordinate_unit = "m";
+                d.magnetisation_unit = "A/m";
+                d.time_unit = "s";
+                d.frequency_unit = "Hz";
+                d.angular_frequency_unit = "rad/s";
+                d.node_count = n_nodes;
+                d.tangent_dof_count = n_q;
+                d.tangent_frame_xyz = frame_buf.data();
+                d.tangent_frame_xyz_count = frame_buf.size();
+                d.equilibrium_m0_xyz = m0_xyz.data();
+                d.equilibrium_m0_xyz_count = m0_xyz.size();
+                d.effective_field_h_eff0_xyz = h_eff0_xyz.data();
+                d.effective_field_h_eff0_xyz_count = h_eff0_xyz.size();
+                d.uniform_saturation_magnetisation_a_per_m = 800.0e3;
+                return d;
+            };
+
+            // 3a) C-2 Spatial A_ex(r) without legacy exchange_material_view
+            {
+                std::vector<double> m0(3u * n_nodes, 0.0), heff(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) m0[3u * i + 2u] = 1.0;
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE;
+                desc.exchange_term_digest = film_air_valid_digest;
+                std::vector<double> aex1(n_nodes, 13.0e-12);
+                std::vector<double> aex2(n_nodes, 26.0e-12);
+                auto ext1 = make_ext_v1();
+                ext1.exchange_stiffness_per_node_j_per_m = aex1.data();
+                ext1.exchange_stiffness_per_node_count = aex1.size();
+                auto ext2 = make_ext_v1();
+                ext2.exchange_stiffness_per_node_j_per_m = aex2.data();
+                ext2.exchange_stiffness_per_node_count = aex2.size();
+                fd::PoissonAirboxSharedDomainCsrMatrix a1{}, a2{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a1, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext1) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a2, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext2) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                check(a1.values.size() > 0u && a1.values.size() == a2.values.size(),
+                      "C-2: spatial A_ex(r) must assemble nonzero exchange matrix");
+                double ratio_err = 0.0, scale = 0.0;
+                for (std::size_t k = 0; k < a1.values.size(); ++k) {
+                    ratio_err = std::max(ratio_err, std::abs(a2.values[k] - 2.0 * a1.values[k]));
+                    scale = std::max(scale, std::abs(a2.values[k]));
+                }
+                check(ratio_err <= 1.0e-12 * scale,
+                      "C-2: doubling spatial A_ex(r) must exactly double exchange A_qq");
+            }
+
+            // 3b) C-2 Full Uniaxial Ku1 + Ku2 & Cubic Kc1 + Kc2 + Kc3 exact 2nd-variation finite-difference check!
+            {
+                // Choose a non-symmetric tilted equilibrium m0 so ALL terms (Ku1, Ku2, Kc1, Kc2, Kc3)
+                // have non-trivial projections on BOTH tangent vectors e1, e2!
+                const double raw_m[3] = {0.42, 0.58, 0.698};
+                const double mn = std::sqrt(raw_m[0]*raw_m[0] + raw_m[1]*raw_m[1] + raw_m[2]*raw_m[2]);
+                const double m0_unit[3] = {raw_m[0]/mn, raw_m[1]/mn, raw_m[2]/mn};
+                const double ku1 = 4.5e4, ku2 = 1.8e4;
+                const double u_raw[3] = {0.2, -0.3, 0.9327};
+                const double un = std::sqrt(u_raw[0]*u_raw[0] + u_raw[1]*u_raw[1] + u_raw[2]*u_raw[2]);
+                const double u_hat[3] = {u_raw[0]/un, u_raw[1]/un, u_raw[2]/un};
+                const double kc1 = 3.2e4, kc2 = -1.7e4, kc3 = 9.5e3;
+                const double c1[3] = {1.0, 0.0, 0.0};
+                const double c2[3] = {0.0, 1.0, 0.0};
+
+                auto energy_density = [&](const double m[3]) {
+                    const double mu = m[0]*u_hat[0] + m[1]*u_hat[1] + m[2]*u_hat[2];
+                    const double eu = -ku1 * mu * mu - ku2 * mu * mu * mu * mu;
+                    const double a1 = m[0], a2 = m[1], a3 = m[2];
+                    const double sig = a1*a1*a2*a2 + a2*a2*a3*a3 + a3*a3*a1*a1;
+                    const double ec = kc1 * sig + kc2 * a1*a1*a2*a2*a3*a3 + kc3 * sig * sig;
+                    return eu + ec;
+                };
+                // Compute analytical effective field H_ani(m0) = -(1/(mu0*Ms)) * d(e_u+e_c)/dm
+                // and add H_ext so total H_eff0 is strictly parallel to m0!
+                const double mu0 = fullmag::fem::kMu0;
+                const double ms = 800.0e3;
+                const double eps_fd = 1.0e-6;
+                double grad_e[3]{};
+                for (int a = 0; a < 3; ++a) {
+                    double mp[3] = {m0_unit[0], m0_unit[1], m0_unit[2]};
+                    double mm[3] = {m0_unit[0], m0_unit[1], m0_unit[2]};
+                    mp[a] += eps_fd;
+                    mm[a] -= eps_fd;
+                    grad_e[a] = (energy_density(mp) - energy_density(mm)) / (2.0 * eps_fd);
+                }
+                const double h_ani0[3] = {
+                    -grad_e[0] / (mu0 * ms),
+                    -grad_e[1] / (mu0 * ms),
+                    -grad_e[2] / (mu0 * ms)};
+                // Equilibrium bias H_ext0 = H_par * m0 - H_ani0 -> total H_eff0 = H_par * m0!
+                const double h_par = 1.2e5;
+                const double h_ext0[3] = {
+                    h_par * m0_unit[0] - h_ani0[0],
+                    h_par * m0_unit[1] - h_ani0[1],
+                    h_par * m0_unit[2] - h_ani0[2]};
+
+                std::vector<double> m0(3u * n_nodes), heff(3u * n_nodes);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    for (int a = 0; a < 3; ++a) {
+                        m0[3u * i + a] = m0_unit[a];
+                        heff[3u * i + a] = h_par * m0_unit[a];
+                    }
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask =
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
+                desc.field_term_digest = film_air_valid_digest;
+                desc.anisotropy_term_digest = film_air_valid_digest;
+                auto ext = make_ext_v1();
+                ext.uniform_ku1_j_per_m3 = ku1;
+                ext.uniform_ku2_j_per_m3 = ku2;
+                ext.uniform_uniaxial_axis_xyz[0] = u_hat[0];
+                ext.uniform_uniaxial_axis_xyz[1] = u_hat[1];
+                ext.uniform_uniaxial_axis_xyz[2] = u_hat[2];
+                ext.uniform_kc1_j_per_m3 = kc1;
+                ext.uniform_kc2_j_per_m3 = kc2;
+                ext.uniform_kc3_j_per_m3 = kc3;
+                ext.cubic_axis1_xyz[0] = c1[0]; ext.cubic_axis1_xyz[1] = c1[1]; ext.cubic_axis1_xyz[2] = c1[2];
+                ext.cubic_axis2_xyz[0] = c2[0]; ext.cubic_axis2_xyz[1] = c2[1]; ext.cubic_axis2_xyz[2] = c2[2];
+
+                fd::PoissonAirboxSharedDomainCsrMatrix a_ani{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_ani, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                // Compare uniform tangent perturbation q = alpha*e1 + beta*e2 against
+                // exact central 2nd finite difference of total energy E(m) = V*(e_u + e_c - mu0*Ms*m.H_ext0)
+                // on the unit sphere |m| = 1!
+                const double qa = 0.6, qb = -0.8;
+                std::vector<double> q_vec(static_cast<std::size_t>(n_q), 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    q_vec[2u * i + 0u] = qa;
+                    q_vec[2u * i + 1u] = qb;
+                }
+                const double fem_d2e = quad_form_real(a_ani, q_vec);
+                auto total_energy_at = [&](double t) {
+                    const double qn2 = t * t * (qa * qa + qb * qb);
+                    const double s = std::sqrt(1.0 - qn2);
+                    double m[3]{};
+                    for (int a = 0; a < 3; ++a) {
+                        m[a] = s * m0_unit[a] + t * (qa * frames[0].e1[a] + qb * frames[0].e2[a]);
+                    }
+                    const double zeeman = -mu0 * ms * (m[0]*h_ext0[0] + m[1]*h_ext0[1] + m[2]*h_ext0[2]);
+                    return mag_volume * (energy_density(m) + zeeman);
+                };
+                const double h_fd = 1.0e-4;
+                const double fd_d2e =
+                    (total_energy_at(h_fd) - 2.0 * total_energy_at(0.0) + total_energy_at(-h_fd)) /
+                    (h_fd * h_fd);
+                if (!(std::abs(fem_d2e - fd_d2e) <= 1.0e-6 * std::abs(fd_d2e))) {
+                    std::fprintf(stderr, "anisotropy_fd_mismatch fem_d2e=%.15e fd_d2e=%.15e rel=%.3e\n",
+                                 fem_d2e, fd_d2e, std::abs(fem_d2e - fd_d2e) / std::max(1.0, std::abs(fd_d2e)));
+                }
+                check(std::abs(fem_d2e - fd_d2e) <= 1.0e-6 * std::abs(fd_d2e),
+                      "C-2: Ku1+Ku2+Kc1+Kc2+Kc3 tangent Hessian must match exact 2nd variation on S^2");
+                std::printf("PASS: audit_c2_uniaxial_ku12_cubic_kc123_exact_hessian\n");
+            }
+
+            // 3c) C-2 Surface anisotropy Ks (exact factor 2 & sign for both m0 perp u_s and m0 || u_s)
+            {
+                const double ks = 2.5e-4;
+                const double fm_air_area = 2.0 * (40.0e-9 * 20.0e-9); // top + bottom FM-to-air interfaces
+                const double m0_inplane[3] = {1.0, 0.0, 0.0};
+                std::vector<double> m0(3u * n_nodes), heff(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    m0[3u * i + 0u] = m0_inplane[0];
+                    heff[3u * i + 0u] = 1.0e5;
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask =
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY;
+                desc.field_term_digest = film_air_valid_digest;
+                auto ext0 = make_ext_v1();
+                auto ext_ks = make_ext_v1();
+                ext_ks.surface_anisotropy_ks_j_per_m2 = ks;
+                ext_ks.surface_anisotropy_axis_xyz[2] = 1.0; // z_hat normal
+                fd::PoissonAirboxSharedDomainCsrMatrix a0{}, aks{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a0, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext0) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &aks, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext_ks) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                // Construct uniform out-of-plane perturbation q_z = z_hat projected to (e1, e2).
+                std::vector<double> qz(static_cast<std::size_t>(n_q), 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    qz[2u * i + 0u] = frames[i].e1[2];
+                    qz[2u * i + 1u] = frames[i].e2[2];
+                }
+                const double delta_ks = quad_form_real(aks, qz) - quad_form_real(a0, qz);
+                // Note: slab_mesh also has 4 exterior FM side faces where u_s=z_hat applies
+                // (total area = top + bottom + 4 sides since marker=0 applies to all FM boundary faces).
+                const double total_fm_bdr_area =
+                    2.0 * (40.0e-9 * 20.0e-9) + 2.0 * (40.0e-9 * 10.0e-9) + 2.0 * (20.0e-9 * 10.0e-9);
+                const double expected_delta_ks = -2.0 * ks * total_fm_bdr_area;
+                check(std::abs(delta_ks - expected_delta_ks) <= 1.0e-10 * std::abs(expected_delta_ks),
+                      "C-2: surface anisotropy Ks (m0 perp u_s) must equal -2*Ks*Area_FM_boundary");
+                // Also verify local outward normal (axis == 0):
+                // Top/bot faces have n = +-z_hat -> -(q_z.n)^2 = -1;
+                // x-faces have n = +-x_hat (|| m0) -> +(m0.n)^2*|q_z|^2 = +1;
+                // y-faces have m0.n = 0, q_z.n = 0 -> 0.
+                ext_ks.surface_anisotropy_axis_xyz[2] = 0.0;
+                fd::PoissonAirboxSharedDomainCsrMatrix aks_norm{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &aks_norm, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext_ks) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                const double delta_ks_norm = quad_form_real(aks_norm, qz) - quad_form_real(a0, qz);
+                const double x_faces_area = 2.0 * (20.0e-9 * 10.0e-9);
+                const double expected_delta_ks_norm = 2.0 * ks * (x_faces_area - fm_air_area);
+                check(std::abs(delta_ks_norm - expected_delta_ks_norm) <=
+                          1.0e-10 * std::abs(expected_delta_ks_norm),
+                      "C-2: surface anisotropy Ks with local outward normal must match closed FM boundary integral");
+                std::printf("PASS: audit_c2_surface_anisotropy_ks_exact_factor2_and_sign\n");
+            }
+
+            // 3d) C-2 Hermitian Bulk, Interfacial, & Rotated-Interfacial DMI symmetry + IEC/RKKY J1/J2
+            {
+                std::vector<double> m0(3u * n_nodes, 0.0), heff(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    m0[3u * i + 1u] = 1.0;
+                    heff[3u * i + 1u] = 1.0e5;
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask =
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC;
+                desc.field_term_digest = film_air_valid_digest;
+                desc.dmi_term_digest = film_air_valid_digest;
+                auto ext = make_ext_v1();
+                ext.uniform_interfacial_dmi_j_per_m2 = 1.5e-3;
+                ext.uniform_bulk_dmi_j_per_m2 = 0.8e-3;
+                ext.uniform_rotated_interfacial_dmi_j_per_m2 = 0.4e-3;
+                ext.dmi_interface_normal_xyz[2] = 1.0;
+
+                // Add one IEC pair between two distinct magnetic nodes.
+                FullmagFemModalIecPair iec_pair{};
+                iec_pair.node_a = 0u;
+                iec_pair.node_b = 1u;
+                iec_pair.area_m2 = 1.0e-16;
+                iec_pair.j1_j_per_m2 = 1.2e-3;
+                iec_pair.j2_j_per_m2 = 3.0e-4;
+                ext.iec_pairs = &iec_pair;
+                ext.iec_pair_count = 1u;
+
+                fd::PoissonAirboxSharedDomainCsrMatrix a_dmi_iec{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_dmi_iec, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                const auto [sym_err, sym_scale] = real_symmetry_error(a_dmi_iec);
+                check(sym_scale > 0.0 && sym_err <= 1.0e-12 * sym_scale,
+                      "C-2: full-domain DMI (interfacial+bulk+rotated) + IEC A_qq must be strictly real-symmetric");
+
+                // Verify IEC acoustic (qa == qb) == 0 and optical (qa == -qb) == 4*A*(J1 + 2*J2).
+                desc.term_presence_mask = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_IEC;
+                desc.field_term_digest = nullptr;
+                desc.dmi_term_digest = nullptr;
+                auto ext_iec = make_ext_v1();
+                ext_iec.iec_pairs = &iec_pair;
+                ext_iec.iec_pair_count = 1u;
+                fd::PoissonAirboxSharedDomainCsrMatrix a_iec{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_iec, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext_iec) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                std::vector<double> q_ac(static_cast<std::size_t>(n_q), 0.0);
+                std::vector<double> q_op(static_cast<std::size_t>(n_q), 0.0);
+                q_ac[2u * iec_pair.node_a] = 1.0; q_ac[2u * iec_pair.node_b] = 1.0;
+                q_op[2u * iec_pair.node_a] = 1.0; q_op[2u * iec_pair.node_b] = -1.0;
+                const double e_ac = quad_form_real(a_iec, q_ac);
+                const double e_op = quad_form_real(a_iec, q_op);
+                const double expected_e_op = 4.0 * iec_pair.area_m2 * (iec_pair.j1_j_per_m2 + 2.0 * iec_pair.j2_j_per_m2);
+                check(std::abs(e_ac) <= 1.0e-15 * std::abs(expected_e_op) &&
+                          std::abs(e_op - expected_e_op) <= 1.0e-12 * std::abs(expected_e_op),
+                      "C-2: IEC/RKKY acoustic mode must vanish and optical mode must equal 4*A*(J1+2*J2)");
+
+                // Verify Bloch-projected Floquet DMI A_qq(k) is strictly Hermitian!
+                FullmagFemModalInteractionsExtensionV1 ext_dmi = make_ext_v1();
+                ext_dmi.uniform_interfacial_dmi_j_per_m2 = 2.0e-3;
+                ext_dmi.uniform_bulk_dmi_j_per_m2 = 1.0e-3;
+                ext_dmi.dmi_interface_normal_xyz[2] = 1.0;
+                FullmagFemModalLinearizationDescriptor dmi_desc = film_air_descriptor;
+                dmi_desc.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DMI;
+                dmi_desc.dmi_term_digest = film_air_valid_digest;
+                FullmagFemModalSharedDomainPayload dmi_payload = film_air_payload;
+                dmi_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+                dmi_payload.linearization_descriptor = &dmi_desc;
+                dmi_payload.interactions_extension = &ext_dmi;
+                const std::array<double, 3> k_dmi{{0.7, 0.0, 0.0}};
+                fd::PoissonAirboxSharedDomainAssemblyResult dmi_floquet{};
+                check(fd::assemble_poisson_airbox_shared_domain_payload(
+                          dmi_payload, &dmi_floquet, floquet_reciprocity_pairs, 3u,
+                          &k_dmi, nullptr, false) == fd::FrequencyDomainStatus::ok,
+                      dmi_floquet.error_message);
+                const auto [h_err, h_scale] = complex_hermitian_error(dmi_floquet.floquet_a_qq);
+                check(h_scale > 0.0 && h_err <= 1.0e-12 * h_scale,
+                      "C-2: Bloch-projected Floquet DMI A_qq(k) must be strictly Hermitian for CPU LDLT and GPU cuDSS");
+                std::printf("PASS: audit_c2_hermitian_dmi_and_iec_rkky_contract\n");
+            }
+
+            // 3e) R-2: Consistent static exchange Goldstone zero mode on a nonuniform twisted texture!
+            {
+                // Smoothly twisted in-plane magnetization m0(x) = (cos(theta(x)), sin(theta(x)), 0)
+                std::vector<double> m0(3u * n_nodes, 0.0), heff(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    const double *v = slab_mesh.GetVertex(static_cast<int>(i));
+                    const double theta = 0.6 * (v[0] / 40.0e-9);
+                    m0[3u * i + 0u] = std::cos(theta);
+                    m0[3u * i + 1u] = std::sin(theta);
+                    m0[3u * i + 2u] = 0.0;
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE;
+                desc.exchange_term_digest = film_air_valid_digest;
+                auto ext_gold = make_ext_v1();
+                ext_gold.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE;
+                std::vector<double> aex_uniform(n_nodes, 13.0e-12);
+                ext_gold.exchange_stiffness_per_node_j_per_m = aex_uniform.data();
+                ext_gold.exchange_stiffness_per_node_count = aex_uniform.size();
+
+                fd::PoissonAirboxSharedDomainCsrMatrix a_gold{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_gold, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext_gold) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                // Infinitesimal global rotation around z: delta_m(i) = z_hat x m0(i) = (-sin(theta), cos(theta), 0).
+                std::vector<double> q_rot(static_cast<std::size_t>(n_q), 0.0);
+                double q_rot_norm2 = 0.0;
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    const double dm[3] = {-m0[3u * i + 1u], m0[3u * i + 0u], 0.0};
+                    q_rot[2u * i + 0u] =
+                        dm[0] * frames[i].e1[0] + dm[1] * frames[i].e1[1] + dm[2] * frames[i].e1[2];
+                    q_rot[2u * i + 1u] =
+                        dm[0] * frames[i].e2[0] + dm[1] * frames[i].e2[1] + dm[2] * frames[i].e2[2];
+                    q_rot_norm2 += q_rot[2u * i] * q_rot[2u * i] +
+                        q_rot[2u * i + 1u] * q_rot[2u * i + 1u];
+                }
+                const double goldstone_energy = quad_form_real(a_gold, q_rot);
+                double a_scale = 0.0;
+                for (double v : a_gold.values) a_scale = std::max(a_scale, std::abs(v));
+                check(q_rot_norm2 > 0.0 && a_scale > 0.0 &&
+                          std::abs(goldstone_energy) <= 1.0e-12 * a_scale * q_rot_norm2,
+                      "R-2: consistent static exchange must give exact Goldstone zero mode on twisted texture");
+                std::printf("PASS: audit_r2_consistent_static_exchange_goldstone_zero_mode\n");
+            }
+
+            // 3f) R-3: Local dipole Robin beta(r) = 2*(r-r0).n/|r-r0|^2 and shifted origin
+            {
+                std::vector<double> m0(3u * n_nodes, 0.0), heff(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    m0[3u * i + 2u] = 1.0;
+                    heff[3u * i + 2u] = 1.0e5;
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+                desc.field_term_digest = film_air_valid_digest;
+                fd::PoissonAirboxSharedDomainCsrMatrix a_field{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_field, err,
+                          nullptr, frames.data(), frames.size()) == fd::FrequencyDomainStatus::ok,
+                      err);
+                std::vector<std::uint32_t> id_scalar(static_cast<std::size_t>(n_nodes));
+                std::vector<std::uint32_t> id_mag(static_cast<std::size_t>(n_nodes),
+                                                  std::numeric_limits<std::uint32_t>::max());
+                std::uint32_t mag_cls = 0u;
+                for (int e = 0; e < slab_mesh.GetNE(); ++e) {
+                    if (mag_mask[static_cast<std::size_t>(e)] == 0u) continue;
+                    mfem::Array<int> dofs;
+                    fespace.GetElementDofs(e, dofs);
+                    for (int k = 0; k < dofs.Size(); ++k) {
+                        const std::uint64_t nd = static_cast<std::uint64_t>(dofs[k]);
+                        if (id_mag[nd] == std::numeric_limits<std::uint32_t>::max()) {
+                            id_mag[nd] = mag_cls++;
+                        }
+                    }
+                }
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) id_scalar[i] = static_cast<std::uint32_t>(i);
+                mfem::Array<int> all_bdr(slab_mesh.bdr_attributes.Max());
+                all_bdr = 1;
+                fd::PoissonAirboxSharedDomainAssemblyRequest req{};
+                req.scalar_space = &fespace;
+                req.tangent_frames = frames.data();
+                req.tangent_frame_count = n_nodes;
+                req.magnetic_element_mask = mag_mask.data();
+                req.magnetic_element_count = mag_mask.size();
+                req.uniform_saturation_magnetization_a_per_m = 800.0e3;
+                req.gamma0_m_per_a_s = 2.2127615e5;
+                req.mu0_T_m_A = fullmag::fem::kMu0;
+                fd::CsrMatrixView a_view = a_field.view();
+                req.magnetic_a_qq_csr = &a_view;
+                req.scalar_reduced_node = id_scalar.data();
+                req.scalar_reduced_node_count = n_nodes;
+                req.magnetic_reduced_node = id_mag.data();
+                req.magnetic_reduced_node_count = mag_cls;
+                req.equivalence_classes_complete = true;
+                req.boundary_kind = fd::PoissonAirboxBoundaryKind::robin_local;
+                req.robin_local_scale = 2.0;
+                req.robin_boundary_marker = &all_bdr;
+
+                fd::PoissonAirboxSharedDomainAssemblyResult res_local{}, res_shifted{}, res_dir{};
+                check(fd::assemble_poisson_airbox_shared_domain(req, &res_local) ==
+                          fd::FrequencyDomainStatus::ok,
+                      res_local.error_message);
+                check(std::strcmp(res_local.boundary_kind, "poisson_robin_local") == 0 &&
+                          std::strcmp(res_local.gauge_policy, "none") == 0 &&
+                          res_local.p.values.size() > 0u,
+                      "R-3: robin_local must assemble poisson_robin_local cleanly");
+                // Verify symmetry of P and exact -mu0 transpose of A_qphi/A_phiq!
+                const auto [p_sym_err, p_sym_scale] = real_symmetry_error(res_local.p);
+                check(p_sym_scale > 0.0 && p_sym_err <= 1.0e-12 * p_sym_scale,
+                      "R-3: local dipole Robin P must be strictly symmetric");
+                req.has_robin_origin = true;
+                req.robin_origin_xyz = {35.0e-9, 15.0e-9, 15.0e-9};
+                check(fd::assemble_poisson_airbox_shared_domain(req, &res_shifted) ==
+                          fd::FrequencyDomainStatus::ok,
+                      res_shifted.error_message);
+                check(max_matrix_difference(res_local.p, res_shifted.p) > 0.0,
+                      "R-3: shifting robin_origin_xyz must change spatially varying local Robin P");
+                req.boundary_kind = fd::PoissonAirboxBoundaryKind::dirichlet;
+                req.has_robin_origin = false;
+                check(fd::assemble_poisson_airbox_shared_domain(req, &res_dir) ==
+                          fd::FrequencyDomainStatus::ok,
+                      res_dir.error_message);
+                check(std::strcmp(res_dir.boundary_kind, "poisson_dirichlet") == 0 &&
+                          !res_dir.dirichlet_dofs.empty(),
+                      "R-3: dirichlet on open_airbox must assemble cleanly with interior-scaled diagonal");
+                // Check separate damping matrix D_qq assembly (C-2 perturbative damping).
+                req.boundary_kind = fd::PoissonAirboxBoundaryKind::robin_local;
+                req.assemble_separate_damping_matrix = true;
+                req.uniform_alpha = 0.02;
+                fd::PoissonAirboxSharedDomainAssemblyResult res_damp{};
+                check(fd::assemble_poisson_airbox_shared_domain(req, &res_damp) ==
+                          fd::FrequencyDomainStatus::ok,
+                      res_damp.error_message);
+                check(std::strcmp(res_damp.damping_mode, "perturbative_first_order") == 0 &&
+                          res_damp.d_qq.row_count == 2u * mag_cls &&
+                          res_damp.d_qq.values.size() > 0u,
+                      "C-2: assemble_separate_damping_matrix must publish SPD d_qq while keeping b_qq lossless");
+                const auto [d_sym_err, d_sym_scale] = real_symmetry_error(res_damp.d_qq);
+                check(d_sym_scale > 0.0 && d_sym_err <= 1.0e-12 * d_sym_scale,
+                      "C-2: separate damping matrix d_qq must be symmetric positive definite");
+                std::printf("PASS: audit_r3_local_robin_dirichlet_and_c2_separate_damping_contract\n");
+            }
+        }
+    }
 #endif
     return 0;
 }

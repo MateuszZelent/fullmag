@@ -700,13 +700,28 @@ int context_copy_linearization_field_f64(
             gpu_field = &ctx.gpu_state.device.fields.h_ani;
             label = "linearization_H_anisotropy";
             break;
+        case FULLMAG_FEM_OBSERVABLE_H_ANI_CUBIC:
+            source = &ctx.anisotropy.h_cubic_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_cubic_ani;
+            label = "linearization_H_cubic_anisotropy";
+            break;
+        case FULLMAG_FEM_OBSERVABLE_H_DMI:
+            source = &ctx.dmi.h_interfacial_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_dmi;
+            label = "linearization_H_dmi";
+            break;
+        case FULLMAG_FEM_OBSERVABLE_H_DMI_BULK:
+            source = &ctx.dmi.h_bulk_xyz;
+            gpu_field = &ctx.gpu_state.device.fields.h_bulk_dmi;
+            label = "linearization_H_bulk_dmi";
+            break;
         case FULLMAG_FEM_OBSERVABLE_H_EFF:
             source = &ctx.effective_field.h_xyz;
             gpu_field = &ctx.gpu_state.device.fields.h_eff;
             label = "linearization_H_eff";
             break;
         default:
-            error = "linearization field copy supports only H_ex, H_demag, H_ext, H_ani, and H_eff";
+            error = "linearization field copy supports only H_ex, H_demag, H_ext, H_ani, H_ani_cubic, H_dmi, H_dmi_bulk, and H_eff";
             return FULLMAG_FEM_ERR_INVALID;
     }
 

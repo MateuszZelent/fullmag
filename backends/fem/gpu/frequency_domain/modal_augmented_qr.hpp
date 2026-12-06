@@ -11,6 +11,20 @@
 
 namespace fullmag::fem::frequency_domain::gpu {
 
+// Device kernel (defined in modal_augmented_ritz.cu) that checks conditioning
+// of upper-triangular R (k x k, leading dim ld_r) and computes R^{-1} on the
+// well-conditioned fast path or truncated-SVD pseudoinverse R^+ on rank-deficient
+// / ill-conditioned blocks (R-4) — 100% on device with zero host sync/alloc.
+cudaError_t launch_safe_upper_triangular_pinv(
+    int k,
+    int ld_r,
+    const double2 *r_matrix,
+    double2 *r_inv,
+    double2 *scratch_a,
+    double2 *scratch_b,
+    int *fallback_flag,
+    cudaStream_t stream) noexcept;
+
 // Forms the normalized magnetic basis and, on selected steps, its potential
 // lift. The solver and BLAS handles must share the caller-owned stream. BLAS
 // uses device pointer mode. Construction and terminal status checks are
@@ -46,9 +60,19 @@ public:
             return nullptr;
         }
         const int workspace_size = std::max(qr->geqrf_size_, qr->ungqr_size_);
+        const std::size_t r_elems = static_cast<std::size_t>(columns) * static_cast<std::size_t>(columns);
+        const double2 zero_scalar{0.0, 0.0};
         if (workspace_size <= 0 ||
             cudaMalloc(&qr->workspace_, static_cast<std::size_t>(workspace_size) * sizeof(double2)) != cudaSuccess ||
+            cudaMalloc(&qr->r_inv_, r_elems * sizeof(double2)) != cudaSuccess ||
+            cudaMalloc(&qr->r_scratch_a_, r_elems * sizeof(double2)) != cudaSuccess ||
+            cudaMalloc(&qr->r_scratch_b_, r_elems * sizeof(double2)) != cudaSuccess ||
+            cudaMalloc(&qr->device_zero_, sizeof(double2)) != cudaSuccess ||
+            cudaMalloc(&qr->device_fallback_flag_, sizeof(int)) != cudaSuccess ||
             cudaMalloc(&qr->device_status_, static_cast<std::size_t>(2 * capacity) * sizeof(int)) != cudaSuccess ||
+            cudaMemcpyAsync(qr->device_zero_, &zero_scalar, sizeof(double2), cudaMemcpyHostToDevice, stream) !=
+                cudaSuccess ||
+            cudaMemsetAsync(qr->device_fallback_flag_, 0, sizeof(int), stream) != cudaSuccess ||
             cudaMemsetAsync(qr->device_status_, 0xff, static_cast<std::size_t>(2 * capacity) * sizeof(int), stream) !=
                 cudaSuccess) {
             return nullptr;
@@ -60,22 +84,25 @@ public:
 
     bool close() noexcept
     {
-        if (!device_status_ && !workspace_ && !tau_) {
+        if (!device_status_ && !workspace_ && !tau_ && !r_inv_ && !r_scratch_a_ &&
+            !r_scratch_b_ && !device_zero_ && !device_fallback_flag_) {
             return true;
         }
         bool released = cudaStreamSynchronize(stream_) == cudaSuccess;
-        if (device_status_) {
-            released = (cudaFree(device_status_) == cudaSuccess) && released;
-            device_status_ = nullptr;
-        }
-        if (workspace_) {
-            released = (cudaFree(workspace_) == cudaSuccess) && released;
-            workspace_ = nullptr;
-        }
-        if (tau_) {
-            released = (cudaFree(tau_) == cudaSuccess) && released;
-            tau_ = nullptr;
-        }
+        auto free_ptr = [&](auto *&ptr) {
+            if (ptr) {
+                released = (cudaFree(ptr) == cudaSuccess) && released;
+                ptr = nullptr;
+            }
+        };
+        free_ptr(device_status_);
+        free_ptr(device_fallback_flag_);
+        free_ptr(device_zero_);
+        free_ptr(r_scratch_b_);
+        free_ptr(r_scratch_a_);
+        free_ptr(r_inv_);
+        free_ptr(workspace_);
+        free_ptr(tau_);
         return released;
     }
 
@@ -104,15 +131,19 @@ public:
             failed_ = true;
             return false;
         }
-        if (lift &&
-            (cudaMemcpy2DAsync(lifted_basis + q_rows_, total_pitch, shifted_solution + q_rows_, total_pitch,
-                               total_pitch - q_pitch, columns_, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
-             // For X = Q R the Poisson lift of Q is the old lift times R^-1.
-             cublasZtrsm(blas_, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
-                         phi_rows_, columns_, device_one, basis_, q_rows_, lifted_basis + q_rows_,
-                         q_rows_ + phi_rows_) != CUBLAS_STATUS_SUCCESS)) {
-            failed_ = true;
-            return false;
+        if (lift) {
+            // R-4: Check conditioning of upper-triangular R and compute safe R^{-1}
+            // or truncated-SVD pseudoinverse R^+ on device before lifting Phi = X_phi * R^+.
+            if (launch_safe_upper_triangular_pinv(
+                    columns_, q_rows_, basis_, r_inv_, r_scratch_a_, r_scratch_b_,
+                    device_fallback_flag_, stream_) != cudaSuccess ||
+                cublasZgemm(blas_, CUBLAS_OP_N, CUBLAS_OP_N, phi_rows_, columns_, columns_,
+                            device_one, shifted_solution + q_rows_, q_rows_ + phi_rows_,
+                            r_inv_, columns_, device_zero_, lifted_basis + q_rows_,
+                            q_rows_ + phi_rows_) != CUBLAS_STATUS_SUCCESS) {
+                failed_ = true;
+                return false;
+            }
         }
         if (cusolverDnZungqr(solver_, q_rows_, columns_, columns_, basis_, q_rows_, tau_, workspace_,
                              ungqr_size_, device_status_ + 2 * next_ + 1) != CUSOLVER_STATUS_SUCCESS ||
@@ -130,11 +161,16 @@ public:
         const std::size_t submitted = static_cast<std::size_t>(2 * next_);
         if (failed_ || next_ < 2 || cudaStreamSynchronize(stream_) != cudaSuccess ||
             cudaMemcpy(host_status_.data(), device_status_, submitted * sizeof(int),
+                       cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&host_fallback_triggered_, device_fallback_flag_, sizeof(int),
                        cudaMemcpyDeviceToHost) != cudaSuccess) {
             return false;
         }
         return std::all_of(host_status_.begin(), host_status_.begin() + submitted, [](int status) { return status == 0; });
     }
+
+    int submitted_steps() const noexcept { return next_; }
+    bool svd_fallback_triggered() const noexcept { return host_fallback_triggered_ != 0; }
 
 private:
     AugmentedModalQr(int q_rows, int phi_rows, int columns, int capacity, double2 *basis,
@@ -156,9 +192,15 @@ private:
     int next_ = 0;
     int geqrf_size_ = 0;
     int ungqr_size_ = 0;
+    int host_fallback_triggered_ = 0;
     bool failed_ = false;
     double2 *tau_ = nullptr;
     double2 *workspace_ = nullptr;
+    double2 *r_inv_ = nullptr;
+    double2 *r_scratch_a_ = nullptr;
+    double2 *r_scratch_b_ = nullptr;
+    double2 *device_zero_ = nullptr;
+    int *device_fallback_flag_ = nullptr;
     int *device_status_ = nullptr;
 };
 

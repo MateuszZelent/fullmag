@@ -72,7 +72,7 @@ def test_eigenmodes_bias_field_sweep_serializes_declared_si_samples() -> None:
         ({"include_demag": False}, "include_demag"),
         ({"spin_wave_bc": "free"}, "spin_wave_bc"),
         ({"k_vector": (1.0, 0.0, 0.0)}, "k_vector"),
-        ({"damping_policy": "include"}, "damping_policy"),
+        ({"damping_policy": "invalid"}, "damping_policy"),
     ],
 )
 def test_eigenmodes_periodic_airbox_k0_rejects_invalid_public_contract(kwargs, message) -> None:

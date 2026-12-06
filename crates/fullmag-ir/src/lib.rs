@@ -168,7 +168,7 @@ pub const ELEMENTARY_CHARGE_C: f64 = 1.602_176_634e-19;
 pub fn spin_capacitance_from_density_of_states(density_of_states_per_spin_j_inv_m3: f64) -> f64 {
     ELEMENTARY_CHARGE_C * ELEMENTARY_CHARGE_C * density_of_states_per_spin_j_inv_m3
 }
-const MU0_H_PER_M: f64 = 1.256_637_061_435_917_2e-6;
+const MU0_H_PER_M: f64 = 4.0 * std::f64::consts::PI * 1.0e-7;
 
 fn validate_sampling_period_policy(
     path: &str,
@@ -1443,6 +1443,11 @@ impl ProblemIR {
                 backend_policy: &self.backend_policy,
                 validation_profile: &self.validation_profile,
                 pbc: self.pbc.as_ref(),
+                current_modules: &self.current_modules,
+                spin_torque_modules: &self.spin_torque_modules,
+                spin_transport_modules: &self.spin_transport_modules,
+                legacy_current_density: self.current_density,
+                physics_graph: self.physics_graph.as_ref(),
             }),
         ));
         if let Err(error) = self.study.validate_antenna_selection(&self.antenna_field_solve_stages) {
@@ -4038,6 +4043,11 @@ pub(crate) struct StudyRootValidationContext<'a> {
     pub backend_policy: &'a BackendPolicyIR,
     pub validation_profile: &'a ValidationProfileIR,
     pub pbc: Option<&'a FdmPeriodicityIR>,
+    pub current_modules: &'a [CurrentModuleIR],
+    pub spin_torque_modules: &'a [SpinTorqueModuleIR],
+    pub spin_transport_modules: &'a [SpinTransportModuleIR],
+    pub legacy_current_density: Option<[f64; 3]>,
+    pub physics_graph: Option<&'a serde_json::Value>,
 }
 
 pub(crate) fn validate_study_contracts(
@@ -4158,13 +4168,20 @@ for output in &study.sampling().outputs {
                 ));
             }
         }
-        OutputIR::EigenSpectrum { quantity, .. } => {
+        OutputIR::EigenSpectrum {
+            quantity,
+            fourier_projection,
+            ..
+        } => {
             if quantity.trim().is_empty() {
                 errors.push("eigen_spectrum quantity must not be empty".to_string());
             } else if !is_supported_eigen_spectrum_quantity(quantity) {
                 errors.push(format!(
                     "eigen_spectrum quantity '{quantity}' is unsupported; supported quantity is '{CANONICAL_EIGEN_SPECTRUM_QUANTITY}'"
                 ));
+            }
+            if let Some(projection) = fourier_projection {
+                errors.extend(projection.validation_errors("eigen_spectrum.fourier_projection"));
             }
         }
         OutputIR::EigenMode {
@@ -4469,19 +4486,21 @@ match &study {
                 frequency_min_hz,
                 frequency_max_hz,
             } => {
-                if *frequency_min_hz <= 0.0 {
+                if !frequency_min_hz.is_finite() || *frequency_min_hz < 0.0 {
                     errors.push(
-                        "eigenmodes.target.frequency_min_hz must be positive".to_string(),
+                        "eigenmodes.target.frequency_min_hz must be finite and non-negative"
+                            .to_string(),
                     );
                 }
-                if *frequency_max_hz <= 0.0 {
+                if !frequency_max_hz.is_finite() || *frequency_max_hz <= 0.0 {
                     errors.push(
                         "eigenmodes.target.frequency_max_hz must be positive".to_string(),
                     );
                 }
                 if frequency_min_hz >= frequency_max_hz {
                     errors.push(
-                        "eigenmodes.target.frequency_min_hz must be less than frequency_max_hz".to_string(),
+                        "eigenmodes.target.frequency_min_hz must be less than frequency_max_hz"
+                            .to_string(),
                     );
                 }
             }
@@ -4541,6 +4560,48 @@ match &study {
                 errors.extend(validate_eigenmodes_bias_sweep_root_context(root_context));
             }
         }
+        if let Some(root_context) = root_context {
+            errors.extend(validate_eigenmodes_spin_torque_root_context(root_context));
+        }
+        if matches!(
+            spin_wave_bc.kind(),
+            SpinWaveBoundaryKindIR::Free
+                | SpinWaveBoundaryKindIR::Pinned
+                | SpinWaveBoundaryKindIR::SurfaceAnisotropy
+        ) {
+            match k_sampling {
+                Some(KSamplingIR::Path { .. }) => {
+                    errors.push(format!(
+                        "eigenmodes.nonperiodic_spin_wave_bc_rejects_k_path: spin_wave_bc={:?} represents a finite non-periodic sample and cannot use k_sampling=Path",
+                        spin_wave_bc.kind()
+                    ));
+                }
+                Some(KSamplingIR::Single { k_vector })
+                    if k_vector
+                        .iter()
+                        .any(|component| !component.is_finite() || component.abs() > 1.0e-12) =>
+                {
+                    errors.push(format!(
+                        "eigenmodes.nonperiodic_spin_wave_bc_rejects_nonzero_k: spin_wave_bc={:?} represents a finite non-periodic sample and requires k=[0,0,0]",
+                        spin_wave_bc.kind()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::FloquetAirbox {
+            if !operator.include_demag {
+                errors.push("eigenmodes.floquet_airbox_requires_demag".to_string());
+            }
+            if spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet {
+                errors.push(
+                    "eigenmodes.floquet_airbox_requires_floquet_spin_wave_bc".to_string(),
+                );
+            }
+            if let Some(root_context) = root_context {
+                errors.extend(validate_eigenmodes_floquet_airbox_root_context(root_context));
+            }
+        }
         if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
             if !operator.include_demag {
                 errors.push("eigenmodes.k0_periodic_airbox_requires_demag".to_string());
@@ -4561,10 +4622,6 @@ match &study {
                     "eigenmodes.k0_periodic_airbox_requires_exact_zero_k".to_string(),
                 );
             }
-            if *damping_policy != EigenDampingPolicyIR::Ignore {
-                errors
-                    .push("eigenmodes.k0_periodic_airbox_requires_alpha_zero".to_string());
-            }
             if let Some(root_context) = root_context {
                 errors.extend(validate_eigenmodes_k0_root_context(root_context));
             }
@@ -4573,7 +4630,10 @@ match &study {
             if !operator.include_demag {
                 errors.push("eigenmodes.open_airbox_k0_requires_demag".to_string());
             }
-            if spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Free {
+            if !matches!(
+                spin_wave_bc.kind(),
+                SpinWaveBoundaryKindIR::Free | SpinWaveBoundaryKindIR::SurfaceAnisotropy
+            ) {
                 errors.push(
                     "eigenmodes.open_airbox_k0_requires_free_spin_wave_bc".to_string(),
                 );
@@ -4585,9 +4645,6 @@ match &study {
                 })
             ) {
                 errors.push("eigenmodes.open_airbox_k0_requires_exact_zero_k".to_string());
-            }
-            if *damping_policy != EigenDampingPolicyIR::Ignore {
-                errors.push("eigenmodes.open_airbox_k0_requires_alpha_zero".to_string());
             }
             if let Some(root_context) = root_context {
                 errors.extend(validate_eigenmodes_open_airbox_k0_root_context(root_context));
@@ -5100,11 +5157,15 @@ pub(crate) fn validate_study_root_context_contracts(
         ..
     } = study
     {
+        errors.extend(validate_eigenmodes_spin_torque_root_context(root_context));
         if bias_field_sweep.is_some() {
             if operator.include_demag {
                 errors.extend(validate_eigenmodes_bias_sweep_demag_energy(root_context));
             }
             errors.extend(validate_eigenmodes_bias_sweep_root_context(root_context));
+        }
+        if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::FloquetAirbox {
+            errors.extend(validate_eigenmodes_floquet_airbox_root_context(root_context));
         }
         if *magnetostatic_bc == MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
             errors.extend(validate_eigenmodes_k0_root_context(root_context));
@@ -5113,6 +5174,291 @@ pub(crate) fn validate_study_root_context_contracts(
             errors.extend(validate_eigenmodes_open_airbox_k0_root_context(root_context));
         }
     }
+    errors
+}
+
+fn validate_eigenmodes_floquet_airbox_root_context(
+    root_context: &StudyRootValidationContext<'_>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !root_context
+        .energy_terms
+        .iter()
+        .any(|term| matches!(term, EnergyTermIR::Demag { .. }))
+    {
+        errors.push("eigenmodes.floquet_airbox_requires_demag_energy".to_string());
+    }
+    errors
+}
+
+fn physics_graph_module_explicitly_disabled(
+    physics_graph: Option<&serde_json::Value>,
+    kind: &str,
+    module_id: Option<&str>,
+) -> bool {
+    let (Some(graph), Some(id)) = (physics_graph, module_id) else {
+        return false;
+    };
+    let Some(modules) = graph.get("modules").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    modules.iter().any(|module| {
+        module.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
+            && module.get("id").and_then(serde_json::Value::as_str) == Some(id)
+            && !matches!(
+                module.get("activation").and_then(serde_json::Value::as_str),
+                Some("active" | "configured") | None
+            )
+    })
+}
+
+fn vector3_is_nonzero(vector: [f64; 3]) -> bool {
+    vector.iter().any(|value| !value.is_finite() || *value != 0.0)
+}
+
+fn current_transport_source_is_active_nonzero(
+    current_modules: &[CurrentModuleIR],
+    physics_graph: Option<&serde_json::Value>,
+    source_name: &str,
+) -> bool {
+    if physics_graph_module_explicitly_disabled(physics_graph, "current_transport", Some(source_name))
+    {
+        return false;
+    }
+    let Some(module) = current_modules.iter().find(|candidate| {
+        matches!(
+            candidate,
+            CurrentModuleIR::CurrentTransport { name, .. } if name == source_name
+        )
+    }) else {
+        // Missing/unresolved transport references fail closed.
+        return true;
+    };
+    match module {
+        CurrentModuleIR::CurrentTransport {
+            model: CurrentTransportModelIR::PrescribedDensity,
+            current_density: Some(density),
+            ..
+        } => vector3_is_nonzero(*density),
+        CurrentModuleIR::CurrentTransport { .. } => true,
+        CurrentModuleIR::AntennaFieldSource { .. } => false,
+    }
+}
+
+/// Canonical fail-closed C-7 check for active non-zero STT, SOT, and spin/current
+/// transport drives on `StudyIR::Eigenmodes`.
+pub fn eigenmodes_spin_torque_errors(problem: &ProblemIR) -> Vec<String> {
+    if !matches!(problem.study, StudyIR::Eigenmodes { .. }) {
+        return Vec::new();
+    }
+    validate_eigenmodes_spin_torque_root_context(&StudyRootValidationContext {
+        energy_terms: &problem.energy_terms,
+        materials: &problem.materials,
+        backend_policy: &problem.backend_policy,
+        validation_profile: &problem.validation_profile,
+        pbc: problem.pbc.as_ref(),
+        current_modules: &problem.current_modules,
+        spin_torque_modules: &problem.spin_torque_modules,
+        spin_transport_modules: &problem.spin_transport_modules,
+        legacy_current_density: problem.current_density,
+        physics_graph: problem.physics_graph.as_ref(),
+    })
+}
+
+fn validate_eigenmodes_spin_torque_root_context(
+    root_context: &StudyRootValidationContext<'_>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let check_vector_drive = |current_density: Option<[f64; 3]>, current_source: Option<&str>| {
+        match (current_density, current_source) {
+            (Some(density), None) => vector3_is_nonzero(density),
+            (None, Some(source)) => current_transport_source_is_active_nonzero(
+                root_context.current_modules,
+                root_context.physics_graph,
+                source,
+            ),
+            (Some(density), Some(source)) => {
+                vector3_is_nonzero(density)
+                    || current_transport_source_is_active_nonzero(
+                        root_context.current_modules,
+                        root_context.physics_graph,
+                        source,
+                    )
+            }
+            (None, None) => true,
+        }
+    };
+
+    for (index, module) in root_context.spin_torque_modules.iter().enumerate() {
+        let module_id = match module {
+            SpinTorqueModuleIR::Slonczewski { id, .. } | SpinTorqueModuleIR::ZhangLi { id, .. } => {
+                id.as_deref()
+            }
+            SpinTorqueModuleIR::DriftDiffusionSpinTorque { id, .. }
+            | SpinTorqueModuleIR::PrescribedSot { id, .. } => Some(id.as_str()),
+            SpinTorqueModuleIR::InterfaceCpp { .. }
+            | SpinTorqueModuleIR::DriftDiffusion { .. }
+            | SpinTorqueModuleIR::SpinOrbitTorque { .. } => None,
+        };
+        if physics_graph_module_explicitly_disabled(
+            root_context.physics_graph,
+            "spin_torque",
+            module_id,
+        ) {
+            continue;
+        }
+        let (family, active) = match module {
+            SpinTorqueModuleIR::ZhangLi {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "zhang_li",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::Slonczewski {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "slonczewski",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::InterfaceCpp {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "interface_cpp",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::DriftDiffusion {
+                current_density,
+                current_source,
+                ..
+            } => (
+                "drift_diffusion",
+                check_vector_drive(*current_density, current_source.as_deref()),
+            ),
+            SpinTorqueModuleIR::DriftDiffusionSpinTorque { solve_id, .. } => {
+                let transport_active = root_context
+                    .spin_transport_modules
+                    .iter()
+                    .find(|transport| transport.id == *solve_id)
+                    .map_or(true, |transport| {
+                        !physics_graph_module_explicitly_disabled(
+                            root_context.physics_graph,
+                            "spin_transport",
+                            Some(transport.id.as_str()),
+                        ) && current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            &transport.current_source_id,
+                        )
+                    });
+                ("drift_diffusion_spin_torque", transport_active)
+            }
+            SpinTorqueModuleIR::SpinOrbitTorque {
+                charge_current_density_a_per_m2,
+                current_source,
+                ..
+            } => {
+                let active = match (charge_current_density_a_per_m2, current_source.as_deref()) {
+                    (Some(j), None) => !j.is_finite() || *j != 0.0,
+                    (None, Some(source)) => current_transport_source_is_active_nonzero(
+                        root_context.current_modules,
+                        root_context.physics_graph,
+                        source,
+                    ),
+                    _ => true,
+                };
+                ("spin_orbit_torque", active)
+            }
+            SpinTorqueModuleIR::PrescribedSot { formula, .. } => {
+                let active = match formula {
+                    PrescribedSotFormulaIR::FullmagV1 { drive, .. } => match drive {
+                        PrescribedSotV1DriveIR::SignedScalar {
+                            current_density_apm2,
+                            ..
+                        } => !current_density_apm2.is_finite() || *current_density_apm2 != 0.0,
+                        PrescribedSotV1DriveIR::VectorCurrentSource {
+                            current_source_id, ..
+                        } => current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            current_source_id,
+                        ),
+                    },
+                    PrescribedSotFormulaIR::LegacyFullmagV0 { drive, .. } => match drive {
+                        PrescribedSotLegacyDriveIR::LegacyScalarMagnitude {
+                            raw_charge_current_density_apm2,
+                        } => {
+                            !raw_charge_current_density_apm2.is_finite()
+                                || *raw_charge_current_density_apm2 != 0.0
+                        }
+                        PrescribedSotLegacyDriveIR::LegacyCurrentSourceNorm {
+                            current_source_id,
+                        } => current_transport_source_is_active_nonzero(
+                            root_context.current_modules,
+                            root_context.physics_graph,
+                            current_source_id,
+                        ),
+                    },
+                };
+                ("prescribed_sot", active)
+            }
+        };
+        if active {
+            errors.push(format!(
+                "eigenmodes.spin_torque_unsupported: spin_torque_modules[{index}] ({family}) has non-zero current drive; non-Hermitian current-driven STT/SOT eigenmode linearization is not yet implemented (set current density to 0 or disable the torque module)"
+            ));
+        }
+    }
+
+    if let Some(density) = root_context.legacy_current_density {
+        if vector3_is_nonzero(density) {
+            errors.push(
+                "eigenmodes.legacy_stt_unsupported: non-zero legacy current_density / STT is not supported on StudyIR::Eigenmodes; non-Hermitian STT linearization is not yet implemented"
+                    .to_string(),
+            );
+        }
+    }
+
+    for (index, module) in root_context.spin_transport_modules.iter().enumerate() {
+        if physics_graph_module_explicitly_disabled(
+            root_context.physics_graph,
+            "spin_transport",
+            Some(module.id.as_str()),
+        ) {
+            continue;
+        }
+        if current_transport_source_is_active_nonzero(
+            root_context.current_modules,
+            root_context.physics_graph,
+            &module.current_source_id,
+        ) {
+            errors.push(format!(
+                "eigenmodes.spin_transport_unsupported: spin_transport_modules[{index}] ('{}') has an active current drive and is not supported on StudyIR::Eigenmodes",
+                module.id
+            ));
+        }
+    }
+
+    for (index, module) in root_context.current_modules.iter().enumerate() {
+        let CurrentModuleIR::CurrentTransport { name, .. } = module else {
+            continue;
+        };
+        if current_transport_source_is_active_nonzero(
+            root_context.current_modules,
+            root_context.physics_graph,
+            name,
+        ) {
+            errors.push(format!(
+                "eigenmodes.current_transport_unsupported: current_modules[{index}] ('{name}') has an active current drive and is not supported on StudyIR::Eigenmodes"
+            ));
+        }
+    }
+
     errors
 }
 

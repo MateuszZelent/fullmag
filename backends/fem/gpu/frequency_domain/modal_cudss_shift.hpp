@@ -59,6 +59,7 @@ public:
 
     // Unavailable when factorization perturbed a pivot or was numerically singular.
     std::optional<int> negative_inertia() const noexcept;
+    std::int32_t last_perturbed_pivots() const noexcept;
     bool enqueue() noexcept;
 
     // Setup-only capture and qualification. This resets the RHS block.

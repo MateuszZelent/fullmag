@@ -17,7 +17,9 @@ use crate::eigen::output_selection::{
     select_eigen_outputs_with_planned_samples, EigenOutputSelection, SampleModeId,
 };
 use crate::eigen::{KSampleDescriptor, SingleKModeResult, SingleKSolveResult};
-use crate::fem::eigen_capability::native_cpu_modal_window_enabled;
+use crate::fem::eigen_capability::{
+    native_cpu_modal_window_enabled, native_gpu_modal_window_has_floquet_dynamic_demag_path,
+};
 use crate::fem::eigen_execution_resolution::{FemEigenExecutionLane, PlannedFemEigenExecution};
 use crate::fem::eigen_output::append_eigen_mode_output_selection;
 use crate::fem::eigen_k_pool::{
@@ -952,6 +954,7 @@ pub(crate) mod test_support {
             OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".into(),
                 scope: None,
+                fourier_projection: None,
             },
             OutputIR::DispersionCurve {
                 name: "dispersion".into(),
@@ -3273,10 +3276,13 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         engine == FemEngine::NativeGpu,
         true,
     )?;
-    let native_cpu_floquet_demag_path =
-        engine == FemEngine::CpuNative && native_cpu_modal_window_enabled(plan);
+    let native_floquet_demag_path =
+        (engine == FemEngine::CpuNative && native_cpu_modal_window_enabled(plan))
+            || (engine == FemEngine::NativeGpu
+                && (native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+                    || gpu_modal_k0_kittel_path_supported(plan)));
     if !(k0_kittel_synthetic_demag_factor_enabled(plan) && !bias_field_sweep_requested(plan))
-        && !native_cpu_floquet_demag_path
+        && !native_floquet_demag_path
     {
         fem_eigen::reject_unsupported_floquet_dynamic_demag(
             &plan.spin_wave_bc,

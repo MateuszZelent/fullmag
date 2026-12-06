@@ -55,12 +55,15 @@ from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
 from fullmag.model.dynamics import LLG, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
-from fullmag.model.energy import BulkDMI, CubicAnisotropy, Demag, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
+from fullmag.model.energy import AirBoxPolicy, BulkDMI, CubicAnisotropy, Demag, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
     LegacySpinTorque,
     PrescribedSpinOrbitTorque,
+    SignedScalarDrive,
+    SlonczewskiSTT,
     SpinOrbitTorque,
     SpinTorqueModule,
+    ZhangLiSTT,
 )
 from fullmag.model.spin_transport import DriftDiffusionSpinTorque, SpinDriftDiffusion
 from fullmag.model.mechanics import (
@@ -3494,6 +3497,68 @@ class Problem:
             "prescribed SOT ids",
         )
 
+        # C-7: Fail-closed on active non-zero STT/SOT or spin/current transport
+        # attached to an Eigenmodes study until non-Hermitian current-driven
+        # linearization around m0(J) is implemented.
+        if isinstance(normalized_study, Eigenmodes):
+            if self.spin_transports:
+                raise ValueError(
+                    "Eigenmodes does not support spin_transports (spin-drift-diffusion "
+                    "torques are not yet linearized in eigsolve)"
+                )
+            if any(isinstance(module, CurrentTransport) for module in self.current_modules):
+                raise ValueError(
+                    "Eigenmodes does not support CurrentTransport drives "
+                    "(current-driven STT/SOT linearization is not yet implemented)"
+                )
+            for module in normalized_spin_torques:
+                payload = module.to_ir_module()
+                module_id = payload.get("id") or payload.get("name")
+                if isinstance(module_id, str) and activation.get(module_id) is False:
+                    continue
+                if isinstance(module, (SlonczewskiSTT, ZhangLiSTT)):
+                    has_nonzero_j = (
+                        module.current_source is not None
+                        or (
+                            module.current_density is not None
+                            and any(abs(float(c)) > 0.0 for c in module.current_density)
+                        )
+                    )
+                    if has_nonzero_j:
+                        raise ValueError(
+                            "Eigenmodes does not yet support active non-zero STT "
+                            f"({type(module).__name__}); set current_density=(0, 0, 0) "
+                            "or disable the torque module"
+                        )
+                elif isinstance(module, (PrescribedSpinOrbitTorque, SpinOrbitTorque)):
+                    canonical = (
+                        module._canonical
+                        if isinstance(module, SpinOrbitTorque)
+                        else module
+                    )
+                    has_efficiency = (
+                        abs(float(canonical.xi_dl)) > 0.0
+                        or abs(float(canonical.xi_fl)) > 0.0
+                    )
+                    drive = canonical.drive
+                    if drive is not None:
+                        if isinstance(drive, SignedScalarDrive):
+                            drive_nonzero = abs(float(drive.current_density_Apm2)) > 0.0
+                        else:
+                            drive_nonzero = True
+                    else:
+                        drive_nonzero = True
+                    if has_efficiency and drive_nonzero:
+                        raise ValueError(
+                            "Eigenmodes does not yet support active non-zero SOT "
+                            f"({canonical.name!r}); set J=0 or disable the torque module"
+                        )
+                else:
+                    raise ValueError(
+                        "Eigenmodes does not yet support active spin-torque module "
+                        f"{type(module).__name__}"
+                    )
+
         if self.temperature is not None and self.temperature < 0.0:
             raise ValueError("temperature must be >= 0")
 
@@ -4380,6 +4445,12 @@ class Problem:
             ),
             # Periodic boundary conditions
             **({"pbc": pbc_ir} if pbc_ir is not None else {}),
+            # FEM airbox / Robin boundary policy
+            **(
+                {"air_box_policy": self.air_box_policy.to_ir()}
+                if self.air_box_policy is not None
+                else {}
+            ),
         }
         if physics_objects:
             result["physics_objects"] = physics_objects
@@ -4401,6 +4472,20 @@ class Problem:
                 runtime_device_override=runtime_device_override,
             )
         return result
+
+    @property
+    def air_box_policy(self) -> AirBoxPolicy | None:
+        for term in self.energy:
+            if isinstance(term, Demag):
+                policy = term.resolved_air_box_policy()
+                if policy is not None:
+                    return policy
+        raw = self.runtime_metadata.get("air_box_policy")
+        if isinstance(raw, AirBoxPolicy):
+            return raw
+        if isinstance(raw, Mapping):
+            return AirBoxPolicy.from_ir(raw)
+        return None
 
     def to_model_definition(self, *, model_id: str | None = None) -> "ModelDefinition":
         """Return the read-only authoring projection for this problem.

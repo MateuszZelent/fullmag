@@ -24,6 +24,7 @@ from fullmag._validation import (
     auto_sinc_sampling_policy_ir,
     normalize_sampling_period,
     require_non_empty,
+    require_non_negative,
     require_positive,
 )
 
@@ -1516,7 +1517,7 @@ class Eigenmodes:
                     "frequency_min/frequency_max require target='frequency_window'"
                 )
         elif self.target == "frequency_window":
-            require_positive(self.frequency_min, "frequency_min")
+            require_non_negative(self.frequency_min, "frequency_min")
             require_positive(self.frequency_max, "frequency_max")
             if self.frequency_min is not None and self.frequency_max is not None:
                 if self.frequency_min >= self.frequency_max:
@@ -1578,20 +1579,37 @@ class Eigenmodes:
             sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
             if sampling != {"kind": "single", "k_vector": [0.0, 0.0, 0.0]}:
                 raise ValueError("periodic_airbox_k0 requires k_vector=(0.0, 0.0, 0.0)")
-            if self.damping_policy != "ignore":
-                raise ValueError("periodic_airbox_k0 requires damping_policy='ignore'")
         if magnetostatic_bc == "open_airbox_k0":
             if not self.include_demag:
                 raise ValueError("open_airbox_k0 requires include_demag=True")
-            if _spin_wave_bc_kind(self.spin_wave_bc) != "free":
-                raise ValueError("open_airbox_k0 requires spin_wave_bc='free'")
+            if _spin_wave_bc_kind(self.spin_wave_bc) not in {"free", "surface_anisotropy"}:
+                raise ValueError(
+                    "open_airbox_k0 requires spin_wave_bc='free' or 'surface_anisotropy'"
+                )
             sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
             if sampling != {"kind": "single", "k_vector": [0.0, 0.0, 0.0]}:
                 raise ValueError("open_airbox_k0 requires k_vector=(0.0, 0.0, 0.0)")
-            if self.damping_policy != "ignore":
-                raise ValueError("open_airbox_k0 requires damping_policy='ignore'")
         # Validate alias / primary representation early to fail loudly.
         sampling = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
+        bc_kind = _spin_wave_bc_kind(self.spin_wave_bc)
+        # C-5: Fail-closed routing for finite-sample BCs and floquet_airbox consistency.
+        if bc_kind in {"free", "pinned", "surface_anisotropy"} and sampling is not None:
+            if sampling.get("kind") == "path":
+                raise ValueError(
+                    f"spin_wave_bc={bc_kind!r} does not support KPath dispersion sampling; "
+                    "use FloquetBC for k != 0 dispersion"
+                )
+            k_vec = sampling.get("k_vector", [0.0, 0.0, 0.0])
+            if isinstance(k_vec, list) and any(abs(float(c)) > 0.0 for c in k_vec):
+                raise ValueError(
+                    f"spin_wave_bc={bc_kind!r} requires k_vector == (0.0, 0.0, 0.0); "
+                    "use FloquetBC for nonzero wavevectors"
+                )
+        if magnetostatic_bc == "floquet_airbox":
+            if not self.include_demag:
+                raise ValueError("floquet_airbox requires include_demag=True")
+            if bc_kind != "floquet":
+                raise ValueError("floquet_airbox requires spin_wave_bc=FloquetBC(...)")
         if self.bias_field_sweep is not None:
             if not isinstance(self.bias_field_sweep, BiasFieldSweep):
                 raise TypeError("bias_field_sweep must be a BiasFieldSweep")

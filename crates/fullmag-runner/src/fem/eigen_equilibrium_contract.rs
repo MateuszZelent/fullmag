@@ -1214,8 +1214,30 @@ impl AcceptedFemRelaxStageHandoff {
             });
         }
         validate_certified_equilibrium_fields(&certified_fields, source_mesh.nodes.len())?;
-        if certified_fields.h_anisotropy_a_per_m.is_some()
-            != source_plan.material.uniaxial_anisotropy.is_some()
+        let has_uniaxial =
+            crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+                &source_plan.material,
+            );
+        let has_cubic =
+            crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(
+                &source_plan.material,
+            );
+        let has_interfacial_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+                source_plan.interfacial_dmi,
+                source_plan.dind_field.as_deref(),
+                &source_plan.material,
+            );
+        let has_bulk_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+                source_plan.bulk_dmi,
+                source_plan.dbulk_field.as_deref(),
+                &source_plan.material,
+            );
+        if certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+            || certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+            || certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+            || certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
         {
             return Err(RunError {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
@@ -1449,8 +1471,30 @@ impl AcceptedFemRelaxStageHandoff {
             });
         }
         validate_certified_equilibrium_fields(&self.certified_fields, self.node_count)?;
-        if self.certified_fields.h_anisotropy_a_per_m.is_some()
-            != plan.material.uniaxial_anisotropy.is_some()
+        let has_uniaxial =
+            crate::types::CertifiedFemEquilibriumFields::material_has_uniaxial_observable(
+                &plan.material,
+            );
+        let has_cubic =
+            crate::types::CertifiedFemEquilibriumFields::material_has_cubic_observable(
+                &plan.material,
+            );
+        let has_interfacial_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_interfacial_dmi_observable(
+                plan.interfacial_dmi,
+                None,
+                &plan.material,
+            );
+        let has_bulk_dmi =
+            crate::types::CertifiedFemEquilibriumFields::plan_has_bulk_dmi_observable(
+                plan.bulk_dmi,
+                None,
+                &plan.material,
+            );
+        if self.certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
+            || self.certified_fields.h_cubic_anisotropy_a_per_m.is_some() != has_cubic
+            || self.certified_fields.h_dmi_a_per_m.is_some() != has_interfacial_dmi
+            || self.certified_fields.h_bulk_dmi_a_per_m.is_some() != has_bulk_dmi
         {
             return Err(RunError {
                 message: "relax_stage_handoff_anisotropy_schema_material_mismatch".to_string(),
@@ -2409,6 +2453,18 @@ pub(crate) fn validate_certified_equilibrium_fields(
             }
             _ => false,
         }
+        && fields
+            .h_cubic_anisotropy_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
+        && fields
+            .h_dmi_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
+        && fields
+            .h_bulk_dmi_a_per_m
+            .as_ref()
+            .is_none_or(|view| view.len() == expected_node_count)
         && fields.h_ex_a_per_m.len() == expected_node_count
         && fields.h_demag_a_per_m.len() == expected_node_count
         && fields.h_ext_a_per_m.len() == expected_node_count
@@ -2426,7 +2482,20 @@ pub(crate) fn validate_certified_equilibrium_fields(
     .all(|value| value.is_finite())
         && fields.phi_a.iter().all(|value| value.is_finite())
         && fields.h_anisotropy_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
-        && fields.h_mtj_a_per_m.iter().flatten().flatten().all(|value| value.is_finite());
+        && fields.h_mtj_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields
+            .h_cubic_anisotropy_a_per_m
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|value| value.is_finite())
+        && fields.h_dmi_a_per_m.iter().flatten().flatten().all(|value| value.is_finite())
+        && fields
+            .h_bulk_dmi_a_per_m
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|value| value.is_finite());
     let digest = crate::types::certified_equilibrium_fields_sha256(fields);
     if !valid_shape || !finite || fields.content_sha256 != digest {
         return Err(RunError {
@@ -2434,6 +2503,9 @@ pub(crate) fn validate_certified_equilibrium_fields(
                 .to_string(),
         });
     }
+    let has_extended_channels = fields.h_cubic_anisotropy_a_per_m.is_some()
+        || fields.h_dmi_a_per_m.is_some()
+        || fields.h_bulk_dmi_a_per_m.is_some();
     let decomposes_exactly = fields
         .h_ex_a_per_m
         .iter()
@@ -2450,13 +2522,51 @@ pub(crate) fn validate_certified_equilibrium_fields(
                     .map_or(exchange_demag, |anisotropy| {
                         exchange_demag + anisotropy[node][component]
                     });
-                if let Some(h_mtj) = fields.h_mtj_a_per_m.as_ref() {
-                    let expected = before_external + h_ext[component] + h_mtj[node][component];
-                    let scale = h_eff[component].abs().max(expected.abs()).max(1.0);
-                    (expected - h_eff[component]).abs() <= 1.0e-12 * scale
-                } else {
-                    h_eff[component] == before_external + h_ext[component]
+                if !has_extended_channels && fields.h_mtj_a_per_m.is_none() {
+                    let cpu_sum = before_external + h_ext[component];
+                    let gpu_sum = fields.h_anisotropy_a_per_m.as_ref().map_or(
+                        exchange_demag + h_ext[component],
+                        |anisotropy| {
+                            (exchange_demag + h_ext[component]) + anisotropy[node][component]
+                        },
+                    );
+                    return h_eff[component] == cpu_sum || h_eff[component] == gpu_sum;
                 }
+                let h_cubic = fields
+                    .h_cubic_anisotropy_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_dmi = fields
+                    .h_dmi_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_bulk_dmi = fields
+                    .h_bulk_dmi_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let h_mtj = fields
+                    .h_mtj_a_per_m
+                    .as_ref()
+                    .map_or(0.0, |v| v[node][component]);
+                let expected = before_external + h_dmi + h_cubic + h_ext[component] + h_bulk_dmi + h_mtj;
+                let scale = h_ex[component].abs()
+                    + h_demag[component].abs()
+                    + fields
+                        .h_anisotropy_a_per_m
+                        .as_ref()
+                        .map_or(0.0, |v| v[node][component].abs())
+                    + h_cubic.abs()
+                    + h_dmi.abs()
+                    + h_bulk_dmi.abs()
+                    + h_mtj.abs()
+                    + h_ext[component].abs()
+                    + h_eff[component].abs();
+                let tol = if fields.h_mtj_a_per_m.is_some() {
+                    1.0e-12 * scale.max(1.0)
+                } else {
+                    64.0 * f64::EPSILON * scale.max(1.0)
+                };
+                (h_eff[component] - expected).abs() <= tol
             })
         });
     if !decomposes_exactly {
