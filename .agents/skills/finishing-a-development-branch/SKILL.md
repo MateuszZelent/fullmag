@@ -14,19 +14,17 @@ Disk space on WSL2 and Docker Desktop is tightly constrained. Leaving merged or 
   2. Commit cleanly on the task branch, push, open PR targeting `master`, and wait for all required CI checks to pass.
   3. Merge the PR on GitHub and delete the remote branch.
   4. Sync `master`: if the main checkout is clean on `master`, fast-forward it; if another session has uncommitted work there, leave its working tree untouched and run `git fetch origin master` only.
-  5. **Stop and remove ALL containers of this task's Docker Compose group** (`fullmag-worktree-<worktree_id>`, including `Exited` and helper containers) — **never touch other worktree groups or unrelated host containers** (e.g. non-Fullmag Docker/WSL2 services).
-  6. **Retire private Docker state & clean ephemeral host artifacts** for this worktree:
+  5. **Run one-command group closeout** (stops & removes ALL `fullmag-worktree-<worktree_id>` containers including `Exited`, retires private Docker volumes or takes `no-docker-state` fast-path without creating a control volume, removes unused `fullmag/fullmag-worktree-<worktree_id>-*` image tags, and removes `storage/builds|runtimes|runs|tmp/<id>` + `apps/control-room/.next*` — while preserving `storage/user-data`, `storage/results`, `fullmag-shared-*`, and all foreign host containers):
      ```bash
-     just worktree-finish "<task-id>" "<owner>" "<merge SHA and summary>" completed
+     just worktree-close "<task-id>" "<owner>" "<merge SHA and summary>"
      ```
-     (Runs `fullmag_storage.py finish --state completed --cleanup-ephemera`: retires private Docker cache/package volumes, removes unused per-worktree `fullmag/fullmag-worktree-<worktree_id>-*` image tags, and removes `storage/builds/<id>`, `storage/runtimes/<id>`, `storage/runs/<id>`, `storage/tmp/<id>`, and `apps/control-room/.next*` — while preserving `storage/user-data`, `storage/results`, and `fullmag-shared-*`.)
-  7. **Remove the worktree cleanly (NO `--force`) and delete the merged local branch**:
+  6. **Remove the worktree cleanly (NO `--force`) and delete the merged local branch** (or pass `remove_worktree=true` when executing from a surviving checkout outside the worktree):
      ```bash
      git -C "<main-checkout>" worktree remove "<project-root>/worktrees/<task-id>"
      git -C "<main-checkout>" branch -d "<task-branch>"
      ```
-  8. **Verify cleanliness & disk headroom**: confirm zero remaining containers/volumes for `fullmag-worktree-<worktree_id>`, worktree removed, and report free disk space (warn if `< 20 GiB` free or `>= 90%` used).
-- **Cancelled / abandoned tasks MUST also clean up**: stop/remove that worktree's Compose containers, run `just worktree-cleanup-ephemera`, retire/remove its private Docker volumes and worktree directory, and record final state in `storage/index` so dead artifacts never accumulate.
+  7. **Verify cleanliness & disk headroom**: confirm zero remaining containers/volumes for `fullmag-worktree-<worktree_id>`, worktree removed, and report free disk space (warn if `< 20 GiB` free or `>= 90%` used; suggest `just worktree-gc` / `just docker-cache-trim` dry-run when low).
+- **Cancelled / abandoned tasks MUST also clean up**: run `just worktree-close` (or `worktree_lifecycle.py close --remove-worktree --allow-unmerged` from a surviving checkout) so dead `Exited` containers, private volumes, and ephemeral builds/runs never accumulate.
 
 ## Overview
 

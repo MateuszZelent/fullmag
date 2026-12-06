@@ -438,17 +438,28 @@ portem loopback. Główny checkout `<project-root>/fullmag` pozostaje referencyj
 
 Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
 
-1. `scripts/fullmag_storage.py finish --state completed --cleanup-ephemera`
-   (domyślne w `just worktree-finish ... completed`) po udanym wycofaniu prywatnych
-   wolumenów Dockera i nieużywanych tagów obrazów `fullmag/fullmag-worktree-<worktree_id>-*`
-   usuwa również efemeryczne katalogi hostowe przypisane wyłącznie do tego
-   `<worktree_id>`: `storage/builds/<id>`, `storage/runtimes/<id>`,
-   `storage/runs/<id>`, `storage/tmp/<id>` oraz `apps/control-room/.next*`.
-   Dane użytkownika (`storage/user-data`, `storage/results`), ustawienia,
-   indeksy oraz współdzielone wolumeny `fullmag-shared-*` pozostają chronione.
-   Tę samą procedurę można wywołać osobno (także z `--dry-run`) przez
-   `just worktree-cleanup-ephemera` np. przy anulowaniu eksperymentu.
-2. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
+1. **`just worktree-close <task_id> <owner> <purpose>`** (`scripts/worktree_lifecycle.py close`)
+   łączy w jednym poleceniu zatrzymanie i usunięcie wszystkich kontenerów grupy
+   `fullmag-worktree-<worktree_id>` (łącznie z `Exited`) oraz wywołanie
+   `scripts/fullmag_storage.py finish --state completed --cleanup-ephemera`.
+   Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
+   w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
+   `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.
+   Dla grup z artefaktami Dockera wycofuje prywatne wolumeny, usuwa nieużywane
+   tagi `fullmag/fullmag-worktree-<worktree_id>-*` oraz czyści efemeryczne
+   katalogi hostowe wyłącznie tego `<worktree_id>`: `storage/builds/<id>`,
+   `storage/runtimes/<id>`, `storage/runs/<id>`, `storage/tmp/<id>` i
+   `apps/control-room/.next*`. Dane użytkownika (`storage/user-data`,
+   `storage/results`), ustawienia, indeksy oraz współdzielone wolumeny
+   `fullmag-shared-*` (`cargo`, `pnpm`, `packages`) pozostają chronione.
+2. **`just worktree-gc`** (`apply=false` domyślnie) oraz **`just docker-cache-trim`**
+   (`apply=false` domyślnie, `keep_images=2`, `keep_buildkit=25GB`) zapewniają
+   bezpieczne, audytowalne sprzątanie osieroconych lub zmergowanych worktree po
+   urwanych sesjach oraz przycinanie starszych nieużywanych tagów
+   `fullmag/development-*:inputs-*` i nadmiaru cache BuildKit — wyłącznie w granicach
+   zasobów Fullmaga, bez globalnego `docker system prune` i bez dotykania obcych
+   kontenerów lub dirty/niezmergowanych worktree.
+3. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
    (`\\wsl.localhost\<distro>\<path>` oraz `\\wsl$\<distro>\<path>`) z obcych
    dystrybucji użytkownika (np. `Ubuntu2`) poprzez normalizację do ścieżki POSIX
    i weryfikację kolizji względem `mountpoint` wolumenów Fullmaga. Dzięki temu
@@ -456,7 +467,7 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    worktree Fullmaga, natomiast dystrybucje wewnętrzne Dockera (`docker-desktop`,
    `docker-desktop-data`), nieznane udziały sieciowe UNC oraz ścieżki z traversal
    (`..`) pozostają w twardym trybie *fail-closed*.
-3. `scripts/fullmag_storage.py inventory` oraz raport cleanupu zwracają sekcję
+4. `scripts/fullmag_storage.py inventory` oraz raporty cleanupu zwracają sekcję
    `disk` z wolnym miejscem (`free_gib`, `used_percent`, `low_disk_warning` przy
    `< 20 GiB` wolnego miejsca lub `>= 90%` zajętości). Przy aktywnym ostrzeżeniu
    agent zgłasza niski zapas dysku przed rozpoczęciem ciężkich buildów.

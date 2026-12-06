@@ -124,6 +124,42 @@ class WorktreeFinishTests(unittest.TestCase):
                 self.assertEqual(storage.main([action, '--state', state, '--retirement-helper-image', image]), 2)
                 resolve.assert_not_called()
 
+    def test_no_docker_state_fast_path_skips_control_volume_when_empty(self):
+        identity = {
+            'checkout_kind': 'worktree',
+            'project_name': 'fullmag-worktree-frontend-only',
+            'worktree_id': 'frontend-only',
+            'source_root': '/worktrees/frontend-only',
+        }
+        empty = SimpleNamespace(stdout=b'')
+        with patch.object(finish, 'compose_project_identity', return_value=identity), \
+                patch.object(finish, 'docker_capture', return_value=empty), \
+                patch.object(finish, 'toolchain_configuration', side_effect=AssertionError('should not read toolchain')), \
+                patch.object(finish, 'BuildControl', side_effect=AssertionError('should not create control volume')):
+            result = finish.finish({'worktree_id': 'frontend-only'}, 'task', 'owner')
+        self.assertEqual(result['state'], 'succeeded')
+        self.assertEqual(result['mode'], 'no-docker-state')
+        self.assertEqual(result['compose_project'], 'fullmag-worktree-frontend-only')
+        self.assertIsNone(result['receipt'])
+
+    def test_no_docker_state_fails_closed_when_control_volume_or_probe_error_exists(self):
+        identity = {
+            'checkout_kind': 'worktree',
+            'project_name': 'fullmag-worktree-has-vol',
+            'worktree_id': 'has-vol',
+            'source_root': '/worktrees/has-vol',
+        }
+        with patch.object(finish, 'docker_capture', side_effect=control.BuildControlError('daemon down')):
+            self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
+
+        def has_vol_capture(*args, **kwargs):
+            if args[:2] == ('volume', 'ls') and '--filter' not in args:
+                return SimpleNamespace(stdout=b'fullmag-shared-cargo-v1-abc\nfullmag-build-control-fullmag-worktree-has-vol-123\n')
+            return SimpleNamespace(stdout=b'')
+
+        with patch.object(finish, 'docker_capture', side_effect=has_vol_capture):
+            self.assertFalse(finish._has_no_docker_state(identity, {'worktree_id': 'has-vol'}))
+
     def test_prune_worktree_images_only_removes_exact_worktree_tags(self):
         calls = []
 

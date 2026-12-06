@@ -657,6 +657,21 @@ worktree-finish task_id owner purpose state="completed" retirement_resume="" cle
 worktree-cleanup-ephemera dry_run="false":
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" cleanup-ephemera --repo-root "{{repo_root}}"{{if dry_run == "true" { " --dry-run" } else { "" } }}
 
+# One-command worktree closeout: stop/rm this worktree's Compose containers,
+# retire private Docker volumes & worktree image tags, and clean host ephemera.
+worktree-close task_id owner purpose remove_worktree="false":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" close --repo-root "{{repo_root}}" --task-id {{quote(task_id)}} --owner {{quote(owner)}} --purpose {{quote(purpose)}}{{if remove_worktree == "true" { " --remove-worktree" } else { "" } }}
+
+# Safe audit (default dry-run) or cleanup (apply="true") of merged clean
+# worktrees and orphaned fullmag-worktree-* containers/volumes/images/ephemera.
+worktree-gc apply="false":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" gc --repo-root "{{repo_root}}"{{if apply == "true" { " --apply" } else { "" } }}
+
+# Safe audit (default dry-run) or Fullmag-scoped trim (apply="true") of old
+# unused fullmag/development-*:inputs-* tags and BuildKit cache cap.
+docker-cache-trim apply="false" keep_images="2" keep_buildkit="25GB":
+    @{{storage_python}} "{{repo_root}}/scripts/worktree_lifecycle.py" trim-cache --repo-root "{{repo_root}}" --keep-images {{quote(keep_images)}} --keep-buildkit {{quote(keep_buildkit)}}{{if apply == "true" { " --apply" } else { "" } }}
+
 windows-doctor:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{{repo_root}}/scripts/windows/setup_fullmag.ps1"
 
